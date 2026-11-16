@@ -51,6 +51,7 @@ INSTANCE_PURGE_TABLES: tuple[str, ...] = (
     "cron_policy",
     "user_preference",
     "memory_config",
+    "a2ui_config",
     "cron_job",
 )
 
