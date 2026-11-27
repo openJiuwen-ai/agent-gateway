@@ -16,7 +16,8 @@ import logging
 from types import SimpleNamespace
 
 import pytest
-from e2a.message import Message
+from e2a.agent_compat import e2a_to_agent_request
+from e2a.message import Message, ReqMethod
 
 from agent_gateway.common.mode_matrix import (
     DEPRECATION_MAP,
@@ -86,6 +87,7 @@ class _TestMessageHandler(MessageHandler):
         (NEW_TEAM_WORK_PLAN, "team.work.plan"),
         (NEW_TEAM_CODE_NORMAL, "team.code.normal"),
         (NEW_TEAM_CODE_PLAN, "team.code.plan"),
+        ("minimal", "minimal"),
         # 旧 canonical → 新 canonical（DEPRECATION_MAP）
         ("agent", "agent.work.normal"),
         ("agent.plan", "agent.work.plan"),
@@ -236,6 +238,35 @@ def _control_message(query: str, channel_id: str = "feishu") -> Message:
         ok=True,
         provider=channel_id,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("work_mode", [None, "work", "code"])
+async def test_minimal_mode_switch_reaches_session_create(monkeypatch, work_mode) -> None:
+    handler = _TestMessageHandler.create()
+    state = ChannelControlState(mode=ChannelMode.AGENT_WORK_NORMAL)
+    msg = _control_message("/mode minimal")
+    if work_mode is not None:
+        msg.params["work_mode"] = work_mode
+    requests = []
+
+    async def send_request(env):
+        requests.append(e2a_to_agent_request(env))
+        return SimpleNamespace(ok=True, payload={"session_id": "minimal-session"})
+
+    monkeypatch.setattr(_FakeAgentClient, "send_request", staticmethod(send_request))
+
+    assert handler.handle_mode_switch("minimal", state=state) is True
+    assert state.mode is ChannelMode.MINIMAL
+    session_id = await handler._allocate_channel_session(msg, state)
+
+    assert session_id == state.session_id == "minimal-session"
+    assert len(requests) == 1
+    assert requests[0].req_method == ReqMethod.SESSION_CREATE
+    assert requests[0].params["mode"] == "minimal"
+    assert requests[0].params["is_swarm"] is False
+    assert requests[0].params.get("work_mode") == work_mode
+    assert state.mode is ChannelMode.MINIMAL
 
 
 @pytest.mark.parametrize(
