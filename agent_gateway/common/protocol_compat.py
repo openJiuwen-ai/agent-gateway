@@ -17,6 +17,8 @@ from e2a.message import EventType, ReqMethod
 
 logger = logging.getLogger(__name__)
 
+RNS_METHODS = frozenset({"rns.list", "rns.restore", "rns.status"})
+
 GATEWAY_REQ_METHODS: tuple[tuple[str, str], ...] = (
     ("MODE_SET", "mode.set"),
     ("MODE_GET", "mode.get"),
@@ -216,6 +218,7 @@ __all__ = [
     "GATEWAY_EVENT_TYPES",
     "GATEWAY_REQ_METHODS",
     "MAX_DYNAMIC_REQ_METHODS",
+    "RNS_METHODS",
     "ensure_gateway_event_types",
     "ensure_gateway_req_methods",
     "ensure_protocol_member",

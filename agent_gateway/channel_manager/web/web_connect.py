@@ -40,6 +40,7 @@ from agent_gateway.enterprise.capabilities.skill_upload.guard import (
     schedule_pending_install_result,
 )
 from agent_gateway.common.paths import get_logs_dir
+from agent_gateway.common.protocol_compat import RNS_METHODS
 from agent_gateway.common.protocol_ids import (
     InvalidProtocolId,
     validate_session_id,
@@ -2597,6 +2598,11 @@ class WebChannel(BaseWsChannel):
     async def _handle_request_message(
         self, ws: Any, data: dict, query: dict[str, list[str]], req_id: str, method: str, params: dict,
     ) -> None:
+        if method in RNS_METHODS:
+            await self.send_response(
+                ws, req_id, ok=False, error=f"unknown method: {method}", code="METHOD_NOT_FOUND",
+            )
+            return
         # Issue #4876: non-string params.mode / params.agent_id (list / dict / ...)
         # used to flow into AgentRef -> RoutingKey and blow up on hash() inside
         # register_ws. The crash escaped the per-message task, so the client got

@@ -26,6 +26,8 @@ from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_FORWARD_UNKNOWN,
     route_req_method,
 )
+from agent_gateway.common.protocol_compat import RNS_METHODS
+from agent_gateway.common.protocol_ids import InvalidProtocolId, validate_session_id
 from agent_gateway.common.request_method import parse_request_method
 from agent_gateway.common.security.ws_origin import extract_handshake_request, get_header_value
 from agent_gateway.common.ws_diagnostics import (
@@ -123,6 +125,8 @@ def _forward_route_decision(route: RouteConfig, method: str) -> str | None:
     """
     if route.channel_id not in {"acp", "tui"}:
         return None
+    if method in RNS_METHODS and (route.channel_id != "tui" or method not in route.forward_methods):
+        return ROUTE_DENIED
     return route_req_method(
         method,
         forward_methods=route.forward_methods,
@@ -487,7 +491,7 @@ class ProtocolRuntime(BaseWebChannel):
         (preview, rename, delete), and for a socket that already holds or is
         switching to a Session.
         """
-        if method.startswith("session.") or method == "tui.disconnect":
+        if method.startswith("session.") or method == "tui.disconnect" or method in RNS_METHODS:
             return False
         record = self._detached_tui_sessions.get(session_id)
         if record is None or not self._detached_tui_session_matches(record, ws):
@@ -1450,6 +1454,24 @@ class ProtocolRuntime(BaseWebChannel):
                 )
                 return
 
+        rns_control = method in RNS_METHODS and method in route.forward_methods
+        if rns_control:
+            if self._connection_agent_type(ws) != "jiuwenswarm":
+                await self.send_response(
+                    ws, req_id, ok=False, error="RNS requires the JiuwenSwarm agent", code="UNSUPPORTED",
+                )
+                return
+            if data.get("is_stream"):
+                await self.send_response(
+                    ws, req_id, ok=False, error="RNS requests are unary", code="BAD_REQUEST",
+                )
+                return
+            try:
+                validate_session_id(params.get("session_id"))
+            except InvalidProtocolId as exc:
+                await self.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+                return
+
         explicit_session_id = bool(str(params.get("session_id") or "").strip())
         session_id = (str(params.get("session_id") or "").strip()) or req_id
         session_key = self._client_route_key(route.channel_id, session_id) if explicit_session_id else None
@@ -1466,7 +1488,7 @@ class ProtocolRuntime(BaseWebChannel):
         # ACP/TUI 的未登记方法也走这里，按不透明字符串透传（除非显式关闭）。
         forward_unknown = forward_decision == ROUTE_FORWARD_UNKNOWN
         if method in route.forward_methods or forward_unknown:
-            if forward_unknown:
+            if forward_unknown or rns_control:
                 # 方法枚举归 AgentServer；网关不认识时保持原字符串。
                 req_method = parse_request_method(method) or method
             else:
@@ -1550,7 +1572,9 @@ class ProtocolRuntime(BaseWebChannel):
             # Issue #4876: params.mode 传非字符串（数组/对象等）时不能原样透传，
             # 用 from_raw 的解析结果（含默认值兜底）覆盖；字符串值保持原样不动。
             params = dict(params)
-            if route.channel_id == "tui" and any(field in params for field in _REQUEST_REFERENCE_FIELDS):
+            if route.channel_id == "tui" and not rns_control and any(
+                field in params for field in _REQUEST_REFERENCE_FIELDS
+            ):
                 references = {
                     o.client_id: rid for rid, o in self._tui_request_origins.items() if o.ws is ws and rid != upstream_id
                 }
@@ -1619,7 +1643,7 @@ class ProtocolRuntime(BaseWebChannel):
             if cwd and isinstance(cwd, str) and cwd.strip():
                 metadata["cwd"] = cwd.strip()
             project_dir = params.get("project_dir")
-            if project_dir and isinstance(project_dir, str) and project_dir.strip():
+            if not rns_control and project_dir and isinstance(project_dir, str) and project_dir.strip():
                 metadata["project_dir"] = project_dir.strip()
                 # 记录会话首条消息时所在的 git 分支，供 /resume 按分支过滤（Ctrl+B）。
                 # 非 git/detached/失败时为哨兵 "HEAD"。
