@@ -36,6 +36,7 @@ from agent_gateway.cron.store_base import CronJobStoreBackend
 from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.routing.agent_client import AgentServerClient, AgentServerUnaryTimeout
 from agent_gateway.runtime.cron.cron_expr import is_croniter_no_next_date, next_cron_datetime
+from agent_gateway.runtime.cron.models import CRON_MAX_TIMEOUT_SECONDS
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 from agent_gateway.common.request_identity import apply_routing_metadata
 
@@ -383,6 +384,15 @@ class _Event:
 class CronSchedulerService:
     """Async scheduler that wakes agent and pushes results to channels."""
 
+    # 认领记录的最短存活窗口：run_id 里带着这一趟的 push 时间，正常按
+    # 「push 时间 + 执行超时上界」判定过期；解析不出 push 时间的 run_id 才退回
+    # 固定保留期。固定值不能用来判活，因为认领发生在 wake、推送发生在 push_dt，
+    # 两者间隔等于 job 的 wake_offset_seconds，月度任务可以接近 30 天。
+    _CLAIM_FALLBACK_RETENTION_SECONDS = 7 * 24 * 3600
+    # 一趟从 push 到终态补发之间的最长耗时：执行超时在入库处钳在
+    # CRON_MAX_TIMEOUT_SECONDS，补发排在这一趟结束之后。
+    _CLAIM_PUSH_GRACE_SECONDS = CRON_MAX_TIMEOUT_SECONDS
+
     def __init__(
         self,
         *,
@@ -414,8 +424,10 @@ class CronSchedulerService:
         self._lifecycle_owner_store = LifecycleOwners(_cron_lifecycle_source(store))
         self._runs: dict[str, CronRunState] = {}  # run_id -> state
         self._run_tasks: dict[str, asyncio.Task] = {}
-        # 企业版库表认领成功的 run_id。推送时只放行这些，避免没抢到的机器也推结果。
-        self._claimed_run_ids: set[str] = set()
+        # 企业版库表认领成功的 run_id -> 认领时间。推送时只放行这些，避免没抢到的机器也推结果。
+        # run_id 形如 ``<job_id>:<fire_ts>``，一趟一生、不会复用；旧条目按保留期回收，
+        # 否则每个任务每次到点都在这里留一条，进程跑得越久集合越大。
+        self._claimed_run_ids: dict[str, float] = {}
         # run_id -> job_id.  A run skipped during crash recovery must stay
         # suppressed across later store reloads; otherwise a reload after the
         # boot grace period could schedule the same orphaned wake again.
@@ -1868,11 +1880,11 @@ class CronSchedulerService:
         用户点「立即执行」不抢，避免和到点那一趟互相挤掉。
         """
         if not self._use_db_schedule():
-            self._claimed_run_ids.add(run_id)
+            self._claim_run_id(run_id)
             return True
         state = self._runs.get(run_id)
         if state is not None and state.manually_triggered:
-            self._claimed_run_ids.add(run_id)
+            self._claim_run_id(run_id)
             logger.info(
                 "[Cron] db schedule claim bypassed (manual run_now) job=%s run_id=%s",
                 job.id,
@@ -1898,7 +1910,7 @@ class CronSchedulerService:
         if is_oneshot_job(job):
             ok = await claim_oneshot_run(job, fire_at)
             if ok:
-                self._claimed_run_ids.add(run_id)
+                self._claim_run_id(run_id)
                 self._jobs.pop(job.id, None)
             else:
                 logger.warning(
@@ -1910,7 +1922,7 @@ class CronSchedulerService:
             return ok
         ok = await claim_periodic_run(job, fire_at)
         if ok:
-            self._claimed_run_ids.add(run_id)
+            self._claim_run_id(run_id)
             next_push = compute_next_push_after_fire(job, fire_at)
             if next_push is not None:
                 job.next_run_at = next_push.timestamp()
@@ -1924,6 +1936,35 @@ class CronSchedulerService:
                 getattr(job, "next_run_at", None),
             )
         return ok
+
+    @staticmethod
+    def _run_id_push_ts(run_id: str) -> float | None:
+        """从 ``<job_id>:<push_ts>`` 里取出 push 时间戳；形状不符时返回 None。"""
+        _job_id, sep, raw = run_id.rpartition(":")
+        if not sep or not raw.isdigit():
+            return None
+        return float(int(raw))
+
+    def _claim_run_id(self, run_id: str) -> None:
+        """记下本机认领的这一趟，并顺带回收已经不可能再推送的旧记录。"""
+        self._prune_claimed_run_ids()
+        push_ts = self._run_id_push_ts(run_id)
+        self._claimed_run_ids[run_id] = (
+            push_ts + self._CLAIM_PUSH_GRACE_SECONDS
+            if push_ts is not None
+            else self._now_fn() + self._CLAIM_FALLBACK_RETENTION_SECONDS
+        )
+
+    def _prune_claimed_run_ids(self) -> None:
+        """回收 push 与终态补发窗口都已过去的认领记录，避免 run_id 只进不出。"""
+        current = self._now_fn()
+        stale = [
+            run_id
+            for run_id, expires_at in self._claimed_run_ids.items()
+            if current > expires_at
+        ]
+        for run_id in stale:
+            self._claimed_run_ids.pop(run_id, None)
 
     def _push_allowed(self, run_id: str) -> bool:
         """没抢到这一趟的机器不推结果。个人版始终可以推。"""
