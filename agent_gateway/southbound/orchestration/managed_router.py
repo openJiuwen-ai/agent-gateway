@@ -705,6 +705,7 @@ class ManagedRouter(SouthboundAgentClient):
         self._closed = False
         # 用户当前 agent_type（3rdagent.switch 成功后更新）；SSH 接入跟随此值。
         self._current_agent_types: dict[str, str] = {}
+        self._inflight_switches: set[asyncio.Task[Any]] = set()
         self._auth_client = auth_client
         # 延迟清理任务：user_id → pending cleanup task
         self._pending_cleanups: dict[str, asyncio.Task[None]] = {}
@@ -1552,7 +1553,15 @@ class ManagedRouter(SouthboundAgentClient):
                 task.cancel()
         self._pending_cleanups.clear()
         self._warmup_tasks.clear()
+        for task in list(self._inflight_switches):
+            if not task.done():
+                task.cancel()
         await self._drain_background_tasks()
+        if self._inflight_switches:
+            await asyncio.gather(*list(self._inflight_switches), return_exceptions=True)
+            self._inflight_switches.clear()
+        # The client is no longer routable after disconnect; release per-user hints.
+        self._current_agent_types.clear()
         await self._close_all_ws_clients()
         try:
             await self._managed_control.disconnect()
@@ -2450,7 +2459,16 @@ class ManagedRouter(SouthboundAgentClient):
             }
         # Builtin swarm: no registry / create_sandbox; mark current type only.
         if self._uses_websocket(normalized):
-            self._current_agent_types[uid] = normalized
+            if self._closed:
+                return {
+                    "ok": False,
+                    "error": "router client is closed",
+                    "code": "SERVICE_UNAVAILABLE",
+                }
+            if normalized == BUILTIN_AGENT_TYPE:
+                self._current_agent_types.pop(uid, None)
+            else:
+                self._current_agent_types[uid] = normalized
             payload = {
                 "agent_id": "",
                 "agent_type": normalized,
@@ -2460,6 +2478,36 @@ class ManagedRouter(SouthboundAgentClient):
                 **key_fields,
             }
             return {"ok": True, "payload": payload}
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._inflight_switches.add(current_task)
+        try:
+            return await self._thirdagent_switch_external(
+                uid=uid,
+                normalized=normalized,
+                session_id=session_id,
+                ssh_fields=ssh_fields,
+                key_fields=key_fields,
+            )
+        finally:
+            if current_task is not None:
+                self._inflight_switches.discard(current_task)
+
+    async def _thirdagent_switch_external(
+        self,
+        *,
+        uid: str,
+        normalized: str,
+        session_id: str,
+        ssh_fields: dict[str, Any],
+        key_fields: dict[str, Any],
+    ) -> dict[str, Any]:
+        if self._closed:
+            return {
+                "ok": False,
+                "error": "router client is closed",
+                "code": "SERVICE_UNAVAILABLE",
+            }
         try:
             runtime = await self._agent_manager.get_or_create_agent(
                 uid,
@@ -2533,6 +2581,12 @@ class ManagedRouter(SouthboundAgentClient):
                     "error": f"sandbox sshd not ready: {exc}",
                     "code": "SSH_NOT_READY",
                 }
+        if self._closed:
+            return {
+                "ok": False,
+                "error": "router client is closed",
+                "code": "SERVICE_UNAVAILABLE",
+            }
         # 记录用户当前 agent_type，后续 SSH 接入默认跟随
         self._current_agent_types[uid] = normalized
         payload = {
@@ -3889,6 +3943,9 @@ class ManagedRouter(SouthboundAgentClient):
                     _cleanup_identity(runtime.info)
                     _cleanup_step("runtime", "success", "removed")
                     await self._retire_sandbox(lifecycle, runtime.info)
+                    await self._evict_current_agent_type_if_unused(
+                        user_id, agent_type
+                    )
                     return True
             # The creator may need this lifecycle lock to finish. Never wait for
             # its settled signal while holding that lock.
@@ -3949,7 +4006,24 @@ class ManagedRouter(SouthboundAgentClient):
                     idle_timeout=f"{idle_timeout_seconds:.0f}s",
                 )
                 await self._retire_sandbox(lifecycle, agent_info, best_effort_registry=True)
+                await self._evict_current_agent_type_if_unused(
+                    agent_info.user_id, agent_info.agent_type
+                )
                 return True
+
+    async def _evict_current_agent_type_if_unused(
+        self, user_id: str, agent_type: str
+    ) -> None:
+        """Drop cached current agent_type once that user's offline runtime is gone."""
+        uid = str(user_id or "").strip()
+        if not uid or self._current_agent_types.get(uid) != agent_type:
+            return
+        if self._agent_manager.get_user_connection_count(uid) > 0:
+            return
+        remaining = await self._agent_manager.list_user_agents(uid)
+        if any(rt.info.agent_type == agent_type for rt in remaining):
+            return
+        self._current_agent_types.pop(uid, None)
 
     async def _cleanup_agent_on_network_failure(
         self,
