@@ -109,14 +109,14 @@ class RouteConfig:
     ws_channel: Any = None
 
 
-def _acp_route_decision(route: RouteConfig, method: str) -> str | None:
-    """ACP 通道的转发判定。
+def _forward_route_decision(route: RouteConfig, method: str) -> str | None:
+    """ACP/TUI 通道的转发判定。
 
-    ACP 的方法集合归 AgentServer，网关只回答两个问题：这个方法是不是网关
+    这两个通道的方法集合归 AgentServer，网关只回答两个问题：这个方法是不是网关
     自己要处理的、要不要拦截；其余方法一律当作不透明字符串传给上游。
     未登记的方法按 ``AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS`` 决定是否透传。
     """
-    if route.channel_id != "acp":
+    if route.channel_id not in {"acp", "tui"}:
         return None
     return route_req_method(
         method,
@@ -1405,17 +1405,19 @@ class ProtocolRuntime(BaseWebChannel):
             )
             return
 
-        acp_decision = _acp_route_decision(route, method)
-        if acp_decision == ROUTE_DENIED:
+        forward_decision = _forward_route_decision(route, method)
+        if forward_decision == ROUTE_DENIED:
             await self.send_response(
                 ws, req_id, ok=False,
                 error=f"method not allowed: {method}", code="METHOD_NOT_ALLOWED",
             )
             return
-        # ACP 的所有方法都要过企业版禁写，已登记转发与未登记透传一视同仁；
-        # 判定复用 Web 入口，避免 ACP 绕过管理面。非 ACP 通道为 None。
-        if acp_decision is not None:
-            from agent_gateway.channel_manager.web.invoke import is_enterprise_write_forbidden
+        # ACP/TUI 的所有方法都要过版本禁写，已登记转发与未登记透传一视同仁；
+        # 判定复用 Web 入口，避免本地通道绕过管理面。
+        if forward_decision is not None:
+            from agent_gateway.channel_manager.web.invoke import (
+                is_enterprise_write_forbidden,
+            )
 
             if is_enterprise_write_forbidden(method):
                 await self.send_response(
@@ -1437,8 +1439,8 @@ class ProtocolRuntime(BaseWebChannel):
         )
 
         # 1. forward 优先：方法在 forward_methods 中则转发到 MessageHandler。
-        # ACP 的未登记方法也走这里，按不透明字符串透传（除非显式关闭）。
-        forward_unknown = acp_decision == ROUTE_FORWARD_UNKNOWN
+        # ACP/TUI 的未登记方法也走这里，按不透明字符串透传（除非显式关闭）。
+        forward_unknown = forward_decision == ROUTE_FORWARD_UNKNOWN
         if method in route.forward_methods or forward_unknown:
             if forward_unknown:
                 # 方法枚举归 AgentServer；网关不认识时保持原字符串。
@@ -1636,10 +1638,9 @@ class ProtocolRuntime(BaseWebChannel):
                         self._release_pending_tui_switch(pending_switch)
                     raise
 
-            # ACP route may receive legacy ``type=req`` frames from some clients.
-            # They should be forwarded upstream without falling through to the
-            # generic "unknown method" error path.
-            if route.channel_id == "acp":
+            # Forwarded unknown methods must not fall through to the generic
+            # "unknown method" error after the upstream callback accepted them.
+            if route.channel_id == "acp" or forward_unknown:
                 return
 
             # 如果在 forward_no_local_handler_methods 中，不需要本地 ack

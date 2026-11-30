@@ -10,6 +10,7 @@ from typing import Any
 
 from e2a.message import Message
 
+from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
 from agent_gateway.common.protocol_methods import (
     SKILL_UPLOAD_FINALIZE,
     SKILL_UPLOAD_STAGE,
@@ -75,9 +76,9 @@ _ENTERPRISE_SKILL_ALLOWED = frozenset({
 
 
 def is_enterprise_write_forbidden(method: str) -> bool:
-    """Central guard shared by WS and HTTP; Cron and locale remain user-writable."""
+    """Central write guard shared by Web, ACP and TUI ingress."""
     if not is_enterprise():
-        return False
+        return method in ENTERPRISE_TEAM_CONTROL_METHODS
     if method in _ENTERPRISE_BLOCKED_EXACT or method.startswith(_ENTERPRISE_BLOCKED_PREFIXES):
         return True
     if method.startswith("a2a."):

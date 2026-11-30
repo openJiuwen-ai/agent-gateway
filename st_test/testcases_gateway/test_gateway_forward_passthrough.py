@@ -394,9 +394,9 @@ def test_unknown_method_forwarded_and_downstream_error_relayed(gateway_ws, stub_
 
 
 def test_personal_edition_rejects_team_control(gateway_ws, stub_agent_server) -> None:
-    """个人版从白名单剔除 team 控制面 7 方法：帧级 METHOD_NOT_FOUND，动态登记不得绕过。"""
+    """个人版拒绝 team 控制面 7 方法：帧级返回 FORBIDDEN，动态登记不得绕过。"""
     _request_and_expect_error(
-        gateway_ws, stub_agent_server, "team.create", {"session_id": SESSION}, "METHOD_NOT_FOUND"
+        gateway_ws, stub_agent_server, "team.create", {"session_id": SESSION}, "FORBIDDEN"
     )
 
 
