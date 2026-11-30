@@ -2367,6 +2367,9 @@ class WebChannel(BaseWsChannel):
             )
         finally:
             await self.unregister_ws(ws)
+            sid = getattr(ws, "_jiuwen_initial_sid", None)
+            if sid:
+                self.clear_session_busy(sid)
 
             # 上报断连事件
             self.report_disconnect(ws)
@@ -2489,6 +2492,9 @@ class WebChannel(BaseWsChannel):
             )
         finally:
             await self.unregister_ws(ws)
+            sid = getattr(ws, "_jiuwen_initial_sid", None)
+            if sid:
+                self.clear_session_busy(sid)
             try:
                 registry.cleanup_ws(ws)
             except Exception as exc:  # noqa: BLE001
