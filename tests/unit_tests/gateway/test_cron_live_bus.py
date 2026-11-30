@@ -281,7 +281,7 @@ def test_redis_clear_waits_behind_queued_publishes(monkeypatch) -> None:
     asyncio.run(_run())
 
 
-def test_pubsub_read_blocks_until_a_message() -> None:
+def test_pubsub_read_uses_bounded_idle_timeout() -> None:
     class _Conn:
         socket_timeout = 10.0
 
@@ -289,12 +289,18 @@ def test_pubsub_read_blocks_until_a_message() -> None:
         connection = _Conn()
 
     pubsub = _Pubsub()
-    restore = _block_pubsub_until_message(pubsub)
-    assert pubsub.connection.socket_timeout is None
+    restore = _block_pubsub_until_message(pubsub, idle_timeout=45)
+    assert pubsub.connection.socket_timeout == 45.0
     assert restore is not None
     restore()
     assert pubsub.connection.socket_timeout == 10.0
     assert _block_pubsub_until_message(object()) is None
+    # idle 下限 30s，避免又套回普通命令的短超时
+    restore_floor = _block_pubsub_until_message(pubsub, idle_timeout=5)
+    assert pubsub.connection.socket_timeout == 30.0
+    assert restore_floor is not None
+    restore_floor()
+    assert pubsub.connection.socket_timeout == 10.0
 
 
 def test_redis_bridge_idle_timeout_is_not_a_failure(capfd) -> None:
