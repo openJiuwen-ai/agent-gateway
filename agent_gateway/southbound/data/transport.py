@@ -5,21 +5,22 @@
 from __future__ import annotations
 
 from contextlib import aclosing
-from typing import AsyncIterator, Callable
+from typing import TYPE_CHECKING, AsyncIterator, Callable
 
 from e2a.models import E2AEnvelope
-from agent_gateway.common.security.link_mtls import LinkMTLSConfig
 from agent_gateway.southbound.contracts import (
     ConnectionTarget, DeliveryState, Source, Sourced, StreamResult,
     TransportError, TransportKind, UnaryResult,
 )
 from agent_gateway.southbound.data.connection_pool import ConnectionPool
-from agent_gateway.southbound.data.http_sse import HttpSseConnection
 from agent_gateway.southbound.data.interfaces import PushHandler
 from agent_gateway.southbound.data.push_hub import sourced_push_handler
 from agent_gateway.southbound.data.websocket import DuplicateRequestIdError, RequestNotSentError, WebSocketConnection
 
-Connection = WebSocketConnection | HttpSseConnection
+if TYPE_CHECKING:
+    from agent_gateway.southbound.data.http_sse import HttpSseConnection
+
+    Connection = WebSocketConnection | HttpSseConnection
 
 
 class AgentDataTransport:
@@ -38,6 +39,9 @@ class AgentDataTransport:
                 raise ValueError("WebSocket binding is not supported by this connection engine")
             client = self._websocket_factory()
         elif target.transport is TransportKind.HTTP_SSE:
+            from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+            from agent_gateway.southbound.data.http_sse import HttpSseConnection
+
             config = LinkMTLSConfig.from_env()
             if target.binding is not None and target.binding != config.identity:
                 raise ValueError("target binding does not match configured identity")
@@ -91,7 +95,7 @@ class AgentDataTransport:
         source = self._source(target, envelope)
         client = await self._get_for_request(target, source)
         try:
-            if isinstance(client, HttpSseConnection):
+            if target.transport is TransportKind.HTTP_SSE:
                 payload = await client.send_request(envelope, base_url=target.endpoint, timeout=timeout)
             else:
                 payload = await client.send_request(envelope, timeout=timeout)
@@ -104,7 +108,7 @@ class AgentDataTransport:
         source = self._source(target, envelope)
         client = await self._get_for_request(target, source)
         try:
-            if isinstance(client, HttpSseConnection):
+            if target.transport is TransportKind.HTTP_SSE:
                 iterator = client.send_request_stream(envelope, base_url=target.endpoint)
             else:
                 iterator = client.send_request_stream(envelope)
@@ -118,7 +122,7 @@ class AgentDataTransport:
     async def subscribe(self, target: ConnectionTarget, handler: PushHandler) -> None:
         client = await self._pool.get(target)
         client.set_server_push_handler(sourced_push_handler(target, handler))
-        if isinstance(client, HttpSseConnection):
+        if target.transport is TransportKind.HTTP_SSE:
             try:
                 await client.wait_push_ready()
             except BaseException:

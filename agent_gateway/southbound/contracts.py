@@ -6,11 +6,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Generic, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeVar
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 
-from agent_gateway.common.security.link_mtls import MTLSDeploymentIdentity
+if TYPE_CHECKING:
+    from agent_gateway.common.security.link_mtls import MTLSDeploymentIdentity
 
 
 class TransportKind(str, Enum):

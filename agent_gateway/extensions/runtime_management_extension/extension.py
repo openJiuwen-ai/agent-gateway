@@ -7,9 +7,6 @@ from __future__ import annotations
 import logging
 import os
 
-from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import (
-    RuntimeRoutedAgentClient,
-)
 from agent_gateway.extensions.sdk.agent_server_client import AgentServerClientExtension
 from agent_gateway.extensions.types import ExtensionConfig
 from agent_gateway.common.client.agent_client import AgentServerClient
@@ -50,6 +47,10 @@ async def register_extensions(registry) -> list[RuntimeManagementExtension]:
             "[RuntimeManagement] GATEWAY_AGENT_CLIENT_MODE 不是 runtime，不注册 runtime 客户端"
         )
         return []
+    from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import (
+        RuntimeRoutedAgentClient,
+    )
+
     client = RuntimeRoutedAgentClient()
     ext = RuntimeManagementExtension(client)
     registry.register_agent_server_client(ext)

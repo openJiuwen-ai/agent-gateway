@@ -35,6 +35,72 @@ for key in ('JIUWENSWARM_HOME', 'JIUWENSWARM_DATA_DIR', 'AGENTOS_GATEWAY_LOG_DIR
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("profile", ["personal", "agentos"])
+def test_non_enterprise_assembly_without_runtime_foundation(tmp_path: Path, profile: str) -> None:
+    env = os.environ.copy()
+    env["JIUWENSWARM_EDITION"] = "personal"
+    env["JIUWENSWARM_RUNTIME_PROFILE"] = profile
+    env["GATEWAY_AGENT_CLIENT_MODE"] = ""
+    config_dir = tmp_path / "config"
+    env["AGENT_GATEWAY_CONFIG_DIR"] = str(config_dir)
+    if profile == "agentos":
+        config_dir.mkdir()
+        (config_dir / "config-gateway.yaml").write_text(
+            "gateway:\n  agent_client:\n    type: agentos_router\n",
+            encoding="utf-8",
+        )
+    for key, suffix in [
+        ("JIUWENSWARM_HOME", "home"),
+        ("JIUWENSWARM_DATA_DIR", "data"),
+        ("AGENTOS_GATEWAY_LOG_DIR", "logs"),
+    ]:
+        env[key] = str(tmp_path / suffix)
+
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import asyncio
+import importlib.abc
+import os
+import sys
+from types import SimpleNamespace
+
+class WithoutFoundation(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "openjiuwen_runtime" or fullname.startswith("openjiuwen_runtime."):
+            raise ModuleNotFoundError("Runtime Foundation is not installed", name=fullname)
+
+sys.meta_path.insert(0, WithoutFoundation())
+
+from agent_gateway import app_gateway
+from agent_gateway.application.preparation import preload_web_modules
+from agent_gateway.southbound.orchestration.client import assemble_client, StaticAgentClient
+from agent_gateway.extensions.runtime_management_extension.extension import register_extensions
+from agent_gateway.enterprise.team.abandoned_hold import (
+    release_abandoned_holds, run_abandoned_hold_release_loop,
+)
+
+preload_web_modules()
+if os.environ["JIUWENSWARM_RUNTIME_PROFILE"] == "agentos":
+    from agent_gateway.extensions.adx.router_client import AdxRouterClient
+    client = object.__new__(AdxRouterClient)
+    extension = SimpleNamespace(get_client=lambda: client)
+    assert assemble_client(extension, mode="", enterprise=False, uri="ws://unused") is client
+else:
+    client = assemble_client(None, mode="", enterprise=False, uri="ws://localhost:19002")
+    assert isinstance(client, StaticAgentClient)
+
+assert asyncio.run(register_extensions(None)) == []
+release_abandoned_holds()
+asyncio.run(run_abandoned_hold_release_loop())
+assert not any(name.startswith("openjiuwen_runtime") for name in sys.modules)
+assert "agent_gateway.common.security.link_mtls" not in sys.modules
+assert "agent_gateway.southbound.data.http_sse" not in sys.modules
+"""],
+        env=env, capture_output=True, text=True, timeout=25,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 async def test_legacy_run_delegates_explicit_inputs_without_creating_services(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway import app_gateway
     from agent_gateway.application import single

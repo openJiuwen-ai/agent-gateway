@@ -19,8 +19,6 @@ dependencies = [
     # uv 环境的具体 rev 由下方 [tool.uv.sources] 固定，与母仓保持同一 core commit。
     "openjiuwen>=0.1.21",
     "openjiuwen-e2a @ git+https://gitcode.com/openJiuwen/agent-protocol.git@15146004031aa4b8328b944491d6c3b8473bcfea#subdirectory=openjiuwen-e2a",
-    # 企业版审计与 DB 表定义（config/enterprise/tables 顶层 import）
-    "openjiuwen-runtime-foundation==0.1.2b1",
     # Web / HTTP / WebSocket 服务面
     "fastapi>=0.115,<1.0",
     "ag-ui-protocol==1.0.0",
@@ -67,11 +65,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# 企业版审计、DB 与 Runtime HTTP/SSE mTLS。
+enterprise = [
+    "openjiuwen-runtime-foundation==0.1.2b1",
+]
 # A2A 协议端（代码内 try/except ImportError 降级）
 a2a = ["a2a-sdk[http-server]==1.0.0"]
 # SSH 协议端（代码内 try/except ImportError 降级）
 ssh = ["asyncssh>=2.24.0"]
 test = [
+    "openjiuwen-runtime-foundation==0.1.2b1",
     "pytest>=8.3.5",
     "pytest-asyncio>=1.0.0",
     "pytest-mock>=3.14.0",
