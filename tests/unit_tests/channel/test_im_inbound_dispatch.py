@@ -1,3 +1,5 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 from __future__ import annotations
 
 import asyncio
@@ -179,7 +181,9 @@ async def test_dispatch_coroutine_mode_awaits_coroutine() -> None:
     assert callback_completed is True
 
 
-async def test_dispatch_coroutine_mode_keeps_legacy_generator_coroutine_behavior() -> None:
+async def test_dispatch_coroutine_mode_keeps_legacy_generator_coroutine_behavior() -> (
+    None
+):
     router = RobotMessageRouter()
     callback_completed = []
 
