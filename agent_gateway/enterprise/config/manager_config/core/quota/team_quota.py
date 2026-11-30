@@ -12,7 +12,6 @@ import json
 import logging
 import time
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -29,6 +28,12 @@ from agent_gateway.enterprise.db.team_store_actor import (
     run_tx,
     upsert_policy_sql,
     use_shared_team_store,
+)
+from agent_gateway.enterprise.policy_selection import (
+    expr_mentions_bot,
+    is_org_policy,
+    is_unconditional_match,
+    policy_rank,
 )
 
 from ...schemas.quota_schemas import INT32_MAX, INT32_MIN, TeamQuotaPolicyUpsertRequest
@@ -79,47 +84,6 @@ def _clean(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _updated_at_rank(raw: Any) -> str:
-    if raw is None or raw == "":
-        return ""
-    if isinstance(raw, datetime):
-        return raw.strftime("%Y-%m-%d %H:%M:%S.%f")
-    return str(raw).strip().replace("T", " ").replace("Z", "")
-
-
-def _policy_rank(row: dict[str, Any]) -> tuple[int, str]:
-    """priority 高者优先；同优先级取较晚 ``updated_at``。"""
-    return (int(row.get("priority") or 0), _updated_at_rank(row.get("updated_at")))
-
-
-def _is_unconditional(expr: Any) -> bool:
-    canon = coerce_match_expr(expr)
-    if canon in (None, [], ""):
-        return True
-    if isinstance(canon, str):
-        return not any(marker in canon for marker in ("==", "!=", " in "))
-    return False
-
-
-def _expr_blob(expr: Any) -> str:
-    canon = coerce_match_expr(expr)
-    if canon in (None, [], ""):
-        return ""
-    if isinstance(canon, list):
-        return "\n".join(str(item) for item in canon)
-    return str(canon)
-
-
-def _is_org_policy(expr: Any) -> bool:
-    blob = _expr_blob(expr)
-    return "user_id" not in blob and "bot_id" not in blob
-
-
-def _expr_mentions_bot(expr: Any) -> bool:
-    """True when the match expression references ``bot_id`` (agent-scoped)."""
-    return "bot_id" in _expr_blob(expr)
-
-
 def _org_limit_value(row: dict[str, Any]) -> int:
     raw = row.get("max_teams_per_org")
     if raw is None or raw == "":
@@ -140,7 +104,9 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
     default_teams = DEFAULT_MAX_TEAMS_PER_USER
     default_teammates = DEFAULT_MAX_TEAMMATES_PER_TEAM
     for row in policies:
-        if bool(row.get("enabled", True)) and _is_unconditional(row.get("match_expr")):
+        if bool(row.get("enabled", True)) and is_unconditional_match(
+            row.get("match_expr")
+        ):
             default_teams = max(1, int(row.get("max_teams_per_user") or default_teams))
             default_teammates = max(
                 1, int(row.get("max_teammates_per_team") or default_teammates)
@@ -162,7 +128,7 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
             default_teams=default_teams,
             default_teammates=default_teammates,
         )
-    hits.sort(key=_policy_rank, reverse=True)
+    hits.sort(key=policy_rank, reverse=True)
     top = hits[0]
     limits = QuotaLimits(
         max_teams_per_user=max(1, int(top.get("max_teams_per_user") or default_teams)),
@@ -175,7 +141,7 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
     )
     # 把命中策略的 Z 暴露给调用方，用于无组织级策略时回落。含 bot_id 的
     # agent 级策略不参与回落，避免单 agent 约束被放大为全组织上限。
-    if not _expr_mentions_bot(top.get("match_expr")):
+    if not expr_mentions_bot(top.get("match_expr")):
         limits.max_teams_per_org = _org_limit_value(top)
     return limits
 
@@ -194,14 +160,16 @@ def _select_org_limit(
         if not bool(row.get("enabled", True)):
             continue
         expr = row.get("match_expr")
-        if not _is_unconditional(expr) or not _is_org_policy(expr):
+        if not is_unconditional_match(expr) or not is_org_policy(expr):
             continue
         default_org = _org_limit_value(row)
         break
     ident = {"user_id": "", "group_id": group_id, "bot_id": "", "agent_id": ""}
     hits: list[dict[str, Any]] = []
     for row in policies:
-        if not bool(row.get("enabled", True)) or not _is_org_policy(row.get("match_expr")):
+        if not bool(row.get("enabled", True)) or not is_org_policy(
+            row.get("match_expr")
+        ):
             continue
         try:
             if matches(coerce_match_expr(row.get("match_expr")), ident):
@@ -210,7 +178,7 @@ def _select_org_limit(
             continue
     if not hits:
         return default_org, default_org, False
-    hits.sort(key=_policy_rank, reverse=True)
+    hits.sort(key=policy_rank, reverse=True)
     return _org_limit_value(hits[0]), default_org, True
 
 

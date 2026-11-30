@@ -18,13 +18,16 @@ import json
 import logging
 import sqlite3
 import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from agent_gateway.common.match_expr import coerce_match_expr
 from agent_gateway.common.paths import get_profile_data_dir
 from agent_gateway.config.enterprise.expressions import matches
+from agent_gateway.enterprise.policy_selection import (
+    is_unconditional_match,
+    policy_rank,
+)
 from agent_gateway.enterprise.team.quota_policy import OwnerIdentity
 
 logger = logging.getLogger(__name__)
@@ -64,28 +67,6 @@ def _clean(value: Any) -> str:
     return str(value or "").strip()
 
 
-def _updated_at_rank(raw: Any) -> str:
-    if raw is None or raw == "":
-        return ""
-    if isinstance(raw, datetime):
-        return raw.strftime("%Y-%m-%d %H:%M:%S.%f")
-    return str(raw).strip().replace("T", " ").replace("Z", "")
-
-
-def _policy_rank(row: dict[str, Any]) -> tuple[int, str]:
-    """priority 高者优先；同优先级取较晚 ``updated_at``。"""
-    return (int(row.get("priority") or 0), _updated_at_rank(row.get("updated_at")))
-
-
-def _is_unconditional(expr: Any) -> bool:
-    canon = coerce_match_expr(expr)
-    if canon in (None, [], ""):
-        return True
-    if isinstance(canon, str):
-        return not any(marker in canon for marker in ("==", "!=", " in "))
-    return False
-
-
 def _parse_swarmflow(raw: Any) -> dict[str, Any] | None:
     """Read the row's ``swarmflow`` payload; only whitelisted keys survive."""
     if isinstance(raw, str):
@@ -122,7 +103,7 @@ def _select_swarmflow(
     for row in rows:
         if not bool(row.get("enabled", True)):
             continue
-        if not _is_unconditional(row.get("match_expr")):
+        if not is_unconditional_match(row.get("match_expr")):
             continue
         default = _parse_swarmflow(row.get("swarmflow"))
         if default is not None:
@@ -144,7 +125,7 @@ def _select_swarmflow(
             continue
     if not hits:
         return default
-    hits.sort(key=_policy_rank, reverse=True)
+    hits.sort(key=policy_rank, reverse=True)
     top = _parse_swarmflow(hits[0].get("swarmflow"))
     if top is not None:
         return top
