@@ -8,6 +8,7 @@ import asyncio
 import importlib.util
 import inspect
 import json
+import logging
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -1079,7 +1080,10 @@ def test_interrupt_result_session_validation(caplog, mismatched_session, final_r
             assert result["ok"] is False
             assert result["code"] == "TIMEOUT"
 
-    asyncio.run(run())
+    # outbound 在本文件里是以 jw_outbound_under_test 加载的，不在 agent_gateway.* 树下；
+    # CI/xdist 下若根 logger 级别偏高，caplog 可能收不到 WARNING，这里显式打开。
+    with caplog.at_level(logging.WARNING, logger=outbound_mod.logger.name):
+        asyncio.run(run())
     warnings = [record for record in caplog.records if "mismatched session" in record.getMessage()]
     assert len(warnings) == int(mismatched_session)
     if mismatched_session:
