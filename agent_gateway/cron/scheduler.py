@@ -2482,7 +2482,7 @@ class CronSchedulerService:
                         timeout_seconds=timeout_seconds,
                         state=state,
                     )
-                    stream_completed = ok
+                    record_session = ok
                 else:
                     timeout_seconds = resolve_cron_job_timeout_seconds(job)
                     # Some model adapters acknowledge a unary request with an
@@ -2492,7 +2492,7 @@ class CronSchedulerService:
                     # result.  Keep normal user chats unchanged; only cron
                     # execution uses the stream completion signal.
                     envelope.is_stream = True
-                    text, ok, stream_completed = await self._run_stream_cron_job(
+                    text, ok, record_session = await self._run_stream_cron_job(
                         envelope=envelope,
                         timeout_seconds=timeout_seconds,
                         state=state,
@@ -2514,9 +2514,7 @@ class CronSchedulerService:
                         job.id, exec_session_id,
                     )
                 else:
-                    # Completion and visible output are independent: an empty
-                    # completed stream is still the latest resumable session.
-                    if stream_completed:
+                    if record_session:
                         await self._mark_last_session_ready(job, exec_session_id)
                     state.result_text = text
                     state.status = "succeeded" if ok else "failed"
@@ -2958,7 +2956,7 @@ class CronSchedulerService:
         timeout_seconds: float,
         state: CronRunState,
     ) -> tuple[str, bool, bool]:
-        """Return ``(text, ok, completed)``; completion does not require text."""
+        """Return the result text, success flag, and whether to record the session."""
         stream_gen = self._agent_client.send_request_stream(envelope)
         interrupted = False
         paused = False
@@ -3036,9 +3034,7 @@ class CronSchedulerService:
                     rid,
                     sid,
                 )
-                # 与函数约定一致：返回 (text, ok, completed)。少一个值会被上层
-                # unpack 成 ValueError，status 被改成 failed，Redis 纸条写不上，
-                # 再点「立即执行」就会新开会话，而不是复用等待确认的那个。
+                # The caller records the session as part of parking the run.
                 return "", True, False
             if interrupted:
                 logger.warning(
@@ -3046,7 +3042,8 @@ class CronSchedulerService:
                     "request_id=%s",
                     getattr(envelope, "request_id", ""),
                 )
-                return CRON_INTERRUPT_RESULT_TEXT, False, False
+                # The interaction confirms that the execution session was reached.
+                return CRON_INTERRUPT_RESULT_TEXT, False, True
             if error_text:
                 return error_text, False, False
             if not saw_complete:
