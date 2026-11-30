@@ -37,13 +37,12 @@ def migrate_legacy_cron_files(destination: Path) -> None:
             data = json.loads(content)
             if not isinstance(data, dict) or not isinstance(data.get(key), list):
                 raise ValueError(f"Invalid legacy cron data in {source}")
-            fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
-            temporary = Path(name)
-            try:
-                with os.fdopen(fd, "wb") as stream:
+            # Stage beside the target so publishing stays on the same filesystem.
+            with tempfile.TemporaryDirectory(dir=target.parent) as staging_dir:
+                staged = Path(staging_dir) / target.name
+                staged.touch(mode=0o600)
+                with staged.open("wb") as stream:
                     stream.write(content)
                     stream.flush()
                     os.fsync(stream.fileno())
-                os.replace(temporary, target)
-            finally:
-                temporary.unlink(missing_ok=True)
+                staged.replace(target)

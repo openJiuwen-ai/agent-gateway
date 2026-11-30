@@ -36,3 +36,24 @@ def test_invalid_legacy_data_does_not_bypass_startup(tmp_path, monkeypatch):
         file_migration.migrate_legacy_cron_files(new)
 
     assert not new.exists()
+
+
+def test_failed_sync_cleans_staging_and_allows_retry(tmp_path, monkeypatch):
+    old = tmp_path / "legacy.json"
+    new = tmp_path / "gateway" / "cron_jobs.json"
+    payload = b'{"jobs":[{"id":"existing"}]}'
+    old.write_bytes(payload)
+    monkeypatch.setattr(file_migration, "get_legacy_cron_jobs_path", lambda: old)
+
+    def fail_sync(_fd):
+        raise OSError("sync failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_migration.os, "fsync", fail_sync)
+        with pytest.raises(OSError, match="sync failed"):
+            file_migration.migrate_legacy_cron_files(new)
+
+    assert not new.exists()
+    assert not any(path.is_dir() for path in new.parent.iterdir())
+    file_migration.migrate_legacy_cron_files(new)
+    assert new.read_bytes() == payload
