@@ -83,6 +83,34 @@ class TeamQuotaPolicyUpsertRequest(BaseModel):
     enabled: bool = True
 
 
+class TeamSwarmflowConfigPayload(BaseModel):
+    """swarmflow 策略载荷（JSON 列），键白名单与取值边界与 jiuwenswarm 侧归一化对齐。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    allowed: bool = True
+    default_enabled: bool = False
+    max_workflows: int = Field(default=16, ge=1, le=10_000)
+    agents_per_run: int | None = Field(default=None, ge=1, le=10_000)
+    max_agents_total: int | None = Field(default=None, ge=1, le=100_000)
+    swarmflow_budget: int | None = Field(default=None, ge=1, le=10_000_000)
+
+
+class TeamSwarmflowPolicyUpsertRequest(BaseModel):
+    """团队 swarmflow 策略投影。``match_expr`` 为空表示集群默认。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    policy_id: str = Field(min_length=1, max_length=64)
+    policy_name: str = Field(default="team-swarmflow", min_length=1, max_length=128)
+    policy_desc: str | None = Field(default=None, max_length=512)
+    match_expr: Any = None
+    priority: int = Field(default=0, ge=INT32_MIN, le=INT32_MAX)
+    swarmflow: TeamSwarmflowConfigPayload | None = None
+    source: str = Field(default="manual", max_length=32)
+    enabled: bool = True
+
+
 class UsageListQuery(BaseModel):
     """本集群用量缓存查询（只读，不访问 Agent）。"""
 

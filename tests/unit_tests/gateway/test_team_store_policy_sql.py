@@ -58,3 +58,22 @@ def test_released_hold_does_not_occupy(occupies) -> None:
     assert occupies({"status": "reserved", "expires_at": None}, now) is True
     assert occupies({"status": "committed", "expires_at": None}, now) is True
     assert occupies({"status": "reserved", "expires_at": now - 1}, now) is False
+
+
+def test_upsert_swarmflow_policy_sql_uses_postgres_conflict(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(actor, "team_store_db_type", lambda: "postgres")
+    sql = actor.upsert_swarmflow_policy_sql()
+    assert "INSERT INTO team_swarmflow_policy" in sql
+    assert "ON CONFLICT (policy_id) DO UPDATE" in sql
+    assert "swarmflow=EXCLUDED.swarmflow" in sql
+    assert "CAST(:swarmflow AS json)" in sql
+    assert "ON DUPLICATE KEY" not in sql
+
+
+def test_upsert_swarmflow_policy_sql_keeps_mysql_upsert(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(actor, "team_store_db_type", lambda: "mysql")
+    sql = actor.upsert_swarmflow_policy_sql()
+    assert "INSERT INTO team_swarmflow_policy" in sql
+    assert "ON DUPLICATE KEY UPDATE" in sql
+    assert "VALUES(swarmflow)" in sql
+    assert "CAST(" not in sql
