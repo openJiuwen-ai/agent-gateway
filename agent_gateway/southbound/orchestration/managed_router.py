@@ -39,6 +39,7 @@ from agent_gateway.southbound.orchestration.agent_manager import (
     AgentPreCreateError,
     AgentRebuildPending,
     AgentRuntime,
+    AgentSandboxCleanupExhausted,
     DELETE_REASON_CREATE_NOT_RUNNING,
     DELETE_REASON_DISCONNECT,
     DELETE_REASON_EXPLICIT,
@@ -216,7 +217,13 @@ class _SandboxAttempt:
 class _SandboxLifecycle:
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     users: int = 0
+    name: str = ""
     retired_instance: str = ""
+    retired_started_at: float = 0.0
+    retired_cleanup_rounds: int = 0
+    retired_delete_attempts: int = 0
+    retired_exhausted: bool = False
+    retired_last_error: str = ""
     delete_retry_at: float | None = None
     retirement_task: asyncio.Task[None] | None = None
     attempt: _SandboxAttempt | None = None
@@ -330,6 +337,12 @@ _SANDBOX_PROBE_INTERVAL_SECONDS = 300.0
 _SANDBOX_PROBE_QUERY_TIMEOUT_SECONDS = 10.0
 _SANDBOX_PROBE_CONCURRENCY = 8
 _SANDBOX_UNAVAILABLE_STATUSES = frozenset({"failed", "deleted", "deleting"})
+
+# 旧沙箱删除的终态预算：后台清理最多 20 轮，或从退役开始超过 10 分钟；
+# 任一满足后停止删除重试，保留 retired_instance 栅栏，等待人工/启动清扫。
+_RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS = 20
+_RETIRED_SANDBOX_BUDGET_SECONDS = 600.0
+_RETIRED_SANDBOX_LOG_EVERY = 10
 
 # 同一个 attempt 的创建结果不确定时，首次 + 最多 3 次同名重放；超限后
 # 退役当前实例并转 FAILED，避免确定性 5xx 让用户永远停在 pending。
@@ -3324,7 +3337,10 @@ class ManagedRouter(SouthboundAgentClient):
     @asynccontextmanager
     async def _sandbox_lifecycle(self, name: str) -> AsyncIterator[_SandboxLifecycle]:
         # Lock by logical sandbox identity across all sessions and generations.
-        lifecycle = self._sandbox_lifecycles.setdefault(name, _SandboxLifecycle())
+        lifecycle = self._sandbox_lifecycles.get(name)
+        if lifecycle is None:
+            lifecycle = _SandboxLifecycle(name=name)
+            self._sandbox_lifecycles[name] = lifecycle
         lifecycle.users += 1
         try:
             async with lifecycle.lock:
@@ -3336,9 +3352,66 @@ class ManagedRouter(SouthboundAgentClient):
             else:
                 self._schedule_retired_sandbox_cleanup(name, lifecycle)
 
+    def _fence_retired_instance(
+        self, lifecycle: _SandboxLifecycle, instance_id: str,
+    ) -> None:
+        self._clear_retired_instance(lifecycle)
+        lifecycle.retired_instance = instance_id
+        lifecycle.retired_started_at = asyncio.get_running_loop().time()
+
+    def _clear_retired_instance(self, lifecycle: _SandboxLifecycle) -> None:
+        lifecycle.retired_instance = ""
+        lifecycle.retired_started_at = 0.0
+        lifecycle.retired_cleanup_rounds = 0
+        lifecycle.retired_delete_attempts = 0
+        lifecycle.retired_exhausted = False
+        lifecycle.retired_last_error = ""
+        lifecycle.delete_retry_at = None
+
+    def _retirement_exhausted(self, lifecycle: _SandboxLifecycle) -> bool:
+        if lifecycle.retired_exhausted:
+            return True
+        if not lifecycle.retired_instance:
+            return False
+        now = asyncio.get_running_loop().time()
+        if lifecycle.retired_started_at <= 0:
+            lifecycle.retired_started_at = now
+        return (
+            lifecycle.retired_cleanup_rounds >= _RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS
+            or now - lifecycle.retired_started_at >= _RETIRED_SANDBOX_BUDGET_SECONDS
+        )
+
+    def _mark_retired_exhausted(self, lifecycle: _SandboxLifecycle) -> None:
+        if lifecycle.retired_exhausted:
+            return
+        now = asyncio.get_running_loop().time()
+        lifecycle.retired_exhausted = True
+        lifecycle.delete_retry_at = None
+        log_agentos(
+            logger,
+            logging.ERROR,
+            "sandbox.retire.exhausted",
+            name=lifecycle.name,
+            instance=lifecycle.retired_instance,
+            attempts=lifecycle.retired_delete_attempts,
+            age_s=f"{max(0.0, now - lifecycle.retired_started_at):.0f}",
+            error=lifecycle.retired_last_error or "sandbox still exists",
+        )
+
+    def _retirement_message(self, lifecycle: _SandboxLifecycle) -> str:
+        age_s = max(0.0, asyncio.get_running_loop().time() - lifecycle.retired_started_at)
+        detail = lifecycle.retired_last_error or "sandbox still exists"
+        return (
+            "AGENT_CLEANUP_EXHAUSTED: retired sandbox cleanup exhausted "
+            f"for {lifecycle.name or 'unknown'}: instance={lifecycle.retired_instance}, "
+            f"attempts={lifecycle.retired_delete_attempts}, "
+            f"age={age_s:.0f}s, last_error={detail}"
+        )
+
     def _schedule_retired_sandbox_cleanup(self, name: str, lifecycle: _SandboxLifecycle) -> None:
         if (
-            self._closed or not lifecycle.retired_instance or lifecycle.delete_retry_at is None
+            self._closed or lifecycle.retired_exhausted
+            or not lifecycle.retired_instance or lifecycle.delete_retry_at is None
             or (lifecycle.retirement_task is not None and not lifecycle.retirement_task.done())
         ):
             return
@@ -3358,18 +3431,38 @@ class ManagedRouter(SouthboundAgentClient):
             if self._sandbox_lifecycles.get(name) is not lifecycle:
                 return
             async with self._sandbox_lifecycle(name):
-                if not lifecycle.retired_instance or lifecycle.delete_retry_at is None:
+                if (
+                    lifecycle.retired_exhausted
+                    or not lifecycle.retired_instance
+                    or lifecycle.delete_retry_at is None
+                ):
                     return
+                lifecycle.retired_cleanup_rounds += 1
                 try:
                     async with asyncio.timeout(self._probe_settings.wait_running_timeout_seconds):
                         if await self._observe_retired_sandbox(lifecycle):
                             if lifecycle.attempt is None:
-                                lifecycle.retired_instance = ""
+                                self._clear_retired_instance(lifecycle)
                             return
                 except (AgentRebuildPending, TimeoutError):
                     pass
-                except Exception:  # noqa: BLE001 - keep the retirement for the next pass
-                    logger.exception("Retired sandbox cleanup failed: instance_id=%s", lifecycle.retired_instance)
+                except Exception as exc:  # noqa: BLE001 - keep the retirement for the next pass
+                    lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
+                    if (
+                        lifecycle.retired_cleanup_rounds == 1
+                        or lifecycle.retired_cleanup_rounds % _RETIRED_SANDBOX_LOG_EVERY == 0
+                    ):
+                        logger.exception(
+                            "Retired sandbox cleanup failed: name=%s instance_id=%s round=%s",
+                            lifecycle.name,
+                            lifecycle.retired_instance,
+                            lifecycle.retired_cleanup_rounds,
+                        )
+                if lifecycle.retired_exhausted:
+                    return
+                if self._retirement_exhausted(lifecycle):
+                    self._mark_retired_exhausted(lifecycle)
+                    return
             delay = max(delay, min(30.0, delay * 2))
 
     @asynccontextmanager
@@ -3387,13 +3480,18 @@ class ManagedRouter(SouthboundAgentClient):
                     or lifecycle.provisioned_instance == instance_id
                 ):
                     return False
-                lifecycle.retired_instance = instance_id
+                self._fence_retired_instance(lifecycle, instance_id)
                 await self._delete_retired_sandbox(lifecycle)
                 return True
 
             yield retire
 
     async def _wait_for_retired_sandbox(self, lifecycle: _SandboxLifecycle, deadline: float) -> None:
+        if lifecycle.retired_exhausted:
+            if await self._observe_retired_sandbox(lifecycle, allow_retry=False):
+                return
+            lifecycle.attempt = None
+            raise AgentSandboxCleanupExhausted(self._retirement_message(lifecycle))
         loop = asyncio.get_running_loop()
         retries = 0
         try:
@@ -3402,6 +3500,9 @@ class ManagedRouter(SouthboundAgentClient):
                     retry_at = lifecycle.delete_retry_at
                     if await self._observe_retired_sandbox(lifecycle, allow_retry=retries < 3):
                         return
+                    if lifecycle.retired_exhausted:
+                        lifecycle.attempt = None
+                        raise AgentSandboxCleanupExhausted(self._retirement_message(lifecycle))
                     if lifecycle.delete_retry_at != retry_at:
                         retries += 1
                     await asyncio.sleep(min(
@@ -3418,14 +3519,27 @@ class ManagedRouter(SouthboundAgentClient):
         try:
             await self._managed_control.query(lifecycle.retired_instance)
         except AgentNotFoundError:
-            lifecycle.delete_retry_at = None
+            # Keep retired_instance for the caller's generation check: a
+            # replacement must not publish the just-retired ID.
+            retired_instance = lifecycle.retired_instance
+            self._clear_retired_instance(lifecycle)
+            lifecycle.retired_instance = retired_instance
+            lifecycle.retired_started_at = asyncio.get_running_loop().time()
             return True
-        except AgentApiError:
+        except AgentApiError as exc:
+            lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
+            if self._retirement_exhausted(lifecycle):
+                self._mark_retired_exhausted(lifecycle)
             return False
         retry_at = lifecycle.delete_retry_at
         if allow_retry and retry_at is not None and asyncio.get_running_loop().time() >= retry_at:
             if await self._request_sandbox_delete(lifecycle):
+                if self._retirement_exhausted(lifecycle):
+                    self._mark_retired_exhausted(lifecycle)
+                    return False
                 raise AgentRebuildPending("AGENT_REBUILD_PENDING: old sandbox deletion was rejected")
+        if self._retirement_exhausted(lifecycle):
+            self._mark_retired_exhausted(lifecycle)
         return False
 
     async def _replay_or_fail_uncertain_create(
@@ -3446,8 +3560,7 @@ class ManagedRouter(SouthboundAgentClient):
                 "AGENT_REBUILD_PENDING: the create result is unknown"
             ) from exc
 
-        lifecycle.retired_instance = attempt.deterministic_id
-        lifecycle.delete_retry_at = None
+        self._fence_retired_instance(lifecycle, attempt.deterministic_id)
         lifecycle.attempt = None
         await self._request_sandbox_delete(lifecycle)
         raise AgentCreateFailed(
@@ -3481,7 +3594,7 @@ class ManagedRouter(SouthboundAgentClient):
                 # 408/5xx 的结果不确定：保留 attempt，下一次请求重放同一名称。
                 await self._replay_or_fail_uncertain_create(lifecycle, attempt, exc)
             # Retire this name so the next request starts a new generation instead of replaying a refused create.
-            lifecycle.retired_instance = attempt.deterministic_id
+            self._fence_retired_instance(lifecycle, attempt.deterministic_id)
             lifecycle.attempt = None
             await self._request_sandbox_delete(lifecycle)
             raise AgentRebuildPending("AGENT_REBUILD_PENDING: replacement creation was rejected") from exc
@@ -3541,7 +3654,7 @@ class ManagedRouter(SouthboundAgentClient):
             # ownership of the instance or justify deleting it.
             raise AgentRebuildPending("AGENT_REBUILD_PENDING: the sandbox generation did not match") from exc
         except AgentFailedError as exc:
-            lifecycle.retired_instance = sandbox.sandbox_id
+            self._fence_retired_instance(lifecycle, sandbox.sandbox_id)
             lifecycle.attempt = None
             await self._request_sandbox_delete(lifecycle)
             raise AgentRebuildPending("AGENT_REBUILD_PENDING: replacement sandbox failed to start") from exc
@@ -3554,8 +3667,7 @@ class ManagedRouter(SouthboundAgentClient):
         except AgentApiError as exc:
             # Keep the candidate so the next caller can resume polling it.
             raise AgentRebuildPending("AGENT_REBUILD_PENDING: replacement sandbox is not verified yet") from exc
-        lifecycle.retired_instance = ""
-        lifecycle.delete_retry_at = None
+        self._clear_retired_instance(lifecycle)
         lifecycle.attempt = None
         return sandbox
 
@@ -4180,12 +4292,18 @@ class ManagedRouter(SouthboundAgentClient):
         # The frontend may ACK before its background kill runs, or lose its
         # response after accepting the request. In both cases give that kill
         # time to complete before a positive observation can trigger a retry.
+        lifecycle.retired_delete_attempts += 1
         retry_delay = max(1.0, self._probe_settings.wait_running_interval_seconds)
         try:
             async with asyncio.timeout(self._probe_settings.wait_running_timeout_seconds):
                 await self._managed_control.delete(lifecycle.retired_instance)
-        except (AgentRequestNotSentError, AgentDeleteRejectedError):
+            lifecycle.retired_last_error = ""
+        except (AgentRequestNotSentError, AgentDeleteRejectedError) as exc:
+            lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
             retry_delay = max(0.01, self._probe_settings.wait_running_interval_seconds)
+            raise
+        except Exception as exc:
+            lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
             raise
         finally:
             lifecycle.delete_retry_at = asyncio.get_running_loop().time() + retry_delay
@@ -4198,7 +4316,22 @@ class ManagedRouter(SouthboundAgentClient):
                 _cleanup_step("frontend", "incomplete", "result_unconfirmed")
         except Exception as exc:
             _cleanup_step("frontend", "failed", type(exc).__name__)
-            logger.exception("Environment sandbox delete failed: instance_id=%s", lifecycle.retired_instance)
+            attempt = lifecycle.retired_delete_attempts
+            if attempt == 1 or attempt % _RETIRED_SANDBOX_LOG_EVERY == 0:
+                logger.exception(
+                    "Environment sandbox delete failed: name=%s instance=%s attempt=%s",
+                    lifecycle.name,
+                    lifecycle.retired_instance,
+                    attempt,
+                )
+            else:
+                logger.debug(
+                    "Environment sandbox delete failed: name=%s instance=%s attempt=%s: %s",
+                    lifecycle.name,
+                    lifecycle.retired_instance,
+                    attempt,
+                    exc,
+                )
             return isinstance(exc, (AgentRequestNotSentError, AgentDeleteRejectedError))
         return False
 
@@ -4212,8 +4345,7 @@ class ManagedRouter(SouthboundAgentClient):
                 lifecycle.provisioned_instance = ""
                 lifecycle.shared_sandbox = None
                 lifecycle.shared_sandbox_owner = ""
-            lifecycle.retired_instance = instance_id
-            lifecycle.delete_retry_at = None
+            self._fence_retired_instance(lifecycle, instance_id)
             lifecycle.attempt = None
         # A reconnect may cancel delayed cleanup after the runtime was popped.
         # Finish the retirement before releasing the per-name lock.

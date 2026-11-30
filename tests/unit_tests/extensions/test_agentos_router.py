@@ -23,6 +23,7 @@ from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentPreCreateError,
     AgentRebuildPending,
     AgentRuntime,
+    AgentSandboxCleanupExhausted,
     DELETE_REASON_IDLE,
     DELETE_REASON_INSTANCE_UNAVAILABLE,
 )
@@ -58,6 +59,8 @@ from agent_gateway.extensions.agentos.agentos_router.router_client import (
     USER_DIRECTORY_ENV_KEY,
     AgentOSRouterClient,
     _MAX_UNCERTAIN_CREATE_ATTEMPTS,
+    _RETIRED_SANDBOX_BUDGET_SECONDS,
+    _RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS,
     _SandboxAttempt,
     _extract_placement_ips,
     _is_agent_network_error,
@@ -5259,6 +5262,179 @@ async def test_background_retirement_retries_without_new_create(recovery_router)
         frontend.delete_sandbox.assert_awaited_with(old.info.sandbox_id)
         assert not lifecycle.retired_instance
         frontend.create_sandbox.assert_awaited_once()
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_retired_sandbox_exhausts_after_round_budget(recovery_router, caplog):
+    router, frontend, _ = recovery_router()
+    frontend.get_agent_info = AsyncMock(return_value={"status": "running"})
+    try:
+        async with router._sandbox_lifecycle(
+            sandbox_name("user", "jiuwenswarm"),
+        ) as lifecycle:
+            router._fence_retired_instance(lifecycle, "old-sbx")
+            lifecycle.retired_cleanup_rounds = _RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS
+            lifecycle.delete_retry_at = asyncio.get_running_loop().time() + 999
+            with caplog.at_level(logging.ERROR):
+                assert await router._observe_retired_sandbox(
+                    lifecycle, allow_retry=False,
+                ) is False
+            assert lifecycle.retired_exhausted
+            assert lifecycle.retired_instance == "old-sbx"
+            assert lifecycle.delete_retry_at is None
+            assert "sandbox.retire.exhausted" in caplog.text
+            router._mark_retired_exhausted(lifecycle)
+            assert caplog.text.count("sandbox.retire.exhausted") == 1
+            router._schedule_retired_sandbox_cleanup("user+jiuwenswarm", lifecycle)
+            assert lifecycle.retirement_task is None
+            router._clear_retired_instance(lifecycle)
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_background_cleanup_stops_after_round_budget(
+    recovery_router, monkeypatch,
+):
+    router, frontend, _ = recovery_router()
+    frontend.get_agent_info = AsyncMock(return_value={"status": "running"})
+    monkeypatch.setattr(
+        "agent_gateway.southbound.orchestration.managed_router"
+        "._RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS",
+        2,
+    )
+    monkeypatch.setattr(
+        "agent_gateway.southbound.orchestration.managed_router"
+        "._RETIRED_SANDBOX_BUDGET_SECONDS",
+        3600.0,
+    )
+    monkeypatch.setattr(router, "_schedule_retired_sandbox_cleanup", lambda *_: None)
+    name = sandbox_name("user", "jiuwenswarm")
+    try:
+        async with router._sandbox_lifecycle(name) as lifecycle:
+            router._fence_retired_instance(lifecycle, "old-sbx")
+            lifecycle.delete_retry_at = asyncio.get_running_loop().time()
+        await asyncio.wait_for(
+            router._retry_retired_sandbox_cleanup(name, lifecycle), timeout=10,
+        )
+        assert lifecycle.retired_exhausted
+        assert lifecycle.retired_cleanup_rounds == 2
+        assert lifecycle.retired_instance == "old-sbx"
+        assert frontend.delete_sandbox.await_count == 2
+        router._clear_retired_instance(lifecycle)
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_retired_sandbox_exhausts_after_age_budget(recovery_router):
+    router, frontend, _ = recovery_router()
+    frontend.get_agent_info = AsyncMock(return_value={"status": "running"})
+    try:
+        async with router._sandbox_lifecycle(
+            sandbox_name("user", "jiuwenswarm"),
+        ) as lifecycle:
+            router._fence_retired_instance(lifecycle, "old-sbx")
+            lifecycle.retired_started_at -= _RETIRED_SANDBOX_BUDGET_SECONDS + 1
+            lifecycle.delete_retry_at = asyncio.get_running_loop().time() + 999
+            assert await router._observe_retired_sandbox(
+                lifecycle, allow_retry=False,
+            ) is False
+            assert lifecycle.retired_exhausted
+            router._clear_retired_instance(lifecycle)
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_retirement_fails_fast(recovery_router):
+    router, frontend, _ = recovery_router()
+    frontend.get_agent_info = AsyncMock(return_value={"status": "running"})
+    try:
+        async with router._sandbox_lifecycle(
+            sandbox_name("user", "jiuwenswarm"),
+        ) as lifecycle:
+            router._fence_retired_instance(lifecycle, "old-sbx")
+            router._mark_retired_exhausted(lifecycle)
+            start = asyncio.get_running_loop().time()
+            with pytest.raises(AgentSandboxCleanupExhausted, match="AGENT_CLEANUP_EXHAUSTED"):
+                await router._wait_for_retired_sandbox(lifecycle, start + 90)
+            assert asyncio.get_running_loop().time() - start < 1
+            assert lifecycle.attempt is None
+            router._clear_retired_instance(lifecycle)
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_exhausted_retirement_recovers_after_manual_delete(recovery_router):
+    router, frontend, _ = recovery_router()
+    frontend.get_agent_info = AsyncMock(side_effect=AgentNotFoundError("gone"))
+
+    async def create():
+        return SandboxInfo("new-sbx", metadata={})
+
+    try:
+        async with router._sandbox_lifecycle(
+            sandbox_name("user", "jiuwenswarm"),
+        ) as lifecycle:
+            router._fence_retired_instance(lifecycle, "old-sbx")
+            router._mark_retired_exhausted(lifecycle)
+            sandbox = await router._provision_sandbox(
+                lifecycle,
+                _SandboxAttempt("generation-new", "old-sbx", create),
+            )
+            assert sandbox.sandbox_id == "new-sbx"
+            assert lifecycle.retired_instance == ""
+            assert not lifecycle.retired_exhausted
+            assert lifecycle.retired_delete_attempts == 0
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_new_retirement_resets_exhausted_state(recovery_router):
+    router, _, _ = recovery_router()
+    try:
+        async with router._sandbox_lifecycle(
+            sandbox_name("user", "jiuwenswarm"),
+        ) as lifecycle:
+            router._fence_retired_instance(lifecycle, "old-sbx")
+            lifecycle.retired_exhausted = True
+            lifecycle.retired_cleanup_rounds = 5
+            lifecycle.retired_delete_attempts = 7
+            lifecycle.retired_last_error = "boom"
+            router._fence_retired_instance(lifecycle, "new-sbx")
+            assert lifecycle.retired_instance == "new-sbx"
+            assert not lifecycle.retired_exhausted
+            assert lifecycle.retired_cleanup_rounds == 0
+            assert lifecycle.retired_delete_attempts == 0
+            assert lifecycle.retired_last_error == ""
+            assert lifecycle.retired_started_at > 0
+            router._clear_retired_instance(lifecycle)
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_retired_delete_failure_logs_are_sparse(recovery_router, caplog):
+    router, frontend, _ = recovery_router()
+    frontend.delete_sandbox = AsyncMock(
+        side_effect=AgentDeleteRejectedError("rejected"),
+    )
+    try:
+        async with router._sandbox_lifecycle(
+            sandbox_name("user", "jiuwenswarm"),
+        ) as lifecycle:
+            router._fence_retired_instance(lifecycle, "old-sbx")
+            with caplog.at_level(logging.ERROR):
+                for _ in range(11):
+                    await router._request_sandbox_delete(lifecycle)
+            assert lifecycle.retired_delete_attempts == 11
+            assert caplog.text.count("Environment sandbox delete failed") == 2
+            router._clear_retired_instance(lifecycle)
     finally:
         await router.shutdown()
 

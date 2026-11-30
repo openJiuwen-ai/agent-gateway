@@ -125,6 +125,12 @@ class AgentRebuildPending(ValueError):
     retry_after_seconds = 5
 
 
+class AgentSandboxCleanupExhausted(AgentRebuildPending):
+    """The retired sandbox could not be deleted within the cleanup budget."""
+
+    retry_after_seconds = 60
+
+
 class AgentCreateInterrupted(asyncio.CancelledError):
     """The router can resume creation from its retained lifecycle state."""
 
