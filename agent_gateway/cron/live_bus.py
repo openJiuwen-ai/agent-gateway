@@ -411,14 +411,22 @@ class CronLiveBus:
                 name="cron-live-redis-publisher",
             )
         assert self._redis_pub_queue is not None
+        # 与 _queue_put 一致：满时丢最旧、保最新，避免终态帧被连续丢弃。
         try:
             self._redis_pub_queue.put_nowait((sid, frame))
         except asyncio.QueueFull:
-            logger.warning(
-                "[CronLiveBus] redis publish queue full; drop frame session_id=%s event=%s",
-                sid,
-                frame.get("event"),
-            )
+            try:
+                self._redis_pub_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._redis_pub_queue.put_nowait((sid, frame))
+            except asyncio.QueueFull:
+                logger.warning(
+                    "[CronLiveBus] redis publish queue full; drop frame session_id=%s event=%s",
+                    sid,
+                    frame.get("event"),
+                )
 
     async def _redis_publish_loop(self) -> None:
         queue = self._redis_pub_queue
