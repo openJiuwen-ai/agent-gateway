@@ -4043,13 +4043,29 @@ async def test_personal_run_now_records_session_and_settles_on_interrupt(tmp_pat
     job = await _create_one_job(store, targets="web", mode="agent")
     agent = _AskingStreamClient()
     handler = FakeMessageHandler()
-    handler.finish_background_stream = AsyncMock()
+    finishing_stream = asyncio.Event()
+    release_stream = asyncio.Event()
+
+    async def finish_stream(envelope, session_id):
+        finishing_stream.set()
+        await release_stream.wait()
+
+    handler.finish_background_stream = AsyncMock(side_effect=finish_stream)
     svc = _make_scheduler(store, handler=handler, agent_client=agent)
     info = await svc.trigger_run_now_info(job.id)
     run_id = info["run_id"]
 
     await svc.on_wake(job, run_id)
-    await svc.run_tasks[run_id]
+    task = svc.run_tasks[run_id]
+    try:
+        await asyncio.wait_for(finishing_stream.wait(), timeout=2)
+        stored = await store.get_job(job.id)
+        assert stored is not None
+        assert stored.last_session_id is None
+        assert stored.updated_at == job.updated_at
+    finally:
+        release_stream.set()
+        await task
 
     state = svc.runs[run_id]
     stored = await store.get_job(job.id)

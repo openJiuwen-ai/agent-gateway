@@ -2346,6 +2346,7 @@ class CronSchedulerService:
             state.status = "running"
             state.started_at = self._now_fn()
             ok = False
+            record_session = False
             is_cancelled_ghost = False
             is_cancelled_run = False
             mode = state.exec_mode or CRON_JOB_DEFAULT_MODE
@@ -2482,6 +2483,7 @@ class CronSchedulerService:
                         timeout_seconds=timeout_seconds,
                         state=state,
                     )
+                    # Keep team writeback tied to a successful team result.
                     record_session = ok
                 else:
                     timeout_seconds = resolve_cron_job_timeout_seconds(job)
@@ -2514,7 +2516,7 @@ class CronSchedulerService:
                         job.id, exec_session_id,
                     )
                 else:
-                    if record_session:
+                    if record_session and ok:
                         await self._mark_last_session_ready(job, exec_session_id)
                     state.result_text = text
                     state.status = "succeeded" if ok else "failed"
@@ -2590,6 +2592,9 @@ class CronSchedulerService:
                         await self._message_handler.finish_background_stream(envelope, exec_session_id)
                     except Exception:
                         logger.warning("[Cron] background stream cleanup failed: run_id=%s", run_id, exc_info=True)
+                if record_session and not ok and not cancelled_lifecycle:
+                    # Pollers can see the failed session once history and stream cleanup have run.
+                    await self._mark_last_session_ready(job, exec_session_id)
                 if not is_cancelled_ghost:
                     await self._notify_web_run(
                         job, state, phase="paused" if state.status == "awaiting_approval" else "finished",
@@ -2956,7 +2961,12 @@ class CronSchedulerService:
         timeout_seconds: float,
         state: CronRunState,
     ) -> tuple[str, bool, bool]:
-        """Return the result text, success flag, and whether to record the session."""
+        """Return the result text, success flag, and whether to record the session.
+
+        Record normal stream completion (including empty output) and interaction
+        interrupts handled by failing fast. Stream errors, early EOF and timeouts
+        retain the previous session. The caller records approval pauses separately.
+        """
         stream_gen = self._agent_client.send_request_stream(envelope)
         interrupted = False
         paused = False
