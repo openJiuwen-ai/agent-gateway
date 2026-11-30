@@ -84,23 +84,32 @@ def test_filelock_3_uses_openjiuwen_native_locking(
     assert install_fs_rwlock_task_affinity_patch() is True
 
 
-def test_sqlite_setlimit_compatibility_for_legacy_python(
+def test_filelock_sqlite_compatibility_for_limited_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
+
+    from filelock import _read_write as filelock_read_write
 
     from agent_gateway.common import openjiuwen_fs_rwlock_patch
 
     class LegacyConnection:
         pass
 
+    sqlite_module = SimpleNamespace(Connection=LegacyConnection)
     monkeypatch.setattr(
-        openjiuwen_fs_rwlock_patch,
+        filelock_read_write,
         "sqlite3",
-        SimpleNamespace(Connection=LegacyConnection),
+        sqlite_module,
+    )
+    monkeypatch.setattr(
+        filelock_read_write,
+        "_ForkSafeConnection",
+        LegacyConnection,
     )
 
-    assert openjiuwen_fs_rwlock_patch._install_sqlite_setlimit_compat(LegacyConnection)
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat()
+    assert sqlite_module.SQLITE_LIMIT_LENGTH == 0
     assert LegacyConnection().setlimit(1, 2) is None
 
 

@@ -19,7 +19,6 @@ import asyncio
 import inspect
 import logging
 import re
-import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -39,23 +38,44 @@ def _filelock_version_tuple() -> tuple[int, int, int]:
     return (numbers + (0, 0, 0))[:3]
 
 
-def _install_sqlite_setlimit_compat(connection_cls: type | None = None) -> bool:
+def _install_filelock_sqlite_compat() -> bool:
     """Allow filelock 4.2 to run on Python builds without sqlite setlimit."""
-    if connection_cls is None:
+    try:
+        from filelock import _read_write as filelock_read_write
+    except ImportError:
+        _logger.debug(
+            "[fs_rwlock_patch] filelock sqlite module unavailable",
+            exc_info=True,
+        )
+        return False
+
+    sqlite_module = getattr(filelock_read_write, "sqlite3", None)
+    connection_cls = getattr(filelock_read_write, "_ForkSafeConnection", None)
+    if sqlite_module is None or connection_cls is None:
+        _logger.debug("[fs_rwlock_patch] filelock sqlite internals unavailable")
+        return False
+
+    patched = False
+    if not hasattr(sqlite_module, "SQLITE_LIMIT_LENGTH"):
         try:
-            from filelock._read_write import _ForkSafeConnection
-        except (ImportError, AttributeError):
-            _logger.debug(
-                "[fs_rwlock_patch] filelock sqlite connection unavailable",
+            # SQLite's C enum defines SQLITE_LIMIT_LENGTH as zero.
+            sqlite_module.SQLITE_LIMIT_LENGTH = 0
+        except (AttributeError, TypeError):
+            _logger.warning(
+                "[fs_rwlock_patch] cannot add sqlite length-limit constant",
                 exc_info=True,
             )
             return False
-        connection_cls = _ForkSafeConnection
+        patched = True
 
     if hasattr(connection_cls, "setlimit"):
+        if patched:
+            _logger.info(
+                "[fs_rwlock_patch] added sqlite limit compatibility for this Python build"
+            )
         return True
 
-    base_setlimit = getattr(sqlite3.Connection, "setlimit", None)
+    base_setlimit = getattr(getattr(sqlite_module, "Connection", None), "setlimit", None)
     if base_setlimit is None:
         # The progress handler in filelock still bounds schema loading when the
         # interpreter's sqlite build does not expose SQLITE_LIMIT_LENGTH.
@@ -75,7 +95,7 @@ def _install_sqlite_setlimit_compat(connection_cls: type | None = None) -> bool:
         return False
 
     _logger.info(
-        "[fs_rwlock_patch] added sqlite setlimit compatibility for this Python build"
+        "[fs_rwlock_patch] added sqlite limit compatibility for this Python build"
     )
     return True
 
@@ -218,7 +238,7 @@ def install_fs_rwlock_task_affinity_patch() -> bool:
         _installed = True
         return True
 
-    _install_sqlite_setlimit_compat()
+    _install_filelock_sqlite_compat()
 
     try:
         from openjiuwen.core.sys_operation.local._async_read_write_lock import (
