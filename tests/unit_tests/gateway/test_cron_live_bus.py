@@ -13,6 +13,7 @@ from fastapi import FastAPI
 from starlette.responses import JSONResponse
 
 from agent_gateway.cron.live_bus import CronLiveBus
+from agent_gateway.cron.live_bus import _redis_timeout_kind
 from agent_gateway.extensions.redis.redis_client import _block_pubsub_until_message
 
 
@@ -303,8 +304,21 @@ def test_pubsub_read_uses_bounded_idle_timeout() -> None:
     assert pubsub.connection.socket_timeout == 10.0
 
 
-def test_redis_bridge_idle_timeout_is_not_a_failure(capfd) -> None:
+def test_redis_timeout_kind_distinguishes_idle_and_connect() -> None:
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    assert _redis_timeout_kind(RedisTimeoutError("Timeout reading from redis")) == "idle"
+    assert _redis_timeout_kind(RedisTimeoutError("Timeout connecting to server")) == "connect"
+    assert _redis_timeout_kind(RuntimeError("boom")) is None
+    try:
+        raise TimeoutError("built-in")
+    except TimeoutError as builtin_exc:
+        assert _redis_timeout_kind(builtin_exc) is None
+
+
+def test_redis_bridge_idle_timeout_is_not_a_failure(caplog) -> None:
     """频道安静触发的读超时不是 Redis 故障，不能打警告、也不能越等越久。"""
+    from redis.exceptions import TimeoutError as RedisTimeoutError
 
     async def _run() -> None:
         bus = CronLiveBus()
@@ -316,11 +330,7 @@ def test_redis_bridge_idle_timeout_is_not_a_failure(capfd) -> None:
                 async def _gen():
                     calls["n"] += 1
                     if calls["n"] == 1:
-                        # 与 redis-py 一致：类名 TimeoutError，但不是 builtins.TimeoutError。
-                        class TimeoutError(Exception):
-                            """redis.exceptions.TimeoutError stand-in."""
-
-                        raise TimeoutError("Timeout reading from redis")
+                        raise RedisTimeoutError("Timeout reading from redis")
                     yield json.dumps(
                         {
                             "o": "other-pod",
@@ -349,6 +359,58 @@ def test_redis_bridge_idle_timeout_is_not_a_failure(capfd) -> None:
             live_bus_mod._redis_client = original
             await asyncio.sleep(0)
 
-    asyncio.run(_run())
-    _out, err = capfd.readouterr()
-    assert "redis bridge error" not in err
+    with caplog.at_level("WARNING", logger="agent_gateway.cron.live_bus"):
+        asyncio.run(_run())
+    assert not any("redis bridge error" in r.message for r in caplog.records)
+
+
+def test_redis_bridge_connect_timeout_backs_off_and_warns(caplog) -> None:
+    """连接超时不能当 idle：要退避，连续失败后仍打 warning。"""
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        sid = "__cron___connect_timeout"
+        calls = {"n": 0}
+        slept: list[float] = []
+
+        class _Client:
+            def subscribe(self, _channel: str):
+                async def _gen():
+                    calls["n"] += 1
+                    if False:  # 保持 async generator，供 async for 使用
+                        yield ""
+                    raise RedisTimeoutError("Timeout connecting to server")
+
+                return _gen()
+
+        import agent_gateway.cron.live_bus as live_bus_mod
+
+        original = live_bus_mod._redis_client
+        original_sleep = asyncio.sleep
+
+        async def _track_sleep(delay: float, result=None):
+            slept.append(float(delay))
+            if delay > 0:
+                await original_sleep(0)
+            return result
+
+        live_bus_mod._redis_client = lambda: _Client()
+        asyncio.sleep = _track_sleep  # type: ignore[assignment]
+        queue = bus.subscribe(sid, replay=False)
+        try:
+            for _ in range(80):
+                if calls["n"] >= 3 and any(x >= 0.5 for x in slept):
+                    break
+                await original_sleep(0.02)
+            assert calls["n"] >= 3
+            assert any(x >= 0.5 for x in slept)
+        finally:
+            bus.unsubscribe(sid, queue)
+            live_bus_mod._redis_client = original
+            asyncio.sleep = original_sleep
+            await original_sleep(0)
+
+    with caplog.at_level("DEBUG", logger="agent_gateway.cron.live_bus"):
+        asyncio.run(_run())
+    assert any("redis bridge error" in r.message for r in caplog.records)

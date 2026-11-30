@@ -134,6 +134,34 @@ def _decode_wire(raw: str) -> tuple[str, dict[str, Any]] | None:
     return origin, frame
 
 
+def _redis_timeout_kind(exc: BaseException) -> str | None:
+    """区分 redis 超时：``idle``=订阅读空闲，``connect``=连不上，其它返回 None。
+
+    redis.exceptions.TimeoutError 不是 builtins.TimeoutError 的子类；连接超时与
+    读超时类名相同，不能只看 ``__class__.__name__``。
+    """
+    redis_timeout_cls: type[BaseException] | tuple[()] = ()
+    try:
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+
+        redis_timeout_cls = RedisTimeoutError
+    except ImportError:
+        redis_timeout_cls = ()
+    is_redis_timeout = False
+    if redis_timeout_cls and isinstance(exc, redis_timeout_cls):
+        is_redis_timeout = True
+    elif (
+        exc.__class__.__name__ == "TimeoutError"
+        and str(getattr(exc.__class__, "__module__", "")).startswith("redis")
+    ):
+        is_redis_timeout = True
+    if not is_redis_timeout:
+        return None
+    if "connecting" in str(exc).lower():
+        return "connect"
+    return "idle"
+
+
 def _frame_fingerprint(frame: dict[str, Any]) -> str:
     """Stable dedupe key for live fanout / Redis echo.
 
@@ -537,6 +565,7 @@ class CronLiveBus:
 
         async def _listen() -> None:
             backoff = 0.5
+            connect_fail_streak = 0
             logger.info(
                 "[CronLiveBus] redis bridge started session_id=%s origin=%s",
                 sid,
@@ -567,16 +596,42 @@ class CronLiveBus:
                             self._fanout_local(sid, frame, mark_seen=True)
                         # Generator ended cleanly; retry while viewers remain.
                         backoff = 0.5
+                        connect_fail_streak = 0
                     except Exception as exc:  # noqa: BLE001
-                        # redis.exceptions.TimeoutError 不是内置 TimeoutError 的子类；
-                        # 类名都叫 TimeoutError。订阅空等触发时只记 debug，不当故障。
-                        if exc.__class__.__name__ == "TimeoutError":
+                        kind = _redis_timeout_kind(exc)
+                        if kind == "idle":
+                            # 读超时：频道安静（有界空闲探活），不当故障。
+                            connect_fail_streak = 0
                             logger.debug(
                                 "[CronLiveBus] redis bridge idle session_id=%s",
                                 sid,
                             )
+                            await asyncio.sleep(0)
                             backoff = 0.5
                             continue
+                        if kind == "connect":
+                            # 连接超时与读空闲同名，必须退避，避免空转砸 Redis。
+                            connect_fail_streak += 1
+                            if connect_fail_streak < 3:
+                                logger.debug(
+                                    "[CronLiveBus] redis bridge connect timeout "
+                                    "session_id=%s streak=%s; retry in %.1fs",
+                                    sid,
+                                    connect_fail_streak,
+                                    backoff,
+                                )
+                            else:
+                                logger.warning(
+                                    "[CronLiveBus] redis bridge error session_id=%s; "
+                                    "retry in %.1fs",
+                                    sid,
+                                    backoff,
+                                    exc_info=True,
+                                )
+                            await asyncio.sleep(backoff)
+                            backoff = min(backoff * 2.0, 8.0)
+                            continue
+                        connect_fail_streak = 0
                         logger.warning(
                             "[CronLiveBus] redis bridge error session_id=%s; retry in %.1fs",
                             sid,
