@@ -209,6 +209,7 @@ class CronLiveBus:
         replay_size: int = 1024,
         replay_ttl_seconds: float = 120.0,
         queue_size: int = 4096,
+        redis_pub_queue_size: int = 4096,
     ) -> None:
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._replay: dict[str, deque[dict[str, Any]]] = {}
@@ -227,6 +228,13 @@ class CronLiveBus:
         self._queue_seen: dict[asyncio.Queue[dict[str, Any]], deque[str]] = {}
         # Track fingerprints for a full replay window (plus headroom for in-flight).
         self._seen_size = max(256, self._replay_size * 2)
+        # 串行写 Redis：禁止每帧 create_task 打爆连接池（MaxConnectionsError）。
+        self._redis_pub_queue_size = max(1, int(redis_pub_queue_size))
+        # 队列元素：(sid, frame) 写帧；(sid, None) 清理回放；裸 None 停 worker。
+        self._redis_pub_queue: asyncio.Queue[
+            tuple[str, dict[str, Any] | None] | None
+        ] | None = None
+        self._redis_pub_worker: asyncio.Task[None] | None = None
 
     def publish(self, session_id: str, frame: dict[str, Any]) -> None:
         sid = str(session_id or "").strip()
@@ -243,7 +251,7 @@ class CronLiveBus:
         else:
             # Nobody watching yet (typical run-now race): TTL the buffer.
             self._replay_deadline[sid] = time.monotonic() + self._replay_ttl_seconds
-        self._schedule(self._redis_publish(sid, frame))
+        self._enqueue_redis_publish(sid, frame)
 
     def subscribe(
         self,
@@ -310,7 +318,8 @@ class CronLiveBus:
         self._replay.pop(sid, None)
         self._replay_deadline.pop(sid, None)
         self._seen.pop(sid, None)
-        self._schedule(self._redis_clear(sid))
+        # 与 publish 共用串行通道，保证积压帧写完后再删，避免删后被旧帧写回。
+        self._enqueue_redis_publish(sid, None)
 
     def _fanout_local(self, sid: str, frame: dict[str, Any], *, mark_seen: bool) -> None:
         # Dedup once per frame, then deliver to every local subscriber.
@@ -391,12 +400,77 @@ class CronLiveBus:
             return
         loop.create_task(coro)
 
+    def _enqueue_redis_publish(
+        self, sid: str, frame: dict[str, Any] | None
+    ) -> None:
+        """把写帧或清理标记交给后台串行 worker，避免并发借光 Redis 连接池。
+
+        ``frame is None`` 表示对该 ``sid`` 执行 Redis 回放清理，须排在此前
+        已入队写操作之后，与 ``publish`` 保持 FIFO。
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._redis_pub_queue is None:
+            self._redis_pub_queue = asyncio.Queue(maxsize=self._redis_pub_queue_size)
+        worker = self._redis_pub_worker
+        if worker is None or worker.done():
+            self._redis_pub_worker = asyncio.create_task(
+                self._redis_publish_loop(),
+                name="cron-live-redis-publisher",
+            )
+        assert self._redis_pub_queue is not None
+        # 与 _queue_put 一致：满时丢最旧、保最新，避免终态/清理被连续丢弃。
+        try:
+            self._redis_pub_queue.put_nowait((sid, frame))
+        except asyncio.QueueFull:
+            try:
+                self._redis_pub_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                self._redis_pub_queue.put_nowait((sid, frame))
+            except asyncio.QueueFull:
+                logger.warning(
+                    "[CronLiveBus] redis publish queue full; drop %s session_id=%s event=%s",
+                    "clear" if frame is None else "frame",
+                    sid,
+                    None if frame is None else frame.get("event"),
+                )
+
+    async def _redis_publish_loop(self) -> None:
+        queue = self._redis_pub_queue
+        if queue is None:
+            return
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            sid, frame = item
+            if frame is None:
+                await self._redis_clear(sid)
+            else:
+                await self._redis_publish(sid, frame)
+
     async def _redis_publish(self, sid: str, frame: dict[str, Any]) -> None:
         client = _redis_client()
         if client is None:
             return
         wire = _encode_wire(origin=self._origin, frame=frame)
         try:
+            push = getattr(client, "push_trim_expire_publish", None)
+            if callable(push):
+                await push(
+                    list_key=_replay_key_rel(sid),
+                    list_value=wire,
+                    list_maxlen=self._replay_size,
+                    ttl_seconds=max(1, int(self._replay_ttl_seconds)),
+                    channel=_channel_rel(sid),
+                    message=wire,
+                )
+                return
+            # 旧客户端无 pipeline 方法时回退四次独立调用（仍由本 loop 串行）。
             replay_key = _replay_key_rel(sid)
             await client.rpush(replay_key, wire)
             await client.ltrim(replay_key, -self._replay_size, -1)

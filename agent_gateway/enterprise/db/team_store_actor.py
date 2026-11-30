@@ -118,6 +118,40 @@ def upsert_policy_sql() -> str:
     )
 
 
+def upsert_swarmflow_policy_sql() -> str:
+    """Insert or replace one ``team_swarmflow_policy`` row (mirror of ``upsert_policy_sql``)."""
+    columns = (
+        "policy_id, policy_name, policy_desc, match_expr, priority, "
+        "swarmflow, enabled, source, data, "
+        "created_at, created_by, updated_at, updated_by"
+    )
+    values = (
+        ":policy_id, :policy_name, :policy_desc, "
+        f"{json_value_expr('match_expr')}, :priority, "
+        f"{json_value_expr('swarmflow')}, :enabled, :source, "
+        f"{json_value_expr('data')}, "
+        ":created_at, :created_by, :updated_at, :updated_by"
+    )
+    insert = f"INSERT INTO team_swarmflow_policy ({columns}) VALUES ({values}) "
+    if team_store_db_type() == "postgres":
+        return insert + (
+            "ON CONFLICT (policy_id) DO UPDATE SET "
+            "policy_name=EXCLUDED.policy_name, policy_desc=EXCLUDED.policy_desc, "
+            "match_expr=EXCLUDED.match_expr, priority=EXCLUDED.priority, "
+            "swarmflow=EXCLUDED.swarmflow, enabled=EXCLUDED.enabled, "
+            "source=EXCLUDED.source, data=EXCLUDED.data, "
+            "updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by"
+        )
+    return insert + (
+        "ON DUPLICATE KEY UPDATE "
+        "policy_name=VALUES(policy_name), policy_desc=VALUES(policy_desc), "
+        "match_expr=VALUES(match_expr), priority=VALUES(priority), "
+        "swarmflow=VALUES(swarmflow), enabled=VALUES(enabled), "
+        "source=VALUES(source), data=VALUES(data), "
+        "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)"
+    )
+
+
 def use_shared_team_store() -> bool:
     """企业版团队表是否跟 Gateway 主库走同一份库。
 
@@ -250,6 +284,9 @@ class TeamStoreActor:
             TEAM_QUOTA_TABLES,
             ensure_team_quota_org_column,
         )
+        from agent_gateway.config.enterprise.tables.team_swarmflow_models import (
+            TEAM_SWARMFLOW_TABLES,
+        )
         from agent_gateway.enterprise.db.settings import get_settings
 
         cfg = get_settings()
@@ -280,7 +317,7 @@ class TeamStoreActor:
             )
         await handler.init_database()
         await handler.connect()
-        for table_def in (*TEAM_CONTROL_TABLES, *TEAM_QUOTA_TABLES):
+        for table_def in (*TEAM_CONTROL_TABLES, *TEAM_QUOTA_TABLES, *TEAM_SWARMFLOW_TABLES):
             await handler.init_table(table_def)
         await ensure_team_quota_org_column(handler.get_engine())
         self._handler = handler

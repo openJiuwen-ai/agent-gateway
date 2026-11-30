@@ -216,6 +216,71 @@ def test_redis_replay_still_delivers_frames_seen_by_previous_queue(monkeypatch) 
     asyncio.run(_run())
 
 
+def test_redis_publish_is_serialized_under_burst(monkeypatch) -> None:
+    """密集 publish 不得并发借多个 Redis 连接（否则 pool=10 会 MaxConnectionsError）。"""
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        in_flight = 0
+        max_in_flight = 0
+        calls = 0
+
+        class _FakeRedis:
+            async def push_trim_expire_publish(self, **_kwargs):
+                nonlocal in_flight, max_in_flight, calls
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                calls += 1
+                await asyncio.sleep(0.01)
+                in_flight -= 1
+
+        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: _FakeRedis())
+        sid = "__cron___burst_serialize"
+        for i in range(20):
+            bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
+
+        for _ in range(100):
+            q = bus._redis_pub_queue
+            if q is not None and q.empty() and calls >= 20:
+                break
+            await asyncio.sleep(0.02)
+        assert calls == 20
+        assert max_in_flight == 1
+
+    asyncio.run(_run())
+
+
+def test_redis_clear_waits_behind_queued_publishes(monkeypatch) -> None:
+    """clear_session 必须排在已入队写帧之后，避免删键后被积压帧写回。"""
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        order: list[str] = []
+
+        class _FakeRedis:
+            async def push_trim_expire_publish(self, **_kwargs):
+                order.append("publish")
+                await asyncio.sleep(0.01)
+
+            async def delete(self, _key):
+                order.append("delete")
+
+        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: _FakeRedis())
+        sid = "__cron___clear_after_publish"
+        for i in range(3):
+            bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
+        bus.clear_session(sid)
+
+        for _ in range(100):
+            q = bus._redis_pub_queue
+            if q is not None and q.empty() and order == ["publish", "publish", "publish", "delete"]:
+                break
+            await asyncio.sleep(0.02)
+        assert order == ["publish", "publish", "publish", "delete"]
+
+    asyncio.run(_run())
+
+
 def test_pubsub_read_blocks_until_a_message() -> None:
     class _Conn:
         socket_timeout = 10.0
@@ -281,4 +346,3 @@ def test_redis_bridge_idle_timeout_is_not_a_failure(capfd) -> None:
     asyncio.run(_run())
     _out, err = capfd.readouterr()
     assert "redis bridge error" not in err
-

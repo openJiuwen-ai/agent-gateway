@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from ..core.quota import (
     TeamQuotaPolicyService,
+    TeamSwarmflowPolicyService,
     WorkspaceQuotaPolicyService,
     WorkspaceQuotaUsageService,
 )
@@ -17,6 +18,7 @@ from ..schemas.quota_schemas import (
     PolicyUpsertRequest,
     TeamQuotaPolicyUpsertRequest,
     TeamQuotaUserStopRequest,
+    TeamSwarmflowPolicyUpsertRequest,
 )
 from ..schemas.sync_schemas import make_sync_body
 from .deps import (
@@ -164,3 +166,35 @@ async def list_team_quota_usage():
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return ResponseModel(code=200, message="success", data=data)
+
+
+TeamSwarmflowSyncBody = make_sync_body(
+    "TeamSwarmflowSyncBody", TeamSwarmflowPolicyUpsertRequest
+)
+
+
+@quota_router.put("/team-swarmflow/policies", response_model=ResponseModel)
+async def upsert_team_swarmflow_policy(
+    sync: Annotated[SyncContext, Depends(verify_sync(TeamSwarmflowSyncBody))],
+):
+    """团队 swarmflow 策略投影。管理面推送；解析由 AgentServer 进程内完成。"""
+    try:
+        req = TeamSwarmflowPolicyUpsertRequest.model_validate(sync.business)
+        row = await TeamSwarmflowPolicyService().upsert(req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, row))
+
+
+@quota_router.delete(
+    "/team-swarmflow/policies/{policy_id}", response_model=ResponseModel
+)
+async def delete_team_swarmflow_policy(
+    policy_id: str,
+    sync: VerifySyncEnvelopeOnly,
+):
+    try:
+        await TeamSwarmflowPolicyService().delete(policy_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, None))

@@ -100,7 +100,9 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
                 timeout_seconds=_request_timeout(),
                 drop_params=("session_id",),
                 preserve_error_payload=True,
-                on_done=_sync_after_management if method in _SYNC_METHODS else None,
+                on_done=(
+                    _management_on_done(method, params) if method in _SYNC_METHODS else None
+                ),
                 transform_payload=_refresh_management_payload if method in _SYNC_METHODS else None,
             )
 
@@ -147,6 +149,131 @@ async def _sync_after_management(ok: bool, payload: dict[str, Any]) -> None:
 
     del ok, payload
     await _sync_gateway_members()
+
+
+def _management_on_done(
+    method: ReqMethod,
+    params: Mapping[str, Any],
+) -> Callable[[bool, dict[str, Any]], Awaitable[None]]:
+    """Reconcile first, then record the transitions this request really caused.
+
+    The AgentServer answers Gateway-domain disable and uninstall without calling
+    this host's manager, so only the request layer knows a user action took
+    effect. Capture the state before forwarding: sync still engineers every
+    other change (startup convergence, version switches, bundle members), and
+    those must not turn into disable or uninstall records.
+    """
+
+    package_id = params.get("package_id")
+    if not isinstance(package_id, str) or not package_id:
+        return _sync_after_management
+    if method == ReqMethod.EXTENSIONS_V2_SET_ENABLED and params.get("enable") is False:
+        action: str | None = "disable"
+    elif method == ReqMethod.EXTENSIONS_V2_UNINSTALL:
+        action = "uninstall"
+    else:
+        return _sync_after_management
+    before = _gateway_package_state(package_id)
+
+    async def followup(ok: bool, payload: dict[str, Any]) -> None:
+        await _sync_after_management(ok, payload)
+        if not ok:
+            return
+        after = _gateway_package_state(package_id)
+        changed = _left_running(before, after) if action == "disable" else _copy_removed(before, after)
+        if changed:
+            await _record_recovery_change(action, package_id)
+
+    return followup
+
+
+_PackageState = tuple[str | None, str | None, frozenset[str]]
+
+
+def _gateway_package_state(package_id: str) -> _PackageState:
+    """Return the loaded version, the standard-copy version and installed versions.
+
+    The middle element is the version this host loaded from the standard
+    ``install_dir/<package_id>/<version>`` directory. Only that copy is
+    uninstalled through the manager, which records the change itself; every
+    other removed copy is deleted file-only.
+    """
+
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    if runtime is None or not runtime.config.enabled:
+        return None, None, frozenset()
+    loaded: str | None = None
+    managed: str | None = None
+    try:
+        standard_root = Path(runtime.config.install_dir) / package_id
+        for record in runtime.packages.active_records():
+            if record.package_id != package_id:
+                continue
+            version = str(record.version)
+            if loaded is None:
+                loaded = version
+            root = getattr(record, "root", None)
+            if root is not None and Path(root).resolve() == (standard_root / version).resolve():
+                managed = version
+    except Exception:  # noqa: BLE001 - an unreadable snapshot records nothing
+        logger.warning("[GatewayExtensions] could not read the loaded %s state", package_id, exc_info=True)
+    versions: set[str] = set()
+    try:
+        for entry in (Path(runtime.config.install_dir) / package_id).iterdir():
+            if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
+                versions.add(entry.name)
+    except OSError:
+        logger.warning("[GatewayExtensions] could not read the installed %s versions", package_id, exc_info=True)
+    return loaded, managed, frozenset(versions)
+
+
+def _left_running(before: _PackageState, after: _PackageState) -> bool:
+    """Whether a disable request stopped a package that was running before it."""
+
+    return before[0] is not None and after[0] is None
+
+
+def _copy_removed(before: _PackageState, after: _PackageState) -> bool:
+    """Whether an uninstall request deleted a copy the manager did not record.
+
+    ``manager.uninstall`` records the copy it unloads, but only when that copy
+    is the one loaded from the standard directory. A stopped version, another
+    version of a multi-version install, a bundle member and a copy shadowed by
+    another loaded root are all removed file-only, so this layer must record
+    them. Recording the standard copy again would duplicate the manager record.
+    """
+
+    removed = before[2] - after[2]
+    if not removed:
+        return False
+    managed = {before[1]} if before[1] in removed else set()
+    return bool(removed - managed)
+
+
+async def _record_recovery_change(action: str, package_id: str) -> None:
+    """Append one recovery record without failing the management response."""
+
+    from agent_gateway.common.system_plugin_recovery import SystemPluginRecovery
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    if runtime is None or not runtime.config.enabled:
+        return
+    data_dir = getattr(runtime.config, "recovery_data_dir", None)
+    try:
+        recovery = SystemPluginRecovery(
+            Path(runtime.config.install_dir),
+            Path(data_dir) if data_dir else None,
+        )
+        await asyncio.to_thread(recovery.record, action, (package_id,))
+    except Exception:  # noqa: BLE001 - recovery history must not break management
+        logger.warning(
+            "[GatewayExtensions] could not record recovery history for %s",
+            package_id,
+            exc_info=True,
+        )
 
 
 async def _forward_query_with_local_state(

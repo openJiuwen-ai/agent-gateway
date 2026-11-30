@@ -405,3 +405,200 @@ def test_query_strips_legacy_cross_domain_rows_from_agentserver_state() -> None:
     active_ids = [row["package_id"] for row in merged["active"]]
     assert active_ids.count("workswarm.theme") == 1
     assert "workswarm.theme" in merged["package_ids"]
+
+
+def _install_handlers(monkeypatch, states, *, ok: bool = True):
+    """Register handlers with a fake proxy that answers and syncs immediately."""
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_record(action: str, package_id: str) -> None:
+        calls.append((action, package_id))
+
+    async def fake_sync() -> None:
+        return None
+
+    async def fake_proxy(**kwargs):
+        on_done = kwargs.get("on_done")
+        if on_done is not None:
+            await on_done(ok, {})
+        return True
+
+    monkeypatch.setattr(handlers, "_record_recovery_change", fake_record)
+    monkeypatch.setattr(handlers, "_sync_gateway_members", fake_sync)
+    monkeypatch.setattr(handlers, "proxy_unary_request", fake_proxy)
+    monkeypatch.setattr(handlers, "_gateway_package_state", lambda package_id: next(states))
+    channel = _FakeChannel()
+    handlers.register_extension_package_handlers(channel, lambda: object())
+    return channel, calls
+
+
+@pytest.mark.asyncio
+async def test_gateway_disable_records_after_the_package_stops_running(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([
+        ("1.0.0", "1.0.0", frozenset({"1.0.0"})),
+        (None, None, frozenset({"1.0.0"})),
+    ])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_SET_ENABLED.value](
+        None, "req-1", {"package_id": "workswarm.theme", "enable": False}, None, None,
+    )
+
+    assert calls == [("disable", "workswarm.theme")]
+
+
+@pytest.mark.asyncio
+async def test_gateway_uninstall_records_a_copy_that_was_already_disabled(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([(None, None, frozenset({"1.0.4"})), (None, None, frozenset())])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_UNINSTALL.value](
+        None, "req-2", {"package_id": "webui.login-demo"}, None, None,
+    )
+
+    assert calls == [("uninstall", "webui.login-demo")]
+
+
+@pytest.mark.asyncio
+async def test_gateway_uninstall_records_a_removed_version_when_another_stays(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([
+        (None, None, frozenset({"1.0.0", "2.0.0"})),
+        (None, None, frozenset({"2.0.0"})),
+    ])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_UNINSTALL.value](
+        None, "req-6", {"package_id": "demo.gw"}, None, None,
+    )
+
+    assert calls == [("uninstall", "demo.gw")]
+
+
+@pytest.mark.asyncio
+async def test_gateway_uninstall_records_a_copy_loaded_from_a_member_root(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([
+        ("1.0.0", None, frozenset({"1.0.0"})),
+        (None, None, frozenset()),
+    ])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_UNINSTALL.value](
+        None, "req-7", {"package_id": "demo.gw"}, None, None,
+    )
+
+    assert calls == [("uninstall", "demo.gw")]
+
+
+@pytest.mark.asyncio
+async def test_gateway_uninstall_of_a_loaded_standard_copy_is_left_to_the_manager(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([
+        ("1.0.0", "1.0.0", frozenset({"1.0.0"})),
+        (None, None, frozenset()),
+    ])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_UNINSTALL.value](
+        None, "req-8", {"package_id": "demo.gw"}, None, None,
+    )
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method_name", "params", "before", "after"),
+    [
+        (
+            "EXTENSIONS_V2_SET_ENABLED",
+            {"package_id": "demo.gw", "enable": False},
+            ("1.0.0", "1.0.0", frozenset({"1.0.0", "2.0.0"})),
+            ("2.0.0", "2.0.0", frozenset({"1.0.0", "2.0.0"})),
+        ),
+        (
+            "EXTENSIONS_V2_SET_ENABLED",
+            {"package_id": "demo.gw", "enable": False},
+            (None, None, frozenset()),
+            (None, None, frozenset()),
+        ),
+    ],
+    ids=["version-switch", "already-disabled"],
+)
+async def test_gateway_sync_without_a_user_transition_adds_no_record(
+    monkeypatch, method_name: str, params: dict, before: tuple, after: tuple,
+) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([before, after])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[getattr(ReqMethod, method_name).value](
+        None, "req-3", dict(params), None, None,
+    )
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_gateway_disable_record_waits_for_a_successful_response(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([
+        ("1.0.0", "1.0.0", frozenset({"1.0.0"})),
+        (None, None, frozenset({"1.0.0"})),
+    ])
+    channel, calls = _install_handlers(monkeypatch, states, ok=False)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_SET_ENABLED.value](
+        None, "req-4", {"package_id": "workswarm.theme", "enable": False}, None, None,
+    )
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_gateway_enable_keeps_the_existing_sync_only_path(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    channel, calls = _install_handlers(monkeypatch, iter(()))
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_SET_ENABLED.value](
+        None, "req-5", {"package_id": "workswarm.theme", "enable": True}, None, None,
+    )
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_recovery_record_lands_in_the_shared_ledger(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from agent_gateway.common.system_plugin_recovery import SystemPluginRecovery
+    from agent_gateway.extensions_v2 import assembly
+
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(
+            enabled=True,
+            install_dir=tmp_path / "extension_pkgs",
+            recovery_data_dir=tmp_path / "extension",
+        ),
+    )
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+
+    await handlers._record_recovery_change("disable", "demo.gw")
+
+    records = SystemPluginRecovery(
+        tmp_path / "extension_pkgs", tmp_path / "extension",
+    ).records()
+    assert records[0]["action"] == "disable"
+    assert records[0]["package_ids"] == ["demo.gw"]

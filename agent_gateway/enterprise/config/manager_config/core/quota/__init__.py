@@ -2,11 +2,13 @@
 """配额业务包（workspace-quota 等）。"""
 
 from .team_quota import TeamQuotaPolicyService
+from .team_swarmflow import TeamSwarmflowPolicyService
 from .workspace_quota_policy import WorkspaceQuotaPolicyService
 from .workspace_quota_usage import WorkspaceQuotaUsageService
 
 __all__ = (
     "TeamQuotaPolicyService",
+    "TeamSwarmflowPolicyService",
     "WorkspaceQuotaPolicyService",
     "WorkspaceQuotaUsageService",
 )
