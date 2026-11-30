@@ -493,7 +493,16 @@ class CronLiveBus:
                             self._fanout_local(sid, frame, mark_seen=True)
                         # Generator ended cleanly; retry while viewers remain.
                         backoff = 0.5
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        # redis.exceptions.TimeoutError 不是内置 TimeoutError 的子类；
+                        # 类名都叫 TimeoutError。订阅空等触发时只记 debug，不当故障。
+                        if exc.__class__.__name__ == "TimeoutError":
+                            logger.debug(
+                                "[CronLiveBus] redis bridge idle session_id=%s",
+                                sid,
+                            )
+                            backoff = 0.5
+                            continue
                         logger.warning(
                             "[CronLiveBus] redis bridge error session_id=%s; retry in %.1fs",
                             sid,

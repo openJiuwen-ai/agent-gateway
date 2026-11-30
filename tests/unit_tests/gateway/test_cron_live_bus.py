@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,7 @@ from fastapi import FastAPI
 from starlette.responses import JSONResponse
 
 from agent_gateway.cron.live_bus import CronLiveBus
+from agent_gateway.extensions.redis.redis_client import _block_pubsub_until_message
 
 
 def test_late_subscriber_replays_cron_final() -> None:
@@ -212,3 +214,71 @@ def test_redis_replay_still_delivers_frames_seen_by_previous_queue(monkeypatch) 
         bus.unsubscribe(sid, second)
 
     asyncio.run(_run())
+
+
+def test_pubsub_read_blocks_until_a_message() -> None:
+    class _Conn:
+        socket_timeout = 10.0
+
+    class _Pubsub:
+        connection = _Conn()
+
+    pubsub = _Pubsub()
+    restore = _block_pubsub_until_message(pubsub)
+    assert pubsub.connection.socket_timeout is None
+    assert restore is not None
+    restore()
+    assert pubsub.connection.socket_timeout == 10.0
+    assert _block_pubsub_until_message(object()) is None
+
+
+def test_redis_bridge_idle_timeout_is_not_a_failure(capfd) -> None:
+    """频道安静触发的读超时不是 Redis 故障，不能打警告、也不能越等越久。"""
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        sid = "__cron___idle_timeout"
+        calls = {"n": 0}
+
+        class _Client:
+            def subscribe(self, _channel: str):
+                async def _gen():
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        # 与 redis-py 一致：类名 TimeoutError，但不是 builtins.TimeoutError。
+                        class TimeoutError(Exception):
+                            """redis.exceptions.TimeoutError stand-in."""
+
+                        raise TimeoutError("Timeout reading from redis")
+                    yield json.dumps(
+                        {
+                            "o": "other-pod",
+                            "f": {
+                                "event": "chat.delta",
+                                "payload": {"content": "还在", "live_seq": 1},
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    await asyncio.Event().wait()
+
+                return _gen()
+
+        import agent_gateway.cron.live_bus as live_bus_mod
+
+        original = live_bus_mod._redis_client
+        live_bus_mod._redis_client = lambda: _Client()
+        queue = bus.subscribe(sid, replay=False)
+        try:
+            frame = await asyncio.wait_for(queue.get(), timeout=1)
+            assert frame["payload"]["content"] == "还在"
+            assert calls["n"] >= 2
+        finally:
+            bus.unsubscribe(sid, queue)
+            live_bus_mod._redis_client = original
+            await asyncio.sleep(0)
+
+    asyncio.run(_run())
+    _out, err = capfd.readouterr()
+    assert "redis bridge error" not in err
+
