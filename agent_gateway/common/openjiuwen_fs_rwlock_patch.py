@@ -16,18 +16,28 @@ reader/writer coordination. It reads no private filelock implementation state.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import inspect
 import logging
+import re
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
-from typing import Any, Awaitable, Callable, Literal
+from typing import Any, Literal
 from weakref import WeakKeyDictionary
 
 from filelock import Timeout as FileLockTimeout
+from filelock import __version__ as filelock_version
 
 _logger = logging.getLogger(__name__)
 _installed = False
 _originals: dict[str, Any] = {}
+
+
+def _supported_filelock_version() -> bool:
+    """Whether the installed filelock provides the fixed task-affinity API."""
+    release = filelock_version.split("+", 1)[0]
+    numbers = tuple(int(part) for part in re.findall(r"\d+", release)[:3])
+    version = (numbers + (0, 0, 0))[:3]
+    return (4, 2, 1) <= version < (5, 0, 0)
 
 
 class _TaskAffineLockState:
@@ -55,7 +65,7 @@ class _TaskAffineLockState:
             raise self.timeout()
         try:
             await asyncio.wait_for(self.condition.wait_for(predicate), timeout=remaining)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             raise self.timeout() from None
         self.ensure_open()
 
@@ -65,10 +75,6 @@ class _TaskAffineLockState:
             try:
                 await acquire(timeout=0, blocking=False)
                 return
-            except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await self.file_lock.release()
-                raise
             except FileLockTimeout:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
@@ -155,6 +161,13 @@ def install_fs_rwlock_task_affinity_patch() -> bool:
     global _installed
     if _installed:
         return True
+
+    if not _supported_filelock_version():
+        _logger.error(
+            "[fs_rwlock_patch] unsupported filelock version %s; expected >=4.2.1,<5",
+            filelock_version,
+        )
+        return False
 
     try:
         from openjiuwen.core.sys_operation.local._async_read_write_lock import (

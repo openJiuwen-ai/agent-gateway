@@ -110,6 +110,42 @@ async def test_cancelled_reader_keeps_other_readers_hold(tmp_path: Path) -> None
 
 
 @pytest.mark.asyncio
+async def test_cancelled_acquire_does_not_release_shared_file_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openjiuwen.core.sys_operation.local._async_read_write_lock import (
+        HybridAsyncReadWriteLock,
+    )
+
+    install_fs_rwlock_task_affinity_patch()
+    lock = HybridAsyncReadWriteLock(tmp_path / "cancelled-acquire.db", is_singleton=False)
+    acquire_started = asyncio.Event()
+
+    async def blocked_acquire(*args, **kwargs) -> None:
+        acquire_started.set()
+        await asyncio.Event().wait()
+
+    async def release(*args, **kwargs) -> None:
+        pytest.fail("Cancelling an acquire must not release the shared file lock")
+
+    monkeypatch.setattr(lock.file_lock, "acquire_read", blocked_acquire)
+    monkeypatch.setattr(lock.file_lock, "release", release)
+
+    async def read() -> None:
+        async with lock.read(timeout=2):
+            pytest.fail("Cancelled acquire entered the lock")
+
+    task = asyncio.create_task(read())
+    await asyncio.wait_for(acquire_started.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    await lock.close()
+
+
+@pytest.mark.asyncio
 async def test_active_context_prevents_close_and_closed_lock_rejects_acquire(
     tmp_path: Path,
 ) -> None:

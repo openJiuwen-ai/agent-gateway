@@ -44,8 +44,9 @@ dependencies = [
     "loguru>=0.7.3,<0.8",
     # 本地持久化 / 进程 / 调度
     "aiosqlite>=0.22.1,<0.23",
-    # filelock 4.2.1 fixes the async read/write lock CVEs tracked by #77-#89.
-    "filelock>=4.2.1,<5",
+    # Keep wheel metadata installable with openjiuwen's filelock<4 declaration.
+    # The uv override below selects the security-fixed version used by Gateway.
+    "filelock>=3.25.0,<4",
     "portalocker>=3.2.0,<4",
     "croniter>=3.0.0,<7",
     "psutil>=7.2.2,<8",
@@ -103,9 +104,8 @@ openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "796
 
 [tool.uv]
 # openjiuwen 0.1.21 still declares filelock<4. Gateway applies a tested
-# compatibility shim at startup; the override keeps the resolver aligned with
-# the security-fixed direct dependency above.
-override-dependencies = ["filelock>=4.2.1,<5"]
+# compatibility shim at startup; pin the exact version used by CI and releases.
+override-dependencies = ["filelock==4.2.1"]
 constraint-dependencies = ["pillow>=13.0.0,<14"]
 
 [tool.setuptools]
