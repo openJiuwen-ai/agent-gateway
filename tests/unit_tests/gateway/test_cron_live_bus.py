@@ -246,3 +246,34 @@ def test_redis_publish_is_serialized_under_burst(monkeypatch) -> None:
         assert max_in_flight == 1
 
     asyncio.run(_run())
+
+
+def test_redis_clear_waits_behind_queued_publishes(monkeypatch) -> None:
+    """clear_session 必须排在已入队写帧之后，避免删键后被积压帧写回。"""
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        order: list[str] = []
+
+        class _FakeRedis:
+            async def push_trim_expire_publish(self, **_kwargs):
+                order.append("publish")
+                await asyncio.sleep(0.01)
+
+            async def delete(self, _key):
+                order.append("delete")
+
+        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: _FakeRedis())
+        sid = "__cron___clear_after_publish"
+        for i in range(3):
+            bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
+        bus.clear_session(sid)
+
+        for _ in range(100):
+            q = bus._redis_pub_queue
+            if q is not None and q.empty() and order == ["publish", "publish", "publish", "delete"]:
+                break
+            await asyncio.sleep(0.02)
+        assert order == ["publish", "publish", "publish", "delete"]
+
+    asyncio.run(_run())

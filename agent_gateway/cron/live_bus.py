@@ -230,7 +230,10 @@ class CronLiveBus:
         self._seen_size = max(256, self._replay_size * 2)
         # 串行写 Redis：禁止每帧 create_task 打爆连接池（MaxConnectionsError）。
         self._redis_pub_queue_size = max(1, int(redis_pub_queue_size))
-        self._redis_pub_queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] | None = None
+        # 队列元素：(sid, frame) 写帧；(sid, None) 清理回放；裸 None 停 worker。
+        self._redis_pub_queue: asyncio.Queue[
+            tuple[str, dict[str, Any] | None] | None
+        ] | None = None
         self._redis_pub_worker: asyncio.Task[None] | None = None
 
     def publish(self, session_id: str, frame: dict[str, Any]) -> None:
@@ -315,7 +318,8 @@ class CronLiveBus:
         self._replay.pop(sid, None)
         self._replay_deadline.pop(sid, None)
         self._seen.pop(sid, None)
-        self._schedule(self._redis_clear(sid))
+        # 与 publish 共用串行通道，保证积压帧写完后再删，避免删后被旧帧写回。
+        self._enqueue_redis_publish(sid, None)
 
     def _fanout_local(self, sid: str, frame: dict[str, Any], *, mark_seen: bool) -> None:
         # Dedup once per frame, then deliver to every local subscriber.
@@ -396,8 +400,14 @@ class CronLiveBus:
             return
         loop.create_task(coro)
 
-    def _enqueue_redis_publish(self, sid: str, frame: dict[str, Any]) -> None:
-        """把一帧交给后台串行 worker，避免并发借光 Redis 连接池。"""
+    def _enqueue_redis_publish(
+        self, sid: str, frame: dict[str, Any] | None
+    ) -> None:
+        """把写帧或清理标记交给后台串行 worker，避免并发借光 Redis 连接池。
+
+        ``frame is None`` 表示对该 ``sid`` 执行 Redis 回放清理，须排在此前
+        已入队写操作之后，与 ``publish`` 保持 FIFO。
+        """
         try:
             asyncio.get_running_loop()
         except RuntimeError:
@@ -411,7 +421,7 @@ class CronLiveBus:
                 name="cron-live-redis-publisher",
             )
         assert self._redis_pub_queue is not None
-        # 与 _queue_put 一致：满时丢最旧、保最新，避免终态帧被连续丢弃。
+        # 与 _queue_put 一致：满时丢最旧、保最新，避免终态/清理被连续丢弃。
         try:
             self._redis_pub_queue.put_nowait((sid, frame))
         except asyncio.QueueFull:
@@ -423,9 +433,10 @@ class CronLiveBus:
                 self._redis_pub_queue.put_nowait((sid, frame))
             except asyncio.QueueFull:
                 logger.warning(
-                    "[CronLiveBus] redis publish queue full; drop frame session_id=%s event=%s",
+                    "[CronLiveBus] redis publish queue full; drop %s session_id=%s event=%s",
+                    "clear" if frame is None else "frame",
                     sid,
-                    frame.get("event"),
+                    None if frame is None else frame.get("event"),
                 )
 
     async def _redis_publish_loop(self) -> None:
@@ -437,7 +448,10 @@ class CronLiveBus:
             if item is None:
                 return
             sid, frame = item
-            await self._redis_publish(sid, frame)
+            if frame is None:
+                await self._redis_clear(sid)
+            else:
+                await self._redis_publish(sid, frame)
 
     async def _redis_publish(self, sid: str, frame: dict[str, Any]) -> None:
         client = _redis_client()
