@@ -437,7 +437,10 @@ def _install_handlers(monkeypatch, states, *, ok: bool = True):
 async def test_gateway_disable_records_after_the_package_stops_running(monkeypatch) -> None:
     from e2a.message import ReqMethod
 
-    states = iter([("1.0.0", frozenset({"1.0.0"})), (None, frozenset({"1.0.0"}))])
+    states = iter([
+        ("1.0.0", "1.0.0", frozenset({"1.0.0"})),
+        (None, None, frozenset({"1.0.0"})),
+    ])
     channel, calls = _install_handlers(monkeypatch, states)
 
     await channel.methods[ReqMethod.EXTENSIONS_V2_SET_ENABLED.value](
@@ -451,7 +454,7 @@ async def test_gateway_disable_records_after_the_package_stops_running(monkeypat
 async def test_gateway_uninstall_records_a_copy_that_was_already_disabled(monkeypatch) -> None:
     from e2a.message import ReqMethod
 
-    states = iter([(None, frozenset({"1.0.4"})), (None, frozenset())])
+    states = iter([(None, None, frozenset({"1.0.4"})), (None, None, frozenset())])
     channel, calls = _install_handlers(monkeypatch, states)
 
     await channel.methods[ReqMethod.EXTENSIONS_V2_UNINSTALL.value](
@@ -462,29 +465,74 @@ async def test_gateway_uninstall_records_a_copy_that_was_already_disabled(monkey
 
 
 @pytest.mark.asyncio
+async def test_gateway_uninstall_records_a_removed_version_when_another_stays(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([
+        (None, None, frozenset({"1.0.0", "2.0.0"})),
+        (None, None, frozenset({"2.0.0"})),
+    ])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_UNINSTALL.value](
+        None, "req-6", {"package_id": "demo.gw"}, None, None,
+    )
+
+    assert calls == [("uninstall", "demo.gw")]
+
+
+@pytest.mark.asyncio
+async def test_gateway_uninstall_records_a_copy_loaded_from_a_member_root(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([
+        ("1.0.0", None, frozenset({"1.0.0"})),
+        (None, None, frozenset()),
+    ])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_UNINSTALL.value](
+        None, "req-7", {"package_id": "demo.gw"}, None, None,
+    )
+
+    assert calls == [("uninstall", "demo.gw")]
+
+
+@pytest.mark.asyncio
+async def test_gateway_uninstall_of_a_loaded_standard_copy_is_left_to_the_manager(monkeypatch) -> None:
+    from e2a.message import ReqMethod
+
+    states = iter([
+        ("1.0.0", "1.0.0", frozenset({"1.0.0"})),
+        (None, None, frozenset()),
+    ])
+    channel, calls = _install_handlers(monkeypatch, states)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_UNINSTALL.value](
+        None, "req-8", {"package_id": "demo.gw"}, None, None,
+    )
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("method_name", "params", "before", "after"),
     [
         (
             "EXTENSIONS_V2_SET_ENABLED",
             {"package_id": "demo.gw", "enable": False},
-            ("1.0.0", frozenset({"1.0.0", "2.0.0"})),
-            ("2.0.0", frozenset({"1.0.0", "2.0.0"})),
-        ),
-        (
-            "EXTENSIONS_V2_UNINSTALL",
-            {"package_id": "demo.gw"},
-            ("1.0.0", frozenset({"1.0.0"})),
-            (None, frozenset()),
+            ("1.0.0", "1.0.0", frozenset({"1.0.0", "2.0.0"})),
+            ("2.0.0", "2.0.0", frozenset({"1.0.0", "2.0.0"})),
         ),
         (
             "EXTENSIONS_V2_SET_ENABLED",
             {"package_id": "demo.gw", "enable": False},
-            (None, frozenset()),
-            (None, frozenset()),
+            (None, None, frozenset()),
+            (None, None, frozenset()),
         ),
     ],
-    ids=["version-switch", "loaded-uninstall", "already-disabled"],
+    ids=["version-switch", "already-disabled"],
 )
 async def test_gateway_sync_without_a_user_transition_adds_no_record(
     monkeypatch, method_name: str, params: dict, before: tuple, after: tuple,
@@ -505,7 +553,10 @@ async def test_gateway_sync_without_a_user_transition_adds_no_record(
 async def test_gateway_disable_record_waits_for_a_successful_response(monkeypatch) -> None:
     from e2a.message import ReqMethod
 
-    states = iter([("1.0.0", frozenset({"1.0.0"})), (None, frozenset({"1.0.0"}))])
+    states = iter([
+        ("1.0.0", "1.0.0", frozenset({"1.0.0"})),
+        (None, None, frozenset({"1.0.0"})),
+    ])
     channel, calls = _install_handlers(monkeypatch, states, ok=False)
 
     await channel.methods[ReqMethod.EXTENSIONS_V2_SET_ENABLED.value](

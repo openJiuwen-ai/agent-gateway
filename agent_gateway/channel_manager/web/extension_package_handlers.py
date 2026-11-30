@@ -187,24 +187,36 @@ def _management_on_done(
     return followup
 
 
-def _gateway_package_state(package_id: str) -> tuple[str | None, frozenset[str]]:
-    """Return the loaded version and installed versions of one Gateway package."""
+_PackageState = tuple[str | None, str | None, frozenset[str]]
+
+
+def _gateway_package_state(package_id: str) -> _PackageState:
+    """Return the loaded version, the standard-copy version and installed versions.
+
+    The middle element is the version this host loaded from the standard
+    ``install_dir/<package_id>/<version>`` directory. Only that copy is
+    uninstalled through the manager, which records the change itself; every
+    other removed copy is deleted file-only.
+    """
 
     from agent_gateway.extensions_v2.assembly import get_gateway_runtime
 
     runtime = get_gateway_runtime()
     if runtime is None or not runtime.config.enabled:
-        return None, frozenset()
+        return None, None, frozenset()
     loaded: str | None = None
+    managed: str | None = None
     try:
-        loaded = next(
-            (
-                str(record.version)
-                for record in runtime.packages.active_records()
-                if record.package_id == package_id
-            ),
-            None,
-        )
+        standard_root = Path(runtime.config.install_dir) / package_id
+        for record in runtime.packages.active_records():
+            if record.package_id != package_id:
+                continue
+            version = str(record.version)
+            if loaded is None:
+                loaded = version
+            root = getattr(record, "root", None)
+            if root is not None and Path(root).resolve() == (standard_root / version).resolve():
+                managed = version
     except Exception:  # noqa: BLE001 - an unreadable snapshot records nothing
         logger.warning("[GatewayExtensions] could not read the loaded %s state", package_id, exc_info=True)
     versions: set[str] = set()
@@ -213,30 +225,31 @@ def _gateway_package_state(package_id: str) -> tuple[str | None, frozenset[str]]
             if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
                 versions.add(entry.name)
     except OSError:
-        pass
-    return loaded, frozenset(versions)
+        logger.warning("[GatewayExtensions] could not read the installed %s versions", package_id, exc_info=True)
+    return loaded, managed, frozenset(versions)
 
 
-def _left_running(
-    before: tuple[str | None, frozenset[str]],
-    after: tuple[str | None, frozenset[str]],
-) -> bool:
+def _left_running(before: _PackageState, after: _PackageState) -> bool:
     """Whether a disable request stopped a package that was running before it."""
 
     return before[0] is not None and after[0] is None
 
 
-def _copy_removed(
-    before: tuple[str | None, frozenset[str]],
-    after: tuple[str | None, frozenset[str]],
-) -> bool:
-    """Whether an uninstall request removed the last copy this host never loaded.
+def _copy_removed(before: _PackageState, after: _PackageState) -> bool:
+    """Whether an uninstall request deleted a copy the manager did not record.
 
-    A loaded copy is uninstalled through the manager, which records the change
-    itself; recording here too would duplicate that record.
+    ``manager.uninstall`` records the copy it unloads, but only when that copy
+    is the one loaded from the standard directory. A stopped version, another
+    version of a multi-version install, a bundle member and a copy shadowed by
+    another loaded root are all removed file-only, so this layer must record
+    them. Recording the standard copy again would duplicate the manager record.
     """
 
-    return before[0] is None and bool(before[1]) and not after[1]
+    removed = before[2] - after[2]
+    if not removed:
+        return False
+    managed = {before[1]} if before[1] in removed else set()
+    return bool(removed - managed)
 
 
 async def _record_recovery_change(action: str, package_id: str) -> None:
