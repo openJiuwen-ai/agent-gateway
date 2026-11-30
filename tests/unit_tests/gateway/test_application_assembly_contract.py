@@ -273,6 +273,20 @@ assert app._AGENT_PREWARM_EXCLUDED_CHANNELS is single._AGENT_PREWARM_EXCLUDED_CH
     assert result.returncode == 0, result.stderr
 
 
+def test_entrypoint_installs_filelock_task_affinity_patch(tmp_path: Path) -> None:
+    env = os.environ.copy()
+    for key, suffix in [('JIUWENSWARM_HOME', 'home'), ('JIUWENSWARM_DATA_DIR', 'data'), ('AGENTOS_GATEWAY_LOG_DIR', 'logs')]:
+        env[key] = str(tmp_path / suffix)
+    result = subprocess.run(
+        [sys.executable, '-c', '''
+import agent_gateway.app_gateway
+from openjiuwen.core.sys_operation.local._async_read_write_lock import HybridAsyncReadWriteLock
+assert getattr(HybridAsyncReadWriteLock.read, "agent_gateway_fs_rwlock_patched", False)
+'''], env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 async def test_tui_assembly_registers_channels_before_client_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway.application import tui_acp
     from agent_gateway.application.inbound import MessagePreprocessor

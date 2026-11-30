@@ -54,6 +54,19 @@ configure_process_logging(_mark_startup_import_phase)
 # it before spawning us and pass the marker to avoid duplicate disk work.
 prepare_group_workspace(_mark_startup_import_phase)
 
+# openjiuwen 0.1.21 acquires async file locks in child tasks, while filelock
+# 4.x binds ownership to a task. Install the compatibility shim before any
+# service can construct a HybridAsyncReadWriteLock.
+from agent_gateway.common.openjiuwen_fs_rwlock_patch import (
+    install_fs_rwlock_task_affinity_patch,
+)
+
+if not install_fs_rwlock_task_affinity_patch():
+    raise RuntimeError(
+        "Gateway requires a compatible openjiuwen HybridAsyncReadWriteLock "
+        "interface and filelock >=4.2.1,<5"
+    )
+
 _mark_startup_import_phase("openjiuwen_and_channel_base_imported")
 
 # --- Now safe to import jiuwenswarm modules ---

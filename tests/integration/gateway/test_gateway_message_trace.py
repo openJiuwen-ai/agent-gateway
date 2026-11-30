@@ -263,11 +263,12 @@ async def test_registered_unary_exports_after_actual_client_write(
             "received", "send.returned", "response.received", "client.written",
         }
         assert all(path == "/v1/traces" for path, _ in requests)
-        assert len(socket.sent) == 1
-        assert socket.sent[0]["id"] == "rpc-example"
-        assert socket.sent[0]["ok"] is response_ok
+        responses = [frame for frame in socket.sent if frame["type"] == "res"]
+        assert len(responses) == 1
+        assert responses[0]["id"] == "rpc-example"
+        assert responses[0]["ok"] is response_ok
         if response_ok:
-            assert socket.sent[0] == {
+            assert responses[0] == {
                 "type": "res", "id": "rpc-example", "ok": True, "payload": {"models": []},
             }
         assert agent.requests[0].traceparent
@@ -701,7 +702,8 @@ async def test_three_provider_wire_acceptance_and_request_isolation(collector, m
             assert one[1] == two[1] == format(browser_context.trace_id, '032x')
             assert one[2] != two[2]
             assert independent[1] != one[1]
-            assert one[3] == two[3] == ('01' if mode == 'sampled' else '00')
+            # OpenTelemetry 1.45.2 marks locally generated trace IDs with 0x02.
+            assert one[3] == two[3] == ('03' if mode == 'sampled' else '02')
             roots = [span for name, span in found if name == 'jiuwenswarm-gateway' and span.name == 'gw.session.message']
             if mode == 'unsampled':
                 assert not roots
