@@ -191,7 +191,6 @@ async def test_dispatch_coroutine_mode_keeps_legacy_generator_coroutine_behavior
     def callback_result():
         yield from asyncio.sleep(0).__await__()
         callback_completed.append(True)
-        return True
 
     result = callback_result()
 
