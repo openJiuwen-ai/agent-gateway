@@ -15,6 +15,43 @@ from agent_gateway.common.request_identity import apply_routing_metadata
 _SESSION_TARGET_METHODS = frozenset({"session.archive", "session.unarchive", "session.delete"})
 
 
+def release_session_alias_hook(resolve_message_handler):
+    """Build the ``on_session_deleted`` hook that frees external-id aliases.
+
+    ACP session ids and a2a context ids are translated onto internal product
+    Sessions and cached by the message handler. A deleted Session never comes
+    back, so those aliases are released as soon as the deletion is confirmed.
+    """
+
+    async def hook(_project_id, session_id):
+        handler = resolve_message_handler()
+        forget = getattr(handler, "forget_session_aliases", None)
+        if callable(forget):
+            forget(session_id)
+
+    return hook
+
+
+def compose_session_deleted_hooks(*hooks):
+    """Compose one or more ``(project_id, session_id)`` deletion hooks."""
+    active = [hook for hook in hooks if callable(hook)]
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+
+    async def combined(project_id, session_id):
+        for hook in active:
+            try:
+                await hook(project_id, session_id)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "session deletion follow-up failed", exc_info=True
+                )
+
+    return combined
+
+
 def _session_target_error(method: str, params: dict) -> str | None:
     """Validate Session targets. They come only from params: channels fill the
     handler's session_id argument with a request-scoped fallback.
@@ -144,6 +181,16 @@ def register_lifecycle_handlers(
                         if completed and entry["kind"] in {"archive", "delete"} and payload["revision"] > previous:
                             if entry["event"].startswith("session."):
                                 mark_sessions_idle([payload["resource_id"]])
+                                if entry["kind"] == "delete" and on_session_deleted is not None:
+                                    try:
+                                        await on_session_deleted(
+                                            str(payload.get("project_id") or ""),
+                                            payload["resource_id"],
+                                        )
+                                    except Exception:
+                                        logging.getLogger(__name__).warning(
+                                            "session deletion follow-up failed", exc_info=True
+                                        )
                         if first and not recipient_scoped:
                             continue
                         if scoped_project:
@@ -300,7 +347,12 @@ def register_lifecycle_handlers(
             }:
                 # (project_id, session_id) of each deleted conversation, before the caller hears back.
                 for item in payload.get("results", [payload]):
-                    if item.get("ok", True) and item.get("session_id"):
+                    if (
+                        isinstance(item, dict)
+                        and item.get("ok", True)
+                        and item.get("session_id")
+                        and not _lifecycle_item_pending(item)
+                    ):
                         try:
                             await on_session_deleted(str(item.get("project_id") or ""), item["session_id"])
                         except Exception:
