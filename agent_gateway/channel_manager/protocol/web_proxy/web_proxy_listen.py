@@ -22,7 +22,9 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
 from agent_gateway.southbound.orchestration.agent_manager import (
+    AgentCreateFailed,
     AgentRuntime,
+    AgentSandboxCleanupExhausted,
     is_third_party_agent_type,
 )
 from agent_gateway.telemetry import trace_operation
@@ -582,6 +584,36 @@ def _request_target_summary(
     return kind, len(tail or ""), len(query), digest
 
 
+def _agent_create_failed_response(exc: AgentCreateFailed) -> PlainTextResponse:
+    failure = getattr(exc, "failure", None)
+    code = str(getattr(failure, "code", "") or "CREATE_FAILED")
+    message = str(getattr(failure, "message", "") or exc)
+    retryable = bool(getattr(failure, "retryable", False))
+    headers = {"Retry-After": "5"} if retryable else None
+    return PlainTextResponse(
+        f"agent creation failed [{code}]: {message}",
+        status_code=503 if retryable else 502,
+        headers=headers,
+    )
+
+
+def _sandbox_cleanup_exhausted_response(
+    exc: AgentSandboxCleanupExhausted,
+) -> PlainTextResponse:
+    seconds = _retry_after_seconds(exc) or 60
+    return PlainTextResponse(
+        "agent sandbox cleanup exhausted",
+        status_code=503,
+        headers={"Retry-After": str(seconds)},
+    )
+
+
+def _agent_create_failed_ws_reason(exc: AgentCreateFailed) -> str:
+    failure = getattr(exc, "failure", None)
+    code = str(getattr(failure, "code", "") or "CREATE_FAILED")
+    return f"agent creation failed [{code}]"[:120]
+
+
 async def _proxy_http(
     app: FastAPI,
     channel: Any,
@@ -610,6 +642,10 @@ async def _proxy_http(
                     user_id, agent_type, "http",
                     **_resolver_trace_kwargs(resolver, trace_id),
                 )
+        except AgentSandboxCleanupExhausted as exc:
+            return _sandbox_cleanup_exhausted_response(exc)
+        except AgentCreateFailed as exc:
+            return _agent_create_failed_response(exc)
         except Exception as exc:
             if _retry_after_seconds(exc) is not None:
                 return _sandbox_creating_response(exc)
@@ -808,6 +844,16 @@ async def _proxy_ws(
                     user_id, agent_type, "ws",
                     **_resolver_trace_kwargs(resolver, trace_id),
                 )
+        except AgentSandboxCleanupExhausted:
+            await websocket.close(
+                code=1013, reason="agent sandbox cleanup exhausted",
+            )
+            return
+        except AgentCreateFailed as exc:
+            await websocket.close(
+                code=1011, reason=_agent_create_failed_ws_reason(exc),
+            )
+            return
         except Exception as exc:
             if _retry_after_seconds(exc) is not None:
                 await websocket.close(code=1013, reason="agent sandbox is creating")

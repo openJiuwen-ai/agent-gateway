@@ -43,6 +43,18 @@ class ImageInfo:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class AgentFailure:
+    """Structured reason for a terminal create failure."""
+
+    code: str
+    message: str
+    occurred_at: float = field(default_factory=time.time)
+    attempts: int = 1
+    stage: str = "create"
+    retryable: bool = False
+
+
 @dataclass
 class AgentInfo:
     user_id: str
@@ -55,6 +67,7 @@ class AgentInfo:
     updated_at: float = field(default_factory=time.time)
     metadata: dict[str, Any] = field(default_factory=dict)
     error: str | None = None
+    failure: AgentFailure | None = None
 
     def copy(self) -> AgentInfo:
         return replace(self, metadata=dict(self.metadata))

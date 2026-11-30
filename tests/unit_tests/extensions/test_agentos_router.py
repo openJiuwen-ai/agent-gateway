@@ -19,6 +19,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import _p
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed,
     AgentCreating,
+    AgentFailure,
     AgentManager,
     AgentPreCreateError,
     AgentRebuildPending,
@@ -4712,9 +4713,9 @@ async def test_delete_waits_for_creation_before_lifecycle_lock(monkeypatch, tmp_
 
 @pytest.mark.parametrize(('error', 'status'), [
     (AgentRebuildPending('pending'), 503),
-    (AgentPreCreateError('missing workspace'), 404),
+    (AgentPreCreateError('missing workspace'), 503),
 ])
-async def test_web_rebuild_pending_is_retryable_but_missing_endpoint_is_404(error, status):
+async def test_web_rebuild_pending_and_precreate_failure_are_retryable(error, status):
     frontend = SimpleNamespace(agent_namespace='default', frontend_endpoint='http://frontend.test', disconnect=AsyncMock())
     registry = SimpleNamespace(close=AsyncMock())
     router = AgentOSRouterClient(frontend, registry, AgentManager())
@@ -4723,8 +4724,48 @@ async def test_web_rebuild_pending_is_retryable_but_missing_endpoint_is_404(erro
     try:
         response = await _proxy_http(None, channel, None, agent_type='third', user_id='u1', session_token=None, tail='')
         assert response.status_code == status
-        if status == 503:
-            assert response.headers['retry-after'] == '5'
+        assert response.headers['retry-after'] == '5'
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_web_missing_endpoint_is_still_404():
+    frontend = SimpleNamespace(agent_namespace='default', frontend_endpoint='http://frontend.test', disconnect=AsyncMock())
+    registry = SimpleNamespace(close=AsyncMock())
+    router = AgentOSRouterClient(frontend, registry, AgentManager())
+    router._create_agent = AsyncMock(return_value=None)
+    channel = SimpleNamespace(web_resolver=router.resolve_web_endpoint)
+    try:
+        response = await _proxy_http(None, channel, None, agent_type='third', user_id='u1', session_token=None, tail='')
+        assert response.status_code == 404
+        assert 'no http endpoint' in response.body.decode()
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_web_creation_failure_keeps_structured_failure():
+    frontend = SimpleNamespace(agent_namespace='default', frontend_endpoint='http://frontend.test', disconnect=AsyncMock())
+    registry = SimpleNamespace(close=AsyncMock())
+    router = AgentOSRouterClient(frontend, registry, AgentManager())
+    router._create_agent = AsyncMock(
+        side_effect=AgentCreateFailed(
+            "failed",
+            failure=AgentFailure(
+                code="PLATFORM_REJECTED",
+                message="quota exceeded",
+                retryable=False,
+            ),
+        )
+    )
+    channel = SimpleNamespace(web_resolver=router.resolve_web_endpoint)
+    try:
+        response = await _proxy_http(None, channel, None, agent_type='third', user_id='u1', session_token=None, tail='')
+        assert response.status_code == 502
+        body = response.body.decode()
+        assert "agent creation failed [PLATFORM_REJECTED]" in body
+        assert "quota exceeded" in body
     finally:
         await router.shutdown()
 
