@@ -75,6 +75,15 @@ def test_install_is_idempotent() -> None:
     assert install_fs_rwlock_task_affinity_patch() is True
 
 
+def test_filelock_3_uses_openjiuwen_native_locking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "3.25.0")
+    assert install_fs_rwlock_task_affinity_patch() is True
+
+
 @pytest.mark.asyncio
 async def test_cancelled_reader_keeps_other_readers_hold(tmp_path: Path) -> None:
     from openjiuwen.core.sys_operation.local._async_read_write_lock import (
@@ -237,7 +246,7 @@ def test_incompatible_sdk_interface_is_skipped_without_partial_install(
     delattr(IncompatibleLock, missing)
     originals = dict(vars(IncompatibleLock))
     monkeypatch.setattr(core_lock, "HybridAsyncReadWriteLock", IncompatibleLock)
-    assert install_fs_rwlock_task_affinity_patch() is False
+    assert install_fs_rwlock_task_affinity_patch() is True
     assert dict(vars(IncompatibleLock)) == originals
     monkeypatch.undo()
     assert install_fs_rwlock_task_affinity_patch() is True

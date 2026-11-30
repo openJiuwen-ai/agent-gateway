@@ -293,8 +293,8 @@ def main() -> None:
     # binds ownership to a task. Install the shim before services are built.
     if not install_fs_rwlock_task_affinity_patch():
         raise RuntimeError(
-            "Gateway requires a compatible openjiuwen HybridAsyncReadWriteLock "
-            "interface and filelock >=4.2.1,<5"
+            "Gateway could not activate the filelock 4.x task-affinity "
+            "compatibility patch"
         )
 
     from agent_gateway.dotenv_early import get_parsed_dotenv

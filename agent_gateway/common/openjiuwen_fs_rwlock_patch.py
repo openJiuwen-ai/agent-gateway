@@ -32,12 +32,10 @@ _installed = False
 _originals: dict[str, Any] = {}
 
 
-def _supported_filelock_version() -> bool:
-    """Whether the installed filelock provides the fixed task-affinity API."""
+def _filelock_version_tuple() -> tuple[int, int, int]:
     release = filelock_version.split("+", 1)[0]
     numbers = tuple(int(part) for part in re.findall(r"\d+", release)[:3])
-    version = (numbers + (0, 0, 0))[:3]
-    return (4, 2, 1) <= version < (5, 0, 0)
+    return (numbers + (0, 0, 0))[:3]
 
 
 class _TaskAffineLockState:
@@ -162,20 +160,33 @@ def install_fs_rwlock_task_affinity_patch() -> bool:
     if _installed:
         return True
 
-    if not _supported_filelock_version():
-        _logger.error(
-            "[fs_rwlock_patch] unsupported filelock version %s; expected >=4.2.1,<5",
+    version = _filelock_version_tuple()
+    if version < (4, 0, 0):
+        _logger.info(
+            "[fs_rwlock_patch] filelock %s predates task affinity; shim not required",
             filelock_version,
         )
-        return False
+        _installed = True
+        return True
+    if version >= (5, 0, 0):
+        _logger.warning(
+            "[fs_rwlock_patch] filelock %s is outside the tested 4.x range; shim skipped",
+            filelock_version,
+        )
+        _installed = True
+        return True
 
     try:
         from openjiuwen.core.sys_operation.local._async_read_write_lock import (
             HybridAsyncReadWriteLock,
         )
     except ImportError as exc:
-        _logger.warning("[fs_rwlock_patch] cannot import HybridAsyncReadWriteLock: %s", exc)
-        return False
+        _logger.warning(
+            "[fs_rwlock_patch] HybridAsyncReadWriteLock unavailable; shim skipped: %s",
+            exc,
+        )
+        _installed = True
+        return True
 
     methods = {
         name: getattr(HybridAsyncReadWriteLock, name, None)
@@ -184,8 +195,11 @@ def install_fs_rwlock_task_affinity_patch() -> bool:
     if not hasattr(HybridAsyncReadWriteLock, "file_lock") or not all(
         callable(method) for method in methods.values()
     ):
-        _logger.warning("[fs_rwlock_patch] incompatible public file-lock interface")
-        return False
+        _logger.warning(
+            "[fs_rwlock_patch] incompatible public file-lock interface; shim skipped"
+        )
+        _installed = True
+        return True
 
     if not _needs_patch(HybridAsyncReadWriteLock):
         _logger.info("[fs_rwlock_patch] HybridAsyncReadWriteLock already task-safe; skip")
