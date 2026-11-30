@@ -19,6 +19,7 @@ import asyncio
 import inspect
 import logging
 import re
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -36,6 +37,47 @@ def _filelock_version_tuple() -> tuple[int, int, int]:
     release = filelock_version.split("+", 1)[0]
     numbers = tuple(int(part) for part in re.findall(r"\d+", release)[:3])
     return (numbers + (0, 0, 0))[:3]
+
+
+def _install_sqlite_setlimit_compat(connection_cls: type | None = None) -> bool:
+    """Allow filelock 4.2 to run on Python builds without sqlite setlimit."""
+    if connection_cls is None:
+        try:
+            from filelock._read_write import _ForkSafeConnection
+        except (ImportError, AttributeError):
+            _logger.debug(
+                "[fs_rwlock_patch] filelock sqlite connection unavailable",
+                exc_info=True,
+            )
+            return False
+        connection_cls = _ForkSafeConnection
+
+    if hasattr(connection_cls, "setlimit"):
+        return True
+
+    base_setlimit = getattr(sqlite3.Connection, "setlimit", None)
+    if base_setlimit is None:
+        # The progress handler in filelock still bounds schema loading when the
+        # interpreter's sqlite build does not expose SQLITE_LIMIT_LENGTH.
+        def setlimit(_connection: Any, _limit: int, _value: int) -> None:
+            return None
+    else:
+        def setlimit(connection: Any, limit: int, value: int) -> int:
+            return base_setlimit(connection, limit, value)
+
+    try:
+        connection_cls.setlimit = setlimit  # type: ignore[attr-defined]
+    except (AttributeError, TypeError):
+        _logger.warning(
+            "[fs_rwlock_patch] cannot add sqlite setlimit compatibility",
+            exc_info=True,
+        )
+        return False
+
+    _logger.info(
+        "[fs_rwlock_patch] added sqlite setlimit compatibility for this Python build"
+    )
+    return True
 
 
 class _TaskAffineLockState:
@@ -175,6 +217,8 @@ def install_fs_rwlock_task_affinity_patch() -> bool:
         )
         _installed = True
         return True
+
+    _install_sqlite_setlimit_compat()
 
     try:
         from openjiuwen.core.sys_operation.local._async_read_write_lock import (

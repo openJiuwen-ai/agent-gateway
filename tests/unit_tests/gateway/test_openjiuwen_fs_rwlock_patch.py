@@ -84,6 +84,26 @@ def test_filelock_3_uses_openjiuwen_native_locking(
     assert install_fs_rwlock_task_affinity_patch() is True
 
 
+def test_sqlite_setlimit_compatibility_for_legacy_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    class LegacyConnection:
+        pass
+
+    monkeypatch.setattr(
+        openjiuwen_fs_rwlock_patch,
+        "sqlite3",
+        SimpleNamespace(Connection=LegacyConnection),
+    )
+
+    assert openjiuwen_fs_rwlock_patch._install_sqlite_setlimit_compat(LegacyConnection)
+    assert LegacyConnection().setlimit(1, 2) is None
+
+
 @pytest.mark.asyncio
 async def test_cancelled_reader_keeps_other_readers_hold(tmp_path: Path) -> None:
     from openjiuwen.core.sys_operation.local._async_read_write_lock import (
