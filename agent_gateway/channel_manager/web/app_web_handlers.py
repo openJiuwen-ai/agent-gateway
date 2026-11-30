@@ -2519,7 +2519,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             if not isinstance(parameters, dict):
                 parameters = {}
             reasoning_level = parameters.get("reasoning_level", "")
+            # 用模板 template_id 作为稳定业务 id，供前端 session.selection.set 切换。
+            stable_id = str(entity.get("template_id") or "").strip() or f"ent-{idx}-{model_name}"
             result.append({
+                "model_id": stable_id,
                 "model_name": model_name,
                 "api_base": str(entity.get("api_base") or "").strip(),
                 "api_key": "",

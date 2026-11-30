@@ -27,6 +27,11 @@ _SPECIAL_CASED = frozenset({"chat.send", "chat.resume", "history.get"})
 
 #: Gateway 有、协议包还没有的方法。新增项必须写明为什么、以及跟谁对齐。
 _GATEWAY_ONLY: dict[str, str] = {
+    "session.selection.set": (
+        "企业版模型选择持久化：前端/北向/南向已对齐 "
+        "/sessions/{session_id}/actions/selection；AgentServer ConfigAdapter "
+        "已处理 SESSION_SELECTION_SET；协议包尚未登记该 REST 成员"
+    ),
     "chat.swarmflow_reply": (
         "SwarmFlow 人工轮回复：AgentServer 侧（jiuwenswarm pod_rest_map + "
         "http_chat）已落地 /chat/{session_id}/actions/swarmflow-reply 并经 "
