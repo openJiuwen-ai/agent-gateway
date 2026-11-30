@@ -79,7 +79,31 @@ from agent_gateway.enterprise.team.abandoned_hold import (
     release_abandoned_holds, run_abandoned_hold_release_loop,
 )
 
+from agent_gateway.common.config import get_config
+from agent_gateway.config.channel.access import get_channel_config_repository
+from agent_gateway.config.logging.access import get_logging_config_repository
+from agent_gateway.config.memory.access import get_memory_config_repository
+from agent_gateway.config.permissions.access import get_permissions_config_repository
+from agent_gateway.storage_assembly import (
+    setup_gateway_storage_repositories, teardown_gateway_storage_repositories,
+)
+
+async def verify_storage():
+    cfg = get_config()
+    if os.environ["JIUWENSWARM_RUNTIME_PROFILE"] == "agentos":
+        assert cfg["gateway"]["agent_client"]["type"] == "agentos_router"
+    ctx = await setup_gateway_storage_repositories(cfg)
+    assert ctx is not None
+    try:
+        assert get_channel_config_repository() is not None
+        assert get_logging_config_repository() is not None
+        assert get_memory_config_repository() is not None
+        assert get_permissions_config_repository() is not None
+    finally:
+        await teardown_gateway_storage_repositories(ctx)
+
 preload_web_modules()
+asyncio.run(verify_storage())
 if os.environ["JIUWENSWARM_RUNTIME_PROFILE"] == "agentos":
     from agent_gateway.extensions.adx.router_client import AdxRouterClient
     client = object.__new__(AdxRouterClient)

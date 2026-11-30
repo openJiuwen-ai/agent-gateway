@@ -5,9 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from agent_gateway.config.enterprise.tables.application_config_models import (
-    POLL_REVISION_TABLES,
-)
+from agent_gateway.storage.revision import POLL_REVISION_TABLES
 
 logger = logging.getLogger(__name__)
 
