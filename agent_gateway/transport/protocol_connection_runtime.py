@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
+import logging
 import socket
 from typing import Any
 
@@ -11,6 +12,13 @@ from agent_gateway.routing.protocol_runtime import ProtocolRuntime
 from websockets.extensions.permessage_deflate import enable_server_permessage_deflate
 from websockets.legacy.server import WebSocketServer, WebSocketServerProtocol
 from websockets.protocol import State
+
+
+logger = logging.getLogger("gateway")
+
+
+class _ProtocolCloseTimeout(TimeoutError):
+    """The runtime exhausted its wait for outstanding protocol tasks."""
 
 
 class _NoSocketServer:
@@ -198,26 +206,32 @@ class ProtocolConnectionRuntime:
         deadline = loop.time() + self._stop_timeout
         close_tasks: list[asyncio.Task[Any]] = []
         try:
-            server.close(close_connections=False)
-            adoptions = tuple(self._adoptions)
-            for adoption in adoptions:
-                _cancel_task(adoption)
-            await _wait_tasks_until(adoptions, deadline, ignore_cancelled=True)
-            for protocol in list(server.websockets):
-                if protocol.state is State.OPEN:
-                    close_task = asyncio.create_task(protocol.close(1001))
-                    close_task.add_done_callback(_consume_task_result)
-                    close_tasks.append(close_task)
-            await _wait_tasks_until(close_tasks, deadline)
-            if server.close_task is not None:
-                await _wait_tasks_until((server.close_task,), deadline)
+            try:
+                server.close(close_connections=False)
+                adoptions = tuple(self._adoptions)
+                for adoption in adoptions:
+                    _cancel_task(adoption)
+                await _wait_tasks_until(adoptions, deadline, ignore_cancelled=True)
+                for protocol in list(server.websockets):
+                    if protocol.state is State.OPEN:
+                        close_task = asyncio.create_task(protocol.close(1001))
+                        close_task.add_done_callback(_consume_task_result)
+                        close_tasks.append(close_task)
+                await _wait_tasks_until(close_tasks, deadline)
+                if server.close_task is not None:
+                    await _wait_tasks_until((server.close_task,), deadline)
+            except _ProtocolCloseTimeout:
+                logger.warning("Protocol drain timed out, aborting %d connections", len(server.websockets))
+                await self._force_close_protocols(server, close_tasks)
+            except BaseException as error:
+                try:
+                    await self._force_close_protocols(server, close_tasks)
+                except BaseException as cleanup_error:
+                    error.add_note(f"Forced protocol cleanup failed: {cleanup_error!r}")
+                raise
             await self._runtime.stop()
         except BaseException as error:
             self._stop_error = error
-            try:
-                await self._force_close_protocols(server, close_tasks)
-            except BaseException as cleanup_error:
-                error.add_note(f"Forced protocol cleanup failed: {cleanup_error!r}")
             raise
         finally:
             self._clear_runtime_state()
@@ -353,4 +367,4 @@ async def _wait_tasks_until(
     if failure is not None:
         raise failure
     if pending:
-        raise asyncio.TimeoutError(f"{len(pending)} protocol task(s) did not finish before the deadline")
+        raise _ProtocolCloseTimeout(f"{len(pending)} protocol task(s) did not finish before the deadline")

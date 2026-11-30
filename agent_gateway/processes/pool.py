@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import logging
 import socket
 import sys
 import uuid
@@ -15,6 +16,12 @@ from agent_gateway.processes.management_protocol import PROTOCOL_VERSION, valida
 from agent_gateway.transport.handoff import HandoffRejected, HandoffSender
 from agent_gateway.transport.handoff_channel import HandoffChannel
 from agent_gateway.transport.handoff_protocol import HandoffIdentity
+
+logger = logging.getLogger("gateway")
+# The child shares one cleanup budget across all runtimes. Leave time for its
+# final management frame and waitpid before falling back to a signal.
+WORKER_CLEANUP_TIMEOUT = 15.0
+_PARENT_STOP_TIMEOUT = WORKER_CLEANUP_TIMEOUT + 3.0
 
 RUNTIME_IDS = ("web-http", "web-ws", "protocol")
 
@@ -137,8 +144,12 @@ class WorkerPool:
 
     async def _expect(self, worker: _Worker, kind: str) -> dict:
         frame = validate_message(await worker.management.receive(), expected=vars(worker.sender.identity))
-        if frame["type"] != kind or frame["pid"] != worker.process.pid:
-            slot = worker.sender.identity.slot_id
+        slot = worker.sender.identity.slot_id
+        if frame.get("pid") != worker.process.pid:
+            raise RuntimeError(f"Worker {slot}: unexpected management frame PID")
+        if frame["type"] == "FAILED":
+            raise RuntimeError(f"Worker {slot}: received FAILED (error_code={frame['error_code']})")
+        if frame["type"] != kind:
             raise RuntimeError(f"Worker {slot}: expected {kind}, received {frame['type']}")
         return frame
 
@@ -149,6 +160,8 @@ class WorkerPool:
         except Exception as error:
             if self._stop_task is None:
                 self._fail(RuntimeError(f"Worker {slot} management channel failed: {type(error).__name__}"))
+            else:
+                logger.warning("Worker did not acknowledge STOP: slot=%d pid=%d, %s", slot, worker.process.pid, error)
             return
         if self._stop_task is None:
             self._fail(RuntimeError(f"Worker {slot} stopped unexpectedly"))
@@ -200,20 +213,24 @@ class WorkerPool:
     async def _stop_worker(self, worker: _Worker) -> None:
         process = worker.process
         watcher = worker.watcher
+        slot = worker.sender.identity.slot_id
         try:
             if process.returncode is None:
                 try:
-                    async with asyncio.timeout(12):
+                    async with asyncio.timeout(_PARENT_STOP_TIMEOUT):
                         await worker.management.send(management_frame("STOP", worker.sender.identity))
                         if watcher is not None:
                             await asyncio.shield(watcher)
                         await process.wait()
-                except (ConnectionError, OSError, TimeoutError):
-                    pass
+                except TimeoutError:
+                    logger.warning("Worker STOP timed out: slot=%d pid=%d", slot, process.pid)
+                except OSError as error:
+                    logger.warning("Worker STOP channel failed: slot=%d pid=%d, %s", slot, process.pid, error)
         finally:
             worker.management.close()
             worker.sender.channel.close()
             if process.returncode is None:
+                logger.warning("Sending SIGTERM to Worker: slot=%d pid=%d", slot, process.pid)
                 try:
                     process.terminate()
                 except ProcessLookupError:
@@ -221,6 +238,7 @@ class WorkerPool:
                 try:
                     await asyncio.wait_for(process.wait(), 2)
                 except TimeoutError:
+                    logger.warning("Sending SIGKILL to Worker: slot=%d pid=%d", slot, process.pid)
                     try:
                         process.kill()
                     except ProcessLookupError:
@@ -228,3 +246,6 @@ class WorkerPool:
                     await process.wait()
             if watcher is not None:
                 await asyncio.gather(watcher, return_exceptions=True)
+            if process.returncode != 0:
+                logger.warning("Worker exited abnormally: slot=%d pid=%d exit_code=%d", slot, process.pid,
+                               process.returncode)

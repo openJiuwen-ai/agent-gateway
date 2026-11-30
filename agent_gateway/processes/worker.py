@@ -11,7 +11,7 @@ import sys
 
 from agent_gateway.processes.channel import ManagementChannel
 from agent_gateway.processes.management_protocol import validate_message
-from agent_gateway.processes.pool import management_frame
+from agent_gateway.processes.pool import WORKER_CLEANUP_TIMEOUT, management_frame
 from agent_gateway.transport.handoff import HandoffReceiver
 from agent_gateway.transport.handoff_channel import HandoffChannel
 from agent_gateway.transport.handoff_protocol import HandoffIdentity
@@ -33,7 +33,7 @@ async def _run(management_fd: int, transfer_fd: int, agent_server_url: str) -> N
         await management.send(management_frame("READY", identity, pid=os.getpid(), stage="management_ready"))
         stop = asyncio.create_task(management.receive(), name="gateway-worker-stop-frame")
         try:
-            async with data_worker(agent_server_url) as (runtimes, web_runtime):
+            async with asyncio.timeout(None) as shutdown, data_worker(agent_server_url) as (runtimes, web_runtime):
                 await management.send(management_frame("RUNTIME_READY", identity, pid=os.getpid(),
                                                        runtime_ids=list(runtimes)))
                 receiver = HandoffReceiver(transfer, identity, runtimes)
@@ -53,6 +53,7 @@ async def _run(management_fd: int, transfer_fd: int, agent_server_url: str) -> N
                     frame = validate_message(stop.result(), expected=vars(identity))
                     if frame["type"] != "STOP":
                         raise RuntimeError("expected Worker STOP")
+                    shutdown.reschedule(asyncio.get_running_loop().time() + WORKER_CLEANUP_TIMEOUT)
                 finally:
                     handoff.cancel()
                     web_closed.cancel()

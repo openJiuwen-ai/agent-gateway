@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import errno
 import logging
 from http import HTTPStatus
 import socket
@@ -15,6 +16,9 @@ from agent_gateway.transport.acceptor_http import HeadRejected, read_request_hea
 from agent_gateway.transport.handoff import HandoffRejected
 
 logger = logging.getLogger("gateway")
+_RETRYABLE_ACCEPT_ERRORS = frozenset({errno.ECONNABORTED, errno.ECONNRESET})
+_ACCEPT_RESOURCE_ERRORS = frozenset({errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
+_ACCEPT_RETRY_DELAY = 0.25
 
 
 class ConnectionAcceptor:
@@ -53,6 +57,17 @@ class ConnectionAcceptor:
             await self._inflight.acquire()
             try:
                 client, _ = await loop.sock_accept(self._listener)
+            except OSError as error:
+                self._inflight.release()
+                if error.errno in _RETRYABLE_ACCEPT_ERRORS:
+                    logger.debug("Connection dropped before accept: %s", error)
+                    await asyncio.sleep(0)  # Repeated immediate errors must leave the loop cancellable.
+                    continue
+                if error.errno in _ACCEPT_RESOURCE_ERRORS:
+                    logger.warning("Cannot accept connection due to resource pressure: %s", error)
+                    await asyncio.sleep(_ACCEPT_RETRY_DELAY)
+                    continue
+                raise
             except BaseException:
                 self._inflight.release()
                 raise

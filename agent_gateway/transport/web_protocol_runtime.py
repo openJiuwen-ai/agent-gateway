@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import socket
 from typing import Literal
 import weakref
@@ -16,6 +17,9 @@ from websockets.protocol import State
 
 from agent_gateway.transport.accepted_socket import adopt_connection
 from agent_gateway.transport.uvicorn_listener import web_protocol_config
+
+
+logger = logging.getLogger("gateway")
 
 
 class _ConnectionSet(set):
@@ -113,6 +117,16 @@ def _single_request_http_protocol(protocol_class: type[asyncio.Protocol]) -> typ
     return SingleRequestHTTPProtocol
 
 
+def _close_socket_quietly(sock: object) -> None:
+    close = getattr(sock, "close", None)
+    if close is None:
+        return
+    try:
+        close()
+    except OSError:
+        return
+
+
 class WebProtocolRuntime:
     """Own adopted HTTP/WS connections and one bounded ASGI lifecycle."""
 
@@ -194,8 +208,14 @@ class WebProtocolRuntime:
                 ),
             )
             self._states.add(state)
-        except BaseException:
-            await state.abort(self._timeout)
+        except BaseException as error:
+            # The callee closes or aborts the descriptor on its failure paths; closing it again is
+            # idempotent and keeps a rejected adoption from relying on that contract.
+            _close_socket_quietly(sock)
+            try:
+                await state.abort(self._timeout)
+            except BaseException as cleanup_error:
+                error.add_note(f"Adopted Web connection cleanup failed: {cleanup_error!r}")
             raise
         finally:
             self._adoptions.discard(task)
@@ -256,14 +276,22 @@ class WebProtocolRuntime:
 
     async def _shutdown(self) -> None:
         error = None
+        drain_timeout = asyncio.timeout(self._timeout)
         try:
-            await asyncio.wait_for(self._drain(), self._timeout)
+            async with drain_timeout:
+                await self._drain()
         except BaseException as failure:
-            error = failure
+            if isinstance(failure, TimeoutError) and drain_timeout.expired():
+                logger.warning("Web drain timed out, aborting remaining connections")
+            else:
+                error = failure
             try:
                 await self._abort_connections()
-            except BaseException as failure:
-                error = failure
+            except BaseException as cleanup_error:
+                if error is None:
+                    error = cleanup_error
+                else:
+                    error.add_note(f"Forced Web cleanup failed: {cleanup_error!r}")
         lifespan = self._lifespan
         if lifespan is not None:
             try:

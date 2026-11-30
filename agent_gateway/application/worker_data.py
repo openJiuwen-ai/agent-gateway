@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from functools import partial
 import json
@@ -115,6 +116,14 @@ async def _no_refresh(_message) -> None:
     pass
 
 
+async def _stop_northbound(web: WebProtocolRuntime, protocol: ProtocolConnectionRuntime) -> None:
+    # Let both runtimes finish even if one reports a real cleanup failure.
+    results = await asyncio.gather(web.stop(), protocol.stop(), return_exceptions=True)
+    failures = [result for result in results if isinstance(result, BaseException)]
+    if failures:
+        raise BaseExceptionGroup("Worker northbound cleanup failed", failures)
+
+
 @asynccontextmanager
 async def data_worker(agent_server_url: str):
     from agent_gateway.application.preparation import callback_framework
@@ -164,10 +173,9 @@ async def data_worker(agent_server_url: str):
         await tui.tui_channel.start()
         web_app = _build_web_app(web)
         web_runtime = WebProtocolRuntime(web_app, ws_per_message_deflate=False, single_request_http=True)
-        cleanup.push_async_callback(web_runtime.stop)
+        protocol = ProtocolConnectionRuntime(tui.protocol_runtime, frame_allowed=is_data_frame, stop_timeout=5)
+        cleanup.push_async_callback(_stop_northbound, web_runtime, protocol)
         await web_runtime.start()
-        protocol = ProtocolConnectionRuntime(tui.protocol_runtime, frame_allowed=is_data_frame)
-        cleanup.push_async_callback(protocol.stop)
         await protocol.start()
         yield {"web-http": web_runtime, "web-ws": _WebSocketAdopter(web_runtime), "protocol": protocol}, web_runtime
 

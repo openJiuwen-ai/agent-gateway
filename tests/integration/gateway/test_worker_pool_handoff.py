@@ -2,7 +2,8 @@
 """Black-box tests of real child processes and the existing northbound handlers."""
 
 import asyncio
-from contextlib import closing
+from contextlib import AsyncExitStack, asynccontextmanager, closing
+import errno
 import json
 import os
 import signal
@@ -23,7 +24,7 @@ pytestmark = pytest.mark.skipif(not management_preflight().supported, reason="re
 
 
 @pytest.fixture
-async def group(tmp_path, monkeypatch):
+def start_group(tmp_path, monkeypatch):
     for name, directory in (("HOME", "home"), ("JIUWENSWARM_HOME", "home"),
                             ("JIUWENSWARM_DATA_DIR", "data"), ("AGENT_GATEWAY_DATA_DIR", "data"),
                             ("AGENTOS_GATEWAY_LOG_DIR", "logs")):
@@ -31,21 +32,33 @@ async def group(tmp_path, monkeypatch):
         path.mkdir(exist_ok=True)
         monkeypatch.setenv(name, str(path))
     monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
-    stub = StubAgentServer().start()
-    group = WorkerGroup(stub.url, workers=2, web_port=0, protocol_port=0, handoff_timeout=2)
-    try:
-        await group.start()
-        yield group
-    finally:
+
+    @asynccontextmanager
+    async def start():
+        stub = StubAgentServer().start()
+        group = WorkerGroup(stub.url, workers=2, web_port=0, protocol_port=0, handoff_timeout=2)
         try:
-            await group.stop()
+            await group.start()
+            yield group
         finally:
-            await asyncio.to_thread(stub.stop)
-    assert all(process.returncode is not None for process in group.pool.processes)
-    for address in group.addresses:
-        with closing(socket.socket()) as listener:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind(address)
+            try:
+                await group.stop()
+            finally:
+                await asyncio.to_thread(stub.stop)
+        assert all(process.returncode is not None for process in group.pool.processes)
+        for address in group.addresses:
+            with closing(socket.socket()) as listener:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                listener.bind(address)
+
+    return start
+
+
+@pytest.fixture
+async def group(start_group):
+    async with start_group() as group:
+        yield group
+    assert [process.returncode for process in group.pool.processes] == [0, 0]
 
 
 async def test_web_stream_and_tui_acp_user_affinity(group):
@@ -163,37 +176,120 @@ async def test_stopping_during_spawn_reaps_the_child(tmp_path, monkeypatch):
     assert not group.addresses
 
 
-async def test_missing_ack_stops_group_and_does_not_retry_another_slot(group):
-    policy = LocalIdentityPolicy()
-    affinity = FixedUserHash(WorkerManifest(group.pool.slots), policy)
-    identity = resolve_local_identity(b"user_id=alice", (), entry="http", policy=policy)
-    worker = group.pool.processes[affinity.select(identity)]
-    worker.send_signal(signal.SIGSTOP)
-    reader, writer = await asyncio.open_connection(*group.addresses[0])
-    try:
-        writer.write(b"GET /healthz?user_id=alice HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        await writer.drain()
-        # Pool failure initiates shutdown. Resume only after the ACK deadline so
-        # the test process can be reaped without waiting for the kill fallback.
+async def test_missing_ack_stops_group_and_does_not_retry_another_slot(start_group):
+    async with start_group() as group:
+        policy = LocalIdentityPolicy()
+        affinity = FixedUserHash(WorkerManifest(group.pool.slots), policy)
+        identity = resolve_local_identity(b"user_id=alice", (), entry="http", policy=policy)
+        worker = group.pool.processes[affinity.select(identity)]
+        worker.send_signal(signal.SIGSTOP)
+        reader, writer = await asyncio.open_connection(*group.addresses[0])
+        try:
+            writer.write(b"GET /healthz?user_id=alice HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            await writer.drain()
+            # Pool failure initiates shutdown. Resume only after the ACK deadline so
+            # the test process can be reaped without waiting for the kill fallback.
+            with pytest.raises(RuntimeError, match="handoff channel closed"):
+                await asyncio.wait_for(group.pool.wait(), 5)
+        finally:
+            if worker.returncode is None:
+                worker.send_signal(signal.SIGCONT)
+            writer.close()
+            await writer.wait_closed()
         with pytest.raises(RuntimeError, match="handoff channel closed"):
-            await asyncio.wait_for(group.pool.wait(), 5)
-    finally:
-        if worker.returncode is None:
-            worker.send_signal(signal.SIGCONT)
+            await asyncio.wait_for(group.wait(), 10)
+        assert reader.at_eof()
+        assert group.pool.adopted_counts == (0, 0)
+
+
+async def test_client_eof_and_worker_exit_release_listeners_and_workers(start_group, caplog):
+    async with start_group() as group:
+        _, writer = await asyncio.open_connection(*group.addresses[0])
+        writer.write(b"GET /ws HTTP/1.1\r\n")
+        await writer.drain()
         writer.close()
         await writer.wait_closed()
-    with pytest.raises(RuntimeError, match="handoff channel closed"):
-        await asyncio.wait_for(group.wait(), 10)
-    assert reader.at_eof()
-    assert group.pool.adopted_counts == (0, 0)
+        os.kill(group.pool.processes[0].pid, signal.SIGKILL)
+        with pytest.raises(RuntimeError, match="Worker 0"):
+            await asyncio.wait_for(group.wait(), 10)
+        killed_exit = -signal.SIGKILL
+        assert [process.returncode for process in group.pool.processes] == [killed_exit, 0]
+        assert any(
+            record.levelname == "WARNING" and "slot=0" in record.message and f"exit_code={killed_exit}" in record.message
+            for record in caplog.records
+        )
 
 
-async def test_client_eof_and_worker_exit_release_listeners_and_workers(group):
-    _, writer = await asyncio.open_connection(*group.addresses[0])
-    writer.write(b"GET /ws HTTP/1.1\r\n")
-    await writer.drain()
-    writer.close()
-    await writer.wait_closed()
-    os.kill(group.pool.processes[0].pid, signal.SIGKILL)
-    with pytest.raises(RuntimeError, match="Worker 0"):
-        await asyncio.wait_for(group.wait(), 10)
+@asynccontextmanager
+async def _ws_without_close_reply(address, path):
+    # Use a raw TCP client so no background WebSocket reader replies to close.
+    reader, writer = await asyncio.open_connection(*address)
+    try:
+        writer.write(
+            f"GET {path}?user_id=alice HTTP/1.1\r\nHost: localhost\r\n"
+            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n".encode("ascii")
+        )
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        assert head.startswith(b"HTTP/1.1 101"), head
+        yield reader
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+@pytest.mark.parametrize("entries", [((0, "/ws"),), ((1, "/tui"),), ((0, "/ws"), (1, "/tui"))],
+                         ids=["web", "tui", "same-worker"])
+async def test_stop_reaps_workers_cleanly_when_clients_ignore_close(group, entries):
+    async with AsyncExitStack() as clients:
+        readers = [await clients.enter_async_context(_ws_without_close_reply(group.addresses[port], path))
+                   for port, path in entries]
+        # A client may see 101 before the parent receives the fd acknowledgement.
+        async with asyncio.timeout(5):
+            while sum(group.pool.adopted_counts) < len(entries):
+                await asyncio.sleep(0.01)
+        assert sorted(group.pool.adopted_counts) == [0, len(entries)]
+        await asyncio.wait_for(group.stop(), 20)
+        assert [process.returncode for process in group.pool.processes] == [0, 0]
+        for reader in readers:
+            # Read the last frames and verify that the TCP connection closed.
+            assert await asyncio.wait_for(reader.read(), 2)
+            assert reader.at_eof()
+
+
+@pytest.mark.parametrize("accept_errno", [errno.ECONNABORTED, errno.EMFILE])
+async def test_recoverable_accept_error_keeps_admitting_connections(start_group, monkeypatch, accept_errno):
+    loop = asyncio.get_running_loop()
+    accept = loop.sock_accept
+    injected = False
+
+    async def accept_with_one_error(listener):
+        nonlocal injected
+        if not injected:
+            injected = True
+            raise OSError(accept_errno, "injected accept failure")
+        return await accept(listener)
+
+    monkeypatch.setattr(loop, "sock_accept", accept_with_one_error)
+    async with start_group() as group:
+        async with httpx.AsyncClient(trust_env=False, timeout=3) as client:
+            host, port = group.addresses[0]
+            response = await client.get(f"http://{host}:{port}/healthz?user_id=alice")
+        assert response.json() == {"status": "ok"}
+        assert all(process.returncode is None for process in group.pool.processes)
+        await group.stop()
+        assert [process.returncode for process in group.pool.processes] == [0, 0]
+
+
+async def test_invalid_listener_still_stops_worker_group(start_group, monkeypatch):
+    async def accept_with_invalid_listener(_listener):
+        raise OSError(errno.EBADF, "injected invalid listener")
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "sock_accept", accept_with_invalid_listener)
+    async with start_group() as group:
+        with pytest.raises(OSError) as error:
+            await asyncio.wait_for(group.wait(), 5)
+        assert error.value.errno == errno.EBADF
+        assert [process.returncode for process in group.pool.processes] == [0, 0]
