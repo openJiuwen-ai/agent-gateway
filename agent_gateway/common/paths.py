@@ -88,9 +88,25 @@ _root_dir: Path | None = None
 _initialized: bool = False
 
 
+def _legacy_data_layout_enabled() -> bool:
+    """``AGENT_GATEWAY_DATA_LAYOUT``（旧名 ``JIUWENSWARM_DATA_LAYOUT``）= ``legacy``
+    → 旧布局开关，设置后业务路径回到老平铺布局。
+
+    仅供 develop 代码回合时的问题排查：须在**首次启动前**设置——一旦按
+    新布局迁移过（数据在 profile/、兼容软链已建），再设置本变量不会把数据搬回
+    旧位置。与 jiuwenswarm 仓同名开关语义一致（母仓写旧名，本侧经 env_names
+    兼容读取），两进程必须同布局。
+    """
+    return (env_names.get(env_names.DATA_LAYOUT) or "").strip().lower() == "legacy"
+
+
 def get_profile_data_dir() -> Path:
     """Return the durable user-data directory shared by enterprise Pods."""
-    return get_user_workspace_dir() / _PROFILE_DIR_NAME
+    root = get_user_workspace_dir()
+    if _legacy_data_layout_enabled():
+        # 旧布局：用户数据平铺在数据根，不收敛进 profile/
+        return root
+    return root / _PROFILE_DIR_NAME
 
 
 def get_application_plugins_dir() -> Path:
@@ -325,7 +341,8 @@ def _legacy_business_paths(root: Path, profile: Path) -> dict[Path, Path]:
 
 def repair_windows_legacy_links() -> None:
     """Repair missing Windows compatibility links after loading runtime dotenv."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or _legacy_data_layout_enabled():
+        # legacy 布局下老路径即数据本体所在，无需指向 profile 的兼容链接。
         return
     from agent_gateway.enterprise.edition import is_enterprise
 
@@ -341,9 +358,13 @@ def _migrate_legacy_checkpoint_and_logs() -> None:
 
     系统目录（config、logs、auth、runtime 等）继续位于数据根，不做迁移。
     未发布的 domain/infra 中间布局不属于升级路径。
+
+    legacy 旧布局开关（``JIUWENSWARM_DATA_LAYOUT=legacy``）下直接返回：
+    数据本就平铺在数据根（此时 profile 解析为数据根，迁移映射退化为
+    自映射/交叉搬运），不搬迁、不建兼容软链。
     """
     global _legacy_migration_done
-    if _legacy_migration_done:
+    if _legacy_migration_done or _legacy_data_layout_enabled():
         return
     links_ok = True
 
