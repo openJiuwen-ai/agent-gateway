@@ -102,11 +102,11 @@ from agent_gateway.extensions.agentos.agentos_router.stale_cleanup import (
 from agent_gateway.extensions.agentos.registry_watcher.decode import (
     web_svc_port as _web_svc_port,
 )
-from agent_gateway.extensions.auth.common import (
-    extract_token_from_path_and_headers,
-    headers_to_dict,
+from agent_gateway.extensions.agentos.agentos_router.iam_token_authenticator import (
+    IamTokenAuthenticator,
 )
-from agent_gateway.extensions.auth.credential_authenticator import AuthContext, AuthResult
+from agent_gateway.extensions.auth.credential_authenticator import AuthResult
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.ssh_key_issuer import SshKeyIssuer
 from agent_gateway.extensions.agentos.agentos_router.backend import (
     AGENT_GENERATION_ENV,
@@ -247,10 +247,6 @@ USER_DIRECTORY_ENV_KEY = "JIUWENSWARM_USER_DIRECTORY"
 _TEAM_MODES = frozenset({"team", "code.team", "team.plan"})
 # Web/TUI 握手成功后预热内置沙箱；SSH/IM 等不走 agentserver WS，不预热。
 _CONNECT_WARMUP_CHANNELS = frozenset(
-    {ChannelType.WEB.value, ChannelType.CLI.value}
-)
-# Web/TUI 连接的身份是握手时声明的 user_id（query / X-User-Id）；IAM 启用时须属于该 token。
-_DECLARED_IDENTITY_CHANNELS = frozenset(
     {ChannelType.WEB.value, ChannelType.CLI.value}
 )
 
@@ -746,6 +742,7 @@ class ManagedRouter(SouthboundAgentClient):
         self._current_agent_types: dict[str, str] = {}
         self._inflight_switches: set[asyncio.Task[Any]] = set()
         self._auth_client = auth_client
+        self._gate = UnifiedGate(IamTokenAuthenticator(auth_client, logger=logger))
         # 延迟清理任务：user_id → pending cleanup task
         self._pending_cleanups: dict[str, asyncio.Task[None]] = {}
         # Web/TUI 连接预热：user_id → in-flight warmup task（同用户合并）
@@ -841,146 +838,6 @@ class ManagedRouter(SouthboundAgentClient):
             return None
         return await refresh(refresh_token)
 
-    @staticmethod
-    def _header_user_id(headers: Mapping[str, str]) -> str:
-        lowered = {str(k).lower(): str(v or "") for k, v in headers.items()}
-        return str(lowered.get("x-user-id", "") or "").strip()
-
-    @staticmethod
-    def _header_values(headers: Any, name: str) -> list[str]:
-        """Every value of one header, repeats included, from any header container in use."""
-        for getter in ("getlist", "get_all"):  # Starlette (Web), websockets (TUI)
-            get_values = getattr(headers, getter, None)
-            if callable(get_values):
-                return [str(value) for value in get_values(name)]
-        items = getattr(headers, "items", None)
-        if not callable(items):
-            return []
-        return [str(value) for key, value in items() if str(key).lower() == name.lower()]
-
-    def _bind_declared_user(
-        self,
-        path: str,
-        headers: Any,
-        result: AuthResult,
-        *,
-        channel: str,
-        remote: str,
-    ) -> AuthResult | None:
-        """Bind the user a Web or TUI connection declares to the token, or refuse the connection.
-
-        The connection's identity is the user_id it declares (query ``user_id``
-        or ``X-User-Id``), and AgentServer checks Session ownership against it.
-        Each source may declare once: a header container and a dict view of it
-        pick different values from repeats. Every declared value must be the
-        token's username; declaring nothing is allowed. The IAM user id is not
-        accepted, unlike on ``/file-api`` and the web proxy: runtimes, workspaces
-        and Session owners are keyed by username, so a connection named by its
-        IAM user id would not reach that user's own Sessions. When IAM names no
-        username there is no name to bind to, so every declaration is refused.
-        For Web the verified identity is recorded as
-        ``extensions["connection_user_id"]``, so the connection uses exactly the
-        name that was checked instead of reading the request again.
-        """
-        query_values = urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("user_id", [])
-        header_values = self._header_values(headers, "x-user-id")
-        if len(query_values) > 1 or len(header_values) > 1:
-            return self._refuse_declared_user(
-                result, "AMBIGUOUS_USER_ID", "user_id 声明不唯一", channel=channel, remote=remote,
-            )
-        declared_query = query_values[0].strip() if query_values else ""
-        declared_header = header_values[0].strip() if header_values else ""
-        username = ""
-        if isinstance(result.extensions, dict):
-            username = str(result.extensions.get("username") or "").strip()
-        declared = {value for value in (declared_query, declared_header) if value}
-        if not declared <= {username}:
-            return self._refuse_declared_user(
-                result, "USER_MISMATCH", "user_id 与 token 不匹配", channel=channel, remote=remote,
-                declared=declared,
-            )
-        if channel == ChannelType.WEB.value:
-            result.extensions = {**(result.extensions or {}), "connection_user_id": username if declared else ""}
-        return None
-
-    @staticmethod
-    def _refuse_declared_user(
-        result: AuthResult,
-        code: str,
-        error: str,
-        *,
-        channel: str,
-        remote: str,
-        declared: set[str] | None = None,
-    ) -> AuthResult:
-        log_agentos(
-            logger,
-            logging.WARNING,
-            "auth.user_mismatch",
-            user_id=result.user_id,
-            declared=",".join(sorted(declared or ())),
-            channel=channel,
-            remote=remote,
-            error=code,
-        )
-        return AuthResult(success=False, error=error, extensions={"error_code": code})
-
-    async def _verify_request_token(
-        self,
-        *,
-        token: str | None,
-        headers: Mapping[str, str],
-        remote: str,
-        channel: str,
-    ) -> AuthResult:
-        auth_client = self._auth_client
-        if not self.auth_enabled or auth_client is None:
-            # auth 未启用时回落使用握手头里的 X-User-Id，
-            # 否则 user_id 为空会跳过连接计数/延迟清理，导致 agent 泄漏不回收。
-            fallback_user_id = self._header_user_id(headers)
-            fields: dict[str, Any] = {
-                "user_id": fallback_user_id,
-                "channel": channel,
-                "remote": remote,
-            }
-            if not fallback_user_id:
-                fields["uid_empty"] = "yes"
-            log_agentos(logger, logging.DEBUG, "auth.skip", **fields)
-            return AuthResult(
-                success=True,
-                user_id=fallback_user_id,
-            )
-        context = AuthContext(
-            channel_type=channel,
-            credentials={"token": token or ""},
-            headers=dict(headers),
-            remote_addr=remote,
-        )
-        result = await auth_client.authenticate(context)
-        if result.success:
-            log_agentos(
-                logger,
-                logging.INFO,
-                "auth.ok",
-                user_id=result.user_id,
-                channel=channel,
-                remote=remote,
-            )
-        else:
-            error_code = ""
-            if isinstance(result.extensions, dict):
-                error_code = str(result.extensions.get("error_code") or "")
-            log_agentos(
-                logger,
-                logging.WARNING,
-                "auth.deny",
-                user_id=result.user_id,
-                channel=channel,
-                remote=remote,
-                error=error_code or result.error or "unauthorized",
-            )
-        return result
-
     async def authenticate_http(
         self,
         *,
@@ -994,31 +851,21 @@ class ManagedRouter(SouthboundAgentClient):
 
         ``/file-api/download?token=`` carries a file-location token, not an IAM
         credential; callers must pass ``allow_query_token=False`` on that path.
+
+        The decision itself lives in ``IamTokenAuthenticator``; this method only
+        hands over the request facts and maps the gate decision back to the
+        legacy ``AuthResult`` so every caller keeps the same shape.
         """
         token_path = path if allow_query_token else urllib.parse.urlparse(path).path
-        header_map = headers_to_dict(headers)
-        token = extract_token_from_path_and_headers(token_path, header_map or headers)
-        result = await self._verify_request_token(
-            token=token,
-            headers=header_map,
-            remote=remote,
+        request = GateRequest(
+            entry=GateEntry.HTTP_REQUEST,
             channel=channel,
+            path=token_path,
+            headers=headers,
+            remote=remote,
         )
-        if result.success and self.auth_enabled and channel in _DECLARED_IDENTITY_CHANNELS:
-            # The original container: a dict view keeps only one of repeated values.
-            refused = self._bind_declared_user(path, headers, result, channel=channel, remote=remote)
-            if refused is not None:
-                return refused
-        if channel == "web" and result.success:
-            if self.auth_enabled:
-                if not str(result.user_id or "").strip():
-                    return AuthResult(success=False, error="authenticated user identity is missing")
-            else:
-                query = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
-                query_user_id = str((query.get("user_id") or [""])[0] or "").strip()
-                if query_user_id:
-                    result.user_id = query_user_id
-        return result
+        return (await self._gate.decide(request)).to_auth_result()
+
 
     def set_key_issuer(
         self,

@@ -165,6 +165,25 @@ class TestGateDecision:
         assert result == legacy
         assert "error_code" not in result.extensions
 
+    def test_deny_with_extensions_passes_them_through(self):
+        """调用方给了完整的 extensions 时原样透出，不按 code 另生成"""
+        result = GateDecision.deny(
+            "Token 无效或已过期", "INVALID_TOKEN", extensions={"error_code": "INVALID_TOKEN", "k": 1}
+        ).to_auth_result()
+        assert result == AuthResult(
+            success=False,
+            error="Token 无效或已过期",
+            extensions={"error_code": "INVALID_TOKEN", "k": 1},
+        )
+
+    def test_deny_extensions_are_copied(self):
+        """映射结果里的 extensions 是副本"""
+        source = {"error_code": "INVALID_TOKEN"}
+        decision = GateDecision.deny("bad", "INVALID_TOKEN", extensions=source)
+        result = decision.to_auth_result()
+        result.extensions["k"] = 1
+        assert decision.extensions == {"error_code": "INVALID_TOKEN"}
+
     def test_to_auth_result_copies_extensions(self):
         """调用方改返回值里的 extensions，不影响契约"""
         identity = IdentityContract(

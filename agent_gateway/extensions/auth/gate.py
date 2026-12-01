@@ -66,15 +66,24 @@ class GateDecision:
     outcome: GateOutcome
     identity: IdentityContract | None = None
     error: str = ""
-    code: str = ""
+    code: str = ""  # 沿用既有的 error_code 取值，用于日志
+    # 拒绝时沿用的完整 extensions（认证器自己的失败结果可能带更多键）；为空时按 code 生成。
+    extensions: Mapping[str, Any] = field(default_factory=dict)
 
     @classmethod
     def allow(cls, identity: IdentityContract | None = None) -> GateDecision:
         return cls(outcome=GateOutcome.ALLOW, identity=identity)
 
     @classmethod
-    def deny(cls, error: str, code: str = "") -> GateDecision:
-        return cls(outcome=GateOutcome.DENY, error=error, code=code)
+    def deny(
+        cls,
+        error: str,
+        code: str = "",
+        extensions: Mapping[str, Any] | None = None,
+    ) -> GateDecision:
+        return cls(
+            outcome=GateOutcome.DENY, error=error, code=code, extensions=dict(extensions or {})
+        )
 
     @property
     def allowed(self) -> bool:
@@ -83,8 +92,9 @@ class GateDecision:
     def to_auth_result(self) -> AuthResult:
         """映射成既有 ``AuthResult``，调用方拿到的形状与归一前一致。
 
-        放行结果只多一个 ``identity_source`` 键；拒绝结果与既有失败结果完全一致，
-        没有错误码时连 ``error_code`` 键都没有。
+        放行结果只多一个 ``identity_source`` 键；拒绝结果与既有失败结果完全一致：
+        调用方给了 ``extensions`` 就原样透出，否则按 ``code`` 生成，没有错误码时连
+        ``error_code`` 键都没有。
         """
         if self.outcome is GateOutcome.ALLOW:
             if self.identity is None:
@@ -94,6 +104,10 @@ class GateDecision:
                 extensions["identity_source"] = self.identity.identity_source.value
             return AuthResult(
                 success=True, user_id=self.identity.user_id or "", extensions=extensions
+            )
+        if self.extensions:
+            return AuthResult(
+                success=False, user_id="", error=self.error, extensions=dict(self.extensions)
             )
         extensions = {"error_code": self.code} if self.code else {}
         return AuthResult(success=False, user_id="", error=self.error, extensions=extensions)
