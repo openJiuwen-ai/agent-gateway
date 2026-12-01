@@ -69,7 +69,7 @@ class TestGateRequest:
         assert request.path == ""
         assert request.query == {}
         assert request.headers is None
-        assert request.remote == ""
+        assert request.remote is None
         assert request.connection_user_id is None
 
     def test_repr_hides_path_query_and_headers(self):

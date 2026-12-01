@@ -43,8 +43,9 @@ class GateRequest:
     path: str = ""
     query: Mapping[str, str] = field(default_factory=dict)  # 单值视图；重复值的识别仍看原始 path 与 headers
     headers: Any = None  # 原始头容器，保留 getlist / get_all
-    remote: str = ""
-    connection_user_id: str | None = None  # WS 帧入口：握手已绑定的连接身份
+    # 来源地址：HTTP 入口传客户端主机字符串；WS 入口传 (host, port)，与信任开关的入参一致。
+    remote: Any = None
+    connection_user_id: str | None = None  # 握手已绑定的连接身份（握手入口）；WS 帧入口沿用
 
     def __post_init__(self) -> None:
         # 允许用字符串构造请求；入口始终以 GateEntry 保存，未知取值在构造时就报错。
@@ -133,13 +134,20 @@ _ENTRY_METHODS = {
 
 
 class UnifiedGate:
-    """按入口把请求交给场景认证器并记录决策；不捕获认证器的异常。"""
+    """按入口把请求交给场景认证器并记录决策；不捕获认证器的异常。
 
-    def __init__(self, authenticator: GateAuthenticator) -> None:
+    ``allow_level`` 是放行决策的日志级别。每个业务请求都会经过的入口（企业 HTTP 分发）
+    用 DEBUG，避免每个请求多一行 INFO；握手与鉴权开关路径用默认的 INFO。
+    """
+
+    def __init__(
+        self, authenticator: GateAuthenticator, *, allow_level: int = logging.INFO
+    ) -> None:
         for method_name in _ENTRY_METHODS.values():
             if not callable(getattr(authenticator, method_name, None)):
                 raise TypeError(f"authenticator is missing {method_name}()")
         self._authenticator = authenticator
+        self._allow_level = allow_level
 
     @property
     def scenario(self) -> str:
@@ -164,5 +172,6 @@ class UnifiedGate:
                 else None
             ),
             code=decision.code,
+            allow_level=self._allow_level,
         )
         return decision

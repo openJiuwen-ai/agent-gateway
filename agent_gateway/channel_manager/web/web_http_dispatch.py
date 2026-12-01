@@ -14,7 +14,11 @@ from e2a.message import Message
 from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
 from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
 from agent_gateway.enterprise import is_enterprise
-from agent_gateway.channel_manager.web.client_trust import trust_client_identity_headers
+from agent_gateway.channel_manager.web.trusted_header_authenticator import (
+    TrustedHeaderAuthenticator,
+    routing_identity_from_headers,
+)
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
 from agent_gateway.channel_manager.web.outbound import (
     HttpJsonOutbound,
@@ -77,17 +81,7 @@ def _build_http_ext(
 
 def resolve_http_routing_identity(headers: Any, client_host: str | None) -> dict[str, str]:
     """Resolve notification scope through the same trusted headers as RPC ingress."""
-    from agent_gateway.common.request_identity import normalize_routing_identity
-
-    hdrs = _header_map(headers)
-    if not trust_client_identity_headers(client_host):
-        return {}
-    return normalize_routing_identity({
-        "user_id": _get_header(hdrs, "X-User-Id"),
-        "group_id": _get_header(hdrs, "X-Group-Id"),
-        "bot_id": _get_header(hdrs, "X-Bot-Id"),
-        "gateway_id": _get_header(hdrs, "X-Gateway-Id"),
-    })
+    return routing_identity_from_headers(headers, client_host)
 
 
 async def _intercept_http_dispatch(
@@ -156,8 +150,19 @@ async def dispatch_http_request(
         header_session_id=_get_header(hdrs, "X-Session-Id"),
         bind_param=bind_session_param,
     )
-    trust_tenant_headers = trust_client_identity_headers(client_host)
-    user_id = _get_header(hdrs, "X-User-Id") if trust_tenant_headers else None
+    # 身份取值收在 TrustedHeaderAuthenticator 里。这个入口每个业务请求都会经过，
+    # 放行决策只记 DEBUG；is_enterprise 取本模块的名字，既有用例会替换它。
+    identity = (
+        await UnifiedGate(
+            TrustedHeaderAuthenticator(is_enterprise=is_enterprise), allow_level=logging.DEBUG
+        ).decide(
+            GateRequest(
+                entry=GateEntry.HTTP_REQUEST, channel="web", headers=hdrs, remote=client_host
+            )
+        )
+    ).identity
+    trust_tenant_headers = bool(identity.extensions["trusted"])
+    user_id = identity.user_id
     channel_id_hdr = _get_header(hdrs, "X-Channel-Id") or "web"
     app_id = _get_header(hdrs, "X-App-Id") or "default"
 
@@ -172,7 +177,7 @@ async def dispatch_http_request(
     )
 
     channel.register_request_outbound(outbound)
-    _routing = resolve_http_routing_identity(hdrs, client_host)
+    _routing = dict(identity.scope)
 
     # P4：会话绑定之后、租户头信任判断之前触发，既能拿到 session 又能回填身份。
     # deny/consume 由扩展向 outbound 注入合成 res 帧，调用方现有 wait_response
@@ -244,24 +249,10 @@ async def dispatch_http_request(
     from agent_gateway.common.request_identity import (
         apply_agent_identity_metadata,
         apply_routing_metadata,
-        normalize_agent_identity,
     )
 
     setattr(outbound, "_web_routing", _routing)
-    # 展示身份是企业版能力：个人版入口不采信（回环或显式开启信任开关
-    # 只影响路由身份，展示身份仍不下发）。
-    _agent_identity = (
-        normalize_agent_identity(
-            {
-                "agent_name": _get_header(hdrs, "X-Agent-Name"),
-                "agent_id": _get_header(hdrs, "X-Agent-Identity-Id"),
-                "runtime_template_id": _get_header(hdrs, "X-Runtime-Template-Id"),
-                "agent_template_id": _get_header(hdrs, "X-Agent-Template-Id"),
-            }
-        )
-        if trust_tenant_headers and is_enterprise()
-        else {}
-    )
+    _agent_identity = dict(identity.extensions["agent_identity"])
     _meta = apply_agent_identity_metadata(
         apply_routing_metadata(
             {

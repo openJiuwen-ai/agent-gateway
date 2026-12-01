@@ -31,7 +31,11 @@ from agent_gateway.channel_manager.base import (
     ConnectHook,
     RobotMessageRouter,
 )
-from agent_gateway.channel_manager.web.client_trust import trust_client_identity_headers
+from agent_gateway.channel_manager.web.trusted_header_authenticator import (
+    TrustedHeaderAuthenticator,
+)
+from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     new_web_proxy_client_session,
@@ -768,20 +772,11 @@ class WebChannel(BaseWsChannel):
 
     @staticmethod
     def _extract_query_user_id(flat_query: dict[str, str]) -> str | None:
-        uid = str(flat_query.get("user_id", "") or "").strip()
-        return uid or None
+        return _trusted.query_user_id(flat_query)
 
     @staticmethod
     def _extract_ws_header_user_id(ws: Any) -> str | None:
-        headers = (
-            getattr(getattr(ws, "request", None), "headers", None)
-            or getattr(ws, "request_headers", None)
-        )
-        raw = get_header_value(headers, "X-User-Id")
-        if raw is None:
-            return None
-        text = str(raw).strip()
-        return text or None
+        return _trusted.header_user_id(_trusted.ws_header_source(ws))
 
     @classmethod
     def _resolve_connection_user_id(cls, flat_query: dict[str, str], ws: Any) -> str | None:
@@ -791,11 +786,10 @@ class WebChannel(BaseWsChannel):
         # （/home/agentos/users/<username>），用 UUID 会导致建沙箱时目录校验失败。
         # IAM 启用时握手已把声明值绑定到 token，并按同一优先级记下结果；直接使用它，
         # 不再重读 query / 头，避免读到握手未校验的值。
-        verified = getattr(ws, "verified_user_id", None)
-        if isinstance(verified, str):
-            connection_user_id = verified or None
-        else:
-            connection_user_id = cls._extract_query_user_id(flat_query) or cls._extract_ws_header_user_id(ws)
+        # 取值规则本身在 TrustedHeaderAuthenticator 里。
+        connection_user_id = _trusted.connection_user_id(
+            getattr(ws, "verified_user_id", None), flat_query, ws
+        )
         setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, connection_user_id)
         return connection_user_id
 
@@ -2235,23 +2229,30 @@ class WebChannel(BaseWsChannel):
         )
         # 连接级权威身份：user_id + group/bot/gateway（进站时再拆到顶层 / routing）。
         # user_id 取上面解析出的连接身份（IAM 启用时即握手校验过的值），其余字段取 query。
-        from agent_gateway.common.request_identity import (
-            normalize_agent_identity_query,
-            normalize_routing_identity,
-        )
+        # 取值规则收在 TrustedHeaderAuthenticator；每次连接记一行门禁决策。
         from agent_gateway.enterprise import is_enterprise
 
-        _routing = normalize_routing_identity(
-            {"user_id": connection_user_id} if connection_user_id else None,
-            _flat_query,
-        )
+        identity = (
+            await UnifiedGate(TrustedHeaderAuthenticator(is_enterprise=is_enterprise)).decide(
+                GateRequest(
+                    entry=GateEntry.WS_HANDSHAKE,
+                    channel="web",
+                    path=raw_path,
+                    query=_flat_query,
+                    headers=_trusted.ws_header_source(ws),
+                    remote=remote,
+                    connection_user_id=getattr(ws, "verified_user_id", None),
+                )
+            )
+        ).identity
+        _routing = dict(identity.scope)
         setattr(ws, "_web_routing", _routing)
         # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，
         # 每条消息再写入 metadata.agent_identity 供 AgentServer 落盘。
         # 与 HTTP 入口共用同一个信任开关，且仅企业版采信：个人版（含回环与
         # 显式开启信任开关）不接收展示身份，metadata 与 REST 透传均不携带。
-        if is_enterprise() and trust_client_identity_headers(remote):
-            setattr(ws, "_web_agent_identity", normalize_agent_identity_query(_flat_query))
+        if identity.extensions["display_trusted"]:
+            setattr(ws, "_web_agent_identity", dict(identity.extensions["agent_identity"]))
         if is_enterprise() and not _routing.get("bot_id"):
             logger.warning(
                 "WebChannel 新连接缺少 bot_id: remote=%s routing=%s",
