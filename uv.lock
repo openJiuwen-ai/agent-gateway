@@ -67,7 +67,6 @@ dependencies = [
     { name = "openai" },
     { name = "openjiuwen" },
     { name = "openjiuwen-e2a" },
-    { name = "openjiuwen-runtime-foundation" },
     { name = "opentelemetry-api" },
     { name = "opentelemetry-exporter-otlp-proto-grpc" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
@@ -92,12 +91,16 @@ dependencies = [
 a2a = [
     { name = "a2a-sdk", extra = ["http-server"] },
 ]
+enterprise = [
+    { name = "openjiuwen-runtime-foundation" },
+]
 ssh = [
     { name = "asyncssh" },
 ]
 test = [
     { name = "a2a-sdk", extra = ["http-server"] },
     { name = "asyncssh" },
+    { name = "openjiuwen-runtime-foundation" },
     { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
@@ -134,7 +137,8 @@ requires-dist = [
     { name = "openai", specifier = ">=1.0,<3" },
     { name = "openjiuwen", git = "https://gitcode.com/openJiuwen/agent-core.git?rev=7960a5a10a883f0025f6fcc9640b4c9cc918bccc" },
     { name = "openjiuwen-e2a", git = "https://gitcode.com/openJiuwen/agent-protocol.git?subdirectory=openjiuwen-e2a&rev=10ad4a2eeff11e0600c06a8235a797c5dd9f0a38" },
-    { name = "openjiuwen-runtime-foundation", specifier = "==0.1.2b1" },
+    { name = "openjiuwen-runtime-foundation", marker = "extra == 'enterprise'", specifier = "==0.1.2b1" },
+    { name = "openjiuwen-runtime-foundation", marker = "extra == 'test'", specifier = "==0.1.2b1" },
     { name = "opentelemetry-api", specifier = ">=1.45.1" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", specifier = ">=1.45.1" },
     { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.45.1" },
@@ -158,7 +162,7 @@ requires-dist = [
     { name = "websockets", specifier = ">=12.0,<16" },
     { name = "wecom-aibot-sdk", specifier = ">=1.0.5,<2" },
 ]
-provides-extras = ["a2a", "ssh", "test"]
+provides-extras = ["a2a", "enterprise", "ssh", "test"]
 
 [package.metadata.requires-dev]
 dev = [

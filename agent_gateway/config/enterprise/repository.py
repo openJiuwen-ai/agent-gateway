@@ -9,11 +9,8 @@ from agent_gateway.config.enterprise.catalog import (
     EnterpriseRecordSpec,
     get_enterprise_record_spec,
 )
-from agent_gateway.config.enterprise.tables.application_config_models import (
-    POLL_REVISION_TABLES,
-)
 from agent_gateway.storage.protocols.persistent import PersistentStore
-from agent_gateway.storage.revision import revision_of
+from agent_gateway.storage.revision import POLL_REVISION_TABLES, revision_of
 
 _LIST_ALL_CAP = 10_000
 

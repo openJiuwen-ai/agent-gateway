@@ -8,6 +8,14 @@ from typing import Any, TypeVar
 
 T = TypeVar("T")
 
+# 配置轮询通过 revision 发现变更。user_preference 通过懒缓存点查同步。
+POLL_REVISION_TABLES = frozenset({
+    "channel_config",
+    "log_masking_rule",
+    "logging_config",
+    "audit_log_config",
+})
+
 
 class ExpectedRevision:
     """更新条件，不是要写入的新版本。
@@ -68,6 +76,7 @@ async def retry_on_revision_conflict(
 
 __all__ = [
     "ExpectedRevision",
+    "POLL_REVISION_TABLES",
     "RevisionConflictError",
     "is_expected_revision",
     "retry_on_revision_conflict",

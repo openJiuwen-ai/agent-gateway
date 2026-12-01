@@ -7,6 +7,8 @@ from openjiuwen_runtime.foundation.db.table_def import (
     TableDefinition,
 )
 
+from agent_gateway.storage.revision import POLL_REVISION_TABLES as POLL_REVISION_TABLES
+
 CHANNEL_CONFIG_TABLE_DEF = TableDefinition(
     table_name="channel_config",
     columns=[
@@ -294,12 +296,3 @@ USER_PREFERENCE_TABLE_DEF = TableDefinition(
         IndexDefinition(["user_id"], unique=True),
     ],
 )
-
-# config_poll 用 revision 发现变更。更新由数据库执行 revision = revision + 1。
-# user_preference 不进此集合：禁止全表 poll，由懒缓存点查同步（见 UserPreferenceService）。
-POLL_REVISION_TABLES = frozenset({
-    CHANNEL_CONFIG_TABLE_DEF.table_name,
-    LOG_MASKING_RULE_TABLE_DEF.table_name,
-    LOGGING_CONFIG_TABLE_DEF.table_name,
-    AUDIT_LOG_CONFIG_TABLE_DEF.table_name,
-})

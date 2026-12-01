@@ -7,12 +7,10 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
 
-from agent_gateway.config.enterprise.tables.application_config_models import (
-    POLL_REVISION_TABLES,
-)
 from agent_gateway.storage.protocols.persistent import PersistentStore
 from agent_gateway.storage.revision import (
     ExpectedRevision,
+    POLL_REVISION_TABLES,
     RevisionConflictError,
     retry_on_revision_conflict,
     revision_of,

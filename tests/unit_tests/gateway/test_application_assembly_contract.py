@@ -35,6 +35,83 @@ for key in ('JIUWENSWARM_HOME', 'JIUWENSWARM_DATA_DIR', 'AGENTOS_GATEWAY_LOG_DIR
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("profile", ["personal", "agentos"])
+def test_non_enterprise_assembly_without_runtime_foundation(tmp_path: Path, profile: str) -> None:
+    env = os.environ.copy()
+    env["JIUWENSWARM_EDITION"] = "personal"
+    env["JIUWENSWARM_RUNTIME_PROFILE"] = profile
+    env["GATEWAY_AGENT_CLIENT_MODE"] = ""
+    config_dir = tmp_path / "config"
+    env["JIUWENSWARM_GATEWAY_CONFIG_DIR"] = str(config_dir)
+    if profile == "agentos":
+        config_dir.mkdir()
+        (config_dir / "config.yaml").write_text(
+            "gateway:\n  agent_client:\n    type: agentos_router\n",
+            encoding="utf-8",
+        )
+    for key, suffix in [
+        ("JIUWENSWARM_HOME", "home"),
+        ("JIUWENSWARM_DATA_DIR", "data"),
+        ("AGENTOS_GATEWAY_LOG_DIR", "logs"),
+    ]:
+        env[key] = str(tmp_path / suffix)
+
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import asyncio
+import importlib.abc
+import os
+import sys
+
+class WithoutFoundation(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname == "openjiuwen_runtime" or fullname.startswith("openjiuwen_runtime."):
+            raise ModuleNotFoundError("Runtime Foundation is not installed", name=fullname)
+
+sys.meta_path.insert(0, WithoutFoundation())
+
+from agent_gateway import app_gateway
+from agent_gateway.extensions.runtime_management_extension.extension import register_extensions
+from agent_gateway.enterprise.team.abandoned_hold import (
+    release_abandoned_holds, run_abandoned_hold_release_loop,
+)
+
+from agent_gateway.common.config import get_config
+from agent_gateway.config.channel.access import get_channel_config_repository
+from agent_gateway.config.logging.access import get_logging_config_repository
+from agent_gateway.config.memory.access import get_memory_config_repository
+from agent_gateway.config.permissions.access import get_permissions_config_repository
+from agent_gateway.storage_assembly import (
+    setup_gateway_storage_repositories, teardown_gateway_storage_repositories,
+)
+
+async def verify_storage():
+    cfg = get_config()
+    if os.environ["JIUWENSWARM_RUNTIME_PROFILE"] == "agentos":
+        assert cfg["gateway"]["agent_client"]["type"] == "agentos_router"
+    ctx = await setup_gateway_storage_repositories(cfg)
+    assert ctx is not None
+    try:
+        assert get_channel_config_repository() is not None
+        assert get_logging_config_repository() is not None
+        assert get_memory_config_repository() is not None
+        assert get_permissions_config_repository() is not None
+    finally:
+        await teardown_gateway_storage_repositories(ctx)
+
+asyncio.run(verify_storage())
+assert asyncio.run(register_extensions(None)) == []
+release_abandoned_holds()
+asyncio.run(run_abandoned_hold_release_loop())
+assert not any(name.startswith("openjiuwen_runtime") for name in sys.modules)
+assert "agent_gateway.common.security.link_mtls" not in sys.modules
+assert "agent_gateway.extensions.runtime_management_extension.pod_http_client" not in sys.modules
+"""],
+        env=env, capture_output=True, text=True, timeout=25,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 async def test_legacy_run_delegates_explicit_inputs_without_creating_services(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway import app_gateway
     from agent_gateway.application import single
