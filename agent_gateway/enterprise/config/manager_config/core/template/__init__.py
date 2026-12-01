@@ -5,6 +5,7 @@ from .execution_guard_template import ExecutionGuardTemplateService
 from .expert_package_template import ExpertPackageTemplateService
 from .extension_config_template import ExtensionConfigTemplateService
 from .mcp_template import McpTemplateService
+from .source_config_template import SourceConfigTemplateService
 from .model_template import ModelTemplateService
 from .permissions_template import PermissionsTemplateService
 from .react_template import ReactTemplateService
@@ -19,6 +20,7 @@ __all__ = (
     "ModelTemplateService",
     "ExtensionConfigTemplateService",
     "McpTemplateService",
+    "SourceConfigTemplateService",
     "PermissionsTemplateService",
     "ReactTemplateService",
     "SkillPrebuiltTemplateService",

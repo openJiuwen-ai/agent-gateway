@@ -31,6 +31,7 @@ ENTERPRISE_RECORD_SPECS: dict[str, EnterpriseRecordSpec] = {
     "skill_prebuilt_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "expert_package_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "mcp_template": EnterpriseRecordSpec(key_fields=("template_id",)),
+    "source_config_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "permissions_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "execution_guard_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "react_template": EnterpriseRecordSpec(key_fields=("template_id",)),

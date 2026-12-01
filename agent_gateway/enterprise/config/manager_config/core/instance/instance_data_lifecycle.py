@@ -29,6 +29,7 @@ INSTANCE_PURGE_TABLES: tuple[str, ...] = (
     "skill_prebuilt_template",
     "expert_package_template",
     "mcp_template",
+    "source_config_template",
     "permissions_template",
     "execution_guard_template",
     "react_template",

@@ -575,3 +575,82 @@ class ExpertPackageTemplateCreateRequest(ExpertPackageTemplateUpdateRequest):
     template_id: str = Field(..., min_length=1, max_length=100)
     template_name: str = Field(..., min_length=1, max_length=128)
     packages: list[ExpertPackageItem] = Field(..., min_length=1)
+
+
+SOURCE_CONFIG_KINDS = frozenset({"skill", "connector", "plugin"})
+
+
+def validate_source_kind(kind: str) -> str:
+    value = str(kind or "").strip().lower()
+    if value not in SOURCE_CONFIG_KINDS:
+        raise ValueError(
+            "kind must be one of: " + ", ".join(sorted(SOURCE_CONFIG_KINDS))
+        )
+    return value
+
+
+def validate_source_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize one SPI source entry (skill/connector/plugin)."""
+    if not isinstance(entry, dict):
+        raise ValueError("source_entry must be a JSON object")
+    normalized = dict(entry)
+    source_id = str(normalized.get("source_id") or "").strip()
+    provider_type = str(normalized.get("provider_type") or "").strip()
+    if not source_id:
+        raise ValueError("source_entry.source_id is required")
+    if not provider_type:
+        raise ValueError("source_entry.provider_type is required")
+    normalized["source_id"] = source_id
+    normalized["provider_type"] = provider_type
+    if "enabled" in normalized:
+        normalized["enabled"] = bool(normalized.get("enabled"))
+    if "priority" in normalized and normalized["priority"] is not None:
+        try:
+            normalized["priority"] = int(normalized["priority"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("source_entry.priority must be an integer") from exc
+    if "capabilities" in normalized and normalized["capabilities"] is not None:
+        caps = normalized["capabilities"]
+        if not isinstance(caps, (list, tuple, set, frozenset)):
+            raise ValueError("source_entry.capabilities must be an array")
+        normalized["capabilities"] = [
+            str(item).strip() for item in caps if str(item).strip()
+        ]
+    if "options" in normalized and normalized["options"] is not None:
+        if not isinstance(normalized["options"], dict):
+            raise ValueError("source_entry.options must be an object")
+    if "download_policy" in normalized and normalized["download_policy"] is not None:
+        if not isinstance(normalized["download_policy"], dict):
+            raise ValueError("source_entry.download_policy must be an object")
+    if "verify_ssl" in normalized and normalized["verify_ssl"] is not None:
+        normalized["verify_ssl"] = bool(normalized["verify_ssl"])
+    for key in ("endpoint_ref", "auth_ref"):
+        if key in normalized and normalized[key] is not None:
+            normalized[key] = str(normalized[key]).strip() or None
+    return normalized
+
+
+class SourceConfigTemplateUpdateRequest(SafeTextMixin):
+    """对齐 source_config_template：NOT NULL 列用 ``T = Field(default=None)``。"""
+
+    template_name: str = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    kind: str = Field(default=None, min_length=1, max_length=32)
+    source_entry: dict[str, Any] = Field(default=None)
+    enabled: bool = Field(default=None)
+    data: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _validate_entry(self) -> SourceConfigTemplateUpdateRequest:
+        if self.kind is not None:
+            self.kind = validate_source_kind(self.kind)
+        if self.source_entry is not None:
+            self.source_entry = validate_source_entry(self.source_entry)
+        return self
+
+
+class SourceConfigTemplateCreateRequest(SourceConfigTemplateUpdateRequest):
+    template_id: str = Field(..., min_length=1, max_length=100)
+    template_name: str = Field(..., min_length=1, max_length=128)
+    kind: str = Field(..., min_length=1, max_length=32)
+    source_entry: dict[str, Any]
