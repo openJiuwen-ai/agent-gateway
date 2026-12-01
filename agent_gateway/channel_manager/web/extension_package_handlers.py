@@ -86,6 +86,17 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
                     user_id=user_id,
                 )
                 return
+            if method == ReqMethod.EXTENSIONS_V2_CATALOG:
+                await _forward_catalog_with_local_state(
+                    channel=channel,
+                    resolve_client=resolve_client,
+                    ws=ws,
+                    req_id=req_id,
+                    params=params,
+                    session_id=session_id,
+                    user_id=user_id,
+                )
+                return
             # The AgentServer owns package management for both domains.
             await proxy_unary_request(
                 channel=channel,
@@ -375,6 +386,206 @@ def _merge_remote_query(
         return {**payload, "state": _merge_query_states(local_state, remote, records)}
 
     return merge
+
+
+async def _forward_catalog_with_local_state(
+    *,
+    channel: Any,
+    resolve_client: Callable[[], Any],
+    ws: Any,
+    req_id: str,
+    params: dict[str, Any],
+    session_id: str | None,
+    user_id: str | None,
+) -> None:
+    """Answer one catalog with this host's installed Gateway packages merged in.
+
+    The AgentServer builds the "mine" catalog from its own runtime report and the
+    shared install records. A Gateway package that only exists in the install
+    directory, such as one copied in while the services restart, never reaches
+    that report, so it would stay invisible although this host accepted it. The
+    Gateway therefore projects its own snapshot into the same card shape.
+
+    The personal scope (``mine``) appends this host's cards; the marketplace
+    scope and requests without an explicit scope keep the AgentServer answer
+    unchanged, matching the AgentServer's own default.
+    """
+
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    manager = None
+    install_dir: Path | None = None
+    if runtime is not None and runtime.config.enabled and params.get("scope") == "mine":
+        try:
+            manager = runtime.packages
+        except Exception:  # noqa: BLE001 - the AgentServer response stays authoritative
+            logger.warning("[GatewayExtensions] local package manager unavailable", exc_info=True)
+        raw_install_dir = getattr(runtime.config, "install_dir", None)
+        if raw_install_dir:
+            install_dir = Path(raw_install_dir)
+    snapshot = (
+        await asyncio.to_thread(_read_local_catalog_snapshot, manager, install_dir)
+        if manager is not None
+        else None
+    )
+
+    await proxy_unary_request(
+        channel=channel,
+        agent_client=resolve_client(),
+        ws=ws,
+        req_id=req_id,
+        params=params,
+        session_id=session_id,
+        user_id=user_id,
+        req_method=ReqMethod.EXTENSIONS_V2_CATALOG,
+        label=ReqMethod.EXTENSIONS_V2_CATALOG.value,
+        timeout_seconds=_request_timeout(),
+        drop_params=("session_id",),
+        preserve_error_payload=True,
+        transform_payload=_merge_remote_catalog(snapshot) if snapshot is not None else None,
+    )
+
+
+_CatalogSnapshot = tuple[
+    dict[str, Any],
+    dict[str, ExtensionInstallRecord],
+    dict[str, dict[str, str]],
+]
+
+
+def _read_local_catalog_snapshot(
+    manager: Any,
+    install_dir: Path | None,
+) -> _CatalogSnapshot:
+    """Read this host's snapshot, install records and display names off the loop."""
+
+    from agent_gateway.extensions_v2.manifest import read_manifest_document
+
+    try:
+        state = manager.query(None)
+    except Exception:  # noqa: BLE001 - a local snapshot must not fail the catalog
+        logger.warning("[GatewayExtensions] local package query failed", exc_info=True)
+        return {}, {}, {}
+    records: dict[str, ExtensionInstallRecord] = {}
+    if install_dir is not None:
+        try:
+            records = {
+                record.package_id: record
+                for record in ExtensionInstallState.for_install_dir(install_dir).packages()
+            }
+        except Exception:  # noqa: BLE001 - records only refine the reported status
+            logger.warning("[GatewayExtensions] install records unavailable", exc_info=True)
+    displays: dict[str, dict[str, str]] = {}
+    for item in _mapping_rows(state.get("installed_packages")):
+        package_id = str(item.get("package_id") or "")
+        install_path = item.get("install_path")
+        if not package_id or not install_path:
+            continue
+        try:
+            document = read_manifest_document(Path(str(install_path)))
+        except Exception:  # noqa: BLE001 - the package id remains a usable label
+            logger.warning("[GatewayExtensions] manifest unreadable for %s", package_id, exc_info=True)
+            continue
+        display = document.get("display")
+        name = display.get("name") if isinstance(display, Mapping) else None
+        displays[package_id] = _localized_text(name, package_id)
+    return state, records, displays
+
+
+def _localized_text(value: Any, fallback: str) -> dict[str, str]:
+    """Render one manifest display field as the bilingual text cards expect."""
+
+    if isinstance(value, str) and value.strip():
+        return {"zh": value.strip(), "en": value.strip()}
+    if isinstance(value, Mapping):
+        zh = str(value.get("zh") or "").strip()
+        en = str(value.get("en") or "").strip()
+        return {"zh": zh or en or fallback, "en": en or zh or fallback}
+    return {"zh": fallback, "en": fallback}
+
+
+def _merge_remote_catalog(
+    snapshot: _CatalogSnapshot,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Build the successful-response projection that appends this host's cards."""
+
+    local_state, records, displays = snapshot
+
+    def merge(payload: dict[str, Any]) -> dict[str, Any]:
+        packages = payload.get("packages")
+        if packages is None:
+            packages = []
+        if not isinstance(packages, list):
+            return payload
+        existing = {
+            str(item.get("id") or item.get("packageId") or "")
+            for item in packages
+            if isinstance(item, Mapping)
+        }
+        added = [
+            card
+            for card in _gateway_catalog_cards(local_state, records, displays)
+            if card["id"] not in existing
+        ]
+        if not added:
+            return payload
+        return {**payload, "packages": [*packages, *added]}
+
+    return merge
+
+
+def _gateway_catalog_cards(
+    state: Mapping[str, Any],
+    records: Mapping[str, ExtensionInstallRecord],
+    displays: Mapping[str, Mapping[str, str]],
+) -> list[dict[str, Any]]:
+    """Project installed Gateway packages into the AgentServer card shape."""
+
+    active = {
+        str(item.get("package_id")): item
+        for item in _mapping_rows(state.get("active"))
+        if item.get("package_id")
+    }
+    installed: dict[str, dict[str, Any]] = {}
+    for item in _mapping_rows(state.get("installed_packages")):
+        package_id = str(item.get("package_id") or "")
+        if package_id and package_id not in installed:
+            installed[package_id] = item
+    cards: list[dict[str, Any]] = []
+    for package_id in dict.fromkeys([*active, *installed]):
+        record = records.get(package_id)
+        row = active.get(package_id) or installed.get(package_id) or {}
+        version = str(row.get("version") or (record.version if record is not None else ""))
+        active_now = package_id in active
+        if active_now:
+            enabled = True
+        elif record is not None:
+            enabled = bool(record.enabled) and record.status != "failed" and not record.error
+        else:
+            enabled = False
+        name = displays.get(package_id) or _localized_text(None, package_id)
+        cards.append({
+            "id": package_id,
+            "packageId": package_id,
+            "assetId": "",
+            "version": version,
+            "installedVersion": version,
+            "versions": [version] if version else [],
+            "displayName": dict(name),
+            "displayDescription": {"zh": "", "en": ""},
+            "tags": [],
+            "avatar": None,
+            "source": "local",
+            "origin": "user",
+            "kind": "plugin",
+            "membersCount": 1,
+            "overallStatus": "enabled" if enabled else "disabled",
+            "installed": True,
+            "active": active_now,
+            "enabled": enabled,
+        })
+    return cards
 
 
 def _read_local_query_state(
