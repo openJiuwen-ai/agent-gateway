@@ -34,6 +34,7 @@ NEW_AGENT_WORK_NORMAL = "agent.work.normal"
 NEW_AGENT_WORK_PLAN = "agent.work.plan"
 NEW_AGENT_CODE_NORMAL = "agent.code.normal"
 NEW_AGENT_CODE_PLAN = "agent.code.plan"
+MINIMAL_MODE = "minimal"
 NEW_TEAM_WORK_NORMAL = "team.work.normal"
 NEW_TEAM_WORK_PLAN = "team.work.plan"
 NEW_TEAM_CODE_NORMAL = "team.code.normal"
@@ -78,6 +79,7 @@ MODE_ALIASES: dict[str, str] = {
 
 NEW_CANONICAL_MODES: frozenset[str] = frozenset(
     {
+        MINIMAL_MODE,
         NEW_AGENT_WORK_NORMAL,
         NEW_AGENT_WORK_PLAN,
         NEW_AGENT_CODE_NORMAL,
@@ -124,6 +126,7 @@ TEAM_CANONICAL_MODES: frozenset[str] = frozenset(
 # instead of becoming readable merely because they are not known Team modes.
 SINGLE_AGENT_CANONICAL_MODES: frozenset[str] = frozenset(
     {
+        MINIMAL_MODE,
         NEW_AGENT_WORK_NORMAL,
         NEW_AGENT_WORK_PLAN,
         NEW_AGENT_CODE_NORMAL,
@@ -284,6 +287,8 @@ def supports_single_agent_permission_profile(
     work = str(work_mode or "").strip().lower()
     if work not in {"", "work", "code"}:
         return False
+    if text == MINIMAL_MODE:
+        return not sub
     if text in {"agent", "code"}:
         allowed = {"", "normal", "plan", "fast"} if text == "agent" else {"", "normal", "plan"}
         if sub not in allowed:
@@ -392,6 +397,8 @@ def resolve_new_canonical_mode(mode: Any) -> tuple[str, str | None, str] | None:
         ``(manager_mode, sub_mode, canonical_mode)``；非新 canonical 时返回 None。
     """
     text = canonicalize_mode_text(mode)
+    if text == MINIMAL_MODE:
+        return "minimal", None, MINIMAL_MODE
     segments = NEW_CANONICAL_MODE_RESOLUTION.get(text)
     if segments is None:
         return None
@@ -434,6 +441,14 @@ def resolve_request_mode(
     raw_mode = params.get("mode") if isinstance(params, Mapping) else None
     mode_text = canonicalize_mode_text(raw_mode)
     work_mode = normalize_work_mode(work_mode) or read_request_work_mode(params)
+
+    if mode_text == MINIMAL_MODE:
+        return ResolvedMode(
+            manager_mode="minimal", sub_mode=None, canonical_mode=MINIMAL_MODE,
+            work_mode=work_mode, is_plan=False, is_team=False,
+            is_code_profile=False, profile="minimal", normal_mode=MINIMAL_MODE,
+            from_web_composition=False,
+        )
 
     if work_mode is not None and is_web_composable_mode(mode_text):
         composed = compose_web_mode(mode_text, work_mode)
@@ -486,6 +501,7 @@ def resolve_request_mode(
 
 
 __all__ = [
+    "MINIMAL_MODE",
     "PLAN_CANONICAL_MODES",
     "SINGLE_AGENT_CANONICAL_MODES",
     "MODE_ALIASES",
