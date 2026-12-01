@@ -16,10 +16,11 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
+from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, KeysView
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakSet
 from urllib.parse import parse_qs, urlparse
 
 import aiohttp
@@ -333,6 +334,8 @@ class WebChannel(BaseWsChannel):
         # still False because no connection was announced yet.
         self._extensions_installed = False
         self._extensions_lock = asyncio.Lock()
+        self._extensions_bootstrap_task: asyncio.Task | None = None
+        self._extensions_announced: WeakSet = WeakSet()
         self._on_message_cb: Callable[[Message], Any] | None = None
         self._method_handlers: dict[str, MethodHandler] = {}
         self._local_only_methods: set[str] = set(_LOCAL_ONLY_METHODS)
@@ -726,6 +729,14 @@ class WebChannel(BaseWsChannel):
             frame["error"] = error or "request failed"
             if code:
                 frame["code"] = code
+        frame = await self._apply_gateway_response(
+            ws,
+            frame,
+            kind="response",
+            request_id=req_id,
+        )
+        if frame is None:
+            return
         try:
             self._enqueue_send(ws, frame)
         except Exception as e:
@@ -756,6 +767,15 @@ class WebChannel(BaseWsChannel):
             frame["seq"] = seq
         if stream_id is not None:
             frame["stream_id"] = stream_id
+        frame = await self._apply_gateway_response(
+            ws,
+            frame,
+            kind="event",
+            request_id="",
+            method=event,
+        )
+        if frame is None:
+            return
         try:
             self._enqueue_send(ws, frame)
         except Exception as e:
@@ -770,6 +790,103 @@ class WebChannel(BaseWsChannel):
                 )
                 return
             raise
+
+    async def _apply_gateway_response(
+        self,
+        ws: Any,
+        frame: dict[str, Any],
+        *,
+        kind: str,
+        request_id: str,
+        method: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Let ``gateway.response`` forward, rewrite or drop one outbound frame.
+
+        Returns the frame to enqueue, or ``None`` when the frame must be dropped.
+        Any extension failure keeps the original frame (fail open).
+        """
+        from agent_gateway.extensions_v2 import intercept_gateway_response
+
+        payload = frame.get("payload")
+        try:
+            verdict = await intercept_gateway_response(
+                ws,
+                kind=kind,
+                request_id=request_id,
+                method=method,
+                session_id=getattr(ws, "_jiuwen_initial_sid", None),
+                ok=bool(frame.get("ok", True)),
+                payload=payload if isinstance(payload, dict) else {},
+                error=frame.get("error"),
+                code=frame.get("code"),
+                stream_id=frame.get("stream_id"),
+                seq=frame.get("seq"),
+            )
+        except Exception as exc:  # noqa: BLE001 - never break the outbound path
+            logger.warning("[WebChannel] gateway.response skipped: %s", exc)
+            return frame
+        if verdict is None:
+            return frame
+        decision = str(getattr(verdict, "decision", "forward") or "forward").strip().lower()
+        if decision == "drop":
+            return None
+        if decision != "replace":
+            return frame
+        replacement = getattr(verdict, "payload", None)
+        if isinstance(replacement, dict):
+            frame["payload"] = dict(replacement)
+        error = getattr(verdict, "error", None)
+        if error is not None:
+            frame["ok"] = False
+            frame["error"] = str(error)
+        code = getattr(verdict, "code", None)
+        if code is not None:
+            frame["code"] = str(code)
+        return frame
+
+    async def _apply_gateway_stream(self, msg: Message) -> Message | None:
+        """Let ``gateway.stream`` forward, rewrite, drop or end one ``chat.delta``.
+
+        Returns the message to route, or ``None`` when the chunk must be dropped.
+        Only the incremental delta is in scope; terminal frames keep their path.
+        """
+        if self._resolve_event_name(msg) != "chat.delta":
+            return msg
+        from agent_gateway.extensions_v2 import intercept_gateway_stream
+
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+        payload = msg.payload if isinstance(msg.payload, dict) else {}
+        try:
+            verdict = await intercept_gateway_stream(
+                str(metadata.get("ws_id") or ""),
+                event="chat.delta",
+                payload=payload,
+                session_id=msg.session_id,
+                done=bool(payload.get("done")),
+                chunk_index=int(getattr(msg, "stream_seq", 0) or 0),
+            )
+        except Exception as exc:  # noqa: BLE001 - never break chat streaming
+            logger.warning("[WebChannel] gateway.stream skipped: %s", exc)
+            return msg
+        if verdict is None:
+            return msg
+        decision = str(getattr(verdict, "decision", "forward") or "forward").strip().lower()
+        if decision == "drop":
+            return None
+        if decision == "stop":
+            final = getattr(verdict, "final", None)
+            closing = {**payload}
+            if isinstance(final, Mapping):
+                closing.update(dict(final))
+            closing["done"] = True
+            msg.payload = closing
+            return msg
+        if decision != "replace":
+            return msg
+        delta = getattr(verdict, "delta", None)
+        if isinstance(delta, dict):
+            msg.payload = dict(delta)
+        return msg
 
     @staticmethod
     def _extract_query_user_id(flat_query: dict[str, str]) -> str | None:
@@ -1037,6 +1154,13 @@ class WebChannel(BaseWsChannel):
         self._listener_start_error = None
         self._listener_available.clear()
         try:
+            # 握手早于任何业务帧，必须在监听前开始装配扩展，否则首个 Upgrade
+            # 上 gateway.handshake 会看到空注册表。装配包含同步导入，放到后台
+            # 任务里，避免拖慢监听；未就绪时握手按“无 V2 决策”放行。
+            try:
+                self._extensions_bootstrap_task = asyncio.create_task(self._bootstrap_extensions())
+            except Exception as exc:  # noqa: BLE001 - extensions must not block the Gateway
+                logger.warning("WebChannel 扩展装配调度失败，按未启用继续: %s", exc)
             await self._start_uvicorn_server()
         except asyncio.CancelledError:
             self._listener_start_error = RuntimeError("WebChannel stopped before becoming ready")
@@ -1081,14 +1205,18 @@ class WebChannel(BaseWsChannel):
     async def ensure_extensions(self, ws: Any = None) -> None:
         """Start the extension runtime on first use and announce ``ws`` to it.
 
-        The runtime imports Core and every installed package synchronously, so it
-        starts on the first extension-bearing frame instead of during ``start()``.
+        The runtime imports Core and every installed package synchronously, so
+        ``start()`` schedules it in the background instead of blocking the
+        listener; the first Upgrade then sees the registered handshake handlers.
+        ``ws`` is the connection that triggered a lazy start, if any.
         """
 
         if self._extensions_active:
+            await self._announce_extensions_once(ws)
             return
         async with self._extensions_lock:
             if self._extensions_active:
+                await self._announce_extensions_once(ws)
                 return
             from agent_gateway.extensions_v2 import init_gateway_extensions, notify_gateway_connect
 
@@ -1098,11 +1226,51 @@ class WebChannel(BaseWsChannel):
             if runtime is not None and ws is not None:
                 # The connection that triggered the lazy start missed the channel's
                 # on_connect hook; announce it now so it still receives declarations.
-                await notify_gateway_connect(ws)
+                if self._mark_extensions_announced(ws):
+                    await notify_gateway_connect(ws)
+
+    def _mark_extensions_announced(self, ws: Any) -> bool:
+        """Return True on the first announcement of ``ws``; never raise on odd sockets."""
+
+        if ws is None:
+            return False
+        try:
+            if ws in self._extensions_announced:
+                return False
+            self._extensions_announced.add(ws)
+            return True
+        except TypeError:
+            # A socket that cannot be weak-referenced still deserves declarations;
+            # losing the dedup only repeats an idempotent announcement.
+            return True
+
+    async def _announce_extensions_once(self, ws: Any) -> None:
+        """Announce ``ws`` once, covering a connection that raced the startup install."""
+
+        if not self._mark_extensions_announced(ws):
+            return
+        from agent_gateway.extensions_v2 import notify_gateway_connect
+
+        await notify_gateway_connect(ws)
+
+    async def _bootstrap_extensions(self) -> None:
+        """Background wrapper: extension startup never breaks the channel."""
+
+        try:
+            await self.ensure_extensions()
+        except Exception as exc:  # noqa: BLE001 - extensions must not block the Gateway
+            logger.warning("WebChannel 扩展装配失败，按未启用继续: %s", exc)
 
     async def _shutdown_extensions(self) -> None:
         """Stop the extension runtime if this channel ever started it."""
 
+        bootstrap = self._extensions_bootstrap_task
+        if bootstrap is not None:
+            self._extensions_bootstrap_task = None
+            try:
+                await bootstrap
+            except asyncio.CancelledError:
+                pass
         if not self._extensions_installed:
             return
         async with self._extensions_lock:
@@ -1505,6 +1673,9 @@ class WebChannel(BaseWsChannel):
         V2: 当 routing_target 非空时，按其 routing_keys 精确路由（_clients_by_key）。
         否则回退到全量广播（向后兼容）。
         """
+        msg = await self._apply_gateway_stream(msg)
+        if msg is None:
+            return
         self._remember_a4p_route(msg)
         _pl = getattr(msg, "payload", None) or {}
         _et = _pl.get("event_type", "") if isinstance(_pl, dict) else ""
@@ -1548,6 +1719,17 @@ class WebChannel(BaseWsChannel):
         # 前端 setHeartbeatStatus 也是全局 store，因此直接广播给所有 web 客户端。
         # 与 wechat 等 IM 渠道在 send() 中对 HEALTH_CHECK_RELAY 的专属分支对齐。
         if msg.event_type == EventType.HEALTH_CHECK_RELAY:
+            # gateway.heartbeat 仅观察，不参与广播决策；超时/异常内部吞掉。
+            from agent_gateway.extensions_v2 import observe_gateway_heartbeat
+
+            await observe_gateway_heartbeat(
+                interval_ms=(
+                    msg.payload.get("interval_ms")
+                    if isinstance(msg.payload, dict) and isinstance(msg.payload.get("interval_ms"), int)
+                    else None
+                ),
+                payload=msg.payload if isinstance(msg.payload, dict) else {},
+            )
             frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
             clients = self.clients
             for w in clients:
@@ -2303,6 +2485,58 @@ class WebChannel(BaseWsChannel):
             agent_ref=AgentRef(mode=_mode, id=_agent_id),
             session_id=_initial_sid,
         )
+        # 重连判定：只有客户端显式带上已有 session_id，且该会话仍有在线 peer 时
+        # 才视为重连。扩展可在注册前拒绝这次重绑；默认放行，行为与未接入一致。
+        _previous_peers = self._peers_for_session(_initial_sid) if _raw_initial_sid else set()
+        if _previous_peers:
+            from agent_gateway.extensions_v2 import intercept_gateway_reconnect
+
+            _previous_connection_id = next(
+                (
+                    str(getattr(peer, "_jiuwen_ws_id", "") or "")
+                    for peer in _previous_peers
+                    if getattr(peer, "_jiuwen_ws_id", "")
+                ),
+                "",
+            )
+            reconnect = await intercept_gateway_reconnect(
+                ws,
+                previous_connection_id=_previous_connection_id,
+                user_id=connection_user_id,
+                session_id=_initial_sid,
+                path=request_path,
+                query=_flat_query,
+            )
+            if reconnect is not None and str(reconnect.decision or "allow").strip().lower() == "deny":
+                try:
+                    close_code = int(reconnect.close_code or 1008)
+                except (TypeError, ValueError):
+                    close_code = 1008
+                logger.warning(
+                    "[WebChannel] websocket reconnect denied: session_id=%s remote=%s",
+                    _initial_sid,
+                    remote,
+                )
+                await ws.close(code=close_code, reason="reconnect rejected")
+                return
+            # 允许扩展把本次连接改绑到同一调用者已存在的会话；只接受通过原生
+            # 校验且当前仍有在线 peer 的 session，避免包伪造不存在的会话（RC-02）。
+            bind_sid = getattr(reconnect, "bind_session_id", None)
+            if isinstance(bind_sid, str) and bind_sid.strip() and bind_sid != _initial_sid:
+                try:
+                    candidate = validate_session_id(bind_sid)
+                except InvalidProtocolId:
+                    candidate = ""
+                if candidate and self._peers_for_session(candidate):
+                    logger.info(
+                        "[WebChannel] websocket session rebound by extension: %s -> %s remote=%s",
+                        _initial_sid,
+                        candidate,
+                        remote,
+                    )
+                    _initial_sid = candidate
+                    _initial_rk = replace(_initial_rk, session_id=candidate)
+
         await self.register_ws(ws, _initial_rk)
         # 将握手阶段占位 session_id 挂到 ws 上，供 _on_connect 等连接级钩子复用，
         # 确保 connection.ack 与 ws 在 _clients_by_key 中的注册 key 一致，
@@ -2312,6 +2546,46 @@ class WebChannel(BaseWsChannel):
         # 握手时把调用方的**登录会话**认出来，供后续每条请求判定"这次是谁"。
         # 只能在这里做：登录凭据在握手的 cookie / 头里，之后的每条 WS 消息都没有它。
         setattr(ws, "_jiuwen_auth_session", _resolve_ws_auth_session(ws, query))
+        # 连接开始时刻，供 gateway.disconnect 计算生命周期；仅扩展侧读取。
+        setattr(ws, "_jiuwen_connected_at", time.monotonic())
+
+        # gateway.connect：注册完成后、connection.ack 之前的连接级策略点。
+        # 默认放行；拒绝时先摘除注册再关闭，避免残留在线连接。
+        from agent_gateway.extensions_v2 import apply_gateway_connect
+
+        connect_verdict = await apply_gateway_connect(
+            ws,
+            session_id=_initial_sid,
+            user_id=connection_user_id,
+            app_id=_app_id,
+            agent_mode=_mode,
+            agent_id=_agent_id,
+            remote=str(remote or ""),
+            path=request_path,
+            query=_flat_query,
+            auth_session_id=getattr(ws, "_jiuwen_auth_session", None),
+        )
+        if connect_verdict is not None and str(connect_verdict.decision or "allow").strip().lower() == "deny":
+            try:
+                close_code = int(connect_verdict.close_code or 1008)
+            except (TypeError, ValueError):
+                close_code = 1008
+            logger.warning(
+                "[WebChannel] websocket connect denied: session_id=%s remote=%s",
+                _initial_sid,
+                remote,
+            )
+            await self.unregister_ws(ws)
+            await ws.close(code=close_code, reason="connection rejected")
+            return
+        welcome = getattr(connect_verdict, "welcome", None) if connect_verdict is not None else None
+        if isinstance(welcome, dict) and isinstance(welcome.get("event"), str):
+            welcome_payload = welcome.get("payload")
+            await self.send_event(
+                ws,
+                welcome["event"],
+                welcome_payload if isinstance(welcome_payload, dict) else {},
+            )
 
         # 上报连接事件
         self.report_connect(ws)
@@ -2517,6 +2791,32 @@ class WebChannel(BaseWsChannel):
             )
 
     async def _handle_raw_message(self, ws: Any, raw: str, query: dict[str, list[str]]) -> None:
+        from agent_gateway.extensions_v2 import filter_gateway_raw_frame
+
+        if isinstance(raw, str):
+            size_bytes = len(raw.encode("utf-8", "ignore"))
+        elif isinstance(raw, (bytes, bytearray)):
+            size_bytes = len(raw)
+        else:
+            size_bytes = 0
+        # FR-01: the default carries no body; only size and peer are exposed.
+        frame_gate = await filter_gateway_raw_frame(
+            ws,
+            size_bytes=size_bytes,
+            remote=_format_ws_remote(getattr(ws, "remote_address", None)),
+        )
+        if frame_gate is not None:
+            gate_decision = str(frame_gate.decision or "allow").strip().lower()
+            if gate_decision == "drop":
+                return
+            if gate_decision == "close":
+                try:
+                    close_code = int(frame_gate.close_code or 1008)
+                except (TypeError, ValueError):
+                    close_code = 1008
+                await ws.close(code=close_code, reason="frame rejected")
+                return
+
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
@@ -2969,3 +3269,11 @@ class WebChannel(BaseWsChannel):
 
     # Public alias for HTTP dispatch (G.CLS.11).
     parse_mode = _parse_mode
+
+
+def _format_ws_remote(remote: Any) -> str:
+    """Format the transport peer for extension input without leaking it elsewhere."""
+
+    if isinstance(remote, (tuple, list)) and len(remote) >= 2:
+        return f"{remote[0]}:{remote[1]}"
+    return str(remote or "")

@@ -1,8 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Gateway connection events: ``gateway.request`` frames and ``gateway.handshake``."""
+"""Gateway connection events: ``gateway.request``, ``gateway.handshake`` and the
+transport-boundary lifecycle events."""
 
 from __future__ import annotations
+
+from collections.abc import Mapping
 
 from openjiuwen.core.events import EventHandler, ExtensionEventBus
 
@@ -41,3 +44,14 @@ def register_gateway_handshake_events(bus: ExtensionEventBus, core_handler: Even
     """Register ``gateway.handshake`` with its CORE handler."""
 
     bus.register_event_type(EVENT_GATEWAY_HANDSHAKE, match_pattern_subset, core_handler)
+
+
+def register_gateway_lifecycle_events(
+    bus: ExtensionEventBus,
+    core_handlers: Mapping[str, EventHandler],
+) -> None:
+    """Register the transport-boundary events with their CORE handlers."""
+
+    for event_type, core_handler in core_handlers.items():
+        bus.register_event_type(event_type, match_pattern_subset, core_handler)
+

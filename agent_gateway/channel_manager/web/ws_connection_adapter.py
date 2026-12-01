@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
@@ -23,12 +24,15 @@ class StarletteWsAdapter:
         *,
         authenticated_user_id: str | None = None,
         verified_user_id: str | None = None,
+        verified_claims: Mapping[str, Any] | None = None,
     ) -> None:
         self._ws = websocket
         self.authenticated_user_id = authenticated_user_id
         # The declared user the handshake bound to the token ("" when none was
         # declared); None when no check ran. WebChannel uses it as the identity.
         self.verified_user_id = verified_user_id
+        # Claims issued by gateway.handshake; read-only facts for ops.gateway.identity.
+        self.verified_claims: Mapping[str, Any] | None = verified_claims
         self._closed = False
         self._close_code = 1006
         self._close_reason = ""
