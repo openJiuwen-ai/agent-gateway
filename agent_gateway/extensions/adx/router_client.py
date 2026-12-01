@@ -28,6 +28,7 @@ from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 from agent_gateway.health_check import HEALTH_CHECK_CHANNEL_ID, HEALTH_CHECK_OK
 from agent_gateway.southbound.orchestration.agent_manager import (
     AgentCreateFailed,
+    AgentFailure,
     AgentManager,
     AgentPreCreateError,
     AgentRuntime,
@@ -78,7 +79,15 @@ class _AdxManagedRouter(ManagedRouter):
             if acquire:
                 await asyncio.shield(self._release_after_network_failure(runtime))
             if isinstance(exc, AdxControlError):
-                failure = classify_failure(exc)
+                classified = classify_failure(exc, stage="network_update")
+                failure = AgentFailure(
+                    code="NETWORK_UPDATE_FAILED",
+                    message=classified.message,
+                    occurred_at=classified.occurred_at,
+                    attempts=classified.attempts,
+                    stage="network_update",
+                    retryable=classified.retryable,
+                )
                 raise AgentCreateFailed(
                     format_failure(failure), failure=failure,
                 ) from exc

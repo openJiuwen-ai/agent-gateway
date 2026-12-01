@@ -507,6 +507,29 @@ def _web_port_from_runtime(runtime: AgentRuntime) -> int | None:
     return http_web_port_from_access_mode(_access_mode_from_image_metadata(meta))
 
 
+def _file_failure_code(exc: BaseException) -> tuple[str | None, int | None]:
+    """Recover the backend code hidden behind a create wrapper.
+
+    File-transfer callers already rely on the backend's stable code (for
+    example ADX ``SERVICE_UNAVAILABLE`` or ``instance_not_found``).  The
+    create path wraps those errors in ``AgentCreateFailed`` for the same
+    classification used by chat and web proxy, so walk the cause chain here
+    and keep the file API contract unchanged.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, AgentApiError):
+            code = getattr(current, "code", None)
+            if isinstance(code, str) and code:
+                if code == "NOT_FOUND":
+                    code = "instance_not_found"
+                return code, getattr(current, "status_code", None)
+        current = current.__cause__
+    return None, None
+
+
 def _third_agent_ssh_probe_port(ssh_relay: SshRelay | None) -> int:
     """Environment SSH 南向端口（默认 2222），无 web access_mode 时用作探针。"""
     if ssh_relay is not None:
@@ -1357,10 +1380,14 @@ class ManagedRouter(SouthboundAgentClient):
                 )
             except AgentCreateFailed as exc:
                 failure = exc.failure or classify_failure(exc)
+                code, status_code = _file_failure_code(exc)
+                if code is None:
+                    code = failure.code
+                    status_code = 503 if failure.retryable else 502
                 raise AgentOSFileTransferError(
                     failure.message,
-                    code=failure.code,
-                    status_code=503 if failure.retryable else 502,
+                    code=code,
+                    status_code=status_code,
                 ) from exc
             except AgentPreCreateError as exc:
                 failure = classify_failure(exc)
