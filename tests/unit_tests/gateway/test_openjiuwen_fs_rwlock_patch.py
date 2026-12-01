@@ -89,7 +89,10 @@ def test_filelock_sqlite_compatibility_for_limited_python(
 ) -> None:
     from types import SimpleNamespace
 
-    from filelock import _read_write as filelock_read_write
+    filelock_read_write = pytest.importorskip(
+        "filelock._read_write",
+        reason="filelock read/write backend is unavailable on this platform",
+    )
 
     from agent_gateway.common import openjiuwen_fs_rwlock_patch
 
