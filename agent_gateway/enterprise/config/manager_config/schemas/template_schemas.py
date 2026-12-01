@@ -653,6 +653,9 @@ def validate_source_entry(entry: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("source_entry.download_policy must be an object")
     if "verify_ssl" in normalized and normalized["verify_ssl"] is not None:
         normalized["verify_ssl"] = bool(normalized["verify_ssl"])
+    if "allow_insecure_http" in normalized and normalized["allow_insecure_http"] is not None:
+        if not isinstance(normalized["allow_insecure_http"], bool):
+            raise ValueError("source_entry.allow_insecure_http must be a boolean")
     for key in ("endpoint_ref", "auth_ref"):
         if key in normalized and normalized[key] is not None:
             normalized[key] = str(normalized[key]).strip() or None

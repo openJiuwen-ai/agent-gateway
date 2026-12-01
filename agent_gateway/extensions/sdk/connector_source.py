@@ -146,6 +146,9 @@ class ConnectorSourceConfig:
     download_policy: DownloadPolicy | None = None
     options: Mapping[str, Any] = field(default_factory=dict)
     verify_ssl: bool = True
+    # Opt-in plaintext HTTP for Provider default download_artifact. Keep False
+    # unless the source truly cannot serve HTTPS (MITM risk on cleartext).
+    allow_insecure_http: bool = False
 
 
 @dataclass(frozen=True)
