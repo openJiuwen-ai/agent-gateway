@@ -2496,14 +2496,14 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 #### skills.uninstall
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
+> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。企业版 HTTP 映射路径（`POST /api/v1/skills/actions/uninstall`）会先组装南向 `DELETE /skills/{name}`，缺参在组装阶段即退出，不会进入下方业务失败体。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
-| `name` | string | 是 | 空 → `{success:false, detail:"缺少参数: name"}`；`_safe_path_name` 失败时回退从 origin 尾段提取再校验 | 技能名 |
+| `name` | string | 是 | **HTTP 映射路径**：缺失 / `null` / 空串 → HTTP **400**、`ok=false`、`error.code=BAD_REQUEST`（消息含 `REST 路径缺占位符 ['name']`，由 `RestAssemblyError` 映射，不到达 AgentServer）；**WS/RPC 已进入 skill_manager 时**：空 → `{success:false, detail:"缺少参数: name"}`；`_safe_path_name` 失败时回退从 origin 尾段提取再校验 | 技能名 |
 | `origin` | string | 否 | 缺省 null；strip | 企业版按 origin 精确删除同名多条中的指定一条——文档早期版本漏列 |
 
 - **响应**：普通路径 `{success:true, restorable:bool}`；企业 entity 路径 `{success:true, name}`——**两种形态字段不一致**（`skill_manager.py:4971,5069`）。
-- **错误/特殊**：prebuilt（及企业版 builtin）→ `{success:false, error_code:"prebuilt_not_removable"}`；源码内置 → `{success:false, detail:"内置技能不允许删除"}`（无码）；被有效 SkillPack 引用 → `code:"SKILL_REFERENCED_BY_PACK"` + `referencing_skillpacks[]`（`:4974-4985`）；锁忙 → `SKILL_INVENTORY_BUSY`。
+- **错误/特殊**：HTTP 映射缺 `name` → **400 / BAD_REQUEST**（见上，与业务体 `{success:false, detail}` 不同）；prebuilt（及企业版 builtin）→ `{success:false, error_code:"prebuilt_not_removable"}`；源码内置 → `{success:false, detail:"内置技能不允许删除"}`（无码）；被有效 SkillPack 引用 → `code:"SKILL_REFERENCED_BY_PACK"` + `referencing_skillpacks[]`（`:4974-4985`）；锁忙 → `SKILL_INVENTORY_BUSY`。
 - **副作用**：内置校验通过后先做**成员备份**到包内 `_member_backup/`（`_` 前缀使扫描跳过；失败仅告警，restorable=false，`skillpack.py:505-523`）；成功后仅轻量刷新 skill rails、**不重建实例**（`interface.py:2609-2615`）。
 
 #### 10.6.2 skills 导入 / 知识转技能 / 市场源
