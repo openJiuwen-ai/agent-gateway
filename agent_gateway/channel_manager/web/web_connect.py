@@ -1111,11 +1111,20 @@ class WebChannel(BaseWsChannel):
         from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
         from agent_gateway.transport.uvicorn_listener import UvicornListener
 
+        from agent_gateway.enterprise import is_enterprise
+
+        tls_options = {}
+        if is_enterprise():
+            from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+
+            tls_options = LinkMTLSConfig.from_env().uvicorn_ssl_kwargs()
+
         listener = UvicornListener(
             build_web_channel_app(self),
             host=self.config.host,
             port=self.config.port,
             ws_per_message_deflate=self.config.ws_permessage_deflate,
+            tls_options=tls_options,
         )
         self._listener = listener
         self._listener_available.set()
@@ -1123,7 +1132,8 @@ class WebChannel(BaseWsChannel):
             await listener.start()
             self._running = True
             logger.info(
-                "WebChannel 已启动: ws://%s:%s%s (HTTP+WS same port)",
+                "WebChannel 已启动: %s://%s:%s%s",
+                "https" if tls_options else "ws",
                 self.config.host,
                 self.config.port,
                 self.config.path,
