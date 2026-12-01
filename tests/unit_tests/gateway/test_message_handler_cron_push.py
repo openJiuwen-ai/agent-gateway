@@ -572,8 +572,53 @@ async def test_cron_push_rejects_followup_in_persisted_execution_session(
         user_id="user",
     )
 
+    # 个人版无 group/bot：只带 user_id 路由信封（或等价），不硬塞 default 租户。
     session_metadata_provider.assert_awaited_once_with(
-        "web_cron_execution", enable_writeback=False, user_id="user",
+        "web_cron_execution",
+        enable_writeback=False,
+        user_id="user",
+        metadata=MessageHandler._cron_ack_route_metadata(user_id="user"),
     )
     assert controller.create_params is None
     assert "unavailable" in handler._push_cron_command_ack.call_args.kwargs["data"]["error"]
+
+
+@pytest.mark.asyncio
+async def test_cron_push_session_metadata_includes_enterprise_routing(
+    session_metadata_provider,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """企业版前置读 session metadata 必须带 group/bot，避免 routing identity 拒绝。"""
+    controller = _CapturingCronController()
+    controller.list_jobs_result = []
+    handler = _bare_handler(object(), controller)
+    handler._push_cron_command_ack = AsyncMock()
+    handler._stream_sessions["req"] = "web_session"
+    handler._stream_metadata["req"] = {
+        "user_id": "zxy",
+        "routing": {"group_id": "zuzhi1", "bot_id": "bot-9d36"},
+    }
+    session_metadata_provider.return_value = {}
+    monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
+
+    await handler._handle_cron_push_payload(
+        payload={"action": "list", "command_id": "cmd-list", "data": {}},
+        request_id="req",
+        channel_id="web",
+        session_id="web_session",
+        metadata=None,
+        user_id="zxy",
+    )
+
+    expected_meta = MessageHandler._cron_ack_route_metadata(
+        user_id="zxy", group_id="zuzhi1", bot_id="bot-9d36",
+    )
+    session_metadata_provider.assert_awaited_once_with(
+        "web_session",
+        enable_writeback=False,
+        user_id="zxy",
+        metadata=expected_meta,
+    )
+    assert expected_meta is not None
+    assert expected_meta.get("routing", {}).get("group_id") == "zuzhi1"
+    assert expected_meta.get("routing", {}).get("bot_id") == "bot-9d36"

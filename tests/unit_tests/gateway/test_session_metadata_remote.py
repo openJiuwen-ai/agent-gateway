@@ -81,6 +81,22 @@ async def test_remote_forwards_user_id_for_routed_deployments(fake_unary) -> Non
     )
 
     assert fake_unary.captured["user_id"] == "owner-1"
+    # 未显式传 metadata 时保持旧行为（个人版/旧调用方不受影响）
+    assert fake_unary.captured.get("metadata") is None
+
+
+@pytest.mark.asyncio
+async def test_remote_forwards_routing_metadata_for_enterprise(fake_unary) -> None:
+    """企业版读 metadata 需透传 group/bot 路由信封，否则 identity 门禁拒绝。"""
+    bind_agent_client(SimpleNamespace(name="agent-client"))
+    route = {"user_id": "owner-1", "routing": {"group_id": "team-a", "bot_id": "bot-1"}}
+
+    await SessionMetadataRemoteProvider().get_session_metadata_async(
+        "sess-1", user_id="owner-1", metadata=route,
+    )
+
+    assert fake_unary.captured["user_id"] == "owner-1"
+    assert fake_unary.captured["metadata"] == route
 
 
 @pytest.mark.asyncio
