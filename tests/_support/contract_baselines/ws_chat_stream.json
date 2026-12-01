@@ -1,0 +1,106 @@
+{
+  "e2a": {
+    "a2a_metadata": {},
+    "acp_meta": {},
+    "agent_ref": null,
+    "auth": null,
+    "channel": "web",
+    "channel_context": {
+      "app_id": "default",
+      "auth_session": "",
+      "method": "chat.send",
+      "query": {},
+      "user_id": null,
+      "ws_id": "<dynamic>"
+    },
+    "chat_id": null,
+    "context_id": null,
+    "correlation_id": null,
+    "expected_output_modes": [],
+    "ext_method": null,
+    "identity_origin": "user",
+    "is_stream": true,
+    "jsonrpc_id": null,
+    "message_id": null,
+    "method": "chat.send",
+    "params": {
+      "content": "stub-hello",
+      "query": "stub-hello",
+      "session_id": "st-session"
+    },
+    "protocol_version": "1.0",
+    "provenance": {
+      "converted_at": null,
+      "converter": null,
+      "details": {},
+      "source_protocol": "e2a"
+    },
+    "request_id": "st-stream",
+    "session_id": "st-session",
+    "session_update_kind": null,
+    "source_agent_id": null,
+    "task_id": null,
+    "timestamp": "<dynamic>",
+    "traceparent": null,
+    "user_id": null
+  },
+  "frames": [
+    {
+      "event": "client.declarations",
+      "payload": {
+        "clientProtocolVersion": 1,
+        "connectionEpoch": "<dynamic>",
+        "gatewayInstanceId": "<dynamic>",
+        "packages": []
+      },
+      "type": "event"
+    },
+    {
+      "id": "st-stream",
+      "ok": true,
+      "payload": {
+        "accepted": true,
+        "session_id": "st-session"
+      },
+      "type": "res"
+    },
+    {
+      "event": "task.global_running",
+      "payload": {
+        "count": 1,
+        "event_type": "task.global_running",
+        "running": true
+      },
+      "type": "event"
+    },
+    {
+      "event": "chat.processing_status",
+      "payload": {
+        "event_type": "chat.processing_status",
+        "is_complete": false,
+        "is_processing": true,
+        "request_id": "st-stream",
+        "session_id": "st-session"
+      },
+      "type": "event"
+    },
+    {
+      "event": "chat.delta",
+      "payload": {
+        "content": "stub-hello",
+        "request_id": "st-stream",
+        "session_id": "st-session"
+      },
+      "type": "event"
+    },
+    {
+      "event": "chat.final",
+      "payload": {
+        "content": "stub-hello",
+        "request_id": "st-stream",
+        "session_id": "st-session"
+      },
+      "type": "event"
+    }
+  ]
+}

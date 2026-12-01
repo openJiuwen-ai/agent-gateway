@@ -1,0 +1,44 @@
+{
+  "capabilities": {
+    "pushNotifications": false,
+    "streaming": true
+  },
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain"
+  ],
+  "description": "A2A ingress for JiuwenSwarm Gateway",
+  "name": "Contract Gateway",
+  "skills": [
+    {
+      "description": "Send user prompt to JiuwenSwarm via Gateway",
+      "examples": [
+        "Hello",
+        "Summarize this"
+      ],
+      "id": "chat",
+      "inputModes": [
+        "text/plain"
+      ],
+      "name": "chat",
+      "outputModes": [
+        "text/plain"
+      ],
+      "tags": [
+        "chat",
+        "gateway",
+        "jiuwenswarm"
+      ]
+    }
+  ],
+  "supportedInterfaces": [
+    {
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0.0",
+      "url": "http://<gateway>/a2a"
+    }
+  ],
+  "version": "0.1.0"
+}

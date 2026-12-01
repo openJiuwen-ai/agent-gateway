@@ -1,0 +1,24 @@
+{
+  "inbound": {
+    "content": "ok",
+    "is_complete": true
+  },
+  "outbound": {
+    "channel_id": "a2a",
+    "id": "req-2",
+    "metadata": {
+      "trace_id": "t-1"
+    },
+    "params": {
+      "files": [
+        {
+          "data": "aGVsbG8=",
+          "filename": "x.txt"
+        }
+      ],
+      "query": "hello"
+    },
+    "session_id": "sess-2",
+    "type": "req"
+  }
+}

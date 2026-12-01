@@ -9,6 +9,7 @@ from agent_gateway.channel_manager.protocol.a2a.a2a_connect import (
     A2AChannelConfig,
     _A2AAgentExecutor,
 )
+from tests._support.contract_snapshot import assert_contract_baseline
 
 
 class DummyBus:
@@ -76,6 +77,7 @@ def test_map_a2a_parts_to_params_text_and_files():
     # raw-only part should still produce a normalized synthetic filename.
     assert files[2]["filename"] == "a2a_part_3"
     assert files[2]["raw"] == "opaque-bytes"
+    assert_contract_baseline("a2a_parts", {"query": query, "files": files})
 
 
 def test_message_to_a2a_parts_filters_completion_sentinel_text():
@@ -224,6 +226,20 @@ async def test_dispatch_a2a_request_and_send_queue_roundtrip():
     await channel.send(inbound)
     queued = await pending.queue.get()
     assert queued.payload["content"] == "ok"
+    assert_contract_baseline(
+        "a2a_dispatch_roundtrip",
+        {
+            "outbound": {
+                "id": outbound.id,
+                "type": outbound.type,
+                "channel_id": outbound.channel_id,
+                "session_id": outbound.session_id,
+                "params": outbound.params,
+                "metadata": outbound.metadata,
+            },
+            "inbound": queued.payload,
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -437,6 +453,8 @@ def _thought_status_updates(events) -> list:
 
 @pytest.mark.asyncio
 async def test_executor_streams_reasoning_as_thought_status_updates_by_default():
+    from google.protobuf.json_format import MessageToDict
+
     pytest.importorskip("a2a.types")
     from a2a.types import TaskArtifactUpdateEvent
 
@@ -452,6 +470,10 @@ async def test_executor_streams_reasoning_as_thought_status_updates_by_default()
     thought_parts = list(thought_updates[0].status.message.parts)
     assert thought_parts[0].text == "let me think"
     assert dict(thought_parts[0].metadata)[A2A_THOUGHT_METADATA_KEY] is True
+    assert_contract_baseline(
+        "a2a_task_stream",
+        [MessageToDict(event) for event in event_queue.events],
+    )
 
 
 @pytest.mark.asyncio
