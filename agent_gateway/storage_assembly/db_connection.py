@@ -85,7 +85,7 @@ class GatewayDbConnection:
 
                     await assert_managed_state(
                         handler, "gateway", link.identity, link.cert_fingerprint(),
-                        required=link.profile.current().get("persistence") == "database",
+                        required=True,
                     )
             self._handler = handler
             return handler
