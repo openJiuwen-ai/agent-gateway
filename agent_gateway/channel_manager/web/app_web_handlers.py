@@ -40,6 +40,12 @@ from agent_gateway.channel_manager.web.task_asr import (
     TaskAsrError,
     transcribe_task_audio,
 )
+from agent_gateway.channel_manager.web.cron_access import (
+    OWNED_OPERATION,
+    evaluate_ownership,
+    owned_job_or_none,
+    ownership_request,
+)
 from agent_gateway.common.config import (
     get_config,
     get_config_raw,
@@ -5251,27 +5257,26 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
         ``cc.get_job`` 返回的是字典。后面再对一次用户，是为了测试里的假控制器
         即使忽略筛选参数，也不能让别的用户改这条任务。
+
+        判定本身在 ``cron_access.CronOwnershipChecker``；这里只把连接身份与路由身份装进
+        授权请求，并把结论映射回原来的返回：放行给任务记录，其余给 None。
         """
         raw = params if isinstance(params, dict) else {}
         filled = _fill_cron_tenant_ids(ws, raw, user_id) if ws is not None else dict(raw)
         if user_id and "user_id" not in filled:
             filled["user_id"] = str(user_id).strip()
-        job = await cc.get_job(
-            job_id,
-            project_id=(str(raw.get("project_id") or "") if "project_id" in raw else None),
-            user_id=str(filled.get("user_id") or user_id or ""),
-            group_id=str(filled.get("group_id") or ""),
-            bot_id=str(filled.get("bot_id") or ""),
+        request = ownership_request(
+            job_id=job_id,
+            operation=OWNED_OPERATION,
+            owner=str(user_id or "").strip(),
+            tenant_ids={
+                "user_id": str(filled.get("user_id") or user_id or ""),
+                "group_id": str(filled.get("group_id") or ""),
+                "bot_id": str(filled.get("bot_id") or ""),
+            },
+            project_id=str(raw.get("project_id") or "") if "project_id" in raw else None,
         )
-        owner = str(user_id or "").strip()
-        if job is None:
-            return None
-        owner_field = (
-            job.get("user_id", "") if isinstance(job, dict) else getattr(job, "user_id", "")
-        )
-        if owner and str(owner_field or "").strip() != owner:
-            return None
-        return job
+        return owned_job_or_none(await evaluate_ownership(cc, request))
 
     def _is_local_cron_browser(ws, client) -> bool:
         loopback = {"localhost", "127.0.0.1", "::1"}
