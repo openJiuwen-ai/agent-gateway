@@ -5,7 +5,7 @@
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -101,14 +101,15 @@ def test_hub_catalog_method_available_without_application_imports():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("authorized", [False, True])
 async def test_catalog_keeps_manager_link_authorization(monkeypatch, authorized):
-    from unittest.mock import Mock
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfileError
+
     from agent_gateway.enterprise.config.manager_config.http import app as manager_app
 
-    def authorize_request(request):
-        if not authorized:
-            raise manager_app.LinkMTLSError("authenticated TLS peer certificate is missing")
+    authorize = Mock()
+    if not authorized:
+        authorize.side_effect = LinkProfileError("authenticated TLS peer certificate is missing")
 
-    link = SimpleNamespace(authorize_request=Mock(side_effect=authorize_request))
+    link = SimpleNamespace(enforced=True, profile=SimpleNamespace(authorize=authorize))
     monkeypatch.setattr(manager_app, "is_enterprise", lambda: True)
     monkeypatch.setattr(manager_app.LinkMTLSConfig, "from_env", lambda: link)
     send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"items": [], "error": ""}))
@@ -118,9 +119,18 @@ async def test_catalog_keeps_manager_link_authorization(monkeypatch, authorized)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway), base_url="http://gateway") as web:
         response = await web.get("/api/v1/package-allowlists/catalog")
         assert response.status_code == (200 if authorized else 403)
+        expected_roles = {("GET", "/api/v1/package-allowlists/catalog"): "manager"}
         if authorized:
             # The compatibility catalogue does not restore the removed cluster allowlist writes.
             assert (await web.put("/api/v1/package-allowlists", json={})).status_code == 404
             assert (await web.delete("/api/v1/package-allowlists")).status_code == 404
-    assert link.authorize_request.call_count == 1
+            expected_roles[("PUT", "/api/v1/package-allowlists")] = "web-server"
+            expected_roles[("DELETE", "/api/v1/package-allowlists")] = "web-server"
+
+    # Stream guards may recheck authorization as response frames are sent.
+    request_roles = {
+        (call.args[0]["method"], call.args[0]["path"]): call.kwargs["gateway_peer_role"]
+        for call in authorize.call_args_list
+    }
+    assert request_roles == expected_roles
     assert send_request.await_count == (1 if authorized else 0)
