@@ -4099,14 +4099,17 @@ class MessageHandler(ABC):
             else:
                 body_data = dict(body_data)
                 cron_payload["data"] = body_data
+            owner_routing: dict[str, str] = {}
             if isinstance(wire_metadata, dict):
                 for src_key, dst_key in (
                     ("_jiuwenswarm_cron_owner_group_id", "group_id"),
                     ("_jiuwenswarm_cron_owner_bot_id", "bot_id"),
                 ):
                     pushed = str(wire_metadata.get(src_key) or "").strip()
-                    if pushed and not str(body_data.get(dst_key) or "").strip():
-                        body_data[dst_key] = pushed
+                    if pushed:
+                        owner_routing[dst_key] = pushed
+                        if not str(body_data.get(dst_key) or "").strip():
+                            body_data[dst_key] = pushed
             await self._handle_cron_push_payload(
                 payload=cron_payload,
                 request_id=rid,
@@ -4114,6 +4117,7 @@ class MessageHandler(ABC):
                 session_id=session_id,
                 metadata=bus_metadata,
                 user_id=mapped_owner or pushed_owner or None,
+                owner_routing=owner_routing,
             )
             return
         if self._is_terminal_stream_chunk(chunk):
@@ -4347,6 +4351,7 @@ class MessageHandler(ABC):
         session_id: str | None,
         metadata: dict[str, Any] | None,
         user_id: str | None = None,
+        owner_routing: dict[str, str] | None = None,
     ) -> None:
         cc = self._cron_controller
         if cc is None:
@@ -4447,10 +4452,22 @@ class MessageHandler(ABC):
                 from agent_gateway.common.external_providers import provider
                 from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
 
+                # Route the lookup with the originating conversation's identity.
+                routing = web_routing_identity(request_metadata)
+                if not (routing.get("group_id") and routing.get("bot_id")):
+                    routing = owner_routing or {}
+                route_metadata = None
+                if routing:
+                    route_metadata = self._cron_ack_route_metadata(
+                        user_id=owner_user_id or None,
+                        group_id=routing.get("group_id"),
+                        bot_id=routing.get("bot_id"),
+                    )
                 session_metadata = await provider(
                     PROVIDER_DOMAIN_SESSION_METADATA
                 ).get_session_metadata_async(
                     session_id, enable_writeback=False, user_id=owner_user_id or None,
+                    metadata=route_metadata,
                 )
                 if session_metadata.get("cron_id"):
                     raise PermissionError("Cron commands are unavailable in cron execution sessions")
