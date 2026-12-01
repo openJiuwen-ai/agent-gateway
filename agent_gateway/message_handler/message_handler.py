@@ -4484,10 +4484,21 @@ class MessageHandler(ABC):
                 from agent_gateway.common.external_providers import provider
                 from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
 
+                # 企业版读 metadata 也要带齐 group/bot（与 ACK 同款），否则
+                # identity_from_envelope 直接 FORBIDDEN→SERVICE_UNAVAILABLE。
+                # 个人版缺 group/bot 时 _cron_ack_route_metadata 仍只带 user_id
+                # 或返回 None，Runtime 按缺省身份放行，行为不变。
                 session_metadata = await provider(
                     PROVIDER_DOMAIN_SESSION_METADATA
                 ).get_session_metadata_async(
-                    session_id, enable_writeback=False, user_id=owner_user_id or None,
+                    session_id,
+                    enable_writeback=False,
+                    user_id=owner_user_id or None,
+                    metadata=self._cron_ack_route_metadata(
+                        user_id=owner_user_id or None,
+                        group_id=tenant_group_id or None,
+                        bot_id=tenant_bot_id or None,
+                    ),
                 )
                 if session_metadata.get("cron_id"):
                     raise PermissionError("Cron commands are unavailable in cron execution sessions")
@@ -4701,10 +4712,12 @@ class MessageHandler(ABC):
         group_id: str | None = None,
         bot_id: str | None = None,
     ) -> dict[str, Any] | None:
-        """ACK 必须带对话租户，否则企业版 identity_from_envelope 会 FORBIDDEN。
+        """cron 出站/读 metadata 共用的对话租户信封。
 
-        develop 已补 session_id（粘 Pod）；企业版还要求真实 group/bot，
-        不能退回 ``default``。个人版缺省时仍可由 Runtime 填 default。
+        ACK 与前置 ``get_session_metadata`` 都必须带对话租户，否则企业版
+        ``identity_from_envelope`` 会 FORBIDDEN。develop 已补 session_id
+        （粘 Pod）；企业版还要求真实 group/bot，不能退回 ``default``。
+        个人版缺省时仍可由 Runtime 填 default——本函数不会硬塞 default。
         """
         from agent_gateway.common.request_identity import apply_routing_metadata
 
