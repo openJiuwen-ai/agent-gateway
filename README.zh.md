@@ -81,7 +81,7 @@ uv run agent-gateway --help
 
 三方依赖已在 `pyproject.toml` 中完整声明；本包不依赖 `workswarm`，可独立安装运行。
 
-个人版和非企业版 AgentOS 使用默认安装。所有企业版部署均需安装额外依赖：`uv sync --extra enterprise`（wheel 安装时使用 `agent-gateway[enterprise]`）。
+个人版和非企业版 AgentOS 使用默认安装。所有企业版部署均需安装额外依赖：`uv sync --extra enterprise --extra a2a`（wheel 安装时使用 `agent-gateway[enterprise,a2a]`）。
 
 若 `uv sync` 因网络失败或过慢，可先配置镜像：
 
@@ -215,7 +215,10 @@ bash scripts/build.sh --no-clean   # 保留 build/ 历史产物
 
 ## 测试
 
+运行测试套件前，请安装完整测试依赖，其中包含 Runtime Foundation。
+
 ```bash
+uv sync --extra test
 ./run_tests.sh              # 运行全部测试
 ./run_tests.sh -u           # 只跑单元测试
 ./run_tests.sh -c           # 跑测试并生成 HTML 覆盖率报告

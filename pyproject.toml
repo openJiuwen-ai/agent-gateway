@@ -80,7 +80,7 @@ test = [
 ]
 
 [dependency-groups]
-# UT 流水线所需的最小测试工具链
+# 默认开发工具链。运行完整 UT 请使用 uv sync --extra test。
 dev = [
     "pytest>=8.3.5",
     "pytest-asyncio>=1.0.0",

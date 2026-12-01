@@ -81,7 +81,7 @@ uv run agent-gateway --help
 
 All third-party dependencies are declared in `pyproject.toml`; the package does not depend on `workswarm` and can be installed standalone.
 
-Personal and non-enterprise AgentOS deployments use the default installation. All enterprise deployments require `uv sync --extra enterprise` (or `agent-gateway[enterprise]` when installing a wheel).
+Personal and non-enterprise AgentOS deployments use the default installation. All enterprise deployments require `uv sync --extra enterprise --extra a2a` (or `agent-gateway[enterprise,a2a]` when installing a wheel).
 
 If `uv sync` is slow or fails on the git sources, configure an index mirror first:
 
@@ -215,7 +215,10 @@ Artifacts are written to `dist/`:
 
 ## Test
 
+Install the full test dependencies, including Runtime Foundation, before running the suite.
+
 ```bash
+uv sync --extra test
 ./run_tests.sh              # all tests
 ./run_tests.sh -u           # unit tests only
 ./run_tests.sh -c           # tests + HTML coverage report
