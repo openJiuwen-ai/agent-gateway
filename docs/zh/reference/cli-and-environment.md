@@ -54,7 +54,7 @@
 | `JIUWENSWARM_HOME` | 用户主目录 | 用户主目录；实例根目录为其下的 `.jiuwenswarm` |
 | `JIUWENSWARM_DATA_DIR` | 未设置 | 直接指定实例根目录，优先级高于 `JIUWENSWARM_HOME` |
 | `JIUWENSWARM_RUNTIME_WORKSPACE_READY` | 未设置 | 内部标记；由桌面端等父进程设置，避免重复初始化工作区 |
-| `JIUWENSWARM_GATEWAY_CONFIG_DIR` | 未设置 | Gateway 专用配置目录；文件名固定为 `config.yaml`，未设置时使用 `<config_dir>/config.yaml`，相对路径按配置目录解析；必须在 Gateway 进程启动前设置 |
+| `JIUWENSWARM_GATEWAY_CONFIG_DIR` | 未设置 | Gateway 专用配置目录；文件名固定为 `config.yaml`，未设置时优先使用已存在的 `<workspace>/infra/config/config.yaml`，不存在时回退到 `<config_dir>/config.yaml`，相对路径按配置目录解析；必须在 Gateway 进程启动前设置 |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | 浏览器相关功能的 profile 名称 |
 
 ### 健康检查 / 心跳

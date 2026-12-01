@@ -21,6 +21,23 @@ def test_gateway_config_file_defaults_to_config_yaml(monkeypatch) -> None:
     assert get_config_file().name == "config.yaml"
 
 
+def test_gateway_config_file_prefers_infra_over_flat(monkeypatch, tmp_path) -> None:
+    workspace = tmp_path / "workspace"
+    flat_config = workspace / "config" / "config.yaml"
+    flat_config.parent.mkdir(parents=True)
+    flat_config.write_text("flat: true\n", encoding="utf-8")
+    gateway_config = workspace / "infra" / "config" / "config.yaml"
+    gateway_config.parent.mkdir(parents=True)
+    gateway_config.write_text("infra: true\n", encoding="utf-8")
+
+    monkeypatch.delenv("JIUWENSWARM_RUNTIME_PROFILE", raising=False)
+    monkeypatch.delenv("JIUWENSWARM_GATEWAY_CONFIG_DIR", raising=False)
+    monkeypatch.setattr(paths, "get_user_workspace_dir", lambda: workspace)
+    monkeypatch.setattr(paths, "get_config_dir", lambda: workspace / "config")
+
+    assert get_config_file() == gateway_config
+
+
 def test_gateway_config_file_relative_override(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(paths, "get_config_dir", lambda: tmp_path)
     monkeypatch.setenv("JIUWENSWARM_GATEWAY_CONFIG_DIR", "gateway-config")

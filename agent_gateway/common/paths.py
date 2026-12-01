@@ -240,7 +240,8 @@ def get_root_dir() -> Path:
 def get_config_file() -> Path:
     """获取 Gateway 配置文件路径。
 
-    默认 ``<config_dir>/config.yaml``；拆分部署时可用
+    默认优先使用已存在的 ``<workspace>/infra/config/config.yaml``，否则回退到
+    ``<config_dir>/config.yaml``。拆分部署时可用
     ``JIUWENSWARM_GATEWAY_CONFIG_DIR`` 指定目录，文件名固定为 ``config.yaml``。
 
     该环境变量必须在 Gateway 进程启动、config 模块导入前设置，运行中修改不受支持。
@@ -251,6 +252,10 @@ def get_config_file() -> Path:
         if not path.is_absolute():
             path = get_config_dir() / path
         return path / "config.yaml"
+
+    gateway_config = get_user_workspace_dir() / _INFRA_DIR_NAME / "config" / "config.yaml"
+    if gateway_config.is_file():
+        return gateway_config
     return get_config_dir() / "config.yaml"
 
 
