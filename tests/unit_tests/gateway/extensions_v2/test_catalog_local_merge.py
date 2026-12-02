@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -39,8 +40,8 @@ def _state(
     return {"installed_packages": installed, "active": active or []}
 
 
-def _snapshot(state: dict, records: dict | None = None) -> tuple:
-    return state, records or {}, DISPLAYS
+def _snapshot(state: dict, records: dict | None = None, member_roots: set | None = None) -> tuple:
+    return state, records or {}, DISPLAYS, member_roots or set()
 
 
 def test_localized_text_renders_every_manifest_shape() -> None:
@@ -103,6 +104,56 @@ def test_catalog_cards_treat_failed_records_as_disabled() -> None:
     assert cards[0]["enabled"] is False
 
 
+def test_catalog_cards_skip_installed_bundle_members(tmp_path) -> None:
+    member_root = tmp_path / "demo.bundle" / "1.0.0" / "plugins" / "demo.pkg"
+    state = _state([{
+        "package_id": "demo.pkg", "version": "1.0.0", "install_path": str(member_root),
+    }])
+
+    cards = handlers._gateway_catalog_cards(state, {}, DISPLAYS, {member_root.resolve()})
+
+    assert cards == []
+
+
+def test_catalog_cards_skip_active_bundle_members(tmp_path) -> None:
+    member_root = tmp_path / "demo.bundle" / "1.0.0" / "plugins" / "demo.pkg"
+    state = _state([], active=[{
+        "package_id": "demo.pkg", "version": "1.0.0", "root": str(member_root),
+    }])
+
+    cards = handlers._gateway_catalog_cards(state, {}, DISPLAYS, {member_root.resolve()})
+
+    assert cards == []
+
+
+def test_catalog_cards_keep_a_standalone_copy_of_a_member_id(tmp_path) -> None:
+    member_root = tmp_path / "demo.bundle" / "1.0.0" / "plugins" / "demo.pkg"
+    standalone = tmp_path / "demo.pkg" / "1.0.0"
+    state = _state([{
+        "package_id": "demo.pkg", "version": "1.0.0", "install_path": str(standalone),
+    }])
+
+    cards = handlers._gateway_catalog_cards(state, {}, DISPLAYS, {member_root.resolve()})
+
+    assert [card["id"] for card in cards] == ["demo.pkg"]
+
+
+def test_catalog_cards_prefer_a_standalone_copy_over_a_member_row(tmp_path) -> None:
+    member_root = tmp_path / "demo.bundle" / "1.0.0" / "plugins" / "demo.pkg"
+    standalone = tmp_path / "demo.pkg" / "2.0.0"
+    state = _state(
+        [{"package_id": "demo.pkg", "version": "2.0.0", "install_path": str(standalone)}],
+        active=[{"package_id": "demo.pkg", "version": "1.0.0", "root": str(member_root)}],
+    )
+
+    cards = handlers._gateway_catalog_cards(state, {}, DISPLAYS, {member_root.resolve()})
+
+    assert [card["id"] for card in cards] == ["demo.pkg"]
+    assert cards[0]["version"] == "2.0.0"
+    assert cards[0]["active"] is False
+    assert cards[0]["enabled"] is False
+
+
 def test_merge_accepts_a_null_packages_member() -> None:
     merge = handlers._merge_remote_catalog(
         _snapshot(_state([{"package_id": "demo.pkg", "version": "1.0.0"}]))
@@ -141,6 +192,20 @@ def test_merge_skips_ids_the_agent_server_already_reports() -> None:
     payload = {"packages": [{"id": "demo.pkg", "packageId": "demo.pkg"}]}
 
     assert merge(payload) is payload
+
+
+def test_merge_skips_bundle_member_cards(tmp_path) -> None:
+    member_root = tmp_path / "demo.bundle" / "1.0.0" / "plugins" / "demo.pkg"
+    state = _state([{
+        "package_id": "demo.pkg", "version": "1.0.0", "install_path": str(member_root),
+    }])
+    merge = handlers._merge_remote_catalog(
+        _snapshot(state, member_roots={member_root.resolve()})
+    )
+
+    payload = {"packages": [{"id": "demo.bundle"}]}
+
+    assert merge(payload)["packages"] == [{"id": "demo.bundle"}]
 
 
 def test_merge_returns_the_original_payload_when_nothing_is_added() -> None:
@@ -188,3 +253,72 @@ async def test_catalog_forward_merges_only_for_the_mine_scope(
     )
 
     assert (captured["transform_payload"] is not None) is merges
+
+
+@pytest.mark.asyncio
+async def test_catalog_forward_omits_bundle_member_cards(monkeypatch, tmp_path) -> None:
+    from agent_gateway.extensions_v2 import assembly
+
+    install_dir = tmp_path / "extension_pkgs"
+    member_root = install_dir / "demo.bundle" / "1.0.0" / "plugins" / "demo.pkg"
+    member_root.mkdir(parents=True)
+    (member_root / "manifest.json").write_text(json.dumps({
+        "package_type": "extension",
+        "schemaVersion": 1,
+        "package": {"id": "demo.pkg", "version": "1.0.0", "domain": "gateway"},
+        "extensions": [{"id": "demo", "runtime": "backend", "module": "extension.py"}],
+    }), encoding="utf-8")
+    (member_root / "extension.py").write_text("", encoding="utf-8")
+    state_path = tmp_path / "extension" / "system_plugin_install_state.json"
+    state_path.parent.mkdir()
+    state_path.write_text(json.dumps({
+        "packages": [],
+        "bundles": [{
+            "bundle_id": "demo.bundle",
+            "version": "1.0.0",
+            "origin": "hub",
+            "members": [{"package_id": "demo.pkg", "version": "1.0.0", "domain": "gateway"}],
+            "member_records": [{
+                "package_id": "demo.pkg",
+                "version": "1.0.0",
+                "domain": "gateway",
+                "root": str(member_root),
+                "status": "active",
+            }],
+            "status": "active",
+            "active": True,
+        }],
+    }), encoding="utf-8")
+
+    captured: dict = {}
+
+    async def fake_proxy(**kwargs):
+        captured.update(kwargs)
+        return True
+
+    manager = SimpleNamespace(query=lambda package_id: {
+        "installed_packages": [{
+            "package_id": "demo.pkg", "version": "1.0.0", "install_path": str(member_root),
+        }],
+        "active": [],
+    })
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(enabled=True, install_dir=str(install_dir), dependency_timeout=300),
+        packages=manager,
+    )
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    monkeypatch.setattr(handlers, "proxy_unary_request", fake_proxy)
+
+    await handlers._forward_catalog_with_local_state(
+        channel=object(),
+        resolve_client=lambda: object(),
+        ws=object(),
+        req_id="req-1",
+        params={"scope": "mine"},
+        session_id=None,
+        user_id=None,
+    )
+
+    merged = captured["transform_payload"]({"packages": []})
+
+    assert merged["packages"] == []
