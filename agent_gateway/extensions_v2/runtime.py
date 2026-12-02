@@ -1162,21 +1162,28 @@ class GatewayRuntime:
             })
         return views
 
-    def connection_identity(
-        self,
-        connection_id: str | None,
-        fallback_user_id: str | None = None,
-    ) -> dict[str, Any]:
-        """Return the identity issued at handshake, never a forged one."""
+    def connection_identity(self, connection_id: str | None) -> dict[str, Any]:
+        """Return the identity of an online connection; an unknown id is never given a caller's identity."""
 
-        ws = self._connection_by_id(connection_id) if connection_id else None
+        wanted = str(connection_id or "")
+        ws = self._connection_by_id(wanted) if wanted else None
         if ws is None:
-            return {"connection_id": connection_id or "", "user_id": fallback_user_id, "claims": {}}
+            return {
+                "connection_id": wanted,
+                "user_id": None,
+                "claims": {},
+                "found": False,
+                "identity_source": "none",
+            }
         claims = getattr(ws, "verified_claims", None)
+        verified_user = getattr(ws, "verified_user_id", None)
+        verified = isinstance(verified_user, str) and bool(verified_user.strip())
         return {
-            "connection_id": str(connection_id or ""),
+            "connection_id": wanted,
             "user_id": self._user_id(ws),
             "claims": dict(claims) if isinstance(claims, Mapping) else {},
+            "found": True,
+            "identity_source": "verified" if verified else "upstream-declared",
         }
 
     async def send_connection_event(

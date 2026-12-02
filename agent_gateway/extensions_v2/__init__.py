@@ -183,26 +183,32 @@ async def intercept_gateway_http(
         return False, dict(params), None
 
 
-async def notify_gateway_connect(ws: Any) -> None:
+async def notify_gateway_connect(ws: Any) -> bool:
     """Announce a connection so it receives declarations; no-op while unavailable.
 
     Every connection receives declarations, including the empty ``packages`` of a
     runtime without client-capability packages. A browser that reconnects after a
     restart with every plugin disabled otherwise waits for a snapshot that never
     arrives and rejects each business request as CLIENT_DECLARATIONS_REQUIRED (S_06).
+
+    Returns True only when the announcement was actually delivered, which lets the
+    channel mark the connection as announced without losing a late start.
     """
 
     from agent_gateway.extensions_v2.assembly import get_gateway_runtime
 
     runtime = get_gateway_runtime()
     if runtime is None:
-        return
+        return False
     try:
         connection_id = await runtime.connection_id(ws)
-        if connection_id:
-            await runtime.browser.connect(ws, connection_id)
+        if not connection_id:
+            return False
+        await runtime.browser.connect(ws, connection_id)
+        return True
     except Exception as exc:  # noqa: BLE001 - announcement must not break the connection
         logger.warning("[GatewayExtensions] connect notification failed: %s", exc)
+        return False
 
 
 async def notify_gateway_disconnect(ws: Any, session_ids: Any = None) -> None:

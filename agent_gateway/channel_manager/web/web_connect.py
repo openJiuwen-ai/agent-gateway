@@ -885,7 +885,11 @@ class WebChannel(BaseWsChannel):
             return msg
         delta = getattr(verdict, "delta", None)
         if isinstance(delta, dict):
-            msg.payload = dict(delta)
+            # Override only the incremental fields; event_type and the other frame
+            # structure must survive so the chunk still routes as ``chat.delta``.
+            merged = {**payload}
+            merged.update(delta)
+            msg.payload = merged
         return msg
 
     @staticmethod
@@ -1218,7 +1222,7 @@ class WebChannel(BaseWsChannel):
             if self._extensions_active:
                 await self._announce_extensions_once(ws)
                 return
-            from agent_gateway.extensions_v2 import init_gateway_extensions, notify_gateway_connect
+            from agent_gateway.extensions_v2 import init_gateway_extensions
 
             runtime = await init_gateway_extensions(self)
             self._extensions_installed = True
@@ -1226,32 +1230,33 @@ class WebChannel(BaseWsChannel):
             if runtime is not None and ws is not None:
                 # The connection that triggered the lazy start missed the channel's
                 # on_connect hook; announce it now so it still receives declarations.
-                if self._mark_extensions_announced(ws):
-                    await notify_gateway_connect(ws)
+                await self._announce_extensions_once(ws)
 
-    def _mark_extensions_announced(self, ws: Any) -> bool:
-        """Return True on the first announcement of ``ws``; never raise on odd sockets."""
+    async def announce_extensions_once(self, ws: Any) -> None:
+        """Connection hook: announce a new connection at most once."""
 
-        if ws is None:
-            return False
+        await self._announce_extensions_once(ws)
+
+    async def _announce_extensions_once(self, ws: Any) -> None:
+        """Announce ``ws`` once the runtime is active, marking it only after a real announcement."""
+
+        if ws is None or not self._extensions_active:
+            return
         try:
             if ws in self._extensions_announced:
-                return False
-            self._extensions_announced.add(ws)
-            return True
+                return
         except TypeError:
             # A socket that cannot be weak-referenced still deserves declarations;
             # losing the dedup only repeats an idempotent announcement.
-            return True
-
-    async def _announce_extensions_once(self, ws: Any) -> None:
-        """Announce ``ws`` once, covering a connection that raced the startup install."""
-
-        if not self._mark_extensions_announced(ws):
-            return
+            pass
         from agent_gateway.extensions_v2 import notify_gateway_connect
 
-        await notify_gateway_connect(ws)
+        if not await notify_gateway_connect(ws):
+            return
+        try:
+            self._extensions_announced.add(ws)
+        except TypeError:
+            return
 
     async def _bootstrap_extensions(self) -> None:
         """Background wrapper: extension startup never breaks the channel."""

@@ -126,5 +126,8 @@ def _hook_disconnect(channel: Any) -> None:
     register(notify_gateway_disconnect)
     connect = getattr(channel, "on_connect", None)
     if callable(connect):
-        connect(notify_gateway_connect)
+        # Share the channel's announcement dedup: the same connection can also be
+        # announced lazily by its first business frame.
+        announce = getattr(channel, "announce_extensions_once", None)
+        connect(announce if callable(announce) else notify_gateway_connect)
     setattr(channel, "_gateway_extensions_hooked", True)

@@ -91,6 +91,11 @@ def _ws(user: str | None = None, connection_id: str | None = None) -> FakeWs:
     return FakeWs(user, connection_id)
 
 
+class _AnnounceProbe:
+    """Weak-referenceable stand-in for a websocket."""
+
+
+
 def _package(handler, event_type: str, package_id: str = "demo") -> LoadedPackage:
     return LoadedPackage(
         package_id=package_id,
@@ -322,8 +327,17 @@ async def test_connection_ops_are_scoped_to_the_caller(tmp_path):
         channel.clients.add(other)
 
         assert [view["connection_id"] for view in runtime.connection_views("alice")] == ["ws-1"]
-        identity = runtime.connection_identity("ws-1", "alice")
-        assert identity == {"connection_id": "ws-1", "user_id": "alice", "claims": {"tenant": "t1"}}
+        identity = runtime.connection_identity("ws-1")
+        assert identity == {
+            "connection_id": "ws-1",
+            "user_id": "alice",
+            "claims": {"tenant": "t1"},
+            "found": True,
+            "identity_source": "upstream-declared",
+        }
+        missing = runtime.connection_identity("missing")
+        assert missing["found"] is False
+        assert missing["user_id"] is None
 
         sent = await runtime.send_connection_event("ws-1", "gateway.notice", {"text": "hi"})
         assert sent == {"ok": True, "code": None}
@@ -343,3 +357,138 @@ async def test_connection_ops_are_scoped_to_the_caller(tmp_path):
         assert mine.close_calls == [{"code": 1008, "reason": "policy"}]
     finally:
         await runtime.shutdown()
+
+
+async def test_gateway_ops_authorize_from_the_calling_connection(tmp_path, monkeypatch):
+    """A self-declared caller may only reach its own connection; metadata is not authority."""
+
+    channel = FakeChannel()
+    runtime = await _runtime(tmp_path, channel)
+    monkeypatch.setattr("agent_gateway.extensions_v2.assembly.get_gateway_runtime", lambda: runtime)
+    mine = _ws("alice", "ws-1")
+    same_user = _ws("alice", "ws-3")
+    other = _ws("bob", "ws-2")
+    channel.clients.add(mine)
+    channel.clients.add(same_user)
+    channel.clients.add(other)
+    seen: dict[str, object] = {}
+
+    async def call_ops(event, ops, next_handler):
+        del event, next_handler
+        seen["connections"] = await ops.gateway.connections()
+        seen["identity"] = await ops.gateway.identity("ws-1")
+        seen["send_self"] = await ops.gateway.send("ws-1", "gateway.notice", {"text": "hi"})
+        seen["send_same_user"] = await ops.gateway.send("ws-3", "gateway.notice", {"text": "no"})
+        seen["send_other"] = await ops.gateway.send("ws-2", "gateway.notice", {"text": "no"})
+        seen["send_missing"] = await ops.gateway.send("missing", "gateway.notice", {})
+        seen["close_other"] = await ops.gateway.close("ws-2", 1008, "no")
+        return None
+
+    runtime.publish(_package(call_ops, EVENT_GATEWAY_HEARTBEAT))
+    try:
+        await runtime.heartbeat(GatewayHeartbeatInput(connection_id="ws-1"))
+        assert [view["connection_id"] for view in seen["connections"]] == ["ws-1"]
+        assert seen["identity"]["user_id"] == "alice"
+        assert seen["identity"]["found"] is True
+        assert seen["send_self"] == {"ok": True, "code": None}
+        assert seen["send_same_user"] == {"ok": False, "code": "FORBIDDEN"}
+        assert seen["send_other"] == {"ok": False, "code": "FORBIDDEN"}
+        assert seen["send_missing"] == {"ok": False, "code": "CONNECTION_NOT_FOUND"}
+        assert seen["close_other"] == {"ok": False, "code": "FORBIDDEN"}
+        assert same_user.close_calls == []
+        assert other.close_calls == []
+        assert [(entry["ws"], entry["event"]) for entry in channel.events] == [(mine, "gateway.notice")]
+    finally:
+        await runtime.shutdown()
+
+
+async def test_gateway_ops_stop_working_after_the_package_is_released(tmp_path, monkeypatch):
+    """A leaked Ops object must lose its connection capabilities once the activation is gone."""
+
+    channel = FakeChannel()
+    runtime = await _runtime(tmp_path, channel)
+    monkeypatch.setattr("agent_gateway.extensions_v2.assembly.get_gateway_runtime", lambda: runtime)
+    mine = _ws("alice", "ws-1")
+    channel.clients.add(mine)
+    held: dict[str, object] = {}
+
+    async def keep_ops(event, ops, next_handler):
+        del event, next_handler
+        held["ops"] = ops
+        return None
+
+    runtime.publish(_package(keep_ops, EVENT_GATEWAY_HEARTBEAT))
+    try:
+        await runtime.heartbeat(GatewayHeartbeatInput(connection_id="ws-1"))
+        leaked = held["ops"]
+        assert await leaked.gateway.send("ws-1", "gateway.notice", {}) == {"ok": True, "code": None}
+
+        runtime.unpublish("demo")
+        assert await leaked.gateway.send("ws-1", "gateway.notice", {}) == {
+            "ok": False,
+            "code": "INACTIVE_PACKAGE",
+        }
+        assert await leaked.gateway.close("ws-1", 1008, "late") == {
+            "ok": False,
+            "code": "INACTIVE_PACKAGE",
+        }
+        assert await leaked.gateway.connections() == []
+        assert mine.close_calls == []
+    finally:
+        await runtime.shutdown()
+
+
+async def test_gateway_stream_replace_keeps_the_frame_structure(monkeypatch):
+    """``replace`` overrides the delta fields only; routing fields such as event_type survive."""
+
+    from agent_gateway.channel_manager.web.web_connect import WebChannel
+
+    async def fake_stream(connection_id, **kwargs):
+        del connection_id, kwargs
+        return GatewayStreamOutput(decision="replace", delta={"content": "rewritten"})
+
+    monkeypatch.setattr("agent_gateway.extensions_v2.intercept_gateway_stream", fake_stream)
+
+    class Frame:
+        def __init__(self):
+            self.payload = {"event_type": "chat.delta", "content": "old", "seq": 3}
+            self.metadata = {"ws_id": "ws-1"}
+            self.session_id = "s-1"
+            self.stream_seq = 1
+
+    class Channel:
+        @staticmethod
+        def _resolve_event_name(msg):
+            return msg.payload.get("event_type")
+
+    frame = Frame()
+    result = await WebChannel._apply_gateway_stream(Channel(), frame)
+    assert result is frame
+    assert result.payload == {"event_type": "chat.delta", "content": "rewritten", "seq": 3}
+
+
+async def test_announce_extensions_once_waits_for_the_runtime_and_dedups(monkeypatch):
+    """A connection announced before the runtime is active must still be announced later, once."""
+
+    from weakref import WeakSet
+
+    from agent_gateway.channel_manager.web.web_connect import WebChannel
+
+    calls = []
+
+    async def fake_notify(ws):
+        calls.append(ws)
+        return True
+
+    monkeypatch.setattr("agent_gateway.extensions_v2.notify_gateway_connect", fake_notify)
+    channel = SimpleNamespace(_extensions_active=False, _extensions_announced=WeakSet())
+    ws = _AnnounceProbe()
+
+    await WebChannel._announce_extensions_once(channel, ws)
+    assert calls == []
+
+    channel._extensions_active = True
+    await WebChannel._announce_extensions_once(channel, ws)
+    await WebChannel._announce_extensions_once(channel, ws)
+    assert calls == [ws]
+

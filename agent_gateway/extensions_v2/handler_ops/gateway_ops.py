@@ -17,6 +17,7 @@ from openjiuwen.core.events import (
 )
 
 from agent_gateway.extensions_v2.models import EVENT_GATEWAY_REQUEST, GatewayRequestInput
+from agent_gateway.extensions_v2.webui.call_context import trusted_connection
 
 
 def _current_runtime() -> Any | None:
@@ -26,14 +27,43 @@ def _current_runtime() -> Any | None:
     return get_gateway_runtime()
 
 
-def _caller_user_id(ops_view: EventHandlerOps) -> str | None:
-    session_context = getattr(ops_view, "session_context", None)
-    metadata = getattr(session_context, "metadata", None)
-    if isinstance(metadata, Mapping):
-        user_id = metadata.get("user_id")
-        if isinstance(user_id, str) and user_id:
-            return user_id
-    return None
+def _caller_scope(ops_view: EventHandlerOps, runtime: Any) -> tuple[tuple[str, dict[str, Any]] | None, str | None]:
+    """Return the calling connection and its identity, or the error code that forbids the call.
+
+    The scoped connection comes from the activation that issued ``ops``, so a package
+    that outlives its activation (reload, uninstall) loses every connection capability.
+    """
+
+    caller = runtime.caller_for(ops_view)
+    if caller is None or not caller.current():
+        return None, "INACTIVE_PACKAGE"
+    connection_id = str(caller.connection_id or trusted_connection(ops_view) or "")
+    if not connection_id:
+        return None, "FORBIDDEN"
+    identity = runtime.connection_identity(connection_id)
+    if not identity.get("found") or not identity.get("user_id"):
+        return None, "FORBIDDEN"
+    return (connection_id, identity), None
+
+
+def _may_operate(
+    source_id: str,
+    source_identity: Mapping[str, Any],
+    target_id: str,
+    target_identity: Mapping[str, Any],
+) -> bool:
+    """A caller may always reach its own connection; another connection needs a verified, shared principal."""
+
+    if not target_identity.get("found"):
+        return False
+    if target_id == source_id:
+        return True
+    if source_identity.get("identity_source") != "verified":
+        return False
+    return (
+        target_identity.get("identity_source") == "verified"
+        and target_identity.get("user_id") == source_identity.get("user_id")
+    )
 
 
 def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
@@ -44,26 +74,48 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
 
     async def gateway_connections(ops_view: EventHandlerOps, user_id: str | None = None) -> object:
         runtime = _current_runtime()
-        caller = _caller_user_id(ops_view)
-        if runtime is None or not caller:
+        if runtime is None:
             return []
-        # Same scope as send/close/identity: a package may only inspect the
-        # connections of the authenticated caller, never another user's.
-        if isinstance(user_id, str) and user_id and user_id != caller:
+        scope, _error = _caller_scope(ops_view, runtime)
+        if scope is None:
             return []
-        return runtime.connection_views(caller)
+        source_id, source_identity = scope
+        caller_user = str(source_identity.get("user_id") or "")
+        if isinstance(user_id, str) and user_id and user_id != caller_user:
+            return []
+        views: list[dict[str, Any]] = []
+        for view in runtime.connection_views(caller_user):
+            target_id = str(view.get("connection_id") or "")
+            if target_id == source_id:
+                views.append(view)
+                continue
+            if _may_operate(source_id, source_identity, target_id, runtime.connection_identity(target_id)):
+                views.append(view)
+        return views
 
     async def gateway_identity(ops_view: EventHandlerOps, connection_id: str | None = None) -> object:
+        wanted = str(connection_id or "")
+        empty = {
+            "connection_id": wanted,
+            "user_id": None,
+            "claims": {},
+            "found": False,
+            "identity_source": "none",
+        }
         runtime = _current_runtime()
-        caller = _caller_user_id(ops_view)
-        if runtime is None or not caller:
-            # Handshake (HS-05) and contexts without an authenticated caller must
-            # not read another connection's signed claims.
-            return {"connection_id": str(connection_id or ""), "user_id": None, "claims": {}}
-        identity = runtime.connection_identity(connection_id, caller)
-        if identity.get("user_id") not in (None, caller):
-            return {"connection_id": str(connection_id or ""), "user_id": None, "claims": {}}
-        return identity
+        if runtime is None:
+            return empty
+        scope, _error = _caller_scope(ops_view, runtime)
+        if scope is None:
+            return empty
+        source_id, source_identity = scope
+        target_id = wanted or source_id
+        if target_id == source_id:
+            return source_identity
+        target_identity = runtime.connection_identity(target_id)
+        if not _may_operate(source_id, source_identity, target_id, target_identity):
+            return empty
+        return target_identity
 
     async def gateway_send(
         ops_view: EventHandlerOps,
@@ -74,15 +126,19 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         if payload is not None and not isinstance(payload, Mapping):
             return {"ok": False, "code": "INVALID_PAYLOAD"}
         runtime = _current_runtime()
-        caller = _caller_user_id(ops_view)
         if runtime is None:
             return {"ok": False, "code": "UNAVAILABLE"}
-        if not caller:
+        scope, error = _caller_scope(ops_view, runtime)
+        if scope is None:
+            return {"ok": False, "code": error}
+        source_id, source_identity = scope
+        target_id = str(connection_id or "")
+        target_identity = runtime.connection_identity(target_id)
+        if not target_identity.get("found"):
+            return {"ok": False, "code": "CONNECTION_NOT_FOUND"}
+        if not _may_operate(source_id, source_identity, target_id, target_identity):
             return {"ok": False, "code": "FORBIDDEN"}
-        identity = runtime.connection_identity(connection_id, caller)
-        if identity.get("user_id") != caller:
-            return {"ok": False, "code": "FORBIDDEN"}
-        return await runtime.send_connection_event(connection_id, event, payload)
+        return await runtime.send_connection_event(target_id, event, payload)
 
     async def gateway_close(
         ops_view: EventHandlerOps,
@@ -91,15 +147,19 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         reason: str = "",
     ) -> object:
         runtime = _current_runtime()
-        caller = _caller_user_id(ops_view)
         if runtime is None:
             return {"ok": False, "code": "UNAVAILABLE"}
-        if not caller:
+        scope, error = _caller_scope(ops_view, runtime)
+        if scope is None:
+            return {"ok": False, "code": error}
+        source_id, source_identity = scope
+        target_id = str(connection_id or "")
+        target_identity = runtime.connection_identity(target_id)
+        if not target_identity.get("found"):
+            return {"ok": False, "code": "CONNECTION_NOT_FOUND"}
+        if not _may_operate(source_id, source_identity, target_id, target_identity):
             return {"ok": False, "code": "FORBIDDEN"}
-        identity = runtime.connection_identity(connection_id, caller)
-        if identity.get("user_id") != caller:
-            return {"ok": False, "code": "FORBIDDEN"}
-        return await runtime.close_connection(connection_id, code, reason)
+        return await runtime.close_connection(target_id, code, reason)
 
     async def gateway_ops_build(
         event: Event,
