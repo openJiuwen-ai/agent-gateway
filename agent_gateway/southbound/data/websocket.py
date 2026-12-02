@@ -257,7 +257,7 @@ class WebSocketConnection:
         # Any ack means Front transport is up. FAILED/DRAINING describe Runtime,
         # not the socket; e2a_proxy must still reach Front control RPCs.
         self._server_ready = True
-        self._agent_ready = self._readiness_state in {"AGENT_READY", "DEGRADED"}
+        self._agent_ready = self._is_runtime_ready(self._readiness_state)
         logger.info(
             "[WebSocketAgentServerClient] 收到 connection.ack status=%s readiness=%s "
             "server_ready=%s agent_ready=%s",
@@ -270,11 +270,16 @@ class WebSocketConnection:
         if self.runtime_state_handler is not None:
             self._apply_runtime_state(payload, snapshot=True)
 
+    def _is_runtime_ready(self, state: str | None) -> bool:
+        return state in {"AGENT_READY", "DEGRADED"} or (
+            self.runtime_state_handler is not None and state == "ready"
+        )
+
     def _apply_runtime_state(self, payload: dict[str, Any], *, snapshot: bool = False) -> None:
         runtime_state = payload.get("runtime_state")
         if isinstance(runtime_state, str):
             self._readiness_state = runtime_state
-            self._agent_ready = runtime_state in {"ready", "AGENT_READY", "DEGRADED"}
+            self._agent_ready = self._is_runtime_ready(runtime_state)
         if payload.get("instance_state") == "terminal_failed":
             self._agent_ready = False
         if self.runtime_state_handler is not None:

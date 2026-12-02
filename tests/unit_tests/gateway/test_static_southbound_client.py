@@ -6,7 +6,7 @@ from contextlib import aclosing
 from unittest.mock import AsyncMock
 
 import pytest
-from websockets.exceptions import ConnectionClosedError
+from websockets.exceptions import ConnectionClosedError, InvalidHandshake
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.constants import E2A_WIRE_SERVER_PUSH_KEY
@@ -87,8 +87,13 @@ async def test_terminal_failure_recovers_without_replaying_requests(sockets, ins
         sockets[0].frames.put_nowait(ConnectionClosedError(None, None))
 
     original_connect = ws_client.connect
+    transient_errors = iter([TimeoutError("opening timed out"), InvalidHandshake("still starting")])
 
     async def connect_with_identity(uri, **kwargs):
+        if sockets:
+            error = next(transient_errors, None)
+            if error is not None:
+                raise error
         socket = await original_connect(uri, **kwargs)
         if instance_id is not None:
             ack = json.loads(socket.frames.get_nowait())
@@ -147,6 +152,12 @@ async def test_worker_failure_does_not_restart_and_adapter_failure_is_visible(so
                 await asyncio.sleep(0.01)
         restart.assert_awaited_once_with(None)
         assert not client.agent_ready
+        sockets[0].frames.put_nowait(ConnectionClosedError(None, None))
+        async with asyncio.timeout(3):
+            while not client.agent_ready:
+                await asyncio.sleep(0.01)
+        assert client.lifecycle_status()["recovery_state"] == "ready"
+        restart.assert_awaited_once_with(None)
     finally:
         await client.disconnect()
 

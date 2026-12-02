@@ -6,6 +6,8 @@ import asyncio
 import logging
 from typing import Any, Awaitable, Callable
 
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatusCode
+
 from agent_gateway.southbound.contracts import ConnectionTarget
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 
@@ -76,30 +78,47 @@ class PersonalLifecycle:
         try:
             async with asyncio.timeout(self._timeout):
                 await self._restart(instance)
-                # A terminal event precedes shutdown; don't accept the old
-                # Front as recovered just because a socket is still open.
-                while self._transport.socket_connected:
-                    await asyncio.sleep(self._retry_interval)
-                await self._transport.disconnect(self._target)
-                while True:
-                    try:
-                        await self._transport.connect(self._target)
-                    except OSError:
-                        await asyncio.sleep(self._retry_interval)
-                        continue
-                    while self._transport.socket_connected:
-                        current = self._snapshot.get("agentserver_instance_id")
-                        if (self._transport.agent_ready
-                                and self._snapshot.get("instance_state") != "terminal_failed"
-                                and (instance is None or (isinstance(current, str) and current != instance))):
-                            self._phase = None
-                            return
-                        await asyncio.sleep(self._retry_interval)
-                    await self._transport.disconnect(self._target)
-                    await asyncio.sleep(self._retry_interval)
+                await self._reconnect(instance)
+                return
         except Exception:
             self._phase = "recovery_failed"
             logger.warning("Personal AgentServer recovery failed", exc_info=True)
+
+        # A failed restart request can still have reached Swarm. Keep checking
+        # the data plane without issuing another process operation.
+        delay = 1.0
+        while True:
+            await asyncio.sleep(delay)
+            try:
+                async with asyncio.timeout(self._timeout):
+                    await self._reconnect(instance)
+                return
+            except TimeoutError:
+                delay = min(delay * 2, 30.0)
+            except Exception:
+                logger.warning("Personal AgentServer reconnect stopped", exc_info=True)
+                return
+
+    async def _reconnect(self, instance: str | None) -> None:
+        # Keep the current socket if it already belongs to a ready replacement.
+        while True:
+            while self._transport.socket_connected:
+                current = self._snapshot.get("agentserver_instance_id")
+                if (self._transport.agent_ready
+                        and self._snapshot.get("instance_state") != "terminal_failed"
+                        and (instance is None or (isinstance(current, str) and current != instance))):
+                    self._phase = None
+                    return
+                await asyncio.sleep(self._retry_interval)
+            await self._transport.disconnect(self._target)
+            try:
+                await self._transport.connect(self._target)
+            except InvalidStatusCode as exc:
+                if exc.status_code < 500:
+                    raise
+                await asyncio.sleep(self._retry_interval)
+            except (OSError, ConnectionClosed, InvalidHandshake):
+                await asyncio.sleep(self._retry_interval)
 
     async def close(self) -> None:
         self._closed = True
