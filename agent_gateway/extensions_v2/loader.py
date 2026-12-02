@@ -28,11 +28,9 @@ from typing import Any
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension import ExtensionFailure
 from openjiuwen.core.extension.schema.manifest import PackageDependency
+from openjiuwen.core.extension.versions import specifier_matches
 
-from agent_gateway.extensions_v2.host_compat import (
-    ensure_swarm_compatible,
-    swarm_spec,
-)
+from agent_gateway.extensions_v2.host_version import host_version
 from agent_gateway.extensions_v2.registry import GatewayRegistrar, HandlerDeclaration
 from agent_gateway.extensions_v2.manifest import (
     DOMAIN_AGENT_SERVER,
@@ -76,7 +74,7 @@ def load_gateway_packages(install_dir: Path) -> list[LoadedPackage]:
                 continue
             if not manifest["enable"]:
                 continue
-            ensure_swarm_compatible(manifest["compatibility"])
+            _ensure_host_requirement(manifest["package_id"], manifest["requires_host"])
             handlers, module_names = _load_handlers(root, manifest["modules"])
         except Exception as exc:  # noqa: BLE001 - one bad package must not block startup
             logger.warning("[GatewayExtensions] skipping package %s: %s", root, exc)
@@ -93,7 +91,7 @@ def load_gateway_package(root: Path) -> LoadedPackage:
         raise ValueError(f"{root} is not a gateway package")
     if not manifest["enable"]:
         raise ValueError(f"{root} is disabled")
-    ensure_swarm_compatible(manifest["compatibility"])
+    _ensure_host_requirement(manifest["package_id"], manifest["requires_host"])
     handlers, module_names = _load_handlers(Path(root), manifest["modules"])
     return _package_from(Path(root), manifest, handlers, module_names)
 
@@ -153,12 +151,12 @@ def package_supports_host(root: Path) -> bool:
     """Return whether a stored version is excluded by the running host.
 
     Only an explicit "host too low" verdict filters a version here. An unknown host
-    version or a malformed compatibility declaration is left to the loader, which
-    reports it with the package path, so the install and startup paths agree.
+    version or a malformed ``requires.host`` declaration is left to the loader,
+    which reports it with the package path, so the install and startup paths agree.
     """
 
     try:
-        ensure_swarm_compatible(swarm_spec(read_manifest_document(Path(root))))
+        _ensure_document_host_requirement(Path(root))
     except ExtensionFailure as exc:
         return exc.status is not StatusCode.EXTENSION_HOST_VERSION_TOO_LOW
     except Exception:  # noqa: BLE001 - malformed manifests are reported when loading
@@ -169,7 +167,7 @@ def package_supports_host(root: Path) -> bool:
 def ensure_package_supports_host(root: Path) -> None:
     """Raise ``EXTENSION_HOST_VERSION_*`` when a stored version excludes this host."""
 
-    ensure_swarm_compatible(swarm_spec(read_manifest_document(Path(root))))
+    _ensure_document_host_requirement(Path(root))
 
 
 def read_package_manifest(root: Path) -> dict[str, Any]:
@@ -191,7 +189,7 @@ def _read_manifest(root: Path) -> dict[str, Any]:
         "client": _optional_mapping(raw.get("client"), "client"),
         "display_name": _display_name(raw.get("display")),
         "requires": _requires(raw.get("requires")),
-        "compatibility": swarm_spec(raw),
+        "requires_host": _requires_host(raw.get("requires")),
     }
 
 
@@ -216,6 +214,55 @@ def _display_name(display: object) -> dict[str, str]:
     if not names:
         return {}
     return {"zh": names.get("zh") or names["en"], "en": names.get("en") or names["zh"]}
+
+
+def _requires_host(value: object) -> str | None:
+    """Read ``requires.host``; Core already validated its syntax when reading the manifest."""
+
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError("requires must be a mapping")
+    host = value.get("host")
+    if host is None:
+        return None
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("requires.host must be a version specifier")
+    return host.strip()
+
+
+def _ensure_host_requirement(package_id: str, specifier: str | None) -> None:
+    """Apply Core's ``requires.host`` rule with the shared version parser."""
+
+    if specifier is None:
+        return
+    host = host_version()
+    if host is None:
+        raise ExtensionFailure(
+            StatusCode.EXTENSION_HOST_VERSION_MISSING,
+            package_id=package_id,
+            reason=f"requires host {specifier}",
+        )
+    try:
+        matched = specifier_matches(host, specifier)
+    except ValueError as exc:
+        matched, reason = False, str(exc)
+    else:
+        reason = f"requires host {specifier}, current host is {host}"
+    if not matched:
+        raise ExtensionFailure(
+            StatusCode.EXTENSION_HOST_VERSION_TOO_LOW,
+            package_id=package_id,
+            reason=reason,
+        )
+
+
+def _ensure_document_host_requirement(root: Path) -> None:
+    """Check one stored copy's ``requires.host`` without importing package code."""
+
+    raw = read_manifest_document(root)
+    package = raw["package"]
+    _ensure_host_requirement(str(package.get("id") or "").strip(), _requires_host(raw.get("requires")))
 
 
 def _requires(value: object) -> tuple[PackageDependency, ...]:

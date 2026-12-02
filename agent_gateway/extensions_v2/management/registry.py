@@ -32,7 +32,7 @@ from openjiuwen.core.extension.schema.records import ActivePackageRecord
 from openjiuwen.core.extension.selection import evaluate_reload, resolve_install_set
 
 from agent_gateway.common.system_plugin_recovery import SystemPluginRecovery
-from agent_gateway.extensions_v2.host_compat import numeric_host_version
+from agent_gateway.extensions_v2.host_version import host_version
 from agent_gateway.extensions_v2.loader import (
     ensure_package_supports_host,
     load_gateway_package,
@@ -1755,6 +1755,6 @@ def _record_recovery_change(
 
 
 def _host_version() -> str | None:
-    """``MAJOR.MINOR.PATCH`` of the running JiuwenSwarm host, for Core's requires.host checks."""
+    """Running JiuwenSwarm host version, for Core's requires.host checks."""
 
-    return numeric_host_version()
+    return host_version()
