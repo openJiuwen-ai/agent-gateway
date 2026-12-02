@@ -100,7 +100,7 @@ agent-gateway-acp = "agent_gateway.channel_manager.protocol.acp.acp_connect:main
 [tool.uv.sources]
 # 开发自动化改这里的 rev 即可覆盖协议包 commit，优先级高于 dependencies 中的 URL。
 openjiuwen-e2a = { git = "https://gitcode.com/openJiuwen/agent-protocol.git", rev = "15146004031aa4b8328b944491d6c3b8473bcfea", subdirectory = "openjiuwen-e2a" }
-openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "7960a5a10a883f0025f6fcc9640b4c9cc918bccc" }
+openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "286f9a32692cf4807a623c961db207e2b2a2eb6a" }
 
 [tool.uv]
 # openjiuwen 0.1.21 still declares filelock<4. Gateway applies a tested
