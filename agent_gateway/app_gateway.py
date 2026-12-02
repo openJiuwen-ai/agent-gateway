@@ -24,7 +24,7 @@ import sys
 import time
 import uuid as uuid_module
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 # Include entry-module import/configuration work in later startup phase logs.
 # PyInstaller boot time is intentionally outside this boundary.
@@ -242,6 +242,8 @@ async def _run(
         shutdown_event: asyncio.Event,
         web_ws_deflate: bool = False,
         required_client_type: str | tuple[str, ...] | None = None,
+        *,
+        restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
 ) -> None:
     """Retain the public entrypoint while delegating to the single host."""
     from agent_gateway.application.single import run_single
@@ -250,6 +252,7 @@ async def _run(
         agent_server_url=agent_server_url, web_host=web_host, web_port=web_port,
         web_path=web_path, shutdown_event=shutdown_event, web_ws_deflate=web_ws_deflate,
         required_client_type=required_client_type,
+        **({"restart_agentserver": restart_agentserver} if restart_agentserver is not None else {}),
         config_saved_factory=_build_config_saved_callback,
         restart_gateway=_exec_gateway_restart,
         process_start_t0=_PROCESS_START_T0,

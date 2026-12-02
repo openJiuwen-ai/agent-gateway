@@ -161,6 +161,15 @@ class StaticWebSocketTransport(AgentDataTransport):
     def can_reconnect(self) -> bool:
         return self._connection.can_reconnect
 
+    @property
+    def socket_connected(self) -> bool:
+        return self._connection.socket_connected
+
+    def set_runtime_state_handler(self, handler: Callable[[dict, bool], None],
+                                  admit_request: Callable[[], bool]) -> None:
+        self._connection.runtime_state_handler = handler
+        self._connection.admit_request = admit_request
+
     def set_push_handler(self, handler: PushHandler | None) -> None:
         self._connection.set_server_push_handler(
             sourced_push_handler(self._target, handler) if handler is not None else None,

@@ -41,6 +41,14 @@ Gateway 的 WebSocket 客户端在异常断线后保留目标 URI 与鉴权头�
 已经发出的业务请求不会自动重放，避免重复创建会话等副作用。
 这属于 Gateway 传输行为，不改变 E2A 线协议或 Agent Runtime 的就绪语义。
 
+个人版固定目标部署注入恢复适配器后，Gateway 消费 `runtime.state` 的
+`payload.instance_state=terminal_failed` 并在后台请求恢复。恢复期间 Gateway 仍向
+Web 发出独立的 `connection.ack`。`connection.status` 保留 `agent_ready`，并返回
+`agentserver_connected`、`runtime_ready`、`runtime_state`、`instance_state` 和
+`recovery_state`。`recovery_state` 为 `restarting`、`recovery_failed`、`ready`
+或 `null`（无已确认的就绪或恢复状态）。Gateway 不缓存或补发恢复期间的聊天请求。
+仅断链、未收到终态的场景仍走现有连接逻辑，不触发进程重启。
+
 ---
 
 ## 1.1 TUI 会话接口约定

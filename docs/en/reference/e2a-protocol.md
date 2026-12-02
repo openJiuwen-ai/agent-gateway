@@ -47,6 +47,15 @@ Business requests already sent are never replayed automatically, avoiding side
 effects such as duplicate session creation. This is Gateway transport behavior;
 it changes neither the E2A wire protocol nor Agent Runtime readiness semantics.
 
+For a fixed personal deployment with an injected recovery adapter, Gateway
+consumes `runtime.state` with `payload.instance_state=terminal_failed` and requests
+recovery in the background. Gateway sends its own Web `connection.ack` during
+recovery. `connection.status` retains `agent_ready` and adds
+`agentserver_connected`, `runtime_ready`, `runtime_state`, `instance_state`, and
+`recovery_state` (`restarting`, `recovery_failed`, `ready`, or `null`). Gateway
+neither queues nor replays chat requests during recovery. A disconnect without
+a terminal signal follows the existing connection logic without restarting the process.
+
 ---
 
 ## 1.1 TUI session interface contract
