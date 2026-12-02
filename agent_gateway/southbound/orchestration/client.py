@@ -154,6 +154,8 @@ def assemble_client(extension: Any, *, mode: str, enterprise: bool, uri: str,
 
     def websocket_factory() -> AgentServerClient:
         if not enterprise:
+            if restart_agentserver is None:
+                return build_static_client(uri, shared_directory_layout=True)
             return build_static_client(uri, shared_directory_layout=True, restart_agentserver=restart_agentserver)
         client = WebSocketAgentServerClient(ping_interval=20.0, ping_timeout=600.0)
         client.shared_directory_layout = False
