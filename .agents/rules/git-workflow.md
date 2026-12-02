@@ -6,20 +6,12 @@
 
 - Conventional Commits：`<type>(<scope>): <summary>`，type 常用 feat/fix/docs/refactor/test/chore。
 - 携带 sign-off：`git commit -s`。
-- 提交身份使用当前 git 用户；命令环境若注入 GIT_COMMITTER_NAME/EMAIL，需显式覆盖：
-
-```bash
-GIT_COMMITTER_NAME="$(git config user.name)" GIT_COMMITTER_EMAIL="$(git config user.email)" git commit -s ...
-```
-
-- 提交前 `git fetch upstream` 并 rebase 到上游基线分支（当前 `develop`，历史基线 `agent_os`）。
 - 一个提交/PR 只做一件事，不混入无关格式化或重构。
 - 所有提交先展示具体计划并取得用户确认；不自动提交、推送或创建 PR。
 
 ## 分支
 
-- `feature/<name>`、`fix/<name>`、`docs/<name>`、`chore/<name>`，从上游基线拉出。
-- 不以任何方式修改上游远端分支（直接 push/merge/rebase 远端等）。
+- `feature/<name>`、`fix/<name>`、`docs/<name>`、`chore/<name>`，从上游基线拉出（当前 `develop`，历史基线 `agent_os`）。
 
 ## PR 与合入
 

@@ -17,7 +17,7 @@ description: 在 agent-gateway 项目中落实已确认方案，编写实现与�
 2. 实现与必要测试同步推进，运行与变更相关的行为测试，记录真实结果、未执行项及限制。
    遵循现有 Python 环境与编码规范（见 [code-style.md](../../rules/code-style.md)），不运行仓库未配置的格式化工具或静态检查。
    依赖 agent-core / agent-protocol 新功能时，按 [dependency-boundaries.md](../../rules/dependency-boundaries.md)
-   先 editable 安装验证，上游合入后再更新 `pyproject.toml` 的 rev。
+   核对上游版本与消费点兼容，并在 feature 记录实际验证的上游版本。
 3. 契约变化及时维护 `.agents/agent-docs/specs/<module>/`；写法见
    [spec-template.md](references/spec-template.md)。spec 描述当前有效约束，不积累进度日志。
 4. 设计是开发前资产；features 是开发落地后的实施与决策归档。一次连贯特性在

@@ -20,10 +20,6 @@ python scripts/check_no_jiuwenswarm_import.py --update-baseline <json> # 更新�
 - `[tool.uv.sources]` 以 git+rev 钉住上游：`openjiuwen` → agent-core，
   `openjiuwen-e2a` → agent-protocol（subdirectory openjiuwen-e2a）。具体 rev 以 pyproject.toml 为准。
 - wheel 元数据只写版本区间，实际 rev 由母仓 jiuwenswarm 钉住（pyproject 内有注释说明）。
-- 任务需要先改上游功能时：先在上游仓修改并走合入；等待期间用 editable 安装在本仓验证；
-  拿到上游合入的 commit id 后再更新 pyproject.toml 的 rev。
-- `uv sync` 使用本地 pypi 镜像会改动 uv.lock 的源地址；提交前只保留必要变更，
-  不把本地镜像地址提交进仓。
 
 ## 消费点分布
 
