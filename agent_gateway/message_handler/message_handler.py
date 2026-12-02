@@ -56,6 +56,7 @@ from agent_gateway.common.mode_matrix import (
     NEW_CANONICAL_MODES,
     NEW_TEAM_CODE_NORMAL,
     deprecate_mode,
+    is_ptc_mode,
     is_team_mode,
 )
 from agent_gateway.common.cron_events import CRON_SESSION_STREAM_KEY
@@ -121,6 +122,13 @@ _KNOWN_TEAM_MODE_INPUTS: tuple[str, ...] = tuple(
 )
 _UNKNOWN_TEAM_MODE_NOTICE = (
     "不支持的模式 '{mode}'：以 team 开头的 mode 必须是已知的 Team 模式"
+    "（{valid}）。请修正 mode 后重试。"
+)
+_KNOWN_PTC_MODE_INPUTS: tuple[str, ...] = tuple(
+    sorted(mode for mode in _VALID_MODE_INPUTS if is_ptc_mode(mode))
+)
+_UNKNOWN_PTC_MODE_NOTICE = (
+    "不支持的模式 '{mode}'：以 ptc 开头的 mode 必须是已知的 PTC 模式"
     "（{valid}）。请修正 mode 后重试。"
 )
 # ACP: one in-flight chat replaces any prior work on that channel.
@@ -250,11 +258,20 @@ class ChannelMode(str, Enum):
     TEAM_WORK_PLAN = "team.work.plan"
     TEAM_CODE_NORMAL = "team.code.normal"
     TEAM_CODE_PLAN = "team.code.plan"
+    PTC_WORK_NORMAL = "ptc.work.normal"
+    PTC_WORK_PLAN = "ptc.work.plan"
+    PTC_CODE_NORMAL = "ptc.code.normal"
+    PTC_CODE_PLAN = "ptc.code.plan"
 
     @classmethod
     def is_team_mode(cls, mode: str) -> bool:
         """Return True if *mode* resolves to any team variant (case-insensitive)."""
         return is_team_mode(mode)
+
+    @classmethod
+    def is_ptc_mode(cls, mode: str) -> bool:
+        """Return True if *mode* resolves to any PTC variant (case-insensitive)."""
+        return is_ptc_mode(mode)
 
 
 def channel_mode_from_str(mode_str: str) -> ChannelMode:
@@ -1179,6 +1196,56 @@ class MessageHandler(ABC):
         await self.publish_robot_messages(out)
         logger.warning(
             "[MessageHandler] rejected unknown team.* chat.send: "
+            "channel_id=%s session_id=%s mode=%s",
+            msg.channel_id,
+            msg.session_id,
+            mode,
+        )
+
+    @classmethod
+    def _is_unknown_ptc_mode_send(cls, msg: "Message") -> bool:
+        """True when a chat.send mode starts with "ptc" but is not a known PTC mode."""
+        if not cls._is_chat_send_message(msg):
+            return False
+        params = msg.params if isinstance(msg.params, dict) else {}
+        mode = str(params.get("mode") or "").strip().lower()
+        if not mode or mode.split(".", 1)[0] != "ptc":
+            return False
+        return not ChannelMode.is_ptc_mode(mode)
+
+    async def _reject_unknown_ptc_mode_send(self, msg: "Message") -> None:
+        """Reply with an error listing the known PTC modes."""
+        from e2a.message import EventType, Message
+
+        params = msg.params if isinstance(msg.params, dict) else {}
+        mode = str(params.get("mode") or "").strip()
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else None
+        out = Message(
+            id=msg.id,
+            type="event",
+            channel_id=msg.channel_id,
+            session_id=msg.session_id,
+            params={},
+            timestamp=time.time(),
+            ok=False,
+            payload={
+                "event_type": EventType.CHAT_ERROR.value,
+                "error": _UNKNOWN_PTC_MODE_NOTICE.format(
+                    mode=mode, valid=", ".join(_KNOWN_PTC_MODE_INPUTS)
+                ),
+                "code": "UNKNOWN_PTC_MODE",
+                "is_complete": True,
+            },
+            event_type=EventType.CHAT_ERROR,
+            metadata=metadata,
+            enable_streaming=False,
+        )
+        operation = get_message_trace(msg)
+        if operation is not None:
+            attach_message_trace(out, operation)
+        await self.publish_robot_messages(out)
+        logger.warning(
+            "[MessageHandler] rejected unknown ptc.* chat.send: "
             "channel_id=%s session_id=%s mode=%s",
             msg.channel_id,
             msg.session_id,
@@ -5901,6 +5968,9 @@ class MessageHandler(ABC):
                 # for a round that never runs.
                 if self._is_unknown_team_mode_send(msg):
                     await self._reject_unknown_team_mode_send(msg)
+                    continue
+                if self._is_unknown_ptc_mode_send(msg):
+                    await self._reject_unknown_ptc_mode_send(msg)
                     continue
                 if self._is_unsupported_non_stream_team_send(msg):
                     await self._reject_non_stream_team_send(msg)

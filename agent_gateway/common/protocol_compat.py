@@ -13,7 +13,7 @@ import logging
 import re
 from enum import Enum
 
-from e2a.message import EventType, ReqMethod
+from e2a.message import EventType, Mode, ReqMethod
 
 logger = logging.getLogger(__name__)
 
@@ -104,8 +104,22 @@ GATEWAY_REQ_METHODS: tuple[tuple[str, str], ...] = (
 
 GATEWAY_EVENT_TYPES: tuple[tuple[str, str], ...] = (
     ("CHAT_CLIENT_TOOL_REQUEST", "chat.client_tool_request"),
+    ("CHAT_PTC_ACTIVITY", "chat.ptc_activity"),
     ("CLIENT_ATTACHMENTS_CHANGED", "client.attachments_changed"),
 )
+
+GATEWAY_MODES: tuple[tuple[str, str], ...] = (
+    ("PTC_WORK_NORMAL", "ptc.work.normal"),
+    ("PTC_WORK_PLAN", "ptc.work.plan"),
+    ("PTC_CODE_NORMAL", "ptc.code.normal"),
+    ("PTC_CODE_PLAN", "ptc.code.plan"),
+)
+
+_PTC_MODE_ALIASES: dict[str, str] = {
+    "ptc": "ptc.work.normal",
+    "ptc.work": "ptc.work.normal",
+    "ptc.code": "ptc.code.normal",
+}
 
 #: WebUI 扩展上行协议与扩展包管理协议（S_10/S_17），由 Gateway 扩展层消费。
 EXTENSION_REQ_METHODS: tuple[tuple[str, str], ...] = (
@@ -166,6 +180,26 @@ def ensure_gateway_event_types() -> None:
         ensure_protocol_member(EventType, name, value)
 
 
+def ensure_gateway_modes() -> None:
+    """补齐 pinned ``e2a`` 尚未发布的 PTC Mode 成员与别名解析兜底（OP-02）。"""
+    for name, value in GATEWAY_MODES:
+        ensure_protocol_member(Mode, name, value)
+    if getattr(Mode, "_ptc_compat_patched", False):
+        return
+    original_from_raw = Mode.from_raw.__func__
+
+    @classmethod  # type: ignore[misc]
+    def _compat_from_raw(cls, raw_mode, default=None):
+        if isinstance(raw_mode, str):
+            normalized = raw_mode.strip().lower()
+            if normalized in _PTC_MODE_ALIASES:
+                raw_mode = _PTC_MODE_ALIASES[normalized]
+        return original_from_raw(cls, raw_mode, default=default)
+
+    Mode.from_raw = _compat_from_raw  # type: ignore[method-assign]
+    Mode._ptc_compat_patched = True  # type: ignore[attr-defined]
+
+
 def ensure_req_method(value: str) -> ReqMethod | None:
     """按协议值查找 ``ReqMethod``；缺失时运行时补齐并返回该成员。
 
@@ -214,9 +248,11 @@ def ensure_req_method(value: str) -> ReqMethod | None:
 __all__ = [
     "EXTENSION_REQ_METHODS",
     "GATEWAY_EVENT_TYPES",
+    "GATEWAY_MODES",
     "GATEWAY_REQ_METHODS",
     "MAX_DYNAMIC_REQ_METHODS",
     "ensure_gateway_event_types",
+    "ensure_gateway_modes",
     "ensure_gateway_req_methods",
     "ensure_protocol_member",
     "ensure_req_method",

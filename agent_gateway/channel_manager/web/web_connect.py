@@ -208,6 +208,7 @@ _WEB_FULL_PAYLOAD_EVENT_TYPES = frozenset(
         "chat.client_tool_request",
         "chat.subtask_update",
         "chat.subagent_activity",
+        "chat.ptc_activity",
         "chat.symphony_status",
         "chat.notice",
         "chat.message_updated",
