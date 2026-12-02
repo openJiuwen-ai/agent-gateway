@@ -451,6 +451,7 @@ _CatalogSnapshot = tuple[
     dict[str, Any],
     dict[str, ExtensionInstallRecord],
     dict[str, dict[str, str]],
+    set[Path],
 ]
 
 
@@ -458,7 +459,7 @@ def _read_local_catalog_snapshot(
     manager: Any,
     install_dir: Path | None,
 ) -> _CatalogSnapshot:
-    """Read this host's snapshot, install records and display names off the loop."""
+    """Read this host's snapshot, install records, display names and member roots off the loop."""
 
     from agent_gateway.extensions_v2.manifest import read_manifest_document
 
@@ -466,13 +467,20 @@ def _read_local_catalog_snapshot(
         state = manager.query(None)
     except Exception:  # noqa: BLE001 - a local snapshot must not fail the catalog
         logger.warning("[GatewayExtensions] local package query failed", exc_info=True)
-        return {}, {}, {}
+        return {}, {}, {}, set()
     records: dict[str, ExtensionInstallRecord] = {}
+    member_roots: set[Path] = set()
     if install_dir is not None:
         try:
-            records = {
-                record.package_id: record
-                for record in ExtensionInstallState.for_install_dir(install_dir).packages()
+            store = ExtensionInstallState.for_install_dir(install_dir)
+            records = {record.package_id: record for record in store.packages()}
+            # Bundle members are projected inside their container by the
+            # AgentServer; never append them as standalone cards here.
+            member_roots = {
+                Path(member.root).expanduser().resolve()
+                for bundle in store.bundles()
+                for member in bundle.member_records
+                if member.root
             }
         except Exception:  # noqa: BLE001 - records only refine the reported status
             logger.warning("[GatewayExtensions] install records unavailable", exc_info=True)
@@ -490,7 +498,7 @@ def _read_local_catalog_snapshot(
         display = document.get("display")
         name = display.get("name") if isinstance(display, Mapping) else None
         displays[package_id] = _localized_text(name, package_id)
-    return state, records, displays
+    return state, records, displays, member_roots
 
 
 def _localized_text(value: Any, fallback: str) -> dict[str, str]:
@@ -510,7 +518,7 @@ def _merge_remote_catalog(
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Build the successful-response projection that appends this host's cards."""
 
-    local_state, records, displays = snapshot
+    local_state, records, displays, member_roots = snapshot
 
     def merge(payload: dict[str, Any]) -> dict[str, Any]:
         packages = payload.get("packages")
@@ -525,7 +533,7 @@ def _merge_remote_catalog(
         }
         added = [
             card
-            for card in _gateway_catalog_cards(local_state, records, displays)
+            for card in _gateway_catalog_cards(local_state, records, displays, member_roots)
             if card["id"] not in existing
         ]
         if not added:
@@ -539,6 +547,7 @@ def _gateway_catalog_cards(
     state: Mapping[str, Any],
     records: Mapping[str, ExtensionInstallRecord],
     displays: Mapping[str, Mapping[str, str]],
+    member_roots: set[Path] | None = None,
 ) -> list[dict[str, Any]]:
     """Project installed Gateway packages into the AgentServer card shape."""
 
@@ -547,17 +556,19 @@ def _gateway_catalog_cards(
         for item in _mapping_rows(state.get("active"))
         if item.get("package_id")
     }
-    installed: dict[str, dict[str, Any]] = {}
+    installed: dict[str, list[dict[str, Any]]] = {}
     for item in _mapping_rows(state.get("installed_packages")):
         package_id = str(item.get("package_id") or "")
-        if package_id and package_id not in installed:
-            installed[package_id] = item
+        if package_id:
+            installed.setdefault(package_id, []).append(item)
     cards: list[dict[str, Any]] = []
     for package_id in dict.fromkeys([*active, *installed]):
+        resolved = _catalog_row(package_id, active, installed, member_roots)
+        if resolved is None:
+            continue
+        row, active_now = resolved
         record = records.get(package_id)
-        row = active.get(package_id) or installed.get(package_id) or {}
         version = str(row.get("version") or (record.version if record is not None else ""))
-        active_now = package_id in active
         if active_now:
             enabled = True
         elif record is not None:
@@ -586,6 +597,41 @@ def _gateway_catalog_cards(
             "enabled": enabled,
         })
     return cards
+
+
+def _catalog_row(
+    package_id: str,
+    active: Mapping[str, dict[str, Any]],
+    installed: Mapping[str, list[dict[str, Any]]],
+    member_roots: set[Path] | None,
+) -> tuple[dict[str, Any], bool] | None:
+    """Return the first row outside bundle members, plus whether that row is active.
+
+    A member copy and a standalone copy may share one package id; only when
+    every reported root is a member does the id stay out of the local cards.
+    """
+
+    row = active.get(package_id)
+    if row is not None and not _is_bundle_member_root(row, member_roots):
+        return row, True
+    for candidate in installed.get(package_id, []):
+        if not _is_bundle_member_root(candidate, member_roots):
+            return candidate, False
+    return None
+
+
+def _is_bundle_member_root(row: Mapping[str, Any], member_roots: set[Path] | None) -> bool:
+    """Return whether a reported root is a bundle member projected inside its container."""
+
+    if not member_roots:
+        return False
+    value = row.get("root") or row.get("install_path")
+    if not value:
+        return False
+    try:
+        return Path(str(value)).expanduser().resolve() in member_roots
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _read_local_query_state(
