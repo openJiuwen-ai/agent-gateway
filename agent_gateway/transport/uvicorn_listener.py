@@ -58,11 +58,13 @@ class UvicornListener:
         host: str,
         port: int,
         ws_per_message_deflate: bool,
+        tls_options: dict[str, object] | None = None,
     ) -> None:
         self._app = app
         self._host = host
         self._port = port
         self._ws_per_message_deflate = ws_per_message_deflate
+        self._tls_options = tls_options or {}
         self._ready = asyncio.Event()
         self._server: _EmbeddedServer | None = None
         self._task: asyncio.Task[None] | None = None
@@ -158,6 +160,20 @@ class UvicornListener:
             )
             from agent_gateway.common.ws_limits import WEB_WS_MAX_MESSAGE_BYTES
 
+            protocols = {
+                "http": guarded_http_protocol(),
+                "ws": guarded_websockets_protocol(),
+            }
+            if self._tls_options:
+                from agent_gateway.channel_manager.web.transport_stall_guard import TransportStallGuardMixin
+                from openjiuwen_runtime.foundation.security.link_transport import PeerCertificateH11Protocol
+
+                class GuardedLinkHTTPProtocol(TransportStallGuardMixin, PeerCertificateH11Protocol):
+                    pass
+
+                protocols.update(self._tls_options)
+                protocols["http"] = GuardedLinkHTTPProtocol
+
             config = uvicorn.Config(
                 self._app,
                 host=self._host,
@@ -168,9 +184,8 @@ class UvicornListener:
                 ws_ping_interval=20.0,
                 ws_ping_timeout=60.0,
                 timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
-                http=guarded_http_protocol(),
-                ws=guarded_websockets_protocol(),
                 ws_per_message_deflate=self._ws_per_message_deflate,
+                **protocols,
             )
             self._server = _EmbeddedServer(config, self._ready)
             self._server.should_exit = self._stop_requested

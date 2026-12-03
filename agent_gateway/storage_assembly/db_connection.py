@@ -74,6 +74,19 @@ class GatewayDbConnection:
             db = self._db_obj or self._bind_database()
             # ``Database.ensure_ready`` 已调用 ``init_all_tables``（幂等）。
             handler = await db.ensure_ready(log_prefix="gateway_storage")
+            from agent_gateway.enterprise.edition import is_enterprise
+
+            if is_enterprise():
+                from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+
+                link = LinkMTLSConfig.from_env()
+                if link.enforced:
+                    from openjiuwen_runtime.foundation.security.link_material_store import assert_managed_state
+
+                    await assert_managed_state(
+                        handler, "gateway", link.identity, link.cert_fingerprint(),
+                        required=True,
+                    )
             self._handler = handler
             return handler
 

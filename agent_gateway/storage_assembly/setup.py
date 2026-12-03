@@ -337,6 +337,13 @@ async def start_gateway_storage(
         logger.warning(
             "[StorageAssembly] enterprise storage repositories disabled by flag"
         )
+        from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+
+        # The certificate binding must still be checked when repositories are disabled.
+        if LinkMTLSConfig.from_env().enforced:
+            ctx = create_gateway_storage_context(cfg)
+            await ctx.persistent()
+            return ctx
         return None
     try:
         from agent_gateway.config.audit.access import (
