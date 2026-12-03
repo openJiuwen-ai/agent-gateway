@@ -17,6 +17,7 @@ import pytest
 from e2a.models import E2AEnvelope
 
 from agent_gateway.extensions.auth.authorization import AuthorizationRequest, Outcome
+from agent_gateway.extensions.auth.identity import IdentityContract
 from agent_gateway.extensions.runtime_management_extension import agent_authorization as admission
 from agent_gateway.southbound.control.runtime import FatalRouteError
 
@@ -310,3 +311,27 @@ class TestLogging:
             (logging.DEBUG, "not_applicable"),
             (logging.WARNING, "deny"),
         ]
+
+
+class TestScopeKeys:
+
+    @pytest.mark.parametrize("method, outcome, reason", [
+        ("history.get", Outcome.NOT_APPLICABLE, "identity_incomplete"),
+        ("chat.send", Outcome.DENY, "identity_required"),
+    ], ids=["non_chat", "chat"])
+    @pytest.mark.parametrize(
+        "scope", [{}, {"group_id": "g"}, {"group_id": "g", "bot_id": "b"}],
+        ids=["empty", "one_key", "two_keys"],
+    )
+    @pytest.mark.asyncio
+    async def test_missing_keys_are_treated_as_incomplete(self, enterprise, scope, method, outcome, reason):
+        """作用域里缺少路由键时，与键的值为空同样处理，不会在取键时抛 KeyError"""
+        getter, matches, _ = _install(enterprise)
+        request = AuthorizationRequest(
+            principal=IdentityContract(), operation=method, resource=("agent", ""), scope=scope
+        )
+        decision = await admission.AgentAdmissionAuthorizer().evaluate(request)
+        assert decision.outcome is outcome
+        assert decision.reason == reason
+        getter.assert_not_called()
+        matches.assert_not_called()

@@ -61,6 +61,8 @@ _RESOURCE_METHOD_PREFIXES = ("session.", "chat.", "history.", "command.", "team.
 
 AGENT_RESOURCE = "agent"
 _DENIED = ("Agent access denied", "FORBIDDEN")
+# 聊天入口必须齐全的三个路由身份；matches() 的变量也是这三个键。
+_ROUTING_KEYS = ("group_id", "bot_id", "user_id")
 
 
 def _method_allowed_without_live_agent(method: str) -> bool:
@@ -130,7 +132,8 @@ class AgentAdmissionAuthorizer:
         # 聊天入口必须三身份齐全；非聊天入口可能只有团队/用户上下文，
         # 无完整 bot 路由时保持原行为，由 Agent 校验会话/团队访问权。
         # 业务 params 不用于补齐可信身份，也不据其执行 bot 资源准入。
-        if not all(identity.values()):
+        # 按三个路由键逐个判断：调用方少传键时与传空值同样处理，不会在取键时抛 KeyError。
+        if not all(identity.get(key) for key in _ROUTING_KEYS):
             if method not in CHAT_METHODS:
                 return AuthorizationDecision.not_applicable("identity_incomplete")
             return AuthorizationDecision.deny(
