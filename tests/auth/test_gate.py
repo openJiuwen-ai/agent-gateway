@@ -78,13 +78,13 @@ class TestGateRequest:
             path="/ws?token=secret-token",
             query={"user_id": "alice", "token": "secret-token"},
             headers={"Authorization": "Bearer abc"},
-            remote="10.0.0.8:1000",
+            remote="client.example:1000",
         )
         text = repr(request)
         for hidden in ("secret-token", "alice", "Bearer", "abc", "/ws"):
             assert hidden not in text
         assert "channel='web'" in text
-        assert "remote='10.0.0.8:1000'" in text
+        assert "remote='client.example:1000'" in text
         assert "has_query=True" in text
         assert "has_headers=True" in text
 

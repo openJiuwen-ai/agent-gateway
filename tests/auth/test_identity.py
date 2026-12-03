@@ -13,7 +13,7 @@ from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 class TestEnums:
 
     def test_identity_source_values(self):
-        """来源标签的三个取值与设计文档 §3.3 一致"""
+        """来源标签的三个取值：已验证、上游声明、回落声明"""
         assert IdentitySource.VERIFIED.value == "verified"
         assert IdentitySource.UPSTREAM_DECLARED.value == "upstream-declared"
         assert IdentitySource.FALLBACK_DECLARED.value == "fallback-declared"
