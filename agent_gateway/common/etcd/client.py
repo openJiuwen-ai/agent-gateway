@@ -8,11 +8,15 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import ssl
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 from urllib.parse import urlparse
 
 import httpx
+
+from agent_gateway.common.security.link_tls import ClientTLS, LinkTLSError
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +61,20 @@ def _normalize_endpoint(url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
 
 
+def etcd_ssl_context(endpoints: Iterable[str]) -> ssl.SSLContext | None:
+    """TLS for *endpoints* from ``AGENT_GATEWAY_ETCD_TLS_*``; raises on bad settings."""
+    tls = ClientTLS.from_env("etcd")
+    if not tls.configured:
+        return None
+    try:
+        normalized = [_normalize_endpoint(item) for item in endpoints if str(item or "").strip()]
+    except ValueError as exc:
+        raise LinkTLSError("AGENT_GATEWAY_ETCD_TLS_* requires valid HTTPS endpoints") from exc
+    if "" in normalized:
+        raise LinkTLSError("AGENT_GATEWAY_ETCD_TLS_* requires valid HTTPS endpoints")
+    return tls.ssl_context(*normalized)
+
+
 @dataclass
 class EtcdKv:
     key: bytes
@@ -95,11 +113,13 @@ class EtcdJsonClient:
         endpoints: list[str],
         *,
         timeout: float = 10.0,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._endpoints = [
             ep for ep in (_normalize_endpoint(item) for item in endpoints) if ep
         ]
         self._timeout = float(timeout)
+        self._ssl_context = ssl_context
         self._index = 0
         self._client: httpx.AsyncClient | None = None
 
@@ -116,7 +136,10 @@ class EtcdJsonClient:
 
     async def _http(self) -> httpx.AsyncClient:
         if self._client is None:
-            self._client = httpx.AsyncClient(timeout=self._timeout)
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout,
+                verify=self._ssl_context if self._ssl_context is not None else True,
+            )
         return self._client
 
     async def aclose(self) -> None:

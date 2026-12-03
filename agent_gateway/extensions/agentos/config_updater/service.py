@@ -9,6 +9,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping
 
+from agent_gateway.common.etcd.client import etcd_ssl_context
 from agent_gateway.extensions.agentos.config_updater.client import ConfigUpdaterClient
 from agent_gateway.extensions.agentos.config_updater.merge import (
     filter_managed_section,
@@ -192,6 +193,9 @@ class ConfigUpdaterService:
         self._endpoints = [
             str(item).strip() for item in etcd_endpoints if str(item).strip()
         ]
+        # Built here, during startup, so bad etcd TLS settings stop the Gateway
+        # instead of failing later inside the watcher task.
+        self._ssl_context = etcd_ssl_context(self._endpoints)
         self._config = copy.deepcopy(dict(config))
         self._config_provider = config_provider
         self._refresh_handler = refresh_handler
@@ -210,7 +214,9 @@ class ConfigUpdaterService:
             logger.info("[ConfigUpdater] disabled: no etcd endpoints configured")
             return
 
-        client = self._client or ConfigUpdaterClient(etcd_endpoints=self._endpoints)
+        client = self._client or ConfigUpdaterClient(
+            etcd_endpoints=self._endpoints, ssl_context=self._ssl_context,
+        )
         applier = ConfigUpdaterApplier(
             self._config,
             config_provider=self._config_provider,
