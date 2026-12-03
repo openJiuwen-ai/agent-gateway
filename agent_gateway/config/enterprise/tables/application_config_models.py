@@ -153,6 +153,28 @@ MEMORY_CONFIG_TABLE_DEF = TableDefinition(
     indexes=[],
 )
 
+CLUSTER_IDENTITY_TABLE_DEF = TableDefinition(
+    table_name="cluster_identity",
+    columns=[
+        ColumnDefinition(
+            "id",
+            "integer",
+            primary_key=True,
+            autoincrement=True,
+            nullable=False,
+        ),
+        # 一库一行：本 Gateway 库即一个集群，不再另加实例隔离列。
+        ColumnDefinition("cluster_id", "string", length=64, nullable=False),
+        ColumnDefinition("cluster_name", "string", length=128, nullable=False, default=""),
+        ColumnDefinition("namespace", "string", length=64, nullable=False, default="default"),
+        ColumnDefinition("revision", "integer", nullable=False, default=1),
+        ColumnDefinition("data", "json", nullable=True),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+    ],
+    indexes=[],
+)
+
 CRON_POLICY_TABLE_DEF = TableDefinition(
     table_name="cron_policy",
     columns=[

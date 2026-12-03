@@ -14,6 +14,7 @@ POLL_REVISION_TABLES = frozenset({
     "log_masking_rule",
     "logging_config",
     "audit_log_config",
+    "cluster_identity",
 })
 
 
