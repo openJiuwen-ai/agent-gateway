@@ -66,6 +66,7 @@ class TestScenario:
         assert _authenticator(iam).enabled is True
         assert _authenticator(None).enabled is False
 
+    @pytest.mark.asyncio
     async def test_router_wires_the_gate_with_the_same_verifier(self):
         """ManagedRouter 用同一个认证器构造门禁，auth_enabled 仍看认证器"""
         iam = _Iam()
@@ -80,6 +81,7 @@ class TestScenario:
 
 class TestHandshakeAndFrame:
 
+    @pytest.mark.asyncio
     async def test_handshake_shares_the_http_decision(self):
         """V1 握手回调与 HTTP 共用一段判定"""
         iam = _Iam()
@@ -91,6 +93,7 @@ class TestHandshakeAndFrame:
         assert by_handshake.to_auth_result() == by_http.to_auth_result()
         assert iam.calls == 2
 
+    @pytest.mark.asyncio
     async def test_frame_reuses_the_connection_identity_without_calling_iam(self):
         """WS 帧沿用握手绑定的连接身份，不外呼 IAM"""
         iam = _Iam()
@@ -105,6 +108,7 @@ class TestHandshakeAndFrame:
 
 class TestIdentityContract:
 
+    @pytest.mark.asyncio
     async def test_verified_identity_on_iam_success(self):
         """IAM 通过：来源 verified，方式 token，Web 记录核对过的名字"""
         decision = await _authenticator(_Iam()).authenticate_http(
@@ -117,6 +121,7 @@ class TestIdentityContract:
         assert identity.extensions["connection_user_id"] == "alice"
         assert decision.to_auth_result().extensions["identity_source"] == "verified"
 
+    @pytest.mark.asyncio
     async def test_fallback_declared_identity_when_auth_is_off(self):
         """鉴权关闭：来源 fallback-declared，方式 declared，Web 用 query 覆盖"""
         decision = await _authenticator(None).authenticate_http(
@@ -128,6 +133,7 @@ class TestIdentityContract:
         assert identity.identity_source is IdentitySource.FALLBACK_DECLARED
         assert decision.to_auth_result().extensions == {"identity_source": "fallback-declared"}
 
+    @pytest.mark.asyncio
     async def test_fallback_ignores_query_outside_web(self):
         """鉴权关闭时 file-api 只认头，不看 query"""
         decision = await _authenticator(None).authenticate_http(
@@ -135,6 +141,7 @@ class TestIdentityContract:
         )
         assert decision.identity.user_id == "bob"
 
+    @pytest.mark.asyncio
     async def test_tui_is_checked_but_gets_no_connection_identity(self):
         """TUI 做对账，但不写 connection_user_id"""
         decision = await _authenticator(_Iam()).authenticate_http(
@@ -143,6 +150,7 @@ class TestIdentityContract:
         assert decision.outcome is GateOutcome.ALLOW
         assert "connection_user_id" not in decision.identity.extensions
 
+    @pytest.mark.asyncio
     async def test_verifier_failure_passes_its_extensions_through(self):
         """认证器的失败结果原样透出，包括它自带的额外键"""
         iam = _Iam(fail=("Token 无效或已过期", "INVALID_TOKEN"))
@@ -155,6 +163,7 @@ class TestIdentityContract:
             extensions={"error_code": "INVALID_TOKEN", "k": 1},
         )
 
+    @pytest.mark.asyncio
     async def test_web_refuses_an_empty_iam_identity(self):
         """Web 且 IAM 没给 user_id 时拒绝，且不带错误码键"""
         decision = await _authenticator(_Iam(user_id="")).authenticate_http(_request())
@@ -163,12 +172,14 @@ class TestIdentityContract:
             success=False, error="authenticated user identity is missing"
         )
 
+    @pytest.mark.asyncio
     async def test_verifier_exception_propagates(self):
         """认证器抛出的异常原样向上抛"""
         iam = _Iam(fail=RuntimeError("iam down"))
         with pytest.raises(RuntimeError, match="iam down"):
             await _authenticator(iam).authenticate_http(_request())
 
+    @pytest.mark.asyncio
     async def test_gate_decision_line_is_logged(self, caplog):
         """经过 UnifiedGate 时多一行门禁决策日志"""
         with caplog.at_level(logging.INFO, logger="agent_gateway.extensions.auth.gate"):
@@ -180,6 +191,7 @@ class TestIdentityContract:
 
 class TestLogEvents:
 
+    @pytest.mark.asyncio
     async def test_existing_event_names_are_kept(self, caplog):
         """既有的四个事件名不变：auth.skip、auth.ok、auth.deny、auth.user_mismatch"""
         with caplog.at_level(logging.DEBUG, logger=_LOGGER.name):
@@ -194,6 +206,7 @@ class TestLogEvents:
         ]
         assert events == ["auth.skip", "auth.ok", "auth.deny", "auth.ok", "auth.user_mismatch"]
 
+    @pytest.mark.asyncio
     async def test_mismatch_log_keeps_its_fields(self, caplog):
         """对账拒绝的日志字段与归一前相同"""
         with caplog.at_level(logging.WARNING, logger=_LOGGER.name):

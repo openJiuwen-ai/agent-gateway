@@ -70,6 +70,7 @@ def _assert_matches(result: AuthResult, expected: cases.ExpectedResult) -> None:
     cases.AGENTOS_CASES + cases.AGENTOS_IAM_CASES,
     ids=cases.case_id,
 )
+@pytest.mark.asyncio
 async def test_authenticate_http_matches_the_recorded_behaviour(case: cases.AgentOsCase) -> None:
     """鉴权开关 × 渠道 × 声明形态 × IAM 应答，结果与记录的既有行为逐字段相同"""
     iam = _FakeIam(case.iam) if case.auth_on else None
@@ -84,6 +85,7 @@ async def test_authenticate_http_matches_the_recorded_behaviour(case: cases.Agen
 
 
 @pytest.mark.parametrize("case", cases.AGENTOS_TOKEN_CASES, ids=cases.case_id)
+@pytest.mark.asyncio
 async def test_token_source_follows_allow_query_token(case: cases.AgentOsCase) -> None:
     """query 里的 token 只在允许时提取；下载地址要先截掉 query"""
     iam = _FakeIam(cases.IAM_VALID)
@@ -102,6 +104,7 @@ async def test_token_source_follows_allow_query_token(case: cases.AgentOsCase) -
         ("/ws", {}, ""),
     ],
 )
+@pytest.mark.asyncio
 async def test_credential_extraction_order_is_unchanged(path, headers, expected_token) -> None:
     """凭据顺序仍是 ?token= → Authorization: Bearer → X-Token"""
     case = cases.AgentOsCase(auth_on=True, channel="web")
@@ -110,6 +113,7 @@ async def test_credential_extraction_order_is_unchanged(path, headers, expected_
     assert iam.contexts[0].credentials == {"token": expected_token}
 
 
+@pytest.mark.asyncio
 async def test_context_handed_to_the_verifier_is_unchanged() -> None:
     """IAM 收到的上下文与归一前相同：渠道、凭据、头、来源地址"""
     case = cases.AgentOsCase(auth_on=True, channel="tui", declared="header_alice")
