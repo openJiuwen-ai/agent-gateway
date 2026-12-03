@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""NCH-00 compatibility baseline for JiuwenSwarm's Gateway references and entrypoints."""
+"""Compatibility baseline for JiuwenSwarm's Gateway references and entrypoints."""
 
 from __future__ import annotations
 
@@ -30,12 +30,8 @@ _APP_GATEWAY_ALIAS_SNAPSHOT = {
     "GatewayServerConfig": "agent_gateway.routing.protocol_runtime.ProtocolRuntimeConfig",
 }
 
-_ALLOWED_MISSING_MODULES_SNAPSHOT = {
-    "agent_gateway.extensions.yuanrong_frontend_client": (
-        "Existing jiuwenswarm tests still import this upstream-removed module; "
-        "NCH-00 keeps the exception test-only and does not change production code."
-    ),
-}
+# 上游已移除测试侧对已删除模块的引用，当前无允许缺失项。
+_ALLOWED_MISSING_MODULES_SNAPSHOT: dict[str, str] = {}
 
 _ENTRYPOINT_PROBE = """
 import json
@@ -280,7 +276,18 @@ def test_jiuwenswarm_process_entry_contract() -> None:
     gateway_scripts = _read_project_scripts(_REPO_ROOT)
 
     assert swarm_scripts.get("jiuwenswarm-gateway") == gateway_scripts["agent-gateway"]
-    assert swarm_scripts.get("jiuwenswarm-acp") == gateway_scripts["agent-gateway-acp"]
+    # ACP 入口可直接指向 agent_gateway，也可经 jiuwenswarm 包装层（如 acp.provider）
+    # 转发；包装层必须仍 import agent_gateway 的 ACP 实现，保持引用面兼容。
+    acp_entry = swarm_scripts.get("jiuwenswarm-acp", "")
+    if acp_entry != gateway_scripts["agent-gateway-acp"]:
+        acp_module = acp_entry.split(":", 1)[0]
+        acp_path = repo_root / (acp_module.replace(".", "/") + ".py")
+        acp_tree = ast.parse(acp_path.read_bytes(), filename=str(acp_path))
+        assert any(
+            isinstance(node, ast.ImportFrom)
+            and node.module == "agent_gateway.channel_manager.protocol.acp.acp_connect"
+            for node in ast.walk(acp_tree)
+        ), "jiuwenswarm-acp wrapper must import agent_gateway ACP implementation"
 
     app_path = repo_root / "jiuwenswarm" / "app.py"
     app_tree = ast.parse(app_path.read_bytes(), filename=str(app_path))
@@ -328,7 +335,7 @@ def test_jiuwenswarm_import_references_match_allowlist() -> None:
     )
     assert not production_missing, (
         "jiuwenswarm production imports missing agent_gateway modules: "
-        f"{production_missing}. NCH-00 must not baseline production breakage."
+        f"{production_missing}. The baseline must not capture production breakage."
     )
 
     actual_allowlist = {

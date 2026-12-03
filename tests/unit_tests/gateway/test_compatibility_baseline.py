@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""NCH-00 compatibility baselines for real Gateway startup and persisted state.
+"""Compatibility baselines for real Gateway startup and persisted state.
 
 The legacy case reads a representative pre-split on-disk config and restarts the
 current Gateway. This repository has no released-version upgrade entrypoint, so
