@@ -103,3 +103,30 @@ def test_unregister_by_key_is_precise_for_multi_instance():
     adapter.unregister(manager, ChannelKey("feishu", "app-1"))
     assert manager.get_by_key(ChannelKey("feishu", "app-1")) is None
     assert manager.get_by_key(ChannelKey("feishu", "app-2")) is second
+
+
+def test_first_registered_instance_is_stable_across_reregistration():
+    manager = _manager()
+    first = _StubChannel("feishu", "A")
+    second = _StubChannel("feishu", "B")
+    manager.register_channel_by_key(ChannelKey("feishu", "A"), first)
+    manager.register_channel_by_key(ChannelKey("feishu", "B"), second)
+    assert manager._get_channel_by_id("feishu") is first
+    # 同键重启：注销后重新注册不得把 A 变成"最后注册"，兜底仍选 A 的新实例。
+    manager.unregister_channel(ChannelKey("feishu", "A"))
+    replacement = _StubChannel("feishu", "A")
+    manager.register_channel_by_key(ChannelKey("feishu", "A"), replacement)
+    assert manager._get_channel_by_id("feishu") is replacement
+    assert manager.get_channels_by_id("feishu") == [replacement, second]
+    # 移除 A 后，B 成为首个注册实例。
+    manager.unregister_channel(ChannelKey("feishu", "A"))
+    assert manager._get_channel_by_id("feishu") is second
+
+
+def test_enabled_channels_keeps_first_registration_order():
+    manager = _manager()
+    manager.register_channel_by_key(ChannelKey("feishu", "A"), _StubChannel("feishu", "A"))
+    manager.register_channel_by_key(ChannelKey("xiaoyi", "X"), _StubChannel("xiaoyi", "X"))
+    manager.unregister_channel(ChannelKey("feishu", "A"))
+    manager.register_channel_by_key(ChannelKey("feishu", "A"), _StubChannel("feishu", "A"))
+    assert manager.enabled_channels == ["feishu", "xiaoyi"]

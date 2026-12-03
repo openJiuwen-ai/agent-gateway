@@ -74,6 +74,8 @@ FILE_TYPE_TO_MIME_TYPE: dict[str, str] = {
 # 全局 XiaoyiChannel 实例字典（供手机端工具调用使用）
 _xiaoyi_channel_instances: dict[str, "XiaoyiChannel"] = {}
 _xiaoyi_channel_owners: dict[str, list["XiaoyiChannel"]] = {}
+# 工具入口的选中实例由装配方按配置顺序指定，避免重启先后改变 get_xiaoyi_channel() 的结果。
+_xiaoyi_channel_preferred: dict[str, "XiaoyiChannel"] = {}
 _runtime_xiaoyi_provider_installed = False
 _runtime_xiaoyi_provider_previous: Callable[[str], Any] | None = None
 
@@ -81,6 +83,28 @@ _runtime_xiaoyi_provider_previous: Callable[[str], Any] | None = None
 def get_xiaoyi_channel(channel_id: str = "xiaoyi") -> Optional["XiaoyiChannel"]:
     """获取指定 channel_id 的 XiaoyiChannel 实例（供手机端工具调用使用）."""
     return _xiaoyi_channel_instances.get(channel_id)
+
+
+def select_xiaoyi_channel(channel: Optional["XiaoyiChannel"], channel_id: str = "xiaoyi") -> None:
+    """指定工具入口实例，与通道注册先后解耦；``None`` 清除选择并回退到最近注册实例。"""
+    if channel is None:
+        _xiaoyi_channel_preferred.pop(channel_id, None)
+    else:
+        _xiaoyi_channel_preferred[channel_id] = channel
+    _refresh_xiaoyi_channel(channel_id)
+
+
+def _refresh_xiaoyi_channel(channel_id: str) -> None:
+    """按选中实例刷新工具入口；选中实例不在线时回退到最近注册实例。"""
+    owners = _xiaoyi_channel_owners.get(channel_id)
+    if not owners:
+        _xiaoyi_channel_owners.pop(channel_id, None)
+        _xiaoyi_channel_instances.pop(channel_id, None)
+        _xiaoyi_channel_preferred.pop(channel_id, None)
+        return
+    preferred = _xiaoyi_channel_preferred.get(channel_id)
+    online = preferred is not None and any(owner is preferred for owner in owners)
+    _xiaoyi_channel_instances[channel_id] = preferred if online else owners[-1]
 
 
 def _register_xiaoyi_channel(channel: "XiaoyiChannel") -> None:
@@ -93,7 +117,7 @@ def _register_xiaoyi_channel(channel: "XiaoyiChannel") -> None:
     if channel in owners:
         return
     owners.append(channel)
-    _xiaoyi_channel_instances[channel_id] = channel
+    _refresh_xiaoyi_channel(channel_id)
     if _runtime_xiaoyi_provider_installed:
         return
     try:
@@ -103,11 +127,7 @@ def _register_xiaoyi_channel(channel: "XiaoyiChannel") -> None:
         _runtime_xiaoyi_provider_installed = True
     except Exception:
         owners.remove(channel)
-        if owners:
-            _xiaoyi_channel_instances[channel_id] = owners[-1]
-        else:
-            _xiaoyi_channel_owners.pop(channel_id, None)
-            _xiaoyi_channel_instances.pop(channel_id, None)
+        _refresh_xiaoyi_channel(channel_id)
         raise
 
 
@@ -123,11 +143,7 @@ def _unregister_xiaoyi_channel(channel: "XiaoyiChannel") -> None:
             if owners[index] is channel:
                 owners.pop(index)
                 break
-        if owners:
-            _xiaoyi_channel_instances[channel_id] = owners[-1]
-        else:
-            _xiaoyi_channel_owners.pop(channel_id, None)
-            _xiaoyi_channel_instances.pop(channel_id, None)
+        _refresh_xiaoyi_channel(channel_id)
 
     if _xiaoyi_channel_owners or not _runtime_xiaoyi_provider_installed:
         return

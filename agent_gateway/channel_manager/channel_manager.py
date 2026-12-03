@@ -111,6 +111,10 @@ class ChannelManager(ABC):
             set_group_handler(self.inspect_feishu_group)
         self._output_file_resolver = None
         self._channels: dict[ChannelKey, "BaseChannel"] = {}
+        # 首次注册顺序：逐实例重启会先注销再注册，保留键的原始位置，避免按
+        # channel_id 兜底选择与列表顺序随重启漂移。
+        self._channel_order: dict[ChannelKey, int] = {}
+        self._next_channel_order = 0
         self._dispatch_task: asyncio.Task | None = None
         self._running = False
         # 统一管理 Channel 相关配置（例如 FeishuChannel / XiaoyiChannel 等）。
@@ -488,11 +492,13 @@ class ChannelManager(ABC):
         return app_id or "default"
 
     def _get_channel_by_id(self, channel_id: str) -> "BaseChannel | None":
-        """根据 channel_id 字符串查找 Channel（O(n) 扫描，渐进式兼容用）。"""
-        for key, ch in self._channels.items():
-            if key.channel_id == channel_id:
-                return ch
-        return None
+        """按 channel_id 返回首个注册实例；逐实例重启不改变该选择。"""
+        candidates = [
+            (self._channel_order.get(key, 0), channel)
+            for key, channel in self._channels.items()
+            if key.channel_id == channel_id
+        ]
+        return min(candidates, key=lambda item: item[0])[1] if candidates else None
 
     def _personal_feishu_channels(self) -> list["BaseChannel"]:
         return [
@@ -587,12 +593,19 @@ class ChannelManager(ABC):
 
     def register_channel_by_key(self, key: ChannelKey, channel: "BaseChannel") -> None:
         """按显式 ChannelKey 注册 Channel 并接线默认入站回调。"""
+        self._remember_channel_order(key)
         self._channels[key] = channel
         channel.on_message(self._on_channel_message)
         self._try_wire_persistent_group_fanout(channel)
         self._try_set_event_reporter(channel)
         self._try_wire_file_persist_hook(channel)
         logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", key.channel_id, len(self._channels))
+
+    def _remember_channel_order(self, key: ChannelKey) -> None:
+        """首次注册时记录顺序；同键重启保留原位置，不追加到末尾。"""
+        if key not in self._channel_order:
+            self._channel_order[key] = self._next_channel_order
+            self._next_channel_order += 1
 
     def register_channel_with_inbound(
         self,
@@ -603,6 +616,7 @@ class ChannelManager(ABC):
     ) -> None:
         """登记 Channel 并使用自定义入站回调（不替换为默认 _on_channel_message）。"""
         key = key if key is not None else self.resolve_channel_key(channel)
+        self._remember_channel_order(key)
         self._channels[key] = channel
         channel.on_message(on_message)
         self._try_wire_persistent_group_fanout(channel)
@@ -727,6 +741,7 @@ class ChannelManager(ABC):
             key = channel_id
         else:
             key = ChannelKey(channel_id, self._resolve_app_id(channel))
+        self._remember_channel_order(key)
         self._channels[key] = channel
 
     async def deliver_to_message_handler(self, msg: "Message") -> None:
@@ -836,12 +851,21 @@ class ChannelManager(ABC):
         多应用场景下同一 channel_id（如 "feishu"）对应多个 app 实例，
         _get_channel_by_id 只返回第一个，此方法返回全部，供 fan-out 使用。
         """
-        return [ch for k, ch in self._channels.items() if k.channel_id == channel_id]
+        return [
+            channel
+            for key, channel in sorted(
+                self._channels.items(), key=lambda item: self._channel_order.get(item[0], 0),
+            )
+            if key.channel_id == channel_id
+        ]
 
     @property
     def enabled_channels(self) -> list[str]:
-        """当前已注册的 Channel 标识（channel_id 字符串）列表."""
-        return [k.channel_id for k in self._channels.keys()]
+        """当前已注册的 Channel 标识（channel_id 字符串）列表，按首次注册顺序。"""
+        return [
+            key.channel_id
+            for key in sorted(self._channels, key=lambda key: self._channel_order.get(key, 0))
+        ]
 
     # ----- 配置管理接口 -----
 
