@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from e2a.agent_models import AgentResponseChunk
+from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import (
     TEAM_ATTACH_ONLY_PARAM,
     EventType,
@@ -448,6 +449,87 @@ async def test_execution_identity_does_not_hide_business_payloads(
     assert result is not None
     assert result.payload == payload
     assert result.payload["execution_id"] == "execution-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("payload", "cancels_stream"), [
+    (None, True),
+    ({}, True),
+    ({"is_complete": True}, True),
+    ({"is_complete": True, "execution_id": "execution-1"}, False),
+])
+async def test_server_push_completion_keeps_legacy_cancellation_scope(
+    monkeypatch, payload: dict[str, object] | None, cancels_stream: bool,
+) -> None:
+    handler = _TestMessageHandler.create()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def stream(env):
+        try:
+            started.set()
+            await release.wait()
+            yield AgentResponseChunk(
+                request_id=env.request_id, channel_id="web", is_complete=True,
+                payload={"event_type": "chat.final", "content": "remaining result",
+                         "execution_id": "execution-1"},
+            )
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(_FakeAgentClient, "send_request_stream", staticmethod(stream))
+    env = e2a_from_agent_fields(
+        request_id="push-completion", channel_id="web", session_id="sess-1",
+        req_method=ReqMethod.CHAT_SEND, is_stream=True,
+        params={"query": "hello", "mode": "agent.work.normal"},
+    )
+    task = asyncio.create_task(handler.process_stream(env, "sess-1", None))
+    handler._register_stream_consumer(
+        env, "sess-1", task, metadata=None, app_id="default", emit_processing_status=True,
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        wire = encode_agent_chunk_for_wire(
+            AgentResponseChunk(
+                request_id=env.request_id, channel_id="web", payload=payload, is_complete=True,
+            ),
+            response_id=env.request_id, sequence=0,
+        )
+        wire["session_id"] = "sess-1"
+        await handler.handle_agent_server_push(wire)
+
+        if cancels_stream:
+            assert task.cancelling() == 1
+            await asyncio.gather(task, return_exceptions=True)
+        else:
+            assert task.cancelling() == 0
+            assert not task.done()
+            assert handler._stream_tasks[env.request_id] is task
+            assert await handler.consume_robot_messages(timeout=0) is None
+            release.set()
+            await asyncio.wait_for(task, 2)
+            assert not task.cancelled()
+
+        assert closed.is_set()
+        assert env.request_id not in handler._stream_tasks
+        assert env.request_id not in handler._stream_modes
+        outputs = []
+        while True:
+            message = await handler.consume_robot_messages(timeout=0)
+            if message is None:
+                break
+            outputs.append(message)
+        finals = [msg for msg in outputs if msg.event_type is EventType.CHAT_FINAL]
+        assert len(finals) == (0 if cancels_stream else 1)
+        if finals:
+            assert finals[0].payload["content"] == "remaining result"
+        assert sum(_is_finished_processing_status(msg) for msg in outputs) == 1
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
