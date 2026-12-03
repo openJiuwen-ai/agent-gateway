@@ -4904,7 +4904,11 @@ class MessageHandler(ABC):
             return False
         if payload.get("error") not in (None, ""):
             return False
-        return payload.get("is_complete") is True and set(payload.keys()) <= {"is_complete"}
+        # Runtime attaches execution identity to the transport completion marker.
+        # Other fields may carry business data and must still reach the channel.
+        return payload.get("is_complete") is True and set(payload.keys()) <= {
+            "is_complete", "execution_id",
+        }
 
     async def publish_stream_chunk(
         self,
