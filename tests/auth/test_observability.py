@@ -49,6 +49,11 @@ class TestFormatAuth:
         line = format_auth("x", slow=True, note="a|b\nc\td")
         assert line == "[AuthGate] x slow=true note=a b c d"
 
+    def test_equals_sign_is_neutralized(self):
+        """值里的等号不能伪装成一个额外的字段"""
+        line = format_auth("x", channel="web outcome=deny", note="a  b")
+        assert line == "[AuthGate] x channel=web outcome_deny note=a b"
+
     def test_event_name_is_cleaned(self):
         """事件名里的换行也被替换"""
         assert format_auth("de\ncision") == "[AuthGate] de cision"
@@ -113,6 +118,21 @@ class TestLogDecision:
             "[AuthGate] decision entry=http_request scenario=agentos channel=web "
             f"outcome={outcome} code=USER_MISMATCH"
         )
+
+    def test_skips_formatting_when_level_is_disabled(self, monkeypatch):
+        """日志级别关闭时不做格式化"""
+        calls = []
+
+        def spy(*args, **kwargs):
+            calls.append((args, kwargs))
+            return "should not be used"
+
+        monkeypatch.setattr("agent_gateway.extensions.auth.observability.format_auth", spy)
+        logger = logging.Logger("disabled", level=logging.WARNING)
+        log_decision(
+            logger, entry="ws_handshake", scenario="agentos", channel="web", outcome="allow"
+        )
+        assert calls == []
 
 
 class TestPackageExports:

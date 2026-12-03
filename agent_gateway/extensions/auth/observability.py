@@ -32,14 +32,9 @@ PRIMARY_KEYS = ("entry", "scenario", "channel", "outcome", "identity_source", "c
 def _clean(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
-    text = str(value)
-    return (
-        text.replace("|", " ")
-        .replace("\r", " ")
-        .replace("\n", " ")
-        .replace("\t", " ")
-        .strip()
-    )
+    # 等号会被日志解析当成新字段的开始，替换成下划线；空白压成单个空格。
+    text = str(value).replace("=", "_").replace("|", " ")
+    return " ".join(text.split())
 
 
 def _render(key: str, value: Any) -> str | None:
@@ -85,6 +80,8 @@ def log_decision(
 ) -> None:
     """记一行门禁决策：放行用 INFO，拒绝用 WARNING。调用方只传这六个字段。"""
     level = logging.INFO if outcome == "allow" else logging.WARNING
+    if not logger.isEnabledFor(level):
+        return
     logger.log(
         level,
         format_auth(

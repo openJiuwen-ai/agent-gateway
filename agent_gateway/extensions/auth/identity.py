@@ -50,6 +50,11 @@ class IdentityContract:
     identity_source: IdentitySource | None = None
     extensions: Mapping[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # 冻结只约束字段本身；两份映射各留一份副本，调用方之后改原对象不影响契约。
+        object.__setattr__(self, "scope", dict(self.scope))
+        object.__setattr__(self, "extensions", dict(self.extensions))
+
     def __repr__(self) -> str:
         # extensions 由调用方随意放入内容，不进日志；这里只列键。
         return (
@@ -78,8 +83,8 @@ class IdentityContract:
             raise ValueError("from_auth_result() requires a successful AuthResult")
         return cls(
             user_id=result.user_id or None,
-            scope=dict(scope or {}),
+            scope=scope or {},
             auth_method=auth_method,
             identity_source=identity_source,
-            extensions=dict(result.extensions or {}),
+            extensions=result.extensions or {},
         )

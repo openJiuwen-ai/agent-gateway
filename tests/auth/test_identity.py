@@ -129,3 +129,18 @@ class TestFromAuthResult:
                 auth_method=AuthMethod.TOKEN,
                 identity_source=IdentitySource.VERIFIED,
             )
+
+    def test_direct_construction_copies_mappings(self):
+        """直接构造时也留副本：调用方之后改原对象，不影响契约"""
+        scope = {"bot_id": "b1"}
+        extensions = {"a": "1"}
+        identity = IdentityContract(
+            user_id="u1",
+            scope=scope,
+            extensions=extensions,
+            identity_source=IdentitySource.VERIFIED,
+        )
+        scope["bot_id"] = "changed"
+        extensions["a"] = "2"
+        assert identity.scope == {"bot_id": "b1"}
+        assert identity.extensions == {"a": "1"}
