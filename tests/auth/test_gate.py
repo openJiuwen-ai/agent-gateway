@@ -183,6 +183,7 @@ class TestUnifiedGate:
             (GateEntry.HTTP_REQUEST, "http"),
         ],
     )
+    @pytest.mark.asyncio
     async def test_dispatches_by_entry(self, entry, method):
         """每个入口只调认证器对应的方法，请求原样传入，结论原样返回"""
         decision = GateDecision.allow()
@@ -191,6 +192,7 @@ class TestUnifiedGate:
         assert await UnifiedGate(fake).decide(request) is decision
         assert fake.calls == [(method, request)]
 
+    @pytest.mark.asyncio
     async def test_accepts_entry_given_as_plain_string(self):
         """入口用字符串传入时按取值解析"""
         fake = _FakeAuthenticator(decision=GateDecision.allow())
@@ -212,6 +214,7 @@ class TestUnifiedGate:
         with pytest.raises(TypeError, match="authenticate_frame"):
             UnifiedGate(_Partial())
 
+    @pytest.mark.asyncio
     async def test_authenticator_exception_propagates(self, caplog):
         """认证器抛出的异常原样向上抛，不记决策日志"""
         fake = _FakeAuthenticator(error=RuntimeError("iam down"))
@@ -220,12 +223,14 @@ class TestUnifiedGate:
                 await UnifiedGate(fake).decide(GateRequest(entry=GateEntry.HTTP_REQUEST))
         assert "[AuthGate] decision" not in caplog.text
 
+    @pytest.mark.asyncio
     async def test_rejects_non_decision_return(self, caplog):
         """认证器返回的不是 GateDecision 时报 TypeError"""
         fake = _FakeAuthenticator(decision="allow")
         with pytest.raises(TypeError, match="expected GateDecision"):
             await UnifiedGate(fake).decide(GateRequest(entry=GateEntry.HTTP_REQUEST))
 
+    @pytest.mark.asyncio
     async def test_logs_allow_at_info(self, caplog):
         """放行记一行 INFO，带来源"""
         identity = IdentityContract(user_id="u1", identity_source=IdentitySource.VERIFIED)
@@ -241,6 +246,7 @@ class TestUnifiedGate:
             "outcome=allow identity_source=verified"
         )
 
+    @pytest.mark.asyncio
     async def test_logs_deny_at_warning(self, caplog):
         """拒绝记一行 WARNING，带错误码，不带身份"""
         fake = _FakeAuthenticator(decision=GateDecision.deny("mismatch", "USER_MISMATCH"))

@@ -101,6 +101,7 @@ class TestAuthorizationDecision:
 
 class TestAuthorizer:
 
+    @pytest.mark.asyncio
     async def test_minimal_adapter_satisfies_the_protocol(self):
         """一个只有 name 和 evaluate() 的适配器就能当授权器用"""
         class _AlwaysDeny:
