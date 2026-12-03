@@ -8,6 +8,10 @@
 
 日志只记“有没有”，不记凭据和身份的值：握手路径去掉 query 后才记录；凭据只记是否存在；
 query 只记是否有 ``user_id``；路由身份只记有哪些键。
+
+字段名避开 ``authorization``、``token``、``user_id`` 这些键名，改用 ``present=`` 列出存在的项。
+Gateway 的日志脱敏按键名把等号右边的值整个打码，写成 ``has_authorization=yes`` 会变成
+``has_authorization=******(fp:...)``，排查时反而看不出有没有。
 """
 
 from __future__ import annotations
@@ -22,10 +26,15 @@ from agent_gateway.extensions_v2.models import (
 logger = logging.getLogger(__name__)
 
 
-def _has(mapping: object, key: str) -> str:
+def _has(mapping: object, key: str) -> bool:
     getter = getattr(mapping, "get", None)
-    value = getter(key) if callable(getter) else None
-    return "yes" if value else "no"
+    return bool(getter(key)) if callable(getter) else False
+
+
+def _present(*items: tuple[str, bool]) -> str:
+    """逗号分隔列出存在的项；一项都没有时记 ``-``。"""
+    names = [name for name, hit in items if hit]
+    return ",".join(names) or "-"
 
 
 def _keys(mapping: object) -> str:
@@ -51,14 +60,15 @@ class AuthObserver:
         del ops
         request = event.event_input
         logger.info(
-            "[AuthObserver] handshake channel=%s transport=%s path=%s "
-            "has_authorization=%s has_x_token=%s has_query_user_id=%s",
+            "[AuthObserver] handshake channel=%s transport=%s path=%s present=%s",
             request.channel_id,
             request.transport,
             _path_only(request.path),
-            _has(request.headers, "authorization"),
-            _has(request.headers, "x-token"),
-            _has(request.query, "user_id"),
+            _present(
+                ("authorization", _has(request.headers, "authorization")),
+                ("x-token", _has(request.headers, "x-token")),
+                ("query-user-id", _has(request.query, "user_id")),
+            ),
         )
         return await next_handler(event)
 
@@ -67,17 +77,17 @@ class AuthObserver:
         request = event.event_input
         if request.entry == "ws_frame":
             logger.info(
-                "[AuthObserver] ws_frame channel=%s method=%s has_user_id=%s "
-                "has_authorization=%s routing_keys=%s",
+                "[AuthObserver] ws_frame channel=%s method=%s connection_identity=%s "
+                "present=%s routing_keys=%s",
                 request.channel_id,
                 request.method,
                 "yes" if request.user_id else "no",
-                _has(request.headers, "authorization"),
+                _present(("authorization", _has(request.headers, "authorization"))),
                 _keys(request.routing),
             )
         elif request.entry == "http_dispatch":
             logger.info(
-                "[AuthObserver] http_dispatch channel=%s method=%s has_user_id=%s "
+                "[AuthObserver] http_dispatch channel=%s method=%s connection_identity=%s "
                 "routing_keys=%s",
                 request.channel_id,
                 request.method,

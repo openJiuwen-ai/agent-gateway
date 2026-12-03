@@ -155,7 +155,7 @@ async def test_handshake_line_records_presence_only(tmp_path, caplog):
     line = next(m for m in _observer_lines(caplog) if "handshake" in m)
     assert line == (
         "[AuthObserver] handshake channel=web transport=websocket path=/ws "
-        "has_authorization=yes has_x_token=yes has_query_user_id=yes"
+        "present=authorization,x-token,query-user-id"
     )
     for secret in ("secret-token", "secret-bearer", "alice", "?token="):
         assert secret not in "\n".join(_observer_lines(caplog))
@@ -170,8 +170,8 @@ async def test_ws_frame_line_records_presence_only(tmp_path, caplog):
         await runtime.shutdown()
     line = next(m for m in _observer_lines(caplog) if "ws_frame" in m)
     assert line == (
-        "[AuthObserver] ws_frame channel=web method=chat.send has_user_id=no "
-        "has_authorization=no routing_keys=bot_id,group_id"
+        "[AuthObserver] ws_frame channel=web method=chat.send connection_identity=no "
+        "present=- routing_keys=bot_id,group_id"
     )
 
 
@@ -188,9 +188,44 @@ async def test_http_dispatch_line_records_presence_only(tmp_path, caplog):
     line = next(m for m in _observer_lines(caplog) if "http_dispatch" in m)
     assert line == (
         "[AuthObserver] http_dispatch channel=web method=session.create "
-        "has_user_id=yes routing_keys=bot_id,group_id"
+        "connection_identity=yes routing_keys=bot_id,group_id"
     )
     assert "alice" not in line
+
+
+async def test_log_lines_stay_readable_under_log_masking(tmp_path, caplog):
+    """Gateway 的日志脱敏按键名打码；观察行记的是“有没有”，不能被它打成掩码。"""
+    runtime, _ = await _runtime(tmp_path)
+    try:
+        with caplog.at_level(logging.INFO):
+            await runtime.handshake(
+                path="/ws", query={"user_id": "a"},
+                headers={"Authorization": "Bearer secret-bearer"},
+            )
+            await runtime.intercept(
+                _ws("alice"), "r1", "chat.send", {"q": "hi"},
+                request_context={"headers": {"authorization": "Bearer secret-bearer"}},
+            )
+            await runtime.intercept_http(
+                method="session.create", params={}, user_id="alice", request_id="h1",
+                routing={"group_id": "g1"}, outbound=FakeOutbound(),
+            )
+    finally:
+        await runtime.shutdown()
+    lines = [m for m in _observer_lines(caplog) if m.startswith("[AuthObserver]")]
+    assert [line.split()[1] for line in lines] == ["handshake", "ws_frame", "http_dispatch"]
+    assert "present=authorization" in lines[0] and "query-user-id" in lines[0]
+    assert "connection_identity=yes" in lines[1] and "present=authorization" in lines[1]
+    assert "connection_identity=yes" in lines[2]
+    # 同一行交给两层脱敏（源头脱敏、企业版引擎），都必须原样保留。
+    from agent_gateway.common.log_masking.engine import LogMaskingEngine
+    from agent_gateway.common.log_sanitize import mask_sensitive
+
+    engine = LogMaskingEngine.get_instance()
+    for line in lines:
+        assert "******" not in line
+        assert mask_sensitive(line) == line
+        assert engine.sanitize(line) == line
 
 
 async def test_http_pre_route_is_passed_through_without_a_line(tmp_path, caplog):

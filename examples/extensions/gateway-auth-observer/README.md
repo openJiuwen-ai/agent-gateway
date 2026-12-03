@@ -6,9 +6,11 @@
 
 | 点位 | 记录的内容 |
 | --- | --- |
-| `gateway.handshake` | 渠道、传输方式、路径（去掉 query）、是否有 `authorization`、是否有 `x-token`、query 里是否有 `user_id` |
-| `gateway.request`，`entry=ws_frame` | 渠道、方法、连接身份是否为空、是否有 `authorization`、路由身份里有哪些键 |
+| `gateway.handshake` | 渠道、传输方式、路径（去掉 query）、带了哪些凭据：`authorization` 头、`x-token` 头、query 里的 `user_id` |
+| `gateway.request`，`entry=ws_frame` | 渠道、方法、连接身份是否为空、帧内是否带 `authorization` 头、路由身份里有哪些键 |
 | `gateway.request`，`entry=http_dispatch` | 渠道、方法、连接身份是否为空、路由身份里有哪些键 |
+
+凭据用 `present=` 一项项列出，没有则记 `present=-`。字段名刻意避开 `authorization`、`token`、`user_id` 这些键名：Gateway 的日志脱敏按键名把等号右边的值整个打码，如果写成 `has_authorization=yes`，日志里只会看到 `******(fp:…)`，就分不出有没有了。
 
 ## 它不做什么
 
