@@ -154,6 +154,14 @@ async def assemble_services(
     from agent_gateway.message_handler.message_handler import MessageHandler
     from agent_gateway.southbound.orchestration.client import assemble_client
 
+    from agent_gateway.common.cron_settings import load_cron_store_settings
+    from agent_gateway.common.etcd.client import etcd_ssl_context
+
+    # Validate before creating resources or starting optional watchers, which
+    # otherwise isolate their errors and could keep invalid TLS settings alive.
+    startup_config = get_config() or {}
+    etcd_ssl_context(load_cron_store_settings(startup_config).endpoints)
+
     from agent_gateway.agent_client_mode import (
         _validate_agent_client_registration,
         read_agent_client_mode,
@@ -162,7 +170,6 @@ async def assemble_services(
 
     # Reject an invalid client selection before the process-wide registry exists,
     # so a retry does not see a half-initialized singleton.
-    startup_config = get_config() or {}
     agent_client_mode = read_agent_client_mode()
     validate_agent_client_configuration(startup_config, mode=agent_client_mode)
 

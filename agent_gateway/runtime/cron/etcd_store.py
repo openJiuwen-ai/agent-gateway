@@ -12,6 +12,7 @@ from agent_gateway.common.etcd.client import (
     EtcdCasError,
     EtcdError,
     EtcdJsonClient,
+    etcd_ssl_context,
     prefix_range_end,
 )
 from agent_gateway.common.work_mode import DEFAULT_WEB_WORK_MODE
@@ -51,7 +52,9 @@ class EtcdCronJobStore:
         self._prefix = str(prefix or _DEFAULT_PREFIX)
         if not self._prefix.endswith("/"):
             self._prefix += "/"
-        self._client = client or EtcdJsonClient(list(endpoints or []), timeout=timeout)
+        self._client = client or EtcdJsonClient(
+            list(endpoints or []), timeout=timeout, ssl_context=etcd_ssl_context(endpoints or []),
+        )
         self._lock = asyncio.Lock()
         self._revision = 0
         self._logged_empty_endpoints = False
