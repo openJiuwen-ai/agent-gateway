@@ -178,6 +178,11 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
             if accept is not None:
                 await asyncio.to_thread(accept, package_id, target.version)
 
+        discard = getattr(manager, "discard_stale_report_row", None)
+        if callable(discard):
+            # A copy deleted by hand leaves the report row "active"; the install
+            # admission would reject the id before this host could reload it.
+            await discard(package_id)
         outcome = await trigger(
             "install", package_id, target.version, target.bundle_id, target.bundle_version,
         )
