@@ -103,7 +103,10 @@ async def test_gateway_startup_sweep_tracing_is_configured_before_connect(monkey
     )
     manager = SimpleNamespace(load_all_extensions=AsyncMock(), list_extensions=lambda: [])
     monkeypatch.setattr(ExtensionRegistry, "create_instance", lambda **kwargs: registry)
-    monkeypatch.setattr(ExtensionManager, "__new__", lambda cls, **kwargs: manager)
+    # Patch the constructor seen by assemble_services. Patching ``__new__`` on the
+    # class leaves an explicit object.__new__ behind after teardown, which breaks
+    # later constructor calls in the same process.
+    monkeypatch.setattr("agent_gateway.extensions.manager.ExtensionManager", lambda **kwargs: manager)
 
     with pytest.raises(StopAfterSweep):
         await app_gateway._run_with_shutdown_signals(
