@@ -56,6 +56,13 @@ def _cookie_value(headers: dict[str, str], name: str) -> str:
     return ""
 
 
+def _cluster_id_cookie(headers: dict[str, str]) -> str:
+    """Prefer ``cluster_id`` Cookie; fall back to legacy ``jiuwenclaw_id``."""
+    return _cookie_value(headers, "cluster_id") or _cookie_value(
+        headers, "jiuwenclaw_id"
+    )
+
+
 def _build_http_ext(
     hdrs: dict[str, str],
     query: dict[str, list[str]],
@@ -307,6 +314,6 @@ async def dispatch_http_request(
         session_id=session_id,
         user_message=user_message,
         authorization=_get_header(hdrs, "authorization") or None,
-        jiuwenclaw_id=_cookie_value(hdrs, "jiuwenclaw_id") or None,
+        cluster_id=_cluster_id_cookie(hdrs) or None,
     )
     return outbound, req_id, session_id

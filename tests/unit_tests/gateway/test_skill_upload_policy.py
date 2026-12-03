@@ -54,7 +54,7 @@ async def test_policy_allows_enabled_template(monkeypatch: pytest.MonkeyPatch) -
                 "data": {
                     "contexts": [
                         {
-                            "jiuwenclaw_id": "cluster_a",
+                            "cluster_id": "cluster_a",
                             "agent_template_id": "tpl_a",
                             "allow_local_skill_upload": True,
                         }
@@ -66,7 +66,7 @@ async def test_policy_allows_enabled_template(monkeypatch: pytest.MonkeyPatch) -
 
     allowed = await policy.query_allow_local_skill_upload(
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
         agent_template_id="tpl_a",
     )
 
@@ -85,12 +85,12 @@ async def test_policy_rejects_missing_or_disabled_template(
                 "data": {
                     "contexts": [
                         {
-                            "jiuwenclaw_id": "cluster_a",
+                            "cluster_id": "cluster_a",
                             "agent_template_id": "tpl_b",
                             "allow_local_skill_upload": True,
                         },
                         {
-                            "jiuwenclaw_id": "cluster_a",
+                            "cluster_id": "cluster_a",
                             "agent_template_id": "tpl_a",
                             "allow_local_skill_upload": False,
                         },
@@ -102,12 +102,12 @@ async def test_policy_rejects_missing_or_disabled_template(
 
     assert not await policy.query_allow_local_skill_upload(
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
         agent_template_id="tpl_a",
     )
     assert not await policy.query_allow_local_skill_upload(
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
         agent_template_id="tpl_missing",
     )
 
@@ -121,7 +121,7 @@ async def test_policy_raises_when_manager_unavailable(
     with pytest.raises(policy.SkillUploadPolicyError) as exc:
         await policy.query_allow_local_skill_upload(
             authorization="Bearer token",
-            jiuwenclaw_id="cluster_a",
+            cluster_id="cluster_a",
             agent_template_id="tpl_a",
         )
 
@@ -146,7 +146,7 @@ async def test_policy_credentials_and_route_errors_keep_their_codes(
     with pytest.raises(policy.SkillUploadPolicyError) as exc:
         await policy.query_allow_local_skill_upload(
             authorization="Bearer token",
-            jiuwenclaw_id="cluster_a",
+            cluster_id="cluster_a",
             agent_template_id="tpl_a",
         )
 

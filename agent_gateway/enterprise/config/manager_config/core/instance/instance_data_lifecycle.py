@@ -134,7 +134,7 @@ async def purge_gateway_instance_data() -> dict[str, int]:
 
     前提：每网关独立数据库，无跨实例行级隔离。此操作不可逆，将删除本库内
     模板 / 资源 / 应用配置 / channel / cron / Manager 公钥等实例数据，
-    而非按 ``jiuwenclaw_id`` 过滤单实例。若未来改为多实例共享同一库，
+    而非按 ``cluster_id`` 过滤单实例。若未来改为多实例共享同一库，
     需重新引入按实例范围清理，否则会误删其它实例数据。
     """
     deleted_counts: dict[str, int] = {}

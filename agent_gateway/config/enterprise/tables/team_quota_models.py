@@ -13,6 +13,7 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 from sqlalchemy import inspect, text
 from sqlalchemy.exc import DBAPIError
@@ -20,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 TEAM_QUOTA_POLICY_TABLE_DEF = TableDefinition(
     table_name="team_quota_policy",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition("policy_id", "string", length=64, primary_key=True, nullable=False),
         ColumnDefinition("policy_name", "string", length=128, nullable=False, default=""),
         ColumnDefinition("policy_desc", "string", length=512, nullable=True),
@@ -31,12 +32,11 @@ TEAM_QUOTA_POLICY_TABLE_DEF = TableDefinition(
         ColumnDefinition("max_teams_per_org", "integer", nullable=False, default=0),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("source", "string", length=32, nullable=False, default="manual"),
-        ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("created_by", "string", length=64, nullable=True),
         ColumnDefinition("updated_at", "datetime", nullable=False),
         ColumnDefinition("updated_by", "string", length=64, nullable=True),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["enabled", "priority"], name="idx_team_quota_policy_pri"),
     ],

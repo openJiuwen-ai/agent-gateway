@@ -135,6 +135,11 @@ def _ws_cookie(ws: Any, name: str) -> str:
     return ""
 
 
+def _ws_cluster_id(ws: Any) -> str:
+    """Prefer ``cluster_id`` Cookie; fall back to legacy ``jiuwenclaw_id``."""
+    return _ws_cookie(ws, "cluster_id") or _ws_cookie(ws, "jiuwenclaw_id")
+
+
 # Manager 登录态会把 JWT 同步进这个 cookie，浏览器 new WebSocket 又无法设置
 # Authorization 头，所以 WS 握手只能靠它携带凭据。
 _WS_ACCESS_TOKEN_COOKIE = "openjiuwen_access_token"
@@ -2624,7 +2629,7 @@ class WebChannel(BaseWsChannel):
                 params=params,
                 request_id=req_id,
                 authorization=_ws_authorization(ws),
-                jiuwenclaw_id=_ws_cookie(ws, "jiuwenclaw_id") or None,
+                cluster_id=_ws_cluster_id(ws) or None,
                 agent_template_id=(
                     getattr(ws, "_web_agent_identity", None) or {}
                 ).get("agent_template_id"),
@@ -2823,7 +2828,7 @@ class WebChannel(BaseWsChannel):
             session_id=session_id,
             user_message=user_message,
             authorization=_ws_authorization(ws),
-            jiuwenclaw_id=_ws_cookie(ws, "jiuwenclaw_id") or None,
+            cluster_id=_ws_cluster_id(ws) or None,
         )
 
     @staticmethod

@@ -12,11 +12,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 
 MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="model_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -41,7 +42,7 @@ MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -49,7 +50,7 @@ MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
 
 EMBEDDING_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="embedding_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -71,7 +72,7 @@ EMBEDDING_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -79,7 +80,7 @@ EMBEDDING_TEMPLATE_TABLE_DEF = TableDefinition(
 
 EXTENSION_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="extension_config_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -98,7 +99,7 @@ EXTENSION_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -106,7 +107,7 @@ EXTENSION_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 
 SKILL_PREBUILT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="skill_prebuilt_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -125,7 +126,7 @@ SKILL_PREBUILT_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -133,7 +134,7 @@ SKILL_PREBUILT_TEMPLATE_TABLE_DEF = TableDefinition(
 
 EXPERT_PACKAGE_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="expert_package_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -152,7 +153,7 @@ EXPERT_PACKAGE_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -160,7 +161,7 @@ EXPERT_PACKAGE_TEMPLATE_TABLE_DEF = TableDefinition(
 
 MCP_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="mcp_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -176,7 +177,7 @@ MCP_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -185,7 +186,7 @@ MCP_TEMPLATE_TABLE_DEF = TableDefinition(
 
 SOURCE_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="source_config_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -202,7 +203,7 @@ SOURCE_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
         IndexDefinition(["kind"]),
@@ -212,7 +213,7 @@ SOURCE_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 
 PERMISSIONS_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="permissions_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -228,7 +229,7 @@ PERMISSIONS_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -236,7 +237,7 @@ PERMISSIONS_TEMPLATE_TABLE_DEF = TableDefinition(
 
 EXECUTION_GUARD_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="execution_guard_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -252,7 +253,7 @@ EXECUTION_GUARD_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -261,7 +262,7 @@ EXECUTION_GUARD_TEMPLATE_TABLE_DEF = TableDefinition(
 # 高级配置模板：四布尔列 + data 预留；经 agent_template.template_ref.advanced_config 引用。
 ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="advanced_config_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -295,7 +296,7 @@ ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -303,7 +304,7 @@ ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 
 AGENT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="agent_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -320,7 +321,7 @@ AGENT_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],
@@ -328,7 +329,7 @@ AGENT_TEMPLATE_TABLE_DEF = TableDefinition(
 
 A2A_OUTBOUND_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -353,13 +354,13 @@ A2A_OUTBOUND_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[IndexDefinition(["template_id"], unique=True)],
 )
 
 A2A_ACCESS_POLICY_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2a_access_policy_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -377,14 +378,14 @@ A2A_ACCESS_POLICY_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[IndexDefinition(["policy_id"], unique=True)],
 )
 
 # React 运行策略模板：react 配置整段存 data JSON（不再拆列）。
 REACT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="react_template",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -399,6 +400,6 @@ REACT_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[IndexDefinition(["template_id"], unique=True)],
 )

@@ -5,13 +5,14 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 
 from agent_gateway.storage.revision import POLL_REVISION_TABLES as POLL_REVISION_TABLES
 
 CHANNEL_CONFIG_TABLE_DEF = TableDefinition(
     table_name="channel_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -42,7 +43,7 @@ CHANNEL_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["channel_id"], unique=True),
     ],
@@ -50,7 +51,7 @@ CHANNEL_CONFIG_TABLE_DEF = TableDefinition(
 
 LOG_MASKING_RULE_TABLE_DEF = TableDefinition(
     table_name="log_masking_rule",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -82,7 +83,7 @@ LOG_MASKING_RULE_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["rule_id"], unique=True),
     ],
@@ -90,7 +91,7 @@ LOG_MASKING_RULE_TABLE_DEF = TableDefinition(
 
 LOGGING_CONFIG_TABLE_DEF = TableDefinition(
     table_name="logging_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -107,13 +108,13 @@ LOGGING_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 TASK_MEMORY_CONFIG_TABLE_DEF = TableDefinition(
     table_name="task_memory_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -130,13 +131,13 @@ TASK_MEMORY_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("summary_algo", "string", length=64, nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 MEMORY_CONFIG_TABLE_DEF = TableDefinition(
     table_name="memory_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -149,13 +150,13 @@ MEMORY_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 CLUSTER_IDENTITY_TABLE_DEF = TableDefinition(
     table_name="cluster_identity",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -171,13 +172,13 @@ CLUSTER_IDENTITY_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 CRON_POLICY_TABLE_DEF = TableDefinition(
     table_name="cron_policy",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -189,13 +190,13 @@ CRON_POLICY_TABLE_DEF = TableDefinition(
         ColumnDefinition("max_jobs_per_user", "integer", nullable=False, default=5),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 AUDIT_LOG_CONFIG_TABLE_DEF = TableDefinition(
     table_name="audit_log_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -226,13 +227,13 @@ AUDIT_LOG_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 USER_PREFERENCE_TABLE_DEF = TableDefinition(
     table_name="user_preference",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -253,7 +254,7 @@ USER_PREFERENCE_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["user_id"], unique=True),
     ],

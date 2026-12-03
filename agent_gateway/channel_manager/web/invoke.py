@@ -143,14 +143,14 @@ async def dispatch_web_request(
     session_id: str,
     user_message: Message,
     authorization: str | None = None,
-    jiuwenclaw_id: str | None = None,
+    cluster_id: str | None = None,
 ) -> None:
     """Run HANDLER_BEFORE → on_message (or bus) → local handler / METHOD_NOT_FOUND.
 
     ``outbound`` is the reply target: a real WebSocket peer or request-scoped
     HTTP Outbound (``HttpJsonOutbound`` / ``HttpSseOutbound``).
 
-    ``authorization`` / ``jiuwenclaw_id`` 只用于企业版上传资格校验，不写入
+    ``authorization`` / ``cluster_id``（Cookie ``cluster_id`` 解析值，兼容旧 Cookie ``jiuwenclaw_id``）只用于企业版上传资格校验，不写入
     params 或 metadata，因此不会被转发到 AgentServer。
     """
     # 安装结果回写不在这里：finalize 的 res 无论是走 WS 还是 HTTP，都由
@@ -171,7 +171,7 @@ async def dispatch_web_request(
         params=params,
         request_id=request_id,
         authorization=authorization,
-        jiuwenclaw_id=jiuwenclaw_id,
+        cluster_id=cluster_id,
         agent_template_id=agent_template_id,
     )
     if denial is not None:

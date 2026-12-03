@@ -1,11 +1,18 @@
 # coding: utf-8
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved
 
-"""企业版 Gateway 本地库表初始化。"""
+"""企业版 Gateway 本地库表初始化。
+
+文档同步（强制）：新增/修改本包 ``TableDefinition`` 或本文件时，必须同步更新
+**agent-runtime** 仓权威文档
+``docs/jiuwenswarm-ee/zh/开发文档/设计文档/企业版数据库表结构.md``
+（版本记录 + 对应表字段表「使用说明」；``reserve*`` 未启用写「未使用」）。
+"""
 
 from __future__ import annotations
 
 from openjiuwen_runtime.foundation.db.handler import DBHandler
+from openjiuwen_runtime.foundation.db.schema_migration import drop_columns
 from openjiuwen_runtime.foundation.db.table_def import TableDefinition
 from openjiuwen_runtime.foundation.log import get_logger
 
@@ -295,6 +302,15 @@ async def _ensure_expert_package_template_swarmflow_column(handler: DBHandler) -
                 raise
 
 
+# 闲置 data → 已换 reserve1~5（密钥表不动）
+_UNUSED_DATA_DROPS: tuple[tuple[str, str], ...] = (
+    ("workspace_quota_policy", "data"),
+    ("workspace_quota_usage", "data"),
+    ("team_quota_policy", "data"),
+    ("team_swarmflow_policy", "data"),
+)
+
+
 async def init_all_tables(handler: DBHandler) -> None:
     """对已连接的 ``handler`` 依次 ``init_table``，幂等（表已存在则跳过创建逻辑）。"""
     for table_def in ALL_TABLE_DEFINITIONS:
@@ -303,6 +319,7 @@ async def init_all_tables(handler: DBHandler) -> None:
         if table_def is A2A_OUTBOUND_DISPATCH_TABLE_DEF:
             await ensure_dispatch_user_column(handler.get_engine())
         await handler.init_table(table_def)
+    await drop_columns(handler, _UNUSED_DATA_DROPS)
     await _ensure_user_preference_extras_column(handler)
     await _ensure_expert_package_template_swarmflow_column(handler)
     await _ensure_workspace_quota_usage_agent_id_column(handler)

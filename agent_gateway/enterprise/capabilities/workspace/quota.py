@@ -370,7 +370,6 @@ async def upsert_usage_cache(
                     **aid_field,
                     "used_bytes": used,
                     "reported_at": now,
-                    "data": None,
                     "created_at": now,
                     "created_by": None,
                     "updated_at": now,
