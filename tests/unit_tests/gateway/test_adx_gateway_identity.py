@@ -51,7 +51,8 @@ async def test_extension_reuses_agentos_business_authenticator(monkeypatch):
     created = []
 
     class FakeAuthenticator:
-        def __init__(self, url, timeout):
+        def __init__(self, url, timeout, *, ssl_context=None):
+            assert ssl_context is None
             created.append((url, timeout, self))
 
     monkeypatch.setattr(extension, "AgentOSAuthenticator", FakeAuthenticator)
