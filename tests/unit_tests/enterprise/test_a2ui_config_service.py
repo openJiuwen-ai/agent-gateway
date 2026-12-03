@@ -12,6 +12,7 @@ from agent_gateway.enterprise.config.manager_config.core.application_config.a2ui
     A2UIConfigService,
     _normalize_payload,
     _require_agent_template_id,
+    _row_to_dict,
 )
 
 
@@ -55,6 +56,39 @@ def test_normalize_payload_rejects_bad_bool() -> None:
 def test_normalize_payload_rejects_bad_data() -> None:
     with pytest.raises(ValueError, match="data"):
         _normalize_payload({"agent_template_id": "tpl-1", "data": ["not", "object"]})
+
+
+def test_row_to_dict_normalizes_non_dict_data_to_none() -> None:
+    """JSON 列若混入数组/字符串，读出时归一为 None，避免脏值透传。"""
+    row = _row_to_dict(
+        {
+            "id": 1,
+            "agent_template_id": "tpl-1",
+            "enabled": True,
+            "protocol_version": "0.8",
+            "stream_validation_enabled": True,
+            "dev_smoke_tools_enabled": False,
+            "data": ["not", "object"],
+            "created_at": None,
+            "updated_at": None,
+        }
+    )
+    assert row["data"] is None
+
+    row_ok = _row_to_dict(
+        {
+            "id": 2,
+            "agent_template_id": "tpl-2",
+            "enabled": False,
+            "protocol_version": "0.8",
+            "stream_validation_enabled": True,
+            "dev_smoke_tools_enabled": False,
+            "data": {"extra": 1},
+            "created_at": None,
+            "updated_at": None,
+        }
+    )
+    assert row_ok["data"] == {"extra": 1}
 
 
 @pytest.mark.asyncio

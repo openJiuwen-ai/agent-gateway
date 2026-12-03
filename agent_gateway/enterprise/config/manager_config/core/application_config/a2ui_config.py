@@ -69,7 +69,8 @@ def _row_to_dict(row: dict[str, Any]) -> dict[str, Any]:
         "protocol_version": str(row.get("protocol_version") or "0.8").strip() or "0.8",
         "stream_validation_enabled": bool(row.get("stream_validation_enabled", True)),
         "dev_smoke_tools_enabled": bool(row.get("dev_smoke_tools_enabled", False)),
-        "data": row.get("data") if isinstance(row.get("data"), dict) else row.get("data"),
+        # JSON 列脏数据（数组/字符串）归一为 None，与写入侧「仅 object|null」一致。
+        "data": row.get("data") if isinstance(row.get("data"), dict) else None,
         "created_at": format_ts(row.get("created_at")),
         "updated_at": format_ts(row.get("updated_at")),
     }
