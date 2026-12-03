@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ssl
 from contextlib import aclosing
 from typing import TYPE_CHECKING, AsyncIterator, Callable
 
@@ -139,9 +140,12 @@ class StaticWebSocketTransport(AgentDataTransport):
     """One fixed WebSocket connection with synchronous readiness and push hooks."""
 
     def __init__(self, target: ConnectionTarget, *, ping_interval: float = 20.0,
-                 ping_timeout: float = 600.0) -> None:
+                 ping_timeout: float = 600.0,
+                 ssl_context: ssl.SSLContext | None = None) -> None:
         self._target = target
-        self._connection = WebSocketConnection(ping_interval=ping_interval, ping_timeout=ping_timeout)
+        self._connection = WebSocketConnection(
+            ping_interval=ping_interval, ping_timeout=ping_timeout, ssl_context=ssl_context,
+        )
         super().__init__(websocket_factory=lambda: self._connection)
 
     async def _open(self, target: ConnectionTarget) -> Connection:

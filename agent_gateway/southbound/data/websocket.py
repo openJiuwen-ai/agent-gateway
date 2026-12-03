@@ -9,6 +9,7 @@ from contextlib import nullcontext
 import json
 import logging
 import os
+import ssl
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import asdict, replace
@@ -151,8 +152,15 @@ class WebSocketConnection:
     - 接收（流式）：多条 E2AResponse 线 JSON（或 legacy chunk），解析为 AgentResponseChunk。
     """
 
-    def __init__(self, *, ping_interval: float | None = 30.0, ping_timeout: float | None = 300.0) -> None:
+    def __init__(
+        self,
+        *,
+        ping_interval: float | None = 30.0,
+        ping_timeout: float | None = 300.0,
+        ssl_context: ssl.SSLContext | None = None,
+    ) -> None:
         self._uri: str | None = None
+        self._ssl_context = ssl_context
         self._extra_headers: dict[str, str] = {}
         self._ws: Any = None
         self._lock = asyncio.Lock()
@@ -285,6 +293,10 @@ class WebSocketConnection:
                 "close_timeout": 5.0,
                 "max_size": AGENT_WS_MAX_MESSAGE_BYTES,
             }
+            if self._ssl_context is not None:
+                if urlsplit(uri).scheme != "wss":
+                    raise ValueError("AgentServer WebSocket TLS requires a wss:// URL")
+                connect_kwargs["ssl"] = self._ssl_context
             cleaned_headers = {
                 str(key): str(value)
                 for key, value in dict(extra_headers or {}).items()

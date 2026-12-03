@@ -2,6 +2,7 @@
 
 """Northbound southbound-client contract and fixed-target implementation."""
 
+import ssl
 from contextlib import aclosing
 from typing import Any, AsyncIterator, Awaitable, Callable
 
@@ -115,16 +116,22 @@ class StaticAgentClient(SouthboundAgentClient):
                 raise
 
 
-def build_static_client(uri: str, *, shared_directory_layout: bool = False) -> SouthboundAgentClient:
+def build_static_client(
+    uri: str, *, shared_directory_layout: bool = False,
+    ssl_context: ssl.SSLContext | None = None,
+) -> SouthboundAgentClient:
     target = ConnectionTarget(TransportKind.WEBSOCKET, uri)
     control = FixedTargetControl(target)
     return StaticAgentClient(
-        control, StaticRouter(control), StaticWebSocketTransport(target),
+        control, StaticRouter(control), StaticWebSocketTransport(target, ssl_context=ssl_context),
         shared_directory_layout=shared_directory_layout,
     )
 
 
-def assemble_client(extension: Any, *, mode: str, enterprise: bool, uri: str) -> AgentServerClient:
+def assemble_client(
+    extension: Any, *, mode: str, enterprise: bool, uri: str,
+    ssl_context: ssl.SSLContext | None = None,
+) -> AgentServerClient:
     """Reuse extension-owned clients and select the default fixed deployment.
 
     Preserve extension-declared layout capabilities, except for the legacy
@@ -134,8 +141,10 @@ def assemble_client(extension: Any, *, mode: str, enterprise: bool, uri: str) ->
 
     def websocket_factory() -> AgentServerClient:
         if not enterprise:
-            return build_static_client(uri, shared_directory_layout=True)
-        client = WebSocketAgentServerClient(ping_interval=20.0, ping_timeout=600.0)
+            return build_static_client(uri, shared_directory_layout=True, ssl_context=ssl_context)
+        client = WebSocketAgentServerClient(
+            ping_interval=20.0, ping_timeout=600.0, ssl_context=ssl_context,
+        )
         client.shared_directory_layout = False
         return client
 
