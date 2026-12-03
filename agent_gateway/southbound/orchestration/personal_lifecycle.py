@@ -4,27 +4,24 @@
 
 import asyncio
 import logging
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatusCode
 
 from agent_gateway.southbound.contracts import ConnectionTarget
+from agent_gateway.southbound.control.local import PersonalRecoveryControl
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 
 logger = logging.getLogger(__name__)
 
-# The deployment adapter accepts a recovery request for the observed instance.
-# It owns idempotency and the order of stopping and starting the process.
-RestartAgentServer = Callable[[str | None], Awaitable[None]]
-
 
 class PersonalLifecycle:
     def __init__(self, transport: StaticWebSocketTransport, target: ConnectionTarget,
-                 restart: RestartAgentServer, *, timeout: float = 60.0,
+                 control: PersonalRecoveryControl, *, timeout: float = 60.0,
                  retry_interval: float = 0.25) -> None:
         self._transport = transport
         self._target = target
-        self._restart = restart
+        self._control = control
         self._timeout = timeout
         self._retry_interval = retry_interval
         self._task: asyncio.Task[None] | None = None
@@ -77,7 +74,7 @@ class PersonalLifecycle:
     async def _recover(self, instance: str | None) -> None:
         try:
             async with asyncio.timeout(self._timeout):
-                await self._restart(instance)
+                await self._control.recover(instance)
                 await self._reconnect(instance)
                 return
         except Exception:

@@ -10,12 +10,31 @@ import pytest
 from e2a.models import E2AEnvelope
 
 from agent_gateway.extensions.runtime_management_extension import runtime_routed_client as routed
+from agent_gateway.southbound.contracts import TransportKind
+from agent_gateway.southbound.control.interfaces import TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
     RetryableRouteError,
+    RouteResult,
     RuntimeSessionRouteClient,
+    RuntimeTargetControl,
     _error_from_response,
 )
+
+
+async def test_runtime_target_resolver_preserves_route_identity():
+    client = AsyncMock()
+    client.route.return_value = RouteResult("https://pod1:8080/sse", "pod-1", "r", "dep", "bind", 2)
+
+    result = await RuntimeTargetControl(client).resolve_target(TargetRequest("s", "r", "g", "b", "u"))
+
+    client.route.assert_awaited_once_with(session_id="s", request_id="r", group_id="g", bot_id="b", user_id="u")
+    assert result.route_request_id == "r"
+    assert result.target.transport is TransportKind.HTTP_SSE
+    assert result.target.endpoint == "https://pod1:8080"
+    assert result.target.instance_id == "pod-1"
+    assert result.target.binding is not None
+    assert result.target.binding.mtls_binding_epoch == 2
 
 
 @pytest.mark.parametrize(

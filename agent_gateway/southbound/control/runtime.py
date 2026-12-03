@@ -7,10 +7,13 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 import httpx
 
-from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+from agent_gateway.common.security.link_mtls import LinkMTLSConfig, MTLSDeploymentIdentity
+from agent_gateway.southbound.contracts import ConnectionTarget, TransportKind
+from agent_gateway.southbound.control.interfaces import DelegatedControl, ResolvedTarget, TargetRequest
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +55,35 @@ class RetryableRouteError(RouteError):
 
 class FatalRouteError(RouteError):
     """参数错 / 无配置，不要重试。"""
+
+
+class RuntimeTargetControl:
+    """Adapt the Runtime session API to the shared target contract."""
+
+    def __init__(self, client: DelegatedControl[RouteResult]) -> None:
+        self._client = client
+
+    async def resolve_target(self, request: TargetRequest) -> ResolvedTarget:
+        result = await self._client.route(
+            session_id=request.session_id,
+            group_id=request.group_id,
+            bot_id=request.bot_id,
+            request_id=request.request_id,
+            user_id=request.user_id,
+        )
+        parsed = urlsplit((result.pod_sse_url or "").strip())
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise FatalRouteError("invalid pod_sse_url", code="VALIDATION")
+        binding = None
+        if result.mtls_deployment_id and result.mtls_binding_id and result.mtls_binding_epoch > 0:
+            binding = MTLSDeploymentIdentity(
+                result.mtls_deployment_id, result.mtls_binding_id, result.mtls_binding_epoch,
+            )
+        target = ConnectionTarget(
+            TransportKind.HTTP_SSE, f"{parsed.scheme}://{parsed.netloc}",
+            instance_id=result.pod_id, binding=binding,
+        )
+        return ResolvedTarget(target, result.request_id)
 
 
 class RuntimeSessionRouteClient:

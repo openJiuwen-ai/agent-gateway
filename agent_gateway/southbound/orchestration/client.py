@@ -12,11 +12,11 @@ from agent_gateway.agent_client_mode import resolve_agent_server_client
 from agent_gateway.common.client.agent_client import AgentServerClient
 from agent_gateway.southbound.contracts import ConnectionTarget, PushEvent, TransportError, TransportKind
 from agent_gateway.southbound.control.interfaces import StaticControl
-from agent_gateway.southbound.control.local import FixedTargetControl
+from agent_gateway.southbound.control.local import FixedTargetControl, PersonalRecoveryControl, RestartAgentServer
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 from agent_gateway.southbound.orchestration.interfaces import RoutePolicy, RouteRequest
 from agent_gateway.southbound.data.websocket import RequestNotSentError
-from agent_gateway.southbound.orchestration.personal_lifecycle import PersonalLifecycle, RestartAgentServer
+from agent_gateway.southbound.orchestration.personal_lifecycle import PersonalLifecycle
 from agent_gateway.southbound.orchestration.static_router import StaticRouter
 
 
@@ -56,7 +56,7 @@ class StaticAgentClient(SouthboundAgentClient):
         self._transport = transport
         self.shared_directory_layout = shared_directory_layout
         self._lifecycle = (
-            PersonalLifecycle(transport, control.get_target(), restart_agentserver)
+            PersonalLifecycle(transport, control.get_target(), PersonalRecoveryControl(restart_agentserver))
             if restart_agentserver is not None else None
         )
 

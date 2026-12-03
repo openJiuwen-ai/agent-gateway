@@ -5,17 +5,18 @@
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
-from agent_gateway.southbound.control.interfaces import StaticControl
+from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.orchestration.interfaces import RouteRequest, RouteSelection
 
 
 class StaticRouter:
-    def __init__(self, control: StaticControl) -> None:
+    def __init__(self, control: TargetControl) -> None:
         self._control = control
 
     @asynccontextmanager
     async def resolve(self, request: RouteRequest) -> AsyncIterator[RouteSelection]:
-        target = self._control.get_target()
+        resolved = await self._control.resolve_target(TargetRequest(session_id=request.envelope.session_id or ""))
+        target = resolved.target
         if request.origin is not None and request.origin.target != target:
             raise ValueError("request origin does not match the configured AgentServer")
         yield RouteSelection((target,), session_id=request.envelope.session_id)
