@@ -154,6 +154,18 @@ async def assemble_services(
     from agent_gateway.message_handler.message_handler import MessageHandler
     from agent_gateway.southbound.orchestration.client import assemble_client
 
+    from agent_gateway.agent_client_mode import (
+        _validate_agent_client_registration,
+        read_agent_client_mode,
+        validate_agent_client_configuration,
+    )
+
+    # Reject an invalid client selection before the process-wide registry exists,
+    # so a retry does not see a half-initialized singleton.
+    startup_config = get_config() or {}
+    agent_client_mode = read_agent_client_mode()
+    validate_agent_client_configuration(startup_config, mode=agent_client_mode)
+
     from agent_gateway.application.preparation import callback_framework, preload_callback_modules
     extension_registry = ExtensionRegistry.create_instance(
         callback_framework=None,
@@ -162,17 +174,27 @@ async def assemble_services(
         config={},
         logger=logger,
     )
-    from agent_gateway.agent_client_mode import (
-        _validate_agent_client_registration,
-        read_agent_client_mode,
-        validate_agent_client_configuration,
-    )
-
-    agent_client_mode = read_agent_client_mode()
-    validate_agent_client_configuration(get_config() or {}, mode=agent_client_mode)
-    extension_manager = ExtensionManager(registry=extension_registry)
-    log_stage("extension_manager_created")
-    await extension_manager.load_all_extensions()
+    extension_manager = None
+    try:
+        extension_manager = ExtensionManager(registry=extension_registry)
+        log_stage("extension_manager_created")
+        await extension_manager.load_all_extensions()
+    except BaseException:
+        try:
+            if extension_manager is not None:
+                try:
+                    await extension_manager.shutdown_all_extensions()
+                except Exception:
+                    logger.exception("[App] extension shutdown after load failure failed")
+            close_registry = getattr(extension_registry, "aclose", None)
+            if callable(close_registry):
+                try:
+                    await close_registry()
+                except Exception:
+                    logger.exception("[App] extension registry close after load failure failed")
+        finally:
+            ExtensionRegistry.reset_instance()
+        raise
     logger.info(
         "[App] extensions loaded: %d (elapsed %.2fs)",
         len(extension_manager.list_extensions()),
