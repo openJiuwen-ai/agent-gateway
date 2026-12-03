@@ -10,6 +10,7 @@ import sys
 import types
 import zipfile
 from pathlib import Path
+from shutil import rmtree
 from types import SimpleNamespace
 
 import pytest
@@ -1213,3 +1214,25 @@ async def test_remove_bundle_version_deletes_only_that_copy(tmp_path):
     assert error == ""
     assert not first.exists()
     assert second.is_dir()
+
+
+async def test_reinstall_after_manual_delete_clears_the_stale_report_row(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        assert (await manager.install([_package_zip(tmp_path)]))[0].status == "SUCCESS"
+        root = manager.gateway_installed("demo.gateway")[0].root
+        rmtree(root.parent)
+
+        await manager.discard_stale_report_row("demo.gateway")
+
+        state = (await manager._report.read_packages("demo.gateway")).get("demo.gateway")
+        assert state is None
+        assert runtime.active_packages() == ()
+        report = await manager.install([_package_zip(tmp_path / "second")])
+        assert [item.status for item in report] == ["SUCCESS"]
+        state = (await manager._report.read_packages("demo.gateway")).get("demo.gateway")
+        assert state is not None and state.active_version == "0.1.0"
+        assert [item.package_id for item in runtime.active_packages()] == ["demo.gateway"]
+    finally:
+        await manager.close()
