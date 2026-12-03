@@ -21,7 +21,11 @@ from openjiuwen.core.extension import ExtensionFailure
 from agent_gateway.extensions_v2 import assembly
 from agent_gateway.extensions_v2.config import GatewayExtensionConfig
 from agent_gateway.extensions_v2.loader import LoadedPackage
-from agent_gateway.extensions_v2.management.install_state import ExtensionInstallState
+from agent_gateway.extensions_v2.management.install_state import (
+    ActiveInstance,
+    ExtensionInstallRecord,
+    ExtensionInstallState,
+)
 from agent_gateway.extensions_v2.management.registry import GatewayPackageManager
 from agent_gateway.extensions_v2.registry import HandlerDeclaration
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
@@ -1234,5 +1238,38 @@ async def test_reinstall_after_manual_delete_clears_the_stale_report_row(tmp_pat
         state = (await manager._report.read_packages("demo.gateway")).get("demo.gateway")
         assert state is not None and state.active_version == "0.1.0"
         assert [item.package_id for item in runtime.active_packages()] == ["demo.gateway"]
+    finally:
+        await manager.close()
+
+
+async def test_sync_releases_a_copy_deleted_while_loaded(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        assert (await manager.install([_package_zip(tmp_path)]))[0].status == "SUCCESS"
+        root = manager.gateway_installed("demo.gateway")[0].root
+        store = ExtensionInstallState.for_install_dir(manager.install_dir)
+        store.upsert(ExtensionInstallRecord(
+            package_id="demo.gateway", version="0.1.0", origin="user",
+            active=True, enabled=True, domain="gateway", status="active",
+            install_path=str(root),
+        ))
+        store.switch_active_instance(ActiveInstance("demo.gateway", "0.1.0", "standalone"))
+        rmtree(root.parent)
+        triggered = []
+
+        async def trigger(*args):
+            triggered.append(args)
+
+        from agent_gateway.extensions_v2.management import containers
+
+        await containers.sync_members(manager, store, trigger)
+
+        assert triggered == []
+        assert runtime.active_packages() == ()
+        state = (await manager._report.read_packages("demo.gateway")).get("demo.gateway")
+        assert state is None
+        record = store.get("demo.gateway")
+        assert record is not None and record.active is False and record.status == "disabled"
     finally:
         await manager.close()
