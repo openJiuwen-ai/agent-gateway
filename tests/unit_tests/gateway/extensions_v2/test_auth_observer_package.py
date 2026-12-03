@@ -124,6 +124,7 @@ def _observer_lines(caplog) -> list[str]:
 # ── 加载与挂载 ────────────────────────────────────────────────────────────
 
 
+@pytest.mark.asyncio
 async def test_package_loads_from_disk_and_mounts_both_events(tmp_path):
     runtime, _ = await _runtime(tmp_path)
     try:
@@ -139,6 +140,7 @@ async def test_package_loads_from_disk_and_mounts_both_events(tmp_path):
 # ── 只观察：三个入口各记一行，且不漏值 ───────────────────────────────────────
 
 
+@pytest.mark.asyncio
 async def test_handshake_line_records_presence_only(tmp_path, caplog):
     runtime, _ = await _runtime(tmp_path)
     try:
@@ -161,6 +163,7 @@ async def test_handshake_line_records_presence_only(tmp_path, caplog):
         assert secret not in "\n".join(_observer_lines(caplog))
 
 
+@pytest.mark.asyncio
 async def test_ws_frame_line_records_presence_only(tmp_path, caplog):
     runtime, _ = await _runtime(tmp_path)
     try:
@@ -175,6 +178,7 @@ async def test_ws_frame_line_records_presence_only(tmp_path, caplog):
     )
 
 
+@pytest.mark.asyncio
 async def test_http_dispatch_line_records_presence_only(tmp_path, caplog):
     runtime, _ = await _runtime(tmp_path)
     try:
@@ -193,6 +197,7 @@ async def test_http_dispatch_line_records_presence_only(tmp_path, caplog):
     assert "alice" not in line
 
 
+@pytest.mark.asyncio
 async def test_log_lines_stay_readable_under_log_masking(tmp_path, caplog):
     """Gateway 的日志脱敏按键名打码；观察行记的是“有没有”，不能被它打成掩码。"""
     runtime, _ = await _runtime(tmp_path)
@@ -228,6 +233,7 @@ async def test_log_lines_stay_readable_under_log_masking(tmp_path, caplog):
         assert engine.sanitize(line) == line
 
 
+@pytest.mark.asyncio
 async def test_http_pre_route_is_passed_through_without_a_line(tmp_path, caplog):
     runtime, _ = await _runtime(tmp_path)
     try:
@@ -253,6 +259,7 @@ async def test_http_pre_route_is_passed_through_without_a_line(tmp_path, caplog)
 # ── 不接管：结果与不装包时相同 ────────────────────────────────────────────
 
 
+@pytest.mark.asyncio
 async def test_results_match_a_runtime_without_the_package(tmp_path):
     with_package, _ = await _runtime(tmp_path / "with")
     without, _ = await _runtime(tmp_path / "without", installed=False)
@@ -264,6 +271,7 @@ async def test_results_match_a_runtime_without_the_package(tmp_path):
         await without.shutdown()
 
 
+@pytest.mark.asyncio
 async def test_handshake_never_takes_over(tmp_path):
     runtime, _ = await _runtime(tmp_path)
     try:
@@ -277,6 +285,7 @@ async def test_handshake_never_takes_over(tmp_path):
         await runtime.shutdown()
 
 
+@pytest.mark.asyncio
 async def test_http_dispatch_never_claims_a_verified_identity(tmp_path):
     runtime, _ = await _runtime(tmp_path)
     outbound = FakeOutbound()
@@ -302,6 +311,7 @@ def _package(handler, event_type: str) -> LoadedPackage:
     )
 
 
+@pytest.mark.asyncio
 async def test_a_crashing_handler_keeps_the_no_opinion_result(tmp_path):
     runtime, _ = await _runtime(tmp_path)
     try:
@@ -319,6 +329,7 @@ async def test_a_crashing_handler_keeps_the_no_opinion_result(tmp_path):
         await runtime.shutdown()
 
 
+@pytest.mark.asyncio
 async def test_a_slow_handler_keeps_the_v1_only_result(tmp_path, monkeypatch):
     runtime, _ = await _runtime(tmp_path)
     try:
@@ -334,6 +345,7 @@ async def test_a_slow_handler_keeps_the_v1_only_result(tmp_path, monkeypatch):
         await runtime.shutdown()
 
 
+@pytest.mark.asyncio
 async def test_uninstalling_the_package_restores_the_uninstalled_behaviour(tmp_path):
     runtime, _ = await _runtime(tmp_path)
     without, _ = await _runtime(tmp_path / "without", installed=False)
