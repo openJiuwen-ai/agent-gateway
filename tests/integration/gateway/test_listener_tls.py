@@ -69,7 +69,7 @@ async def _web_listener(context: ssl.SSLContext | None) -> AsyncIterator[str]:
 
 
 async def _get(url: str, verify: ssl.SSLContext | bool) -> httpx.Response:
-    async with httpx.AsyncClient(verify=verify, timeout=5) as client:
+    async with httpx.AsyncClient(verify=verify, timeout=5, trust_env=False) as client:
         return await client.get(url)
 
 

@@ -341,7 +341,8 @@ def test_runtime_config_loading_does_not_call_removed_message_handler_api(
 @pytest.mark.parametrize('enterprise', [False, True])
 @pytest.mark.parametrize('extension_client', [False, True])
 async def test_service_assembly_preserves_selection_storage_order_and_single_instances(
-    monkeypatch: pytest.MonkeyPatch, enterprise: bool, extension_client: bool,
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+    enterprise: bool, extension_client: bool,
 ) -> None:
     from agent_gateway.application import services
     from agent_gateway.common import config, updater, external_providers
@@ -380,6 +381,8 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(agent_client, 'WebSocketAgentServerClient', Client)
     selected = SimpleNamespace(connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')), set_or_update_server_config=Mock())
     extension = SimpleNamespace(metadata=SimpleNamespace(id='external', name='external'), get_client=lambda: selected) if extension_client else None
+    if extension_client:
+        monkeypatch.setenv("AGENT_GATEWAY_AGENT_SERVER_TLS_CA_FILE", "/certs/ca")
     third = object()
     monkeypatch.setattr(third_agent, 'get_unsupported_third_agent', lambda: third)
     extensions = SimpleNamespace(get_agent_server_client_extension=lambda: extension, get_third_agent_extension=lambda: None)
@@ -424,6 +427,8 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(updater, 'UpdaterService', Mock(return_value=object()))
     retry = AsyncMock(side_effect=lambda *args, **kwargs: events.append('client.connected'))
     value = await services.assemble_services('ws://example/ws', log_stage=events.append, startup_t0=0.0, connect_with_retry=retry)
+    if extension_client:
+        assert "AGENT_GATEWAY_AGENT_SERVER_TLS_* is ignored" in caplog.text
     try:
         assert value.client is selected if extension_client else isinstance(value.client, Client)
         assert value.third_agent is third
