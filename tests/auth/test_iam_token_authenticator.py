@@ -198,7 +198,7 @@ class TestLogEvents:
         """对账拒绝的日志字段与归一前相同"""
         with caplog.at_level(logging.WARNING, logger=_LOGGER.name):
             await _authenticator(_Iam()).authenticate_http(
-                _request(path="/ws?token=t&user_id=bob", remote="10.0.0.8:1000")
+                _request(path="/ws?token=t&user_id=bob", remote="client.example:1000")
             )
         record = next(r for r in caplog.records if "auth.user_mismatch" in r.getMessage())
         message = record.getMessage()
@@ -207,5 +207,5 @@ class TestLogEvents:
         assert "declared=bob" in message
         assert "declared=bob" in message
         assert "channel=web" in message
-        assert "remote=10.0.0.8:1000" in message
+        assert "remote=client.example:1000" in message
         assert "error=USER_MISMATCH" in message

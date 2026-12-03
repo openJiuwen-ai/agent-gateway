@@ -16,7 +16,7 @@ from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 from tests.auth import unification_cases as cases
 from tests.unit_tests.extensions.test_agentos_router import FakeYuanRongClient, _router_client
 
-REMOTE = "10.0.0.8:1000"
+REMOTE = "client.example:1000"
 
 
 class _FakeIam:
