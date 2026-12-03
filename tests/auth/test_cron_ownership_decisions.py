@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""测试 M4 Web cron 归属检查的决策化（一期实现计划 §6.2）。
+"""测试 M4 Web cron 归属检查的决策化。
 
 六个处理函数的对外行为由 ``tests/unit_tests/gateway/test_app_web_handlers.py`` 回归；
 这里看 ``CronOwnershipChecker`` 的结论本身。
