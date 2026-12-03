@@ -10,6 +10,7 @@ import inspect
 import logging
 import os
 import socket
+import ssl
 import time
 import urllib.parse
 from contextlib import asynccontextmanager
@@ -170,11 +171,25 @@ def resolve_advertise_host(channel: Any) -> str:
     return "127.0.0.1"
 
 
-def build_web_url(*, host: str, port: int, user_id: str, token: str = "") -> str:
+def build_web_url(*, host: str, port: int, user_id: str, token: str = "", secure: bool = False) -> str:
     query: dict[str, str] = {"user_id": user_id}
     if token:
         query["token"] = token
-    return f"http://{host}:{port}/?{urllib.parse.urlencode(query)}"
+    scheme = "https" if secure else "http"
+    return f"{scheme}://{host}:{port}/?{urllib.parse.urlencode(query)}"
+
+
+def _listener_ssl_context(channel: Any) -> ssl.SSLContext | None:
+    """The WebChannel certificate also serves its web-proxy ports.
+
+    The proxy ports are browser-facing, so prefer their one-way context; fall
+    back to the 19000 context for callers that only configured one.
+    """
+    config = getattr(channel, "config", None)
+    context = getattr(config, "web_proxy_listener_ssl_context", None)
+    if not isinstance(context, ssl.SSLContext):
+        context = getattr(config, "ssl_context", None)
+    return context if isinstance(context, ssl.SSLContext) else None
 
 
 def _bind_listen_socket(host: str, port: int) -> socket.socket | None:
@@ -371,6 +386,7 @@ async def _start_listener(
     import uvicorn
 
     app = build_agent_port_app(channel, agent_type)
+    ssl_context = _listener_ssl_context(channel)
     config = uvicorn.Config(
         app,
         host=listen_host,
@@ -378,6 +394,9 @@ async def _start_listener(
         log_level="warning",
         access_log=False,
         timeout_graceful_shutdown=2,
+        ssl_context_factory=(
+            (lambda _config, _default_factory: ssl_context) if ssl_context is not None else None
+        ),
     )
     server = uvicorn.Server(config)
     task = asyncio.create_task(
@@ -1136,7 +1155,10 @@ async def handle_3rdagent_web(
             held = True
 
         host = resolve_advertise_host(channel)
-        url = build_web_url(host=host, port=bound_port, user_id=uid, token=token)
+        url = build_web_url(
+            host=host, port=bound_port, user_id=uid, token=token,
+            secure=_listener_ssl_context(channel) is not None,
+        )
         logger.info("[WebProxy] 3rdagent.web: agent=%s port=%s", agent_type, bound_port)
         await channel.send_response(
             ws,

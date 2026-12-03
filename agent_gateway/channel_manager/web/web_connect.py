@@ -392,6 +392,8 @@ class WebChannel(BaseWsChannel):
         self.web_runtime_release: Any = None
         self.web_proxy_session: Any = None
         self.web_proxy_http_session: Any = None
+        # Trust settings for the upstream the resolver points at (ADX ingress).
+        self.web_proxy_ssl_context: ssl.SSLContext | None = None
         self._web_proxy_session_lock = asyncio.Lock()
 
 
@@ -1164,7 +1166,7 @@ class WebChannel(BaseWsChannel):
             session = self.web_proxy_session
             if session is not None and not session.closed:
                 return session
-            session = new_web_proxy_client_session()
+            session = new_web_proxy_client_session(ssl_context=self.web_proxy_ssl_context)
             self.web_proxy_session = session
             return session
 
@@ -1182,7 +1184,9 @@ class WebChannel(BaseWsChannel):
             session = self.web_proxy_http_session
             if session is not None and not session.closed:
                 return session
-            session = new_web_proxy_client_session(force_close=True)
+            session = new_web_proxy_client_session(
+                force_close=True, ssl_context=self.web_proxy_ssl_context,
+            )
             self.web_proxy_http_session = session
             return session
 

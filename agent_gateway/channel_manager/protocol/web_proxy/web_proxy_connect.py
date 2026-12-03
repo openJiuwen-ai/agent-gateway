@@ -21,6 +21,7 @@ import hashlib
 import ipaddress
 import logging
 import os
+import ssl
 import time
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
@@ -33,6 +34,7 @@ import aiohttp
 from fastapi import Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
+from agent_gateway.common.security.link_tls import server_tls_enabled
 from agent_gateway.extensions.auth.common import (
     extract_token_from_path_and_headers,
     headers_to_dict,
@@ -521,17 +523,59 @@ async def _authenticate_web_proxy(
     return uid, token or None
 
 
-def new_web_proxy_client_session(*, force_close: bool = False) -> aiohttp.ClientSession:
+def _same_peer(target: urllib.parse.SplitResult, current: Any) -> bool:
+    """Compare effective peers, treating an omitted port as the scheme default."""
+    return target.hostname == current.host and (target.port or 443) == (current.port or 443)
+
+
+def _web_proxy_tls_trace() -> aiohttp.TraceConfig:
+    trace = aiohttp.TraceConfig()
+
+    async def require_tls(_session, _context, params) -> None:
+        if params.url.scheme not in {"https", "wss"}:
+            raise aiohttp.ClientConnectionError("web-proxy TLS requires an HTTPS or WSS URL")
+
+    async def check_redirect(_session, _context, params) -> None:
+        location = params.response.headers.get("Location") or params.response.headers.get("URI")
+        if not location:
+            return
+        try:
+            target = urllib.parse.urlsplit(urllib.parse.urljoin(str(params.url), location))
+            protected = target.scheme in {"https", "wss"}
+            same_peer = _same_peer(target, params.url)
+        except ValueError:
+            params.response.close()
+            raise aiohttp.ClientConnectionError("invalid web-proxy TLS redirect") from None
+        if not protected:
+            params.response.close()
+            raise aiohttp.ClientConnectionError("web-proxy TLS redirect to plaintext refused")
+        if not same_peer:
+            params.response.close()
+            raise aiohttp.ClientConnectionError("web-proxy TLS redirect to a different peer refused")
+
+    trace.on_request_start.append(require_tls)
+    trace.on_request_redirect.append(check_redirect)
+    return trace
+
+
+def new_web_proxy_client_session(
+    *, force_close: bool = False, ssl_context: ssl.SSLContext | None = None,
+) -> aiohttp.ClientSession:
     """Shared southbound session: no cookie storage, no auto-decompress.
 
     ``DummyCookieJar`` stops cross-user cookie replay; ``auto_decompress=False``
     keeps the upstream-encoded bytes so the proxy can pass ``Content-Encoding``
     through unchanged and the rebuilt headers match the bytes actually sent.
     """
-    connector = aiohttp.TCPConnector(force_close=True) if force_close else None
+    connector = None
+    if force_close or ssl_context is not None:
+        connector = aiohttp.TCPConnector(
+            force_close=force_close, ssl=ssl_context if ssl_context is not None else True,
+        )
     return aiohttp.ClientSession(
         cookie_jar=aiohttp.DummyCookieJar(),
         connector=connector,
+        trace_configs=[_web_proxy_tls_trace()] if ssl_context is not None else None,
         auto_decompress=False,
         timeout=aiohttp.ClientTimeout(
             total=None,
@@ -738,7 +782,8 @@ def _forward_ws_headers(
             host = str(os.environ.get("GATEWAY_HOST") or "").strip()
             port = str(os.environ.get("WEB_PORT") or "19000").strip()
             if host:
-                origin = f"http://{host}:{port}"
+                scheme = "https" if server_tls_enabled("web") else "http"
+                origin = f"{scheme}://{host}:{port}"
         if origin:
             forwarded["Origin"] = origin
     return forwarded
