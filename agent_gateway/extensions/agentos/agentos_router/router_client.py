@@ -136,7 +136,8 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
 from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.trace_context import current_trace_id
 from agent_gateway.telemetry import (
-    TraceOperation, bind_request_trace, current_request_trace, inject_request_headers,
+    TraceOperation, bind_request_trace, current_request_trace, current_trace_env,
+    inject_request_headers,
     start_gateway_trace, trace_operation, bind_cleanup_trace, current_cleanup_trace,
     get_cleanup_result, record_cleanup_result,
 )
@@ -3860,6 +3861,14 @@ class AgentOSRouterClient(AgentServerClient):
         generation = agent_info.agent_id
         physical_name = self._sandbox_physical_name(agent_info)
         namespace = self._backend.agent_namespace
+        # Freeze the create payload once per attempt: a replay of an unknown
+        # create must not change the spec (ADX rejects a changed digest) and
+        # the sandbox inherits the trace of the request that started it.
+        create_env_vars = {
+            **(env_vars or {}),
+            AGENT_GENERATION_ENV: generation,
+            **current_trace_env(),
+        }
 
         async def _create_sandbox_once() -> SandboxInfo:
             return await self._create_sandbox_for_agent(
@@ -3869,7 +3878,7 @@ class AgentOSRouterClient(AgentServerClient):
                 name=physical_name,
                 workspace=workspace,
                 runtime_spec=runtime_spec,
-                env_vars={**(env_vars or {}), AGENT_GENERATION_ENV: generation},
+                env_vars=create_env_vars,
                 trace_id=trace_id or None,
             )
 

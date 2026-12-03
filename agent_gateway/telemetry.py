@@ -1211,6 +1211,30 @@ def inject_request_headers(headers: dict[str, str]) -> dict[str, str]:
         return headers
 
 
+def current_trace_env() -> dict[str, str]:
+    """Return the current W3C trace context as environment variables.
+
+    Child processes (for example an AgentServer launched inside a sandbox)
+    read ``TRACEPARENT`` / ``TRACESTATE`` to continue the same trace.
+    """
+    operation = current_request_trace()
+    if operation is None or operation.finished:
+        return {}
+    try:
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+        carrier: dict[str, str] = {}
+        TraceContextTextMapPropagator().inject(carrier, context=operation.context)
+    except Exception:
+        logger.debug("Unable to expose gateway trace context", exc_info=True)
+        return {}
+    env = {}
+    if carrier.get("traceparent"):
+        env["TRACEPARENT"] = carrier["traceparent"]
+    if carrier.get("tracestate"):
+        env["TRACESTATE"] = carrier["tracestate"]
+    return env
+
+
 def inject_request_trace(envelope) -> None:
     """Inject the current W3C traceparent into a matching request envelope."""
     operation = current_request_trace()

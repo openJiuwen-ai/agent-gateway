@@ -15,6 +15,7 @@ from e2a.models import E2AEnvelope
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import ReqMethod
 
+from agent_gateway import telemetry
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import _proxy_http
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed,
@@ -576,6 +577,63 @@ async def test_new_agentserver_instance_carries_tool_sandbox_env() -> None:
     assert env_vars["TOOL_SANDBOX_IDLE_TIMEOUT"] == "45"
     assert env_vars["TOOL_SANDBOX_CPU"] == "4000"
     assert env_vars["TOOL_SANDBOX_MEMORY"] == "8192"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_create_carries_trace_context(recovery_router) -> None:
+    """A sandbox inherits the W3C trace context of the request that created it."""
+    router, frontend, _ = recovery_router()
+    telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
+    root = telemetry.start_request_trace("req-1", "chat.send", channel="web", connection_id="c")
+    assert root is not None
+    try:
+        with telemetry.bind_request_trace(root):
+            await _create_recovery_runtime(router)
+        env_vars = frontend.create_sandbox.await_args.kwargs["env_vars"]
+        parts = env_vars["TRACEPARENT"].split("-")
+        assert parts[0] == "00"
+        assert parts[1] == root.trace_id
+        assert len(parts[2]) == 16
+        assert env_vars[AGENT_GENERATION_ENV]
+        assert "TRACESTATE" not in env_vars
+    finally:
+        root.finish("success")
+        await telemetry.shutdown_gateway_telemetry()
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_create_replay_keeps_frozen_trace_context(recovery_router) -> None:
+    """A replay of an unknown create keeps the first attempt's trace environment."""
+    router, frontend, _ = recovery_router()
+    posts: list[dict[str, str]] = []
+
+    async def create(**kwargs):
+        posts.append(dict(kwargs["env_vars"]))
+        if len(posts) == 1:
+            raise AgentTimeoutError("response lost")
+        return SandboxInfo(deterministic_agent_instance_id("default", kwargs["name"]))
+
+    frontend.create_sandbox.side_effect = create
+    telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
+    first = telemetry.start_request_trace("first", "chat.send", channel="web", connection_id="c")
+    second = telemetry.start_request_trace("second", "chat.send", channel="web", connection_id="c")
+    assert first is not None and second is not None
+    try:
+        with telemetry.bind_request_trace(first), pytest.raises(AgentRebuildPending):
+            await _create_recovery_runtime(router)
+        with telemetry.bind_request_trace(second):
+            await _create_recovery_runtime(router)
+        assert len(posts) == 2
+        assert posts[1] == posts[0]
+        parts = posts[0]["TRACEPARENT"].split("-")
+        assert parts[0] == "00" and len(parts[1]) == 32 and len(parts[2]) == 16
+        assert int(parts[1], 16) == int(first.trace_id, 16)
+    finally:
+        first.finish("success")
+        second.finish("success")
+        await telemetry.shutdown_gateway_telemetry()
+        await router.shutdown()
 
 
 @pytest.mark.asyncio
