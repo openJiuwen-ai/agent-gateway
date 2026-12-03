@@ -140,6 +140,7 @@ async def assemble_services(
 
     from agent_gateway.common.cron_settings import load_cron_store_settings
     from agent_gateway.common.etcd.client import etcd_ssl_context
+    from agent_gateway.common.security.link_tls import ClientTLS
 
     # Validate before creating resources or starting optional watchers, which
     # otherwise isolate their errors and could keep invalid TLS settings alive.
@@ -210,6 +211,16 @@ async def assemble_services(
 
     # 从扩展注册表获取 AgentServerClient（WebSocket 或其他扩展实现）
     agent_server_ext = extension_registry.get_agent_server_client_extension()
+    agent_server_tls = ClientTLS.from_env("agent_server")
+    if agent_server_ext is None:
+        agent_server_ssl_context = agent_server_tls.ssl_context(agent_server_url)
+    else:
+        agent_server_ssl_context = None
+        if agent_server_tls.configured:
+            logger.warning(
+                "AGENT_GATEWAY_AGENT_SERVER_TLS_* is ignored: %s owns the AgentServer client",
+                type(agent_server_ext).__name__,
+            )
     full_cfg = get_config()
     _validate_agent_client_registration(full_cfg, agent_server_ext, required_type=required_client_type)
     configure_gateway_telemetry(
@@ -224,6 +235,7 @@ async def assemble_services(
         mode=agent_client_mode,
         websocket_factory=lambda: WebSocketAgentServerClient(
             ping_interval=20.0, ping_timeout=600.0,
+            ssl_context=agent_server_ssl_context,
         ),
     )
     if agent_server_ext is not None:

@@ -372,7 +372,8 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(setup, 'start_gateway_storage', start_storage)
 
     class Client:
-        def __init__(self, *, ping_interval=20.0, ping_timeout=600.0):
+        def __init__(self, *, ping_interval=20.0, ping_timeout=600.0, ssl_context=None):
+            assert ssl_context is None
             events.append('client.created')
             self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
             self.set_or_update_server_config = Mock()
