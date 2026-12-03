@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Callable
 import logging
 import os
+import ssl
 import time
 from typing import Any
 
@@ -851,6 +852,7 @@ class OptionalChannels:
             self._web_channel.web_proxy_auth_enabled = True
             self._web_channel.web_resolver = None
             self._web_channel.web_runtime_release = None
+            self._web_channel.web_proxy_ssl_context = None
             previous_watcher = getattr(self._web_channel, "web_registry_watcher", None)
             if previous_watcher is not None:
                 await previous_watcher.stop()
@@ -919,6 +921,10 @@ class OptionalChannels:
                         )
                         self._web_channel.web_runtime_release = (
                             web_release if callable(web_release) else None
+                        )
+                        upstream_ssl = getattr(self._agent_server_ext, "web_ssl_context", None)
+                        self._web_channel.web_proxy_ssl_context = (
+                            upstream_ssl if isinstance(upstream_ssl, ssl.SSLContext) else None
                         )
                         manager = WebPortManager(self._web_channel, wp_config)
                         self._web_channel.web_port_manager = manager

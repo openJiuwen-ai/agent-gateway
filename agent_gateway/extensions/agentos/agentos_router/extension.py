@@ -48,6 +48,11 @@ class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
     def get_third_agent(self) -> ThirdAgent:
         return self._third_agent
 
+    @property
+    def web_ssl_context(self) -> ssl.SSLContext | None:
+        """Trust settings for the web-proxy upstream, which is the ADX ingress."""
+        return self._router_client.ingress_ssl_context
+
     async def resolve_web_endpoint(
         self,
         user_id: str,
