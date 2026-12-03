@@ -45,6 +45,7 @@ def _request(job_id="j1", *, owner="alice", tenant=None, project_id=...):
 
 class TestDecisions:
 
+    @pytest.mark.asyncio
     async def test_owner_gets_the_job(self):
         """本人的任务：放行，payload 是任务记录"""
         job = {"job_id": "j1", "user_id": "alice"}
@@ -54,6 +55,7 @@ class TestDecisions:
         assert decision.payload is job
         assert owned_job_or_none(decision) is job
 
+    @pytest.mark.asyncio
     async def test_other_users_job_is_denied(self):
         """别人的任务：拒绝，对外与不存在相同"""
         controller = _Controller({"job_id": "j1", "user_id": "bob"})
@@ -62,6 +64,7 @@ class TestDecisions:
         assert decision.reason == "not_owned"
         assert owned_job_or_none(decision) is None
 
+    @pytest.mark.asyncio
     async def test_missing_job_is_denied(self):
         """控制器没找到任务：拒绝"""
         decision = await CronOwnershipChecker(_Controller(None)).evaluate(_request())
@@ -70,6 +73,7 @@ class TestDecisions:
         assert owned_job_or_none(decision) is None
 
     @pytest.mark.parametrize("owner", ["", "  "], ids=["empty", "blank"])
+    @pytest.mark.asyncio
     async def test_anonymous_connection_skips_the_owner_check(self, owner):
         """没登录时用户为空，不核对任务上的用户，与个人版旧数据一致"""
         job = {"job_id": "j1", "user_id": "bob"}
@@ -77,6 +81,7 @@ class TestDecisions:
         assert decision.outcome is Outcome.ALLOW
         assert decision.payload is job
 
+    @pytest.mark.asyncio
     async def test_object_job_records_are_supported(self):
         """任务记录是对象而不是字典时同样核对"""
         job = SimpleNamespace(job_id="j1", user_id="bob")
@@ -97,6 +102,7 @@ class TestControllerQuery:
         [(..., None), ("", ""), ("p1", "p1")],
         ids=["absent", "explicit_empty", "real"],
     )
+    @pytest.mark.asyncio
     async def test_project_filter_follows_presence(self, project_id, expected):
         """请求里写了 project_id（含空串）才按它核对；没写传 None"""
         controller = _Controller({"job_id": "j1", "user_id": "alice"})
@@ -111,6 +117,7 @@ class TestControllerQuery:
             },
         )]
 
+    @pytest.mark.asyncio
     async def test_tenant_ids_reach_the_controller(self):
         """用户、群、机器人三个身份原样传给控制器；缺的给空串"""
         controller = _Controller({"job_id": "j1", "user_id": "alice"})
@@ -121,6 +128,7 @@ class TestControllerQuery:
             "project_id": None, "user_id": "alice", "group_id": "", "bot_id": "b9",
         }
 
+    @pytest.mark.asyncio
     async def test_no_caching_between_checks(self):
         """每次检查都查一次控制器"""
         controller = _Controller({"job_id": "j1", "user_id": "alice"})
