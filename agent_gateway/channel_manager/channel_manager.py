@@ -577,24 +577,32 @@ class ChannelManager(ABC):
             )
             return False
 
+    def resolve_channel_key(self, channel: "BaseChannel") -> ChannelKey:
+        """按通道对象推导注册键（兼容入口；统一生命周期应显式传入 ChannelKey）。"""
+        return ChannelKey(channel.channel_id, self._resolve_app_id(channel))
+
     def register_channel(self, channel: "BaseChannel") -> None:
         """注册 Channel，并为其注册「收到消息时转发给 MessageHandler」的回调."""
-        cid = channel.channel_id
-        key = ChannelKey(cid, self._resolve_app_id(channel))
+        self.register_channel_by_key(self.resolve_channel_key(channel), channel)
+
+    def register_channel_by_key(self, key: ChannelKey, channel: "BaseChannel") -> None:
+        """按显式 ChannelKey 注册 Channel 并接线默认入站回调。"""
         self._channels[key] = channel
         channel.on_message(self._on_channel_message)
         self._try_wire_persistent_group_fanout(channel)
         self._try_set_event_reporter(channel)
         self._try_wire_file_persist_hook(channel)
-        logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", cid, len(self._channels))
+        logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", key.channel_id, len(self._channels))
 
     def register_channel_with_inbound(
         self,
         channel: "BaseChannel",
         on_message: Callable[["Message"], Any],
+        *,
+        key: ChannelKey | None = None,
     ) -> None:
         """登记 Channel 并使用自定义入站回调（不替换为默认 _on_channel_message）。"""
-        key = ChannelKey(channel.channel_id, self._resolve_app_id(channel))
+        key = key if key is not None else self.resolve_channel_key(channel)
         self._channels[key] = channel
         channel.on_message(on_message)
         self._try_wire_persistent_group_fanout(channel)
