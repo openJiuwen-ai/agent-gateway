@@ -48,6 +48,7 @@ class TestScenario:
 class TestHttp:
 
     @pytest.mark.parametrize("trust", ["1", "0"])
+    @pytest.mark.asyncio
     async def test_identity_follows_the_switch(self, monkeypatch, trust):
         """被信任时取 X-User-Id 与路由身份；不被信任时都没有，也不标来源"""
         _trust(monkeypatch, trust)
@@ -69,6 +70,7 @@ class TestHttp:
             assert identity.identity_source is None
             assert identity.extensions["trusted"] is False
 
+    @pytest.mark.asyncio
     async def test_trusted_without_header_keeps_an_empty_user(self, monkeypatch):
         """被信任但没带 X-User-Id：既有结果是空串，不是 None"""
         _trust(monkeypatch, "1")
@@ -80,6 +82,7 @@ class TestHttp:
         assert identity.scope == {"bot_id": "b1"}
 
     @pytest.mark.parametrize("enterprise", [True, False])
+    @pytest.mark.asyncio
     async def test_display_identity_needs_the_injected_edition(self, monkeypatch, enterprise):
         """展示身份只看注入的 is_enterprise，不看环境变量"""
         _trust(monkeypatch, "1")
@@ -90,6 +93,7 @@ class TestHttp:
         expected = {"agent_name": "An", "agent_id": "aid"} if enterprise else {}
         assert identity.extensions["agent_identity"] == expected
 
+    @pytest.mark.asyncio
     async def test_never_marks_a_declared_header_as_verified(self, monkeypatch):
         """这个认证器不做验证，来源不会是 verified"""
         _trust(monkeypatch, "1")
@@ -110,6 +114,7 @@ class TestHttp:
         _trust(monkeypatch, "0")
         assert dispatch_mod.resolve_http_routing_identity(headers, "client.example") == {}
 
+    @pytest.mark.asyncio
     async def test_gate_logs_allow_at_debug_for_this_entry(self, monkeypatch, caplog):
         """每个业务请求都经过的入口把放行决策记在 DEBUG"""
         _trust(monkeypatch, "1")
@@ -142,6 +147,7 @@ class TestHandshake:
         ],
         ids=["verified_wins", "verified_empty", "query_over_header", "header", "nothing"],
     )
+    @pytest.mark.asyncio
     async def test_connection_user_and_source(
         self, monkeypatch, verified, query, header, expected, source
     ):
@@ -163,6 +169,7 @@ class TestHandshake:
         else:
             assert identity.auth_method == ""
 
+    @pytest.mark.asyncio
     async def test_routing_identity_comes_from_the_query_regardless_of_trust(self, monkeypatch):
         """路由身份取 query 的 group/bot/gateway，不看信任开关"""
         _trust(monkeypatch, "0")
@@ -178,6 +185,7 @@ class TestHandshake:
     @pytest.mark.parametrize("trust, enterprise, expected", [
         ("1", True, True), ("0", True, False), ("1", False, False),
     ], ids=["enterprise_trusted", "enterprise_untrusted", "personal_trusted"])
+    @pytest.mark.asyncio
     async def test_display_identity_needs_enterprise_and_trust(
         self, monkeypatch, trust, enterprise, expected
     ):
@@ -192,6 +200,7 @@ class TestHandshake:
             {"agent_name": "An", "agent_id": "aid"} if expected else {}
         )
 
+    @pytest.mark.asyncio
     async def test_frame_reuses_the_connection_identity(self):
         decision = await _authenticator(False).authenticate_frame(
             GateRequest(entry=GateEntry.WS_FRAME, connection_user_id="alice")

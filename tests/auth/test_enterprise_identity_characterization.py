@@ -289,6 +289,7 @@ def test_ws_connection_user_id_follows_the_existing_order(verified, query, heade
     ],
     ids=["bare", "user", "user_and_scope", "scope_and_display"],
 )
+@pytest.mark.asyncio
 async def test_ws_connect_identity_and_routing(
     monkeypatch, trust_env, edition, remote_host, verified, query, expected_user
 ):
