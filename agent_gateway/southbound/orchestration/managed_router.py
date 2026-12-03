@@ -134,7 +134,7 @@ from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.southbound.control.managed import ManagedSandboxControl, SandboxCreateRequest
 from agent_gateway.southbound.data.managed_websocket import ManagedWebSocketPool
 from agent_gateway.telemetry import (
-    TraceOperation, bind_request_trace, current_request_trace,
+    TraceOperation, bind_request_trace, current_request_trace, current_trace_env,
     start_gateway_trace, trace_operation, bind_cleanup_trace, current_cleanup_trace,
     get_cleanup_result, record_cleanup_result,
 )
@@ -3948,6 +3948,14 @@ class ManagedRouter(SouthboundAgentClient):
         generation = agent_info.agent_id
         physical_name = self._sandbox_physical_name(agent_info)
         namespace = self._managed_control.agent_namespace
+        # Freeze the create payload once per attempt: a replay of an unknown
+        # create must not change the spec (ADX rejects a changed digest) and
+        # the sandbox inherits the trace of the request that started it.
+        create_env_vars = {
+            **(env_vars or {}),
+            AGENT_GENERATION_ENV: generation,
+            **current_trace_env(),
+        }
 
         async def _create_sandbox_once() -> SandboxInfo:
             request = SandboxCreateRequest(
@@ -3955,7 +3963,7 @@ class ManagedRouter(SouthboundAgentClient):
                 name=physical_name,
                 workspace=workspace,
                 runtime_spec=runtime_spec,
-                env_vars={**(env_vars or {}), AGENT_GENERATION_ENV: generation},
+                env_vars=create_env_vars,
                 builtin=agent_info.agent_type == BUILTIN_AGENT_TYPE,
                 web_port=web_port,
                 trace_id=trace_id or None,
