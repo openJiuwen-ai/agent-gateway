@@ -1,4 +1,5 @@
 from .audit_log_config import AuditLogConfigService
+from .cluster_identity import ClusterIdentityService
 from .cron_policy import CronPolicyService
 from .log_masking_rule import LogMaskingRuleService
 from .logging_config import LoggingConfigService
@@ -8,6 +9,7 @@ from .user_preference_default import UserPreferenceDefaultService
 
 __all__ = (
     "AuditLogConfigService",
+    "ClusterIdentityService",
     "CronPolicyService",
     "LogMaskingRuleService",
     "LoggingConfigService",
