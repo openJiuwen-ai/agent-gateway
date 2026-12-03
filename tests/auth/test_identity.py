@@ -119,3 +119,13 @@ class TestFromAuthResult:
         )
         assert identity.scope == {}
         assert identity.extensions == {}
+
+    def test_failed_result_is_rejected(self):
+        """失败结果不能装进契约，即使调用方把它标成已验证"""
+        result = AuthResult(success=False, user_id="", error="invalid token")
+        with pytest.raises(ValueError, match="successful AuthResult"):
+            IdentityContract.from_auth_result(
+                result,
+                auth_method=AuthMethod.TOKEN,
+                identity_source=IdentitySource.VERIFIED,
+            )

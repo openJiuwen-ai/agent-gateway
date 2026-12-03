@@ -69,7 +69,13 @@ class IdentityContract:
         identity_source: IdentitySource,
         scope: Mapping[str, str] | None = None,
     ) -> IdentityContract:
-        """把既有 ``AuthResult`` 的成功结果装进契约；``user_id`` 为空串时记为 None。"""
+        """把既有 ``AuthResult`` 的成功结果装进契约；``user_id`` 为空串时记为 None。
+
+        失败结果不能成为身份：``success=False`` 时抛 ``ValueError``，避免一个带着错误信息的
+        失败结果被调用方标成已验证的身份。
+        """
+        if not result.success:
+            raise ValueError("from_auth_result() requires a successful AuthResult")
         return cls(
             user_id=result.user_id or None,
             scope=dict(scope or {}),
