@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""测试 M4 Agent 准入的决策化：每个分支的结论、原因与沿用的异常（一期实现计划 §6.1）。
+"""测试 M4 Agent 准入的决策化：每个分支的结论、原因与沿用的异常。
 
 既有行为由 ``test_runtime_identity_admission.py``、``test_runtime_tenant_and_admission.py``
 通过 ``authorize_agent`` 回归；这里看 ``evaluate_agent_admission`` 的结论本身。
