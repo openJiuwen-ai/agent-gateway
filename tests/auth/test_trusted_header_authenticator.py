@@ -52,7 +52,7 @@ class TestHttp:
         """被信任时取 X-User-Id 与路由身份；不被信任时都没有，也不标来源"""
         _trust(monkeypatch, trust)
         decision = await _authenticator(False).authenticate_http(
-            GateRequest(entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="10.0.0.8")
+            GateRequest(entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="client.example")
         )
         identity = decision.identity
         assert decision.outcome is GateOutcome.ALLOW
@@ -73,7 +73,7 @@ class TestHttp:
         """被信任但没带 X-User-Id：既有结果是空串，不是 None"""
         _trust(monkeypatch, "1")
         identity = (await _authenticator(False).authenticate_http(GateRequest(
-            entry=GateEntry.HTTP_REQUEST, headers={"X-Bot-Id": "b1"}, remote="10.0.0.8"
+            entry=GateEntry.HTTP_REQUEST, headers={"X-Bot-Id": "b1"}, remote="client.example"
         ))).identity
         assert identity.user_id == ""
         assert identity.identity_source is None
@@ -85,7 +85,7 @@ class TestHttp:
         _trust(monkeypatch, "1")
         monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
         identity = (await _authenticator(enterprise).authenticate_http(GateRequest(
-            entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="10.0.0.8"
+            entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="client.example"
         ))).identity
         expected = {"agent_name": "An", "agent_id": "aid"} if enterprise else {}
         assert identity.extensions["agent_identity"] == expected
@@ -94,7 +94,7 @@ class TestHttp:
         """这个认证器不做验证，来源不会是 verified"""
         _trust(monkeypatch, "1")
         decision = await _authenticator(True).authenticate_http(GateRequest(
-            entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="10.0.0.8"
+            entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="client.example"
         ))
         assert decision.identity.identity_source is IdentitySource.UPSTREAM_DECLARED
 
@@ -105,17 +105,17 @@ class TestHttp:
 
         headers = Headers(raw=[(b"x-user-id", b"alice"), (b"x-bot-id", b"b1")])
         expected = {"user_id": "alice", "bot_id": "b1"}
-        assert dispatch_mod.resolve_http_routing_identity(headers, "10.0.0.8") == expected
-        assert trusted.routing_identity_from_headers(headers, "10.0.0.8") == expected
+        assert dispatch_mod.resolve_http_routing_identity(headers, "client.example") == expected
+        assert trusted.routing_identity_from_headers(headers, "client.example") == expected
         _trust(monkeypatch, "0")
-        assert dispatch_mod.resolve_http_routing_identity(headers, "10.0.0.8") == {}
+        assert dispatch_mod.resolve_http_routing_identity(headers, "client.example") == {}
 
     async def test_gate_logs_allow_at_debug_for_this_entry(self, monkeypatch, caplog):
         """每个业务请求都经过的入口把放行决策记在 DEBUG"""
         _trust(monkeypatch, "1")
         with caplog.at_level(logging.DEBUG, logger="agent_gateway.extensions.auth.gate"):
             await UnifiedGate(_authenticator(False), allow_level=logging.DEBUG).decide(
-                GateRequest(entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="10.0.0.8")
+                GateRequest(entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="client.example")
             )
         record = next(r for r in caplog.records if "[AuthGate] decision" in r.getMessage())
         assert record.levelno == logging.DEBUG
@@ -169,7 +169,7 @@ class TestHandshake:
         identity = (await _authenticator(False).authenticate_handshake(GateRequest(
             entry=GateEntry.WS_HANDSHAKE,
             query={"user_id": "alice", "group_id": "g1", "bot_id": "b1"},
-            remote=("10.0.0.8", 9),
+            remote=("client.example", 9),
         ))).identity
         assert identity.scope == {"user_id": "alice", "group_id": "g1", "bot_id": "b1"}
         assert identity.extensions["display_trusted"] is False
@@ -185,7 +185,7 @@ class TestHandshake:
         identity = (await _authenticator(enterprise).authenticate_handshake(GateRequest(
             entry=GateEntry.WS_HANDSHAKE,
             query={"agent_name": "An", "agent_identity_id": "aid"},
-            remote=("10.0.0.8", 9),
+            remote=("client.example", 9),
         ))).identity
         assert identity.extensions["display_trusted"] is expected
         assert identity.extensions["agent_identity"] == (

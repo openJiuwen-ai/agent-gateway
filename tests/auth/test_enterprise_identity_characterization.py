@@ -138,7 +138,7 @@ def _capture_dispatch(monkeypatch) -> dict[str, Any]:
     "trust_env", ["1", "0", None], ids=["trust_on", "trust_off", "trust_default"]
 )
 @pytest.mark.parametrize("edition", ["enterprise", "personal"])
-@pytest.mark.parametrize("client_host", ["10.0.0.8", "127.0.0.1"], ids=["remote", "loopback"])
+@pytest.mark.parametrize("client_host", ["client.example", "127.0.0.1"], ids=["remote", "loopback"])
 @pytest.mark.parametrize("headers_name", sorted(HTTP_HEADERS))
 def test_http_dispatch_identity_follows_the_trust_switch(
     monkeypatch, trust_env, edition, client_host, headers_name
@@ -201,7 +201,7 @@ def test_http_dispatch_verified_identity_from_the_extension_overrides(
     monkeypatch, trust_env, edition
 ):
     """V2 回传已验证身份时覆盖 X-User-Id 与路由身份里的 user_id；开关关着时不补 group/bot"""
-    client_host = "10.0.0.8"
+    client_host = "client.example"
     headers = HTTP_HEADERS["tenant_only"]
     _set_edition(monkeypatch, edition, trust_env)
     trusted = _expected_trust(trust_env, edition, client_host)
@@ -275,7 +275,7 @@ def test_ws_connection_user_id_follows_the_existing_order(verified, query, heade
     "trust_env", ["1", "0", None], ids=["trust_on", "trust_off", "trust_default"]
 )
 @pytest.mark.parametrize("edition", ["enterprise", "personal"])
-@pytest.mark.parametrize("remote_host", ["10.0.0.8", "127.0.0.1"], ids=["remote", "loopback"])
+@pytest.mark.parametrize("remote_host", ["client.example", "127.0.0.1"], ids=["remote", "loopback"])
 @pytest.mark.parametrize(
     "verified", [..., "", "alice"], ids=["unverified", "verified_empty", "verified"]
 )
