@@ -929,7 +929,11 @@ class GatewayPackageManager:
         service = self._report
         if service is None:
             return
-        states = await service.read_packages(package_id)
+        try:
+            states = await service.read_packages(package_id)
+        except Exception:  # noqa: BLE001 - a broken report must not break the sync
+            logger.warning("[GatewayExtensions] install report unavailable", exc_info=True)
+            return
         state = states.get(package_id)
         if state is None or state.active_version is None or state.process_id != service.process_id:
             return

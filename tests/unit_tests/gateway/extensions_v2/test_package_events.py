@@ -250,6 +250,9 @@ async def test_sync_reloads_a_pending_claimed_standalone(tmp_path: Path) -> None
     manager.install_dir = install_dir
     manager.active.append(SimpleNamespace(package_id="demo.gw", version="1.0.0"))
     _standalone(store, "demo.gw", status="pending")
+    root = install_dir / "demo.gw" / "1.0.0"
+    root.mkdir(parents=True)
+    (root / "manifest.json").write_text("{}", encoding="utf-8")
 
     await containers.sync_members(manager, store, _trigger(manager, store))
 
