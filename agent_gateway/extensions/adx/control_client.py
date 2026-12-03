@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import math
+import ssl
 import uuid
 from collections import OrderedDict
 from functools import lru_cache
@@ -70,7 +71,8 @@ class AdxEnvironmentNotFoundError(AdxControlError, AgentNotFoundError):
 
 
 class AdxControlClient:
-    def __init__(self, config: AdxRouterConfig, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(self, config: AdxRouterConfig, *, transport: httpx.AsyncBaseTransport | None = None,
+                 ssl_context: ssl.SSLContext | None = None) -> None:
         self.config = config
         self.agent_namespace = config.router.agent_namespace
         self.ingress_url = config.ingress_url
@@ -79,6 +81,7 @@ class AdxControlClient:
         self.agent_idle_timeout_seconds = config.router.sandbox_idle_timeout_seconds
         self.http = httpx.AsyncClient(
             timeout=config.connect_timeout_seconds, follow_redirects=False, transport=transport,
+            verify=ssl_context if ssl_context is not None else True,
         )
         self._creates: dict[str, tuple[str, str]] = {}
         self._deletes: dict[str, str] = {}

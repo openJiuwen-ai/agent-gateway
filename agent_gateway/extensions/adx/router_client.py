@@ -7,6 +7,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import aclosing
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,8 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.agentos_runtime import is_agentos_runtime
+from agent_gateway.common.security.link_tls import ClientTLS
+from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
 from agent_gateway.extensions.adx.ssh_relay import AdxSshRelay
 from agent_gateway.channel_manager.base import ChannelType
@@ -112,11 +115,20 @@ class AdxRouterClient(AdxFileMixin, SouthboundAgentClient):
                  registry_client: RegistryClient | None = None,
                  auth_client: AgentOSAuthenticator | None = None) -> None:
         self._config = config
-        self._control = control_client or AdxControlClient(config)
+        # Control, data, SSH and web-proxy traffic all go to the ingress URL.
+        self.ingress_ssl_context = ClientTLS.from_env("adx").ssl_context(config.ingress_url)
         settings = config.router
+        if ws_client_factory is None and self.ingress_ssl_context is not None:
+            ws_client_factory = partial(WebSocketAgentServerClient, ssl_context=self.ingress_ssl_context)
+        if registry_client is None:
+            endpoints = [settings.registry.endpoint] if settings.registry.endpoint else []
+            registry_client = RegistryClient(
+                settings.registry, ssl_context=ClientTLS.from_env("registry").ssl_context(*endpoints),
+            )
+        self._control = control_client or AdxControlClient(config, ssl_context=self.ingress_ssl_context)
         self._router = _AdxManagedRouter(
             AdxControl(self._control, config),
-            registry_client or RegistryClient(settings.registry),
+            registry_client,
             AgentManager(
                 creating_timeout_seconds=settings.creating_timeout_seconds, key_fields=settings.agent_key_fields,
             ),
@@ -129,7 +141,8 @@ class AdxRouterClient(AdxFileMixin, SouthboundAgentClient):
             disconnect_cleanup_timeout_seconds=settings.disconnect_cleanup_timeout_seconds,
             connect_warmup_enabled=settings.connect_warmup_enabled,
             probe_settings=settings.probes, auth_client=auth_client,
-            ssh_relay=AdxSshRelay(config), ssh_channel_endpoint=settings.ssh_channel,
+            ssh_relay=AdxSshRelay(config, ssl_context=self.ingress_ssl_context),
+            ssh_channel_endpoint=settings.ssh_channel,
             ws_client_factory=ws_client_factory,
             strict_ws_headers=True,
         )
