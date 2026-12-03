@@ -15,6 +15,8 @@ import pytest
 from agent_gateway.extensions.agentos.agentos_router.iam_token_authenticator import (
     IamTokenAuthenticator,
 )
+import agent_gateway.extensions.agentos.agentos_router.iam_token_authenticator as iam_module
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 from agent_gateway.extensions.auth.gate import GateEntry, GateOutcome, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentitySource
@@ -222,3 +224,12 @@ class TestLogEvents:
         assert "channel=web" in message
         assert "remote=client.example:1000" in message
         assert "error=USER_MISMATCH" in message
+
+
+class TestDeclaredIdentityChannels:
+
+    def test_channel_values_are_the_names_callers_pass(self):
+        """声明身份对账只对 Web 和 TUI 生效；它依据的渠道取值必须就是调用方传入的渠道名"""
+        assert ChannelType.WEB.value == "web"
+        assert ChannelType.CLI.value == "tui"
+        assert iam_module._DECLARED_IDENTITY_CHANNELS == frozenset({"web", "tui"})
