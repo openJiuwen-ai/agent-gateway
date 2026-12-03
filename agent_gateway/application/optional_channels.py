@@ -341,9 +341,53 @@ class OptionalChannels:
                 cleanup(rt)
         rt.state = LifecycleState.STOPPED
 
-    async def _stop_family_runtimes(self, family: str) -> None:
+    async def _stop_family_runtimes(self, family: str, *, stop_channels: bool = True) -> None:
+        """停止并移除一族运行记录；专属引擎已停止实例时只移除记录。"""
         for key in self._family_runtime_keys(family):
-            await self._stop_runtime(key)
+            if stop_channels:
+                await self._stop_runtime(key)
+            else:
+                self._runtimes.pop(key, None)
+
+    def _sync_engine_runtimes(self, family: str, channels, section: Any) -> None:
+        """把保留专属引擎的族（dingtalk/welink）实例纳入统一运行记录。
+
+        启停仍由引擎负责；这里按引擎当前注册实例重建运行记录，并接入统一完成回调，
+        使同步之后任务再失败也能更新为 FAILED。desired 记录族级已应用配置。
+        """
+        for key in self._family_runtime_keys(family):
+            del self._runtimes[key]
+        desired = section if isinstance(section, dict) else {}
+        for channel in channels:
+            key = self._channel_manager.resolve_channel_key(channel)
+            task = getattr(channel, "start_task", None)
+            state = LifecycleState.RUNNING
+            last_error = None
+            if task is not None and task.done():
+                if task.cancelled():
+                    state = LifecycleState.STOPPED
+                elif task.exception() is not None:
+                    state = LifecycleState.FAILED
+                    last_error = str(task.exception())
+                elif not getattr(channel, "_running", False):
+                    # 已静默返回且未进入运行态：重同步不得写成假 RUNNING。
+                    state = LifecycleState.FAILED
+                    last_error = _START_NOT_RUNNING
+            rt = ChannelRuntime(
+                key=key, descriptor=describe(channel.channel_id), desired=desired,
+                channel=channel, start_task=task, state=state, last_error=last_error,
+            )
+            self._runtimes[key] = rt
+            # 每个任务只挂一次回调；welink 复用未变 binding 的 task，反复同步不得累积回调。
+            if task is not None and not task.done() and not getattr(task, "_engine_state_wired", False):
+                task.add_done_callback(lambda t, k=key: self._on_engine_task_done(k, t))
+                task._engine_state_wired = True
+
+    def _on_engine_task_done(self, key: ChannelKey, task: asyncio.Task) -> None:
+        # 按 key 查当前运行记录，避免更新已被替换的旧记录；任务不再是当前实例时忽略。
+        rt = self._runtimes.get(key)
+        if rt is not None and rt.start_task is task:
+            self._on_start_done(rt, task)
 
     # ---- 单实例 IM 族的期望描述与惰性构造 ----
 
@@ -932,6 +976,7 @@ class OptionalChannels:
                 self._channel_manager._welink_runtime = runtime
             try:
                 await runtime.apply(conf.get("welink") or {})
+                self._sync_engine_runtimes("welink", getattr(runtime, "channels", {}).values(), conf.get("welink") or {})
             except Exception:
                 self._channel_manager.mark_channel_restart_pending("welink")
                 raise
@@ -940,6 +985,7 @@ class OptionalChannels:
             # Restarts are serialized and always read the latest DingTalk settings.
             for app_id in await self._dingtalk_channels.restart():
                 logger.info("[App] DingTalkChannel registered: app_id=%s", app_id)
+            self._sync_engine_runtimes("dingtalk", self._channel_manager.get_channels_by_id("dingtalk"), conf.get("dingtalk"))
 
         for family in ("telegram", "discord", "slack", "whatsapp", "wecom", "wechat"):
             if family in changed_channels:
@@ -1263,6 +1309,9 @@ class OptionalChannels:
                 if task is not None:
                     await self._await_channel_task_stopped(task, _cid)
                 await ch.stop()
+        # 专属引擎已自行停止实例，这里只移除对应运行记录。
+        for family in ("dingtalk", "welink"):
+            await self._stop_family_runtimes(family, stop_channels=False)
         for family in ("telegram", "discord", "slack", "whatsapp", "wecom", "wechat"):
             await self._stop_family_runtimes(family)
         await self._stop_family_runtimes("ssh")

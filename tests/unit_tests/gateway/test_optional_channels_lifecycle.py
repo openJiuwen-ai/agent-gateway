@@ -912,6 +912,151 @@ async def test_multi_app_channels_keep_registration_and_cleanup(monkeypatch, pla
         await _close(owner)
 
 
+async def test_dingtalk_instances_appear_in_unified_runtime_records(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            # 与真实通道一致：默认应用 app_id 固定为 default，非默认才用 client_id。
+            self.app_id = 'default' if config.is_default else config.client_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'c1', 'client_secret': 's'},
+        ]})
+        await instances[0].started.wait()
+        # 单应用无 persistent_agent_id → is_default → 运行键为 default。
+        rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
+        assert rt.channel is instances[0]
+        assert rt.state is LifecycleState.RUNNING
+        assert rt.desired.get('apps')
+        await _close(owner)
+        assert not owner._runtimes
+    finally:
+        await _close(owner)
+
+
+async def test_engine_runtime_records_track_later_task_failure(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.app_id = 'default' if config.is_default else config.client_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+
+        async def start(self):
+            self.started.set()
+            raise RuntimeError('dingtalk boom')
+
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'c1', 'client_secret': 's'},
+        ]})
+        rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
+        # 同步之后任务再失败，运行记录须更新为 FAILED 并记录 last_error。
+        await _wait_done(rt.start_task)
+        assert rt.state is LifecycleState.FAILED
+        assert 'dingtalk boom' in rt.last_error
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_sdk_start_failure_marks_runtime_failed(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+
+    class FailingStreamClient:
+        websocket = None
+
+        async def start(self):
+            raise RuntimeError('sdk boom')
+
+    # 使用真实 DingTalkChannel，只把 SDK 客户端替换为抛错替身。
+    monkeypatch.setattr(
+        module.DingTalkChannel, '_initialize_stream_client',
+        lambda self: setattr(self, '_client', FailingStreamClient()),
+    )
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'c1', 'client_secret': 's'},
+        ]})
+        rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
+        await _wait_done(rt.start_task)
+        # start() 捕获并上抛 SDK 异常后，运行记录须为 FAILED 且保留诊断信息。
+        assert rt.state is LifecycleState.FAILED
+        assert 'sdk boom' in (rt.last_error or '')
+    finally:
+        await _close(owner)
+
+
+async def test_engine_runtime_sync_marks_finished_task_without_running_as_failed():
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    owner, _manager = _owner()
+    channel = SimpleNamespace(channel_id='welink', app_id='cred', _running=False)
+    channel.start_task = asyncio.create_task(asyncio.sleep(0))
+    try:
+        await channel.start_task
+        owner._sync_engine_runtimes('welink', [channel], {})
+        rt = owner._runtimes[ChannelKey('welink', 'cred')]
+        # 已静默返回且未进入运行态，重同步不得写成假 RUNNING。
+        assert rt.state is LifecycleState.FAILED
+        assert rt.last_error
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_missing_sdk_marks_runtime_failed(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    monkeypatch.setattr(module, 'DINGTALK_AVAILABLE', False)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'c1', 'client_secret': 's'},
+        ]})
+        rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
+        await _wait_done(rt.start_task)
+        # 前置校验失败须记录 FAILED 与具体原因，而不是空 last_error 的 STOPPED。
+        assert rt.state is LifecycleState.FAILED
+        assert 'SDK' in (rt.last_error or '')
+    finally:
+        await _close(owner)
+
+
 async def test_multi_app_change_and_removal_keep_unrelated_instance(monkeypatch):
     from agent_gateway.routing.keys import ChannelKey
 
