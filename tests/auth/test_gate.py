@@ -2,6 +2,8 @@
 
 """测试 U2 门禁接口 gate.py"""
 
+from __future__ import annotations
+
 import logging
 
 import pytest
