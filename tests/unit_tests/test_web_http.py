@@ -8,6 +8,7 @@ import asyncio
 import importlib.util
 import inspect
 import json
+import logging
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -19,6 +20,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import agent_gateway
+
+from tests._support.contract_snapshot import assert_contract_baseline
 
 ROOT = Path(agent_gateway.__file__).resolve().parent
 OUTBOUND_PATH = ROOT / "channel_manager" / "web" / "outbound.py"
@@ -718,6 +721,7 @@ def test_openapi_lists_core_routes(app_with_mock):
     app, _dispatch = app_with_mock
     client = TestClient(app, follow_redirects=False)
     spec = client.get("/openapi.json").json()
+    assert_contract_baseline("http_openapi", spec)
     assert "/api/v1/health" in spec["paths"]
     assert "/api/v1/chat/completions" in spec["paths"]
     assert "/api/v1/chat/send" not in spec["paths"]
@@ -780,9 +784,12 @@ def test_sessions_list_create_delete(app_with_mock):
     dispatch.side_effect = _disp
     client = TestClient(app)
 
-    r = client.get("/api/v1/sessions")
+    r = client.get("/api/v1/sessions", headers={"X-Request-Id": "session-list"})
     assert r.status_code == 200
     assert r.json()["data"]["total"] == 1
+    assert_contract_baseline(
+        "http_session_list", {"status": r.status_code, "body": r.json()}
+    )
 
     r = client.post("/api/v1/sessions", json={"session_id": "s_x"})
     assert r.status_code == 201
@@ -885,6 +892,7 @@ def test_chat_completions_sse(app_with_mock):
         text = "".join(resp.iter_text())
     assert "event: chat.delta" in text
     assert "event: chat.final" in text
+    assert_contract_baseline("http_chat_sse", text)
     dispatch.assert_called()
     assert dispatch.await_args.kwargs["method"] == "chat.send"
 
@@ -1079,7 +1087,10 @@ def test_interrupt_result_session_validation(caplog, mismatched_session, final_r
             assert result["ok"] is False
             assert result["code"] == "TIMEOUT"
 
-    asyncio.run(run())
+    # outbound 在本文件里是以 jw_outbound_under_test 加载的，不在 agent_gateway.* 树下；
+    # CI/xdist 下若根 logger 级别偏高，caplog 可能收不到 WARNING，这里显式打开。
+    with caplog.at_level(logging.WARNING, logger=outbound_mod.logger.name):
+        asyncio.run(run())
     warnings = [record for record in caplog.records if "mismatched session" in record.getMessage()]
     assert len(warnings) == int(mismatched_session)
     if mismatched_session:

@@ -481,7 +481,9 @@ async def test_config_request_retains_adx_warmup_failure(monkeypatch):
         release_waiter.set()
         response = await pending
         assert not response.ok
-        assert 'AGENT_CREATE_FAILED' in response.payload['error']
+        assert 'AGENT_CREATE_FAILED[PLATFORM_REJECTED]' in response.payload['error']
+        assert 'attempts=1' in response.payload['error']
+        assert 'retryable=false' in response.payload['error']
         assert detail in response.payload['error']
         assert 'create-test' in response.payload['error']
     finally:

@@ -22,10 +22,8 @@ dependencies = [
     # Web / HTTP / WebSocket 服务面
     "fastapi>=0.115,<1.0",
     "ag-ui-protocol==1.0.0",
-    "starlette>=0.49.1,<2",
+    "starlette>=1.10.0,<2",
     "uvicorn[standard]>=0.52.1,<1.0",  # 0.50.0-0.52.0 websockets-sansio sends duplicate Content-Length in WS denial responses
-    # 北向握手头校验（transport/acceptor_http.py 顶层 import），此前仅靠 uvicorn 的传递依赖带入
-    "h11>=0.16,<1.0",
     "websocket-client>=1.8,<2",
     "websockets>=12.0,<16",
     "httpx[http2,socks]>=0.27,<1.0",
@@ -44,17 +42,19 @@ dependencies = [
     "loguru>=0.7.3,<0.8",
     # 本地持久化 / 进程 / 调度
     "aiosqlite>=0.22.1,<0.23",
+    # Keep wheel metadata installable with openjiuwen's filelock<4 declaration.
+    # The uv override below selects the security-fixed version used by Gateway.
     "filelock>=3.25.0,<4",
     "portalocker>=3.2.0,<4",
     "croniter>=3.0.0,<7",
     "psutil>=7.2.2,<8",
     # 企业版 OBS 对象存储（common/obs_files.py 顶层 import）
     "minio>=7.2,<8",
-    # openjiuwen observability 运行时依赖（下限与 openjiuwen 0.1.21 声明对齐）
-    "opentelemetry-api>=1.45.1",
-    "opentelemetry-sdk>=1.45.1",
-    "opentelemetry-exporter-otlp-proto-grpc>=1.45.1",
-    "opentelemetry-exporter-otlp-proto-http>=1.45.1",
+    # OpenTelemetry 1.45.2 fixes CVE-2026-126360 and aligns with openjiuwen.
+    "opentelemetry-api>=1.45.2,<1.46",
+    "opentelemetry-sdk>=1.45.2,<1.46",
+    "opentelemetry-exporter-otlp-proto-grpc>=1.45.2,<1.46",
+    "opentelemetry-exporter-otlp-proto-http>=1.45.2,<1.46",
     # IM / 渠道适配
     "lark-oapi>=1.5.3,<2",
     "dingtalk-stream>=0.24.3,<0.25",
@@ -72,7 +72,7 @@ enterprise = [
 # A2A 协议端（代码内 try/except ImportError 降级）
 a2a = ["a2a-sdk[http-server]==1.0.0"]
 # SSH 协议端（代码内 try/except ImportError 降级）
-ssh = ["asyncssh>=2.24.0"]
+ssh = ["asyncssh>=2.24.1,<2.25"]
 test = [
     "openjiuwen-runtime-foundation==0.1.2b1",
     "pytest>=8.3.5",
@@ -80,7 +80,7 @@ test = [
     "pytest-mock>=3.14.0",
     "pytest-cov>=7.0.0",
     "a2a-sdk[http-server]==1.0.0",
-    "asyncssh>=2.24.0",
+    "asyncssh>=2.24.1,<2.25",
 ]
 
 [dependency-groups]
@@ -98,7 +98,13 @@ agent-gateway-acp = "agent_gateway.channel_manager.protocol.acp.acp_connect:main
 [tool.uv.sources]
 # 开发自动化改这里的 rev 即可覆盖协议包 commit，优先级高于 dependencies 中的 URL。
 openjiuwen-e2a = { git = "https://gitcode.com/openJiuwen/agent-protocol.git", rev = "15146004031aa4b8328b944491d6c3b8473bcfea", subdirectory = "openjiuwen-e2a" }
-openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "7960a5a10a883f0025f6fcc9640b4c9cc918bccc" }
+openjiuwen = { git = "https://gitcode.com/openJiuwen/agent-core.git", rev = "286f9a32692cf4807a623c961db207e2b2a2eb6a" }
+
+[tool.uv]
+# openjiuwen 0.1.21 still declares filelock<4. Gateway applies a tested
+# compatibility shim at startup; pin the exact version used by CI and releases.
+override-dependencies = ["filelock==4.2.1"]
+constraint-dependencies = ["pillow>=13.0.0,<14"]
 
 [tool.setuptools]
 py-modules = []

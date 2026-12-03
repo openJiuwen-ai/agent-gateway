@@ -53,6 +53,11 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
 from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
+from agent_gateway.southbound.orchestration.agent_manager import (
+    AgentCreateFailed,
+    AgentFailure,
+    AgentSandboxCleanupExhausted,
+)
 
 
 def _free_port() -> int:
@@ -630,6 +635,68 @@ async def _proxied_upstream(handler, *, resolver=None, with_releaser: bool = Fal
     finally:
         await _close_proxy_session(channel)
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_http_proxy_maps_creation_failure_to_specific_response() -> None:
+    async def resolver(user_id, agent_type, protocol, upstream_port):
+        del user_id, agent_type, protocol, upstream_port
+        raise AgentCreateFailed(
+            "agent creation failed [PLATFORM_REJECTED]: quota exceeded",
+            failure=AgentFailure(
+                code="PLATFORM_REJECTED",
+                message="quota exceeded",
+                retryable=False,
+            ),
+        )
+
+    async def handler(request):
+        return web.Response(text="unexpected")
+
+    async with _proxied_upstream(handler, resolver=resolver) as ctx:
+        response = await ctx.client.get("/?user_id=u1")
+        assert response.status_code == 502
+        assert "agent creation failed [PLATFORM_REJECTED]" in response.text
+        assert "quota exceeded" in response.text
+
+
+@pytest.mark.asyncio
+async def test_http_proxy_maps_retryable_failure_to_503() -> None:
+    async def resolver(user_id, agent_type, protocol, upstream_port):
+        del user_id, agent_type, protocol, upstream_port
+        raise AgentCreateFailed(
+            "agent creation failed [REGISTRY_UNAVAILABLE]",
+            failure=AgentFailure(
+                code="REGISTRY_UNAVAILABLE",
+                message="registry unavailable",
+                retryable=True,
+            ),
+        )
+
+    async def handler(request):
+        return web.Response(text="unexpected")
+
+    async with _proxied_upstream(handler, resolver=resolver) as ctx:
+        response = await ctx.client.get("/?user_id=u1")
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "5"
+        assert "REGISTRY_UNAVAILABLE" in response.text
+
+
+@pytest.mark.asyncio
+async def test_http_proxy_maps_cleanup_exhausted_to_503_60() -> None:
+    async def resolver(user_id, agent_type, protocol, upstream_port):
+        del user_id, agent_type, protocol, upstream_port
+        raise AgentSandboxCleanupExhausted("AGENT_CLEANUP_EXHAUSTED")
+
+    async def handler(request):
+        return web.Response(text="unexpected")
+
+    async with _proxied_upstream(handler, resolver=resolver) as ctx:
+        response = await ctx.client.get("/?user_id=u1")
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "60"
+        assert "cleanup exhausted" in response.text
 
 
 @pytest.mark.asyncio

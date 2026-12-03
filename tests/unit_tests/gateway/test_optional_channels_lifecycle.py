@@ -431,12 +431,83 @@ async def test_other_single_channels_keep_one_task_and_disable(monkeypatch, plat
         await _close(owner)
 
 
+async def test_force_restart_pending_rebuilds_unchanged_config(monkeypatch):
+    instances = _telegram(monkeypatch)
+    owner, manager = _owner()
+    try:
+        conf = {'enabled': True, 'bot_token': 'test-token'}
+        await manager.set_conf('telegram', conf)
+        await instances[0].started.wait()
+        # 配置内容不变，但标记强制重启（模拟微信解绑：凭据在内存/文件，YAML 不变）。
+        manager.mark_channel_restart_pending('telegram')
+        await manager.set_conf('telegram', dict(conf))
+        assert len(instances) == 2
+        instances[0].stop.assert_awaited_once()
+        await instances[1].started.wait()
+    finally:
+        await _close(owner)
+
+
+async def test_unified_runtime_state_transitions(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.telegram.telegram_connect')
+
+    class Channel:
+        channel_id = 'telegram'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+
+        async def start(self):
+            self.started.set()
+            token = self.config.bot_token
+            if token == 'exit':
+                return
+            if token == 'fail':
+                raise RuntimeError('boom')
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'TelegramChannel', Channel)
+    owner, manager = _owner()
+    key = ChannelKey('telegram', 'default')
+    try:
+        # 正常运行 → RUNNING。
+        await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'run'})
+        rt = owner._runtimes[key]
+        await rt.channel.started.wait()
+        assert rt.state is LifecycleState.RUNNING
+        # start() 正常退出 → STOPPED。
+        await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'exit'})
+        rt = owner._runtimes[key]
+        await _wait_done(rt.start_task)
+        assert rt.state is LifecycleState.STOPPED
+        # start() 异常退出 → FAILED 且记录 last_error。
+        await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'fail'})
+        rt = owner._runtimes[key]
+        await _wait_done(rt.start_task)
+        assert rt.state is LifecycleState.FAILED
+        assert 'boom' in rt.last_error
+    finally:
+        await _close(owner)
+
+
 async def _wait_done(task):
     async def wait():
         while not task.done():
             await asyncio.sleep(0.01)
 
     await asyncio.wait_for(wait(), timeout=5.0)
+
+
+def _runtime_task(owner, platform):
+    from agent_gateway.routing.keys import ChannelKey
+
+    return owner._runtimes[ChannelKey(platform, 'default')].start_task
 
 
 @pytest.mark.parametrize('platform,class_name,config', [
@@ -468,7 +539,7 @@ async def test_shutdown_survives_a_channel_whose_start_failed(monkeypatch, platf
     owner, manager = _owner()
     try:
         await manager.set_conf(platform, config)
-        await _wait_done(getattr(owner, f'_{platform}_task'))
+        await _wait_done(_runtime_task(owner, platform))
         await owner.stop_channels()
         assert stopped == [platform]
     finally:
@@ -588,7 +659,7 @@ async def test_shutdown_stops_later_channels_after_an_earlier_start_failed(monke
     try:
         await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'test-token'})
         await manager.set_conf('discord', {'enabled': True, 'bot_token': 'test-token'})
-        await _wait_done(owner._telegram_task)
+        await _wait_done(_runtime_task(owner, 'telegram'))
         await owner.stop_channels()
         assert stopped == ['telegram', 'discord']
     finally:
@@ -968,7 +1039,7 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
     while 'protocol.ready' not in events:
         await asyncio.sleep(0.01)
     await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'test-token'})
-    await _wait_done(owners[0]._telegram_task)
+    await _wait_done(_runtime_task(owners[0], 'telegram'))
     shutdown.set()
     await asyncio.wait_for(run_task, timeout=10)
 

@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from tests._support.contract_snapshot import assert_contract_baseline
+
 
 def test_chat_send_stream_relays_terminal_event(gateway_ws, stub_agent_server) -> None:
     before = len(stub_agent_server.requests)
@@ -26,3 +28,4 @@ def test_chat_send_stream_relays_terminal_event(gateway_ws, stub_agent_server) -
     )
     assert envelope["method"] == "chat.send"
     assert envelope["is_stream"] is True
+    assert_contract_baseline("ws_chat_stream", {"frames": frames, "e2a": envelope})

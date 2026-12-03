@@ -766,6 +766,12 @@ _PROJECT_QUERY = ("filter", "work_mode", "include_hidden", "limit", "cron_id")
 # 会话归档/恢复/归档列表（企业版 HTTP 默认传输；WebSocket 仍走 register_method）
 _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/actions/selection", "session.selection.set",
+        "sessions", "持久化会话模型选择（body.model_selection）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+    ),
+    WebHttpMappedRoute(
         "POST", "/sessions/actions/archive", "session.archive",
         "sessions", "归档会话（body.session_ids）",
         accept_body=True,

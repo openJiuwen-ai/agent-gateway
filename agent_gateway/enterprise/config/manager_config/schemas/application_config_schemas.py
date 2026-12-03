@@ -18,6 +18,16 @@ class LoggingConfigUpsertRequest(BaseModel):
     full: str | None = Field(default=None, max_length=16)
 
 
+class ClusterIdentityUpsertRequest(BaseModel):
+    """对齐 cluster_identity：一库一行，字段来自管理面 instance_info。"""
+
+    cluster_id: str = Field(..., min_length=1, max_length=64)
+    cluster_name: str = Field(default="", max_length=128)
+    namespace: str = Field(default="default", max_length=64)
+    # 未传则不改库内 data；显式 null 清空。
+    data: dict[str, Any] | None = Field(default=None)
+
+
 class CronPolicyUpsertRequest(BaseModel):
     """对齐 cron_policy：界面同时运行中的定时任务上限。0 表示不能再从界面启用。"""
 
@@ -30,20 +40,6 @@ class UserPreferenceDefaultUpsertRequest(BaseModel):
     preferred_language: Literal["zh", "en"] = Field(...)
     # 未传=不覆盖库内 extras；显式 null=清空；对象=覆盖（exclude_unset 区分）。
     extras: dict[str, Any] | None = Field(default=None)
-
-
-class AdvancedConfigUpsertRequest(BaseModel):
-    """对齐 advanced_config：按 agent_template_id 绑定的高级开关。"""
-
-    model_config = ConfigDict(extra="ignore")
-
-    agent_template_id: str = Field(..., min_length=1, max_length=100)
-    progressive_tool_enabled: bool = True
-    progressive_tool_optimize: bool = False
-    a4p_enabled: bool = False
-    auto_memory_enabled: bool = False
-    enable_kv_cache_affinity: bool = False
-    data: dict[str, Any] | None = None
 
 
 class TaskMemoryUpsertRequest(BaseModel):

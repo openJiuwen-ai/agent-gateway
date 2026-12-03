@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from e2a.message import ReqMethod
+from openjiuwen.core.events import PackageInstallOutcome
 
 from agent_gateway.extensions_v2.management.install_state import (
     ExtensionInstallRecord,
@@ -86,6 +87,17 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
                     user_id=user_id,
                 )
                 return
+            if method == ReqMethod.EXTENSIONS_V2_CATALOG:
+                await _forward_catalog_with_local_state(
+                    channel=channel,
+                    resolve_client=resolve_client,
+                    ws=ws,
+                    req_id=req_id,
+                    params=params,
+                    session_id=session_id,
+                    user_id=user_id,
+                )
+                return
             # The AgentServer owns package management for both domains.
             await proxy_unary_request(
                 channel=channel,
@@ -100,7 +112,9 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
                 timeout_seconds=_request_timeout(),
                 drop_params=("session_id",),
                 preserve_error_payload=True,
-                on_done=_sync_after_management if method in _SYNC_METHODS else None,
+                on_done=(
+                    _management_on_done(method, params) if method in _SYNC_METHODS else None
+                ),
                 transform_payload=_refresh_management_payload if method in _SYNC_METHODS else None,
             )
 
@@ -147,6 +161,131 @@ async def _sync_after_management(ok: bool, payload: dict[str, Any]) -> None:
 
     del ok, payload
     await _sync_gateway_members()
+
+
+def _management_on_done(
+    method: ReqMethod,
+    params: Mapping[str, Any],
+) -> Callable[[bool, dict[str, Any]], Awaitable[None]]:
+    """Reconcile first, then record the transitions this request really caused.
+
+    The AgentServer answers Gateway-domain disable and uninstall without calling
+    this host's manager, so only the request layer knows a user action took
+    effect. Capture the state before forwarding: sync still engineers every
+    other change (startup convergence, version switches, bundle members), and
+    those must not turn into disable or uninstall records.
+    """
+
+    package_id = params.get("package_id")
+    if not isinstance(package_id, str) or not package_id:
+        return _sync_after_management
+    if method == ReqMethod.EXTENSIONS_V2_SET_ENABLED and params.get("enable") is False:
+        action: str | None = "disable"
+    elif method == ReqMethod.EXTENSIONS_V2_UNINSTALL:
+        action = "uninstall"
+    else:
+        return _sync_after_management
+    before = _gateway_package_state(package_id)
+
+    async def followup(ok: bool, payload: dict[str, Any]) -> None:
+        await _sync_after_management(ok, payload)
+        if not ok:
+            return
+        after = _gateway_package_state(package_id)
+        changed = _left_running(before, after) if action == "disable" else _copy_removed(before, after)
+        if changed:
+            await _record_recovery_change(action, package_id)
+
+    return followup
+
+
+_PackageState = tuple[str | None, str | None, frozenset[str]]
+
+
+def _gateway_package_state(package_id: str) -> _PackageState:
+    """Return the loaded version, the standard-copy version and installed versions.
+
+    The middle element is the version this host loaded from the standard
+    ``install_dir/<package_id>/<version>`` directory. Only that copy is
+    uninstalled through the manager, which records the change itself; every
+    other removed copy is deleted file-only.
+    """
+
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    if runtime is None or not runtime.config.enabled:
+        return None, None, frozenset()
+    loaded: str | None = None
+    managed: str | None = None
+    try:
+        standard_root = Path(runtime.config.install_dir) / package_id
+        for record in runtime.packages.active_records():
+            if record.package_id != package_id:
+                continue
+            version = str(record.version)
+            if loaded is None:
+                loaded = version
+            root = getattr(record, "root", None)
+            if root is not None and Path(root).resolve() == (standard_root / version).resolve():
+                managed = version
+    except Exception:  # noqa: BLE001 - an unreadable snapshot records nothing
+        logger.warning("[GatewayExtensions] could not read the loaded %s state", package_id, exc_info=True)
+    versions: set[str] = set()
+    try:
+        for entry in (Path(runtime.config.install_dir) / package_id).iterdir():
+            if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
+                versions.add(entry.name)
+    except OSError:
+        logger.warning("[GatewayExtensions] could not read the installed %s versions", package_id, exc_info=True)
+    return loaded, managed, frozenset(versions)
+
+
+def _left_running(before: _PackageState, after: _PackageState) -> bool:
+    """Whether a disable request stopped a package that was running before it."""
+
+    return before[0] is not None and after[0] is None
+
+
+def _copy_removed(before: _PackageState, after: _PackageState) -> bool:
+    """Whether an uninstall request deleted a copy the manager did not record.
+
+    ``manager.uninstall`` records the copy it unloads, but only when that copy
+    is the one loaded from the standard directory. A stopped version, another
+    version of a multi-version install, a bundle member and a copy shadowed by
+    another loaded root are all removed file-only, so this layer must record
+    them. Recording the standard copy again would duplicate the manager record.
+    """
+
+    removed = before[2] - after[2]
+    if not removed:
+        return False
+    managed = {before[1]} if before[1] in removed else set()
+    return bool(removed - managed)
+
+
+async def _record_recovery_change(action: str, package_id: str) -> None:
+    """Append one recovery record without failing the management response."""
+
+    from agent_gateway.common.system_plugin_recovery import SystemPluginRecovery
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    if runtime is None or not runtime.config.enabled:
+        return
+    data_dir = getattr(runtime.config, "recovery_data_dir", None)
+    try:
+        recovery = SystemPluginRecovery(
+            Path(runtime.config.install_dir),
+            Path(data_dir) if data_dir else None,
+        )
+        await asyncio.to_thread(recovery.record, action, (package_id,))
+    except Exception:  # noqa: BLE001 - recovery history must not break management
+        logger.warning(
+            "[GatewayExtensions] could not record recovery history for %s",
+            package_id,
+            exc_info=True,
+        )
 
 
 async def _forward_query_with_local_state(
@@ -248,6 +387,252 @@ def _merge_remote_query(
         return {**payload, "state": _merge_query_states(local_state, remote, records)}
 
     return merge
+
+
+async def _forward_catalog_with_local_state(
+    *,
+    channel: Any,
+    resolve_client: Callable[[], Any],
+    ws: Any,
+    req_id: str,
+    params: dict[str, Any],
+    session_id: str | None,
+    user_id: str | None,
+) -> None:
+    """Answer one catalog with this host's installed Gateway packages merged in.
+
+    The AgentServer builds the "mine" catalog from its own runtime report and the
+    shared install records. A Gateway package that only exists in the install
+    directory, such as one copied in while the services restart, never reaches
+    that report, so it would stay invisible although this host accepted it. The
+    Gateway therefore projects its own snapshot into the same card shape.
+
+    The personal scope (``mine``) appends this host's cards; the marketplace
+    scope and requests without an explicit scope keep the AgentServer answer
+    unchanged, matching the AgentServer's own default.
+    """
+
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    manager = None
+    install_dir: Path | None = None
+    if runtime is not None and runtime.config.enabled and params.get("scope") == "mine":
+        try:
+            manager = runtime.packages
+        except Exception:  # noqa: BLE001 - the AgentServer response stays authoritative
+            logger.warning("[GatewayExtensions] local package manager unavailable", exc_info=True)
+        raw_install_dir = getattr(runtime.config, "install_dir", None)
+        if raw_install_dir:
+            install_dir = Path(raw_install_dir)
+    snapshot = (
+        await asyncio.to_thread(_read_local_catalog_snapshot, manager, install_dir)
+        if manager is not None
+        else None
+    )
+
+    await proxy_unary_request(
+        channel=channel,
+        agent_client=resolve_client(),
+        ws=ws,
+        req_id=req_id,
+        params=params,
+        session_id=session_id,
+        user_id=user_id,
+        req_method=ReqMethod.EXTENSIONS_V2_CATALOG,
+        label=ReqMethod.EXTENSIONS_V2_CATALOG.value,
+        timeout_seconds=_request_timeout(),
+        drop_params=("session_id",),
+        preserve_error_payload=True,
+        transform_payload=_merge_remote_catalog(snapshot) if snapshot is not None else None,
+    )
+
+
+_CatalogSnapshot = tuple[
+    dict[str, Any],
+    dict[str, ExtensionInstallRecord],
+    dict[str, dict[str, str]],
+    set[Path],
+]
+
+
+def _read_local_catalog_snapshot(
+    manager: Any,
+    install_dir: Path | None,
+) -> _CatalogSnapshot:
+    """Read this host's snapshot, install records, display names and member roots off the loop."""
+
+    from agent_gateway.extensions_v2.manifest import read_manifest_document
+
+    try:
+        state = manager.query(None)
+    except Exception:  # noqa: BLE001 - a local snapshot must not fail the catalog
+        logger.warning("[GatewayExtensions] local package query failed", exc_info=True)
+        return {}, {}, {}, set()
+    records: dict[str, ExtensionInstallRecord] = {}
+    member_roots: set[Path] = set()
+    if install_dir is not None:
+        try:
+            store = ExtensionInstallState.for_install_dir(install_dir)
+            records = {record.package_id: record for record in store.packages()}
+            # Bundle members are projected inside their container by the
+            # AgentServer; never append them as standalone cards here.
+            member_roots = {
+                Path(member.root).expanduser().resolve()
+                for bundle in store.bundles()
+                for member in bundle.member_records
+                if member.root
+            }
+        except Exception:  # noqa: BLE001 - records only refine the reported status
+            logger.warning("[GatewayExtensions] install records unavailable", exc_info=True)
+    displays: dict[str, dict[str, str]] = {}
+    for item in _mapping_rows(state.get("installed_packages")):
+        package_id = str(item.get("package_id") or "")
+        install_path = item.get("install_path")
+        if not package_id or not install_path:
+            continue
+        try:
+            document = read_manifest_document(Path(str(install_path)))
+        except Exception:  # noqa: BLE001 - the package id remains a usable label
+            logger.warning("[GatewayExtensions] manifest unreadable for %s", package_id, exc_info=True)
+            continue
+        display = document.get("display")
+        name = display.get("name") if isinstance(display, Mapping) else None
+        displays[package_id] = _localized_text(name, package_id)
+    return state, records, displays, member_roots
+
+
+def _localized_text(value: Any, fallback: str) -> dict[str, str]:
+    """Render one manifest display field as the bilingual text cards expect."""
+
+    if isinstance(value, str) and value.strip():
+        return {"zh": value.strip(), "en": value.strip()}
+    if isinstance(value, Mapping):
+        zh = str(value.get("zh") or "").strip()
+        en = str(value.get("en") or "").strip()
+        return {"zh": zh or en or fallback, "en": en or zh or fallback}
+    return {"zh": fallback, "en": fallback}
+
+
+def _merge_remote_catalog(
+    snapshot: _CatalogSnapshot,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Build the successful-response projection that appends this host's cards."""
+
+    local_state, records, displays, member_roots = snapshot
+
+    def merge(payload: dict[str, Any]) -> dict[str, Any]:
+        packages = payload.get("packages")
+        if packages is None:
+            packages = []
+        if not isinstance(packages, list):
+            return payload
+        existing = {
+            str(item.get("id") or item.get("packageId") or "")
+            for item in packages
+            if isinstance(item, Mapping)
+        }
+        added = [
+            card
+            for card in _gateway_catalog_cards(local_state, records, displays, member_roots)
+            if card["id"] not in existing
+        ]
+        if not added:
+            return payload
+        return {**payload, "packages": [*packages, *added]}
+
+    return merge
+
+
+def _gateway_catalog_cards(
+    state: Mapping[str, Any],
+    records: Mapping[str, ExtensionInstallRecord],
+    displays: Mapping[str, Mapping[str, str]],
+    member_roots: set[Path] | None = None,
+) -> list[dict[str, Any]]:
+    """Project installed Gateway packages into the AgentServer card shape."""
+
+    active = {
+        str(item.get("package_id")): item
+        for item in _mapping_rows(state.get("active"))
+        if item.get("package_id")
+    }
+    installed: dict[str, list[dict[str, Any]]] = {}
+    for item in _mapping_rows(state.get("installed_packages")):
+        package_id = str(item.get("package_id") or "")
+        if package_id:
+            installed.setdefault(package_id, []).append(item)
+    cards: list[dict[str, Any]] = []
+    for package_id in dict.fromkeys([*active, *installed]):
+        resolved = _catalog_row(package_id, active, installed, member_roots)
+        if resolved is None:
+            continue
+        row, active_now = resolved
+        record = records.get(package_id)
+        version = str(row.get("version") or (record.version if record is not None else ""))
+        if active_now:
+            enabled = True
+        elif record is not None:
+            enabled = bool(record.enabled) and record.status != "failed" and not record.error
+        else:
+            enabled = False
+        name = displays.get(package_id) or _localized_text(None, package_id)
+        cards.append({
+            "id": package_id,
+            "packageId": package_id,
+            "assetId": "",
+            "version": version,
+            "installedVersion": version,
+            "versions": [version] if version else [],
+            "displayName": dict(name),
+            "displayDescription": {"zh": "", "en": ""},
+            "tags": [],
+            "avatar": None,
+            "source": "local",
+            "origin": "user",
+            "kind": "plugin",
+            "membersCount": 1,
+            "overallStatus": "enabled" if enabled else "disabled",
+            "installed": True,
+            "active": active_now,
+            "enabled": enabled,
+        })
+    return cards
+
+
+def _catalog_row(
+    package_id: str,
+    active: Mapping[str, dict[str, Any]],
+    installed: Mapping[str, list[dict[str, Any]]],
+    member_roots: set[Path] | None,
+) -> tuple[dict[str, Any], bool] | None:
+    """Return the first row outside bundle members, plus whether that row is active.
+
+    A member copy and a standalone copy may share one package id; only when
+    every reported root is a member does the id stay out of the local cards.
+    """
+
+    row = active.get(package_id)
+    if row is not None and not _is_bundle_member_root(row, member_roots):
+        return row, True
+    for candidate in installed.get(package_id, []):
+        if not _is_bundle_member_root(candidate, member_roots):
+            return candidate, False
+    return None
+
+
+def _is_bundle_member_root(row: Mapping[str, Any], member_roots: set[Path] | None) -> bool:
+    """Return whether a reported root is a bundle member projected inside its container."""
+
+    if not member_roots:
+        return False
+    value = row.get("root") or row.get("install_path")
+    if not value:
+        return False
+    try:
+        return Path(str(value)).expanduser().resolve() in member_roots
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def _read_local_query_state(
@@ -456,6 +841,93 @@ def _unique_rows(
     return list(merged.values())
 
 
+async def _sync_after_rejection(ok: bool, payload: dict[str, Any]) -> None:
+    if not ok:
+        await _sync_after_management(ok, payload)
+
+
+def _standalone_enable_reply(
+    params: Mapping[str, Any],
+) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None:
+    """Pin the same standalone copy the AgentServer selects before it changes the claim."""
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    package_id = params.get("package_id")
+    if runtime is None or not runtime.config.enabled or not isinstance(package_id, str) or params.get("version"):
+        return None
+    store = ExtensionInstallState.for_install_dir(runtime.config.install_dir)
+    if store.get_bundle(package_id) is not None:
+        return None
+    target = store.get(package_id)
+    if target is None or target.domain != DOMAIN_GATEWAY:
+        return None
+    deadline = asyncio.get_running_loop().time() + float(runtime.config.dependency_timeout)
+
+    async def complete(payload: dict[str, Any]) -> dict[str, Any]:
+        # A standalone enable always has one report. Preserve upstream errors.
+        reports = payload.get("reports")
+        if isinstance(reports, list) and len(reports) == 1:
+            report = reports[0]
+            if isinstance(report, dict) and report.get("package_id") == package_id and report.get("status") == "SUCCESS":
+                error = await _standalone_enable_error(runtime, store, target, deadline)
+                if error is not None:
+                    return {**payload, "reports": [{**report, "status": "FAILED", "error": error}]}
+                return payload
+        await _sync_after_management(True, payload)
+        return payload
+
+    return complete
+
+
+async def _standalone_enable_error(
+    runtime: Any, store: ExtensionInstallState, target: ExtensionInstallRecord, deadline: float,
+) -> dict[str, str] | None:
+    """Wait for this copy's result; a timeout must not cancel shared runtime work."""
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    if get_gateway_runtime() is not runtime:
+        return {"code": "SERVICE_UNAVAILABLE", "message": "Gateway extension runtime stopped"}
+    sync = runtime.request_member_sync()
+    loop = asyncio.get_running_loop()
+    while True:
+        record = await asyncio.to_thread(store.get, target.package_id, target.version)
+        if sync.cancelled() or get_gateway_runtime() is not runtime:
+            return {"code": "SERVICE_UNAVAILABLE", "message": "Gateway extension runtime stopped"}
+        outcome = next((
+            item for item in (sync.result() if sync.done() else ())
+            if isinstance(item, PackageInstallOutcome) and not item.container_id
+            and (item.package_id, item.version) == (target.package_id, target.version)
+        ), None)
+        if record is not None and record.status == "failed":
+            cause = record.error or (outcome.error if outcome is not None else "")
+            return {"code": "EXTENSION_LOAD_FAILED", "message": cause or "package did not load"}
+        if record is None or not record.active or not record.enabled or record.status not in {"pending", "active"}:
+            return {"code": "EXTENSION_LOAD_FAILED", "message": "Package is no longer selected for enablement"}
+        if outcome is not None:
+            if outcome.status == "failed":
+                return {"code": "EXTENSION_LOAD_FAILED", "message": outcome.error or "package did not load"}
+            if outcome.status == "success" and outcome.active and outcome.enabled:
+                return None
+        if record.status == "active":
+            # The AgentServer can publish the claim before the Gateway has loaded it.
+            active = runtime.active_record(target.package_id)
+            root = Path(record.install_path) if record.install_path else runtime.config.install_dir / target.package_id / target.version
+            if active is not None and active.version == target.version and Path(active.root).resolve() == root.resolve():
+                return None
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return {
+                "code": "EXTENSION_ENABLE_TIMEOUT",
+                "message": f"Timed out waiting for {target.package_id}@{target.version} to finish enabling",
+            }
+        delay = min(remaining, _SYNC_POLL_SECONDS)
+        if sync.done():
+            await asyncio.sleep(delay)
+        else:
+            await asyncio.wait({sync}, timeout=delay)
+
+
 async def _forward_with_member_sync(
     *,
     channel: Any,
@@ -473,25 +945,30 @@ async def _forward_with_member_sync(
     results, so one container succeeds only when every member loaded.
     """
 
-    task = asyncio.create_task(
-        proxy_unary_request(
-            channel=channel,
-            agent_client=resolve_client(),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=method,
-            label=method.value,
-            timeout_seconds=_request_timeout(),
-            drop_params=("session_id",),
-            preserve_error_payload=True,
-            on_done=_sync_after_management,
-            transform_payload=_refresh_management_payload,
-            metadata={"extensions_v2_require_all_members": True},
-        )
+    enable_reply = (
+        _standalone_enable_reply(params) if method == ReqMethod.EXTENSIONS_V2_SET_ENABLED else None
     )
+    forwarded = proxy_unary_request(
+        channel=channel,
+        agent_client=resolve_client(),
+        ws=ws,
+        req_id=req_id,
+        params=params,
+        session_id=session_id,
+        user_id=user_id,
+        req_method=method,
+        label=method.value,
+        timeout_seconds=_request_timeout(),
+        drop_params=("session_id",),
+        preserve_error_payload=True,
+        on_done=_sync_after_rejection if enable_reply else _sync_after_management,
+        transform_payload=enable_reply or _refresh_management_payload,
+        metadata={"extensions_v2_require_all_members": True},
+    )
+    if enable_reply is not None:
+        await forwarded
+        return
+    task = asyncio.create_task(forwarded)
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=_SYNC_POLL_SECONDS)

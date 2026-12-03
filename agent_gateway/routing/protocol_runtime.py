@@ -41,6 +41,7 @@ from agent_gateway.routing.agent_request_timeout import (
 )
 from agent_gateway.common.request_identity import apply_routing_metadata, normalize_routing_identity
 from agent_gateway.routing.session_sharing import RoutingTarget
+from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 
 if TYPE_CHECKING:
     from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpGatewayBridge
@@ -62,9 +63,13 @@ _REQUEST_REFERENCE_FIELDS = ("request_id", "turn_request_id", "source_request_id
 # that reply win. The fallback applies when the timeout policy sets no limit.
 _TUI_SWITCH_DEADLINE_MARGIN_SECONDS = 10.0
 _TUI_SWITCH_DEADLINE_FALLBACK_SECONDS = 55.0
-# Answered unary TUI requests whose correlation is kept per socket, so follow-up
-# requests and late events can still reference recent ones.
+# Answered TUI requests whose correlation is kept per socket, so follow-up
+# requests and late events can still reference recent ones. Unary requests settle
+# at their reply, streamed ones at their terminal event.
 _TUI_ANSWERED_ORIGINS_KEPT = 256
+# Events that end a streamed turn. Until one arrives the correlation must stay so
+# the turn's output keeps routing; afterwards it moves to the answered window.
+_TUI_STREAM_END_EVENTS = TERMINAL_ERROR_EVENT_TYPES | frozenset({"chat.final", "team.completed"})
 # A TUI socket that drops mid-turn normally reconnects within seconds. Its Sessions
 # and in-flight request correlations are held this long for the same user's next
 # socket. Shorter than MessageHandler's 60 s disconnect cancel, so a re-attach that
@@ -109,14 +114,14 @@ class RouteConfig:
     ws_channel: Any = None
 
 
-def _acp_route_decision(route: RouteConfig, method: str) -> str | None:
-    """ACP 通道的转发判定。
+def _forward_route_decision(route: RouteConfig, method: str) -> str | None:
+    """ACP/TUI 通道的转发判定。
 
-    ACP 的方法集合归 AgentServer，网关只回答两个问题：这个方法是不是网关
+    这两个通道的方法集合归 AgentServer，网关只回答两个问题：这个方法是不是网关
     自己要处理的、要不要拦截；其余方法一律当作不透明字符串传给上游。
     未登记的方法按 ``AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS`` 决定是否透传。
     """
-    if route.channel_id != "acp":
+    if route.channel_id not in {"acp", "tui"}:
         return None
     return route_req_method(
         method,
@@ -771,23 +776,39 @@ class ProtocolRuntime(BaseWebChannel):
         return outgoing
 
     def _note_tui_request_answered(self, upstream_id: str, origin: _TuiRequestOrigin) -> None:
-        """Bound the correlations kept for a socket's answered unary requests.
+        """Bound the correlations kept for a socket's settled requests.
 
         Without this every forwarded request stays in ``_tui_request_origins`` and
         ``_request_to_client`` until disconnect, and the TUI's periodic requests
-        make both grow for as long as the window is open. Stream origins are kept:
-        the gateway cannot see where a stream ends, and there is one per turn.
+        make both grow for as long as the window is open. A stream settles at its
+        terminal event instead of a reply, and lands in the same window.
         """
-        if origin.is_stream:
+        ws = origin.ws
+        if ws is None:
             return
-        answered = getattr(origin.ws, "_tui_answered_requests", None)
+        answered = getattr(ws, "_tui_answered_requests", None)
         if answered is None:
-            answered = origin.ws._tui_answered_requests = deque()
-        answered.append(upstream_id)
+            answered = ws._tui_answered_requests = deque()
+        if upstream_id not in answered:
+            answered.append(upstream_id)
         while len(answered) > _TUI_ANSWERED_ORIGINS_KEPT:
             evicted = self._tui_request_origins.pop(answered.popleft(), None)
             if evicted is not None:
                 self._request_to_client.pop(evicted.request_key, None)
+
+    @staticmethod
+    def _tui_stream_end_event(msg: Any) -> bool:
+        """Whether an outbound frame is the last one of a streamed turn."""
+        if getattr(msg, "type", None) != "event":
+            return False
+        event_type = getattr(msg, "event_type", None)
+        name = getattr(event_type, "value", event_type)
+        if not isinstance(name, str) or not name:
+            payload = getattr(msg, "payload", None)
+            if isinstance(payload, dict):
+                raw = payload.get("event_type")
+                name = getattr(raw, "value", raw)
+        return isinstance(name, str) and name in _TUI_STREAM_END_EVENTS
 
     def _tui_request_outbound(self, msg: Any) -> tuple[Any, Any] | None:
         origin = self._tui_request_origin(msg)
@@ -799,6 +820,9 @@ class ProtocolRuntime(BaseWebChannel):
                 return None, None
             outgoing = self._tui_client_message(msg, origin)
             if is_reply:
+                if not origin.is_stream:
+                    self._note_tui_request_answered(msg.id, origin)
+            elif origin.is_stream and self._tui_stream_end_event(msg):
                 self._note_tui_request_answered(msg.id, origin)
             return origin.ws, outgoing
         if str(msg.id or "").startswith(_TUI_REQUEST_PREFIX):
@@ -1405,17 +1429,19 @@ class ProtocolRuntime(BaseWebChannel):
             )
             return
 
-        acp_decision = _acp_route_decision(route, method)
-        if acp_decision == ROUTE_DENIED:
+        forward_decision = _forward_route_decision(route, method)
+        if forward_decision == ROUTE_DENIED:
             await self.send_response(
                 ws, req_id, ok=False,
                 error=f"method not allowed: {method}", code="METHOD_NOT_ALLOWED",
             )
             return
-        # ACP 的所有方法都要过企业版禁写，已登记转发与未登记透传一视同仁；
-        # 判定复用 Web 入口，避免 ACP 绕过管理面。非 ACP 通道为 None。
-        if acp_decision is not None:
-            from agent_gateway.channel_manager.web.invoke import is_enterprise_write_forbidden
+        # ACP/TUI 的所有方法都要过版本禁写，已登记转发与未登记透传一视同仁；
+        # 判定复用 Web 入口，避免本地通道绕过管理面。
+        if forward_decision is not None:
+            from agent_gateway.channel_manager.web.invoke import (
+                is_enterprise_write_forbidden,
+            )
 
             if is_enterprise_write_forbidden(method):
                 await self.send_response(
@@ -1437,8 +1463,8 @@ class ProtocolRuntime(BaseWebChannel):
         )
 
         # 1. forward 优先：方法在 forward_methods 中则转发到 MessageHandler。
-        # ACP 的未登记方法也走这里，按不透明字符串透传（除非显式关闭）。
-        forward_unknown = acp_decision == ROUTE_FORWARD_UNKNOWN
+        # ACP/TUI 的未登记方法也走这里，按不透明字符串透传（除非显式关闭）。
+        forward_unknown = forward_decision == ROUTE_FORWARD_UNKNOWN
         if method in route.forward_methods or forward_unknown:
             if forward_unknown:
                 # 方法枚举归 AgentServer；网关不认识时保持原字符串。
@@ -1636,10 +1662,9 @@ class ProtocolRuntime(BaseWebChannel):
                         self._release_pending_tui_switch(pending_switch)
                     raise
 
-            # ACP route may receive legacy ``type=req`` frames from some clients.
-            # They should be forwarded upstream without falling through to the
-            # generic "unknown method" error path.
-            if route.channel_id == "acp":
+            # Forwarded unknown methods must not fall through to the generic
+            # "unknown method" error after the upstream callback accepted them.
+            if route.channel_id == "acp" or forward_unknown:
                 return
 
             # 如果在 forward_no_local_handler_methods 中，不需要本地 ack

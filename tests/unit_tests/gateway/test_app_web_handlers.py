@@ -1736,6 +1736,7 @@ async def test_enterprise_no_runtime_models_list_uses_gateway_manager(monkeypatc
     async def _fake_load(_request, _slots):
         return SimpleNamespace(models={
             TemplateRefSlot.DEFAULT_MODEL.value: [{
+                "template_id": "mdl-enterprise-default",
                 "model_id": "GLM-5.3",
                 "template_name": "企业默认",
                 "api_base": "https://manager.example/v1",
@@ -1754,6 +1755,7 @@ async def test_enterprise_no_runtime_models_list_uses_gateway_manager(monkeypatc
     assert resp["payload"]["model_source"] == "enterprise"
     assert resp["payload"]["active_model"] == "GLM-5.3"
     assert resp["payload"]["models"][0]["model_name"] == "GLM-5.3"
+    assert resp["payload"]["models"][0]["model_id"] == "mdl-enterprise-default"
     assert resp["payload"]["models"][0]["alias"] == "企业默认"
     assert resp["payload"]["models"][0]["api_key"] == ""
 

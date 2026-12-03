@@ -12,7 +12,8 @@ import pytest
 
 from agent_gateway.extensions.sdk import connector_source, skill_source
 
-_URL = "https://example.invalid/package.zip"
+_HTTPS_URL = "https://example.invalid/package.zip"
+_HTTP_URL = "http://example.invalid/package.zip"
 
 
 class _Chunks(httpx.AsyncByteStream):
@@ -26,23 +27,37 @@ class _Chunks(httpx.AsyncByteStream):
             yield chunk
 
 
+def _zip_bytes(payload: str = "ok") -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("package.txt", payload)
+    return buffer.getvalue()
+
+
+def _source_kit(kind: str, url: str = _HTTPS_URL):
+    if kind == "skill":
+        return (
+            skill_source.ArtifactDescriptor("source", "package", "1", url),
+            skill_source.SkillSourceProvider,
+            skill_source.DownloadPolicy,
+            skill_source.SkillDownloadError,
+        )
+    return (
+        connector_source.ConnectorArtifactDescriptor("source", "package", "1", url),
+        connector_source.ConnectorSourceProvider,
+        connector_source.DownloadPolicy,
+        connector_source.ConnectorDownloadError,
+    )
+
+
 @pytest.fixture(params=["skill", "connector"])
 def source(request, monkeypatch):
-    if request.param == "skill":
-        descriptor = skill_source.ArtifactDescriptor("source", "package", "1", _URL)
-        provider = skill_source.SkillSourceProvider
-        policy = skill_source.DownloadPolicy
-        error = skill_source.SkillDownloadError
-    else:
-        descriptor = connector_source.ConnectorArtifactDescriptor("source", "package", "1", _URL)
-        provider = connector_source.ConnectorSourceProvider
-        policy = connector_source.DownloadPolicy
-        error = connector_source.ConnectorDownloadError
+    descriptor, provider, policy, error = _source_kit(request.param)
 
-    async def download(stream, headers, limit, sha256=None):
+    async def download(stream, headers, limit, sha256=None, *, allow_insecure_http=False):
         transport = httpx.MockTransport(lambda _: httpx.Response(200, headers=headers, stream=stream))
         monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport))
-        settings = SimpleNamespace(allow_insecure_http=False, verify_ssl=True)
+        settings = SimpleNamespace(allow_insecure_http=allow_insecure_http, verify_ssl=True)
         return await provider.download_artifact(
             settings, replace(descriptor, content_sha256=sha256), policy(max_bytes=limit)
         )
@@ -53,10 +68,7 @@ def source(request, monkeypatch):
 @pytest.mark.asyncio
 async def test_download_accepts_exact_size_limit(source):
     download, _ = source
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("package.txt", "ok")
-    body = buffer.getvalue()
+    body = _zip_bytes()
     stream = _Chunks(body[:3], body[3:])
     assert await download(stream, {"content-length": str(len(body))}, len(body), hashlib.sha256(body).hexdigest()) == body
 
@@ -80,3 +92,31 @@ async def test_download_stops_when_stream_exceeds_limit(source, headers):
         await download(stream, headers, 2)
     assert exc_info.value.code == "content_too_large"
     assert stream.read_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["skill", "connector"])
+async def test_download_rejects_http_when_insecure_disabled(kind):
+    descriptor, provider, policy, error = _source_kit(kind, _HTTP_URL)
+    settings = SimpleNamespace(allow_insecure_http=False, verify_ssl=True)
+    with pytest.raises(error) as exc_info:
+        await provider.download_artifact(settings, descriptor, policy())
+    assert exc_info.value.code == "invalid_download_url"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["skill", "connector"])
+@pytest.mark.parametrize("url", [_HTTP_URL, _HTTPS_URL])
+async def test_download_allows_http_when_insecure_enabled(kind, url, monkeypatch):
+    descriptor, provider, policy, _ = _source_kit(kind, url)
+    body = _zip_bytes()
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(
+            200,
+            headers={"content-length": str(len(body))},
+            stream=_Chunks(body),
+        )
+    )
+    monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport))
+    settings = SimpleNamespace(allow_insecure_http=True, verify_ssl=True)
+    assert await provider.download_artifact(settings, descriptor, policy(max_bytes=len(body))) == body

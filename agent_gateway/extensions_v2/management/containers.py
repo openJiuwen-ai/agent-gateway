@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from openjiuwen.core.events import PackageInstallOutcome
-from openjiuwen.core.extension.manifest import load_manifest
+from openjiuwen.core.extension.manifest import has_manifest, load_manifest
 from openjiuwen.core.extension.versions import specifier_matches
 
 from agent_gateway.extensions_v2.management.install_state import (
@@ -151,6 +151,13 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
             loaded_root = getattr(loaded, "root", None)
             same_root = loaded_root is None or Path(loaded_root).resolve() == target.root.resolve()
             if same_root:
+                if not has_manifest(target.root):
+                    # The copy was deleted by hand while the runtime still holds
+                    # it; release it and clear the stale report row before the
+                    # next install admission can reject the id.
+                    await _release_runtime(manager, store, package_id, target.version)
+                    await _mark_instance_disabled(store, target)
+                    continue
                 member = (
                     store.get_bundle_member(target.bundle_id, target.bundle_version, package_id)
                     if target.kind == "bundle"
@@ -178,6 +185,11 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
             if accept is not None:
                 await asyncio.to_thread(accept, package_id, target.version)
 
+        discard = getattr(manager, "discard_stale_report_row", None)
+        if callable(discard):
+            # A copy deleted by hand leaves the report row "active"; the install
+            # admission would reject the id before this host could reload it.
+            await discard(package_id)
         outcome = await trigger(
             "install", package_id, target.version, target.bundle_id, target.bundle_version,
         )
@@ -714,3 +726,7 @@ async def _release_runtime(
     unregister = getattr(manager, "unregister_managed_root", None)
     if unregister is not None and version:
         await asyncio.to_thread(unregister, package_id, version)
+    discard = getattr(manager, "discard_stale_report_row", None)
+    if callable(discard) and version:
+        # ``disable_version`` cannot clear the row when the copy is already gone.
+        await discard(package_id)

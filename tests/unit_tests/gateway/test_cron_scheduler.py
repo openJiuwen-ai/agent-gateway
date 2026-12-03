@@ -8,7 +8,7 @@ from datetime import datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -2855,7 +2855,10 @@ class TestSingleAgentCronStream:
 
     @pytest.mark.parametrize(
         "event_type",
-        ["chat.ask_user_question", "plan.approval_required", "chat.client_tool_request"],
+        [
+            "chat.ask_user_question", "plan.approval_required",
+            "chat.client_tool_request", "harness.activate_interaction",
+        ],
     )
     @pytest.mark.asyncio
     async def test_interrupt_event_fails_fast_with_interrupt_message(
@@ -2913,12 +2916,12 @@ class TestSingleAgentCronStream:
         state.exec_session_id = "cron_agentserver_allocated"
         state.exec_channel_id = "__cron__"
 
-        text, ok, completed = await svc.run_stream_cron_job(
+        text, ok, record_session = await svc.run_stream_cron_job(
             envelope=envelope, timeout_seconds=0.5, state=state
         )
 
         assert ok is False
-        assert completed is False
+        assert record_session is True
         assert text == CRON_INTERRUPT_RESULT_TEXT
         assert len(agent_client.cancel_requests) == 1
         assert agent_client.cancel_requests[0].method == ReqMethod.CHAT_CANCEL.value
@@ -3956,11 +3959,11 @@ def test_message_handler_mirrors_web_uuid_exec_session_chat_file(tmp_path):
     assert "chat.file" in events
 
 
-class _AskingStreamClient:
+class _AskingStreamClient(FakeAgentClient):
     """发出一道提问后就停住，模拟智能体在等人点。"""
 
     def __init__(self):
-        self.cancel_requests = []
+        super().__init__()
         self.stream_calls = 0
 
     async def send_request_stream(self, envelope):
@@ -3977,15 +3980,6 @@ class _AskingStreamClient:
             is_complete=False,
         )
         await asyncio.Event().wait()
-
-    async def send_request(self, envelope, *args, **kwargs):
-        self.cancel_requests.append(envelope)
-        return AgentResponse(
-            request_id=envelope.request_id,
-            channel_id=envelope.channel,
-            ok=True,
-            payload={},
-        )
 
 
 def _parked_run_state(job, *, run_id: str, session_id: str, manual: bool) -> CronRunState:
@@ -4027,7 +4021,7 @@ async def test_enterprise_manual_run_parks_and_writes_a_hold(tmp_path, monkeypat
     state = svc.runs[run_id]
     assert state.status == "awaiting_approval"
     assert state.result_text is None
-    assert agent.cancel_requests == []
+    assert agent.unary_requests == []
     assert svc.local_permission_hold_session(job.id) == session_id
 
     notices = [msg.payload for msg in handler.published if (msg.payload or {}).get("event_type") == "cron.run.updated"]
@@ -4042,28 +4036,63 @@ async def test_enterprise_manual_run_parks_and_writes_a_hold(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_personal_manual_run_still_fails_fast_on_interrupt(tmp_path, monkeypatch):
-    """个人版即使是人手点的立即执行，遇到提问也马上失败，不写纸条。"""
+async def test_personal_run_now_records_session_and_settles_on_interrupt(tmp_path, monkeypatch):
+    """A personal run-now records the interrupted session and settles as failed."""
     monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
     store = CronJobStore(path=tmp_path / "cron_jobs.json")
-    job = await _create_one_job(store, targets="web")
+    job = await _create_one_job(store, targets="web", mode="agent")
     agent = _AskingStreamClient()
-    svc = _make_scheduler(store, agent_client=agent)
-    run_id = f"{job.id}:manual"
-    svc.runs[run_id] = _parked_run_state(
-        job, run_id=run_id, session_id="cron_personal_1", manual=True,
-    )
+    handler = FakeMessageHandler()
+    finishing_stream = asyncio.Event()
+    release_stream = asyncio.Event()
+
+    async def finish_stream(envelope, session_id):
+        finishing_stream.set()
+        await release_stream.wait()
+
+    handler.finish_background_stream = AsyncMock(side_effect=finish_stream)
+    svc = _make_scheduler(store, handler=handler, agent_client=agent)
+    info = await svc.trigger_run_now_info(job.id)
+    run_id = info["run_id"]
 
     await svc.on_wake(job, run_id)
-    await svc.run_tasks[run_id]
+    task = svc.run_tasks[run_id]
+    try:
+        await asyncio.wait_for(finishing_stream.wait(), timeout=2)
+        stored = await store.get_job(job.id)
+        assert stored is not None
+        assert stored.last_session_id is None
+        assert stored.updated_at == job.updated_at
+    finally:
+        release_stream.set()
+        await task
 
     state = svc.runs[run_id]
+    stored = await store.get_job(job.id)
+    assert stored is not None
+    assert stored.last_session_id == info["session_id"]
+    assert stored.updated_at > job.updated_at
     assert state.status == "failed"
+    assert state.finished_at is not None
     assert state.result_text == CRON_INTERRUPT_RESULT_TEXT
-    assert any(
-        getattr(item, "method", "") == "chat.interrupt" for item in agent.cancel_requests
-    )
+    assert [request.method for request in agent.unary_requests] == [
+        ReqMethod.SESSION_CREATE.value,
+        ReqMethod.CHAT_CANCEL.value,
+        ReqMethod.HISTORY_APPEND_RECORD.value,
+    ]
+    _, cancel, history = agent.unary_requests
+    assert cancel.session_id == history.session_id == info["session_id"]
+    assert history.params["content"] == CRON_INTERRUPT_RESULT_TEXT
+    assert history.params["event_type"] == "chat.error"
+    handler.finish_background_stream.assert_awaited_once()
+    assert handler.finish_background_stream.await_args.args[1] == info["session_id"]
     assert svc.local_permission_hold_session(job.id) == ""
+    push = next(event for _, _, event in svc.events if event.kind == "push_update")
+    await svc.handle_event(push)
+    broadcast = next(msg for msg in handler.published if msg.id.startswith("cron-push-"))
+    assert broadcast.payload["content"] == CRON_INTERRUPT_RESULT_TEXT
+    assert broadcast.payload["cron"]["status"] == "failed"
+    assert broadcast.payload["cron"]["exec_session_id"] == info["session_id"]
 
 
 @pytest.mark.asyncio

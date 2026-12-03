@@ -31,6 +31,7 @@ import pytest
 os.environ.pop("JIUWENSWARM_EDITION", None)
 
 from testcases_gateway.gateway_client import GatewayWsClient  # noqa: E402
+from tests._support.contract_snapshot import assert_contract_baseline  # noqa: E402
 
 SESSION = "st_pass_sess_0001"
 
@@ -298,6 +299,8 @@ def test_proxy_params_passthrough(
     )
     assert envelope["method"] == method
     assert envelope["params"] == dict(params, **expect_extra)
+    if method in {"session.list", "config.get"}:
+        assert_contract_baseline(f"e2a_core_{method.replace('.', '_')}", envelope)
 
 
 def test_rsi_session_id_injected(gateway_ws, stub_agent_server) -> None:
@@ -379,6 +382,7 @@ def test_unknown_method_forwarded_and_downstream_error_relayed(gateway_ws, stub_
     res = frames[-1]
     assert res["type"] == "res" and res["ok"] is False, res
     assert res.get("code") == "METHOD_NOT_FOUND", res
+    assert_contract_baseline("ws_method_not_found", frames)
     # gateway 有 2s 生命周期轮询，会在后台向 AgentServer 发无关请求；
     # 只统计本次请求是否被转发，避免用全局请求数做断言造成偶发失败。
     forwarded = [
@@ -390,9 +394,9 @@ def test_unknown_method_forwarded_and_downstream_error_relayed(gateway_ws, stub_
 
 
 def test_personal_edition_rejects_team_control(gateway_ws, stub_agent_server) -> None:
-    """个人版从白名单剔除 team 控制面 7 方法：帧级 METHOD_NOT_FOUND，动态登记不得绕过。"""
+    """个人版拒绝 team 控制面 7 方法：帧级返回 FORBIDDEN，动态登记不得绕过。"""
     _request_and_expect_error(
-        gateway_ws, stub_agent_server, "team.create", {"session_id": SESSION}, "METHOD_NOT_FOUND"
+        gateway_ws, stub_agent_server, "team.create", {"session_id": SESSION}, "FORBIDDEN"
     )
 
 

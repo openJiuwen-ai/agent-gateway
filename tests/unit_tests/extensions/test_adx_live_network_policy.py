@@ -126,7 +126,10 @@ async def test_policy_failure_releases_business_activity(monkeypatch, failure):
             finish.set()
             await asyncio.wait_for(released.wait(), 2)
         else:
-            with pytest.raises(AgentCreateFailed, match='AGENT_NETWORK_UPDATE_FAILED: policy rejected'):
+            with pytest.raises(
+                AgentCreateFailed,
+                match=r'AGENT_CREATE_FAILED\[NETWORK_UPDATE_FAILED\].*policy rejected',
+            ):
                 await task
         runtime = await router._agent_manager.get_agent('alice', 'jiuwenswarm')
         release_call.assert_awaited_once_with(runtime.key, expected_agent_id=runtime.info.agent_id)

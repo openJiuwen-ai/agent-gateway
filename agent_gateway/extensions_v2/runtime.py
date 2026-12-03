@@ -144,7 +144,7 @@ class GatewayRuntime:
         self._closed = False
         self._management: Any = None
         self._package_retry_task: asyncio.Task[None] | None = None
-        self._package_recovery_task: asyncio.Task[None] | None = None
+        self._member_sync_tasks: set[asyncio.Task[list[Any]]] = set()
         self._package_sync_lock = asyncio.Lock()
         self._started = False
         self.browser = BrowserBridge(self)
@@ -193,7 +193,7 @@ class GatewayRuntime:
                 )
             # Recovery loads members through the same sync path as install, but
             # must not delay the channel becoming available.
-            self._package_recovery_task = asyncio.create_task(self._recover_container_members())
+            self.request_member_sync()
         else:
             for package in load_gateway_packages(self.config.install_dir):
                 try:
@@ -216,15 +216,14 @@ class GatewayRuntime:
     async def shutdown(self) -> None:
         """Unregister every handler and drop in-process state."""
 
-        for attribute in ("_package_retry_task", "_package_recovery_task"):
-            task = getattr(self, attribute)
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            setattr(self, attribute, None)
+        tasks = list(self._member_sync_tasks)
+        if self._package_retry_task is not None:
+            tasks.append(self._package_retry_task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._package_retry_task = None
         if self._management is not None:
             try:
                 await self._management.begin_shutdown()
@@ -300,17 +299,23 @@ class GatewayRuntime:
 
     # ── container member sync (local, independent of the AgentServer) ─────
 
-    async def _recover_container_members(self) -> None:
-        """Run startup container reconciliation in the background."""
+    def request_member_sync(self) -> asyncio.Task[list[Any]]:
+        """Run a fresh reconciliation after the request's claim, even if its caller leaves."""
+        task = asyncio.create_task(self._recover_container_members())
+        self._member_sync_tasks.add(task)
+        task.add_done_callback(self._member_sync_tasks.discard)
+        return task
+
+    async def _recover_container_members(self) -> list[Any]:
+        """Reconcile at startup or after an enable; shutdown owns cancellation."""
 
         try:
-            await self.sync_container_members()
+            return await self.sync_container_members()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - recovery must not affect availability
             logger.warning("[GatewayExtensions] container recovery failed", exc_info=True)
-        finally:
-            self._package_recovery_task = None
+            return []
 
     async def sync_container_members(self, *, schedule: bool = True) -> list[Any]:
         """Load or unload Gateway members through local package events."""

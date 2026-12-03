@@ -12,7 +12,13 @@ from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentDeleted,
     AgentManager,
     AgentRuntime,
+    classify_failure,
+    format_failure,
     normalize_agent_key_fields,
+)
+from agent_gateway.extensions.agentos.agentos_router.backend import (
+    AgentApiError,
+    AgentTimeoutError,
 )
 from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, AgentStatus
 
@@ -96,6 +102,53 @@ async def test_failed_create_does_not_retry() -> None:
     assert create_calls == 1
     failed = await agent_manager.list_user_agents("u1")
     assert failed[0].info.status is AgentStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_failed_create_records_structured_failure() -> None:
+    agent_manager = AgentManager()
+
+    async def creator(agent: AgentInfo) -> AgentInfo:
+        del agent
+        raise AgentApiError("platform rejected the request", status_code=409)
+
+    with pytest.raises(AgentCreateFailed) as exc_info:
+        await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+
+    assert "[PLATFORM_REJECTED]" in str(exc_info.value)
+    assert "attempts=1" in str(exc_info.value)
+    assert "retryable=false" in str(exc_info.value)
+
+    failed = await agent_manager.list_user_agents("u1")
+    assert len(failed) == 1
+    info = failed[0].info
+    assert info.status is AgentStatus.FAILED
+    assert info.error == "platform rejected the request"
+    assert info.failure is not None
+    assert info.failure.code == "PLATFORM_REJECTED"
+    assert info.failure.message == "platform rejected the request"
+    assert info.failure.attempts == 1
+    assert info.failure.retryable is False
+    assert info.failure.occurred_at > 0
+
+    with pytest.raises(AgentCreateFailed, match=r"AGENT_CREATE_FAILED\[PLATFORM_REJECTED\]"):
+        await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+
+
+def test_classify_failure_marks_timeout_retryable() -> None:
+    failure = classify_failure(AgentTimeoutError("platform timed out"), attempts=3)
+    assert failure.code == "PLATFORM_TIMEOUT"
+    assert failure.attempts == 3
+    assert failure.retryable is True
+
+
+def test_format_failure_is_stable_and_readable() -> None:
+    failure = classify_failure(AgentApiError("quota exceeded", status_code=429))
+    message = format_failure(failure, key_desc="user+jiuwenswarm")
+    assert message.startswith("AGENT_CREATE_FAILED[PLATFORM_RATE_LIMITED]")
+    assert "user+jiuwenswarm:" in message
+    assert "quota exceeded" in message
+    assert "attempts=1, retryable=true" in message
 
 
 @pytest.mark.asyncio

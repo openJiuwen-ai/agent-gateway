@@ -245,6 +245,7 @@ class ChannelMode(str, Enum):
     AGENT_WORK_PLAN = "agent.work.plan"
     AGENT_CODE_NORMAL = "agent.code.normal"
     AGENT_CODE_PLAN = "agent.code.plan"
+    MINIMAL = "minimal"
     TEAM_WORK_NORMAL = "team.work.normal"
     TEAM_WORK_PLAN = "team.work.plan"
     TEAM_CODE_NORMAL = "team.code.normal"
@@ -1102,6 +1103,15 @@ class MessageHandler(ABC):
         key = self._external_alias_by_internal.pop(sid, None)
         if key is not None and self._external_session_aliases.get(key) == sid:
             self._external_session_aliases.pop(key, None)
+
+
+    def forget_session_context(self, session_id: str | None) -> None:
+        """Drop the cached query/originator for a session that no longer exists."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        self._session_last_user_query.pop(sid, None)
+        self._session_last_originator.pop(sid, None)
 
     def _attach_original_request_to_ask_user_answer(self, msg: "Message") -> "Message":
         if not isinstance(msg.params, dict):
@@ -4153,14 +4163,17 @@ class MessageHandler(ABC):
             else:
                 body_data = dict(body_data)
                 cron_payload["data"] = body_data
+            owner_routing: dict[str, str] = {}
             if isinstance(wire_metadata, dict):
                 for src_key, dst_key in (
                     ("_jiuwenswarm_cron_owner_group_id", "group_id"),
                     ("_jiuwenswarm_cron_owner_bot_id", "bot_id"),
                 ):
                     pushed = str(wire_metadata.get(src_key) or "").strip()
-                    if pushed and not str(body_data.get(dst_key) or "").strip():
-                        body_data[dst_key] = pushed
+                    if pushed:
+                        owner_routing[dst_key] = pushed
+                        if not str(body_data.get(dst_key) or "").strip():
+                            body_data[dst_key] = pushed
             await self._handle_cron_push_payload(
                 payload=cron_payload,
                 request_id=rid,
@@ -4168,9 +4181,14 @@ class MessageHandler(ABC):
                 session_id=session_id,
                 metadata=bus_metadata,
                 user_id=mapped_owner or pushed_owner or None,
+                owner_routing=owner_routing,
             )
             return
         if self._is_terminal_stream_chunk(chunk):
+            if isinstance(chunk.payload, dict) and "execution_id" in chunk.payload:
+                # Execution completion is bookkeeping, not a stream-abort command.
+                # The RPC consumer still owns its remaining frames and cleanup.
+                return
             # AgentServer 通过 send_push 发来流的终止哨兵 chunk（例如
             # session.delete 连带取消流时）。不能只丢弃——否则网关侧
             # process_stream 协程仍挂在 queue.get() 上等待更多 chunk，形成
@@ -4403,6 +4421,7 @@ class MessageHandler(ABC):
         session_id: str | None,
         metadata: dict[str, Any] | None,
         user_id: str | None = None,
+        owner_routing: dict[str, str] | None = None,
     ) -> None:
         cc = self._cron_controller
         if cc is None:
@@ -4431,7 +4450,7 @@ class MessageHandler(ABC):
         # 对话里的 cron 工具（list/get/update/…）通常不带 group_id/bot_id；
         # 空值会被 controller normalize 成 default，企业版任务筛不中 → 列表空。
         # 查询类：override=False，只补洞，保留 wire/body 已带的真实租户。
-        # create：见下方硬覆盖——必须以 chat routing 为准，防 LLM 幻觉跨租户写入。
+        # create 使用下方从会话上下文和 AgentServer 属主字段解析的可信租户。
         from agent_gateway.common.request_identity import (
             merge_routing_into_params,
             web_routing_identity,
@@ -4460,8 +4479,20 @@ class MessageHandler(ABC):
                     continue
                 if current in {"", "default"} and not routed:
                     params.pop(key, None)
-        tenant_group_id = str(params.get("group_id") or "")
-        tenant_bot_id = str(params.get("bot_id") or "")
+        chat_routing = web_routing_identity(request_metadata)
+        fallback_routing = owner_routing or {}
+        # Conflicting tenant fields make the push an unsafe source for missing values.
+        if any(
+            chat_routing.get(key) and fallback_routing.get(key)
+            and chat_routing[key] != fallback_routing[key]
+            for key in ("group_id", "bot_id")
+        ):
+            fallback_routing = {}
+        route_group_id = chat_routing.get("group_id") or fallback_routing.get("group_id", "")
+        route_bot_id = chat_routing.get("bot_id") or fallback_routing.get("bot_id", "")
+        enterprise_create = action == "create" and is_enterprise()
+        tenant_group_id = route_group_id if enterprise_create else str(params.get("group_id") or "")
+        tenant_bot_id = route_bot_id if enterprise_create else str(params.get("bot_id") or "")
         logger.info(
             "[MessageHandler] cron push tenant: action=%s user=%s group=%s bot=%s",
             action,
@@ -4503,10 +4534,18 @@ class MessageHandler(ABC):
                 from agent_gateway.common.external_providers import provider
                 from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
 
+                route_metadata = None
+                if route_group_id or route_bot_id:
+                    route_metadata = self._cron_ack_route_metadata(
+                        user_id=owner_user_id or None,
+                        group_id=route_group_id,
+                        bot_id=route_bot_id,
+                    )
                 session_metadata = await provider(
                     PROVIDER_DOMAIN_SESSION_METADATA
                 ).get_session_metadata_async(
                     session_id, enable_writeback=False, user_id=owner_user_id or None,
+                    metadata=route_metadata,
                 )
                 if session_metadata.get("cron_id"):
                     raise PermissionError("Cron commands are unavailable in cron execution sessions")
@@ -4563,35 +4602,16 @@ class MessageHandler(ABC):
                 params.pop("_auth_session", None)
                 if auth_session:
                     params["_auth_session"] = auth_session
-                # create 落库的租户身份必须以 Gateway chat routing 为准。
-                # 顶部对查询类用了 override=False（参数优先补洞）；若 create 也
-                # 参数优先，LLM 幻觉/提示注入的他人 group_id/bot_id 会一路透传到
-                # create_job，形成跨租户写入。这里硬覆盖回去。
-                params = merge_routing_into_params(
-                    params,
-                    identity_meta,
-                    override=True,
-                )
-                # Gateway, rather than an AgentServer payload, is authoritative
-                # for the authenticated owner in AgentOS.
+                params = merge_routing_into_params(params, identity_meta, override=True)
                 if owner_user_id:
                     params["user_id"] = owner_user_id
-                if is_enterprise():
-                    identity = web_routing_identity(identity_meta)
-                    for key in ("group_id", "bot_id"):
-                        routed = str(identity.get(key) or "").strip()
-                        if routed:
-                            params[key] = routed
-                            continue
-                        # 没有路由身份时丢掉占位 default，让控制器明确报缺身份，
-                        # 避免拿 bot_id=default 去企业库查出空名单再误报 Unknown model。
-                        if str(params.get(key) or "").strip() in {"", "default"}:
-                            params.pop(key, None)
-                # create 刚把写库身份硬覆盖成 chat routing；顶部 tenant_* 仍是
-                # override=False 时的旧快照（可能含 LLM 注入租户）。回写后再发 ACK，
-                # 保证「落库租户」与「ACK 声明租户」一致。
-                tenant_group_id = str(params.get("group_id") or "")
-                tenant_bot_id = str(params.get("bot_id") or "")
+                if enterprise_create:
+                    if not (tenant_group_id and tenant_bot_id and owner_user_id):
+                        raise PermissionError("enterprise cron requires group_id, bot_id and user_id")
+                    params.update(group_id=tenant_group_id, bot_id=tenant_bot_id)
+                else:
+                    tenant_group_id = str(params.get("group_id") or "")
+                    tenant_bot_id = str(params.get("bot_id") or "")
                 # 从原始请求中获取 mode，覆盖 LLM 工具调用的默认值
                 request_mode = self._stream_modes.get(request_id)
                 if request_mode:
@@ -4917,7 +4937,11 @@ class MessageHandler(ABC):
             return False
         if payload.get("error") not in (None, ""):
             return False
-        return payload.get("is_complete") is True and set(payload.keys()) <= {"is_complete"}
+        # Runtime attaches execution identity to the transport completion marker.
+        # Other fields may carry business data and must still reach the channel.
+        return payload.get("is_complete") is True and set(payload.keys()) <= {
+            "is_complete", "execution_id",
+        }
 
     async def publish_stream_chunk(
         self,
@@ -5658,6 +5682,26 @@ class MessageHandler(ABC):
             self.on_chat_completed(session_id, request_id)
         except Exception:
             logger.warning("Chat completion callback failed: session_id=%s", session_id, exc_info=True)
+
+    def release_session_completion_waits(self, session_id: str) -> int:
+        """Drop host-completion waits owned by a closed Session.
+
+        ``_awaiting_host_completion`` deliberately outlives the local request:
+        the AgentServer may still report its terminal row.  A Session that has
+        been archived or deleted will never report one, so its waits must end
+        with the Session instead of accumulating for the process lifetime.
+        """
+        owner = str(session_id or "")
+        if not owner:
+            return 0
+        stale = [
+            rid
+            for rid, waiting_session in self._awaiting_host_completion.items()
+            if waiting_session == owner
+        ]
+        for rid in stale:
+            self._awaiting_host_completion.pop(rid, None)
+        return len(stale)
 
     async def _process_non_stream_request(
         self, msg: "Message", env: "E2AEnvelope", *, complete_trace: bool = False,
@@ -7318,6 +7362,11 @@ class MessageHandler(ABC):
         self._stream_emits_processing_status.clear()
         self._stream_methods.clear()
         self._stream_modes.clear()
+        # 这两张表由 _pop_stream_tracking() 与上面十张一起弹；正常路径跑不到
+        # pop 时（停机取消）同样需要兜底，否则单例复用后残留 request_id 级的
+        # 路由信息。
+        self._scheduler_stream_ids.clear()
+        self._stream_app_ids.clear()
         pending_disconnect_cancels = list(self._disconnect_cancel_tasks.values())
         for task in pending_disconnect_cancels:
             if not task.done():
@@ -7327,6 +7376,22 @@ class MessageHandler(ABC):
         self._disconnect_cancel_tasks.clear()
         self._evolution_approval.clear_all()
         self._session_last_user_query.clear()
+        # 同族会话级缓存一并清理：MessageHandler 是进程内单例，停机后重新
+        # start_forwarding 会复用同一实例，残留的发起者/会话别名会把请求
+        # 指回已经消失的会话，也是这些表在运行期唯一的回收点。
+        # 两张别名表在运行期由各自的锁保护，停机清空同样持锁，避免在飞协程
+        # 在清空之后回填一条残留别名。
+        self._session_last_originator.clear()
+        async with self._acp_session_alias_lock:
+            self._acp_session_aliases.clear()
+        async with self._external_session_alias_lock:
+            self._external_session_aliases.clear()
+        # 在飞的 host 请求等不到 SESSION_REQUEST_COMPLETED_EVENT（:4078 是它唯一的
+        # 弹出点），停机后这些 request_id 再也不会命中，留着只是残留。
+        self._awaiting_host_completion.clear()
+        # _pending_alloc_state_key 故意不清：它在同一个处理流程内 :1380 写入、
+        # :1391 弹出成对使用，只有停机恰好打断两者之间才会留一条；而清空会让
+        # 该流程后续读到空串，反而改变行为，收益与风险不成比例。
 
         # 取消转发循环
         if self._forward_task is not None:

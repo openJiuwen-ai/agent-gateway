@@ -1,0 +1,7078 @@
+{
+  "components": {
+    "schemas": {
+      "Body_harness_import_file_api_v1_harness_packages_actions_import_file_post": {
+        "properties": {
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "description": "harness 包 zip",
+            "title": "File",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file"
+        ],
+        "title": "Body_harness_import_file_api_v1_harness_packages_actions_import_file_post",
+        "type": "object"
+      },
+      "ChatActionBody": {
+        "additionalProperties": true,
+        "properties": {},
+        "title": "ChatActionBody",
+        "type": "object"
+      },
+      "ChatSendBody": {
+        "additionalProperties": true,
+        "example": {
+          "enable_streaming": true,
+          "mode": "agent",
+          "query": "ping",
+          "session_id": "web_xxx"
+        },
+        "properties": {
+          "enable_streaming": {
+            "default": true,
+            "title": "Enable Streaming",
+            "type": "boolean"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": "agent",
+            "title": "Mode"
+          },
+          "query": {
+            "description": "用户消息，对齐 RPC chat.send",
+            "title": "Query",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "已有会话 id（先 POST /sessions）",
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "query"
+        ],
+        "title": "ChatSendBody",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "SessionCreateBody": {
+        "additionalProperties": true,
+        "description": "All fields optional. Swagger Try it out should send ``{}``.",
+        "example": {},
+        "properties": {
+          "create_token": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选。幂等令牌；省略时 Gateway 自动生成",
+            "title": "Create Token"
+          },
+          "mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选。agent / code.normal / …；省略则用通道默认",
+            "title": "Mode"
+          },
+          "project_dir": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选",
+            "title": "Project Dir"
+          },
+          "project_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选。省略则绑定默认项目",
+            "title": "Project Id"
+          },
+          "work_mode": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选。work / code",
+            "title": "Work Mode"
+          }
+        },
+        "title": "SessionCreateBody",
+        "type": "object"
+      },
+      "SessionPatchBody": {
+        "additionalProperties": true,
+        "properties": {
+          "pinned": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "SessionPatchBody",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "title": "FastAPI",
+    "version": "0.1.0"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/api/v1/a2a/ingress": {
+      "get": {
+        "description": "读取 A2A 入站服务状态",
+        "operationId": "webhttp_a2a_ingress_get_GET__a2a_ingress_api_v1_a2a_ingress_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读取 A2A 入站服务状态",
+        "tags": [
+          "a2a"
+        ]
+      },
+      "patch": {
+        "description": "保存 A2A 入站配置",
+        "operationId": "webhttp_a2a_ingress_update_PATCH__a2a_ingress_api_v1_a2a_ingress_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "保存 A2A 入站配置",
+        "tags": [
+          "a2a"
+        ]
+      }
+    },
+    "/api/v1/a2a/ingress/history": {
+      "get": {
+        "description": "读取 A2A 入站请求处理历史",
+        "operationId": "webhttp_a2a_ingress_history_GET__a2a_ingress_history_api_v1_a2a_ingress_history_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读取 A2A 入站请求处理历史",
+        "tags": [
+          "a2a"
+        ]
+      }
+    },
+    "/api/v1/a2a/ingress:disable": {
+      "post": {
+        "description": "停用 A2A 入站服务",
+        "operationId": "webhttp_a2a_ingress_disable_POST__a2a_ingress_disable_api_v1_a2a_ingress_disable_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "停用 A2A 入站服务",
+        "tags": [
+          "a2a"
+        ]
+      }
+    },
+    "/api/v1/a2a/ingress:enable": {
+      "post": {
+        "description": "启用 A2A 入站服务",
+        "operationId": "webhttp_a2a_ingress_enable_POST__a2a_ingress_enable_api_v1_a2a_ingress_enable_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "启用 A2A 入站服务",
+        "tags": [
+          "a2a"
+        ]
+      }
+    },
+    "/api/v1/a2a/ingress:reload": {
+      "post": {
+        "description": "重载 A2A 入站服务",
+        "operationId": "webhttp_a2a_ingress_reload_POST__a2a_ingress_reload_api_v1_a2a_ingress_reload_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "重载 A2A 入站服务",
+        "tags": [
+          "a2a"
+        ]
+      }
+    },
+    "/api/v1/a4p/authorization/actions/complete": {
+      "post": {
+        "description": "完成 A4P 授权",
+        "operationId": "webhttp_a4p_authorization_complete_POST__a4p_authorization_actions_complete_api_v1_a4p_authorization_actions_complete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "完成 A4P 授权",
+        "tags": [
+          "a4p"
+        ]
+      }
+    },
+    "/api/v1/a4p/authorization/actions/reject": {
+      "post": {
+        "description": "拒绝 A4P 授权",
+        "operationId": "webhttp_a4p_authorization_reject_POST__a4p_authorization_actions_reject_api_v1_a4p_authorization_actions_reject_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "拒绝 A4P 授权",
+        "tags": [
+          "a4p"
+        ]
+      }
+    },
+    "/api/v1/a4p/authorization/actions/reprepare": {
+      "post": {
+        "description": "调整 A4P 授权范围",
+        "operationId": "webhttp_a4p_authorization_reprepare_POST__a4p_authorization_actions_reprepare_api_v1_a4p_authorization_actions_reprepare_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "调整 A4P 授权范围",
+        "tags": [
+          "a4p"
+        ]
+      }
+    },
+    "/api/v1/a4p/authorization/pending": {
+      "get": {
+        "description": "查询待授权请求",
+        "operationId": "webhttp_a4p_authorization_pending_GET__a4p_authorization_pending_api_v1_a4p_authorization_pending_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "查询待授权请求",
+        "tags": [
+          "a4p"
+        ]
+      }
+    },
+    "/api/v1/a4p/config": {
+      "get": {
+        "description": "读取 A4P 配置",
+        "operationId": "webhttp_a4p_config_get_GET__a4p_config_api_v1_a4p_config_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读取 A4P 配置",
+        "tags": [
+          "a4p"
+        ]
+      },
+      "put": {
+        "description": "更新 A4P 配置",
+        "operationId": "webhttp_a4p_config_update_PUT__a4p_config_api_v1_a4p_config_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "更新 A4P 配置",
+        "tags": [
+          "a4p"
+        ]
+      }
+    },
+    "/api/v1/archived-sessions": {
+      "get": {
+        "description": "归档会话列表",
+        "operationId": "webhttp_session_archived_list_GET__archived_sessions_api_v1_archived_sessions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "归档会话列表",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/catalog": {
+      "get": {
+        "operationId": "web_http_catalog_api_v1_catalog_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "HTTP → Web RPC method 对照（可追溯）",
+        "tags": [
+          "Web HTTP catalog"
+        ]
+      }
+    },
+    "/api/v1/chat/completions": {
+      "post": {
+        "operationId": "chat_send_api_v1_chat_completions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatSendBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "发消息（默认 SSE；Web RPC method=chat.send）",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/resume": {
+      "post": {
+        "operationId": "chat_resume_api_v1_chat_resume_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatActionBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "恢复中断的对话",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/{session_id}/actions/interrupt": {
+      "post": {
+        "operationId": "chat_interrupt_api_v1_chat__session_id__actions_interrupt_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatActionBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "中断当前生成（Web RPC method=chat.interrupt）",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/{session_id}/actions/swarmflow-reply": {
+      "post": {
+        "operationId": "chat_swarmflow_reply_api_v1_chat__session_id__actions_swarmflow_reply_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatActionBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "SwarmFlow 人工轮回复（Web RPC method=chat.swarmflow_reply）",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/chat/{session_id}/actions/user_answer": {
+      "post": {
+        "operationId": "chat_user_answer_api_v1_chat__session_id__actions_user_answer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Wait for the final user-answer result, not its acceptance ACK.",
+            "in": "query",
+            "name": "wait_for_result",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "Wait for the final user-answer result, not its acceptance ACK.",
+              "title": "Wait For Result",
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatActionBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "回答 Agent 追问（Web RPC method=chat.user_answer）",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
+    "/api/v1/config": {
+      "get": {
+        "description": "读配置（企业只读；写权威在 Claw Manager）",
+        "operationId": "webhttp_config_get_GET__config_api_v1_config_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读配置（企业只读；写权威在 Claw Manager）",
+        "tags": [
+          "config"
+        ]
+      }
+    },
+    "/api/v1/connection/status": {
+      "get": {
+        "operationId": "connection_status_api_v1_connection_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Agent 是否就绪",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/api/v1/cron/jobs": {
+      "get": {
+        "description": "列定时任务",
+        "operationId": "webhttp_cron_job_list_GET__cron_jobs_api_v1_cron_jobs_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列定时任务",
+        "tags": [
+          "cron"
+        ]
+      },
+      "post": {
+        "description": "创建定时任务（body 字段与 RPC params 一致）",
+        "operationId": "webhttp_cron_job_create_POST__cron_jobs_api_v1_cron_jobs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "创建定时任务（body 字段与 RPC params 一致）",
+        "tags": [
+          "cron"
+        ]
+      }
+    },
+    "/api/v1/cron/jobs/meta": {
+      "get": {
+        "description": "Cron 元数据（modes/timeout 等）",
+        "operationId": "webhttp_cron_job_meta_GET__cron_jobs_meta_api_v1_cron_jobs_meta_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Cron 元数据（modes/timeout 等）",
+        "tags": [
+          "cron"
+        ]
+      }
+    },
+    "/api/v1/cron/jobs/{id}": {
+      "delete": {
+        "description": "删除任务",
+        "operationId": "webhttp_cron_job_delete_DELETE__cron_jobs__id__api_v1_cron_jobs__id__delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "删除任务",
+        "tags": [
+          "cron"
+        ]
+      },
+      "get": {
+        "description": "获取单个任务",
+        "operationId": "webhttp_cron_job_get_GET__cron_jobs__id__api_v1_cron_jobs__id__get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "获取单个任务",
+        "tags": [
+          "cron"
+        ]
+      },
+      "patch": {
+        "description": "更新任务（body.patch 对象，与 RPC params 一致）",
+        "operationId": "webhttp_cron_job_update_PATCH__cron_jobs__id__api_v1_cron_jobs__id__patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "更新任务（body.patch 对象，与 RPC params 一致）",
+        "tags": [
+          "cron"
+        ]
+      }
+    },
+    "/api/v1/cron/jobs/{id}/actions/preview": {
+      "post": {
+        "description": "预览下次运行（可选 body/query count）",
+        "operationId": "webhttp_cron_job_preview_POST__cron_jobs__id__actions_preview_api_v1_cron_jobs__id__actions_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "预览下次运行（可选 body/query count）",
+        "tags": [
+          "cron"
+        ]
+      }
+    },
+    "/api/v1/cron/jobs/{id}/actions/run-now": {
+      "post": {
+        "description": "立即执行一次",
+        "operationId": "webhttp_cron_job_run_now_POST__cron_jobs__id__actions_run_now_api_v1_cron_jobs__id__actions_run_now_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "立即执行一次",
+        "tags": [
+          "cron"
+        ]
+      }
+    },
+    "/api/v1/cron/jobs/{id}/actions/toggle": {
+      "post": {
+        "description": "启停任务（body.enabled）",
+        "operationId": "webhttp_cron_job_toggle_POST__cron_jobs__id__actions_toggle_api_v1_cron_jobs__id__actions_toggle_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "启停任务（body.enabled）",
+        "tags": [
+          "cron"
+        ]
+      }
+    },
+    "/api/v1/cron/runs/live": {
+      "get": {
+        "operationId": "cron_runs_live_api_v1_cron_runs_live_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "订阅当前身份的定时任务运行通知",
+        "tags": [
+          "cron"
+        ]
+      }
+    },
+    "/api/v1/documents/formats": {
+      "get": {
+        "description": "读取禁止上传的格式",
+        "operationId": "webhttp_document_formats_GET__documents_formats_api_v1_documents_formats_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读取禁止上传的格式",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/v1/harness/packages": {
+      "get": {
+        "description": "列出 harness 包",
+        "operationId": "webhttp_harness_packages_GET__harness_packages_api_v1_harness_packages_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出 harness 包",
+        "tags": [
+          "harness"
+        ]
+      }
+    },
+    "/api/v1/harness/packages/actions/import": {
+      "post": {
+        "description": "导入 zip（JSON file_content=base64；multipart 见专用入口）",
+        "operationId": "webhttp_harness_import_POST__harness_packages_actions_import_api_v1_harness_packages_actions_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "导入 zip（JSON file_content=base64；multipart 见专用入口）",
+        "tags": [
+          "harness"
+        ]
+      }
+    },
+    "/api/v1/harness/packages/actions/import-file": {
+      "post": {
+        "operationId": "harness_import_file_api_v1_harness_packages_actions_import_file_post",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_harness_import_file_api_v1_harness_packages_actions_import_file_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "导入 zip（multipart 字段 file）",
+        "tags": [
+          "harness"
+        ]
+      }
+    },
+    "/api/v1/harness/packages/actions/scan": {
+      "post": {
+        "description": "扫描并刷新包列表",
+        "operationId": "webhttp_harness_packages_scan_POST__harness_packages_actions_scan_api_v1_harness_packages_actions_scan_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "扫描并刷新包列表",
+        "tags": [
+          "harness"
+        ]
+      }
+    },
+    "/api/v1/harness/packages/{package_id}": {
+      "delete": {
+        "description": "删除包",
+        "operationId": "webhttp_harness_delete_DELETE__harness_packages__package_id__api_v1_harness_packages__package_id__delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "删除包",
+        "tags": [
+          "harness"
+        ]
+      }
+    },
+    "/api/v1/harness/packages/{package_id}/actions/activate": {
+      "post": {
+        "description": "激活包",
+        "operationId": "webhttp_harness_activate_POST__harness_packages__package_id__actions_activate_api_v1_harness_packages__package_id__actions_activate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "激活包",
+        "tags": [
+          "harness"
+        ]
+      }
+    },
+    "/api/v1/harness/packages/{package_id}/actions/deactivate": {
+      "post": {
+        "description": "停用包",
+        "operationId": "webhttp_harness_deactivate_POST__harness_packages__package_id__actions_deactivate_api_v1_harness_packages__package_id__actions_deactivate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "停用包",
+        "tags": [
+          "harness"
+        ]
+      }
+    },
+    "/api/v1/harness/packages/{package_id}/export": {
+      "get": {
+        "description": "导出包（返回 download_url / token，文件走既有 HTTP 下载）",
+        "operationId": "webhttp_harness_export_GET__harness_packages__package_id__export_api_v1_harness_packages__package_id__export_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "导出包（返回 download_url / token，文件走既有 HTTP 下载）",
+        "tags": [
+          "harness"
+        ]
+      }
+    },
+    "/api/v1/health": {
+      "get": {
+        "operationId": "health_api_v1_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "探活",
+        "tags": [
+          "health"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/actions/poll-now": {
+      "post": {
+        "description": "立即拉一轮",
+        "operationId": "webhttp_im_hosting_poll_now_POST__im_hosting_actions_poll_now_api_v1_im_hosting_actions_poll_now_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "立即拉一轮",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/discover": {
+      "get": {
+        "description": "发现近期会话",
+        "operationId": "webhttp_im_hosting_discover_GET__im_hosting_discover_api_v1_im_hosting_discover_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "发现近期会话",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/login/start": {
+      "post": {
+        "description": "发起渠道关联（应用配置+设备码授权）",
+        "operationId": "webhttp_im_hosting_login_start_POST__im_hosting_login_start_api_v1_im_hosting_login_start_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "发起渠道关联（应用配置+设备码授权）",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/login/status": {
+      "get": {
+        "description": "查询渠道关联会话状态",
+        "operationId": "webhttp_im_hosting_login_status_GET__im_hosting_login_status_api_v1_im_hosting_login_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "查询渠道关联会话状态",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/policy": {
+      "get": {
+        "description": "读全局托管策略",
+        "operationId": "webhttp_im_hosting_policy_get_GET__im_hosting_policy_api_v1_im_hosting_policy_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读全局托管策略",
+        "tags": [
+          "im-hosting"
+        ]
+      },
+      "patch": {
+        "description": "改全局托管策略",
+        "operationId": "webhttp_im_hosting_policy_patch_PATCH__im_hosting_policy_api_v1_im_hosting_policy_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "改全局托管策略",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/status": {
+      "get": {
+        "description": "数字分身通道与轮询状态",
+        "operationId": "webhttp_im_hosting_status_GET__im_hosting_status_api_v1_im_hosting_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "数字分身通道与轮询状态",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/targets": {
+      "get": {
+        "description": "托管会话列表",
+        "operationId": "webhttp_im_hosting_targets_list_GET__im_hosting_targets_api_v1_im_hosting_targets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "托管会话列表",
+        "tags": [
+          "im-hosting"
+        ]
+      },
+      "post": {
+        "description": "手选加入托管",
+        "operationId": "webhttp_im_hosting_targets_add_POST__im_hosting_targets_api_v1_im_hosting_targets_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "手选加入托管",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/targets/{id}": {
+      "delete": {
+        "description": "移除托管会话",
+        "operationId": "webhttp_im_hosting_targets_delete_DELETE__im_hosting_targets__id__api_v1_im_hosting_targets__id__delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "移除托管会话",
+        "tags": [
+          "im-hosting"
+        ]
+      },
+      "patch": {
+        "description": "改托管开关或覆盖字段",
+        "operationId": "webhttp_im_hosting_targets_patch_PATCH__im_hosting_targets__id__api_v1_im_hosting_targets__id__patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "改托管开关或覆盖字段",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/im/hosting/targets/{id}/history": {
+      "get": {
+        "description": "托管代回 history",
+        "operationId": "webhttp_im_hosting_history_GET__im_hosting_targets__id__history_api_v1_im_hosting_targets__id__history_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "托管代回 history",
+        "tags": [
+          "im-hosting"
+        ]
+      }
+    },
+    "/api/v1/locale": {
+      "get": {
+        "description": "读 preferred_language",
+        "operationId": "webhttp_locale_get_conf_GET__locale_api_v1_locale_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读 preferred_language",
+        "tags": [
+          "locale"
+        ]
+      },
+      "put": {
+        "description": "写 preferred_language（body.preferred_language=zh|en）",
+        "operationId": "webhttp_locale_set_conf_PUT__locale_api_v1_locale_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "写 preferred_language（body.preferred_language=zh|en）",
+        "tags": [
+          "locale"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/cancel-connect": {
+      "post": {
+        "description": "取消 MCP 连接",
+        "operationId": "webhttp_mcp_cancel_connect_POST__mcp_actions_cancel_connect_api_v1_mcp_actions_cancel_connect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "取消 MCP 连接",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/connect": {
+      "post": {
+        "description": "连接 MCP",
+        "operationId": "webhttp_mcp_connect_POST__mcp_actions_connect_api_v1_mcp_actions_connect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "连接 MCP",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/delete-custom": {
+      "post": {
+        "description": "删除自定义 MCP",
+        "operationId": "webhttp_mcp_delete_custom_POST__mcp_actions_delete_custom_api_v1_mcp_actions_delete_custom_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "删除自定义 MCP",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/disconnect": {
+      "post": {
+        "description": "断开 MCP",
+        "operationId": "webhttp_mcp_disconnect_POST__mcp_actions_disconnect_api_v1_mcp_actions_disconnect_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "断开 MCP",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/install": {
+      "post": {
+        "description": "安装 Hub 连接器",
+        "operationId": "webhttp_mcp_install_POST__mcp_actions_install_api_v1_mcp_actions_install_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "安装 Hub 连接器",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/list": {
+      "post": {
+        "description": "连接器广场 / 我的列表",
+        "operationId": "webhttp_mcp_list_POST__mcp_actions_list_api_v1_mcp_actions_list_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "连接器广场 / 我的列表",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/register-custom": {
+      "post": {
+        "description": "注册自定义 MCP",
+        "operationId": "webhttp_mcp_register_custom_POST__mcp_actions_register_custom_api_v1_mcp_actions_register_custom_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "注册自定义 MCP",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/save-credentials": {
+      "post": {
+        "description": "保存 MCP 凭证",
+        "operationId": "webhttp_mcp_save_credentials_POST__mcp_actions_save_credentials_api_v1_mcp_actions_save_credentials_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "保存 MCP 凭证",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/show": {
+      "post": {
+        "description": "连接器详情",
+        "operationId": "webhttp_mcp_show_POST__mcp_actions_show_api_v1_mcp_actions_show_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "连接器详情",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/sources-providers": {
+      "post": {
+        "description": "连接器远端源列表",
+        "operationId": "webhttp_mcp_sources_providers_POST__mcp_actions_sources_providers_api_v1_mcp_actions_sources_providers_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "连接器远端源列表",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/uninstall": {
+      "post": {
+        "description": "卸载 Hub 连接器",
+        "operationId": "webhttp_mcp_uninstall_POST__mcp_actions_uninstall_api_v1_mcp_actions_uninstall_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "卸载 Hub 连接器",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/mcp/actions/wait-auth": {
+      "post": {
+        "description": "等待 MCP 授权完成",
+        "operationId": "webhttp_mcp_wait_auth_POST__mcp_actions_wait_auth_api_v1_mcp_actions_wait_auth_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "等待 MCP 授权完成",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
+    "/api/v1/models": {
+      "get": {
+        "description": "模型列表（企业聊天下拉只读）",
+        "operationId": "webhttp_models_list_GET__models_api_v1_models_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "模型列表（企业聊天下拉只读）",
+        "tags": [
+          "models"
+        ]
+      }
+    },
+    "/api/v1/permissions/approval-overrides": {
+      "get": {
+        "description": "列出「总是允许」覆盖项",
+        "operationId": "webhttp_permissions_approval_overrides_get_GET__permissions_approval_overrides_api_v1_permissions_approval_overrides_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出「总是允许」覆盖项",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/v1/permissions/approval-overrides/{id}": {
+      "delete": {
+        "description": "删除一条覆盖项",
+        "operationId": "webhttp_permissions_approval_overrides_delete_DELETE__permissions_approval_overrides__id__api_v1_permissions_approval_overrides__id__delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "删除一条覆盖项",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/v1/permissions/owner-scopes": {
+      "get": {
+        "description": "数字分身 owner_scopes",
+        "operationId": "webhttp_permissions_owner_scopes_get_GET__permissions_owner_scopes_api_v1_permissions_owner_scopes_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "数字分身 owner_scopes",
+        "tags": [
+          "permissions"
+        ]
+      },
+      "put": {
+        "description": "写入 owner_scopes",
+        "operationId": "webhttp_permissions_owner_scopes_set_PUT__permissions_owner_scopes_api_v1_permissions_owner_scopes_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "写入 owner_scopes",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/v1/permissions/rules": {
+      "get": {
+        "description": "列出参数级规则",
+        "operationId": "webhttp_permissions_rules_get_GET__permissions_rules_api_v1_permissions_rules_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出参数级规则",
+        "tags": [
+          "permissions"
+        ]
+      },
+      "post": {
+        "description": "创建规则（body.rule）",
+        "operationId": "webhttp_permissions_rules_create_POST__permissions_rules_api_v1_permissions_rules_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "创建规则（body.rule）",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/v1/permissions/rules/{id}": {
+      "delete": {
+        "description": "删除规则",
+        "operationId": "webhttp_permissions_rules_delete_DELETE__permissions_rules__id__api_v1_permissions_rules__id__delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "删除规则",
+        "tags": [
+          "permissions"
+        ]
+      },
+      "patch": {
+        "description": "更新规则（body.patch）",
+        "operationId": "webhttp_permissions_rules_update_PATCH__permissions_rules__id__api_v1_permissions_rules__id__patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "更新规则（body.patch）",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/v1/permissions/tools": {
+      "get": {
+        "description": "工具级 allow/ask/deny",
+        "operationId": "webhttp_permissions_tools_get_GET__permissions_tools_api_v1_permissions_tools_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "工具级 allow/ask/deny",
+        "tags": [
+          "permissions"
+        ]
+      },
+      "put": {
+        "description": "整表替换 permissions.tools",
+        "operationId": "webhttp_permissions_tools_set_PUT__permissions_tools_api_v1_permissions_tools_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "整表替换 permissions.tools",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/v1/permissions/tools/actions/update": {
+      "post": {
+        "description": "更新单条工具级别（body.tool + level；适合含特殊字符的工具名）",
+        "operationId": "webhttp_permissions_tools_update_POST__permissions_tools_actions_update_api_v1_permissions_tools_actions_update_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "更新单条工具级别（body.tool + level；适合含特殊字符的工具名）",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/v1/permissions/tools/{tool}": {
+      "delete": {
+        "description": "删除单条工具级别",
+        "operationId": "webhttp_permissions_tools_delete_DELETE__permissions_tools__tool__api_v1_permissions_tools__tool__delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "删除单条工具级别",
+        "tags": [
+          "permissions"
+        ]
+      },
+      "patch": {
+        "description": "更新单条工具级别",
+        "operationId": "webhttp_permissions_tools_update_PATCH__permissions_tools__tool__api_v1_permissions_tools__tool__patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "更新单条工具级别",
+        "tags": [
+          "permissions"
+        ]
+      }
+    },
+    "/api/v1/projects": {
+      "get": {
+        "description": "列出项目（含默认项目与统计）",
+        "operationId": "webhttp_project_list_GET__projects_api_v1_projects_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出项目（含默认项目与统计）",
+        "tags": [
+          "projects"
+        ]
+      },
+      "post": {
+        "description": "创建项目（name/project_dir/work_mode 均可选）",
+        "operationId": "webhttp_project_create_POST__projects_api_v1_projects_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "创建项目（name/project_dir/work_mode 均可选）",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/actions/restore": {
+      "post": {
+        "description": "恢复已软删除的项目（body.project_id）",
+        "operationId": "webhttp_project_restore_POST__projects_actions_restore_api_v1_projects_actions_restore_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "恢复已软删除的项目（body.project_id）",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/pinned-sessions": {
+      "get": {
+        "description": "全部置顶会话",
+        "operationId": "webhttp_project_pinned_sessions_GET__projects_pinned_sessions_api_v1_projects_pinned_sessions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "全部置顶会话",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}": {
+      "delete": {
+        "description": "移除项目（软删除）",
+        "operationId": "webhttp_project_remove_DELETE__projects__project_id__api_v1_projects__project_id__delete",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "移除项目（软删除）",
+        "tags": [
+          "projects"
+        ]
+      },
+      "get": {
+        "description": "项目详情（统计口径同 project.list）",
+        "operationId": "webhttp_project_info_GET__projects__project_id__api_v1_projects__project_id__get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "项目详情（统计口径同 project.list）",
+        "tags": [
+          "projects"
+        ]
+      },
+      "patch": {
+        "description": "重命名项目（body.name）",
+        "operationId": "webhttp_project_rename_PATCH__projects__project_id__api_v1_projects__project_id__patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "重命名项目（body.name）",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/actions/pin": {
+      "post": {
+        "description": "置顶/取消置顶项目（body.pinned）",
+        "operationId": "webhttp_project_pin_POST__projects__project_id__actions_pin_api_v1_projects__project_id__actions_pin_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "置顶/取消置顶项目（body.pinned）",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/cron-sessions": {
+      "get": {
+        "description": "项目下定时任务触发会话列表",
+        "operationId": "webhttp_project_get_cron_sessions_GET__projects__project_id__cron_sessions_api_v1_projects__project_id__cron_sessions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "项目下定时任务触发会话列表",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/sessions": {
+      "get": {
+        "description": "项目下非置顶普通会话列表",
+        "operationId": "webhttp_project_get_sessions_GET__projects__project_id__sessions_api_v1_projects__project_id__sessions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "项目下非置顶普通会话列表",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/sessions/actions/archive": {
+      "post": {
+        "description": "项目下批量归档会话",
+        "operationId": "webhttp_project_sessions_archive_POST__projects__project_id__sessions_actions_archive_api_v1_projects__project_id__sessions_actions_archive_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "项目下批量归档会话",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/projects/{project_id}/sessions/actions/delete-archived": {
+      "post": {
+        "description": "项目下批量删除已归档会话",
+        "operationId": "webhttp_project_sessions_delete_archived_POST__projects__project_id__sessions_actions_delete_archived_api_v1_projects__project_id__sessions_actions_delete_archived_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "项目下批量删除已归档会话",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
+    "/api/v1/sessions": {
+      "get": {
+        "operationId": "session_list_api_v1_sessions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maximum": 200,
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Limit"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Offset"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "列会话（本地 session.list）",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "post": {
+        "operationId": "session_create_api_v1_sessions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "examples": {
+                "empty": {
+                  "summary": "空 body（推荐）",
+                  "value": {}
+                }
+              },
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SessionCreateBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "全部可选。直接 Execute 空对象即可；create_token 省略时由 Gateway 生成。",
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "建会话（body 可空，所有字段均可省略）",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/actions/archive": {
+      "post": {
+        "description": "归档会话（body.session_ids）",
+        "operationId": "webhttp_session_archive_POST__sessions_actions_archive_api_v1_sessions_actions_archive_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "归档会话（body.session_ids）",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/actions/unarchive": {
+      "post": {
+        "description": "取消归档（body.session_ids）",
+        "operationId": "webhttp_session_unarchive_POST__sessions_actions_unarchive_api_v1_sessions_actions_unarchive_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "取消归档（body.session_ids）",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}": {
+      "delete": {
+        "operationId": "session_delete_api_v1_sessions__session_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "删除会话",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "get": {
+        "operationId": "session_get_api_v1_sessions__session_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "会话元数据",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "patch": {
+        "operationId": "session_patch_api_v1_sessions__session_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SessionPatchBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "重命名 / 置顶",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/actions/selection": {
+      "post": {
+        "description": "持久化会话模型选择（body.model_selection）",
+        "operationId": "webhttp_session_selection_set_POST__sessions__session_id__actions_selection_api_v1_sessions__session_id__actions_selection_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "持久化会话模型选择（body.model_selection）",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/actions/switch": {
+      "post": {
+        "operationId": "session_switch_api_v1_sessions__session_id__actions_switch_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ChatActionBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "切换会话（Web RPC method=session.switch）",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/assets": {
+      "get": {
+        "description": "列会话素材",
+        "operationId": "webhttp_session_assets_list_GET__sessions__session_id__assets_api_v1_sessions__session_id__assets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列会话素材",
+        "tags": [
+          "files"
+        ]
+      },
+      "post": {
+        "description": "登记会话素材",
+        "operationId": "webhttp_session_assets_register_POST__sessions__session_id__assets_api_v1_sessions__session_id__assets_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "登记会话素材",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/assets/{asset_id}": {
+      "patch": {
+        "description": "重命名会话素材",
+        "operationId": "webhttp_session_assets_rename_PATCH__sessions__session_id__assets__asset_id__api_v1_sessions__session_id__assets__asset_id__patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "重命名会话素材",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/documents": {
+      "post": {
+        "description": "保存会话文档",
+        "operationId": "webhttp_document_persist_POST__sessions__session_id__documents_api_v1_sessions__session_id__documents_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "保存会话文档",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/files/import": {
+      "post": {
+        "description": "导入对象存储附件",
+        "operationId": "webhttp_file_import_url_POST__sessions__session_id__files_import_api_v1_sessions__session_id__files_import_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "导入对象存储附件",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/history": {
+      "get": {
+        "operationId": "history_get_api_v1_sessions__session_id__history_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_idx",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "minimum": 1,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Page Idx"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "拉历史",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/live": {
+      "get": {
+        "description": "定时任务会话走 live_bus；其它企业版团队会话走 session live。\n\nThe routed metadata lookup validates the caller and cron membership.\nWeb execution sessions use ordinary Web session identifiers.",
+        "operationId": "session_live_api_v1_sessions__session_id__live_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "订阅会话实时推送",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/media": {
+      "delete": {
+        "description": "删除未发送附件",
+        "operationId": "webhttp_media_discard_DELETE__sessions__session_id__media_api_v1_sessions__session_id__media_delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "删除未发送附件",
+        "tags": [
+          "files"
+        ]
+      },
+      "post": {
+        "description": "保存会话图片",
+        "operationId": "webhttp_media_persist_POST__sessions__session_id__media_api_v1_sessions__session_id__media_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "保存会话图片",
+        "tags": [
+          "files"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/team/history": {
+      "get": {
+        "description": "读取团队面板历史",
+        "operationId": "webhttp_team_history_get_GET__sessions__session_id__team_history_api_v1_sessions__session_id__team_history_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读取团队面板历史",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/team/snapshot": {
+      "get": {
+        "description": "读取团队快照",
+        "operationId": "webhttp_team_snapshot_GET__sessions__session_id__team_snapshot_api_v1_sessions__session_id__team_snapshot_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读取团队快照",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/skills": {
+      "get": {
+        "description": "技能列表（个人/本机目录）",
+        "operationId": "webhttp_skills_list_GET__skills_api_v1_skills_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能列表（个人/本机目录）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/actions/import-local": {
+      "post": {
+        "description": "从本地路径导入",
+        "operationId": "webhttp_skills_import_local_POST__skills_actions_import_local_api_v1_skills_actions_import_local_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "从本地路径导入",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/actions/import-upload": {
+      "post": {
+        "description": "上传 .zip 技能包并安装",
+        "operationId": "webhttp_skills_import_upload_POST__skills_actions_import_upload_api_v1_skills_actions_import_upload_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "上传 .zip 技能包并安装",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/actions/install": {
+      "post": {
+        "description": "安装技能（body.spec）",
+        "operationId": "webhttp_skills_install_POST__skills_actions_install_api_v1_skills_actions_install_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "安装技能（body.spec）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/actions/toggle": {
+      "post": {
+        "description": "启用/停用技能",
+        "operationId": "webhttp_skills_toggle_POST__skills_actions_toggle_api_v1_skills_actions_toggle_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "启用/停用技能",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/actions/uninstall": {
+      "post": {
+        "description": "卸载技能（body.name）",
+        "operationId": "webhttp_skills_uninstall_POST__skills_actions_uninstall_api_v1_skills_actions_uninstall_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "卸载技能（body.name）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/actions/update": {
+      "post": {
+        "description": "更新已安装技能",
+        "operationId": "webhttp_skills_update_POST__skills_actions_update_api_v1_skills_actions_update_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "更新已安装技能",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/actions/upload-finalize": {
+      "post": {
+        "description": "企业版：按审批结果安装暂存包",
+        "operationId": "webhttp_skills_upload_finalize_POST__skills_actions_upload_finalize_api_v1_skills_actions_upload_finalize_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "企业版：按审批结果安装暂存包",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/actions/upload-stage": {
+      "post": {
+        "description": "企业版：暂存上传包并返回签名描述符",
+        "operationId": "webhttp_skills_upload_stage_POST__skills_actions_upload_stage_api_v1_skills_actions_upload_stage_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "企业版：暂存上传包并返回签名描述符",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/clawhub/actions/download": {
+      "post": {
+        "description": "从 ClawHub 安装",
+        "operationId": "webhttp_skills_clawhub_download_POST__skills_clawhub_actions_download_api_v1_skills_clawhub_actions_download_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "从 ClawHub 安装",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/clawhub/actions/search": {
+      "post": {
+        "description": "搜索 ClawHub",
+        "operationId": "webhttp_skills_clawhub_search_POST__skills_clawhub_actions_search_api_v1_skills_clawhub_actions_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "搜索 ClawHub",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/clawhub/search": {
+      "get": {
+        "description": "搜索 ClawHub（query.q）",
+        "operationId": "webhttp_skills_clawhub_search_GET__skills_clawhub_search_api_v1_skills_clawhub_search_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "搜索 ClawHub（query.q）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/clawhub/token": {
+      "get": {
+        "description": "ClawHub token",
+        "operationId": "webhttp_skills_clawhub_get_token_GET__skills_clawhub_token_api_v1_skills_clawhub_token_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "ClawHub token",
+        "tags": [
+          "skills"
+        ]
+      },
+      "put": {
+        "description": "保存 ClawHub token",
+        "operationId": "webhttp_skills_clawhub_set_token_PUT__skills_clawhub_token_api_v1_skills_clawhub_token_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "保存 ClawHub token",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/enterprise": {
+      "get": {
+        "description": "企业租户已装技能（Gateway 本地表）",
+        "operationId": "webhttp_skills_enterprise_list_GET__skills_enterprise_api_v1_skills_enterprise_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "企业租户已装技能（Gateway 本地表）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/enterprise/actions/install": {
+      "post": {
+        "description": "企业租户安装",
+        "operationId": "webhttp_skills_enterprise_install_POST__skills_enterprise_actions_install_api_v1_skills_enterprise_actions_install_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "企业租户安装",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/enterprise/actions/uninstall": {
+      "post": {
+        "description": "企业租户卸载",
+        "operationId": "webhttp_skills_enterprise_uninstall_POST__skills_enterprise_actions_uninstall_api_v1_skills_enterprise_actions_uninstall_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "企业租户卸载",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/enterprise/sources": {
+      "get": {
+        "description": "列出企业技能源",
+        "operationId": "webhttp_skills_enterprise_source_providers_GET__skills_enterprise_sources_api_v1_skills_enterprise_sources_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出企业技能源",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/enterprise/sources/actions/search": {
+      "post": {
+        "description": "搜索企业技能源（含扩展筛选）",
+        "operationId": "webhttp_skills_enterprise_source_search_POST__skills_enterprise_sources_actions_search_api_v1_skills_enterprise_sources_actions_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "搜索企业技能源（含扩展筛选）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/enterprise/sources/search": {
+      "get": {
+        "description": "搜索企业技能源",
+        "operationId": "webhttp_skills_enterprise_source_search_GET__skills_enterprise_sources_search_api_v1_skills_enterprise_sources_search_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "搜索企业技能源",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/evolution": {
+      "get": {
+        "description": "当前进化配置（query: session_id, name）",
+        "operationId": "webhttp_skills_evolution_get_GET__skills_evolution_api_v1_skills_evolution_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "当前进化配置（query: session_id, name）",
+        "tags": [
+          "skills"
+        ]
+      },
+      "put": {
+        "description": "保存进化配置",
+        "operationId": "webhttp_skills_evolution_save_PUT__skills_evolution_api_v1_skills_evolution_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "保存进化配置",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/evolution/actions/rebuild": {
+      "post": {
+        "description": "重建进化产物",
+        "operationId": "webhttp_skills_evolution_rebuild_POST__skills_evolution_actions_rebuild_api_v1_skills_evolution_actions_rebuild_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "重建进化产物",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/evolution/actions/rollback": {
+      "post": {
+        "description": "进化回滚",
+        "operationId": "webhttp_skills_evolution_rollback_POST__skills_evolution_actions_rollback_api_v1_skills_evolution_actions_rollback_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "进化回滚",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/evolution/archives": {
+      "get": {
+        "description": "进化归档（query: session_id, name）",
+        "operationId": "webhttp_skills_evolution_archives_GET__skills_evolution_archives_api_v1_skills_evolution_archives_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "进化归档（query: session_id, name）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/evolution/status": {
+      "get": {
+        "description": "技能进化状态（query: session_id, name）",
+        "operationId": "webhttp_skills_evolution_status_GET__skills_evolution_status_api_v1_skills_evolution_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能进化状态（query: session_id, name）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/installed": {
+      "get": {
+        "description": "已安装技能",
+        "operationId": "webhttp_skills_installed_GET__skills_installed_api_v1_skills_installed_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "已安装技能",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/marketplace": {
+      "get": {
+        "description": "技能市场列表",
+        "operationId": "webhttp_skills_marketplace_list_GET__skills_marketplace_api_v1_skills_marketplace_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能市场列表",
+        "tags": [
+          "skills"
+        ]
+      },
+      "post": {
+        "description": "添加市场源",
+        "operationId": "webhttp_skills_marketplace_add_POST__skills_marketplace_api_v1_skills_marketplace_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "添加市场源",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/marketplace/actions/remove": {
+      "post": {
+        "description": "移除市场源",
+        "operationId": "webhttp_skills_marketplace_remove_POST__skills_marketplace_actions_remove_api_v1_skills_marketplace_actions_remove_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "移除市场源",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/marketplace/actions/toggle": {
+      "post": {
+        "description": "启停市场源",
+        "operationId": "webhttp_skills_marketplace_toggle_POST__skills_marketplace_actions_toggle_api_v1_skills_marketplace_actions_toggle_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "启停市场源",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/online-search/actions/search": {
+      "post": {
+        "description": "在线搜索技能",
+        "operationId": "webhttp_skills_online_search_search_POST__skills_online_search_actions_search_api_v1_skills_online_search_actions_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "在线搜索技能",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/retrieval/actions/index-build": {
+      "post": {
+        "description": "构建检索索引",
+        "operationId": "webhttp_skills_retrieval_index_build_POST__skills_retrieval_actions_index_build_api_v1_skills_retrieval_actions_index_build_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "构建检索索引",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/retrieval/actions/index-cancel": {
+      "post": {
+        "description": "取消索引构建",
+        "operationId": "webhttp_skills_retrieval_index_cancel_POST__skills_retrieval_actions_index_cancel_api_v1_skills_retrieval_actions_index_cancel_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "取消索引构建",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/retrieval/actions/search": {
+      "post": {
+        "description": "检索技能",
+        "operationId": "webhttp_skills_retrieval_search_POST__skills_retrieval_actions_search_api_v1_skills_retrieval_actions_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "检索技能",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/retrieval/status": {
+      "get": {
+        "description": "技能检索索引状态",
+        "operationId": "webhttp_skills_retrieval_status_GET__skills_retrieval_status_api_v1_skills_retrieval_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能检索索引状态",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/retrieval/tree": {
+      "get": {
+        "description": "技能检索树",
+        "operationId": "webhttp_skills_retrieval_tree_GET__skills_retrieval_tree_api_v1_skills_retrieval_tree_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能检索树",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/skillnet/actions/evaluate": {
+      "post": {
+        "description": "SkillNet 评估",
+        "operationId": "webhttp_skills_skillnet_evaluate_POST__skills_skillnet_actions_evaluate_api_v1_skills_skillnet_actions_evaluate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "SkillNet 评估",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/skillnet/actions/install": {
+      "post": {
+        "description": "SkillNet 安装",
+        "operationId": "webhttp_skills_skillnet_install_POST__skills_skillnet_actions_install_api_v1_skills_skillnet_actions_install_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "SkillNet 安装",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/skillnet/actions/search": {
+      "post": {
+        "description": "SkillNet 搜索",
+        "operationId": "webhttp_skills_skillnet_search_POST__skills_skillnet_actions_search_api_v1_skills_skillnet_actions_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "SkillNet 搜索",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/skillnet/install-status": {
+      "get": {
+        "description": "SkillNet 安装状态（query: session_id, install_id）",
+        "operationId": "webhttp_skills_skillnet_install_status_GET__skills_skillnet_install_status_api_v1_skills_skillnet_install_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "SkillNet 安装状态（query: session_id, install_id）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/sources": {
+      "get": {
+        "description": "列出已配置技能源",
+        "operationId": "webhttp_skills_source_providers_GET__skills_sources_api_v1_skills_sources_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出已配置技能源",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/sources/actions/install": {
+      "post": {
+        "description": "从技能源安装精确版本",
+        "operationId": "webhttp_skills_source_install_POST__skills_sources_actions_install_api_v1_skills_sources_actions_install_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "从技能源安装精确版本",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/sources/actions/search": {
+      "post": {
+        "description": "搜索技能源（含扩展筛选）",
+        "operationId": "webhttp_skills_source_search_POST__skills_sources_actions_search_api_v1_skills_sources_actions_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "搜索技能源（含扩展筛选）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/sources/search": {
+      "get": {
+        "description": "搜索技能源",
+        "operationId": "webhttp_skills_source_search_GET__skills_sources_search_api_v1_skills_sources_search_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "搜索技能源",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/teamskillshub": {
+      "get": {
+        "description": "TeamSkills Hub 信息",
+        "operationId": "webhttp_skills_teamskillshub_info_GET__skills_teamskillshub_api_v1_skills_teamskillshub_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "TeamSkills Hub 信息",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/teamskillshub/actions/delete": {
+      "post": {
+        "description": "删除 TeamSkills Hub 版本",
+        "operationId": "webhttp_skills_teamskillshub_delete_POST__skills_teamskillshub_actions_delete_api_v1_skills_teamskillshub_actions_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "删除 TeamSkills Hub 版本",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/teamskillshub/actions/init": {
+      "post": {
+        "description": "TeamSkills Hub 初始化",
+        "operationId": "webhttp_skills_teamskillshub_init_POST__skills_teamskillshub_actions_init_api_v1_skills_teamskillshub_actions_init_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "TeamSkills Hub 初始化",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/teamskillshub/actions/install": {
+      "post": {
+        "description": "从 TeamSkills Hub 安装",
+        "operationId": "webhttp_skills_teamskillshub_install_POST__skills_teamskillshub_actions_install_api_v1_skills_teamskillshub_actions_install_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "从 TeamSkills Hub 安装",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/teamskillshub/actions/pack": {
+      "post": {
+        "description": "打包技能",
+        "operationId": "webhttp_skills_teamskillshub_pack_POST__skills_teamskillshub_actions_pack_api_v1_skills_teamskillshub_actions_pack_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "打包技能",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/teamskillshub/actions/publish": {
+      "post": {
+        "description": "发布到 TeamSkills Hub",
+        "operationId": "webhttp_skills_teamskillshub_publish_POST__skills_teamskillshub_actions_publish_api_v1_skills_teamskillshub_actions_publish_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "发布到 TeamSkills Hub",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/teamskillshub/actions/search": {
+      "post": {
+        "description": "搜索 TeamSkills Hub",
+        "operationId": "webhttp_skills_teamskillshub_search_POST__skills_teamskillshub_actions_search_api_v1_skills_teamskillshub_actions_search_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "搜索 TeamSkills Hub",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/teamskillshub/actions/validate": {
+      "post": {
+        "description": "校验待发布技能",
+        "operationId": "webhttp_skills_teamskillshub_validate_POST__skills_teamskillshub_actions_validate_api_v1_skills_teamskillshub_actions_validate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "校验待发布技能",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/updates": {
+      "get": {
+        "description": "检查已安装技能更新",
+        "operationId": "webhttp_skills_updates_check_GET__skills_updates_api_v1_skills_updates_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "检查已安装技能更新",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/{name}": {
+      "get": {
+        "description": "技能详情",
+        "operationId": "webhttp_skills_get_GET__skills__name__api_v1_skills__name__get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能详情",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/{name}/files": {
+      "get": {
+        "description": "技能文件列表（工作副本）",
+        "operationId": "webhttp_skills_files_list_GET__skills__name__files_api_v1_skills__name__files_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能文件列表（工作副本）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/{name}/files/content": {
+      "get": {
+        "description": "技能文件预览（工作副本）",
+        "operationId": "webhttp_skills_files_get_GET__skills__name__files_content_api_v1_skills__name__files_content_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能文件预览（工作副本）",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/skills/{name}/versions": {
+      "get": {
+        "description": "技能本地版本列表",
+        "operationId": "webhttp_skills_versions_list_GET__skills__name__versions_api_v1_skills__name__versions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "技能本地版本列表",
+        "tags": [
+          "skills"
+        ]
+      }
+    },
+    "/api/v1/teams": {
+      "get": {
+        "description": "列出本人团队",
+        "operationId": "webhttp_team_list_GET__teams_api_v1_teams_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出本人团队",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/teams/actions/bind-session": {
+      "post": {
+        "description": "将会话绑定到团队",
+        "operationId": "webhttp_team_session_bind_POST__teams_actions_bind_session_api_v1_teams_actions_bind_session_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "将会话绑定到团队",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/teams/bindings": {
+      "get": {
+        "description": "列出团队绑定",
+        "operationId": "webhttp_team_bindings_list_GET__teams_bindings_api_v1_teams_bindings_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出团队绑定",
+        "tags": [
+          "team"
+        ]
+      },
+      "post": {
+        "description": "创建团队绑定",
+        "operationId": "webhttp_team_binding_create_POST__teams_bindings_api_v1_teams_bindings_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "创建团队绑定",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/teams/bindings/actions/generate": {
+      "post": {
+        "description": "生成团队绑定",
+        "operationId": "webhttp_team_binding_generate_POST__teams_bindings_actions_generate_api_v1_teams_bindings_actions_generate_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "生成团队绑定",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/teams/templates": {
+      "get": {
+        "description": "列出团队模板",
+        "operationId": "webhttp_team_templates_list_GET__teams_templates_api_v1_teams_templates_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列出团队模板",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/teams/{team_name}": {
+      "delete": {
+        "description": "删除团队",
+        "operationId": "webhttp_team_delete_DELETE__teams__team_name__api_v1_teams__team_name__delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "删除团队",
+        "tags": [
+          "team"
+        ]
+      }
+    },
+    "/api/v1/workspace/entries": {
+      "delete": {
+        "description": "删除可清理文件或目录（body.relative_paths）",
+        "operationId": "webhttp_workspace_entries_delete_DELETE__workspace_entries_api_v1_workspace_entries_delete",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "删除可清理文件或目录（body.relative_paths）",
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/api/v1/workspace/preview": {
+      "get": {
+        "description": "预览文件正文（二进制 content=null；目录 400）",
+        "operationId": "webhttp_workspace_preview_GET__workspace_preview_api_v1_workspace_preview_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "预览文件正文（二进制 content=null；目录 400）",
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/api/v1/workspace/tree": {
+      "get": {
+        "description": "列工作区目录（相对租户根；含 zone / deletable）",
+        "operationId": "webhttp_workspace_tree_GET__workspace_tree_api_v1_workspace_tree_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列工作区目录（相对租户根；含 zone / deletable）",
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/api/v1/workspace/usage": {
+      "get": {
+        "description": "查询本人工作区用量与配额状态",
+        "operationId": "webhttp_workspace_usage_GET__workspace_usage_api_v1_workspace_usage_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "查询本人工作区用量与配额状态",
+        "tags": [
+          "workspace"
+        ]
+      }
+    },
+    "/share-api/jobs": {
+      "get": {
+        "operationId": "share_job_for_session_share_api_jobs_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "当前会话的分享任务",
+        "tags": [
+          "share"
+        ]
+      }
+    },
+    "/share-api/jobs/{job_id}": {
+      "get": {
+        "operationId": "share_job_status_share_api_jobs__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "分享任务状态",
+        "tags": [
+          "share"
+        ]
+      }
+    },
+    "/share-api/jobs/{job_id}/download": {
+      "get": {
+        "operationId": "share_job_download_share_api_jobs__job_id__download_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "下载分享图",
+        "tags": [
+          "share"
+        ]
+      }
+    },
+    "/share-api/jobs/{job_id}/snapshot": {
+      "get": {
+        "operationId": "share_job_snapshot_share_api_jobs__job_id__snapshot_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "分享快照",
+        "tags": [
+          "share"
+        ]
+      }
+    }
+  }
+}

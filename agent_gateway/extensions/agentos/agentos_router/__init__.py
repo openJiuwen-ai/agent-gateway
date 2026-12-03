@@ -26,6 +26,7 @@ _EXPORTS = {
     "normalize_agent_key_fields": "agent_manager",
     "AgentOSRouter": "extension",
     "register_extensions": "extension",
+    "AgentFailure": "models",
     "AgentInfo": "models",
     "AgentStatus": "models",
     "ImageInfo": "models",

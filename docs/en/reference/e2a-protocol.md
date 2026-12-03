@@ -442,6 +442,11 @@ Every outbound record from Agent → Gateway → client (including each streamin
 - Normal completion: **exactly one** record has **`is_final: true`**.
 - Abnormal cases (disconnect, crash): an `is_final` frame may be missing; use timeouts and connection state—this spec does not require a synthetic final frame.
 
+Gateway consumes an `is_complete: true` transport completion marker without publishing a client business event.
+The marker may carry a Runtime-injected `execution_id`; it must not produce an extra empty `chat.final`.
+Explicitly typed business events, including an empty `chat.final`, still pass through. Payloads with content, errors, or other business fields are not discarded as completion markers.
+An execution-tagged completion marker received through server push is consumed without cancelling an active RPC stream. Legacy abort markers without `execution_id` retain their existing stream cancellation behavior.
+
 ### 12.4 L1: envelope fields
 
 | Field | Type | Required | Description |

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -12,6 +13,29 @@ from fastapi import FastAPI
 from starlette.responses import JSONResponse
 
 from agent_gateway.cron.live_bus import CronLiveBus
+from agent_gateway.cron.live_bus import _redis_timeout_kind
+from agent_gateway.extensions.redis.redis_client import _block_pubsub_until_message
+
+
+def test_live_window_evicts_oldest_distinct_frame_for_all_viewers() -> None:
+    bus = CronLiveBus(replay_size=1)
+    sid = "cron_fifo"
+    viewers = [bus.subscribe(sid, replay=False) for _ in range(2)]
+    frames = [
+        {"event": "chat.delta", "payload": {"live_seq": seq, "content": "same token"}}
+        for seq in range(bus._seen_size + 1)
+    ]
+
+    for frame in frames[:-1]:
+        bus.publish(sid, frame)
+    bus.publish(sid, frames[0])  # Still in the window; a duplicate must not refresh its position.
+    bus.publish(sid, frames[-1])
+    bus.publish(sid, frames[1])  # Still remembered.
+    bus.publish(sid, frames[0])  # Evicted; deliver again.
+
+    for queue in viewers:
+        assert [queue.get_nowait() for _ in range(queue.qsize())] == [*frames, frames[0]]
+        bus.unsubscribe(sid, queue)
 
 
 def test_late_subscriber_replays_cron_final() -> None:
@@ -167,21 +191,30 @@ def test_redis_replay_skips_frames_already_live_delivered(monkeypatch) -> None:
 
     async def _run() -> None:
         frame = {"event": "chat.delta", "payload": {"content": "live", "live_seq": 3}}
+        remote = {"event": "chat.final", "payload": {"content": "done", "live_seq": 4}}
+        release = asyncio.Event()
+
+        async def backlog(*args):
+            await release.wait()
+            return [_encode_wire(origin="other-pod", frame=item) for item in (frame, remote)]
+
         client = AsyncMock()
-        client.lrange.return_value = [_encode_wire(origin="other-pod", frame=frame)]
+        client.lrange.side_effect = backlog
         monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
         bus = CronLiveBus()
+        monkeypatch.setattr(bus, "_ensure_redis_bridge", AsyncMock())
         sid = "cron_replay_double_delivery"
-        queue: asyncio.Queue = asyncio.Queue()
-        bus._subscribers[sid] = {queue}
-        bus.publish(sid, frame)
-        assert await asyncio.wait_for(queue.get(), timeout=1) == frame
-
-        await bus._redis_replay_into(sid, queue, set())
-
-        assert queue.empty()
-        bus.unsubscribe(sid, queue)
-        assert queue not in bus._queue_seen
+        queue = bus.subscribe(sid)
+        try:
+            bus.publish(sid, frame)
+            assert queue.get_nowait() == frame
+            release.set()
+            assert await asyncio.wait_for(queue.get(), timeout=1) == {**remote, "replay": True}
+            assert queue.empty()
+            await asyncio.sleep(0)  # Let the replay task's completion callback run.
+            assert queue not in bus._queue_seen
+        finally:
+            bus.unsubscribe(sid, queue)
 
     asyncio.run(_run())
 
@@ -212,3 +245,202 @@ def test_redis_replay_still_delivers_frames_seen_by_previous_queue(monkeypatch) 
         bus.unsubscribe(sid, second)
 
     asyncio.run(_run())
+
+
+def test_redis_publish_is_serialized_under_burst(monkeypatch) -> None:
+    """密集 publish 不得并发借多个 Redis 连接（否则 pool=10 会 MaxConnectionsError）。"""
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        in_flight = 0
+        max_in_flight = 0
+        calls = 0
+
+        class _FakeRedis:
+            async def push_trim_expire_publish(self, **_kwargs):
+                nonlocal in_flight, max_in_flight, calls
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                calls += 1
+                await asyncio.sleep(0.01)
+                in_flight -= 1
+
+        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: _FakeRedis())
+        sid = "__cron___burst_serialize"
+        for i in range(20):
+            bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
+
+        for _ in range(100):
+            q = bus._redis_pub_queue
+            if q is not None and q.empty() and calls >= 20:
+                break
+            await asyncio.sleep(0.02)
+        assert calls == 20
+        assert max_in_flight == 1
+
+    asyncio.run(_run())
+
+
+def test_redis_clear_waits_behind_queued_publishes(monkeypatch) -> None:
+    """clear_session 必须排在已入队写帧之后，避免删键后被积压帧写回。"""
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        order: list[str] = []
+
+        class _FakeRedis:
+            async def push_trim_expire_publish(self, **_kwargs):
+                order.append("publish")
+                await asyncio.sleep(0.01)
+
+            async def delete(self, _key):
+                order.append("delete")
+
+        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: _FakeRedis())
+        sid = "__cron___clear_after_publish"
+        for i in range(3):
+            bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
+        bus.clear_session(sid)
+
+        for _ in range(100):
+            q = bus._redis_pub_queue
+            if q is not None and q.empty() and order == ["publish", "publish", "publish", "delete"]:
+                break
+            await asyncio.sleep(0.02)
+        assert order == ["publish", "publish", "publish", "delete"]
+
+    asyncio.run(_run())
+
+
+def test_pubsub_read_uses_bounded_idle_timeout() -> None:
+    class _Conn:
+        socket_timeout = 10.0
+
+    class _Pubsub:
+        connection = _Conn()
+
+    pubsub = _Pubsub()
+    restore = _block_pubsub_until_message(pubsub, idle_timeout=45)
+    assert pubsub.connection.socket_timeout == 45.0
+    assert restore is not None
+    restore()
+    assert pubsub.connection.socket_timeout == 10.0
+    assert _block_pubsub_until_message(object()) is None
+    # idle 下限 30s，避免又套回普通命令的短超时
+    restore_floor = _block_pubsub_until_message(pubsub, idle_timeout=5)
+    assert pubsub.connection.socket_timeout == 30.0
+    assert restore_floor is not None
+    restore_floor()
+    assert pubsub.connection.socket_timeout == 10.0
+
+
+def test_redis_timeout_kind_distinguishes_idle_and_connect() -> None:
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    assert _redis_timeout_kind(RedisTimeoutError("Timeout reading from redis")) == "idle"
+    assert _redis_timeout_kind(RedisTimeoutError("Timeout connecting to server")) == "connect"
+    assert _redis_timeout_kind(RuntimeError("boom")) is None
+    try:
+        raise TimeoutError("built-in")
+    except TimeoutError as builtin_exc:
+        assert _redis_timeout_kind(builtin_exc) is None
+
+
+def test_redis_bridge_idle_timeout_is_not_a_failure(caplog) -> None:
+    """频道安静触发的读超时不是 Redis 故障，不能打警告、也不能越等越久。"""
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        sid = "__cron___idle_timeout"
+        calls = {"n": 0}
+
+        class _Client:
+            def subscribe(self, _channel: str):
+                async def _gen():
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise RedisTimeoutError("Timeout reading from redis")
+                    yield json.dumps(
+                        {
+                            "o": "other-pod",
+                            "f": {
+                                "event": "chat.delta",
+                                "payload": {"content": "还在", "live_seq": 1},
+                            },
+                        },
+                        ensure_ascii=False,
+                    )
+                    await asyncio.Event().wait()
+
+                return _gen()
+
+        import agent_gateway.cron.live_bus as live_bus_mod
+
+        original = live_bus_mod._redis_client
+        live_bus_mod._redis_client = lambda: _Client()
+        queue = bus.subscribe(sid, replay=False)
+        try:
+            frame = await asyncio.wait_for(queue.get(), timeout=1)
+            assert frame["payload"]["content"] == "还在"
+            assert calls["n"] >= 2
+        finally:
+            bus.unsubscribe(sid, queue)
+            live_bus_mod._redis_client = original
+            await asyncio.sleep(0)
+
+    with caplog.at_level("WARNING", logger="agent_gateway.cron.live_bus"):
+        asyncio.run(_run())
+    assert not any("redis bridge error" in r.message for r in caplog.records)
+
+
+def test_redis_bridge_connect_timeout_backs_off_and_warns(caplog) -> None:
+    """连接超时不能当 idle：要退避，连续失败后仍打 warning。"""
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    async def _run() -> None:
+        bus = CronLiveBus()
+        sid = "__cron___connect_timeout"
+        calls = {"n": 0}
+        slept: list[float] = []
+
+        class _Client:
+            def subscribe(self, _channel: str):
+                async def _gen():
+                    calls["n"] += 1
+                    if False:  # 保持 async generator，供 async for 使用
+                        yield ""
+                    raise RedisTimeoutError("Timeout connecting to server")
+
+                return _gen()
+
+        import agent_gateway.cron.live_bus as live_bus_mod
+
+        original = live_bus_mod._redis_client
+        original_sleep = asyncio.sleep
+
+        async def _track_sleep(delay: float, result=None):
+            slept.append(float(delay))
+            if delay > 0:
+                await original_sleep(0)
+            return result
+
+        live_bus_mod._redis_client = lambda: _Client()
+        asyncio.sleep = _track_sleep  # type: ignore[assignment]
+        queue = bus.subscribe(sid, replay=False)
+        try:
+            for _ in range(80):
+                if calls["n"] >= 3 and any(x >= 0.5 for x in slept):
+                    break
+                await original_sleep(0.02)
+            assert calls["n"] >= 3
+            assert any(x >= 0.5 for x in slept)
+        finally:
+            bus.unsubscribe(sid, queue)
+            live_bus_mod._redis_client = original
+            asyncio.sleep = original_sleep
+            await original_sleep(0)
+
+    with caplog.at_level("DEBUG", logger="agent_gateway.cron.live_bus"):
+        asyncio.run(_run())
+    assert any("redis bridge error" in r.message for r in caplog.records)

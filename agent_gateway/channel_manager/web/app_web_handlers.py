@@ -2198,6 +2198,14 @@ async def _pre_persist_large_media(
     return params
 
 
+def _bind_session_close_release(channel: Any, message_handler: Any) -> None:
+    """Route Session close cleanup to the owner of completion waits."""
+    release = getattr(message_handler, "release_session_completion_waits", None)
+    register = getattr(channel, "set_session_close_hook", None)
+    if callable(release) and callable(register):
+        register(release)
+
+
 def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     """注册 Web 前端需要的 method 与 on_connect。
     on_config_saved: 可选，config.set 写回后调用的回调；
@@ -2211,6 +2219,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     agent_client = bind.agent_client
     message_handler = bind.message_handler
     channel_manager = bind.channel_manager
+    _bind_session_close_release(channel, message_handler)
     on_config_saved = bind.on_config_saved
     heartbeat_service = bind.heartbeat_service
     cron_controller = bind.cron_controller
@@ -2519,7 +2528,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             if not isinstance(parameters, dict):
                 parameters = {}
             reasoning_level = parameters.get("reasoning_level", "")
+            # 用模板 template_id 作为稳定业务 id，供前端 session.selection.set 切换。
+            stable_id = str(entity.get("template_id") or "").strip() or f"ent-{idx}-{model_name}"
             result.append({
+                "model_id": stable_id,
                 "model_name": model_name,
                 "api_base": str(entity.get("api_base") or "").strip(),
                 "api_key": "",
@@ -5104,6 +5116,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
             conf = cm.get_conf("wechat")
             new_conf = clear_wechat_bound_session(conf)
+            # 解绑后旧凭据对应的 iLink context_token 已失效，立即释放缓存。
+            wechat_channel = cm.get_channel("wechat")
+            release = getattr(wechat_channel, "release_context_tokens", None)
+            if callable(release):
+                release()
             await reset_wechat_login_ui_state()
             # 若 YAML 里 bot_token 本就为空，仅删凭据文件时 dict 与上次相同，
             # _should_restart_channel 不会重启，扫码 UI 会一直停在 idle
@@ -6015,15 +6032,18 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("project.remove", _project_remove)
     channel.register_method("project.restore", _project_restore)
     from agent_gateway.channel_manager.web.lifecycle_handlers import (
+        compose_session_deleted_hooks,
         register_lifecycle_handlers,
         release_session_alias_hook,
+        release_session_context_hook,
     )
     register_lifecycle_handlers(
         channel,
         lambda: _resolve(agent_client),
         lambda: _resolve(cron_controller),
-        on_session_deleted=release_session_alias_hook(
-            lambda: _resolve(message_handler)
+        on_session_deleted=compose_session_deleted_hooks(
+            release_session_alias_hook(lambda: _resolve(message_handler)),
+            release_session_context_hook(lambda: _resolve(message_handler)),
         ),
     )
     channel.register_method("project.pinned_sessions", _project_pinned_sessions)

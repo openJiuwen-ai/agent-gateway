@@ -22,7 +22,7 @@ from e2a.agent_models import AgentResponse
 from agent_gateway.extensions.agentos.agentos_router import router_client
 from agent_gateway.extensions.agentos.agentos_router.registry_client import RegistryClient, RegistryConfig, RegistryValidationError
 from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
-from agent_gateway.extensions.agentos.agentos_router.backend import SandboxInfo
+from agent_gateway.extensions.agentos.agentos_router.backend import AgentTimeoutError, SandboxInfo
 
 
 def _setup_trace(monkeypatch, request_id="r", method="chat.send", connection_id="c"):
@@ -156,6 +156,59 @@ async def test_shared_trace_non_owner_ws_links_creation(monkeypatch):
         first.finish("success")
         second.finish("success")
         await telemetry.shutdown_gateway_telemetry()
+
+
+async def test_sandbox_create_carries_trace_context(setup_router, monkeypatch):
+    router, yuanrong, registry, entered, release, sockets, exporter = setup_router
+    registry.release.set()
+    calls = []
+    original = yuanrong.create_sandbox
+
+    async def create_sandbox(**kwargs):
+        calls.append(dict(kwargs))
+        return await original(**kwargs)
+
+    monkeypatch.setattr(yuanrong, 'create_sandbox', create_sandbox)
+    root = start_message('first', '11111111-1111-1111-1111-111111111111')
+    with telemetry.bind_request_trace(root):
+        await asyncio.wait_for(router._warmup_user_agent('u1'), 5)
+    await _wait_for(lambda: bool(named(exporter, 'gw.agent.create')))
+    create = named(exporter, 'gw.agent.create')[0]
+    env_vars = calls[0]['env_vars']
+    parts = env_vars['TRACEPARENT'].split('-')
+    assert parts[0] == '00'
+    assert int(parts[1], 16) == create.context.trace_id
+    assert int(parts[2], 16) == create.context.span_id
+    assert env_vars[router_client.AGENT_GENERATION_ENV]
+    assert 'TRACESTATE' not in env_vars
+    root.finish('success')
+
+
+async def test_sandbox_create_replay_keeps_frozen_trace_context(setup_router, monkeypatch):
+    router, yuanrong, registry, entered, release, sockets, exporter = setup_router
+    registry.release.set()
+    calls = []
+    original = yuanrong.create_sandbox
+
+    async def create_sandbox(**kwargs):
+        calls.append(dict(kwargs.get('env_vars')))
+        if len(calls) == 1:
+            raise AgentTimeoutError('response lost')
+        return await original(**kwargs)
+
+    monkeypatch.setattr(yuanrong, 'create_sandbox', create_sandbox)
+    first = start_message('first', '11111111-1111-1111-1111-111111111111')
+    with telemetry.bind_request_trace(first):
+        await asyncio.wait_for(router._warmup_user_agent('u1'), 5)
+    second = start_message('second', '22222222-2222-2222-2222-222222222222')
+    with telemetry.bind_request_trace(second):
+        await asyncio.wait_for(router._warmup_user_agent('u1'), 5)
+    assert len(calls) == 2
+    assert calls[1] == calls[0]
+    parts = calls[0]['TRACEPARENT'].split('-')
+    assert parts[0] == '00' and len(parts[1]) == 32 and len(parts[2]) == 16
+    first.finish('success')
+    second.finish('success')
 
 
 @pytest.mark.parametrize("cached", [False, True])

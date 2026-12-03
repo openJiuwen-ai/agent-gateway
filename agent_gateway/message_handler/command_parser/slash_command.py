@@ -55,6 +55,7 @@ class ModeSubcommand(str, Enum):
     AGENT_WORK_PLAN = "agent.work.plan"
     AGENT_CODE_NORMAL = "agent.code.normal"
     AGENT_CODE_PLAN = "agent.code.plan"
+    MINIMAL = "minimal"
     TEAM_WORK_NORMAL = "team.work.normal"
     TEAM_WORK_PLAN = "team.work.plan"
     TEAM_CODE_NORMAL = "team.code.normal"

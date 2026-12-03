@@ -573,7 +573,144 @@ async def test_cron_push_rejects_followup_in_persisted_execution_session(
     )
 
     session_metadata_provider.assert_awaited_once_with(
-        "web_cron_execution", enable_writeback=False, user_id="user",
+        "web_cron_execution", enable_writeback=False, user_id="user", metadata=None,
     )
     assert controller.create_params is None
     assert "unavailable" in handler._push_cron_command_ack.call_args.kwargs["data"]["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("chat_route_keys", [("group_id", "bot_id"), ("group_id",), ("bot_id",), ()])
+@pytest.mark.parametrize("is_cron_session", [False, True])
+async def test_enterprise_cron_create_routes_session_metadata(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, chat_route_keys: tuple[str, ...], is_cron_session: bool,
+) -> None:
+    from e2a.message import ReqMethod
+    from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
+
+    from agent_gateway.cron.controller import CronController
+    from agent_gateway.cron.store import CronJobStore
+    from agent_gateway.extensions.runtime_management_extension.invoke_ids import (
+        apply_invoke_ids_to_envelope,
+    )
+    from agent_gateway.routing import session_metadata_remote
+    from agent_gateway.southbound.orchestration.delegated_router import identity_from_envelope
+
+    session_id = "web_session"
+    session_route = ("group-1", "bot-1", "user-1")
+    group_id, bot_id, user_id = session_route
+    expected_metadata = {"cron_id": "parent-job"} if is_cron_session else {}
+
+    async def read_session_metadata(envelope):
+        apply_invoke_ids_to_envelope(envelope)
+        sid, gid, bid, _, uid = identity_from_envelope(envelope)
+        assert sid == session_id
+        assert (gid, bid, uid) == session_route
+        assert envelope.method == ReqMethod.SESSION_GET_METADATA.value
+        assert envelope.params["enable_writeback"] is False
+        return SimpleNamespace(ok=True, payload=expected_metadata)
+
+    read = AsyncMock(side_effect=read_session_metadata)
+    client = SimpleNamespace(send_request=read)
+    store = CronJobStore(path=tmp_path / "cron_jobs.json")
+    scheduler = SimpleNamespace(
+        reload=AsyncMock(),
+        project_execution_allowed=AsyncMock(return_value=True),
+    )
+    handler = _bare_handler(client, CronController(store=store, scheduler=scheduler))
+    handler._push_cron_command_ack = AsyncMock()
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    monkeypatch.setattr(
+        "agent_gateway.cron.enterprise_model.resolve_enterprise_cron_model",
+        AsyncMock(return_value="test-model"),
+    )
+    monkeypatch.setattr(session_metadata_remote, "_agent_client", client)
+    provider = session_metadata_remote.SessionMetadataRemoteProvider()
+    monkeypatch.setattr(
+        "agent_gateway.common.external_providers.provider",
+        lambda domain: {PROVIDER_DOMAIN_SESSION_METADATA: provider}[domain],
+    )
+
+    params = {
+        "name": "Test schedule",
+        "description": "Local test reminder",
+        "cron_expr": "0 0 9 * * ? *",
+        "targets": "web",
+    }
+    params.update(group_id="tool-group", bot_id="tool-bot", user_id="tool-user")
+    tenant = {"group_id": group_id, "bot_id": bot_id}
+    if chat_route_keys:
+        handler._stream_metadata["req-create"] = {
+            "user_id": user_id,
+            "routing": {key: tenant[key] for key in chat_route_keys},
+        }
+    push_route = {key: value for key, value in tenant.items() if key not in chat_route_keys}
+    if len(chat_route_keys) == len(tenant):
+        push_route = {"group_id": "stale-group", "bot_id": "stale-bot"}
+
+    wire = _cron_push_wire(
+        request_id="req-create",
+        session_id=session_id,
+        body={"action": "create", "data": params, "command_id": "cmd-create"},
+        metadata={
+            "_jiuwenswarm_cron_owner_user_id": user_id,
+            **{f"_jiuwenswarm_cron_owner_{key}": f" {value} " for key, value in push_route.items()},
+        },
+    )
+    await handler._handle_agent_server_push(wire)
+
+    read.assert_awaited_once()
+    ack = handler._push_cron_command_ack.call_args.kwargs
+    assert (ack["group_id"], ack["bot_id"], ack["user_id"]) == session_route
+    result = ack["data"]
+    if is_cron_session:
+        assert result == {"error": "Cron commands are unavailable in cron execution sessions"}
+        assert await store.list_jobs() == []
+    else:
+        assert "error" not in result
+        job = await store.get_job(result["id"])
+        assert job is not None
+        assert (job.group_id, job.bot_id, job.user_id) == session_route
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("chat_route", "owner_route", "owner_user", "expected_ack_route"),
+    [
+        ({}, {}, "user-1", (None, None, "user-1")),
+        (
+            {"group_id": "group-1"},
+            {"group_id": "stale-group", "bot_id": "stale-bot"},
+            "user-1",
+            ("group-1", None, "user-1"),
+        ),
+        ({"group_id": "group-1", "bot_id": "bot-1"}, {}, None, ("group-1", "bot-1", None)),
+    ],
+)
+async def test_enterprise_cron_create_requires_complete_trusted_identity(
+    monkeypatch, chat_route, owner_route, owner_user, expected_ack_route,
+):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    controller = _CapturingCronController()
+    handler = _bare_handler(object(), controller)
+    handler._stream_metadata["req-create"] = {"routing": chat_route}
+    handler._push_cron_command_ack = AsyncMock()
+
+    await handler._handle_cron_push_payload(
+        payload={
+            "action": "create",
+            "command_id": "cmd-create",
+            "data": {"group_id": "tool-group", "bot_id": "tool-bot", "user_id": "tool-user"},
+        },
+        request_id="req-create",
+        channel_id="web",
+        session_id=None,
+        metadata=None,
+        user_id=owner_user,
+        owner_routing=owner_route,
+    )
+
+    assert controller.create_params is None
+    ack = handler._push_cron_command_ack.call_args.kwargs
+    assert (ack["group_id"], ack["bot_id"], ack["user_id"]) == expected_ack_route
+    assert ack["data"] == {"error": "enterprise cron requires group_id, bot_id and user_id"}

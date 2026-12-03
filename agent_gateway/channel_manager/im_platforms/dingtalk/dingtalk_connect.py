@@ -6,8 +6,9 @@ import logging
 import os
 import re
 import time
-from pathlib import Path
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 import httpx
@@ -36,6 +37,60 @@ logger = logging.getLogger(__name__)
 _TOKEN_RETRY_SECONDS = 30.0
 # Swarm membership checks can run three CLI calls, each with a 30-second limit.
 _LIFECYCLE_ACK_TIMEOUT_SECONDS = 120.0
+
+# Reuse compiled patterns on the chat.final fallback-file path.
+_WORKSPACE_FILENAME_PATTERN = re.compile(
+    r'["\'「「【《]([^"\'」」】》]+\.\w{1,10})["\'」」】》]'
+)
+
+
+@lru_cache(maxsize=64)
+def _workspace_path_pattern(workspace_dir: str) -> re.Pattern[str]:
+    """Compile the absolute workspace-path matcher once per workspace."""
+    return re.compile(
+        r'(?:^|["\'「「【《\s])('
+        + re.escape(workspace_dir)
+        + r'[^\s"\'」」】》]+\.\w{1,10})(?:$|["\'」」】》\s])',
+        re.MULTILINE,
+    )
+
+
+def _resolve_workspace_file(
+    workspace_dir: str,
+    candidate: str,
+    *,
+    filename_only: bool = False,
+) -> str | None:
+    """Return a real file path only when it stays inside the workspace."""
+    try:
+        workspace = Path(workspace_dir).resolve()
+        if filename_only:
+            filename = Path(candidate)
+            if (
+                filename.is_absolute()
+                or (os.name == "nt" and PureWindowsPath(candidate).drive)
+                or filename.name != candidate
+                or "/" in candidate
+                or "\\" in candidate
+            ):
+                return None
+            candidate_path = workspace / filename
+        else:
+            candidate_path = Path(candidate)
+
+        resolved = candidate_path.resolve()
+        resolved.relative_to(workspace)
+        if not resolved.is_file():
+            return None
+        return str(resolved)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _file_path_key(path: str) -> str:
+    """Normalize local file paths so aliases share one deduplication key."""
+    key = os.path.realpath(path)
+    return os.path.normcase(key) if os.name == "nt" else key
 
 
 class DingTalkConfig(BaseModel):
@@ -1153,7 +1208,8 @@ class DingTalkChannel(BaseChannel):
                 continue
 
             # 检查是否已发送
-            if file_path in self._sent_file_paths_by_req[request_id]:
+            file_path_key = _file_path_key(file_path)
+            if file_path_key in self._sent_file_paths_by_req[request_id]:
                 continue
 
             # 根据文件类型选择发送方法
@@ -1205,7 +1261,7 @@ class DingTalkChannel(BaseChannel):
                         )
                     )
 
-                self._sent_file_paths_by_req[request_id].add(file_path)
+                self._sent_file_paths_by_req[request_id].add(file_path_key)
                 logger.info(f"钉钉文件已发送: {file_name}")
 
             except Exception as e:
@@ -1409,26 +1465,22 @@ class DingTalkChannel(BaseChannel):
 
         # 模式1：完整绝对路径匹配
         # 匹配类似 /home/xxx/.jiuwenswarm/agent/workspace/xxx.ext 的路径
-        path_pattern = re.compile(
-            r'(?:^|["\'「「【《\s])(' + re.escape(workspace_dir) + r'[^\s"\'」」】》]+\.\w{1,10})(?:$|["\'」」】》\s])',
-            re.MULTILINE
-        )
+        path_pattern = _workspace_path_pattern(workspace_dir)
         for match in path_pattern.finditer(text):
-            path = match.group(1).strip()
-            if os.path.isfile(path):
-                found_files.append(path)
+            resolved = _resolve_workspace_file(workspace_dir, match.group(1).strip())
+            if resolved and resolved not in found_files:
+                found_files.append(resolved)
 
         # 模式2：从引号/书名号中提取文件名
         # 匹配 "filename.ext"、'filename.ext'、「filename.ext」、《filename.ext》
-        filename_pattern = re.compile(
-            r'["\'「「【《]([^"\'」」】》]+\.\w{1,10})["\'」」】》]'
-        )
-        for match in filename_pattern.finditer(text):
+        for match in _WORKSPACE_FILENAME_PATTERN.finditer(text):
             filename = match.group(1).strip()
-            # 在 workspace 下查找同名文件
-            potential_path = os.path.join(workspace_dir, filename)
-            if os.path.isfile(potential_path) and potential_path not in found_files:
-                found_files.append(potential_path)
+            # Bare filenames may only resolve to a direct child of workspace.
+            resolved = _resolve_workspace_file(
+                workspace_dir, filename, filename_only=True
+            )
+            if resolved and resolved not in found_files:
+                found_files.append(resolved)
 
         return found_files
 
@@ -1455,7 +1507,7 @@ class DingTalkChannel(BaseChannel):
         sent_paths = self._sent_file_paths_by_req.get(request_id, set())
 
         # 过滤已发送的文件
-        new_files = [p for p in file_paths if p not in sent_paths]
+        new_files = [p for p in file_paths if _file_path_key(p) not in sent_paths]
         if not new_files:
             return
 

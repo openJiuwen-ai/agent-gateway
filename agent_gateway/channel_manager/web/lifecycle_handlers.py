@@ -32,6 +32,24 @@ def release_session_alias_hook(resolve_message_handler):
     return hook
 
 
+def release_session_context_hook(resolve_message_handler):
+    """Build the ``on_session_deleted`` hook that frees per-session context.
+
+    The handler keeps the last user query and last human originator per
+    Session so follow-up RPCs can be attributed. A deleted Session never comes
+    back, so those entries are released at the same moment the deletion is
+    confirmed.
+    """
+
+    async def hook(_project_id, session_id):
+        handler = resolve_message_handler()
+        forget = getattr(handler, "forget_session_context", None)
+        if callable(forget):
+            forget(session_id)
+
+    return hook
+
+
 def compose_session_deleted_hooks(*hooks):
     """Compose one or more ``(project_id, session_id)`` deletion hooks."""
     active = [hook for hook in hooks if callable(hook)]

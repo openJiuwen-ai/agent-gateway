@@ -12,6 +12,15 @@ import os
 import time
 from typing import Any
 
+from agent_gateway.application.channel_runtime import (
+    ChannelRuntime,
+    ChannelSpec,
+    LifecycleState,
+    SharedInboundAdapter,
+)
+from agent_gateway.channel_manager.catalog import describe, resolve_family
+from agent_gateway.routing.keys import ChannelKey
+
 logger = logging.getLogger("gateway")
 _FEISHU_DEFAULT_API_BASE = "https://open.feishu.cn"
 _DINGTALK_DEFAULT_API_BASE = "https://api.dingtalk.com"
@@ -72,18 +81,17 @@ class OptionalChannels:
         self._feishu_task = None
         self._xiaoyi_channel = None
         self._xiaoyi_task = None
-        self._telegram_channel = None
-        self._telegram_task = None
-        self._discord_channel = None
-        self._discord_task = None
-        self._slack_channel = None
-        self._slack_task = None
-        self._whatsapp_channel = None
-        self._whatsapp_task = None
-        self._wecom_channel = None
-        self._wecom_task = None
-        self._wechat_channel = None
-        self._wechat_task = None
+        # 已迁移到统一生命周期的族按 ChannelKey 记录运行实例；其余族暂留私有字段。
+        self._runtimes: dict[ChannelKey, ChannelRuntime] = {}
+        # 预建各族锁，避免在配置回调（可能被测试替换 asyncio）里再构造锁。
+        self._family_locks: dict[str, asyncio.Lock] = {
+            name: asyncio.Lock()
+            for name in (
+                "feishu", "feishu_enterprise", "xiaoyi", "dingtalk", "welink",
+                "telegram", "whatsapp", "discord", "slack", "wecom", "wechat", "ssh",
+            )
+        }
+        self._shared_inbound = SharedInboundAdapter()
         self._ssh_channel = None
         self._ssh_task = None
         self._feishu_enterprise_channels: dict[str, Any] = {}
@@ -244,6 +252,280 @@ class OptionalChannels:
             all_fields_present = all(conf.get(f) for f in required_fields)
             return all_fields_present, f"missing {','.join(required_fields)}" if not all_fields_present else ""
         return bool(enabled_raw), "enabled = false" if not enabled_raw else ""
+
+    # ---- 统一生命周期：按 ChannelKey 建运行记录 + diff/reconcile ----
+
+    def _family_runtime_keys(self, family: str) -> list[ChannelKey]:
+        return [k for k in self._runtimes if resolve_family(k.channel_id) == family]
+
+    async def _reconcile(self, family: str, section: Any, *, force: bool = False) -> None:
+        async with self._family_locks[family]:
+            desired = self._build_specs(family, section)
+            current = {k: self._runtimes[k] for k in self._family_runtime_keys(family)}
+            for key in current.keys() - desired.keys():
+                await self._stop_runtime(key)
+            for key, spec in desired.items():
+                rt = current.get(key)
+                # force 对应 mark_channel_restart_pending：配置快照未变也须重启
+                # （如微信解绑仅删凭据文件、YAML 不变，但运行实例仍持旧凭据）。
+                if force or rt is None or rt.effective != spec.config:
+                    if rt is not None:
+                        await self._stop_runtime(key)
+                    await self._start_runtime(key, spec)
+
+    def _build_specs(self, family: str, section: Any) -> dict[ChannelKey, ChannelSpec]:
+        builder = getattr(self, f"_specs_{family}", None)
+        return builder(section) if builder is not None else {}
+
+    async def _start_runtime(self, key: ChannelKey, spec: ChannelSpec) -> None:
+        rt = ChannelRuntime(key=key, descriptor=describe(key.channel_id), desired=spec.config)
+        self._runtimes[key] = rt
+        rt.state = LifecycleState.STARTING
+        try:
+            channel = await spec.factory()
+        except Exception as exc:
+            rt.state = LifecycleState.FAILED
+            rt.last_error = str(exc)
+            raise
+        rt.channel = channel
+        self._shared_inbound.register(self._channel_manager, key, channel)
+        rt.effective = spec.config
+        task = asyncio.create_task(self._run_channel(rt), name=f"{key.channel_id}-{key.app_id}")
+        rt.start_task = task
+        channel.start_task = task
+        task.add_done_callback(lambda t: self._on_start_done(rt, t))
+
+    async def _run_channel(self, rt: ChannelRuntime) -> None:
+        # 启动任务已建立并进入执行即标记 RUNNING；start() 长期阻塞直至停止或退出。
+        rt.state = LifecycleState.RUNNING
+        await rt.channel.start()
+
+    @staticmethod
+    def _on_start_done(rt: ChannelRuntime, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            rt.state = LifecycleState.FAILED
+            rt.last_error = str(exc)
+        else:
+            rt.state = LifecycleState.STOPPED
+
+    async def _stop_runtime(self, key: ChannelKey) -> None:
+        rt = self._runtimes.pop(key, None)
+        if rt is None:
+            return
+        rt.state = LifecycleState.STOPPING
+        await self._stop_channel(rt.channel, rt.start_task, key.channel_id, unregister=False)
+        if rt.channel is not None:
+            self._channel_manager.unregister_channel(key)
+        rt.state = LifecycleState.STOPPED
+
+    async def _stop_family_runtimes(self, family: str) -> None:
+        for key in self._family_runtime_keys(family):
+            await self._stop_runtime(key)
+
+    # ---- 单实例 IM 族的期望描述与惰性构造 ----
+
+    def _single_instance_spec(self, family: str, section: Any, enabled: bool, create) -> dict[ChannelKey, ChannelSpec]:
+        if not enabled:
+            return {}
+        key = ChannelKey(family, "default")
+        return {key: ChannelSpec(key=key, config=section, factory=lambda: create(section))}
+
+    def _specs_telegram(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.telegram missing or invalid, TelegramChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["bot_token"])
+        if not enabled:
+            logger.info("[App] channels.telegram.%s, TelegramChannel disabled", reason)
+        return self._single_instance_spec("telegram", section, enabled, self._create_telegram)
+
+    async def _create_telegram(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.telegram.telegram_connect import (
+            TelegramChannel,
+            TelegramChannelConfig,
+        )
+        config = TelegramChannelConfig(
+            enabled=True,
+            bot_token=str(section.get("bot_token") or "").strip(),
+            allow_from=section.get("allow_from") or [],
+            parse_mode=str(section.get("parse_mode") or "Markdown").strip(),
+            group_chat_mode=str(section.get("group_chat_mode") or "mention").strip(),
+        )
+        logger.info("[App] TelegramChannel registered from config.yaml.channels.telegram")
+        return TelegramChannel(config, _DummyBus())
+
+    def _specs_discord(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.discord missing or invalid, DiscordChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["bot_token"])
+        if not enabled:
+            logger.info("[App] channels.discord.%s, DiscordChannel disabled", reason)
+        return self._single_instance_spec("discord", section, enabled, self._create_discord)
+
+    async def _create_discord(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.discord.discord_connect import (
+            DiscordChannel,
+            DiscordChannelConfig,
+        )
+        config = DiscordChannelConfig(
+            enabled=True,
+            bot_token=str(section.get("bot_token") or "").strip(),
+            application_id=str(section.get("application_id") or "").strip(),
+            guild_id=str(section.get("guild_id") or "").strip(),
+            channel_id=str(section.get("channel_id") or "").strip(),
+            allow_from=section.get("allow_from") or [],
+            block_dm=(str(section.get("block_dm")).lower() in ["true", "1"]) or False,
+        )
+        logger.info("[App] DiscordChannel registered from config.yaml.channels.discord")
+        return DiscordChannel(config, _DummyBus())
+
+    def _specs_slack(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.slack missing or invalid, SlackChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["bot_token", "app_token"])
+        if not enabled:
+            logger.info("[App] channels.slack.%s, SlackChannel disabled", reason)
+        return self._single_instance_spec("slack", section, enabled, self._create_slack)
+
+    async def _create_slack(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.slack.slack_connect import (
+            SlackChannel,
+            SlackChannelConfig,
+        )
+        reply_in_thread_raw = section.get("reply_in_thread", True)
+        reply_in_thread = (
+            str(reply_in_thread_raw).strip().lower() in ("true", "1", "yes", "on")
+            if isinstance(reply_in_thread_raw, str)
+            else bool(reply_in_thread_raw)
+        )
+        config = SlackChannelConfig(
+            enabled=True,
+            bot_token=str(section.get("bot_token") or "").strip(),
+            app_token=str(section.get("app_token") or "").strip(),
+            allow_from=section.get("allow_from") or [],
+            allowed_channel_ids=section.get("allowed_channel_ids") or [],
+            default_channel_id=str(section.get("default_channel_id") or "").strip(),
+            reply_in_thread=reply_in_thread,
+        )
+        logger.info("[App] SlackChannel registered from config.yaml.channels.slack")
+        return SlackChannel(config, _DummyBus())
+
+    def _specs_whatsapp(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.whatsapp missing or invalid, WhatsAppChannel disabled")
+            return {}
+        bridge_ws_url = str(section.get("bridge_ws_url") or "ws://127.0.0.1:19600/ws").strip()
+        enabled_raw = section.get("enabled", None)
+        enabled = bool(bridge_ws_url) if enabled_raw is None else bool(enabled_raw)
+        if not enabled:
+            logger.info("[App] channels.whatsapp.enabled = false, WhatsAppChannel disabled")
+        elif not bridge_ws_url:
+            logger.info("[App] channels.whatsapp missing bridge_ws_url, WhatsAppChannel disabled")
+            enabled = False
+        return self._single_instance_spec("whatsapp", section, enabled, self._create_whatsapp)
+
+    async def _create_whatsapp(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.whatsapp.whatsapp_connect import (
+            WhatsAppChannel,
+            WhatsAppChannelConfig,
+        )
+        bridge_env_raw = section.get("bridge_env") or {}
+        bridge_env = bridge_env_raw if isinstance(bridge_env_raw, dict) else {}
+        config = WhatsAppChannelConfig(
+            enabled=True,
+            enable_streaming=bool(section.get("enable_streaming", True)),
+            bridge_ws_url=str(section.get("bridge_ws_url") or "ws://127.0.0.1:19600/ws").strip(),
+            allow_from=section.get("allow_from") or [],
+            default_jid=str(section.get("default_jid") or "").strip(),
+            auto_start_bridge=bool(section.get("auto_start_bridge", False)),
+            bridge_command=str(section.get("bridge_command") or "node scripts/whatsapp-bridge.js").strip(),
+            bridge_workdir=str(section.get("bridge_workdir") or "").strip(),
+            bridge_env={str(k): str(v) for k, v in bridge_env.items()},
+        )
+        logger.info("[App] WhatsAppChannel registered from config.yaml.channels.whatsapp")
+        return WhatsAppChannel(config, _DummyBus())
+
+    def _specs_wecom(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.wecom missing or invalid, WecomChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["bot_id", "secret"])
+        if not enabled:
+            logger.info("[App] channels.wecom.%s, WecomChannel disabled", reason)
+        return self._single_instance_spec("wecom", section, enabled, self._create_wecom)
+
+    async def _create_wecom(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.wecom.wecom_connect import (
+            WecomChannel,
+            WecomConfig,
+        )
+        config = WecomConfig(
+            enabled=True,
+            bot_id=str(section.get("bot_id") or "").strip(),
+            secret=str(section.get("secret") or "").strip(),
+            ws_url=str(section.get("ws_url") or "wss://openws.work.weixin.qq.com").strip(),
+            allow_from=section.get("allow_from") or [],
+            enable_streaming=bool(section.get("enable_streaming", True)),
+            send_thinking_message=bool(section.get("send_thinking_message", True)),
+            group_digital_avatar=bool(section.get("group_digital_avatar", False)),
+            my_user_id=str(section.get("my_user_id") or "").strip(),
+            bot_name=str(section.get("bot_name") or "").strip(),
+            enable_memory=bool(section.get("enable_memory", False)),
+        )
+        # 数字分身：创建 adapter 并注册到 pipeline
+        adapter = None
+        if config.group_digital_avatar:
+            from agent_gateway.channel_manager.im_platforms.wecom.wecom_im_adapter import (
+                WecomIMPlatformAdapter,
+            )
+            adapter = WecomIMPlatformAdapter(my_user_id=config.my_user_id, bot_name=config.bot_name)
+            self._im_inbound.register_adapter("wecom", adapter)
+            self._im_outbound.register_adapter("wecom", adapter)
+        logger.info("[App] WecomChannel registered from config.yaml.channels.wecom")
+        return WecomChannel(config, _DummyBus(), im_platform_adapter=adapter)
+
+    def _specs_wechat(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.wechat missing or invalid, WechatChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, [])
+        if not enabled:
+            logger.info("[App] channels.wechat.%s, WechatChannel disabled", reason)
+        return self._single_instance_spec("wechat", section, enabled, self._create_wechat)
+
+    async def _create_wechat(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.wechat.wechat_connect import (
+            WechatChannel,
+            WechatConfig,
+        )
+        config = WechatConfig(
+            enabled=True,
+            base_url=str(section.get("base_url") or "https://ilinkai.weixin.qq.com").strip(),
+            bot_token=str(section.get("bot_token") or "").strip(),
+            ilink_bot_id=str(section.get("ilink_bot_id") or "").strip(),
+            ilink_user_id=str(section.get("ilink_user_id") or "").strip(),
+            allow_from=section.get("allow_from") or [],
+            auto_login=bool(section.get("auto_login", True)),
+            qrcode_poll_interval_sec=float(section.get("qrcode_poll_interval_sec", 2.0)),
+            long_poll_timeout_sec=int(section.get("long_poll_timeout_sec", 45)),
+            backoff_base_sec=float(section.get("backoff_base_sec", 1.0)),
+            backoff_max_sec=float(section.get("backoff_max_sec", 30.0)),
+            credential_file=str(section.get("credential_file") or "~/.wx-ai-bridge/credentials.json").strip(),
+            enable_streaming=bool(section.get("enable_streaming", True)),
+        )
+        logger.info("[App] WechatChannel registered from config.yaml.channels.wechat")
+        return WechatChannel(config, _DummyBus())
 
     def _create_dingtalk_channel(self, settings: dict):
         from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
@@ -550,234 +832,12 @@ class OptionalChannels:
             for app_id in await self._dingtalk_channels.restart():
                 logger.info("[App] DingTalkChannel registered: app_id=%s", app_id)
 
-        if "telegram" in changed_channels:
-            telegram_conf = conf.get("telegram") if isinstance(conf, dict) else None
-            await self._stop_channel(self._telegram_channel, self._telegram_task, "telegram")
-            self._telegram_channel, self._telegram_task = None, None
-
-            if isinstance(telegram_conf, dict):
-                enabled, reason = self._is_channel_enabled(telegram_conf, ["bot_token"])
-                if not enabled:
-                    logger.info("[App] channels.telegram.%s, TelegramChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.telegram.telegram_connect import (
-                        TelegramChannel,
-                        TelegramChannelConfig,
-                    )
-                    telegram_config = TelegramChannelConfig(
-                        enabled=True,
-                        bot_token=str(telegram_conf.get("bot_token") or "").strip(),
-                        allow_from=telegram_conf.get("allow_from") or [],
-                        parse_mode=str(telegram_conf.get("parse_mode") or "Markdown").strip(),
-                        group_chat_mode=str(telegram_conf.get("group_chat_mode") or "mention").strip(),
-                    )
-                    self._telegram_channel = TelegramChannel(telegram_config, _DummyBus())
-                    self._channel_manager.register_channel(self._telegram_channel)
-                    self._telegram_task = asyncio.create_task(self._telegram_channel.start(), name="telegram")
-                    logger.info("[App] TelegramChannel registered from config.yaml.channels.telegram")
-            else:
-                logger.info("[App] channels.telegram missing or invalid, TelegramChannel disabled")
-
-        if "discord" in changed_channels:
-            discord_conf = conf.get("discord") if isinstance(conf, dict) else None
-            await self._stop_channel(self._discord_channel, self._discord_task, "discord")
-            self._discord_channel, self._discord_task = None, None
-
-            if isinstance(discord_conf, dict):
-                enabled, reason = self._is_channel_enabled(discord_conf, ["bot_token"])
-                if not enabled:
-                    logger.info("[App] channels.discord.%s, DiscordChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.discord.discord_connect import (
-                        DiscordChannel,
-                        DiscordChannelConfig,
-                    )
-                    discord_config = DiscordChannelConfig(
-                        enabled=True,
-                        bot_token=str(discord_conf.get("bot_token") or "").strip(),
-                        application_id=str(discord_conf.get("application_id") or "").strip(),
-                        guild_id=str(discord_conf.get("guild_id") or "").strip(),
-                        channel_id=str(discord_conf.get("channel_id") or "").strip(),
-                        allow_from=discord_conf.get("allow_from") or [],
-                        block_dm=(str(discord_conf.get("block_dm")).lower() in ["true", "1"]) or False,
-                    )
-                    self._discord_channel = DiscordChannel(discord_config, _DummyBus())
-                    self._channel_manager.register_channel(self._discord_channel)
-                    self._discord_task = asyncio.create_task(self._discord_channel.start(), name="discord")
-                    logger.info("[App] DiscordChannel registered from config.yaml.channels.discord")
-            else:
-                logger.info("[App] channels.discord missing or invalid, DiscordChannel disabled")
-
-        if "slack" in changed_channels:
-            slack_conf = conf.get("slack") if isinstance(conf, dict) else None
-            await self._stop_channel(self._slack_channel, self._slack_task, "slack")
-            self._slack_channel, self._slack_task = None, None
-
-            if isinstance(slack_conf, dict):
-                enabled, reason = self._is_channel_enabled(slack_conf, ["bot_token", "app_token"])
-                if not enabled:
-                    logger.info("[App] channels.slack.%s, SlackChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.slack.slack_connect import (
-                        SlackChannel,
-                        SlackChannelConfig,
-                    )
-                    reply_in_thread_raw = slack_conf.get("reply_in_thread", True)
-                    reply_in_thread = (
-                        str(reply_in_thread_raw).strip().lower() in ("true", "1", "yes", "on")
-                        if isinstance(reply_in_thread_raw, str)
-                        else bool(reply_in_thread_raw)
-                    )
-                    slack_config = SlackChannelConfig(
-                        enabled=True,
-                        bot_token=str(slack_conf.get("bot_token") or "").strip(),
-                        app_token=str(slack_conf.get("app_token") or "").strip(),
-                        allow_from=slack_conf.get("allow_from") or [],
-                        allowed_channel_ids=slack_conf.get("allowed_channel_ids") or [],
-                        default_channel_id=str(slack_conf.get("default_channel_id") or "").strip(),
-                        reply_in_thread=reply_in_thread,
-                    )
-                    self._slack_channel = SlackChannel(slack_config, _DummyBus())
-                    self._channel_manager.register_channel(self._slack_channel)
-                    self._slack_task = asyncio.create_task(self._slack_channel.start(), name="slack")
-                    logger.info("[App] SlackChannel registered from config.yaml.channels.slack")
-            else:
-                logger.info("[App] channels.slack missing or invalid, SlackChannel disabled")
-
-        if "whatsapp" in changed_channels:
-            whatsapp_conf = conf.get("whatsapp") if isinstance(conf, dict) else None
-            await self._stop_channel(self._whatsapp_channel, self._whatsapp_task, "whatsapp")
-            self._whatsapp_channel, self._whatsapp_task = None, None
-
-            if isinstance(whatsapp_conf, dict):
-                bridge_ws_url = str(whatsapp_conf.get("bridge_ws_url") or "ws://127.0.0.1:19600/ws").strip()
-                default_jid = str(whatsapp_conf.get("default_jid") or "").strip()
-                allow_from = whatsapp_conf.get("allow_from") or []
-                enable_streaming = bool(whatsapp_conf.get("enable_streaming", True))
-                auto_start_bridge = bool(whatsapp_conf.get("auto_start_bridge", False))
-                bridge_command = str(
-                    whatsapp_conf.get("bridge_command") or "node scripts/whatsapp-bridge.js"
-                ).strip()
-                bridge_workdir = str(whatsapp_conf.get("bridge_workdir") or "").strip()
-                bridge_env_raw = whatsapp_conf.get("bridge_env") or {}
-                bridge_env = bridge_env_raw if isinstance(bridge_env_raw, dict) else {}
-
-                enabled_raw = whatsapp_conf.get("enabled", None)
-                if enabled_raw is None:
-                    enabled = bool(bridge_ws_url)
-                else:
-                    enabled = bool(enabled_raw)
-
-                if not enabled:
-                    logger.info("[App] channels.whatsapp.enabled = false, WhatsAppChannel disabled")
-                elif not bridge_ws_url:
-                    logger.info("[App] channels.whatsapp missing bridge_ws_url, WhatsAppChannel disabled")
-                else:
-                    from agent_gateway.channel_manager.im_platforms.whatsapp.whatsapp_connect import (
-                        WhatsAppChannel,
-                        WhatsAppChannelConfig,
-                    )
-                    whatsapp_config = WhatsAppChannelConfig(
-                        enabled=True,
-                        enable_streaming=enable_streaming,
-                        bridge_ws_url=bridge_ws_url,
-                        allow_from=allow_from,
-                        default_jid=default_jid,
-                        auto_start_bridge=auto_start_bridge,
-                        bridge_command=bridge_command,
-                        bridge_workdir=bridge_workdir,
-                        bridge_env={str(k): str(v) for k, v in bridge_env.items()},
-                    )
-                    self._whatsapp_channel = WhatsAppChannel(whatsapp_config, _DummyBus())
-                    self._channel_manager.register_channel(self._whatsapp_channel)
-                    self._whatsapp_task = asyncio.create_task(self._whatsapp_channel.start(), name="whatsapp")
-                    logger.info("[App] WhatsAppChannel registered from config.yaml.channels.whatsapp")
-            else:
-                logger.info("[App] channels.whatsapp missing or invalid, WhatsAppChannel disabled")
-
-        if "wecom" in changed_channels:
-            wecom_conf = conf.get("wecom") if isinstance(conf, dict) else None
-            await self._stop_channel(self._wecom_channel, self._wecom_task, "wecom")
-            self._wecom_channel, self._wecom_task = None, None
-
-            if isinstance(wecom_conf, dict):
-                enabled, reason = self._is_channel_enabled(wecom_conf, ["bot_id", "secret"])
-                if not enabled:
-                    logger.info("[App] channels.wecom.%s, WecomChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.wecom.wecom_connect import (
-                        WecomChannel,
-                        WecomConfig,
-                    )
-                    wecom_config = WecomConfig(
-                        enabled=True,
-                        bot_id=str(wecom_conf.get("bot_id") or "").strip(),
-                        secret=str(wecom_conf.get("secret") or "").strip(),
-                        ws_url=str(wecom_conf.get("ws_url") or "wss://openws.work.weixin.qq.com").strip(),
-                        allow_from=wecom_conf.get("allow_from") or [],
-                        enable_streaming=bool(wecom_conf.get("enable_streaming", True)),
-                        send_thinking_message=bool(wecom_conf.get("send_thinking_message", True)),
-                        group_digital_avatar=bool(wecom_conf.get("group_digital_avatar", False)),
-                        my_user_id=str(wecom_conf.get("my_user_id") or "").strip(),
-                        bot_name=str(wecom_conf.get("bot_name") or "").strip(),
-                        enable_memory=bool(wecom_conf.get("enable_memory", False)),
-                    )
-                    # 数字分身：创建 adapter 并注册到 pipeline
-                    wecom_adapter = None
-                    if wecom_config.group_digital_avatar:
-                        from agent_gateway.channel_manager.im_platforms.wecom.wecom_im_adapter import (
-                            WecomIMPlatformAdapter,
-                        )
-                        wecom_adapter = WecomIMPlatformAdapter(
-                            my_user_id=wecom_config.my_user_id,
-                            bot_name=wecom_config.bot_name,
-                        )
-                        self._im_inbound.register_adapter("wecom", wecom_adapter)
-                        self._im_outbound.register_adapter("wecom", wecom_adapter)
-                    self._wecom_channel = WecomChannel(wecom_config, _DummyBus(), im_platform_adapter=wecom_adapter)
-                    self._channel_manager.register_channel(self._wecom_channel)
-                    self._wecom_task = asyncio.create_task(self._wecom_channel.start(), name="wecom")
-                    logger.info("[App] WecomChannel registered from config.yaml.channels.wecom")
-            else:
-                logger.info("[App] channels.wecom missing or invalid, WecomChannel disabled")
-
-        if "wechat" in changed_channels:
-            wechat_conf = conf.get("wechat") if isinstance(conf, dict) else None
-            await self._stop_channel(self._wechat_channel, self._wechat_task, "wechat")
-            self._wechat_channel, self._wechat_task = None, None
-
-            if isinstance(wechat_conf, dict):
-                enabled, reason = self._is_channel_enabled(wechat_conf, [])
-                if not enabled:
-                    logger.info("[App] channels.wechat.%s, WechatChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.wechat.wechat_connect import (
-                        WechatChannel,
-                        WechatConfig,
-                    )
-                    wechat_config = WechatConfig(
-                        enabled=True,
-                        base_url=str(wechat_conf.get("base_url") or "https://ilinkai.weixin.qq.com").strip(),
-                        bot_token=str(wechat_conf.get("bot_token") or "").strip(),
-                        ilink_bot_id=str(wechat_conf.get("ilink_bot_id") or "").strip(),
-                        ilink_user_id=str(wechat_conf.get("ilink_user_id") or "").strip(),
-                        allow_from=wechat_conf.get("allow_from") or [],
-                        auto_login=bool(wechat_conf.get("auto_login", True)),
-                        qrcode_poll_interval_sec=float(wechat_conf.get("qrcode_poll_interval_sec", 2.0)),
-                        long_poll_timeout_sec=int(wechat_conf.get("long_poll_timeout_sec", 45)),
-                        backoff_base_sec=float(wechat_conf.get("backoff_base_sec", 1.0)),
-                        backoff_max_sec=float(wechat_conf.get("backoff_max_sec", 30.0)),
-                        credential_file=str(
-                            wechat_conf.get("credential_file") or "~/.wx-ai-bridge/credentials.json"
-                        ).strip(),
-                        enable_streaming=bool(wechat_conf.get("enable_streaming", True)),
-                    )
-                    self._wechat_channel = WechatChannel(wechat_config, _DummyBus())
-                    self._channel_manager.register_channel(self._wechat_channel)
-                    self._wechat_task = asyncio.create_task(self._wechat_channel.start(), name="wechat")
-                    logger.info("[App] WechatChannel registered from config.yaml.channels.wechat")
-            else:
-                logger.info("[App] channels.wechat missing or invalid, WechatChannel disabled")
+        for family in ("telegram", "discord", "slack", "whatsapp", "wecom", "wechat"):
+            if family in changed_channels:
+                await self._reconcile(
+                    family, conf.get(family) if isinstance(conf, dict) else None,
+                    force=family in restart_pending,
+                )
 
         if "ssh" in changed_channels:
             ssh_conf = conf.get("ssh") if isinstance(conf, dict) else None
@@ -1177,24 +1237,8 @@ class OptionalChannels:
                     await self._await_channel_task_stopped(task, _cid)
                 await ch.stop()
         # -----------------------------------
-        if self._telegram_channel is not None and self._telegram_task is not None:
-            await self._await_channel_task_stopped(self._telegram_task, "telegram")
-            await self._telegram_channel.stop()
-        if self._discord_channel is not None and self._discord_task is not None:
-            await self._await_channel_task_stopped(self._discord_task, "discord")
-            await self._discord_channel.stop()
-        if self._slack_channel is not None and self._slack_task is not None:
-            await self._await_channel_task_stopped(self._slack_task, "slack")
-            await self._slack_channel.stop()
-        if self._whatsapp_channel is not None and self._whatsapp_task is not None:
-            await self._await_channel_task_stopped(self._whatsapp_task, "whatsapp")
-            await self._whatsapp_channel.stop()
-        if self._wecom_channel is not None and self._wecom_task is not None:
-            await self._await_channel_task_stopped(self._wecom_task, "wecom")
-            await self._wecom_channel.stop()
-        if self._wechat_channel is not None and self._wechat_task is not None:
-            await self._await_channel_task_stopped(self._wechat_task, "wechat")
-            await self._wechat_channel.stop()
+        for family in ("telegram", "discord", "slack", "whatsapp", "wecom", "wechat"):
+            await self._stop_family_runtimes(family)
         if self._ssh_channel is not None and self._ssh_task is not None:
             await self._await_channel_task_stopped(self._ssh_task, "ssh")
             await self._ssh_channel.stop()

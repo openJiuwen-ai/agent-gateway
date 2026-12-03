@@ -336,7 +336,7 @@ async def test_answered_unary_correlations_are_bounded_per_socket(pair, monkeypa
 
     kept = server._tui_request_origins
     assert [request.id in kept for request in unary] == [False, False, False, True, True, True]
-    assert stream.id in kept  # The gateway cannot see where a stream ends.
+    assert stream.id in kept  # The stream is still running: no terminal event yet.
     forwarded_keys = {key[1] for key in server._request_to_client if key[1].startswith("tui-forward-")}
     assert forwarded_keys == set(kept)  # Both tables shrink together.
 
@@ -357,6 +357,100 @@ async def test_answered_unary_correlations_are_bounded_per_socket(pair, monkeypa
     await _settle()
     assert len(pair.sockets[0].frames) == 7
     assert pair.sockets[1].frames == []
+
+
+@pytest.mark.asyncio
+async def test_finished_stream_releases_its_correlation(pair, monkeypatch):
+    """A stream that reached chat.final must stop pinning its correlation forever."""
+    monkeypatch.setattr(runtime, "_TUI_ANSWERED_ORIGINS_KEPT", 3)
+    server = pair.server
+    streams = []
+    for number in range(6):
+        stream = await pair.send(0, f"stream-{number}", is_stream=True)
+        await pair.respond(
+            stream, type="event", event_type=SimpleNamespace(value="chat.final"),
+            payload={"content": "done", "request_id": stream.id},
+        )
+        streams.append(stream)
+    await pair.wait_frames(0, 6)
+
+    kept = server._tui_request_origins
+    assert [stream.id in kept for stream in streams] == [False, False, False, True, True, True]
+    forwarded_keys = {key[1] for key in server._request_to_client if key[1].startswith("tui-forward-")}
+    assert forwarded_keys == set(kept)  # Both tables shrink together once the turn ends.
+
+    # A finished turn stays referable while it is inside the recent window.
+    followup = await pair.send(0, "followup-recent", request_id="stream-5")
+    assert followup.params["request_id"] == streams[5].id
+    evicted_followup = await pair.send(0, "followup-evicted", request_id="stream-0")
+    assert evicted_followup.params["request_id"] == "stream-0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "event",
+    ["chat.error", "runtime.error", "execution.error", "team.error", "error", "team.completed"],
+)
+async def test_failed_stream_releases_its_correlation(pair, event):
+    """A stream that ends with an error is just as finished as a successful one."""
+    server = pair.server
+    stream = await pair.send(0, "stream-1", is_stream=True)
+    other = await pair.send(0, "stream-2", is_stream=True)
+    assert stream.id in server._tui_request_origins
+    await pair.respond(
+        stream, type="event", event_type=SimpleNamespace(value=event),
+        payload={"content": "boom", "request_id": stream.id},
+    )
+    await pair.respond(
+        other, type="event", event_type=SimpleNamespace(value="chat.final"),
+        payload={"content": "ok", "request_id": other.id},
+    )
+    await pair.wait_frames(0, 2)
+    answered = getattr(pair.sockets[0], "_tui_answered_requests")
+    assert list(answered) == [stream.id, other.id]
+    # A repeated terminal event must neither duplicate nor reorder the correlation.
+    await pair.respond(
+        stream, type="event", event_type=None,
+        payload={"event_type": event, "content": "boom", "request_id": stream.id},
+    )
+    assert list(answered) == [stream.id, other.id]
+
+
+@pytest.mark.asyncio
+async def test_accepted_reply_does_not_evict_running_stream(pair, monkeypatch):
+    """An accepted res ack must not move a running stream into the eviction window."""
+    monkeypatch.setattr(runtime, "_TUI_ANSWERED_ORIGINS_KEPT", 3)
+    server = pair.server
+    stream = await pair.send(0, "stream-ack", is_stream=True)
+    await pair.respond(stream, payload={"accepted": True, "request_id": stream.id})
+    for number in range(5):
+        unary = await pair.send(0, f"req-{number}")
+        await pair.respond(unary)
+    await pair.wait_frames(0, 6)
+
+    assert stream.id in server._tui_request_origins
+    await pair.respond(
+        stream, type="event", event_type=SimpleNamespace(value="chat.delta"),
+        payload={"content": "after-ack", "request_id": stream.id},
+    )
+    await pair.wait_frames(0, 7)
+    assert pair.sockets[0].frames[-1]["payload"]["content"] == "after-ack"
+    assert pair.sockets[0].frames[-1]["payload"]["request_id"] == "stream-ack"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["chat.delta", "chat.reasoning", "chat.file", "chat.tool_result"])
+async def test_running_stream_keeps_its_correlation(pair, event):
+    """Intermediate stream events must not settle a turn that is still running."""
+    server = pair.server
+    stream = await pair.send(0, "stream-1", is_stream=True)
+    await pair.respond(
+        stream, type="event", event_type=SimpleNamespace(value=event),
+        payload={"content": "part", "request_id": stream.id},
+    )
+    await pair.wait_frames(0, 1)
+    assert stream.id in server._tui_request_origins
+    assert getattr(pair.sockets[0], "_tui_answered_requests", None) is None
 
 
 async def _drop_mid_stream(pair):

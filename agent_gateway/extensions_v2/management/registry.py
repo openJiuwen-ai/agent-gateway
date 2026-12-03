@@ -27,12 +27,12 @@ from openjiuwen.core.extension.errors import OperationError, operation_error
 from openjiuwen.core.extension.install_report import PackageInstallReport, PackageOperationToken
 from openjiuwen.core.extension.manifest import has_manifest, load_manifest
 from openjiuwen.core.extension.package_manager import PackageManager
-from openjiuwen.core.extension.schema.manifest import Manifest
+from openjiuwen.core.extension.schema.manifest import Manifest, PackageDependency
 from openjiuwen.core.extension.schema.records import ActivePackageRecord
 from openjiuwen.core.extension.selection import evaluate_reload, resolve_install_set
 
 from agent_gateway.common.system_plugin_recovery import SystemPluginRecovery
-from agent_gateway.extensions_v2.host_compat import numeric_host_version
+from agent_gateway.extensions_v2.host_version import host_version
 from agent_gateway.extensions_v2.loader import (
     ensure_package_supports_host,
     load_gateway_package,
@@ -439,7 +439,7 @@ class GatewayPackageManager:
                 return report
         if source is not None:
             if self._report is None:
-                report = await self._legacy_install_path(Path(source), allow_existing=True)
+                report = await self._legacy_install_path(Path(source), for_enable=True)
             else:
                 reports = await self._install_batch([Path(source)])
                 report = reports[0] if reports else _failure(
@@ -453,7 +453,7 @@ class GatewayPackageManager:
                 )
         elif root is not None:
             if self._report is None:
-                report = await self._legacy_install_path(root, allow_existing=True)
+                report = await self._legacy_install_path(root, for_enable=True)
             else:
                 report = await self._set_enabled_reported(
                     root,
@@ -517,7 +517,7 @@ class GatewayPackageManager:
                 return
             manifest = load_manifest(root, require_domain=True)
             if self._report is None:
-                await self._legacy_install_path(root, allow_existing=True)
+                await self._legacy_install_path(root, for_enable=True)
             else:
                 await self._set_enabled_reported(
                     root, manifest, True, skip_dependencies=skip_dependencies,
@@ -917,6 +917,66 @@ class GatewayPackageManager:
             for opened in opened_sources:
                 opened.close()
 
+    async def discard_stale_report_row(self, package_id: str) -> None:
+        """Drop a shared report row left by a copy deleted outside the manager.
+
+        The report keeps ``active_version`` for this process, so the next install
+        admission is rejected as ``EXTENSION_PACKAGE_EXISTS`` even though this
+        host runs nothing for the id. Only rows owned by this process with no
+        live runtime copy are removed.
+        """
+
+        service = self._report
+        if service is None:
+            return
+        try:
+            states = await service.read_packages(package_id)
+        except Exception:  # noqa: BLE001 - a broken report must not break the sync
+            logger.warning("[GatewayExtensions] install report unavailable", exc_info=True)
+            return
+        state = states.get(package_id)
+        if state is None or state.active_version is None or state.process_id != service.process_id:
+            return
+        active = self._runtime.active_record(package_id)
+        if active is not None and Path(active.root).is_dir():
+            return
+        if active is not None:
+            try:
+                self._runtime.unpublish(package_id)
+            except Exception:  # noqa: BLE001 - a busy instance keeps its row for a retry
+                logger.warning("[GatewayExtensions] %s is busy; keep its report row", package_id)
+                return
+        stale = Manifest(
+            schema_version=1,
+            package_id=package_id,
+            version=state.active_version,
+            display_name=None,
+            description=None,
+            requires_host=None,
+            requires_packages=tuple(
+                PackageDependency(dependency_id, specifier)
+                for dependency_id, specifier in (state.requires or {}).items()
+            ),
+            extensions=(),
+            domain=state.domain,
+        )
+        try:
+            token = await service.begin_operation(stale, "uninstall")
+        except ExtensionFailure:
+            logger.warning(
+                "[GatewayExtensions] could not clean the report row of %s",
+                package_id, exc_info=True,
+            )
+            return
+        try:
+            await service.validate_operation(token, stale, "uninstall")
+            report = ActivationReport("", package_id, "uninstall", "SUCCESS", None, None)
+        except ExtensionFailure as exc:
+            report = ActivationReport(
+                "", package_id, "uninstall", "FAILED", None, None, exc.as_error(),
+            )
+        await _finish_operation(service, token, report=report, active=None, cleanup_pending=False)
+
     async def _install_manifest(
         self, manifest: Manifest, source_root: Path, *, startup: bool = False,
     ) -> ActivationReport:
@@ -933,6 +993,7 @@ class GatewayPackageManager:
                     reason=f"package {manifest.package_id} belongs to {_domain_of(manifest)!r}",
                 )
             self._store.validate_manifest(manifest, match_domain=False)
+            await self.discard_stale_report_row(manifest.package_id)
             token = await service.begin_operation(manifest, "install", startup=startup)
             await service.wait_for_dependencies(token)
             await service.validate_operation(token, manifest, "install")
@@ -990,6 +1051,8 @@ class GatewayPackageManager:
         operation = "enable" if enabled else "disable"
         admission = "install" if enabled else "uninstall"
         target = replace(manifest, enable=True) if enabled else manifest
+        if enabled:
+            await self.discard_stale_report_row(package_id)
         token: PackageOperationToken | None = None
         report: ActivationReport | None = None
         try:
@@ -1313,7 +1376,7 @@ class GatewayPackageManager:
     # ── legacy behaviour when no shared report is configured ──────────────
 
     async def _legacy_install_path(
-        self, path: Path, *, allow_existing: bool = False,
+        self, path: Path, *, for_enable: bool = False,
     ) -> ActivationReport:
         package_id = ""
         try:
@@ -1330,7 +1393,7 @@ class GatewayPackageManager:
                     )
                 active = self._runtime.active_record(opened.manifest.package_id)
                 if (
-                    not allow_existing
+                    not for_enable
                     and active is not None
                     and active.version == opened.manifest.version
                 ):
@@ -1345,6 +1408,11 @@ class GatewayPackageManager:
                     )
                 root = self._store.copy_into_store(opened.root, opened.manifest)
                 manifest = opened.manifest
+            if for_enable and not manifest.enable:
+                # An explicitly enabled copy may still carry the previous disable on disk.
+                report = await self._enable(root, manifest)
+                self._accepted_roots.add(root.resolve())
+                return report
         except ExtensionFailure as exc:
             return _failure(package_id or path.stem, "install", exc.as_error())
         except Exception as exc:  # noqa: BLE001 - report, never raise to the frame
@@ -1755,6 +1823,6 @@ def _record_recovery_change(
 
 
 def _host_version() -> str | None:
-    """``MAJOR.MINOR.PATCH`` of the running JiuwenSwarm host, for Core's requires.host checks."""
+    """Running JiuwenSwarm host version, for Core's requires.host checks."""
 
-    return numeric_host_version()
+    return host_version()

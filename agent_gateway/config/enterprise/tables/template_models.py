@@ -182,6 +182,34 @@ MCP_TEMPLATE_TABLE_DEF = TableDefinition(
     ],
 )
 
+
+SOURCE_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
+    table_name="source_config_template",
+    columns=[
+        ColumnDefinition(
+            "id",
+            "integer",
+            primary_key=True,
+            autoincrement=True,
+            nullable=False,
+        ),
+        ColumnDefinition("template_id", "string", length=100, nullable=False),
+        ColumnDefinition("template_name", "string", length=128, nullable=False),
+        ColumnDefinition("description", "string", length=512, nullable=True),
+        ColumnDefinition("kind", "string", length=32, nullable=False),
+        ColumnDefinition("source_entry", "json", nullable=False),
+        ColumnDefinition("enabled", "boolean", nullable=False, default=True),
+        ColumnDefinition("data", "json", nullable=True),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+    ],
+    indexes=[
+        IndexDefinition(["template_id"], unique=True),
+        IndexDefinition(["kind"]),
+    ],
+)
+
+
 PERMISSIONS_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="permissions_template",
     columns=[
@@ -221,6 +249,49 @@ EXECUTION_GUARD_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("description", "string", length=512, nullable=True),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("body", "json", nullable=False),
+        ColumnDefinition("data", "json", nullable=True),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+    ],
+    indexes=[
+        IndexDefinition(["template_id"], unique=True),
+    ],
+)
+
+# 高级配置模板：四布尔列 + data 预留；经 agent_template.template_ref.advanced_config 引用。
+ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
+    table_name="advanced_config_template",
+    columns=[
+        ColumnDefinition(
+            "id",
+            "integer",
+            primary_key=True,
+            autoincrement=True,
+            nullable=False,
+        ),
+        ColumnDefinition("template_id", "string", length=100, nullable=False),
+        ColumnDefinition("template_name", "string", length=128, nullable=False),
+        ColumnDefinition("description", "string", length=512, nullable=True),
+        ColumnDefinition("enabled", "boolean", nullable=False, default=True),
+        ColumnDefinition(
+            "progressive_tool_enabled",
+            "boolean",
+            nullable=False,
+            default=True,
+        ),
+        ColumnDefinition(
+            "progressive_tool_optimize",
+            "boolean",
+            nullable=False,
+            default=False,
+        ),
+        ColumnDefinition("a4p_enabled", "boolean", nullable=False, default=False),
+        ColumnDefinition(
+            "enable_kv_cache_affinity",
+            "boolean",
+            nullable=False,
+            default=False,
+        ),
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),

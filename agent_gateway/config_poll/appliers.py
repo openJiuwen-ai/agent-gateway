@@ -50,6 +50,28 @@ async def apply_logging_config_table(ctx: TableApplyContext) -> None:
     logger.info("[ConfigPoll] logging_config applied rows=%d", len(ctx.rows))
 
 
+async def apply_cluster_identity_table(ctx: TableApplyContext) -> None:
+    from agent_gateway.config.cluster_identity import remember_cluster_identity
+
+    row = ctx.rows[0] if ctx.rows else None
+    if len(ctx.rows) > 1:
+        logger.warning(
+            "[ConfigPoll] cluster_identity expected one row, got %d; using first",
+            len(ctx.rows),
+        )
+    if not isinstance(row, dict) or not row:
+        remember_cluster_identity(cluster_id="", cluster_name="", namespace="")
+    else:
+        raw_data = row.get("data")
+        remember_cluster_identity(
+            cluster_id=str(row.get("cluster_id") or ""),
+            cluster_name=str(row.get("cluster_name") or ""),
+            namespace=str(row.get("namespace") or ""),
+            data=raw_data if isinstance(raw_data, dict) else None,
+        )
+    logger.info("[ConfigPoll] cluster_identity applied rows=%d", len(ctx.rows))
+
+
 async def apply_audit_log_config_table(ctx: TableApplyContext) -> None:
     try:
         from agent_gateway.config.audit.access import apply_audit_log_config_row
@@ -126,4 +148,5 @@ TABLE_APPLIERS: dict[str, ApplyTableFn] = {
     "logging_config": apply_logging_config_table,
     "log_masking_rule": apply_log_masking_rule_table,
     "audit_log_config": apply_audit_log_config_table,
+    "cluster_identity": apply_cluster_identity_table,
 }

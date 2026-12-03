@@ -416,6 +416,116 @@ async def test_ssh_relay_follows_user_current_agent_type() -> None:
 
 
 @pytest.mark.asyncio
+async def test_disconnect_releases_current_agent_type_cache() -> None:
+    """客户端生命周期结束时，用户当前 agent_type 缓存随之释放。"""
+    client = AgentOSRouterClient(
+        FakeYuanRongClient(),
+        FakeRegistryClient(),
+        AgentManager(),
+        ssh_relay=StubSshRelay(),
+        ssh_channel_endpoint=SshChannelEndpoint(ip="0.0.0.0", port=2222),
+    )
+    try:
+        result = await client.thirdagent_switch(user_id="alice", agent_type="opencode")
+        assert result["ok"]
+        assert client.get_current_agent_type("alice") == "opencode"
+
+        await client.disconnect()
+
+        assert client._current_agent_types == {}
+        assert client.get_current_agent_type("alice") == "jiuwenswarm"
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_prevents_inflight_switch_from_repopulating_cache() -> None:
+    """进行中的 thirdagent_switch 被 disconnect 打断或跨越关闭后，不得写回缓存。"""
+    entered = asyncio.Event()
+    allow_continue = asyncio.Event()
+
+    class _GatedWaitRelay(StubSshRelay):
+        async def wait_until_ready(
+            self, sandbox_id: str, *, user_id: str = "", timeout: float | None = None
+        ) -> None:
+            entered.set()
+            try:
+                await allow_continue.wait()
+            except asyncio.CancelledError:
+                # 模拟忽略取消或刚好在 disconnect 后返回的慢操作
+                return
+
+    client = AgentOSRouterClient(
+        FakeYuanRongClient(),
+        FakeRegistryClient(),
+        AgentManager(),
+        ssh_relay=_GatedWaitRelay(),
+        ssh_channel_endpoint=SshChannelEndpoint(ip="0.0.0.0", port=2222),
+    )
+    try:
+        switch_task = asyncio.create_task(
+            client.thirdagent_switch(user_id="alice", agent_type="opencode")
+        )
+        await asyncio.wait_for(entered.wait(), timeout=5)
+
+        await client.disconnect()
+        allow_continue.set()
+        result = await asyncio.wait_for(switch_task, timeout=5)
+
+        assert not result["ok"]
+        assert client._current_agent_types == {}
+        assert client.get_current_agent_type("alice") == "jiuwenswarm"
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_switch_back_to_builtin_and_runtime_reclaim_release_user_hint() -> None:
+    """运行期切回内置 agent_type 或离线沙箱回收后，对应用户的缓存条目应及时释放。"""
+    agent_manager = AgentManager()
+    client = AgentOSRouterClient(
+        FakeYuanRongClient(),
+        FakeRegistryClient(),
+        agent_manager,
+        ssh_relay=StubSshRelay(),
+        ssh_channel_endpoint=SshChannelEndpoint(ip="0.0.0.0", port=2222),
+    )
+    try:
+        switched = await client.thirdagent_switch(
+            user_id="alice", agent_type="opencode"
+        )
+        assert switched["ok"]
+        assert client._current_agent_types == {"alice": "opencode"}
+
+        back = await client.thirdagent_switch(
+            user_id="alice", agent_type="jiuwenswarm"
+        )
+        assert back["ok"]
+        assert client._current_agent_types == {}
+
+        # 在线用户回收沙箱时保留当前 agent_type 偏好
+        switched_online = await client.thirdagent_switch(
+            user_id="alice", agent_type="opencode"
+        )
+        assert switched_online["ok"]
+        agent_manager.increment_user_connections("alice")
+        assert await client.delete_agent("alice", "opencode") is True
+        assert client._current_agent_types == {"alice": "opencode"}
+        agent_manager.decrement_user_connections("alice")
+
+        # 离线用户回收沙箱后释放对应缓存条目
+        switched_u1 = await client.thirdagent_switch(
+            user_id="u1", agent_type="opencode"
+        )
+        assert switched_u1["ok"]
+        assert client._current_agent_types == {"alice": "opencode", "u1": "opencode"}
+        assert await client.delete_agent("u1", "opencode") is True
+        assert client._current_agent_types == {"alice": "opencode"}
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_ssh_relay_without_switch_uses_opencode_command_prefix() -> None:
     """未 switch：``ssh ... "opencode ..."`` 按指令首词拉起 opencode。"""
     yuanrong = FakeYuanRongClient()

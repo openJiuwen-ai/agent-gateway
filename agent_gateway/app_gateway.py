@@ -54,6 +54,10 @@ configure_process_logging(_mark_startup_import_phase)
 # it before spawning us and pass the marker to avoid duplicate disk work.
 prepare_group_workspace(_mark_startup_import_phase)
 
+from agent_gateway.common.openjiuwen_fs_rwlock_patch import (
+    install_fs_rwlock_task_affinity_patch,
+)
+
 _mark_startup_import_phase("openjiuwen_and_channel_base_imported")
 
 # --- Now safe to import jiuwenswarm modules ---
@@ -285,6 +289,14 @@ async def _run_with_shutdown_signals(
 
 
 def main() -> None:
+    # openjiuwen acquires async file locks in child tasks, while filelock 4.x
+    # binds ownership to a task. Install the shim before services are built.
+    if not install_fs_rwlock_task_affinity_patch():
+        raise RuntimeError(
+            "Gateway could not activate the filelock 4.x task-affinity "
+            "compatibility patch"
+        )
+
     from agent_gateway.dotenv_early import get_parsed_dotenv
 
     parser = argparse.ArgumentParser(

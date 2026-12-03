@@ -80,16 +80,30 @@ def test_apply_twice_on_same_envelope_is_stable():
 
 def test_read_only_and_chat_methods_do_not_overlap():
     assert not (agent_authorization.CHAT_METHODS & agent_authorization.READ_ONLY_METHODS)
+    assert not (
+        agent_authorization.SESSION_CLEANUP_METHODS & agent_authorization.READ_ONLY_METHODS
+    )
+    assert not (
+        agent_authorization.SESSION_CLEANUP_METHODS & agent_authorization.CHAT_METHODS
+    )
 
 
 @pytest.mark.parametrize(
-    "method", ["session.rename", "session.fork", "session.delete", "session.switch"]
+    "method", ["session.rename", "session.fork", "session.switch"]
 )
 def test_mutating_methods_are_not_read_only(method, enterprise_env):
-    """改会话状态的方法不算只读，过期后必须拒绝。"""
+    """依赖活 Agent 的改会话方法不算只读，过期后必须拒绝。"""
     _set_row(expires_at=datetime.now(timezone.utc) - timedelta(days=1))
     with pytest.raises(agent_authorization.FatalRouteError, match="denied"):
         asyncio.run(agent_authorization.authorize_agent(_envelope(method)))
+
+
+def test_expired_resource_allows_session_delete(enterprise_env):
+    """过期后仍允许删会话，避免留下孤儿会话。"""
+    _set_row(expires_at=datetime.now(timezone.utc) - timedelta(days=1))
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope("session.delete"))
+    ) == ("g", "b", "u")
 
 
 def _envelope(method: str) -> E2AEnvelope:
@@ -151,25 +165,48 @@ def test_expired_resource_rejects_chat(enterprise_env):
     assert caught.value.code == "FORBIDDEN"
 
 
-def test_disabled_resource_rejects_even_read_only(enterprise_env):
-    """主动禁用与到期语义不同：连历史也不放行。"""
+def test_disabled_resource_allows_read_only_and_session_delete(enterprise_env):
+    """禁用后仍可看历史、删会话；聊天继续拒绝。"""
     _set_row(enabled=False)
-    with pytest.raises(agent_authorization.FatalRouteError):
-        asyncio.run(
-            agent_authorization.authorize_agent(_envelope("history.get"))
-        )
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope("history.get"))
+    ) == ("g", "b", "u")
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope("session.delete"))
+    ) == ("g", "b", "u")
+    with pytest.raises(agent_authorization.FatalRouteError, match="denied"):
+        asyncio.run(agent_authorization.authorize_agent(_envelope("chat.send")))
 
 
-def test_missing_resource_rejects_read_only(enterprise_env):
+def test_missing_resource_allows_read_only_and_session_delete(enterprise_env):
+    """资源已删：只读与删会话放行，其它写入口仍拒。"""
     _ROW.clear()
     monkeypatch_repo = _Repo(None)
     enterprise_env.setattr(
         agent_authorization, "_enterprise_checkers", lambda: (lambda _k: monkeypatch_repo, _always_match)
     )
-    with pytest.raises(agent_authorization.FatalRouteError):
-        asyncio.run(
-            agent_authorization.authorize_agent(_envelope("history.get"))
-        )
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope("history.get"))
+    ) == ("g", "b", "u")
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope("session.delete"))
+    ) == ("g", "b", "u")
+    with pytest.raises(agent_authorization.FatalRouteError, match="denied"):
+        asyncio.run(agent_authorization.authorize_agent(_envelope("session.fork")))
+
+
+def test_disabled_resource_still_requires_matching_identity(enterprise_env):
+    """禁用行仍在时，跨用户 match 失败不能靠清理入口绕过。"""
+    _set_row(enabled=False)
+    enterprise_env.setattr(
+        agent_authorization,
+        "_enterprise_checkers",
+        lambda: (_repo_getter, lambda *_args: False),
+    )
+    with pytest.raises(agent_authorization.FatalRouteError, match="denied"):
+        asyncio.run(agent_authorization.authorize_agent(_envelope("history.get")))
+    with pytest.raises(agent_authorization.FatalRouteError, match="denied"):
+        asyncio.run(agent_authorization.authorize_agent(_envelope("session.delete")))
 
 
 def test_active_resource_allows_both(enterprise_env):

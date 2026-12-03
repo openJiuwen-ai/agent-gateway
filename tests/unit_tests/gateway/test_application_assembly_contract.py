@@ -273,6 +273,26 @@ assert app._AGENT_PREWARM_EXCLUDED_CHANNELS is single._AGENT_PREWARM_EXCLUDED_CH
     assert result.returncode == 0, result.stderr
 
 
+def test_entrypoint_installs_filelock_task_affinity_patch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway import app_gateway
+
+    installed: list[bool] = []
+    monkeypatch.setattr(
+        app_gateway,
+        'install_fs_rwlock_task_affinity_patch',
+        lambda: installed.append(True) or True,
+    )
+    monkeypatch.setattr(app_gateway.sys, 'argv', ['agent-gateway', '--help'])
+
+    with pytest.raises(SystemExit) as exc_info:
+        app_gateway.main()
+
+    assert exc_info.value.code == 0
+    assert installed == [True]
+
+
 async def test_tui_assembly_registers_channels_before_client_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway.application import tui_acp
     from agent_gateway.application.inbound import MessagePreprocessor
