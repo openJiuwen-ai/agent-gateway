@@ -34,6 +34,8 @@ _START_NOT_RUNNING = "channel start returned without running (check configuratio
 _DEFAULT_INSTANCE = "default"
 # gateway.agent_client.type 缺省值。
 _DEFAULT_AGENT_CLIENT_TYPE = "websocket"
+# 这些族保留原有停止语义：取消旧任务后在后台等待，不阻塞配置回调。
+_BACKGROUND_STOP_FAMILIES = frozenset({ChannelType.DINGTALK.value})
 
 
 async def _prepare_channel_module(name: str):
@@ -347,14 +349,16 @@ async def _create_ssh(section):
     return SshChannel(config, _DummyBus(), key_registry=KeyRegistry())
 
 
-def _create_dingtalk_channel(settings: dict):
+async def _create_dingtalk_channel(settings: dict):
     from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
     from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect import (
         DingTalkChannel,
         DingTalkConfig,
     )
 
-    return DingTalkChannel(DingTalkConfig.model_validate(settings), _DummyBus())
+    config = DingTalkConfig.model_validate(settings)
+    logger.info("[App] DingTalkChannel registered from channels.dingtalk: client_id=%s", config.client_id)
+    return DingTalkChannel(config, _DummyBus())
 
 
 class OptionalChannels:
@@ -378,8 +382,6 @@ class OptionalChannels:
         schedule_agent_prewarm_sync: Callable[..., None],
         log_stage: Callable[[str], None],
     ) -> None:
-        from agent_gateway.channel_manager.im_platforms.dingtalk.lifecycle import DingTalkChannelSet
-
         self._channel_manager = channel_manager
         self._message_handler = message_handler
         self._im_inbound = im_inbound
@@ -429,6 +431,7 @@ class OptionalChannels:
             ChannelType.FEISHU.value: self._specs_feishu,
             ChannelType.FEISHU_ENTERPRISE.value: self._specs_feishu_enterprise,
             ChannelType.XIAOYI.value: self._specs_xiaoyi,
+            ChannelType.DINGTALK.value: self._specs_dingtalk,
             ChannelType.SSH.value: self._specs_ssh,
         }
         self._post_reconcile_hooks: dict[str, Callable[[Any], None]] = {
@@ -444,13 +447,6 @@ class OptionalChannels:
             ChannelType.SSH.value: self._cleanup_runtime_ssh,
         }
         self._last_channels_conf: dict = {}
-        self._dingtalk_channels = DingTalkChannelSet(
-            channel_manager,
-            create_channel=_create_dingtalk_channel,
-            stop_channel=self._stop_dingtalk_channel,
-            api_base=_DINGTALK_DEFAULT_API_BASE,
-            oapi_base=_DINGTALK_DEFAULT_OAPI_BASE,
-        )
 
     def install(self) -> None:
         """Install at the original single-host configuration callback boundary."""
@@ -596,22 +592,44 @@ class OptionalChannels:
     def _family_runtime_keys(self, family: str) -> list[ChannelKey]:
         return [k for k in self._runtimes if resolve_family(k.channel_id) == family]
 
-    async def _reconcile(self, family: str, section: Any, *, force: bool = False) -> None:
+    async def _reconcile(self, family: str, *, force: bool = False) -> None:
         async with self._family_locks[family]:
+            # 配置回调可能并发：锁内以 manager 的最新提交为准，旧回调不能回写已删除实例或旧凭据。
+            await self._reconcile_locked(family, self._channel_manager.get_conf(family), force=force)
+
+    async def _reconcile_locked(self, family: str, section: Any, *, force: bool = False) -> None:
+        try:
             desired = self._build_specs(family, section)
             current = {k: self._runtimes[k] for k in self._family_runtime_keys(family)}
+            # force 对应 mark_channel_restart_pending：配置快照未变也须重启
+            # （如微信解绑仅删凭据文件、YAML 不变，但运行实例仍持旧凭据）。
+            starts = [
+                (key, spec)
+                for key, spec in desired.items()
+                if force or key not in current or current[key].effective != spec.config
+            ]
+            # 先停掉所有待删除与待重建实例，再统一启动；避免同一凭据在新旧实例键
+            # 之间短暂并存（DingTalk 默认选举翻转会切换运行键）。
             for key in current.keys() - desired.keys():
                 await self._stop_runtime(key)
-            for key, spec in desired.items():
-                rt = current.get(key)
-                # force 对应 mark_channel_restart_pending：配置快照未变也须重启
-                # （如微信解绑仅删凭据文件、YAML 不变，但运行实例仍持旧凭据）。
-                if force or rt is None or rt.effective != spec.config:
-                    if rt is not None:
-                        await self._stop_runtime(key)
+            for key, _spec in starts:
+                if key in current:
+                    await self._stop_runtime(key)
+            start_error = None
+            for key, spec in starts:
+                try:
                     await self._start_runtime(key, spec)
-            # 族级共享资源（数字分身 adapter、ssh key issuer）须与 reconcile 同锁串行，
-            # 避免并发配置写入交错时用旧 section 覆盖已生效实例的共享状态。
+                except Exception as exc:  # noqa: BLE001
+                    # 单个实例启动失败不阻止同族其余实例启动；首个异常仍向调用方上抛。
+                    logger.warning(
+                        "[App] failed to start %s instance %r: %s", family, key.app_id, exc,
+                    )
+                    start_error = start_error or exc
+            if start_error is not None:
+                raise start_error
+        finally:
+            # 部分启动失败时也要让族级共享资源与 _runtimes 的真实状态一致，
+            # 避免 reader、adapter、工具入口继续引用已停止的实例。
             post = self._post_reconcile_hooks.get(family)
             if post is not None:
                 post(section)
@@ -669,12 +687,18 @@ class OptionalChannels:
             rt.state = LifecycleState.FAILED
             rt.last_error = _START_NOT_RUNNING
 
-    async def _stop_runtime(self, key: ChannelKey) -> None:
+    async def _stop_runtime(self, key: ChannelKey, *, background_wait: bool | None = None) -> None:
         rt = self._runtimes.pop(key, None)
         if rt is None:
             return
         rt.state = LifecycleState.STOPPING
-        await self._stop_channel(rt.channel, rt.start_task, key.channel_id, unregister=False)
+        if background_wait is None:
+            background_wait = resolve_family(key.channel_id) in _BACKGROUND_STOP_FAMILIES
+        await self._stop_channel(
+            rt.channel, rt.start_task, key.channel_id,
+            background_wait=background_wait,
+            unregister=False,
+        )
         if rt.channel is not None:
             self._channel_manager.unregister_channel(key)
             cleanup = self._runtime_cleanup_hooks.get(resolve_family(key.channel_id))
@@ -963,12 +987,27 @@ class OptionalChannels:
             exc,
         )
 
-    async def _stop_dingtalk_channel(self, channel) -> None:
-        # Already taken out of the registry; unregistering by channel id would drop newer instances.
-        await self._stop_channel(
-            channel, getattr(channel, "start_task", None), ChannelType.DINGTALK.value,
-            background_wait=True, unregister=False,
+    @staticmethod
+    def _specs_dingtalk(section):
+        from agent_gateway.channel_manager.im_platforms.dingtalk.configuration import dingtalk_channel_settings
+
+        settings_list = dingtalk_channel_settings(
+            section, api_base=_DINGTALK_DEFAULT_API_BASE, oapi_base=_DINGTALK_DEFAULT_OAPI_BASE,
         )
+        specs = {}
+        for settings in settings_list:
+            # 默认应用沿用既有 default 路由键，持久应用按 client_id；键在 builder 内显式投影。
+            key = ChannelKey(
+                ChannelType.DINGTALK.value,
+                _DEFAULT_INSTANCE if settings["is_default"] else settings["client_id"],
+            )
+            if _duplicate_spec(specs, key, ChannelType.DINGTALK.value):
+                continue
+            specs[key] = ChannelSpec(
+                key=key, config=settings,
+                factory=lambda s=settings: _create_dingtalk_channel(s),
+            )
+        return specs
 
     async def _apply_channel_config(self, conf: dict) -> None:
         from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import WebProxyChannelConfig
@@ -1017,22 +1056,19 @@ class OptionalChannels:
         self._last_channels_conf = dict(conf or {})
 
         if ChannelType.FEISHU.value in changed_channels:
-            section = conf.get("feishu") if isinstance(conf, dict) else None
             await self._reconcile(
-                ChannelType.FEISHU.value, section, force=ChannelType.FEISHU.value in restart_pending,
+                ChannelType.FEISHU.value, force=ChannelType.FEISHU.value in restart_pending,
             )
 
         if ChannelType.FEISHU_ENTERPRISE.value in changed_channels:
             await self._reconcile(
                 ChannelType.FEISHU_ENTERPRISE.value,
-                conf.get("feishu_enterprise") if isinstance(conf, dict) else None,
                 force=ChannelType.FEISHU_ENTERPRISE.value in restart_pending,
             )
 
         if ChannelType.XIAOYI.value in changed_channels:
             await self._reconcile(
-                ChannelType.XIAOYI.value, conf.get("xiaoyi") if isinstance(conf, dict) else None,
-                force=ChannelType.XIAOYI.value in restart_pending,
+                ChannelType.XIAOYI.value, force=ChannelType.XIAOYI.value in restart_pending,
             )
 
         if ChannelType.WELINK.value in changed_channels:
@@ -1053,13 +1089,8 @@ class OptionalChannels:
                 raise
 
         if ChannelType.DINGTALK.value in changed_channels:
-            # Restarts are serialized and always read the latest DingTalk settings.
-            for app_id in await self._dingtalk_channels.restart():
-                logger.info("[App] DingTalkChannel registered: app_id=%s", app_id)
-            self._sync_engine_runtimes(
-                ChannelType.DINGTALK.value,
-                self._channel_manager.get_channels_by_id(ChannelType.DINGTALK.value),
-                conf.get("dingtalk"),
+            await self._reconcile(
+                ChannelType.DINGTALK.value, force=ChannelType.DINGTALK.value in restart_pending,
             )
 
         for family in (
@@ -1067,15 +1098,11 @@ class OptionalChannels:
             ChannelType.WHATSAPP.value, ChannelType.WECOM.value, ChannelType.WECHAT.value,
         ):
             if family in changed_channels:
-                await self._reconcile(
-                    family, conf.get(family) if isinstance(conf, dict) else None,
-                    force=family in restart_pending,
-                )
+                await self._reconcile(family, force=family in restart_pending)
 
         if ChannelType.SSH.value in changed_channels:
-            section = conf.get("ssh") if isinstance(conf, dict) else None
             await self._reconcile(
-                ChannelType.SSH.value, section, force=ChannelType.SSH.value in restart_pending,
+                ChannelType.SSH.value, force=ChannelType.SSH.value in restart_pending,
             )
 
         if ChannelType.WEB_PROXY.value in changed_channels:
@@ -1378,19 +1405,21 @@ class OptionalChannels:
             ChannelType.FEISHU.value, ChannelType.FEISHU_ENTERPRISE.value, ChannelType.XIAOYI.value,
         ):
             await self._stop_family_runtimes(family)
-        # welink 专属引擎与 dingtalk 动态实例仍从 channel_manager 清理。
+        # welink 专属引擎仍从 channel_manager 清理；dingtalk 已由统一生命周期持有。
         runtime = getattr(self._channel_manager, "_welink_runtime", None)
         if runtime is not None:
             await runtime.stop()
-        for _cid in (ChannelType.FEISHU.value, ChannelType.XIAOYI.value, ChannelType.DINGTALK.value):
+        for _cid in (ChannelType.FEISHU.value, ChannelType.XIAOYI.value):
             for ch in self._channel_manager.pop_channels_by_id(_cid):
                 task = getattr(ch, "start_task", None)
                 if task is not None:
                     await self._await_channel_task_stopped(task, _cid)
                 await ch.stop()
-        # 专属引擎已自行停止实例，这里只移除对应运行记录。
-        for family in (ChannelType.DINGTALK.value, ChannelType.WELINK.value):
-            await self._stop_family_runtimes(family, stop_channels=False)
+        # dingtalk/welink 均已由统一生命周期持有，需完整停止。
+        # DingTalk 关闭沿用原顺序：先等待启动任务结束，再调用 stop()，避免与 start 收尾竞争。
+        for key in self._family_runtime_keys(ChannelType.DINGTALK.value):
+            await self._stop_runtime(key, background_wait=False)
+        await self._stop_family_runtimes(ChannelType.WELINK.value, stop_channels=False)
         for family in (
             ChannelType.TELEGRAM.value, ChannelType.DISCORD.value, ChannelType.SLACK.value,
             ChannelType.WHATSAPP.value, ChannelType.WECOM.value, ChannelType.WECHAT.value,
