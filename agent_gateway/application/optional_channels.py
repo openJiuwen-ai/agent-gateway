@@ -448,6 +448,7 @@ class OptionalChannels:
         }
         self._runtime_cleanup_hooks: dict[str, Callable[[ChannelRuntime], None]] = {
             ChannelType.FEISHU_ENTERPRISE.value: self._cleanup_runtime_feishu_enterprise,
+            ChannelType.WECOM.value: self._cleanup_runtime_wecom,
             ChannelType.SSH.value: self._cleanup_runtime_ssh,
         }
         self._last_channels_conf: dict = {}
@@ -915,6 +916,15 @@ class OptionalChannels:
         if channel_id:
             self._im_inbound.unregister_adapter(channel_id)
             self._im_outbound.unregister_adapter(channel_id)
+
+    def _cleanup_runtime_wecom(self, rt):
+        # 数字分身 adapter 随 wecom 实例创建并注册；停用或关闭开关后必须注销，
+        # 否则收发管道仍会继续使用上一个实例的 adapter。
+        # 测试或裁剪装配下 im 管道可能不具备 adapter 注册能力，此时无需清理。
+        for pipeline in (self._im_inbound, self._im_outbound):
+            unregister = getattr(pipeline, "unregister_adapter", None)
+            if callable(unregister):
+                unregister(ChannelType.WECOM.value)
 
     @staticmethod
     def _specs_xiaoyi(section):

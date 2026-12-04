@@ -515,6 +515,73 @@ async def test_late_config_callback_uses_latest_committed_snapshot(monkeypatch):
         await _close(owner)
 
 
+_WECOM_AVATAR_CONF = {
+    'enabled': True,
+    'bot_id': 'test-bot',
+    'secret': 'test-secret',
+    'my_user_id': 'me',
+    'bot_name': 'bot',
+}
+
+
+def _wecom_digital_avatar(monkeypatch):
+    connect = importlib.import_module('agent_gateway.channel_manager.im_platforms.wecom.wecom_connect')
+    adapter_module = importlib.import_module('agent_gateway.channel_manager.im_platforms.wecom.wecom_im_adapter')
+    adapters = []
+
+    class Adapter:
+        def __init__(self, *, my_user_id='', bot_name=''):
+            self.my_user_id = my_user_id
+            self.bot_name = bot_name
+            adapters.append(self)
+
+    class Channel:
+        channel_id = 'wecom'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(connect, 'WecomChannel', Channel)
+    monkeypatch.setattr(adapter_module, 'WecomIMPlatformAdapter', Adapter)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(register_adapter=Mock(), unregister_adapter=Mock())
+    owner._im_outbound = SimpleNamespace(register_adapter=Mock(), unregister_adapter=Mock())
+    return owner, manager, adapters
+
+
+async def test_wecom_digital_avatar_adapter_is_unregistered_on_disable(monkeypatch):
+    owner, manager, adapters = _wecom_digital_avatar(monkeypatch)
+    try:
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True})
+        assert (adapters[0].my_user_id, adapters[0].bot_name) == ('me', 'bot')
+        owner._im_inbound.register_adapter.assert_called_once_with('wecom', adapters[0])
+        owner._im_outbound.register_adapter.assert_called_once_with('wecom', adapters[0])
+        await manager.set_conf('wecom', {'enabled': False})
+        owner._im_inbound.unregister_adapter.assert_called_once_with('wecom')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('wecom')
+    finally:
+        await _close(owner)
+
+
+async def test_wecom_digital_avatar_adapter_is_unregistered_when_toggled_off(monkeypatch):
+    owner, manager, adapters = _wecom_digital_avatar(monkeypatch)
+    try:
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True})
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': False})
+        owner._im_inbound.unregister_adapter.assert_called_once_with('wecom')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('wecom')
+        # 关闭开关后的新实例不再创建数字分身 adapter。
+        owner._im_inbound.register_adapter.assert_called_once()
+        assert len(adapters) == 1
+    finally:
+        await _close(owner)
+
+
 async def test_force_restart_pending_rebuilds_unchanged_config(monkeypatch):
     instances = _telegram(monkeypatch)
     owner, manager = _owner()
