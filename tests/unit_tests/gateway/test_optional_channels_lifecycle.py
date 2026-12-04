@@ -72,6 +72,30 @@ def _telegram(monkeypatch):
     return instances
 
 
+def _dingtalk(monkeypatch):
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            # 与真实通道一致：默认应用 app_id 固定为 default，非默认才用 client_id。
+            self.app_id = 'default' if config.is_default else config.client_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    return instances
+
+
 async def test_disabled_placeholder_channels_do_not_import_their_sdks(monkeypatch):
     from agent_gateway.application import optional_channels
 
@@ -336,6 +360,48 @@ async def test_shutdown_cancels_configuration_and_joins_background_stop(monkeypa
     channel.stop.assert_awaited_once()
 
 
+async def test_dingtalk_shutdown_waits_for_start_task_before_stop(monkeypatch):
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    events = []
+    started = asyncio.Event()
+
+    class Config:
+        @classmethod
+        def model_validate(cls, settings):
+            return SimpleNamespace(**settings)
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus):
+            self.config = config
+            self.on_message = Mock()
+            self.start_task = None
+
+        async def start(self):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append('task_stopped')
+
+        async def stop(self):
+            events.append('stopped')
+
+    monkeypatch.setattr(module, 'DingTalkConfig', Config)
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'cli', 'client_secret': 'secret', 'allow_from': []},
+        ]})
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await owner.stop_channels()
+        assert events == ['task_stopped', 'stopped']
+    finally:
+        await _close(owner)
+
+
 async def test_shutdown_stops_owned_channel_once_and_preserves_web_resources(monkeypatch):
     instances = _telegram(monkeypatch)
     owner, manager = _owner()
@@ -427,6 +493,24 @@ async def test_other_single_channels_keep_one_task_and_disable(monkeypatch, plat
         await manager.set_conf(platform, {'enabled': False})
         instances[0].stop.assert_awaited_once()
         assert manager.get_channel(platform) is None
+    finally:
+        await _close(owner)
+
+
+async def test_late_config_callback_uses_latest_committed_snapshot(monkeypatch):
+    instances = _telegram(monkeypatch)
+    owner, manager = _owner()
+    first = {'enabled': True, 'bot_token': 'test-token-one'}
+    second = {'enabled': True, 'bot_token': 'test-token-two'}
+    try:
+        await manager.set_conf('telegram', first)
+        await instances[0].started.wait()
+        await manager.set_conf('telegram', second)
+        await instances[1].started.wait()
+        # 较早的配置回调在新配置提交后迟到：锁内应以 manager 最新配置为准，不能回退实例。
+        await owner._apply_channel_config({'telegram': dict(first)})
+        assert len(instances) == 2
+        assert manager.get_conf('telegram') == second
     finally:
         await _close(owner)
 
@@ -986,9 +1070,126 @@ async def test_dingtalk_instances_appear_in_unified_runtime_records(monkeypatch)
         rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
         assert rt.channel is instances[0]
         assert rt.state is LifecycleState.RUNNING
-        assert rt.desired.get('apps')
+        assert rt.desired.get('client_id') == 'c1'
+        assert rt.desired.get('is_default') is True
         await _close(owner)
         assert not owner._runtimes
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_local_reload_keeps_unrelated_instance(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    instances = _dingtalk(monkeypatch)
+    owner, manager = _owner()
+    try:
+        apps = [
+            {'enabled': True, 'client_id': 'ordinary', 'client_secret': 's1'},
+            {'enabled': True, 'client_id': 'persistent', 'client_secret': 's2', 'persistent_agent_id': 'agent-1'},
+        ]
+        await manager.set_conf('dingtalk', {'apps': apps})
+        await asyncio.gather(*(channel.started.wait() for channel in instances))
+        default = manager.get_by_key(ChannelKey('dingtalk', 'default'))
+        persistent = manager.get_by_key(ChannelKey('dingtalk', 'persistent'))
+        assert default.config.client_id == 'ordinary'
+        # 仅修改默认应用 secret：持久应用不得重启或注销。
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'ordinary', 'client_secret': 's1-new'},
+            apps[1],
+        ]})
+        assert default.stop.await_count == 1
+        assert persistent.stop.await_count == 0
+        assert manager.get_by_key(ChannelKey('dingtalk', 'persistent')) is persistent
+        assert owner._runtimes[ChannelKey('dingtalk', 'default')].channel.config.client_secret == 's1-new'
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_default_election_flip_rebinds_keys(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    instances = _dingtalk(monkeypatch)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'a', 'client_secret': 's'},
+            {'enabled': True, 'client_id': 'b', 'client_secret': 's', 'persistent_agent_id': 'agent-1'},
+        ]})
+        await asyncio.gather(*(channel.started.wait() for channel in instances))
+        assert manager.get_by_key(ChannelKey('dingtalk', 'default')).config.client_id == 'a'
+        # 普通应用从 a 换到 b：default 键重投影，旧普通应用改按 client_id 运行。
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'a', 'client_secret': 's', 'persistent_agent_id': 'agent-2'},
+            {'enabled': True, 'client_id': 'b', 'client_secret': 's'},
+        ]})
+        await asyncio.gather(*(channel.started.wait() for channel in instances))
+        assert manager.get_by_key(ChannelKey('dingtalk', 'default')).config.client_id == 'b'
+        assert manager.get_by_key(ChannelKey('dingtalk', 'a')).config.client_id == 'a'
+        assert manager.get_by_key(ChannelKey('dingtalk', 'b')) is None
+        assert set(owner._runtimes) == {ChannelKey('dingtalk', 'default'), ChannelKey('dingtalk', 'a')}
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_key_migration_stops_old_connection_before_new(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    active = {}
+    overlaps = []
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.client_id = config.client_id
+            self.on_message = Mock()
+
+        async def start(self):
+            if self.client_id in active:
+                overlaps.append(self.client_id)
+            active[self.client_id] = self
+            await asyncio.Event().wait()
+
+        async def stop(self):
+            # 让出一次事件循环，给未停止的旧连接与新连接制造可见的重叠窗口。
+            await asyncio.sleep(0)
+            active.pop(self.client_id, None)
+
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    owner, manager = _owner()
+
+    async def wait_active(expected):
+        for _ in range(400):
+            if set(active) == set(expected) and all(
+                active[client_id] is manager.get_by_key(key) for client_id, key in expected.items()
+            ):
+                return
+            await asyncio.sleep(0.001)
+        identity = {
+            client_id: active.get(client_id) is manager.get_by_key(key)
+            for client_id, key in expected.items()
+        }
+        raise AssertionError(f'active channels never converged: {sorted(active)}; identity={identity}')
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'a', 'client_secret': 's'},
+            {'enabled': True, 'client_id': 'b', 'client_secret': 's', 'persistent_agent_id': 'agent-1'},
+        ]})
+        await wait_active({
+            'a': ChannelKey('dingtalk', 'default'), 'b': ChannelKey('dingtalk', 'b'),
+        })
+        # 默认选举翻转：a 获得绑定、b 变为普通应用，运行键在 default 与 client_id 之间迁移。
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'a', 'client_secret': 's', 'persistent_agent_id': 'agent-2'},
+            {'enabled': True, 'client_id': 'b', 'client_secret': 's'},
+        ]})
+        await wait_active({
+            'a': ChannelKey('dingtalk', 'a'), 'b': ChannelKey('dingtalk', 'default'),
+        })
+        assert overlaps == []
     finally:
         await _close(owner)
 
