@@ -64,6 +64,11 @@ async def sync_proactive_tick_job(
         logger.debug("[ProactiveAutoReg] cron_controller is None, skip")
         return
 
+    from agent_gateway.extensions.agentos.workspace_affinity import workspace_affinity_enabled
+
+    if workspace_affinity_enabled():
+        return
+
     try:
         cfg = _get_proactive_cfg(config_payload)
         enabled = bool(cfg.get("enabled", False))

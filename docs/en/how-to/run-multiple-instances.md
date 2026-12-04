@@ -1,5 +1,7 @@
 # Run Multiple Instances on One Host
 
+For AgentOS appliances with a fixed workspace owner node, see [Deploy Gateways on workspace nodes](agentos-workspace-affinity.md).
+
 Run multiple isolated Gateway + AgentServer pairs on the same machine, each with its own workspace, configuration, ports, and processes.
 
 ## Isolation model

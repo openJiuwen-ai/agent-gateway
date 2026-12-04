@@ -17,6 +17,9 @@ from agent_gateway.common.security.ws_origin import (
     is_origin_check_enabled,
 )
 from agent_gateway.channel_manager.web.ws_connection_adapter import StarletteWsAdapter
+from agent_gateway.extensions.agentos.workspace_handshake import (
+    verify_workspace_handshake,
+)
 from agent_gateway.extensions.application_host import (
     iter_websocket_routes,
     mount_application_plugin_http_routes,
@@ -190,9 +193,30 @@ def register_http_routes(app: FastAPI, channel: WebChannel) -> None:
 async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) -> None:
     if await _reject_disallowed_origin(websocket):
         return
-    denied, authenticated_user_id, verified_user_id = await _reject_unauthorized_handshake(channel, websocket)
+    auth_results: list[Any] = []
+    denied, authenticated_user_id, verified_user_id = await _reject_unauthorized_handshake(
+        channel, websocket, auth_result_sink=auth_results,
+    )
     if denied:
         return
+
+    decision = await verify_workspace_handshake(
+        headers=websocket.headers,
+        auth_result=auth_results[0] if auth_results else None,
+        channel="web",
+    )
+    if not decision.allowed:
+        logger.warning(
+            "WebChannel 握手拒绝 path=%s reason=workspace_ticket detail=%s",
+            websocket.url.path,
+            decision.reason,
+        )
+        await websocket.send_denial_response(
+            PlainTextResponse(_UNAUTHORIZED_BODY, status_code=401),
+        )
+        return
+    if decision.username:
+        verified_user_id = decision.username
 
     adapter = StarletteWsAdapter(
         websocket, authenticated_user_id=authenticated_user_id, verified_user_id=verified_user_id,
@@ -257,7 +281,7 @@ def _websocket_handshake_path(websocket: WebSocket) -> str:
 # headers; the Upgrade path does the same so V1 and V2 cannot disagree.
 _SINGLE_VALUE_HANDSHAKE_HEADERS = frozenset({
     "authorization", "x-token", "x-user-id", "x-auth-session",
-    "x-group-id", "x-bot-id", "x-gateway-id",
+    "x-group-id", "x-bot-id", "x-gateway-id", "x-workspace-ticket",
 })
 
 
@@ -329,7 +353,7 @@ async def _gateway_handshake_decision(
 
 
 async def _reject_unauthorized_handshake(
-    channel: WebChannel, websocket: WebSocket
+    channel: WebChannel, websocket: WebSocket, *, auth_result_sink: list[Any] | None = None
 ) -> tuple[bool, str | None, str | None]:
     """Reject unauthorized Upgrades and retain the authenticated user identity.
 
@@ -375,6 +399,8 @@ async def _reject_unauthorized_handshake(
         remote=remote,
         channel="web",
     )
+    if auth_result_sink is not None:
+        auth_result_sink.append(result)
     if result is None:
         if v2_verified:
             return False, v2_verified, v2_verified

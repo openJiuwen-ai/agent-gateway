@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import time
 from http import HTTPStatus
 from typing import Any
@@ -87,7 +88,28 @@ def get_remote_addr(ws: Any) -> str:
 
 def _handshake_cache_key(path: str, headers: Any) -> str:
     token = extract_token_from_path_and_headers(path, headers) or ""
-    return f"{path}|{token}"
+    websocket_key = next(
+        (
+            str(value).strip()
+            for name, value in headers_to_dict(headers).items()
+            if name.lower() == "sec-websocket-key"
+        ),
+        "",
+    )
+    return hashlib.sha256(f"{path}|{token}|{websocket_key}".encode()).hexdigest()
+
+
+def store_handshake_auth(path: str, headers: Any, result: AuthResult) -> None:
+    """Cache one handshake auth result for the connection handler."""
+    now = time.monotonic()
+    key = _handshake_cache_key(path, headers)
+    _handshake_auth_cache.pop(key, None)
+    while _handshake_auth_cache:
+        oldest = next(iter(_handshake_auth_cache))
+        if len(_handshake_auth_cache) < 4096 and now - _handshake_auth_cache[oldest][0] <= _HANDSHAKE_AUTH_TTL_S:
+            break
+        _handshake_auth_cache.pop(oldest)
+    _handshake_auth_cache[key] = (now, result)
 
 
 def take_handshake_auth(path: str, headers: Any) -> AuthResult | None:
