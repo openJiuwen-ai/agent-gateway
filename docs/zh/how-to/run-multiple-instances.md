@@ -1,5 +1,7 @@
 # 单机多实例运行
 
+AgentOS 一体机跨节点部署、用户固定归属一个节点时，见[按 workspace 部署多节点 Gateway](agentos-workspace-affinity.md)。
+
 在同一台机器上运行多个相互隔离的 Gateway + AgentServer 实例，每个实例拥有独立的工作区、配置、端口与进程。
 
 ## 隔离原理
