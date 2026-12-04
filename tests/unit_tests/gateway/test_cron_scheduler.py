@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import tempfile
 import time
 from datetime import datetime, timedelta
@@ -4535,7 +4536,7 @@ class _FakeWorkspaceOwnership:
         return owner in self.owned
 
 
-def _make_owned_scheduler(store, provider, handler=None, agent_client=None):
+def _make_owned_scheduler(store, provider, handler=None, agent_client=None, now_fn=None):
     from agent_gateway.extensions.agentos import workspace_affinity
 
     with patch.object(
@@ -4547,6 +4548,7 @@ def _make_owned_scheduler(store, provider, handler=None, agent_client=None):
             store,
             handler=handler,
             agent_client=agent_client,
+            now_fn=now_fn,
         )
 
 
@@ -4555,6 +4557,62 @@ def _event_job_ids(scheduler) -> set[str]:
 
 
 class TestWorkspaceOwnershipFiltering:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["local", "other", "deleted"])
+    async def test_pending_result_survives_ownership_outage(self, tmp_path, outcome):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, user_id="alice")
+        ownership = _FakeWorkspaceOwnership(failing={"alice"})
+        handler = FakeMessageHandler()
+        agent = FakeAgentClient()
+        clock = 1234.0
+        scheduler = _make_owned_scheduler(store, ownership, handler, agent, now_fn=lambda: clock)
+        run_id = f"{job.id}:1234"
+        state = CronRunState(
+            run_id=run_id, job_id=job.id, wake_at_iso="", push_at_iso="",
+            targets=job.targets, timezone=job.timezone, exec_user_id="alice",
+            status="succeeded", result_text="completed result", placeholder_sent=True,
+        )
+        scheduler.runs[run_id] = state
+        event = _Event(at_ts=clock, seq=1, kind="push_update", job_id=job.id, run_id=run_id)
+        for _ in range(2):
+            await scheduler.handle_event(event)
+            assert handler.published == []
+            assert len(scheduler.events) == 1
+            retry_at, _, event = heapq.heappop(scheduler.events)
+            assert retry_at > clock
+            clock = retry_at
+            assert (event.kind, event.job_id, event.run_id) == ("push_update", job.id, run_id)
+
+        ownership.failing.clear()
+        if outcome != "other":
+            ownership.owned.add("alice")
+        if outcome == "deleted":
+            await store.delete_job(job.id)
+        await scheduler.handle_event(event)
+        await scheduler.handle_event(event)
+        assert [_cron_published_content(message) for message in handler.published] == (
+            ["completed result"] if outcome == "local" else []
+        )
+        assert state.pushed_final is (outcome == "local")
+        assert not scheduler.events
+        assert not agent.stream_requests
+        assert not scheduler.run_tasks
+
+    @pytest.mark.asyncio
+    async def test_unknown_ownership_does_not_start_or_queue_a_run(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, user_id="alice")
+        agent = FakeAgentClient()
+        scheduler = _make_owned_scheduler(store, _FakeWorkspaceOwnership(failing={"alice"}), agent_client=agent)
+        await scheduler.handle_event(_Event(at_ts=1234, seq=1, kind="wake", job_id=job.id, run_id=f"{job.id}:1234"))
+        with pytest.raises(RuntimeError, match="ownership unavailable"):
+            await scheduler.trigger_run_now_info(job.id)
+        assert not scheduler.events
+        assert not scheduler.runs
+        assert not agent.unary_requests
+        assert not agent.stream_requests
+
     @pytest.mark.asyncio
     async def test_dual_schedulers_only_schedule_owned_jobs_and_manual_runs(self, tmp_path):
         store = CronJobStore(path=tmp_path / "jobs.json")
