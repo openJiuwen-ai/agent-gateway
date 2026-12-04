@@ -302,6 +302,52 @@ ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     ],
 )
 
+# A2UI 模板：经 agent_template.template_ref.a2ui 引用。
+# enabled 表示这份配方是否启用；a2ui_enabled 才对应 config.yaml 的 a2ui.enabled。
+# 两者分开，避免「关掉界面开关」把整行从槽位查询里滤掉。
+A2UI_TEMPLATE_TABLE_DEF = TableDefinition(
+    table_name="a2ui_template",
+    columns=[
+        ColumnDefinition(
+            "id",
+            "integer",
+            primary_key=True,
+            autoincrement=True,
+            nullable=False,
+        ),
+        ColumnDefinition("template_id", "string", length=100, nullable=False),
+        ColumnDefinition("template_name", "string", length=128, nullable=False),
+        ColumnDefinition("description", "string", length=512, nullable=True),
+        ColumnDefinition("enabled", "boolean", nullable=False, default=True),
+        ColumnDefinition("a2ui_enabled", "boolean", nullable=False, default=False),
+        ColumnDefinition(
+            "protocol_version",
+            "string",
+            length=16,
+            nullable=False,
+            default="0.8",
+        ),
+        ColumnDefinition(
+            "stream_validation_enabled",
+            "boolean",
+            nullable=False,
+            default=True,
+        ),
+        ColumnDefinition(
+            "dev_smoke_tools_enabled",
+            "boolean",
+            nullable=False,
+            default=False,
+        ),
+        ColumnDefinition("data", "json", nullable=True),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+    ],
+    indexes=[
+        IndexDefinition(["template_id"], unique=True),
+    ],
+)
+
 AGENT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="agent_template",
     columns=with_reserve_columns([
