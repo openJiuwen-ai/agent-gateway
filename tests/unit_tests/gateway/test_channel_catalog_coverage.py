@@ -51,12 +51,11 @@ def test_channel_type_members_all_covered():
         assert describe(member.value) is not None, member.value
 
 
-def test_catalog_fills_channel_type_gap_without_modifying_it():
+def test_catalog_and_channel_type_cover_same_families():
     families = {d.family for d in iter_descriptors()}
     enum_values = {m.value for m in ChannelType}
-    # 目录补齐 ChannelType 未覆盖的族，但本阶段不修改 ChannelType 本身。
-    assert families - enum_values == {"a2a", "feishu_enterprise", "welink", "web_proxy"}
-    assert enum_values <= families
+    # ChannelType 与目录族集合保持一致：新增通道须同时登记两处。
+    assert enum_values == families
 
 
 def test_registered_channel_id_literals_all_resolvable():

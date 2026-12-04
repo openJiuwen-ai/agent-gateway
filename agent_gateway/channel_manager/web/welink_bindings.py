@@ -3,6 +3,7 @@ import asyncio
 import logging
 
 from agent_gateway.enterprise import is_enterprise
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.web.persistent_bindings import BindingError
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
 
@@ -119,7 +120,10 @@ def register_welink_bindings(
             )
             if failure is not None:
                 raise BindingError(*failure)
-            legacy_connections = [item for item in listed.get("connections", []) if item.get("channel") == "welink"]
+            legacy_connections = [
+                item for item in listed.get("connections", [])
+                if item.get("channel") == ChannelType.WELINK.value
+            ]
             async with welink_authorization_lock:
                 # Validate before creating a connection, moving credentials or applying config.
                 current = load_welink_section()
@@ -163,7 +167,7 @@ def register_welink_bindings(
                 cm = manager()
                 if cm is not None:
                     await cm.set_conf("welink", stored)
-                    schedule_channel_config(client(), "welink", stored)
+                    schedule_channel_config(client(), ChannelType.WELINK.value, stored)
                 return view
 
     async def _persist_welink_login_step(login_session, kind: str) -> dict:
