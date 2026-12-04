@@ -9,9 +9,6 @@
 ```bash
 export AG_UI_ENABLED=1
 export AG_UI_ALLOWED_ORIGINS=http://127.0.0.1:19801
-# 可选：按部署选择模型和项目
-# export AG_UI_MODEL_NAME=your-model
-# export AG_UI_PROJECT_ID=your-project
 ```
 
 仅更新 Gateway 不会自动为宿主提供 App 工具能力。宿主需要配置可用模型，并支持客户端工具装配、run_context 和 execution.status；本示例不使用本地随机数伪装 AI 对手。

@@ -18,9 +18,8 @@ Gateway 按调用身份和 `threadId` 关联宿主会话，`runId` 标识一次�
 | --- | --- |
 | `AG_UI_ENABLED=1` | 开启接口，默认关闭 |
 | `AG_UI_ALLOWED_ORIGINS` | 允许的浏览器 Origin，多个值用逗号分隔 |
-| `AG_UI_PROJECT_ID` | 可选，指定宿主项目 |
-| `AG_UI_MODEL_NAME` | 可选，指定模型 |
-| `AG_UI_ROLE_INSTRUCTIONS` | 可选，设置应用角色指令 |
+
+新建 AG-UI 会话的模型由 AgentServer 配置决定。
 
 按[快速开始](tutorial/01-quick-start.md)配置下游连接后，设置上述环境变量并启动 Gateway：
 
