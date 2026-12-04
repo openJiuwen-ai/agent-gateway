@@ -907,6 +907,15 @@ class ChannelManager(ABC):
         conf = self._config.get(channel_id)
         return dict(conf) if isinstance(conf, dict) else {}
 
+    def get_conf_section(self, channel_id: str) -> dict[str, Any] | None:
+        """返回指定 channel_id 的配置浅拷贝；该族未出现在配置中时返回 None。
+
+        与 get_conf 的区别：get_conf 用空 dict 兜底，无法区分“未配置”与“空段”，
+        而 wechat/whatsapp 等族会把空段判为启用，装配方需要按“未配置”停用。
+        """
+        conf = self._config.get(channel_id)
+        return dict(conf) if isinstance(conf, dict) else None
+
     def get_conf_revision(self, channel_id: str) -> int:
         """Return the revision of configuration writes for one channel."""
         return self._conf_revisions.get(channel_id, 0)

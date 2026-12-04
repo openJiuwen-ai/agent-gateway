@@ -448,6 +448,7 @@ class OptionalChannels:
         }
         self._runtime_cleanup_hooks: dict[str, Callable[[ChannelRuntime], None]] = {
             ChannelType.FEISHU_ENTERPRISE.value: self._cleanup_runtime_feishu_enterprise,
+            ChannelType.WECOM.value: self._cleanup_runtime_wecom,
             ChannelType.SSH.value: self._cleanup_runtime_ssh,
         }
         self._last_channels_conf: dict = {}
@@ -599,7 +600,10 @@ class OptionalChannels:
     async def _reconcile(self, family: str, *, force: bool = False) -> None:
         async with self._family_locks[family]:
             # 配置回调可能并发：锁内以 manager 的最新提交为准，旧回调不能回写已删除实例或旧凭据。
-            await self._reconcile_locked(family, self._channel_manager.get_conf(family), force=force)
+            # 用 get_conf_section 保留“该族未配置”与“空段”的区别，避免空段被当成启用。
+            await self._reconcile_locked(
+                family, self._channel_manager.get_conf_section(family), force=force
+            )
 
     async def _reconcile_locked(self, family: str, section: Any, *, force: bool = False) -> None:
         try:
@@ -642,6 +646,12 @@ class OptionalChannels:
         builder = self._spec_builders.get(family)
         return builder(section) if builder is not None else {}
 
+    def _cleanup_runtime(self, rt: ChannelRuntime) -> None:
+        """释放实例独占的族级资源；启动失败、键冲突跳过与正常停止共用同一出口。"""
+        cleanup = self._runtime_cleanup_hooks.get(resolve_family(rt.key.channel_id))
+        if cleanup is not None:
+            cleanup(rt)
+
     async def _start_runtime(self, key: ChannelKey, spec: ChannelSpec) -> None:
         rt = ChannelRuntime(key=key, descriptor=describe(key.channel_id), desired=spec.config)
         self._runtimes[key] = rt
@@ -649,8 +659,10 @@ class OptionalChannels:
         try:
             channel = await spec.factory()
         except Exception as exc:
+            # factory 内可能已注册数字分身 adapter 等族级资源，构造失败也要清理。
             rt.state = LifecycleState.FAILED
             rt.last_error = str(exc)
+            self._cleanup_runtime(rt)
             raise
         rt.channel = channel
         try:
@@ -661,6 +673,7 @@ class OptionalChannels:
             logger.warning("[App] channel instance %r skipped: %s", key.app_id, exc)
             await self._stop_channel(channel, None, key.channel_id, unregister=False)
             self._runtimes.pop(key, None)
+            self._cleanup_runtime(rt)
             return
         rt.effective = spec.config
         task = asyncio.create_task(self._run_channel(rt), name=f"{key.channel_id}-{key.app_id}")
@@ -705,58 +718,13 @@ class OptionalChannels:
         )
         if rt.channel is not None:
             self._channel_manager.unregister_channel(key)
-            cleanup = self._runtime_cleanup_hooks.get(resolve_family(key.channel_id))
-            if cleanup is not None:
-                cleanup(rt)
+        self._cleanup_runtime(rt)
         rt.state = LifecycleState.STOPPED
 
-    async def _stop_family_runtimes(self, family: str, *, stop_channels: bool = True) -> None:
-        """停止并移除一族运行记录；专属引擎已停止实例时只移除记录。"""
+    async def _stop_family_runtimes(self, family: str) -> None:
+        """停止并移除一族运行记录。"""
         for key in self._family_runtime_keys(family):
-            if stop_channels:
-                await self._stop_runtime(key)
-            else:
-                self._runtimes.pop(key, None)
-
-    def _sync_engine_runtimes(self, family: str, channels, section: Any) -> None:
-        """把保留专属引擎的族（dingtalk/welink）实例纳入统一运行记录。
-
-        启停仍由引擎负责；这里按引擎当前注册实例重建运行记录，并接入统一完成回调，
-        使同步之后任务再失败也能更新为 FAILED。desired 记录族级已应用配置。
-        """
-        for key in self._family_runtime_keys(family):
-            del self._runtimes[key]
-        desired = section if isinstance(section, dict) else {}
-        for channel in channels:
-            key = self._channel_manager.resolve_channel_key(channel)
-            task = getattr(channel, "start_task", None)
-            state = LifecycleState.RUNNING
-            last_error = None
-            if task is not None and task.done():
-                if task.cancelled():
-                    state = LifecycleState.STOPPED
-                elif task.exception() is not None:
-                    state = LifecycleState.FAILED
-                    last_error = str(task.exception())
-                elif not getattr(channel, "_running", False):
-                    # 已静默返回且未进入运行态：重同步不得写成假 RUNNING。
-                    state = LifecycleState.FAILED
-                    last_error = _START_NOT_RUNNING
-            rt = ChannelRuntime(
-                key=key, descriptor=describe(channel.channel_id), desired=desired,
-                channel=channel, start_task=task, state=state, last_error=last_error,
-            )
-            self._runtimes[key] = rt
-            # 每个任务只挂一次回调；welink 复用未变 binding 的 task，反复同步不得累积回调。
-            if task is not None and not task.done() and not getattr(task, "_engine_state_wired", False):
-                task.add_done_callback(lambda t, k=key: self._on_engine_task_done(k, t))
-                task._engine_state_wired = True
-
-    def _on_engine_task_done(self, key: ChannelKey, task: asyncio.Task) -> None:
-        # 按 key 查当前运行记录，避免更新已被替换的旧记录；任务不再是当前实例时忽略。
-        rt = self._runtimes.get(key)
-        if rt is not None and rt.start_task is task:
-            self._on_start_done(rt, task)
+            await self._stop_runtime(key)
 
     # ---- 单实例 IM 族的期望描述与惰性构造 ----
 
@@ -921,10 +889,20 @@ class OptionalChannels:
         return FeishuChannel(config, _DummyBus(), im_platform_adapter=adapter)
 
     def _cleanup_runtime_feishu_enterprise(self, rt):
-        channel_id = getattr(rt.channel, "_channel_id", "") or getattr(rt.channel, "name", "")
-        if channel_id:
-            self._im_inbound.unregister_adapter(channel_id)
-            self._im_outbound.unregister_adapter(channel_id)
+        # adapter 按 ChannelKey.channel_id 注册；用显式键而不是通道私有属性，
+        # 这样 factory 构造失败（rt.channel 为 None）时也能注销已注册的 adapter。
+        channel_id = rt.key.channel_id
+        self._im_inbound.unregister_adapter(channel_id)
+        self._im_outbound.unregister_adapter(channel_id)
+
+    def _cleanup_runtime_wecom(self, rt):
+        # 数字分身 adapter 随 wecom 实例创建并注册；停用或关闭开关后必须注销，
+        # 否则收发管道仍会继续使用上一个实例的 adapter。
+        # 测试或裁剪装配下 im 管道可能不具备 adapter 注册能力，此时无需清理。
+        for pipeline in (self._im_inbound, self._im_outbound):
+            unregister = getattr(pipeline, "unregister_adapter", None)
+            if callable(unregister):
+                unregister(ChannelType.WECOM.value)
 
     @staticmethod
     def _specs_xiaoyi(section):
@@ -1159,7 +1137,7 @@ class OptionalChannels:
         if ChannelType.WELINK.value in changed_channels:
             runtime = self._welink_runtime()
             async with self._family_locks[ChannelType.WELINK.value]:
-                section = self._channel_manager.get_conf(ChannelType.WELINK.value)
+                section = self._channel_manager.get_conf_section(ChannelType.WELINK.value)
                 # reader 计划解析失败时保持现有 reader 不变。
                 settings = runtime.reader_settings
                 try:

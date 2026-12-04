@@ -515,6 +515,145 @@ async def test_late_config_callback_uses_latest_committed_snapshot(monkeypatch):
         await _close(owner)
 
 
+_WECOM_AVATAR_CONF = {
+    'enabled': True,
+    'bot_id': 'test-bot',
+    'secret': 'test-secret',
+    'my_user_id': 'me',
+    'bot_name': 'bot',
+}
+
+
+def _wecom_digital_avatar(monkeypatch):
+    connect = importlib.import_module('agent_gateway.channel_manager.im_platforms.wecom.wecom_connect')
+    adapter_module = importlib.import_module('agent_gateway.channel_manager.im_platforms.wecom.wecom_im_adapter')
+    adapters = []
+
+    class Adapter:
+        def __init__(self, *, my_user_id='', bot_name=''):
+            self.my_user_id = my_user_id
+            self.bot_name = bot_name
+            adapters.append(self)
+
+    class Channel:
+        channel_id = 'wecom'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(connect, 'WecomChannel', Channel)
+    monkeypatch.setattr(adapter_module, 'WecomIMPlatformAdapter', Adapter)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(register_adapter=Mock(), unregister_adapter=Mock())
+    owner._im_outbound = SimpleNamespace(register_adapter=Mock(), unregister_adapter=Mock())
+    return owner, manager, adapters
+
+
+async def test_wecom_digital_avatar_adapter_is_unregistered_on_disable(monkeypatch):
+    owner, manager, adapters = _wecom_digital_avatar(monkeypatch)
+    try:
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True})
+        assert (adapters[0].my_user_id, adapters[0].bot_name) == ('me', 'bot')
+        owner._im_inbound.register_adapter.assert_called_once_with('wecom', adapters[0])
+        owner._im_outbound.register_adapter.assert_called_once_with('wecom', adapters[0])
+        await manager.set_conf('wecom', {'enabled': False})
+        owner._im_inbound.unregister_adapter.assert_called_once_with('wecom')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('wecom')
+    finally:
+        await _close(owner)
+
+
+async def test_wecom_digital_avatar_adapter_is_unregistered_when_toggled_off(monkeypatch):
+    owner, manager, adapters = _wecom_digital_avatar(monkeypatch)
+    try:
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True})
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': False})
+        owner._im_inbound.unregister_adapter.assert_called_once_with('wecom')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('wecom')
+        # 关闭开关后的新实例不再创建数字分身 adapter。
+        owner._im_inbound.register_adapter.assert_called_once()
+        assert len(adapters) == 1
+    finally:
+        await _close(owner)
+
+
+async def test_wecom_adapter_is_released_when_channel_construction_fails(monkeypatch):
+    owner, manager, _adapters = _wecom_digital_avatar(monkeypatch)
+    connect = importlib.import_module('agent_gateway.channel_manager.im_platforms.wecom.wecom_connect')
+
+    class Boom:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError('boom')
+
+    monkeypatch.setattr(connect, 'WecomChannel', Boom)
+    try:
+        with pytest.raises(RuntimeError):
+            await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True})
+        # factory 已注册 adapter，构造失败也必须注销，否则旧身份继续处理在途消息。
+        owner._im_inbound.register_adapter.assert_called_once()
+        owner._im_inbound.unregister_adapter.assert_called_once_with('wecom')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('wecom')
+    finally:
+        await _close(owner)
+
+
+async def test_wecom_adapter_is_released_when_channel_key_is_occupied(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    owner, manager, _adapters = _wecom_digital_avatar(monkeypatch)
+    occupied = SimpleNamespace(channel_id='wecom', on_message=Mock(), stop=AsyncMock(), start_task=None)
+    manager.register_channel_by_key(ChannelKey('wecom', 'default'), occupied)
+    try:
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True})
+        # 冲突键只跳过该实例；factory 已注册的 adapter 必须随之注销。
+        owner._im_inbound.register_adapter.assert_called_once()
+        owner._im_inbound.unregister_adapter.assert_called_once_with('wecom')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('wecom')
+        assert manager.get_by_key(ChannelKey('wecom', 'default')) is occupied
+    finally:
+        await _close(owner)
+
+
+async def test_dropping_a_section_stops_instead_of_starting_defaults(monkeypatch):
+    instances = []
+    for platform, class_name in (('wechat', 'WechatChannel'), ('whatsapp', 'WhatsAppChannel')):
+        module = importlib.import_module(
+            f'agent_gateway.channel_manager.im_platforms.{platform}.{platform}_connect'
+        )
+
+        class Channel:
+            channel_id = platform
+
+            def __init__(self, config, bus, *, im_platform_adapter=None):
+                self.config = config
+                self.on_message = Mock()
+                self.stop = AsyncMock()
+                instances.append(self)
+
+            async def start(self):
+                await asyncio.Event().wait()
+
+        monkeypatch.setattr(module, class_name, Channel)
+
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('wechat', {'enabled': True})
+        await manager.set_conf('whatsapp', {'enabled': True})
+        assert len(instances) == 2
+        # 整体替换配置并删掉这两个段：必须停用，不能按空段默认值再拉起实例。
+        await manager.set_config({})
+        assert len(instances) == 2
+        assert not manager.get_channels_by_id('wechat')
+        assert not manager.get_channels_by_id('whatsapp')
+    finally:
+        await _close(owner)
+
+
 async def test_force_restart_pending_rebuilds_unchanged_config(monkeypatch):
     instances = _telegram(monkeypatch)
     owner, manager = _owner()
@@ -1306,24 +1445,6 @@ async def test_dingtalk_sdk_start_failure_marks_runtime_failed(monkeypatch):
         await _close(owner)
 
 
-async def test_engine_runtime_sync_marks_finished_task_without_running_as_failed():
-    from agent_gateway.application.channel_runtime import LifecycleState
-    from agent_gateway.routing.keys import ChannelKey
-
-    owner, _manager = _owner()
-    channel = SimpleNamespace(channel_id='welink', app_id='cred', _running=False)
-    channel.start_task = asyncio.create_task(asyncio.sleep(0))
-    try:
-        await channel.start_task
-        owner._sync_engine_runtimes('welink', [channel], {})
-        rt = owner._runtimes[ChannelKey('welink', 'cred')]
-        # 已静默返回且未进入运行态，重同步不得写成假 RUNNING。
-        assert rt.state is LifecycleState.FAILED
-        assert rt.last_error
-    finally:
-        await _close(owner)
-
-
 async def test_dingtalk_missing_sdk_marks_runtime_failed(monkeypatch):
     from agent_gateway.application.channel_runtime import LifecycleState
     from agent_gateway.routing.keys import ChannelKey
@@ -1696,7 +1817,9 @@ async def test_enterprise_feishu_tasks_and_adapters_keep_original_ownership(monk
         await manager.set_conf('feishu_enterprise', {})
         instances[0].stop.assert_awaited_once()
         assert task.done()
-        owner._im_inbound.unregister_adapter.assert_not_called()
+        # 真实通道按 _channel_id 注销数字分身 adapter；显式键与注册时的 channel_id 一致。
+        owner._im_inbound.unregister_adapter.assert_called_once_with('feishu_enterprise:app-1')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('feishu_enterprise:app-1')
         assert manager.get_channel('feishu_enterprise:app-1') is None
     finally:
         await _close(owner)
