@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
+from e2a.message import Message
 
 from agent_gateway.message_handler.message_handler import MessageHandler
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
@@ -40,6 +42,35 @@ async def test_stop_forwarding_clears_session_scoped_caches() -> None:
     assert handler._session_last_originator == {}
     assert handler._acp_session_aliases == {}
     assert handler._external_session_aliases == {}
+
+
+@pytest.mark.asyncio
+async def test_forwarding_restart_does_not_reuse_session_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    handler = _handler()
+    monkeypatch.setattr(handler, "_ensure_acp_agent_session", AsyncMock(side_effect=["acp-old", "acp-new"]))
+    monkeypatch.setattr(handler, "_allocate_channel_session", AsyncMock(side_effect=["a2a-old", "a2a-new"]))
+
+    async def resolve_a2a_context() -> str:
+        msg = Message(id="msg", type="req", channel_id="a2a", session_id="ctx", params={}, timestamp=0.0, ok=True)
+        await handler._resolve_external_channel_session(msg)
+        return msg.session_id
+
+    await handler.start_forwarding()
+    try:
+        assert await handler._resolve_acp_internal_session_id("ide") == ("acp-old", True)
+        assert handler._resolve_acp_external_session_id("acp-old") == "ide"
+        assert await resolve_a2a_context() == "a2a-old"
+
+        await handler.stop_forwarding()
+        await handler.start_forwarding()
+
+        assert handler._resolve_acp_external_session_id("acp-old") == "acp-old"
+        assert "a2a-old" not in handler._external_alias_by_internal
+        assert await handler._resolve_acp_internal_session_id("ide") == ("acp-new", True)
+        assert handler._resolve_acp_external_session_id("acp-new") == "ide"
+        assert await resolve_a2a_context() == "a2a-new"
+    finally:
+        await handler.stop_forwarding()
 
 
 @pytest.mark.asyncio
