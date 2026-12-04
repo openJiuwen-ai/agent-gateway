@@ -4,6 +4,8 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 from agent_gateway.application.channel_runtime import (
     ChannelRuntime,
     ChannelSpec,
@@ -130,3 +132,16 @@ def test_enabled_channels_keeps_first_registration_order():
     manager.unregister_channel(ChannelKey("feishu", "A"))
     manager.register_channel_by_key(ChannelKey("feishu", "A"), _StubChannel("feishu", "A"))
     assert manager.enabled_channels == ["feishu", "xiaoyi"]
+
+
+def test_shared_inbound_adapter_refuses_to_overwrite_registered_instance():
+    manager = _manager()
+    key = ChannelKey("feishu", "app-1")
+    first = _StubChannel("feishu", "app-1")
+    adapter = SharedInboundAdapter()
+    adapter.register(manager, key, first)
+    # 同一实例重复注册幂等。
+    adapter.register(manager, key, first)
+    with pytest.raises(ValueError, match="already registered"):
+        adapter.register(manager, key, _StubChannel("feishu", "app-1"))
+    assert manager.get_by_key(key) is first

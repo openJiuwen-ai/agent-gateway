@@ -572,6 +572,46 @@ async def test_feishu_enterprise_bot_key_rename_restarts_instance(monkeypatch):
         await _close(owner)
 
 
+async def test_occupied_channel_key_is_skipped_without_failing_family(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.feishu.feishu_connect')
+    instances = []
+
+    class Channel:
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.app_id = config.app_id
+            self.channel_id = config.channel_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            instances.append(self)
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'FeishuChannel', Channel)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    owner._im_outbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    occupied = SimpleNamespace(
+        channel_id='feishu', on_message=Mock(), stop=AsyncMock(), start_task=None,
+    )
+    manager.register_channel_by_key(ChannelKey('feishu', 'a'), occupied)
+    try:
+        await manager.set_conf('feishu', {'apps': [
+            {'enabled': True, 'app_id': 'a', 'app_secret': 's'},
+            {'enabled': True, 'app_id': 'b', 'app_secret': 's'},
+        ]})
+        # 冲突键只跳过该实例：新构造的资源被释放，同族另一个应用照常 reconcile。
+        assert [instance.app_id for instance in instances] == ['a', 'b']
+        instances[0].stop.assert_awaited_once()
+        assert manager.get_by_key(ChannelKey('feishu', 'a')) is occupied
+        assert manager.get_by_key(ChannelKey('feishu', 'b')) is instances[1]
+    finally:
+        await _close(owner)
+
+
 async def _wait_done(task):
     async def wait():
         while not task.done():
@@ -1090,16 +1130,20 @@ async def test_multi_app_change_and_removal_keep_unrelated_instance(monkeypatch)
         await manager.set_conf('feishu', {'apps': apps})
         await asyncio.gather(*(c.started.wait() for c in instances))
         keep = next(c for c in instances if c.app_id == 'keep')
+        # 期望键、注册键与运行记录键保持一致。
+        assert set(owner._runtimes) == {ChannelKey('feishu', 'keep'), ChannelKey('feishu', 'change')}
         # 只修改 change 应用：keep 实例不得被重启。
         apps[1] = {'enabled': True, 'app_id': 'change', 'app_secret': 'new-secret'}
         await manager.set_conf('feishu', {'apps': apps})
         assert keep.stop.await_count == 0
         assert manager.get_by_key(ChannelKey('feishu', 'keep')) is keep
+        assert owner._runtimes[ChannelKey('feishu', 'keep')].channel is keep
         # 删除 change 应用：keep 仍保持运行。
         await manager.set_conf('feishu', {'apps': [apps[0]]})
         assert keep.stop.await_count == 0
         assert manager.get_by_key(ChannelKey('feishu', 'keep')) is keep
         assert manager.get_by_key(ChannelKey('feishu', 'change')) is None
+        assert set(owner._runtimes) == {ChannelKey('feishu', 'keep')}
     finally:
         await _close(owner)
 
@@ -1503,3 +1547,59 @@ async def test_real_revision_edit_invalidates_retry_without_overwriting_user_cho
     assert len(instances) == (1 if replacement['enabled'] else 0)
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
+
+
+def test_build_specs_keys_match_declared_instance_identity():
+    from agent_gateway.routing.keys import ChannelKey
+
+    owner, _ = _owner()
+    feishu = owner._build_specs('feishu', {'apps': [
+        {'enabled': True, 'app_id': 'cli_a', 'app_secret': 's'},
+        {'enabled': True, 'app_id': 'cli_b', 'app_secret': 's'},
+    ]})
+    assert set(feishu) == {ChannelKey('feishu', 'cli_a'), ChannelKey('feishu', 'cli_b')}
+
+    enterprise = owner._build_specs(
+        'feishu_enterprise', {'bot-a': {'enabled': True, 'app_id': 'app-a', 'app_secret': 's'}},
+    )
+    assert set(enterprise) == {ChannelKey('feishu_enterprise:app-a', 'app-a')}
+
+    xiaoyi = owner._build_specs(
+        'xiaoyi', {'apps': [{'enabled': True, 'ak': 'a', 'sk': 's', 'agent_id': 'agent-a'}]},
+    )
+    assert set(xiaoyi) == {ChannelKey('xiaoyi', 'agent-a')}
+
+    for family, section in (
+        ('telegram', {'enabled': True, 'bot_token': 't'}),
+        ('discord', {'enabled': True, 'bot_token': 't'}),
+        ('wecom', {'enabled': True, 'bot_id': 'b', 'secret': 's'}),
+    ):
+        assert set(owner._build_specs(family, section)) == {ChannelKey(family, 'default')}
+
+
+def test_dingtalk_keys_follow_real_channel_app_id_projection():
+    from agent_gateway.channel_manager.im_platforms.dingtalk.configuration import dingtalk_channel_settings
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+
+    def keys(section):
+        settings = dingtalk_channel_settings(section, api_base='https://api', oapi_base='https://oapi')
+        # 用真实配置模型与真实 app_id 语义计算运行键，避免替身与实现共同漂移。
+        return {
+            ChannelKey('dingtalk', module.DingTalkChannel(
+                module.DingTalkConfig.model_validate(item), Mock(),
+            ).app_id)
+            for item in settings
+        }
+
+    assert keys({'apps': [
+        {'enabled': True, 'client_id': 'ordinary', 'client_secret': 's'},
+        {'enabled': True, 'client_id': 'persistent', 'client_secret': 's', 'persistent_agent_id': 'agent-1'},
+    ]}) == {ChannelKey('dingtalk', 'default'), ChannelKey('dingtalk', 'persistent')}
+
+    # 默认选举按完整应用列表重算：普通应用换人后 default 键随之重投影。
+    assert keys({'apps': [
+        {'enabled': True, 'client_id': 'bound', 'client_secret': 's', 'persistent_agent_id': 'agent-2'},
+        {'enabled': True, 'client_id': 'ordinary', 'client_secret': 's'},
+    ]}) == {ChannelKey('dingtalk', 'bound'), ChannelKey('dingtalk', 'default')}

@@ -83,6 +83,11 @@ class SharedInboundAdapter(ChannelLifecycleAdapter):
     """共享入站：按显式键注册 + 默认 _on_channel_message。"""
 
     def register(self, manager: Any, key: ChannelKey, channel: Any) -> None:
+        # 新装配不得静默覆盖仍登记的另一个实例；同一对象重复注册保持幂等。
+        find = getattr(manager, "get_by_key", None)
+        existing = find(key) if callable(find) else None
+        if existing is not None and existing is not channel:
+            raise ValueError(f"channel key {key!r} is already registered with a different instance")
         manager.register_channel_by_key(key, channel)
 
 
