@@ -13,6 +13,7 @@ from agent_gateway.enterprise.capabilities.a2a_manager.outbound.errors import A2
 
 from ..core.template.a2a_access_policy_template import A2AAccessPolicyTemplateService
 from ..core.template.advanced_config_template import AdvancedConfigTemplateService
+from ..core.template.a2ui_template import A2UITemplateService
 from ..core.template.a2a_outbound_template import A2AOutboundTemplateService
 from ..core.template.agent_template import AgentTemplateService
 from ..core.template.embedding_template import EmbeddingTemplateService
@@ -30,6 +31,8 @@ from ..schemas.sync_schemas import SyncEnvelopeOnlyBody, make_sync_body
 from ..schemas.template_schemas import (
     AdvancedConfigTemplateCreateRequest,
     AdvancedConfigTemplateUpdateRequest,
+    A2UITemplateCreateRequest,
+    A2UITemplateUpdateRequest,
     A2AAccessPolicyTemplateCreateRequest,
     A2AAccessPolicyTemplateUpdateRequest,
     A2AOutboundTemplateCreateRequest,
@@ -253,6 +256,13 @@ _add_template_crud(
     "advanced_config",
     AdvancedConfigTemplateCreateRequest,
     AdvancedConfigTemplateUpdateRequest,
+)
+_add_template_crud(
+    "/a2ui-templates",
+    A2UITemplateService,
+    "a2ui",
+    A2UITemplateCreateRequest,
+    A2UITemplateUpdateRequest,
 )
 _add_template_crud(
     "/react-templates",
