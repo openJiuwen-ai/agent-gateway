@@ -1399,22 +1399,173 @@ async def test_feishu_digital_avatar_adapter_follows_config_order(monkeypatch):
         await _close(owner)
 
 
-async def test_welink_failure_keeps_restart_pending_and_reuses_runtime(monkeypatch):
-    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.welink.welink_runtime')
-    runtime = SimpleNamespace(apply=AsyncMock(side_effect=[RuntimeError('CLI unavailable'), None]), stop=AsyncMock())
-    factory = Mock(return_value=runtime)
-    monkeypatch.setattr(module, 'WelinkRuntime', factory)
+async def test_welink_failure_keeps_restart_pending_and_reuses_runtime(monkeypatch, tmp_path):
+    from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import WelinkRuntime
+
+    monkeypatch.setattr(WelinkRuntime, 'reconcile_reader', AsyncMock())
+    monkeypatch.setattr(WelinkRuntime, 'stop_reader', AsyncMock())
     owner, manager = _owner()
+    started = asyncio.Event()
+
+    async def start():
+        started.set()
+        await asyncio.Event().wait()
+
+    channel = SimpleNamespace(
+        channel_id='welink', app_id='ak-a', config=SimpleNamespace(agent_id='a'),
+        on_message=Mock(), stop=AsyncMock(), start=start, _running=True,
+    )
+    create = AsyncMock(side_effect=[RuntimeError('CLI unavailable'), channel])
+    monkeypatch.setattr(owner, '_create_welink', create)
+    conf = {
+        'enabled': True, 'cli_authorized': True, 'account': 'reader',
+        'reader_credential_dir': str(tmp_path / 'reader'),
+        'bindings': [{
+            'persistent_agent_id': 'a', 'assistant_credential_id': 'ak-a',
+            'assistant_secret': 'secret-a', 'credential_dir': str(tmp_path / 'a'), 'enabled': True,
+        }],
+    }
     try:
-        conf = {'enabled': False}
         with pytest.raises(RuntimeError, match='CLI unavailable'):
             await manager.set_conf('welink', conf)
         assert manager.get_conf('welink') == {}
+        runtime = owner._welink_runtime_instance
         await manager.set_conf('welink', conf)
-        factory.assert_called_once()
-        assert runtime.apply.await_count == 2
+        assert owner._welink_runtime_instance is runtime
+        assert create.await_count == 2
+        await asyncio.wait_for(started.wait(), timeout=2)
         await _close(owner)
-        runtime.stop.assert_awaited_once()
+        channel.stop.assert_awaited()
+    finally:
+        await _close(owner)
+
+
+async def test_welink_binding_partial_reload_keeps_other_channel_and_reader(monkeypatch, tmp_path):
+    from agent_gateway.channel_manager.im_platforms.welink import welink_connect
+    from agent_gateway.channel_manager.im_platforms.welink.welink_reader import WelinkReader
+    from agent_gateway.routing.keys import ChannelKey
+
+    class Channel:
+        channel_id = 'welink'
+
+        def __init__(self, config, bus):
+            self.config = config
+            self.app_id = config.assistant_credential_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            self.inbound = None
+
+        def set_inbound_handler(self, handler):
+            self.inbound = handler
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    async def wait_forever(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(welink_connect, 'WelinkChannel', Channel)
+    monkeypatch.setattr(WelinkReader, 'run', wait_forever)
+    owner, manager = _owner()
+    base = {
+        'enabled': True, 'cli_authorized': True, 'account': 'reader',
+        'reader_credential_dir': str(tmp_path / 'reader'),
+        'bindings': [
+            {'persistent_agent_id': 'a', 'assistant_credential_id': 'ak-a', 'assistant_secret': 'sa',
+             'credential_dir': str(tmp_path / 'a'), 'enabled': True},
+            {'persistent_agent_id': 'b', 'assistant_credential_id': 'ak-b', 'assistant_secret': 'sb',
+             'credential_dir': str(tmp_path / 'b'), 'enabled': True},
+        ],
+    }
+    try:
+        await manager.set_conf('welink', base)
+        alpha = owner._runtimes[ChannelKey('welink', 'ak-a')].channel
+        beta = owner._runtimes[ChannelKey('welink', 'ak-b')].channel
+        beta_task = beta.start_task
+        await asyncio.wait_for(asyncio.gather(alpha.started.wait(), beta.started.wait()), timeout=2)
+        runtime = owner._welink_runtime_instance
+        reader = runtime.reader
+        assert reader.channels is runtime.channel_view
+        # 只轮换 A 的 secret：B 的 channel/task 不变，reader 不重建。
+        rotated = {**base, 'bindings': [
+            {**base['bindings'][0], 'assistant_secret': 'rotated'}, base['bindings'][1],
+        ]}
+        await manager.set_conf('welink', rotated)
+        assert owner._runtimes[ChannelKey('welink', 'ak-b')].channel is beta
+        assert beta.start_task is beta_task
+        rotated_alpha = owner._runtimes[ChannelKey('welink', 'ak-a')].channel
+        assert rotated_alpha is not alpha
+        assert runtime.reader is reader
+        assert runtime.channel_view == {'ak-a': rotated_alpha, 'ak-b': beta}
+        # 删除 B：A 的 channel/task 不变，reader 不重建，视图原地收缩。
+        await manager.set_conf('welink', {**rotated, 'bindings': [rotated['bindings'][0]]})
+        assert owner._runtimes[ChannelKey('welink', 'ak-a')].channel is rotated_alpha
+        assert runtime.reader is reader
+        assert runtime.channel_view == {'ak-a': rotated_alpha}
+        # 最后一个 binding 删除：reader 停止且视图清空。
+        await manager.set_conf('welink', {**rotated, 'bindings': []})
+        assert runtime.reader is None and not runtime.channel_view
+    finally:
+        await _close(owner)
+
+
+async def test_welink_partial_start_failure_resyncs_view_and_restarts_reader(monkeypatch, tmp_path):
+    from agent_gateway.channel_manager.im_platforms.welink import welink_connect
+    from agent_gateway.channel_manager.im_platforms.welink.welink_reader import WelinkReader
+    from agent_gateway.routing.keys import ChannelKey
+
+    class Channel:
+        channel_id = 'welink'
+
+        def __init__(self, config, bus):
+            if config.assistant_secret == 'broken':
+                raise RuntimeError('binding start failed')
+            self.config = config
+            self.app_id = config.assistant_credential_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+
+        def set_inbound_handler(self, handler):
+            pass
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    async def wait_forever(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(welink_connect, 'WelinkChannel', Channel)
+    monkeypatch.setattr(WelinkReader, 'run', wait_forever)
+    owner, manager = _owner()
+    base = {
+        'enabled': True, 'cli_authorized': True, 'account': 'reader',
+        'reader_credential_dir': str(tmp_path / 'reader'),
+        'bindings': [
+            {'persistent_agent_id': 'a', 'assistant_credential_id': 'ak-a', 'assistant_secret': 'sa',
+             'credential_dir': str(tmp_path / 'a'), 'enabled': True},
+            {'persistent_agent_id': 'b', 'assistant_credential_id': 'ak-b', 'assistant_secret': 'sb',
+             'credential_dir': str(tmp_path / 'b'), 'enabled': True},
+        ],
+    }
+    try:
+        await manager.set_conf('welink', base)
+        runtime = owner._welink_runtime_instance
+        assert runtime.reader is not None
+        # reader 设置与 B 的凭据同时变化，且 B 启动失败：视图与 reader 仍须反映实际存活实例。
+        broken = {
+            **base, 'poll_interval_seconds': 5,
+            'bindings': [base['bindings'][0], {**base['bindings'][1], 'assistant_secret': 'broken'}],
+        }
+        with pytest.raises(RuntimeError, match='binding start failed'):
+            await manager.set_conf('welink', broken)
+        alive = owner._runtimes[ChannelKey('welink', 'ak-a')].channel
+        assert owner._runtimes[ChannelKey('welink', 'ak-b')].channel is None
+        assert runtime.channel_view == {'ak-a': alive}
+        assert runtime.reader is not None
+        assert runtime.reader.channels is runtime.channel_view
+        assert runtime.reader_settings.poll_interval_seconds == 5
     finally:
         await _close(owner)
 
