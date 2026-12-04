@@ -52,7 +52,7 @@ def get_gateway_register_identity() -> dict[str, str]:
         out["k8s_namespace"] = ns
     pod = get_pod_name()
     if pod:
-        out["jiuwenclaw_name"] = pod
+        out["cluster_name"] = pod
     return out
 
 

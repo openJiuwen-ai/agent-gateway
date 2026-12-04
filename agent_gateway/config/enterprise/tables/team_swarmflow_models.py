@@ -16,11 +16,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 
 TEAM_SWARMFLOW_POLICY_TABLE_DEF = TableDefinition(
     table_name="team_swarmflow_policy",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition("policy_id", "string", length=64, primary_key=True, nullable=False),
         ColumnDefinition("policy_name", "string", length=128, nullable=False, default=""),
         ColumnDefinition("policy_desc", "string", length=512, nullable=True),
@@ -29,12 +30,11 @@ TEAM_SWARMFLOW_POLICY_TABLE_DEF = TableDefinition(
         ColumnDefinition("swarmflow", "json", nullable=True),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("source", "string", length=32, nullable=False, default="manual"),
-        ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("created_by", "string", length=64, nullable=True),
         ColumnDefinition("updated_at", "datetime", nullable=False),
         ColumnDefinition("updated_by", "string", length=64, nullable=True),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["enabled", "priority"], name="idx_team_swarmflow_policy_pri"),
     ],

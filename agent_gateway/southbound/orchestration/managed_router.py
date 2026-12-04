@@ -102,11 +102,11 @@ from agent_gateway.extensions.agentos.agentos_router.stale_cleanup import (
 from agent_gateway.extensions.agentos.registry_watcher.decode import (
     web_svc_port as _web_svc_port,
 )
-from agent_gateway.extensions.auth.common import (
-    extract_token_from_path_and_headers,
-    headers_to_dict,
+from agent_gateway.extensions.agentos.agentos_router.iam_token_authenticator import (
+    IamTokenAuthenticator,
 )
-from agent_gateway.extensions.auth.credential_authenticator import AuthContext, AuthResult
+from agent_gateway.extensions.auth.credential_authenticator import AuthResult
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.ssh_key_issuer import SshKeyIssuer
 from agent_gateway.extensions.agentos.agentos_router.backend import (
     AGENT_GENERATION_ENV,
@@ -134,7 +134,7 @@ from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.southbound.control.managed import ManagedSandboxControl, SandboxCreateRequest
 from agent_gateway.southbound.data.managed_websocket import ManagedWebSocketPool
 from agent_gateway.telemetry import (
-    TraceOperation, bind_request_trace, current_request_trace,
+    TraceOperation, bind_request_trace, current_request_trace, current_trace_env,
     start_gateway_trace, trace_operation, bind_cleanup_trace, current_cleanup_trace,
     get_cleanup_result, record_cleanup_result,
 )
@@ -247,10 +247,6 @@ USER_DIRECTORY_ENV_KEY = "JIUWENSWARM_USER_DIRECTORY"
 _TEAM_MODES = frozenset({"team", "code.team", "team.plan"})
 # Web/TUI 握手成功后预热内置沙箱；SSH/IM 等不走 agentserver WS，不预热。
 _CONNECT_WARMUP_CHANNELS = frozenset(
-    {ChannelType.WEB.value, ChannelType.CLI.value}
-)
-# Web/TUI 连接的身份是握手时声明的 user_id（query / X-User-Id）；IAM 启用时须属于该 token。
-_DECLARED_IDENTITY_CHANNELS = frozenset(
     {ChannelType.WEB.value, ChannelType.CLI.value}
 )
 
@@ -744,7 +740,9 @@ class ManagedRouter(SouthboundAgentClient):
         self._closed = False
         # 用户当前 agent_type（3rdagent.switch 成功后更新）；SSH 接入跟随此值。
         self._current_agent_types: dict[str, str] = {}
+        self._inflight_switches: set[asyncio.Task[Any]] = set()
         self._auth_client = auth_client
+        self._gate = UnifiedGate(IamTokenAuthenticator(auth_client, logger=logger))
         # 延迟清理任务：user_id → pending cleanup task
         self._pending_cleanups: dict[str, asyncio.Task[None]] = {}
         # Web/TUI 连接预热：user_id → in-flight warmup task（同用户合并）
@@ -840,146 +838,6 @@ class ManagedRouter(SouthboundAgentClient):
             return None
         return await refresh(refresh_token)
 
-    @staticmethod
-    def _header_user_id(headers: Mapping[str, str]) -> str:
-        lowered = {str(k).lower(): str(v or "") for k, v in headers.items()}
-        return str(lowered.get("x-user-id", "") or "").strip()
-
-    @staticmethod
-    def _header_values(headers: Any, name: str) -> list[str]:
-        """Every value of one header, repeats included, from any header container in use."""
-        for getter in ("getlist", "get_all"):  # Starlette (Web), websockets (TUI)
-            get_values = getattr(headers, getter, None)
-            if callable(get_values):
-                return [str(value) for value in get_values(name)]
-        items = getattr(headers, "items", None)
-        if not callable(items):
-            return []
-        return [str(value) for key, value in items() if str(key).lower() == name.lower()]
-
-    def _bind_declared_user(
-        self,
-        path: str,
-        headers: Any,
-        result: AuthResult,
-        *,
-        channel: str,
-        remote: str,
-    ) -> AuthResult | None:
-        """Bind the user a Web or TUI connection declares to the token, or refuse the connection.
-
-        The connection's identity is the user_id it declares (query ``user_id``
-        or ``X-User-Id``), and AgentServer checks Session ownership against it.
-        Each source may declare once: a header container and a dict view of it
-        pick different values from repeats. Every declared value must be the
-        token's username; declaring nothing is allowed. The IAM user id is not
-        accepted, unlike on ``/file-api`` and the web proxy: runtimes, workspaces
-        and Session owners are keyed by username, so a connection named by its
-        IAM user id would not reach that user's own Sessions. When IAM names no
-        username there is no name to bind to, so every declaration is refused.
-        For Web the verified identity is recorded as
-        ``extensions["connection_user_id"]``, so the connection uses exactly the
-        name that was checked instead of reading the request again.
-        """
-        query_values = urllib.parse.parse_qs(urllib.parse.urlparse(path).query).get("user_id", [])
-        header_values = self._header_values(headers, "x-user-id")
-        if len(query_values) > 1 or len(header_values) > 1:
-            return self._refuse_declared_user(
-                result, "AMBIGUOUS_USER_ID", "user_id 声明不唯一", channel=channel, remote=remote,
-            )
-        declared_query = query_values[0].strip() if query_values else ""
-        declared_header = header_values[0].strip() if header_values else ""
-        username = ""
-        if isinstance(result.extensions, dict):
-            username = str(result.extensions.get("username") or "").strip()
-        declared = {value for value in (declared_query, declared_header) if value}
-        if not declared <= {username}:
-            return self._refuse_declared_user(
-                result, "USER_MISMATCH", "user_id 与 token 不匹配", channel=channel, remote=remote,
-                declared=declared,
-            )
-        if channel == ChannelType.WEB.value:
-            result.extensions = {**(result.extensions or {}), "connection_user_id": username if declared else ""}
-        return None
-
-    @staticmethod
-    def _refuse_declared_user(
-        result: AuthResult,
-        code: str,
-        error: str,
-        *,
-        channel: str,
-        remote: str,
-        declared: set[str] | None = None,
-    ) -> AuthResult:
-        log_agentos(
-            logger,
-            logging.WARNING,
-            "auth.user_mismatch",
-            user_id=result.user_id,
-            declared=",".join(sorted(declared or ())),
-            channel=channel,
-            remote=remote,
-            error=code,
-        )
-        return AuthResult(success=False, error=error, extensions={"error_code": code})
-
-    async def _verify_request_token(
-        self,
-        *,
-        token: str | None,
-        headers: Mapping[str, str],
-        remote: str,
-        channel: str,
-    ) -> AuthResult:
-        auth_client = self._auth_client
-        if not self.auth_enabled or auth_client is None:
-            # auth 未启用时回落使用握手头里的 X-User-Id，
-            # 否则 user_id 为空会跳过连接计数/延迟清理，导致 agent 泄漏不回收。
-            fallback_user_id = self._header_user_id(headers)
-            fields: dict[str, Any] = {
-                "user_id": fallback_user_id,
-                "channel": channel,
-                "remote": remote,
-            }
-            if not fallback_user_id:
-                fields["uid_empty"] = "yes"
-            log_agentos(logger, logging.DEBUG, "auth.skip", **fields)
-            return AuthResult(
-                success=True,
-                user_id=fallback_user_id,
-            )
-        context = AuthContext(
-            channel_type=channel,
-            credentials={"token": token or ""},
-            headers=dict(headers),
-            remote_addr=remote,
-        )
-        result = await auth_client.authenticate(context)
-        if result.success:
-            log_agentos(
-                logger,
-                logging.INFO,
-                "auth.ok",
-                user_id=result.user_id,
-                channel=channel,
-                remote=remote,
-            )
-        else:
-            error_code = ""
-            if isinstance(result.extensions, dict):
-                error_code = str(result.extensions.get("error_code") or "")
-            log_agentos(
-                logger,
-                logging.WARNING,
-                "auth.deny",
-                user_id=result.user_id,
-                channel=channel,
-                remote=remote,
-                error=error_code or result.error or "unauthorized",
-            )
-        return result
-
     async def authenticate_http(
         self,
         *,
@@ -993,31 +851,21 @@ class ManagedRouter(SouthboundAgentClient):
 
         ``/file-api/download?token=`` carries a file-location token, not an IAM
         credential; callers must pass ``allow_query_token=False`` on that path.
+
+        The decision itself lives in ``IamTokenAuthenticator``; this method only
+        hands over the request facts and maps the gate decision back to the
+        legacy ``AuthResult`` so every caller keeps the same shape.
         """
         token_path = path if allow_query_token else urllib.parse.urlparse(path).path
-        header_map = headers_to_dict(headers)
-        token = extract_token_from_path_and_headers(token_path, header_map or headers)
-        result = await self._verify_request_token(
-            token=token,
-            headers=header_map,
-            remote=remote,
+        request = GateRequest(
+            entry=GateEntry.HTTP_REQUEST,
             channel=channel,
+            path=token_path,
+            headers=headers,
+            remote=remote,
         )
-        if result.success and self.auth_enabled and channel in _DECLARED_IDENTITY_CHANNELS:
-            # The original container: a dict view keeps only one of repeated values.
-            refused = self._bind_declared_user(path, headers, result, channel=channel, remote=remote)
-            if refused is not None:
-                return refused
-        if channel == "web" and result.success:
-            if self.auth_enabled:
-                if not str(result.user_id or "").strip():
-                    return AuthResult(success=False, error="authenticated user identity is missing")
-            else:
-                query = urllib.parse.parse_qs(urllib.parse.urlparse(path).query)
-                query_user_id = str((query.get("user_id") or [""])[0] or "").strip()
-                if query_user_id:
-                    result.user_id = query_user_id
-        return result
+        return (await self._gate.decide(request)).to_auth_result()
+
 
     def set_key_issuer(
         self,
@@ -1621,7 +1469,15 @@ class ManagedRouter(SouthboundAgentClient):
                 task.cancel()
         self._pending_cleanups.clear()
         self._warmup_tasks.clear()
+        for task in list(self._inflight_switches):
+            if not task.done():
+                task.cancel()
         await self._drain_background_tasks()
+        if self._inflight_switches:
+            await asyncio.gather(*list(self._inflight_switches), return_exceptions=True)
+            self._inflight_switches.clear()
+        # The client is no longer routable after disconnect; release per-user hints.
+        self._current_agent_types.clear()
         await self._close_all_ws_clients()
         try:
             await self._managed_control.disconnect()
@@ -2524,7 +2380,16 @@ class ManagedRouter(SouthboundAgentClient):
             }
         # Builtin swarm: no registry / create_sandbox; mark current type only.
         if self._uses_websocket(normalized):
-            self._current_agent_types[uid] = normalized
+            if self._closed:
+                return {
+                    "ok": False,
+                    "error": "router client is closed",
+                    "code": "SERVICE_UNAVAILABLE",
+                }
+            if normalized == BUILTIN_AGENT_TYPE:
+                self._current_agent_types.pop(uid, None)
+            else:
+                self._current_agent_types[uid] = normalized
             payload = {
                 "agent_id": "",
                 "agent_type": normalized,
@@ -2534,6 +2399,36 @@ class ManagedRouter(SouthboundAgentClient):
                 **key_fields,
             }
             return {"ok": True, "payload": payload}
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._inflight_switches.add(current_task)
+        try:
+            return await self._thirdagent_switch_external(
+                uid=uid,
+                normalized=normalized,
+                session_id=session_id,
+                ssh_fields=ssh_fields,
+                key_fields=key_fields,
+            )
+        finally:
+            if current_task is not None:
+                self._inflight_switches.discard(current_task)
+
+    async def _thirdagent_switch_external(
+        self,
+        *,
+        uid: str,
+        normalized: str,
+        session_id: str,
+        ssh_fields: dict[str, Any],
+        key_fields: dict[str, Any],
+    ) -> dict[str, Any]:
+        if self._closed:
+            return {
+                "ok": False,
+                "error": "router client is closed",
+                "code": "SERVICE_UNAVAILABLE",
+            }
         try:
             runtime = await self._agent_manager.get_or_create_agent(
                 uid,
@@ -2607,6 +2502,12 @@ class ManagedRouter(SouthboundAgentClient):
                     "error": f"sandbox sshd not ready: {exc}",
                     "code": "SSH_NOT_READY",
                 }
+        if self._closed:
+            return {
+                "ok": False,
+                "error": "router client is closed",
+                "code": "SERVICE_UNAVAILABLE",
+            }
         # 记录用户当前 agent_type，后续 SSH 接入默认跟随
         self._current_agent_types[uid] = normalized
         payload = {
@@ -3894,6 +3795,14 @@ class ManagedRouter(SouthboundAgentClient):
         generation = agent_info.agent_id
         physical_name = self._sandbox_physical_name(agent_info)
         namespace = self._managed_control.agent_namespace
+        # Freeze the create payload once per attempt: a replay of an unknown
+        # create must not change the spec (ADX rejects a changed digest) and
+        # the sandbox inherits the trace of the request that started it.
+        create_env_vars = {
+            **(env_vars or {}),
+            AGENT_GENERATION_ENV: generation,
+            **current_trace_env(),
+        }
 
         async def _create_sandbox_once() -> SandboxInfo:
             request = SandboxCreateRequest(
@@ -3901,7 +3810,7 @@ class ManagedRouter(SouthboundAgentClient):
                 name=physical_name,
                 workspace=workspace,
                 runtime_spec=runtime_spec,
-                env_vars={**(env_vars or {}), AGENT_GENERATION_ENV: generation},
+                env_vars=create_env_vars,
                 builtin=agent_info.agent_type == BUILTIN_AGENT_TYPE,
                 web_port=web_port,
                 trace_id=trace_id or None,
@@ -4076,6 +3985,9 @@ class ManagedRouter(SouthboundAgentClient):
                     _cleanup_identity(runtime.info)
                     _cleanup_step("runtime", "success", "removed")
                     await self._retire_sandbox(lifecycle, runtime.info)
+                    await self._evict_current_agent_type_if_unused(
+                        user_id, agent_type
+                    )
                     return True
             # The creator may need this lifecycle lock to finish. Never wait for
             # its settled signal while holding that lock.
@@ -4136,7 +4048,24 @@ class ManagedRouter(SouthboundAgentClient):
                     idle_timeout=f"{idle_timeout_seconds:.0f}s",
                 )
                 await self._retire_sandbox(lifecycle, agent_info, best_effort_registry=True)
+                await self._evict_current_agent_type_if_unused(
+                    agent_info.user_id, agent_info.agent_type
+                )
                 return True
+
+    async def _evict_current_agent_type_if_unused(
+        self, user_id: str, agent_type: str
+    ) -> None:
+        """Drop cached current agent_type once that user's offline runtime is gone."""
+        uid = str(user_id or "").strip()
+        if not uid or self._current_agent_types.get(uid) != agent_type:
+            return
+        if self._agent_manager.get_user_connection_count(uid) > 0:
+            return
+        remaining = await self._agent_manager.list_user_agents(uid)
+        if any(rt.info.agent_type == agent_type for rt in remaining):
+            return
+        self._current_agent_types.pop(uid, None)
 
     async def _cleanup_agent_on_network_failure(
         self,

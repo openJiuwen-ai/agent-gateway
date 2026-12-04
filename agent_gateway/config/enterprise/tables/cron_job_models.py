@@ -9,11 +9,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 
 CRON_JOB_TABLE_DEF = TableDefinition(
     table_name="cron_job",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -41,7 +42,7 @@ CRON_JOB_TABLE_DEF = TableDefinition(
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
         ColumnDefinition("data", "json", nullable=True),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["job_id"], unique=True),
         # 该索引暂时注释掉：group_id(256)+bot_id(256)+user_id(256)

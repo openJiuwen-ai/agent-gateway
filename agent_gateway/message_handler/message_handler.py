@@ -4156,6 +4156,10 @@ class MessageHandler(ABC):
             )
             return
         if self._is_terminal_stream_chunk(chunk):
+            if isinstance(chunk.payload, dict) and "execution_id" in chunk.payload:
+                # Execution completion is bookkeeping, not a stream-abort command.
+                # The RPC consumer still owns its remaining frames and cleanup.
+                return
             # AgentServer 通过 send_push 发来流的终止哨兵 chunk（例如
             # session.delete 连带取消流时）。不能只丢弃——否则网关侧
             # process_stream 协程仍挂在 queue.get() 上等待更多 chunk，形成
@@ -4904,7 +4908,11 @@ class MessageHandler(ABC):
             return False
         if payload.get("error") not in (None, ""):
             return False
-        return payload.get("is_complete") is True and set(payload.keys()) <= {"is_complete"}
+        # Runtime attaches execution identity to the transport completion marker.
+        # Other fields may carry business data and must still reach the channel.
+        return payload.get("is_complete") is True and set(payload.keys()) <= {
+            "is_complete", "execution_id",
+        }
 
     async def publish_stream_chunk(
         self,
@@ -5645,6 +5653,26 @@ class MessageHandler(ABC):
             self.on_chat_completed(session_id, request_id)
         except Exception:
             logger.warning("Chat completion callback failed: session_id=%s", session_id, exc_info=True)
+
+    def release_session_completion_waits(self, session_id: str) -> int:
+        """Drop host-completion waits owned by a closed Session.
+
+        ``_awaiting_host_completion`` deliberately outlives the local request:
+        the AgentServer may still report its terminal row.  A Session that has
+        been archived or deleted will never report one, so its waits must end
+        with the Session instead of accumulating for the process lifetime.
+        """
+        owner = str(session_id or "")
+        if not owner:
+            return 0
+        stale = [
+            rid
+            for rid, waiting_session in self._awaiting_host_completion.items()
+            if waiting_session == owner
+        ]
+        for rid in stale:
+            self._awaiting_host_completion.pop(rid, None)
+        return len(stale)
 
     async def _process_non_stream_request(
         self, msg: "Message", env: "E2AEnvelope", *, complete_trace: bool = False,
@@ -7305,6 +7333,11 @@ class MessageHandler(ABC):
         self._stream_emits_processing_status.clear()
         self._stream_methods.clear()
         self._stream_modes.clear()
+        # 这两张表由 _pop_stream_tracking() 与上面十张一起弹；正常路径跑不到
+        # pop 时（停机取消）同样需要兜底，否则单例复用后残留 request_id 级的
+        # 路由信息。
+        self._scheduler_stream_ids.clear()
+        self._stream_app_ids.clear()
         pending_disconnect_cancels = list(self._disconnect_cancel_tasks.values())
         for task in pending_disconnect_cancels:
             if not task.done():
@@ -7314,6 +7347,22 @@ class MessageHandler(ABC):
         self._disconnect_cancel_tasks.clear()
         self._evolution_approval.clear_all()
         self._session_last_user_query.clear()
+        # 同族会话级缓存一并清理：MessageHandler 是进程内单例，停机后重新
+        # start_forwarding 会复用同一实例，残留的发起者/会话别名会把请求
+        # 指回已经消失的会话，也是这些表在运行期唯一的回收点。
+        # 两张别名表在运行期由各自的锁保护，停机清空同样持锁，避免在飞协程
+        # 在清空之后回填一条残留别名。
+        self._session_last_originator.clear()
+        async with self._acp_session_alias_lock:
+            self._acp_session_aliases.clear()
+        async with self._external_session_alias_lock:
+            self._external_session_aliases.clear()
+        # 在飞的 host 请求等不到 SESSION_REQUEST_COMPLETED_EVENT（:4078 是它唯一的
+        # 弹出点），停机后这些 request_id 再也不会命中，留着只是残留。
+        self._awaiting_host_completion.clear()
+        # _pending_alloc_state_key 故意不清：它在同一个处理流程内 :1380 写入、
+        # :1391 弹出成对使用，只有停机恰好打断两者之间才会留一条；而清空会让
+        # 该流程后续读到空串，反而改变行为，收益与风险不成比例。
 
         # 取消转发循环
         if self._forward_task is not None:

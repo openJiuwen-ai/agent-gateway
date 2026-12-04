@@ -431,12 +431,174 @@ async def test_other_single_channels_keep_one_task_and_disable(monkeypatch, plat
         await _close(owner)
 
 
+async def test_force_restart_pending_rebuilds_unchanged_config(monkeypatch):
+    instances = _telegram(monkeypatch)
+    owner, manager = _owner()
+    try:
+        conf = {'enabled': True, 'bot_token': 'test-token'}
+        await manager.set_conf('telegram', conf)
+        await instances[0].started.wait()
+        # 配置内容不变，但标记强制重启（模拟微信解绑：凭据在内存/文件，YAML 不变）。
+        manager.mark_channel_restart_pending('telegram')
+        await manager.set_conf('telegram', dict(conf))
+        assert len(instances) == 2
+        instances[0].stop.assert_awaited_once()
+        await instances[1].started.wait()
+    finally:
+        await _close(owner)
+
+
+async def test_unified_runtime_state_transitions(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.telegram.telegram_connect')
+
+    class Channel:
+        channel_id = 'telegram'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+
+        async def start(self):
+            self.started.set()
+            token = self.config.bot_token
+            if token == 'exit':
+                return
+            if token == 'fail':
+                raise RuntimeError('boom')
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'TelegramChannel', Channel)
+    owner, manager = _owner()
+    key = ChannelKey('telegram', 'default')
+    try:
+        # 正常运行 → RUNNING。
+        await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'run'})
+        rt = owner._runtimes[key]
+        await rt.channel.started.wait()
+        assert rt.state is LifecycleState.RUNNING
+        # start() 返回但从未进入运行态 → FAILED（前置校验失败/未启动），不能与正常停止同构。
+        await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'exit'})
+        rt = owner._runtimes[key]
+        await _wait_done(rt.start_task)
+        assert rt.state is LifecycleState.FAILED
+        assert rt.last_error
+        # start() 异常退出 → FAILED 且记录 last_error。
+        await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'fail'})
+        rt = owner._runtimes[key]
+        await _wait_done(rt.start_task)
+        assert rt.state is LifecycleState.FAILED
+        assert 'boom' in rt.last_error
+    finally:
+        await _close(owner)
+
+
+async def test_duplicate_instance_key_skips_duplicate_app(monkeypatch):
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'xiaoyi'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.app_id = config.agent_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'XiaoyiChannel', Channel)
+    owner, manager = _owner()
+    try:
+        apps = [
+            {'enabled': True, 'ak': 'a', 'sk': 's', 'agent_id': 'dup', 'api_id': 'one'},
+            {'enabled': True, 'ak': 'a', 'sk': 's', 'agent_id': 'dup', 'api_id': 'two'},
+        ]
+        # 重复 agent_id 跳过并告警：保留首个合法 app，配置生效不回滚，不整族失败。
+        await manager.set_conf('xiaoyi', {'apps': apps})
+        await instances[0].started.wait()
+        assert len(instances) == 1
+        assert instances[0].config.api_id == 'one'
+        assert manager.get_conf('xiaoyi') != {}
+    finally:
+        await _close(owner)
+
+
+async def test_feishu_enterprise_bot_key_rename_restarts_instance(monkeypatch):
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.feishu.feishu_connect')
+    instances = []
+
+    class Channel:
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.app_id = config.app_id
+            self.channel_id = config.channel_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'FeishuChannel', Channel)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    owner._im_outbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    try:
+        await manager.set_conf('feishu_enterprise', {
+            'old-name': {'enabled': True, 'app_id': 'app-1', 'app_secret': 's'},
+        })
+        await instances[0].started.wait()
+        assert instances[0].config.bot_key == 'old-name'
+        # 仅重命名外层 bot_key：运行键不变但比较配置变化，必须重启并用新键。
+        await manager.set_conf('feishu_enterprise', {
+            'new-name': {'enabled': True, 'app_id': 'app-1', 'app_secret': 's'},
+        })
+        assert len(instances) == 2
+        instances[0].stop.assert_awaited_once()
+        assert instances[1].config.bot_key == 'new-name'
+    finally:
+        await _close(owner)
+
+
 async def _wait_done(task):
     async def wait():
         while not task.done():
             await asyncio.sleep(0.01)
 
     await asyncio.wait_for(wait(), timeout=5.0)
+
+
+async def _wait_for_xiaoyi_entry(module, agent_id):
+    for _ in range(200):
+        channel = module.get_xiaoyi_channel()
+        if channel is not None and channel.config.agent_id == agent_id and getattr(channel, '_running', False):
+            return channel
+        await asyncio.sleep(0.01)
+    raise AssertionError(f'xiaoyi tool entry never reached {agent_id}')
+
+
+def _reset_xiaoyi_registry(module):
+    module._xiaoyi_channel_owners.clear()
+    module._xiaoyi_channel_instances.clear()
+    module._xiaoyi_channel_preferred.clear()
+
+
+def _runtime_task(owner, platform):
+    from agent_gateway.routing.keys import ChannelKey
+
+    return owner._runtimes[ChannelKey(platform, 'default')].start_task
 
 
 @pytest.mark.parametrize('platform,class_name,config', [
@@ -468,7 +630,7 @@ async def test_shutdown_survives_a_channel_whose_start_failed(monkeypatch, platf
     owner, manager = _owner()
     try:
         await manager.set_conf(platform, config)
-        await _wait_done(getattr(owner, f'_{platform}_task'))
+        await _wait_done(_runtime_task(owner, platform))
         await owner.stop_channels()
         assert stopped == [platform]
     finally:
@@ -486,7 +648,7 @@ async def test_shutdown_survives_app_channels_whose_start_failed(monkeypatch, pl
 
         def __init__(self, config, bus, *, im_platform_adapter=None):
             self.config = config
-            self.app_id = config.app_id if platform == 'feishu' else config.api_id
+            self.app_id = config.app_id if platform == 'feishu' else config.agent_id
             self.on_message = Mock()
 
         async def start(self):
@@ -501,7 +663,7 @@ async def test_shutdown_survives_app_channels_whose_start_failed(monkeypatch, pl
     owner._im_outbound = SimpleNamespace(unregister_adapter=Mock())
     try:
         apps = [
-            {'enabled': True, 'app_id': name, 'app_secret': 'test-secret', 'ak': 'test-ak', 'sk': 'test-sk', 'agent_id': 'agent-1', 'api_id': name}
+            {'enabled': True, 'app_id': name, 'app_secret': 'test-secret', 'ak': 'test-ak', 'sk': 'test-sk', 'agent_id': name, 'api_id': name}
             for name in ('first', 'second')
         ]
         await manager.set_conf(platform, {'apps': apps})
@@ -541,7 +703,7 @@ async def test_shutdown_survives_enterprise_feishu_channels_whose_start_failed(m
             'bot-1': {'enabled': True, 'app_id': 'app-1', 'app_secret': 'test-secret'},
             'bot-2': {'enabled': True, 'app_id': 'app-2', 'app_secret': 'test-secret'},
         })
-        tasks = list(owner._feishu_enterprise_tasks.values())
+        tasks = [rt.start_task for rt in owner._runtimes.values()]
         assert len(tasks) == 2
         for task in tasks:
             await _wait_done(task)
@@ -588,7 +750,7 @@ async def test_shutdown_stops_later_channels_after_an_earlier_start_failed(monke
     try:
         await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'test-token'})
         await manager.set_conf('discord', {'enabled': True, 'bot_token': 'test-token'})
-        await _wait_done(owner._telegram_task)
+        await _wait_done(_runtime_task(owner, 'telegram'))
         await owner.stop_channels()
         assert stopped == ['telegram', 'discord']
     finally:
@@ -621,7 +783,7 @@ async def test_shutdown_clears_ssh_key_issuer_after_ssh_start_failed(monkeypatch
     owner, manager = _owner()
     try:
         await manager.set_conf('ssh', {'enabled': True, 'listen_port': 2222, 'auth': {'enabled': True}})
-        await _wait_done(owner._ssh_task)
+        await _wait_done(_runtime_task(owner, 'ssh'))
         owner._agent_server_ext.set_key_issuer.reset_mock()
         await owner.stop_channels()
         assert stopped == ['ssh']
@@ -719,7 +881,7 @@ async def test_multi_app_channels_keep_registration_and_cleanup(monkeypatch, pla
 
         def __init__(self, config, bus, *, im_platform_adapter=None):
             self.config = config
-            self.app_id = config.app_id if platform == 'feishu' else config.api_id
+            self.app_id = config.app_id if platform == 'feishu' else config.agent_id
             self.on_message = Mock()
             self.stop = AsyncMock()
             self.started = asyncio.Event()
@@ -735,7 +897,7 @@ async def test_multi_app_channels_keep_registration_and_cleanup(monkeypatch, pla
     owner._im_outbound = SimpleNamespace(unregister_adapter=Mock())
     try:
         apps = [
-            {'enabled': True, 'app_id': name, 'app_secret': 'test-secret', 'ak': 'test-ak', 'sk': 'test-sk', 'agent_id': 'agent-1', 'api_id': name}
+            {'enabled': True, 'app_id': name, 'app_secret': 'test-secret', 'ak': 'test-ak', 'sk': 'test-sk', 'agent_id': name, 'api_id': name}
             for name in ('first', 'second')
         ]
         await manager.set_conf(platform, {'apps': apps})
@@ -746,6 +908,248 @@ async def test_multi_app_channels_keep_registration_and_cleanup(monkeypatch, pla
             channel.stop.assert_awaited_once()
             assert channel.start_task.done()
         assert not manager.get_channels_by_id(platform)
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_instances_appear_in_unified_runtime_records(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            # 与真实通道一致：默认应用 app_id 固定为 default，非默认才用 client_id。
+            self.app_id = 'default' if config.is_default else config.client_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'c1', 'client_secret': 's'},
+        ]})
+        await instances[0].started.wait()
+        # 单应用无 persistent_agent_id → is_default → 运行键为 default。
+        rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
+        assert rt.channel is instances[0]
+        assert rt.state is LifecycleState.RUNNING
+        assert rt.desired.get('apps')
+        await _close(owner)
+        assert not owner._runtimes
+    finally:
+        await _close(owner)
+
+
+async def test_engine_runtime_records_track_later_task_failure(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.app_id = 'default' if config.is_default else config.client_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+
+        async def start(self):
+            self.started.set()
+            raise RuntimeError('dingtalk boom')
+
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'c1', 'client_secret': 's'},
+        ]})
+        rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
+        # 同步之后任务再失败，运行记录须更新为 FAILED 并记录 last_error。
+        await _wait_done(rt.start_task)
+        assert rt.state is LifecycleState.FAILED
+        assert 'dingtalk boom' in rt.last_error
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_sdk_start_failure_marks_runtime_failed(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+
+    class FailingStreamClient:
+        websocket = None
+
+        async def start(self):
+            raise RuntimeError('sdk boom')
+
+    # 使用真实 DingTalkChannel，只把 SDK 客户端替换为抛错替身。
+    monkeypatch.setattr(
+        module.DingTalkChannel, '_initialize_stream_client',
+        lambda self: setattr(self, '_client', FailingStreamClient()),
+    )
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'c1', 'client_secret': 's'},
+        ]})
+        rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
+        await _wait_done(rt.start_task)
+        # start() 捕获并上抛 SDK 异常后，运行记录须为 FAILED 且保留诊断信息。
+        assert rt.state is LifecycleState.FAILED
+        assert 'sdk boom' in (rt.last_error or '')
+    finally:
+        await _close(owner)
+
+
+async def test_engine_runtime_sync_marks_finished_task_without_running_as_failed():
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    owner, _manager = _owner()
+    channel = SimpleNamespace(channel_id='welink', app_id='cred', _running=False)
+    channel.start_task = asyncio.create_task(asyncio.sleep(0))
+    try:
+        await channel.start_task
+        owner._sync_engine_runtimes('welink', [channel], {})
+        rt = owner._runtimes[ChannelKey('welink', 'cred')]
+        # 已静默返回且未进入运行态，重同步不得写成假 RUNNING。
+        assert rt.state is LifecycleState.FAILED
+        assert rt.last_error
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_missing_sdk_marks_runtime_failed(monkeypatch):
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    monkeypatch.setattr(module, 'DINGTALK_AVAILABLE', False)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'c1', 'client_secret': 's'},
+        ]})
+        rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
+        await _wait_done(rt.start_task)
+        # 前置校验失败须记录 FAILED 与具体原因，而不是空 last_error 的 STOPPED。
+        assert rt.state is LifecycleState.FAILED
+        assert 'SDK' in (rt.last_error or '')
+    finally:
+        await _close(owner)
+
+
+async def test_multi_app_change_and_removal_keep_unrelated_instance(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.feishu.feishu_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'feishu'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.app_id = config.app_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'FeishuChannel', Channel)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    owner._im_outbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    try:
+        apps = [
+            {'enabled': True, 'app_id': 'keep', 'app_secret': 's'},
+            {'enabled': True, 'app_id': 'change', 'app_secret': 's'},
+        ]
+        await manager.set_conf('feishu', {'apps': apps})
+        await asyncio.gather(*(c.started.wait() for c in instances))
+        keep = next(c for c in instances if c.app_id == 'keep')
+        # 只修改 change 应用：keep 实例不得被重启。
+        apps[1] = {'enabled': True, 'app_id': 'change', 'app_secret': 'new-secret'}
+        await manager.set_conf('feishu', {'apps': apps})
+        assert keep.stop.await_count == 0
+        assert manager.get_by_key(ChannelKey('feishu', 'keep')) is keep
+        # 删除 change 应用：keep 仍保持运行。
+        await manager.set_conf('feishu', {'apps': [apps[0]]})
+        assert keep.stop.await_count == 0
+        assert manager.get_by_key(ChannelKey('feishu', 'keep')) is keep
+        assert manager.get_by_key(ChannelKey('feishu', 'change')) is None
+    finally:
+        await _close(owner)
+
+
+async def test_feishu_digital_avatar_adapter_follows_config_order(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.feishu.feishu_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'feishu'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.app_id = config.app_id
+            self._im_platform_adapter = im_platform_adapter
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'FeishuChannel', Channel)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    owner._im_outbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    try:
+        apps = [
+            {'enabled': True, 'app_id': 'A', 'app_secret': 's', 'group_digital_avatar': True},
+            {'enabled': True, 'app_id': 'B', 'app_secret': 's', 'group_digital_avatar': True},
+        ]
+        await manager.set_conf('feishu', {'apps': apps})
+        await asyncio.gather(*(channel.started.wait() for channel in instances))
+        beta = owner._runtimes[ChannelKey('feishu', 'B')].channel
+        owner._im_inbound.register_adapter.assert_called_with('feishu', beta._im_platform_adapter)
+        # 只轮换 A 的密钥：A 最后重启，共享 adapter 仍按配置顺序选 B。
+        owner._im_inbound.register_adapter.reset_mock()
+        owner._im_outbound.register_adapter.reset_mock()
+        await manager.set_conf('feishu', {'apps': [{**apps[0], 'app_secret': 's2'}, apps[1]]})
+        owner._im_inbound.register_adapter.assert_called_with('feishu', beta._im_platform_adapter)
+        owner._im_outbound.register_adapter.assert_called_with('feishu', beta._im_platform_adapter)
+        # 显式调整顺序后，共享 adapter 改为配置顺序最后的 A。
+        alpha = owner._runtimes[ChannelKey('feishu', 'A')].channel
+        owner._im_inbound.register_adapter.reset_mock()
+        await manager.set_conf('feishu', {'apps': [apps[1], {**apps[0], 'app_secret': 's2'}]})
+        owner._im_inbound.register_adapter.assert_called_with('feishu', alpha._im_platform_adapter)
     finally:
         await _close(owner)
 
@@ -768,6 +1172,55 @@ async def test_welink_failure_keeps_restart_pending_and_reuses_runtime(monkeypat
         runtime.stop.assert_awaited_once()
     finally:
         await _close(owner)
+
+
+async def test_xiaoyi_tool_entry_follows_config_order_across_partial_reload():
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect')
+    owner, manager = _owner()
+    try:
+        apps = [
+            {'enabled': True, 'ak': 'a', 'sk': 's1', 'agent_id': 'A', 'api_id': 'one'},
+            {'enabled': True, 'ak': 'a', 'sk': 's1', 'agent_id': 'B', 'api_id': 'two'},
+        ]
+        await manager.set_conf('xiaoyi', {'apps': apps})
+        beta = await _wait_for_xiaoyi_entry(module, 'B')
+        # 只轮换 A 的凭据并等待新实例启动：工具入口仍指向配置顺序最后的 B。
+        await manager.set_conf('xiaoyi', {'apps': [{**apps[0], 'sk': 's2'}, apps[1]]})
+        alpha = owner._runtimes[ChannelKey('xiaoyi', 'A')].channel
+        for _ in range(200):
+            if getattr(alpha, '_running', False):
+                break
+            await asyncio.sleep(0.01)
+        else:
+            raise AssertionError('reloaded xiaoyi A never started')
+        assert module.get_xiaoyi_channel() is beta
+    finally:
+        await _close(owner)
+        _reset_xiaoyi_registry(module)
+
+
+async def test_xiaoyi_start_returning_keeps_running_state():
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect')
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('xiaoyi', {'apps': [
+            {'enabled': True, 'ak': 'a', 'sk': 's', 'agent_id': 'A', 'api_id': 'one'},
+        ]})
+        rt = owner._runtimes[ChannelKey('xiaoyi', 'A')]
+        await _wait_done(rt.start_task)
+        # 真实 start() 建立保活任务后正常返回，不得被误判为 STOPPED。
+        assert rt.channel._running is True
+        assert rt.state is LifecycleState.RUNNING
+        await manager.set_conf('xiaoyi', {'apps': []})
+        assert rt.state is LifecycleState.STOPPED
+    finally:
+        await _close(owner)
+        _reset_xiaoyi_registry(module)
 
 
 async def test_enterprise_feishu_tasks_and_adapters_keep_original_ownership(monkeypatch):
@@ -795,7 +1248,8 @@ async def test_enterprise_feishu_tasks_and_adapters_keep_original_ownership(monk
     try:
         await manager.set_conf('feishu_enterprise', {'bot-1': {'enabled': True, 'app_id': 'app-1', 'app_secret': 'test-secret'}})
         await instances[0].started.wait()
-        task = owner._feishu_enterprise_tasks['bot-1']
+        from agent_gateway.routing.keys import ChannelKey
+        task = owner._runtimes[ChannelKey('feishu_enterprise:app-1', 'app-1')].start_task
         assert manager.get_channel('feishu_enterprise:app-1') is instances[0]
         await manager.set_conf('feishu_enterprise', {})
         instances[0].stop.assert_awaited_once()
@@ -968,7 +1422,7 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
     while 'protocol.ready' not in events:
         await asyncio.sleep(0.01)
     await manager.set_conf('telegram', {'enabled': True, 'bot_token': 'test-token'})
-    await _wait_done(owners[0]._telegram_task)
+    await _wait_done(_runtime_task(owners[0], 'telegram'))
     shutdown.set()
     await asyncio.wait_for(run_task, timeout=10)
 

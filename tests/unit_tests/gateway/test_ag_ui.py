@@ -46,8 +46,8 @@ class Host:
         self.cancelled = []
         self.behavior = "text"
 
-    async def create(self, principal, token, config):
-        self.creates.append((principal, token, config))
+    async def create(self, principal, token):
+        self.creates.append((principal, token))
         sid = f"internal-{len(self.creates)}"
         self.records[sid] = []
         return sid
@@ -233,21 +233,34 @@ async def test_invalid_first_inputs_do_not_create_session(tmp_path, messages):
     assert not host.creates
 
 
-async def test_auth_cors_preflight_and_disabled_route(tmp_path):
-    app, host, _ = make_app(tmp_path)
+async def test_auth_cors_preflight_and_disabled_route(tmp_path, monkeypatch):
+    monkeypatch.setenv("AG_UI_ENABLED", "1")
+    monkeypatch.setenv("AG_UI_ALLOWED_ORIGINS", "https://app.example, https://other.example")
+    app = FastAPI()
+    host = Host()
+    attach_ag_ui_routes(app, Channel(), backend=host, store=ThreadStore(tmp_path / "mapping.sqlite3"))
     async with client(app) as http:
-        assert (await http.post(RUN_PATH, json=body(), headers={"Origin": "https://app.example:444"})).status_code == 403
+        origin = {"Origin": "https://app.example:444"}
+        denied = await http.post(RUN_PATH, json=body(), headers=origin)
+        assert denied.status_code == 403
+        assert denied.json()["code"] == "ORIGIN_NOT_ALLOWED"
         assert (await http.post(RUN_PATH, json=body(), headers={"Authorization": ""})).status_code == 401
-        allowed = await http.options(RUN_PATH, headers={"Origin": "https://app.example",
-            "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "authorization,content-type"})
-        assert allowed.status_code == 204
-        assert allowed.headers["access-control-allow-origin"] == "https://app.example"
+        preflight = {"Access-Control-Request-Method": "POST",
+                     "Access-Control-Request-Headers": "authorization,content-type"}
+        for allowed_origin in ("https://app.example", "https://other.example"):
+            allowed = await http.options(RUN_PATH, headers={**preflight, "Origin": allowed_origin})
+            assert allowed.status_code == 204
+            assert allowed.headers["access-control-allow-origin"] == allowed_origin
+        denied = await http.options(RUN_PATH, headers={**preflight, **origin})
+        assert denied.status_code == 403
+        assert denied.json()["code"] == "ORIGIN_NOT_ALLOWED"
         bad = await http.options(RUN_PATH, headers={"Origin": "https://app.example",
             "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "x-user-id"})
         assert bad.status_code == 403
     assert not host.creates
+    monkeypatch.delenv("AG_UI_ENABLED")
     disabled = FastAPI()
-    attach_ag_ui_routes(disabled, Channel(), config=AGUIConfig())
+    attach_ag_ui_routes(disabled, Channel())
     async with client(disabled) as http:
         assert (await http.post(RUN_PATH, json=body())).status_code == 404
 
@@ -292,7 +305,7 @@ async def test_session_create_needs_no_capability_negotiation(monkeypatch):
     async def unary(*args):
         return {"session_id": "internal"}
     monkeypatch.setattr(backend, "unary", unary)
-    assert await backend.create("alice", "token", {}) == "internal"
+    assert await backend.create("alice", "token") == "internal"
 
 
 async def test_mapper_checks_final_and_pending_ids():
@@ -370,13 +383,10 @@ async def test_real_e2a_envelopes_and_shared_stream_preparation(tmp_path):
             yield SimpleNamespace(request_id="interaction-id", payload={"event_type": "chat.delta", "content": "ok"})
 
     backend = E2ABackend(SimpleNamespace(ag_ui_agent_client=AgentClient(), ag_ui_message_handler={"value": Handler()}))
-    assert await backend.create("alice", "stable-token", {"role_instructions": "Be concise"}) == "internal"
+    assert await backend.create("alice", "stable-token") == "internal"
     create = envelopes[0]
     assert create.user_id == "alice"
-    assert create.params["create_token"] == "stable-token"
-    assert create.params == {
-        "role_instructions": "Be concise", "create_token": "stable-token",
-    }
+    assert create.params == {"create_token": "stable-token"}
     params = {"source": "client_tool_interrupt", "answers": [
         {"interrupt_id": "interrupt1", "request_id": "call1", "result": {
             "content": [{"type": "text", "text": "ok"}], "is_error": False}}]}
@@ -569,7 +579,7 @@ async def test_session_create_requires_valid_session_id(monkeypatch, session_id)
         return {"session_id": session_id}
     monkeypatch.setattr(backend, "unary", unary)
     with pytest.raises(AGUIError) as error:
-        await backend.create("alice", "token", {})
+        await backend.create("alice", "token")
     assert error.value.code == "HOST_PROTOCOL_ERROR"
 
 

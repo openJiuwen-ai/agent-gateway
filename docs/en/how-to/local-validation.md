@@ -200,6 +200,7 @@ ST_WORKSWARM_CHAT=1 python -m pytest st_test/testcases_integration --no-cov
 | All `st_test/testcases_integration` cases are skipped | `jiuwenswarm-agentserver` is missing; install workswarm develop first (`pip install -e /path/to/jiuwenswarm`) |
 | `st_test/testcases_integration` times out after 180s | The first real AgentServer start initializes the workspace and MCP presets and can be slow; check `agentserver.log` and `gateway-*.log` in the temporary workspace |
 | Port already in use | Change `WEB_PORT` / `GATEWAY_PORT` / the mock port |
+| Re-enabling a standalone Gateway extension returns `EXTENSION_ENABLE_TIMEOUT` | The Gateway could not confirm that the selected version loaded before the deadline. Refresh the extension details to check its status. If the reply contains `EXTENSION_LOAD_FAILED`, use the reported cause to diagnose the failure. |
 | IM channels not started | Expected: only channels explicitly enabled under `channels` are started |
 | `uv sync` is slow or times out | The first run pulls git sources such as openjiuwen; make sure gitcode is reachable or configure `UV_DEFAULT_INDEX` |
 

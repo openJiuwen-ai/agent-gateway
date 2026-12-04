@@ -8,6 +8,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from ..core.application_config.audit_log_config import AuditLogConfigService
+from ..core.application_config.cluster_identity import ClusterIdentityService
 from ..core.application_config.cron_policy import CronPolicyService
 from ..core.application_config.log_masking_rule import LogMaskingRuleService
 from ..core.application_config.logging_config import LoggingConfigService
@@ -18,6 +19,7 @@ from ..core.application_config.user_preference_default import (
 )
 from ..schemas.application_config_schemas import (
     AuditLogUpsertRequest,
+    ClusterIdentityUpsertRequest,
     CronPolicyUpsertRequest,
     LoggingConfigUpsertRequest,
     LogMaskingRuleCreateRequest,
@@ -42,6 +44,9 @@ LoggingSyncBody = make_sync_body("LoggingSyncBody", LoggingConfigUpsertRequest)
 TaskMemorySyncBody = make_sync_body("TaskMemorySyncBody", TaskMemoryUpsertRequest)
 MemorySyncBody = make_sync_body("MemorySyncBody", MemoryConfigUpsertRequest)
 AuditLogSyncBody = make_sync_body("AuditLogSyncBody", AuditLogUpsertRequest)
+ClusterIdentitySyncBody = make_sync_body(
+    "ClusterIdentitySyncBody", ClusterIdentityUpsertRequest
+)
 CronPolicySyncBody = make_sync_body("CronPolicySyncBody", CronPolicyUpsertRequest)
 UserPreferenceDefaultSyncBody = make_sync_body(
     "UserPreferenceDefaultSyncBody", UserPreferenceDefaultUpsertRequest
@@ -165,6 +170,17 @@ def _without_hidden_hub_items(payload: dict[str, Any]) -> dict[str, Any]:
         if str((row or {}).get("id") or "").strip() not in HIDDEN_HUB_ASSET_IDS
     ]
     return {**payload, "items": kept}
+
+
+@application_config_router.put("/cluster-identity", response_model=ResponseModel)
+async def upsert_cluster_identity(
+    sync: Annotated[SyncContext, Depends(verify_sync(ClusterIdentitySyncBody))],
+):
+    try:
+        result = await ClusterIdentityService().upsert(sync.business)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, result))
 
 
 @application_config_router.put("/cron-policy", response_model=ResponseModel)

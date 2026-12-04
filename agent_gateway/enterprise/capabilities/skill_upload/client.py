@@ -78,7 +78,7 @@ def _authorization_header(authorization: str) -> str:
 async def query_upload_authorization(
     *,
     authorization: str,
-    jiuwenclaw_id: str,
+    cluster_id: str,
     order_num: str,
 ) -> dict[str, Any]:
     """读取审批单的授权视图；非本人或不存在一律按"未批准"拒绝。"""
@@ -101,7 +101,7 @@ async def query_upload_authorization(
         ) as client:
             response = await client.get(
                 url,
-                params={"view": "authorization", "jiuwenclaw_id": jiuwenclaw_id},
+                params={"view": "authorization", "cluster_id": cluster_id},
                 headers=headers,
             )
     except httpx.HTTPError as exc:
@@ -141,7 +141,7 @@ async def query_upload_authorization(
 async def report_install_result(
     *,
     authorization: str,
-    jiuwenclaw_id: str,
+    cluster_id: str,
     order_num: str,
     upload_id: str,
     digest: str,
@@ -154,7 +154,7 @@ async def report_install_result(
         logger.warning("[SkillUpload] install result dropped: manager not configured")
         return
     body = {
-        "jiuwenclaw_id": jiuwenclaw_id,
+        "cluster_id": cluster_id,
         "upload_id": upload_id,
         "digest": digest,
         "status": status,

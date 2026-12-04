@@ -21,7 +21,7 @@ def test_upsert_policy_sql_uses_postgres_conflict(monkeypatch: pytest.MonkeyPatc
     assert "ON CONFLICT (policy_id) DO UPDATE" in sql
     assert "EXCLUDED.policy_name" in sql
     assert "CAST(:match_expr AS json)" in sql
-    assert "CAST(:data AS json)" in sql
+    assert ":data" not in sql
     assert "ON DUPLICATE KEY" not in sql
     assert actor.policy_enabled_value(True) is True
     assert actor.policy_enabled_value(False) is False

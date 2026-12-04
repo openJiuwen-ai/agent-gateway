@@ -119,6 +119,11 @@ Handler 接收 `(event, ops, next_handler)`，事件输入位于 `event.event_in
 与 AgentServer 的差异：AgentServer 已开始的管理操作被取消时，报告保留“结果未知”，由调用方查询当前状态后再决定（AgentServer F_11）；
 Gateway 过了提交点会先完成收尾再抛出取消，调用方收到的仍是取消，结果以查询到的包状态为准。
 
+通过 Web 的 `extensions.v2.set_enabled` 重新启用独立 Gateway 包时，AgentServer 的受理回执允许 Gateway
+开始核实目标副本。成功回执依据同一包 ID、版本的本域加载结果，或同时匹配的已激活记录与运行时副本。
+`pending` 在当前依赖等待期限内继续等待。加载失败回传具体原因；到期仍无法确认时，回执错误码为
+`EXTENSION_ENABLE_TIMEOUT`。等待超时不取消宿主的加载，不改写安装状态，可通过查询取得后续结果。
+
 ## 4. 事件契约
 
 | 事件 | 输入 | 输出 | CORE 默认 |

@@ -1,0 +1,65 @@
+[
+  {
+    "id": "a2a-st-1",
+    "jsonrpc": "2.0",
+    "result": {
+      "task": {
+        "contextId": "<generated-id>",
+        "history": [
+          {
+            "contextId": "<generated-id>",
+            "messageId": "a2a-message-1",
+            "parts": [
+              {
+                "text": "stub-hello"
+              }
+            ],
+            "role": "ROLE_USER",
+            "taskId": "<generated-id>"
+          }
+        ],
+        "id": "<generated-task>",
+        "status": {
+          "state": "TASK_STATE_SUBMITTED"
+        }
+      }
+    }
+  },
+  {
+    "id": "a2a-st-1",
+    "jsonrpc": "2.0",
+    "result": {
+      "statusUpdate": {
+        "contextId": "<generated-id>",
+        "status": {
+          "message": {
+            "contextId": "<generated-id>",
+            "messageId": "<generated-message>",
+            "parts": [
+              {
+                "text": "Processing..."
+              }
+            ],
+            "role": "ROLE_AGENT",
+            "taskId": "<generated-id>"
+          },
+          "state": "TASK_STATE_WORKING"
+        },
+        "taskId": "<generated-id>"
+      }
+    }
+  },
+  {
+    "id": "a2a-st-1",
+    "jsonrpc": "2.0",
+    "result": {
+      "statusUpdate": {
+        "contextId": "<generated-id>",
+        "status": {
+          "state": "TASK_STATE_COMPLETED"
+        },
+        "taskId": "<generated-id>"
+      }
+    }
+  }
+]

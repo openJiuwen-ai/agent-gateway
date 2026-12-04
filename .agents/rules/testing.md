@@ -26,8 +26,8 @@
 
 - `pytest.ini`：testpaths=tests、pythonpath=`. st_test`、`--cov=agent_gateway`、
   asyncio auto、strict-markers、filterwarnings=error。
-- 本地只运行与改动相关的用例，不默认全量；克制添加排列组合式用例。
-- 使用本仓 `.venv`（uv sync 创建，Python 3.11）。
+- 优先定向运行与改动相关的用例。
+- 使用本仓 `.venv`（uv sync 创建），Python 版本以 pyproject.toml 为准。
 
 ## 证据口径
 

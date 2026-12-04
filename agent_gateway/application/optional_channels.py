@@ -12,11 +12,22 @@ import os
 import time
 from typing import Any
 
+from agent_gateway.application.channel_runtime import (
+    ChannelRuntime,
+    ChannelSpec,
+    LifecycleState,
+    SharedInboundAdapter,
+)
+from agent_gateway.channel_manager.catalog import describe, resolve_family
+from agent_gateway.routing.keys import ChannelKey
+
 logger = logging.getLogger("gateway")
 _FEISHU_DEFAULT_API_BASE = "https://open.feishu.cn"
 _DINGTALK_DEFAULT_API_BASE = "https://api.dingtalk.com"
 _DINGTALK_DEFAULT_OAPI_BASE = "https://oapi.dingtalk.com"
 _XIAOYI_DEFAULT_PUSH_URL = "https://hag.cloud.huawei.com/open-ability-agent/v1/agent-webhook"
+# start() 正常返回但从未进入运行态（前置校验失败/可选依赖缺失），与正常停止区分。
+_START_NOT_RUNNING = "channel start returned without running (check configuration or optional dependency)"
 
 
 async def _prepare_channel_module(name: str):
@@ -68,26 +79,17 @@ class OptionalChannels:
         self._channels_stopped = False
         self._a2a_channel = None
         self._a2a_task: asyncio.Task[None] | None = None
-        self._feishu_channel = None
-        self._feishu_task = None
-        self._xiaoyi_channel = None
-        self._xiaoyi_task = None
-        self._telegram_channel = None
-        self._telegram_task = None
-        self._discord_channel = None
-        self._discord_task = None
-        self._slack_channel = None
-        self._slack_task = None
-        self._whatsapp_channel = None
-        self._whatsapp_task = None
-        self._wecom_channel = None
-        self._wecom_task = None
-        self._wechat_channel = None
-        self._wechat_task = None
-        self._ssh_channel = None
-        self._ssh_task = None
-        self._feishu_enterprise_channels: dict[str, Any] = {}
-        self._feishu_enterprise_tasks: dict[str, asyncio.Task] = {}
+        # 已迁移到统一生命周期的族按 ChannelKey 记录运行实例；dingtalk/welink 暂留专属引擎。
+        self._runtimes: dict[ChannelKey, ChannelRuntime] = {}
+        # 预建各族锁，避免在配置回调（可能被测试替换 asyncio）里再构造锁。
+        self._family_locks: dict[str, asyncio.Lock] = {
+            name: asyncio.Lock()
+            for name in (
+                "feishu", "feishu_enterprise", "xiaoyi", "dingtalk", "welink",
+                "telegram", "whatsapp", "discord", "slack", "wecom", "wechat", "ssh",
+            )
+        }
+        self._shared_inbound = SharedInboundAdapter()
         self._last_channels_conf: dict = {}
         self._dingtalk_channels = DingTalkChannelSet(
             channel_manager,
@@ -245,6 +247,649 @@ class OptionalChannels:
             return all_fields_present, f"missing {','.join(required_fields)}" if not all_fields_present else ""
         return bool(enabled_raw), "enabled = false" if not enabled_raw else ""
 
+    # ---- 统一生命周期：按 ChannelKey 建运行记录 + diff/reconcile ----
+
+    def _family_runtime_keys(self, family: str) -> list[ChannelKey]:
+        return [k for k in self._runtimes if resolve_family(k.channel_id) == family]
+
+    async def _reconcile(self, family: str, section: Any, *, force: bool = False) -> None:
+        async with self._family_locks[family]:
+            desired = self._build_specs(family, section)
+            current = {k: self._runtimes[k] for k in self._family_runtime_keys(family)}
+            for key in current.keys() - desired.keys():
+                await self._stop_runtime(key)
+            for key, spec in desired.items():
+                rt = current.get(key)
+                # force 对应 mark_channel_restart_pending：配置快照未变也须重启
+                # （如微信解绑仅删凭据文件、YAML 不变，但运行实例仍持旧凭据）。
+                if force or rt is None or rt.effective != spec.config:
+                    if rt is not None:
+                        await self._stop_runtime(key)
+                    await self._start_runtime(key, spec)
+            # 族级共享资源（数字分身 adapter、ssh key issuer）须与 reconcile 同锁串行，
+            # 避免并发配置写入交错时用旧 section 覆盖已生效实例的共享状态。
+            post = getattr(self, f"_post_reconcile_{family}", None)
+            if post is not None:
+                post(section)
+
+    def _build_specs(self, family: str, section: Any) -> dict[ChannelKey, ChannelSpec]:
+        builder = getattr(self, f"_specs_{family}", None)
+        return builder(section) if builder is not None else {}
+
+    @staticmethod
+    def _duplicate_spec(specs: dict[ChannelKey, ChannelSpec], key: ChannelKey, family: str) -> bool:
+        # 重复运行键跳过并告警（与跳过单个非法 app 一致），避免整族失败、保存期 INTERNAL_ERROR
+        # 与启动加载时对永久性配置错误的无限退避重试；保留首个合法实例。
+        if key in specs:
+            logger.warning(
+                "[App] channels.%s duplicate instance identity %r, skipping", family, key.app_id
+            )
+            return True
+        return False
+
+    async def _start_runtime(self, key: ChannelKey, spec: ChannelSpec) -> None:
+        rt = ChannelRuntime(key=key, descriptor=describe(key.channel_id), desired=spec.config)
+        self._runtimes[key] = rt
+        rt.state = LifecycleState.STARTING
+        try:
+            channel = await spec.factory()
+        except Exception as exc:
+            rt.state = LifecycleState.FAILED
+            rt.last_error = str(exc)
+            raise
+        rt.channel = channel
+        self._shared_inbound.register(self._channel_manager, key, channel)
+        rt.effective = spec.config
+        task = asyncio.create_task(self._run_channel(rt), name=f"{key.channel_id}-{key.app_id}")
+        rt.start_task = task
+        channel.start_task = task
+        task.add_done_callback(lambda t: self._on_start_done(rt, t))
+
+    async def _run_channel(self, rt: ChannelRuntime) -> None:
+        # 启动任务开始执行即标记 RUNNING；部分通道 start() 建立后台任务后立即返回。
+        rt.state = LifecycleState.RUNNING
+        await rt.channel.start()
+
+    def _on_start_done(self, rt: ChannelRuntime, task: asyncio.Task) -> None:
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            rt.state = LifecycleState.FAILED
+            rt.last_error = str(exc)
+            hook = getattr(self, f"_on_start_failed_{resolve_family(rt.key.channel_id)}", None)
+            if hook is not None:
+                hook(exc)
+        elif getattr(rt.channel, "_running", False):
+            # start() 正常返回不等于服务退出：小艺等通道建立保活任务后即返回。
+            rt.state = LifecycleState.RUNNING
+        else:
+            # 未进入运行态即返回，多为前置校验失败或可选依赖缺失，不能与正常停止同构。
+            rt.state = LifecycleState.FAILED
+            rt.last_error = _START_NOT_RUNNING
+
+    async def _stop_runtime(self, key: ChannelKey) -> None:
+        rt = self._runtimes.pop(key, None)
+        if rt is None:
+            return
+        rt.state = LifecycleState.STOPPING
+        await self._stop_channel(rt.channel, rt.start_task, key.channel_id, unregister=False)
+        if rt.channel is not None:
+            self._channel_manager.unregister_channel(key)
+            cleanup = getattr(self, f"_cleanup_runtime_{resolve_family(key.channel_id)}", None)
+            if cleanup is not None:
+                cleanup(rt)
+        rt.state = LifecycleState.STOPPED
+
+    async def _stop_family_runtimes(self, family: str, *, stop_channels: bool = True) -> None:
+        """停止并移除一族运行记录；专属引擎已停止实例时只移除记录。"""
+        for key in self._family_runtime_keys(family):
+            if stop_channels:
+                await self._stop_runtime(key)
+            else:
+                self._runtimes.pop(key, None)
+
+    def _sync_engine_runtimes(self, family: str, channels, section: Any) -> None:
+        """把保留专属引擎的族（dingtalk/welink）实例纳入统一运行记录。
+
+        启停仍由引擎负责；这里按引擎当前注册实例重建运行记录，并接入统一完成回调，
+        使同步之后任务再失败也能更新为 FAILED。desired 记录族级已应用配置。
+        """
+        for key in self._family_runtime_keys(family):
+            del self._runtimes[key]
+        desired = section if isinstance(section, dict) else {}
+        for channel in channels:
+            key = self._channel_manager.resolve_channel_key(channel)
+            task = getattr(channel, "start_task", None)
+            state = LifecycleState.RUNNING
+            last_error = None
+            if task is not None and task.done():
+                if task.cancelled():
+                    state = LifecycleState.STOPPED
+                elif task.exception() is not None:
+                    state = LifecycleState.FAILED
+                    last_error = str(task.exception())
+                elif not getattr(channel, "_running", False):
+                    # 已静默返回且未进入运行态：重同步不得写成假 RUNNING。
+                    state = LifecycleState.FAILED
+                    last_error = _START_NOT_RUNNING
+            rt = ChannelRuntime(
+                key=key, descriptor=describe(channel.channel_id), desired=desired,
+                channel=channel, start_task=task, state=state, last_error=last_error,
+            )
+            self._runtimes[key] = rt
+            # 每个任务只挂一次回调；welink 复用未变 binding 的 task，反复同步不得累积回调。
+            if task is not None and not task.done() and not getattr(task, "_engine_state_wired", False):
+                task.add_done_callback(lambda t, k=key: self._on_engine_task_done(k, t))
+                task._engine_state_wired = True
+
+    def _on_engine_task_done(self, key: ChannelKey, task: asyncio.Task) -> None:
+        # 按 key 查当前运行记录，避免更新已被替换的旧记录；任务不再是当前实例时忽略。
+        rt = self._runtimes.get(key)
+        if rt is not None and rt.start_task is task:
+            self._on_start_done(rt, task)
+
+    # ---- 单实例 IM 族的期望描述与惰性构造 ----
+
+    def _single_instance_spec(self, family: str, section: Any, enabled: bool, create) -> dict[ChannelKey, ChannelSpec]:
+        if not enabled:
+            return {}
+        key = ChannelKey(family, "default")
+        return {key: ChannelSpec(key=key, config=section, factory=lambda: create(section))}
+
+    def _specs_telegram(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.telegram missing or invalid, TelegramChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["bot_token"])
+        if not enabled:
+            logger.info("[App] channels.telegram.%s, TelegramChannel disabled", reason)
+        return self._single_instance_spec("telegram", section, enabled, self._create_telegram)
+
+    async def _create_telegram(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.telegram.telegram_connect import (
+            TelegramChannel,
+            TelegramChannelConfig,
+        )
+        config = TelegramChannelConfig(
+            enabled=True,
+            bot_token=str(section.get("bot_token") or "").strip(),
+            allow_from=section.get("allow_from") or [],
+            parse_mode=str(section.get("parse_mode") or "Markdown").strip(),
+            group_chat_mode=str(section.get("group_chat_mode") or "mention").strip(),
+        )
+        logger.info("[App] TelegramChannel registered from config.yaml.channels.telegram")
+        return TelegramChannel(config, _DummyBus())
+
+    def _specs_discord(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.discord missing or invalid, DiscordChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["bot_token"])
+        if not enabled:
+            logger.info("[App] channels.discord.%s, DiscordChannel disabled", reason)
+        return self._single_instance_spec("discord", section, enabled, self._create_discord)
+
+    async def _create_discord(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.discord.discord_connect import (
+            DiscordChannel,
+            DiscordChannelConfig,
+        )
+        config = DiscordChannelConfig(
+            enabled=True,
+            bot_token=str(section.get("bot_token") or "").strip(),
+            application_id=str(section.get("application_id") or "").strip(),
+            guild_id=str(section.get("guild_id") or "").strip(),
+            channel_id=str(section.get("channel_id") or "").strip(),
+            allow_from=section.get("allow_from") or [],
+            block_dm=(str(section.get("block_dm")).lower() in ["true", "1"]) or False,
+        )
+        logger.info("[App] DiscordChannel registered from config.yaml.channels.discord")
+        return DiscordChannel(config, _DummyBus())
+
+    def _specs_slack(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.slack missing or invalid, SlackChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["bot_token", "app_token"])
+        if not enabled:
+            logger.info("[App] channels.slack.%s, SlackChannel disabled", reason)
+        return self._single_instance_spec("slack", section, enabled, self._create_slack)
+
+    async def _create_slack(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.slack.slack_connect import (
+            SlackChannel,
+            SlackChannelConfig,
+        )
+        reply_in_thread_raw = section.get("reply_in_thread", True)
+        reply_in_thread = (
+            str(reply_in_thread_raw).strip().lower() in ("true", "1", "yes", "on")
+            if isinstance(reply_in_thread_raw, str)
+            else bool(reply_in_thread_raw)
+        )
+        config = SlackChannelConfig(
+            enabled=True,
+            bot_token=str(section.get("bot_token") or "").strip(),
+            app_token=str(section.get("app_token") or "").strip(),
+            allow_from=section.get("allow_from") or [],
+            allowed_channel_ids=section.get("allowed_channel_ids") or [],
+            default_channel_id=str(section.get("default_channel_id") or "").strip(),
+            reply_in_thread=reply_in_thread,
+        )
+        logger.info("[App] SlackChannel registered from config.yaml.channels.slack")
+        return SlackChannel(config, _DummyBus())
+
+    def _specs_whatsapp(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.whatsapp missing or invalid, WhatsAppChannel disabled")
+            return {}
+        bridge_ws_url = str(section.get("bridge_ws_url") or "ws://127.0.0.1:19600/ws").strip()
+        enabled_raw = section.get("enabled", None)
+        enabled = bool(bridge_ws_url) if enabled_raw is None else bool(enabled_raw)
+        if not enabled:
+            logger.info("[App] channels.whatsapp.enabled = false, WhatsAppChannel disabled")
+        elif not bridge_ws_url:
+            logger.info("[App] channels.whatsapp missing bridge_ws_url, WhatsAppChannel disabled")
+            enabled = False
+        return self._single_instance_spec("whatsapp", section, enabled, self._create_whatsapp)
+
+    async def _create_whatsapp(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.whatsapp.whatsapp_connect import (
+            WhatsAppChannel,
+            WhatsAppChannelConfig,
+        )
+        bridge_env_raw = section.get("bridge_env") or {}
+        bridge_env = bridge_env_raw if isinstance(bridge_env_raw, dict) else {}
+        config = WhatsAppChannelConfig(
+            enabled=True,
+            enable_streaming=bool(section.get("enable_streaming", True)),
+            bridge_ws_url=str(section.get("bridge_ws_url") or "ws://127.0.0.1:19600/ws").strip(),
+            allow_from=section.get("allow_from") or [],
+            default_jid=str(section.get("default_jid") or "").strip(),
+            auto_start_bridge=bool(section.get("auto_start_bridge", False)),
+            bridge_command=str(section.get("bridge_command") or "node scripts/whatsapp-bridge.js").strip(),
+            bridge_workdir=str(section.get("bridge_workdir") or "").strip(),
+            bridge_env={str(k): str(v) for k, v in bridge_env.items()},
+        )
+        logger.info("[App] WhatsAppChannel registered from config.yaml.channels.whatsapp")
+        return WhatsAppChannel(config, _DummyBus())
+
+    def _specs_wecom(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.wecom missing or invalid, WecomChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["bot_id", "secret"])
+        if not enabled:
+            logger.info("[App] channels.wecom.%s, WecomChannel disabled", reason)
+        return self._single_instance_spec("wecom", section, enabled, self._create_wecom)
+
+    async def _create_wecom(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.wecom.wecom_connect import (
+            WecomChannel,
+            WecomConfig,
+        )
+        config = WecomConfig(
+            enabled=True,
+            bot_id=str(section.get("bot_id") or "").strip(),
+            secret=str(section.get("secret") or "").strip(),
+            ws_url=str(section.get("ws_url") or "wss://openws.work.weixin.qq.com").strip(),
+            allow_from=section.get("allow_from") or [],
+            enable_streaming=bool(section.get("enable_streaming", True)),
+            send_thinking_message=bool(section.get("send_thinking_message", True)),
+            group_digital_avatar=bool(section.get("group_digital_avatar", False)),
+            my_user_id=str(section.get("my_user_id") or "").strip(),
+            bot_name=str(section.get("bot_name") or "").strip(),
+            enable_memory=bool(section.get("enable_memory", False)),
+        )
+        # 数字分身：创建 adapter 并注册到 pipeline
+        adapter = None
+        if config.group_digital_avatar:
+            from agent_gateway.channel_manager.im_platforms.wecom.wecom_im_adapter import (
+                WecomIMPlatformAdapter,
+            )
+            adapter = WecomIMPlatformAdapter(my_user_id=config.my_user_id, bot_name=config.bot_name)
+            self._im_inbound.register_adapter("wecom", adapter)
+            self._im_outbound.register_adapter("wecom", adapter)
+        logger.info("[App] WecomChannel registered from config.yaml.channels.wecom")
+        return WecomChannel(config, _DummyBus(), im_platform_adapter=adapter)
+
+    def _specs_wechat(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.wechat missing or invalid, WechatChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, [])
+        if not enabled:
+            logger.info("[App] channels.wechat.%s, WechatChannel disabled", reason)
+        return self._single_instance_spec("wechat", section, enabled, self._create_wechat)
+
+    async def _create_wechat(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.im_platforms.wechat.wechat_connect import (
+            WechatChannel,
+            WechatConfig,
+        )
+        config = WechatConfig(
+            enabled=True,
+            base_url=str(section.get("base_url") or "https://ilinkai.weixin.qq.com").strip(),
+            bot_token=str(section.get("bot_token") or "").strip(),
+            ilink_bot_id=str(section.get("ilink_bot_id") or "").strip(),
+            ilink_user_id=str(section.get("ilink_user_id") or "").strip(),
+            allow_from=section.get("allow_from") or [],
+            auto_login=bool(section.get("auto_login", True)),
+            qrcode_poll_interval_sec=float(section.get("qrcode_poll_interval_sec", 2.0)),
+            long_poll_timeout_sec=int(section.get("long_poll_timeout_sec", 45)),
+            backoff_base_sec=float(section.get("backoff_base_sec", 1.0)),
+            backoff_max_sec=float(section.get("backoff_max_sec", 30.0)),
+            credential_file=str(section.get("credential_file") or "~/.wx-ai-bridge/credentials.json").strip(),
+            enable_streaming=bool(section.get("enable_streaming", True)),
+        )
+        logger.info("[App] WechatChannel registered from config.yaml.channels.wechat")
+        return WechatChannel(config, _DummyBus())
+
+    # ---- 多实例 feishu / feishu_enterprise / xiaoyi 与 ssh ----
+
+    def _feishu_entries(self, section):
+        """按配置顺序产出有效且键唯一的 feishu 实例 (key, app)。"""
+        apps = section.get("apps") or [] if isinstance(section, dict) else []
+        seen = set()
+        for app in apps:
+            if not app.get("enabled", True):
+                continue
+            enabled, reason = self._is_channel_enabled(app, ["app_id", "app_secret"])
+            if not enabled:
+                logger.info("[App] channels.feishu.apps[].%s, skipping", reason)
+                continue
+            app_id = str(app.get("app_id") or "").strip()
+            key = ChannelKey("feishu", app_id or "default")
+            if key in seen:
+                logger.warning("[App] channels.feishu duplicate instance identity %r, skipping", key.app_id)
+                continue
+            seen.add(key)
+            yield key, app
+
+    def _specs_feishu(self, section):
+        apps = section.get("apps") or [] if isinstance(section, dict) else []
+        if not apps:
+            logger.info("[App] channels.feishu.apps empty, FeishuChannel disabled")
+        return {
+            key: ChannelSpec(key=key, config=app, factory=lambda a=app: self._create_feishu(a))
+            for key, app in self._feishu_entries(section)
+        }
+
+    async def _create_feishu(self, app):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        module = await _prepare_channel_module(
+            "agent_gateway.channel_manager.im_platforms.feishu.feishu_connect"
+        )
+        FeishuChannel, FeishuConfig = module.FeishuChannel, module.FeishuConfig
+        app_id = str(app.get("app_id") or "").strip()
+        persistent_agent_id = str(app.get("persistent_agent_id") or "").strip()
+        config = FeishuConfig(
+            enabled=True,
+            app_id=app_id,
+            app_secret=str(app.get("app_secret") or "").strip(),
+            agent_id=persistent_agent_id,
+            bot_open_id=str(app.get("bot_open_id") or "").strip() if persistent_agent_id else "",
+            encrypt_key=str(app.get("encrypt_key") or "").strip(),
+            verification_token=str(app.get("verification_token") or "").strip(),
+            allow_from=app.get("allow_from") or [],
+            enable_streaming=bool(app.get("enable_streaming", True)),
+            chat_id=str(app.get("chat_id") or "").strip(),
+            channel_id="feishu",
+            last_chat_id=str(app.get("last_chat_id") or "").strip(),
+            last_open_id=str(app.get("last_open_id") or "").strip(),
+            group_digital_avatar=bool(app.get("group_digital_avatar", False)),
+            my_user_id=str(app.get("my_user_id") or app.get("my_open_id") or "").strip(),
+            bot_name=str(app.get("bot_name") or "").strip(),
+            enable_memory=bool(app.get("enable_memory", False)),
+            message_merge_window_ms=int(app.get("message_merge_window_ms", 15000)),
+            api_base=str(app.get("api_base") or "").strip() or _FEISHU_DEFAULT_API_BASE,
+        )
+        adapter = None
+        if config.group_digital_avatar:
+            from agent_gateway.channel_manager.im_platforms.feishu.feishu_im_adapter import (
+                FeishuIMPlatformAdapter,
+            )
+            adapter = FeishuIMPlatformAdapter(my_open_id=config.my_user_id, bot_name=config.bot_name)
+        logger.info("[App] FeishuChannel(app=%s) registered from channels.feishu.apps", app_id)
+        return FeishuChannel(config, _DummyBus(), im_platform_adapter=adapter)
+
+    def _post_reconcile_feishu(self, section):
+        # 共享 "feishu" 数字分身 adapter 取配置顺序中最后一个启用数字分身的有效实例。
+        # 必须注册通道持有的同一 adapter（只有它会收到 set_api_client），且不随本次重启先后改变。
+        target = None
+        for key, app in self._feishu_entries(section):
+            if not bool(app.get("group_digital_avatar", False)):
+                continue
+            rt = self._runtimes.get(key)
+            adapter = getattr(rt.channel, "_im_platform_adapter", None) if rt is not None else None
+            if adapter is not None:
+                target = adapter
+        self._im_inbound.unregister_adapter("feishu")
+        self._im_outbound.unregister_adapter("feishu")
+        if target is not None:
+            self._im_inbound.register_adapter("feishu", target)
+            self._im_outbound.register_adapter("feishu", target)
+
+    def _specs_feishu_enterprise(self, section):
+        if not isinstance(section, dict):
+            logger.info(
+                "[App] channels.feishu_enterprise missing or invalid; FeishuEnterpriseChannel disabled"
+            )
+            return {}
+        specs = {}
+        for bot_key, bot_conf_raw in section.items():
+            if not isinstance(bot_key, str) or not bot_key.strip():
+                continue
+            bot_conf = bot_conf_raw if isinstance(bot_conf_raw, dict) else None
+            if bot_conf is None:
+                logger.info("[App] channels.feishu_enterprise.%s invalid config, skipping", bot_key)
+                continue
+            enabled, reason = self._is_channel_enabled(bot_conf, ["app_id", "app_secret"])
+            if not enabled:
+                logger.info(
+                    "[App] channels.feishu_enterprise.%s.%s, FeishuEnterpriseChannel disabled",
+                    bot_key, reason,
+                )
+                continue
+            bot_key = bot_key.strip()
+            app_id = str(bot_conf.get("app_id") or "").strip()
+            key = ChannelKey(f"feishu_enterprise:{app_id}", app_id or "default")
+            if self._duplicate_spec(specs, key, "feishu_enterprise"):
+                continue
+            # bot_key 纳入比较配置：仅重命名外层 bot_key 也须重启，避免旧实例按旧键写回已删除子节。
+            specs[key] = ChannelSpec(
+                key=key, config={**bot_conf, "bot_key": bot_key},
+                factory=lambda b=bot_conf, k=bot_key: self._create_feishu_enterprise(b, k),
+            )
+        return specs
+
+    async def _create_feishu_enterprise(self, bot_conf, bot_key):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        module = await _prepare_channel_module(
+            "agent_gateway.channel_manager.im_platforms.feishu.feishu_connect"
+        )
+        FeishuChannel, FeishuConfig = module.FeishuChannel, module.FeishuConfig
+        app_id = str(bot_conf.get("app_id") or "").strip()
+        persistent_agent_id = str(bot_conf.get("persistent_agent_id") or "").strip()
+        channel_id = f"feishu_enterprise:{app_id}"
+        config = FeishuConfig(
+            enabled=True,
+            app_id=app_id,
+            app_secret=str(bot_conf.get("app_secret") or "").strip(),
+            agent_id=persistent_agent_id,
+            bot_open_id=str(bot_conf.get("bot_open_id") or "").strip() if persistent_agent_id else "",
+            encrypt_key=str(bot_conf.get("encrypt_key") or "").strip(),
+            verification_token=str(bot_conf.get("verification_token") or "").strip(),
+            allow_from=bot_conf.get("allow_from") or [],
+            enable_streaming=bool(bot_conf.get("enable_streaming", True)),
+            chat_id=str(bot_conf.get("chat_id") or "").strip(),
+            channel_id=channel_id,
+            bot_key=bot_key,
+            last_chat_id=str(bot_conf.get("last_chat_id") or "").strip(),
+            last_open_id=str(bot_conf.get("last_open_id") or "").strip(),
+            my_user_id=str(bot_conf.get("my_user_id") or "").strip(),
+            bot_name=str(bot_conf.get("bot_name") or "").strip(),
+            group_digital_avatar=bool(bot_conf.get("group_digital_avatar", False)),
+            enable_memory=bool(bot_conf.get("enable_memory", False)),
+            api_base=str(bot_conf.get("api_base") or "").strip() or _FEISHU_DEFAULT_API_BASE,
+        )
+        adapter = None
+        if config.group_digital_avatar:
+            from agent_gateway.channel_manager.im_platforms.feishu.feishu_im_adapter import (
+                FeishuIMPlatformAdapter,
+            )
+            adapter = FeishuIMPlatformAdapter(my_open_id=config.my_user_id, bot_name=config.bot_name)
+            self._im_inbound.register_adapter(channel_id, adapter)
+            self._im_outbound.register_adapter(channel_id, adapter)
+        logger.info(
+            "[App] registered FeishuChannel(%s) from config.yaml.channels.feishu_enterprise.%s",
+            bot_key, channel_id,
+        )
+        return FeishuChannel(config, _DummyBus(), im_platform_adapter=adapter)
+
+    def _cleanup_runtime_feishu_enterprise(self, rt):
+        channel_id = getattr(rt.channel, "_channel_id", "") or getattr(rt.channel, "name", "")
+        if channel_id:
+            self._im_inbound.unregister_adapter(channel_id)
+            self._im_outbound.unregister_adapter(channel_id)
+
+    def _xiaoyi_entries(self, section):
+        """按配置顺序产出有效且键唯一的 xiaoyi 实例 (key, app)。"""
+        apps = section.get("apps") or [] if isinstance(section, dict) else []
+        seen = set()
+        for app in apps:
+            if not app.get("enabled", True):
+                continue
+            enabled, reason = self._is_channel_enabled(app, ["ak", "sk", "agent_id"])
+            if not enabled:
+                logger.info("[App] channels.xiaoyi.apps[].%s, skipping", reason)
+                continue
+            api_id = str(app.get("api_id") or "").strip()
+            is_default = app.get("is_default", False) or len(apps) == 1
+            if not api_id and not is_default:
+                logger.warning("[App] channels.xiaoyi.apps[].api_id required for non-default, skipping")
+                continue
+            agent_id = str(app.get("agent_id") or "").strip()
+            key = ChannelKey("xiaoyi", agent_id or "default")
+            if key in seen:
+                logger.warning("[App] channels.xiaoyi duplicate instance identity %r, skipping", key.app_id)
+                continue
+            seen.add(key)
+            yield key, app
+
+    def _specs_xiaoyi(self, section):
+        apps = section.get("apps") or [] if isinstance(section, dict) else []
+        if not apps:
+            logger.info("[App] channels.xiaoyi.apps empty, XiaoyiChannel disabled")
+        return {
+            key: ChannelSpec(key=key, config=app, factory=lambda a=app: self._create_xiaoyi(a))
+            for key, app in self._xiaoyi_entries(section)
+        }
+
+    def _post_reconcile_xiaoyi(self, section):
+        # 手机端工具入口按有效配置顺序恢复既有选择（最后一个有效实例），与本次重启先后无关。
+        from agent_gateway.channel_manager.im_platforms.xiaoyi import xiaoyi_connect
+
+        target = None
+        for key, _app in self._xiaoyi_entries(section):
+            rt = self._runtimes.get(key)
+            if rt is not None and rt.channel is not None:
+                target = rt.channel
+        xiaoyi_connect.select_xiaoyi_channel(target)
+
+    async def _create_xiaoyi(self, app):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        module = await _prepare_channel_module(
+            "agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect"
+        )
+        XiaoyiChannel, XiaoyiChannelConfig = module.XiaoyiChannel, module.XiaoyiChannelConfig
+        api_id = str(app.get("api_id") or "").strip()
+        config = XiaoyiChannelConfig(
+            enabled=True,
+            channel_id="xiaoyi",
+            mode=str(app.get("mode") or "xiaoyi_channel").strip(),
+            ak=str(app.get("ak") or "").strip(),
+            sk=str(app.get("sk") or "").strip(),
+            agent_id=str(app.get("agent_id") or "").strip(),
+            api_id=api_id,
+            enable_streaming=bool(app.get("enable_streaming", True)),
+            ws_url1=str(app.get("ws_url1") or "").strip(),
+            ws_url2=str(app.get("ws_url2") or "").strip(),
+            uid=str(app.get("uid") or "").strip(),
+            api_key=str(app.get("api_key") or "").strip(),
+            push_id=str(app.get("push_id") or "").strip(),
+            push_url=str(app.get("push_url") or "").strip() or _XIAOYI_DEFAULT_PUSH_URL,
+            file_upload_url=str(app.get("file_upload_url") or "").strip(),
+        )
+        logger.info("[App] XiaoyiChannel(api_id=%s) from channels.xiaoyi.apps", api_id or "default")
+        return XiaoyiChannel(config, _DummyBus())
+
+    def _specs_ssh(self, section):
+        if not isinstance(section, dict):
+            logger.info("[App] channels.ssh missing or invalid, SshChannel disabled")
+            return {}
+        enabled, reason = self._is_channel_enabled(section, ["listen_port"])
+        if not enabled:
+            logger.info("[App] channels.ssh.%s, SshChannel disabled", reason)
+            return {}
+        from agent_gateway.common.config import get_config
+        full_cfg = get_config()
+        gateway_cfg = full_cfg.get("gateway") if isinstance(full_cfg, dict) else {}
+        agent_client_cfg = gateway_cfg.get("agent_client") if isinstance(gateway_cfg, dict) else {}
+        client_type = (
+            str(agent_client_cfg.get("type") or "websocket").strip().lower()
+            if isinstance(agent_client_cfg, dict) else "websocket"
+        )
+        if client_type not in {"agentos_router", "adx_router"}:
+            logger.warning(
+                "[App] channels.ssh.enabled=true but gateway.agent_client.type=%s "
+                "(require agentos_router or adx_router); SshChannel will not start",
+                client_type,
+            )
+            return {}
+        key = ChannelKey("ssh", "default")
+        return {key: ChannelSpec(key=key, config=section, factory=lambda: self._create_ssh(section))}
+
+    async def _create_ssh(self, section):
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+        from agent_gateway.channel_manager.protocol.ssh.ssh_connect import SshChannel, SshChannelConfig
+        from agent_gateway.extensions.auth.ssh_key_registry import KeyRegistry
+        config = SshChannelConfig.from_dict({**section, "enabled": True})
+        logger.info(
+            "[App] SshChannel registered from config.yaml.channels.ssh "
+            "(listen %s:%s -> MessageHandler; southbound via agent client; auth=%s)",
+            config.listen_host, config.listen_port, config.auth.enabled,
+        )
+        return SshChannel(config, _DummyBus(), key_registry=KeyRegistry())
+
+    def _post_reconcile_ssh(self, section):
+        rt = self._runtimes.get(ChannelKey("ssh", "default"))
+        channel = rt.channel if rt is not None else None
+        if channel is not None and getattr(getattr(channel, "config", None), "auth", None) is not None \
+                and channel.config.auth.enabled:
+            self._set_agentos_ssh_key_issuer(
+                channel.key_issuer, ephemeral_key_ttl_sec=channel.config.auth.ephemeral_key_ttl_sec,
+            )
+        else:
+            self._set_agentos_ssh_key_issuer(None)
+
+    def _cleanup_runtime_ssh(self, rt):
+        self._set_agentos_ssh_key_issuer(None)
+
+    def _on_start_failed_ssh(self, exc):
+        logger.error(
+            "[App] SSH channel failed to start: %s. "
+            "If SSH is enabled, install optional dependency with "
+            "`uv sync --extra ssh` or `pip install \"agent-gateway[ssh]\"`.",
+            exc,
+        )
+
     def _create_dingtalk_channel(self, settings: dict):
         from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
         from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect import (
@@ -307,230 +952,20 @@ class OptionalChannels:
         self._last_channels_conf = dict(conf or {})
 
         if "feishu" in changed_channels:
-            feishu_conf = conf.get("feishu") if isinstance(conf, dict) else {}
-
-            # ---- 停止旧 apps 实例（从 channel_manager 查找） ----
-            # 先 pop 再停止，避免 _stop_channel 内部 unregister_channel(channel_id)
-            # 批量删除后后续 key 访问抛 KeyError
-            for ch in self._channel_manager.pop_channels_by_id("feishu"):
-                await self._stop_channel(ch, getattr(ch, "start_task", None), f"feishu_app[{ch.app_id}]")
-            # 统一注销 adapter（所有 feishu app 共享 "feishu" 标识）
-            self._im_inbound.unregister_adapter("feishu")
-            self._im_outbound.unregister_adapter("feishu")
-
-            # Retain the original placeholder state for single-mode cleanup.
-            self._feishu_channel, self._feishu_task = None, None
-
-            apps = feishu_conf.get("apps") or []
-            if not apps:
-                logger.info("[App] channels.feishu.apps empty, FeishuChannel disabled")
-            else:
-                for app in apps:
-                    if not app.get("enabled", True):
-                        continue
-                    enabled, reason = self._is_channel_enabled(app, ["app_id", "app_secret"])
-                    if not enabled:
-                        logger.info("[App] channels.feishu.apps[].%s, skipping", reason)
-                        continue
-
-                    module = await _prepare_channel_module(
-                        "agent_gateway.channel_manager.im_platforms.feishu.feishu_connect"
-                    )
-                    FeishuChannel, FeishuConfig = module.FeishuChannel, module.FeishuConfig
-                    app_id = str(app.get("app_id") or "").strip()
-                    persistent_agent_id = str(app.get("persistent_agent_id") or "").strip()
-                    channel_id = "feishu"
-
-                    feishu_config = FeishuConfig(
-                        enabled=True,
-                        app_id=app_id,
-                        app_secret=str(app.get("app_secret") or "").strip(),
-                        agent_id=persistent_agent_id,
-                        bot_open_id=str(app.get("bot_open_id") or "").strip() if persistent_agent_id else "",
-                        encrypt_key=str(app.get("encrypt_key") or "").strip(),
-                        verification_token=str(app.get("verification_token") or "").strip(),
-                        allow_from=app.get("allow_from") or [],
-                        enable_streaming=bool(app.get("enable_streaming", True)),
-                        chat_id=str(app.get("chat_id") or "").strip(),
-                        channel_id=channel_id,
-                        last_chat_id=str(app.get("last_chat_id") or "").strip(),
-                        last_open_id=str(app.get("last_open_id") or "").strip(),
-                        group_digital_avatar=bool(app.get("group_digital_avatar", False)),
-                        my_user_id=str(app.get("my_user_id") or app.get("my_open_id") or "").strip(),
-                        bot_name=str(app.get("bot_name") or "").strip(),
-                        enable_memory=bool(app.get("enable_memory", False)),
-                        message_merge_window_ms=int(app.get("message_merge_window_ms", 15000)),
-                        api_base=str(app.get("api_base") or "").strip() or _FEISHU_DEFAULT_API_BASE,
-                    )
-                    # 数字分身 adapter（共享 "feishu" key）
-                    feishu_adapter = None
-                    if feishu_config.group_digital_avatar:
-                        from agent_gateway.channel_manager.im_platforms.feishu.feishu_im_adapter import (
-                            FeishuIMPlatformAdapter,
-                        )
-                        feishu_adapter = FeishuIMPlatformAdapter(
-                            my_open_id=feishu_config.my_user_id,
-                            bot_name=feishu_config.bot_name,
-                        )
-                        self._im_inbound.register_adapter(channel_id, feishu_adapter)
-                        self._im_outbound.register_adapter(channel_id, feishu_adapter)
-
-                    channel = FeishuChannel(feishu_config, _DummyBus(), im_platform_adapter=feishu_adapter)
-                    self._channel_manager.register_channel(channel)
-                    task = asyncio.create_task(channel.start(), name=f"feishu-{app_id}")
-                    channel.start_task = task  # 挂到 channel 对象上，不另存 dict
-                    logger.info("[App] FeishuChannel(app=%s) registered from channels.feishu.apps", app_id)
+            section = conf.get("feishu") if isinstance(conf, dict) else None
+            await self._reconcile("feishu", section, force="feishu" in restart_pending)
 
         if "feishu_enterprise" in changed_channels:
-            for bot_key, task in list(self._feishu_enterprise_tasks.items()):
-                await self._stop_channel(
-                    self._feishu_enterprise_channels.get(bot_key),
-                    task,
-                    f"feishu_enterprise[{bot_key}]",
-                )
-            for _old_ch in self._feishu_enterprise_channels.values():
-                _old_ch_id = getattr(_old_ch, "_channel_id", "") or getattr(_old_ch, "name", "")
-                if _old_ch_id:
-                    self._im_inbound.unregister_adapter(_old_ch_id)
-                    self._im_outbound.unregister_adapter(_old_ch_id)
-            self._feishu_enterprise_channels = {}
-            self._feishu_enterprise_tasks = {}
-
-            enterprise_conf = conf.get("feishu_enterprise") if isinstance(conf, dict) else None
-            if not isinstance(enterprise_conf, dict):
-                logger.info(
-                    "[App] channels.feishu_enterprise missing or invalid; "
-                    "FeishuEnterpriseChannel disabled"
-                )
-            else:
-                for bot_key, bot_conf_raw in enterprise_conf.items():
-                    if not isinstance(bot_key, str) or not bot_key.strip():
-                        continue
-                    bot_conf = bot_conf_raw if isinstance(bot_conf_raw, dict) else None
-                    if bot_conf is None:
-                        logger.info("[App] channels.feishu_enterprise.%s invalid config, skipping", bot_key)
-                        continue
-                    enabled, reason = self._is_channel_enabled(bot_conf, ["app_id", "app_secret"])
-                    if not enabled:
-                        logger.info(
-                            "[App] channels.feishu_enterprise.%s.%s, FeishuEnterpriseChannel disabled",
-                            bot_key,
-                            reason,
-                        )
-                        continue
-
-                    module = await _prepare_channel_module(
-                        "agent_gateway.channel_manager.im_platforms.feishu.feishu_connect"
-                    )
-                    FeishuChannel, FeishuConfig = module.FeishuChannel, module.FeishuConfig
-                    bot_key = bot_key.strip()
-                    app_id = str(bot_conf.get("app_id") or "").strip()
-                    persistent_agent_id = str(bot_conf.get("persistent_agent_id") or "").strip()
-                    channel_id = f"feishu_enterprise:{app_id}"
-                    feishu_config = FeishuConfig(
-                        enabled=True,
-                        app_id=app_id,
-                        app_secret=str(bot_conf.get("app_secret") or "").strip(),
-                        agent_id=persistent_agent_id,
-                        bot_open_id=str(bot_conf.get("bot_open_id") or "").strip() if persistent_agent_id else "",
-                        encrypt_key=str(bot_conf.get("encrypt_key") or "").strip(),
-                        verification_token=str(bot_conf.get("verification_token") or "").strip(),
-                        allow_from=bot_conf.get("allow_from") or [],
-                        enable_streaming=bool(bot_conf.get("enable_streaming", True)),
-                        chat_id=str(bot_conf.get("chat_id") or "").strip(),
-                        channel_id=channel_id,
-                        bot_key=bot_key,
-                        last_chat_id=str(bot_conf.get("last_chat_id") or "").strip(),
-                        last_open_id=str(bot_conf.get("last_open_id") or "").strip(),
-                        my_user_id=str(bot_conf.get("my_user_id") or "").strip(),
-                        bot_name=str(bot_conf.get("bot_name") or "").strip(),
-                        group_digital_avatar=bool(bot_conf.get("group_digital_avatar", False)),
-                        enable_memory=bool(bot_conf.get("enable_memory", False)),
-                        api_base=str(bot_conf.get("api_base") or "").strip() or _FEISHU_DEFAULT_API_BASE,
-                    )
-                    feishu_adapter = None
-                    if feishu_config.group_digital_avatar:
-                        from agent_gateway.channel_manager.im_platforms.feishu.feishu_im_adapter import (
-                            FeishuIMPlatformAdapter,
-                        )
-                        feishu_adapter = FeishuIMPlatformAdapter(
-                            my_open_id=feishu_config.my_user_id,
-                            bot_name=feishu_config.bot_name,
-                        )
-                        self._im_inbound.register_adapter(channel_id, feishu_adapter)
-                        self._im_outbound.register_adapter(channel_id, feishu_adapter)
-                    channel = FeishuChannel(feishu_config, _DummyBus(), im_platform_adapter=feishu_adapter)
-                    self._channel_manager.register_channel(channel)
-                    task = asyncio.create_task(channel.start(), name=f"feishu-enterprise-{bot_key}")
-                    self._feishu_enterprise_channels[bot_key] = channel
-                    self._feishu_enterprise_tasks[bot_key] = task
-                    logger.info(
-                        "[App] registered FeishuChannel(%s) from config.yaml.channels.feishu_enterprise.%s",
-                        bot_key,
-                        channel_id,
-                    )
+            await self._reconcile(
+                "feishu_enterprise", conf.get("feishu_enterprise") if isinstance(conf, dict) else None,
+                force="feishu_enterprise" in restart_pending,
+            )
 
         if "xiaoyi" in changed_channels:
-            xiaoyi_conf = conf.get("xiaoyi") if isinstance(conf, dict) else {}
-
-            # ---- 停止旧 apps 实例（从 channel_manager 查找） ----
-            # 先 pop 再停止，避免 _stop_channel 内部 unregister_channel(channel_id)
-            # 批量删除后后续 key 访问抛 KeyError
-            for ch in self._channel_manager.pop_channels_by_id("xiaoyi"):
-                await self._stop_channel(ch, getattr(ch, "start_task", None), f"xiaoyi_app[{ch.app_id}]")
-
-            # Retain the original placeholder state for single-mode cleanup.
-            self._xiaoyi_channel, self._xiaoyi_task = None, None
-
-            apps = xiaoyi_conf.get("apps") or []
-            if not apps:
-                logger.info("[App] channels.xiaoyi.apps empty, XiaoyiChannel disabled")
-            else:
-                for app in apps:
-                    if not app.get("enabled", True):
-                        continue
-                    enabled, reason = self._is_channel_enabled(app, ["ak", "sk", "agent_id"])
-                    if not enabled:
-                        logger.info("[App] channels.xiaoyi.apps[].%s, skipping", reason)
-                        continue
-
-                    module = await _prepare_channel_module(
-                        "agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect"
-                    )
-                    XiaoyiChannel, XiaoyiChannelConfig = module.XiaoyiChannel, module.XiaoyiChannelConfig
-                    api_id = str(app.get("api_id") or "").strip()
-                    is_default = app.get("is_default", False) or len(apps) == 1
-                    if not api_id and not is_default:
-                        logger.warning(
-                            "[App] channels.xiaoyi.apps[].api_id required for non-default, skipping"
-                        )
-                        continue
-
-                    channel_id = "xiaoyi"
-                    config = XiaoyiChannelConfig(
-                        enabled=True,
-                        channel_id=channel_id,
-                        mode=str(app.get("mode") or "xiaoyi_channel").strip(),
-                        ak=str(app.get("ak") or "").strip(),
-                        sk=str(app.get("sk") or "").strip(),
-                        agent_id=str(app.get("agent_id") or "").strip(),
-                        api_id=api_id,
-                        enable_streaming=bool(app.get("enable_streaming", True)),
-                        # 以下字段 _normalize_xiaoyi_conf 会自动填充缺省值，
-                        # 此处显式读取以兼容直接使用 apps 格式的场景
-                        ws_url1=str(app.get("ws_url1") or "").strip(),
-                        ws_url2=str(app.get("ws_url2") or "").strip(),
-                        uid=str(app.get("uid") or "").strip(),
-                        api_key=str(app.get("api_key") or "").strip(),
-                        push_id=str(app.get("push_id") or "").strip(),
-                        push_url=str(app.get("push_url") or "").strip() or _XIAOYI_DEFAULT_PUSH_URL,
-                        file_upload_url=str(app.get("file_upload_url") or "").strip(),
-                    )
-                    channel = XiaoyiChannel(config, _DummyBus())
-                    self._channel_manager.register_channel(channel)
-                    task = asyncio.create_task(channel.start(), name=f"xiaoyi-{api_id or 'default'}")
-                    channel.start_task = task  # 挂到 channel 对象上，不另存 dict
-                    logger.info("[App] XiaoyiChannel(api_id=%s) from channels.xiaoyi.apps", api_id or "default")
+            await self._reconcile(
+                "xiaoyi", conf.get("xiaoyi") if isinstance(conf, dict) else None,
+                force="xiaoyi" in restart_pending,
+            )
 
         if "welink" in changed_channels:
             from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import WelinkRuntime
@@ -541,6 +976,7 @@ class OptionalChannels:
                 self._channel_manager._welink_runtime = runtime
             try:
                 await runtime.apply(conf.get("welink") or {})
+                self._sync_engine_runtimes("welink", getattr(runtime, "channels", {}).values(), conf.get("welink") or {})
             except Exception:
                 self._channel_manager.mark_channel_restart_pending("welink")
                 raise
@@ -549,312 +985,18 @@ class OptionalChannels:
             # Restarts are serialized and always read the latest DingTalk settings.
             for app_id in await self._dingtalk_channels.restart():
                 logger.info("[App] DingTalkChannel registered: app_id=%s", app_id)
+            self._sync_engine_runtimes("dingtalk", self._channel_manager.get_channels_by_id("dingtalk"), conf.get("dingtalk"))
 
-        if "telegram" in changed_channels:
-            telegram_conf = conf.get("telegram") if isinstance(conf, dict) else None
-            await self._stop_channel(self._telegram_channel, self._telegram_task, "telegram")
-            self._telegram_channel, self._telegram_task = None, None
-
-            if isinstance(telegram_conf, dict):
-                enabled, reason = self._is_channel_enabled(telegram_conf, ["bot_token"])
-                if not enabled:
-                    logger.info("[App] channels.telegram.%s, TelegramChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.telegram.telegram_connect import (
-                        TelegramChannel,
-                        TelegramChannelConfig,
-                    )
-                    telegram_config = TelegramChannelConfig(
-                        enabled=True,
-                        bot_token=str(telegram_conf.get("bot_token") or "").strip(),
-                        allow_from=telegram_conf.get("allow_from") or [],
-                        parse_mode=str(telegram_conf.get("parse_mode") or "Markdown").strip(),
-                        group_chat_mode=str(telegram_conf.get("group_chat_mode") or "mention").strip(),
-                    )
-                    self._telegram_channel = TelegramChannel(telegram_config, _DummyBus())
-                    self._channel_manager.register_channel(self._telegram_channel)
-                    self._telegram_task = asyncio.create_task(self._telegram_channel.start(), name="telegram")
-                    logger.info("[App] TelegramChannel registered from config.yaml.channels.telegram")
-            else:
-                logger.info("[App] channels.telegram missing or invalid, TelegramChannel disabled")
-
-        if "discord" in changed_channels:
-            discord_conf = conf.get("discord") if isinstance(conf, dict) else None
-            await self._stop_channel(self._discord_channel, self._discord_task, "discord")
-            self._discord_channel, self._discord_task = None, None
-
-            if isinstance(discord_conf, dict):
-                enabled, reason = self._is_channel_enabled(discord_conf, ["bot_token"])
-                if not enabled:
-                    logger.info("[App] channels.discord.%s, DiscordChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.discord.discord_connect import (
-                        DiscordChannel,
-                        DiscordChannelConfig,
-                    )
-                    discord_config = DiscordChannelConfig(
-                        enabled=True,
-                        bot_token=str(discord_conf.get("bot_token") or "").strip(),
-                        application_id=str(discord_conf.get("application_id") or "").strip(),
-                        guild_id=str(discord_conf.get("guild_id") or "").strip(),
-                        channel_id=str(discord_conf.get("channel_id") or "").strip(),
-                        allow_from=discord_conf.get("allow_from") or [],
-                        block_dm=(str(discord_conf.get("block_dm")).lower() in ["true", "1"]) or False,
-                    )
-                    self._discord_channel = DiscordChannel(discord_config, _DummyBus())
-                    self._channel_manager.register_channel(self._discord_channel)
-                    self._discord_task = asyncio.create_task(self._discord_channel.start(), name="discord")
-                    logger.info("[App] DiscordChannel registered from config.yaml.channels.discord")
-            else:
-                logger.info("[App] channels.discord missing or invalid, DiscordChannel disabled")
-
-        if "slack" in changed_channels:
-            slack_conf = conf.get("slack") if isinstance(conf, dict) else None
-            await self._stop_channel(self._slack_channel, self._slack_task, "slack")
-            self._slack_channel, self._slack_task = None, None
-
-            if isinstance(slack_conf, dict):
-                enabled, reason = self._is_channel_enabled(slack_conf, ["bot_token", "app_token"])
-                if not enabled:
-                    logger.info("[App] channels.slack.%s, SlackChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.slack.slack_connect import (
-                        SlackChannel,
-                        SlackChannelConfig,
-                    )
-                    reply_in_thread_raw = slack_conf.get("reply_in_thread", True)
-                    reply_in_thread = (
-                        str(reply_in_thread_raw).strip().lower() in ("true", "1", "yes", "on")
-                        if isinstance(reply_in_thread_raw, str)
-                        else bool(reply_in_thread_raw)
-                    )
-                    slack_config = SlackChannelConfig(
-                        enabled=True,
-                        bot_token=str(slack_conf.get("bot_token") or "").strip(),
-                        app_token=str(slack_conf.get("app_token") or "").strip(),
-                        allow_from=slack_conf.get("allow_from") or [],
-                        allowed_channel_ids=slack_conf.get("allowed_channel_ids") or [],
-                        default_channel_id=str(slack_conf.get("default_channel_id") or "").strip(),
-                        reply_in_thread=reply_in_thread,
-                    )
-                    self._slack_channel = SlackChannel(slack_config, _DummyBus())
-                    self._channel_manager.register_channel(self._slack_channel)
-                    self._slack_task = asyncio.create_task(self._slack_channel.start(), name="slack")
-                    logger.info("[App] SlackChannel registered from config.yaml.channels.slack")
-            else:
-                logger.info("[App] channels.slack missing or invalid, SlackChannel disabled")
-
-        if "whatsapp" in changed_channels:
-            whatsapp_conf = conf.get("whatsapp") if isinstance(conf, dict) else None
-            await self._stop_channel(self._whatsapp_channel, self._whatsapp_task, "whatsapp")
-            self._whatsapp_channel, self._whatsapp_task = None, None
-
-            if isinstance(whatsapp_conf, dict):
-                bridge_ws_url = str(whatsapp_conf.get("bridge_ws_url") or "ws://127.0.0.1:19600/ws").strip()
-                default_jid = str(whatsapp_conf.get("default_jid") or "").strip()
-                allow_from = whatsapp_conf.get("allow_from") or []
-                enable_streaming = bool(whatsapp_conf.get("enable_streaming", True))
-                auto_start_bridge = bool(whatsapp_conf.get("auto_start_bridge", False))
-                bridge_command = str(
-                    whatsapp_conf.get("bridge_command") or "node scripts/whatsapp-bridge.js"
-                ).strip()
-                bridge_workdir = str(whatsapp_conf.get("bridge_workdir") or "").strip()
-                bridge_env_raw = whatsapp_conf.get("bridge_env") or {}
-                bridge_env = bridge_env_raw if isinstance(bridge_env_raw, dict) else {}
-
-                enabled_raw = whatsapp_conf.get("enabled", None)
-                if enabled_raw is None:
-                    enabled = bool(bridge_ws_url)
-                else:
-                    enabled = bool(enabled_raw)
-
-                if not enabled:
-                    logger.info("[App] channels.whatsapp.enabled = false, WhatsAppChannel disabled")
-                elif not bridge_ws_url:
-                    logger.info("[App] channels.whatsapp missing bridge_ws_url, WhatsAppChannel disabled")
-                else:
-                    from agent_gateway.channel_manager.im_platforms.whatsapp.whatsapp_connect import (
-                        WhatsAppChannel,
-                        WhatsAppChannelConfig,
-                    )
-                    whatsapp_config = WhatsAppChannelConfig(
-                        enabled=True,
-                        enable_streaming=enable_streaming,
-                        bridge_ws_url=bridge_ws_url,
-                        allow_from=allow_from,
-                        default_jid=default_jid,
-                        auto_start_bridge=auto_start_bridge,
-                        bridge_command=bridge_command,
-                        bridge_workdir=bridge_workdir,
-                        bridge_env={str(k): str(v) for k, v in bridge_env.items()},
-                    )
-                    self._whatsapp_channel = WhatsAppChannel(whatsapp_config, _DummyBus())
-                    self._channel_manager.register_channel(self._whatsapp_channel)
-                    self._whatsapp_task = asyncio.create_task(self._whatsapp_channel.start(), name="whatsapp")
-                    logger.info("[App] WhatsAppChannel registered from config.yaml.channels.whatsapp")
-            else:
-                logger.info("[App] channels.whatsapp missing or invalid, WhatsAppChannel disabled")
-
-        if "wecom" in changed_channels:
-            wecom_conf = conf.get("wecom") if isinstance(conf, dict) else None
-            await self._stop_channel(self._wecom_channel, self._wecom_task, "wecom")
-            self._wecom_channel, self._wecom_task = None, None
-
-            if isinstance(wecom_conf, dict):
-                enabled, reason = self._is_channel_enabled(wecom_conf, ["bot_id", "secret"])
-                if not enabled:
-                    logger.info("[App] channels.wecom.%s, WecomChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.wecom.wecom_connect import (
-                        WecomChannel,
-                        WecomConfig,
-                    )
-                    wecom_config = WecomConfig(
-                        enabled=True,
-                        bot_id=str(wecom_conf.get("bot_id") or "").strip(),
-                        secret=str(wecom_conf.get("secret") or "").strip(),
-                        ws_url=str(wecom_conf.get("ws_url") or "wss://openws.work.weixin.qq.com").strip(),
-                        allow_from=wecom_conf.get("allow_from") or [],
-                        enable_streaming=bool(wecom_conf.get("enable_streaming", True)),
-                        send_thinking_message=bool(wecom_conf.get("send_thinking_message", True)),
-                        group_digital_avatar=bool(wecom_conf.get("group_digital_avatar", False)),
-                        my_user_id=str(wecom_conf.get("my_user_id") or "").strip(),
-                        bot_name=str(wecom_conf.get("bot_name") or "").strip(),
-                        enable_memory=bool(wecom_conf.get("enable_memory", False)),
-                    )
-                    # 数字分身：创建 adapter 并注册到 pipeline
-                    wecom_adapter = None
-                    if wecom_config.group_digital_avatar:
-                        from agent_gateway.channel_manager.im_platforms.wecom.wecom_im_adapter import (
-                            WecomIMPlatformAdapter,
-                        )
-                        wecom_adapter = WecomIMPlatformAdapter(
-                            my_user_id=wecom_config.my_user_id,
-                            bot_name=wecom_config.bot_name,
-                        )
-                        self._im_inbound.register_adapter("wecom", wecom_adapter)
-                        self._im_outbound.register_adapter("wecom", wecom_adapter)
-                    self._wecom_channel = WecomChannel(wecom_config, _DummyBus(), im_platform_adapter=wecom_adapter)
-                    self._channel_manager.register_channel(self._wecom_channel)
-                    self._wecom_task = asyncio.create_task(self._wecom_channel.start(), name="wecom")
-                    logger.info("[App] WecomChannel registered from config.yaml.channels.wecom")
-            else:
-                logger.info("[App] channels.wecom missing or invalid, WecomChannel disabled")
-
-        if "wechat" in changed_channels:
-            wechat_conf = conf.get("wechat") if isinstance(conf, dict) else None
-            await self._stop_channel(self._wechat_channel, self._wechat_task, "wechat")
-            self._wechat_channel, self._wechat_task = None, None
-
-            if isinstance(wechat_conf, dict):
-                enabled, reason = self._is_channel_enabled(wechat_conf, [])
-                if not enabled:
-                    logger.info("[App] channels.wechat.%s, WechatChannel disabled", reason)
-                else:
-                    from agent_gateway.channel_manager.im_platforms.wechat.wechat_connect import (
-                        WechatChannel,
-                        WechatConfig,
-                    )
-                    wechat_config = WechatConfig(
-                        enabled=True,
-                        base_url=str(wechat_conf.get("base_url") or "https://ilinkai.weixin.qq.com").strip(),
-                        bot_token=str(wechat_conf.get("bot_token") or "").strip(),
-                        ilink_bot_id=str(wechat_conf.get("ilink_bot_id") or "").strip(),
-                        ilink_user_id=str(wechat_conf.get("ilink_user_id") or "").strip(),
-                        allow_from=wechat_conf.get("allow_from") or [],
-                        auto_login=bool(wechat_conf.get("auto_login", True)),
-                        qrcode_poll_interval_sec=float(wechat_conf.get("qrcode_poll_interval_sec", 2.0)),
-                        long_poll_timeout_sec=int(wechat_conf.get("long_poll_timeout_sec", 45)),
-                        backoff_base_sec=float(wechat_conf.get("backoff_base_sec", 1.0)),
-                        backoff_max_sec=float(wechat_conf.get("backoff_max_sec", 30.0)),
-                        credential_file=str(
-                            wechat_conf.get("credential_file") or "~/.wx-ai-bridge/credentials.json"
-                        ).strip(),
-                        enable_streaming=bool(wechat_conf.get("enable_streaming", True)),
-                    )
-                    self._wechat_channel = WechatChannel(wechat_config, _DummyBus())
-                    self._channel_manager.register_channel(self._wechat_channel)
-                    self._wechat_task = asyncio.create_task(self._wechat_channel.start(), name="wechat")
-                    logger.info("[App] WechatChannel registered from config.yaml.channels.wechat")
-            else:
-                logger.info("[App] channels.wechat missing or invalid, WechatChannel disabled")
+        for family in ("telegram", "discord", "slack", "whatsapp", "wecom", "wechat"):
+            if family in changed_channels:
+                await self._reconcile(
+                    family, conf.get(family) if isinstance(conf, dict) else None,
+                    force=family in restart_pending,
+                )
 
         if "ssh" in changed_channels:
-            ssh_conf = conf.get("ssh") if isinstance(conf, dict) else None
-            await self._stop_channel(self._ssh_channel, self._ssh_task, "ssh")
-            self._ssh_channel, self._ssh_task = None, None
-            # Clear issuer whenever SSH channel is torn down / reconfigured.
-            self._set_agentos_ssh_key_issuer(None)
-
-            if isinstance(ssh_conf, dict):
-                # 南向经 agent client（如 agentos_router -> yuanrong）动态解析。
-                enabled, reason = self._is_channel_enabled(ssh_conf, ["listen_port"])
-                full_cfg = get_config()
-                gateway_cfg = full_cfg.get("gateway") if isinstance(full_cfg, dict) else {}
-                agent_client_cfg = (
-                    gateway_cfg.get("agent_client") if isinstance(gateway_cfg, dict) else {}
-                )
-                client_type = (
-                    str(agent_client_cfg.get("type") or "websocket").strip().lower()
-                    if isinstance(agent_client_cfg, dict)
-                    else "websocket"
-                )
-                if not enabled:
-                    logger.info("[App] channels.ssh.%s, SshChannel disabled", reason)
-                elif client_type not in {"agentos_router", "adx_router"}:
-                    logger.warning(
-                        "[App] channels.ssh.enabled=true but gateway.agent_client.type=%s "
-                        "(require agentos_router or adx_router); SshChannel will not start",
-                        client_type,
-                    )
-                else:
-                    # SSH is optional and disabled for the normal Desktop path;
-                    # keep its cryptography/runtime imports out of Gateway cold start.
-                    from agent_gateway.channel_manager.protocol.ssh.ssh_connect import (
-                        SshChannel,
-                        SshChannelConfig,
-                    )
-                    from agent_gateway.extensions.auth.ssh_key_registry import (
-                        KeyRegistry,
-                    )
-
-                    ssh_config = SshChannelConfig.from_dict({**ssh_conf, "enabled": True})
-                    self._ssh_channel = SshChannel(
-                        ssh_config,
-                        _DummyBus(),
-                        key_registry=KeyRegistry(),
-                    )
-                    self._channel_manager.register_channel(self._ssh_channel)
-                    self._ssh_task = asyncio.create_task(self._ssh_channel.start(), name="ssh")
-
-                    def _on_ssh_task_done(task: asyncio.Task) -> None:
-                        try:
-                            task.result()
-                        except asyncio.CancelledError:
-                            return
-                        except Exception as exc:  # noqa: BLE001
-                            logger.error(
-                                "[App] SSH channel failed to start: %s. "
-                                "If SSH is enabled, install optional dependency with "
-                                "`uv sync --extra ssh` or `pip install \"agent-gateway[ssh]\"`.",
-                                exc,
-                            )
-
-                    self._ssh_task.add_done_callback(_on_ssh_task_done)
-                    if ssh_config.auth.enabled:
-                        self._set_agentos_ssh_key_issuer(
-                            self._ssh_channel.key_issuer,
-                            ephemeral_key_ttl_sec=ssh_config.auth.ephemeral_key_ttl_sec,
-                        )
-                    logger.info(
-                        "[App] SshChannel registered from config.yaml.channels.ssh "
-                        "(listen %s:%s -> MessageHandler; southbound via agent client; auth=%s)",
-                        ssh_config.listen_host,
-                        ssh_config.listen_port,
-                        ssh_config.auth.enabled,
-                    )
-            else:
-                logger.info("[App] channels.ssh missing or invalid, SshChannel disabled")
+            section = conf.get("ssh") if isinstance(conf, dict) else None
+            await self._reconcile("ssh", section, force="ssh" in restart_pending)
 
         if "web_proxy" in changed_channels:
             web_proxy_conf = conf.get("web_proxy") if isinstance(conf, dict) else None
@@ -1155,18 +1297,9 @@ class OptionalChannels:
         """Stop optional channels after Web, retaining the original order."""
         if self._channels_stopped:
             return
-        if self._feishu_channel is not None and self._feishu_task is not None:
-            await self._await_channel_task_stopped(self._feishu_task, "feishu")
-            await self._feishu_channel.stop()
-        for bot_key, task in list(self._feishu_enterprise_tasks.items()):
-            await self._await_channel_task_stopped(task, f"feishu_enterprise[{bot_key}]")
-            channel = self._feishu_enterprise_channels.get(bot_key)
-            if channel is not None:
-                await channel.stop()
-        if self._xiaoyi_channel is not None and self._xiaoyi_task is not None:
-            await self._await_channel_task_stopped(self._xiaoyi_task, "xiaoyi")
-            await self._xiaoyi_channel.stop()
-        # ---- 从 channel_manager 清理所有动态注册的 channel 实例 ----
+        for family in ("feishu", "feishu_enterprise", "xiaoyi"):
+            await self._stop_family_runtimes(family)
+        # welink 专属引擎与 dingtalk 动态实例仍从 channel_manager 清理。
         runtime = getattr(self._channel_manager, "_welink_runtime", None)
         if runtime is not None:
             await runtime.stop()
@@ -1176,29 +1309,12 @@ class OptionalChannels:
                 if task is not None:
                     await self._await_channel_task_stopped(task, _cid)
                 await ch.stop()
-        # -----------------------------------
-        if self._telegram_channel is not None and self._telegram_task is not None:
-            await self._await_channel_task_stopped(self._telegram_task, "telegram")
-            await self._telegram_channel.stop()
-        if self._discord_channel is not None and self._discord_task is not None:
-            await self._await_channel_task_stopped(self._discord_task, "discord")
-            await self._discord_channel.stop()
-        if self._slack_channel is not None and self._slack_task is not None:
-            await self._await_channel_task_stopped(self._slack_task, "slack")
-            await self._slack_channel.stop()
-        if self._whatsapp_channel is not None and self._whatsapp_task is not None:
-            await self._await_channel_task_stopped(self._whatsapp_task, "whatsapp")
-            await self._whatsapp_channel.stop()
-        if self._wecom_channel is not None and self._wecom_task is not None:
-            await self._await_channel_task_stopped(self._wecom_task, "wecom")
-            await self._wecom_channel.stop()
-        if self._wechat_channel is not None and self._wechat_task is not None:
-            await self._await_channel_task_stopped(self._wechat_task, "wechat")
-            await self._wechat_channel.stop()
-        if self._ssh_channel is not None and self._ssh_task is not None:
-            await self._await_channel_task_stopped(self._ssh_task, "ssh")
-            await self._ssh_channel.stop()
-            self._set_agentos_ssh_key_issuer(None)
+        # 专属引擎已自行停止实例，这里只移除对应运行记录。
+        for family in ("dingtalk", "welink"):
+            await self._stop_family_runtimes(family, stop_channels=False)
+        for family in ("telegram", "discord", "slack", "whatsapp", "wecom", "wechat"):
+            await self._stop_family_runtimes(family)
+        await self._stop_family_runtimes("ssh")
 
         waiters = tuple(self._background_stop_tasks)
         if waiters:

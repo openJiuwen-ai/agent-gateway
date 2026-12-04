@@ -135,6 +135,11 @@ def _ws_cookie(ws: Any, name: str) -> str:
     return ""
 
 
+def _ws_cluster_id(ws: Any) -> str:
+    """Prefer ``cluster_id`` Cookie; fall back to legacy ``jiuwenclaw_id``."""
+    return _ws_cookie(ws, "cluster_id") or _ws_cookie(ws, "jiuwenclaw_id")
+
+
 # Manager 登录态会把 JWT 同步进这个 cookie，浏览器 new WebSocket 又无法设置
 # Authorization 头，所以 WS 握手只能靠它携带凭据。
 _WS_ACCESS_TOKEN_COOKIE = "openjiuwen_access_token"
@@ -340,6 +345,9 @@ class WebChannel(BaseWsChannel):
         # 未跟踪的 session 默认返回 False(不忙碌)。
         self._session_busy: dict[str, bool] = {}
         self._session_event_listeners: list[Callable[[str, str, dict], Any]] = []
+        # archive/delete 完成时触发的会话关闭清理, 由 MessageHandler 的
+        # completion wait 表持有者注册。
+        self._session_close_hook: Callable[[str], Any] | None = None
         self._queued_moa_notices: WeakKeyDictionary[asyncio.Queue, int] = WeakKeyDictionary()
         self._expert_processing_requests: dict[str, set[tuple[str, str]]] = {}
         # session_id -> 重新绑定的 ws_id: 刷新后经新连接完成 A4P 授权
@@ -2183,7 +2191,15 @@ class WebChannel(BaseWsChannel):
         stopped Session as still processing.
         """
         if session_id:
-            self._session_busy.pop(str(session_id), None)
+            sid = str(session_id)
+            self._session_busy.pop(sid, None)
+            hook = getattr(self, "_session_close_hook", None)
+            if callable(hook):
+                hook(sid)
+
+    def set_session_close_hook(self, hook: Callable[[str], Any]) -> None:
+        """Register cleanup that runs once a Session is archived or deleted."""
+        self._session_close_hook = hook
 
     def get_metadata(self) -> ChannelMetadata:
         """获取 Channel 元数据."""
@@ -2613,7 +2629,7 @@ class WebChannel(BaseWsChannel):
                 params=params,
                 request_id=req_id,
                 authorization=_ws_authorization(ws),
-                jiuwenclaw_id=_ws_cookie(ws, "jiuwenclaw_id") or None,
+                cluster_id=_ws_cluster_id(ws) or None,
                 agent_template_id=(
                     getattr(ws, "_web_agent_identity", None) or {}
                 ).get("agent_template_id"),
@@ -2812,7 +2828,7 @@ class WebChannel(BaseWsChannel):
             session_id=session_id,
             user_message=user_message,
             authorization=_ws_authorization(ws),
-            jiuwenclaw_id=_ws_cookie(ws, "jiuwenclaw_id") or None,
+            cluster_id=_ws_cluster_id(ws) or None,
         )
 
     @staticmethod

@@ -47,6 +47,7 @@ INSTANCE_PURGE_TABLES: tuple[str, ...] = (
     "logging_config",
     "task_memory_config",
     "audit_log_config",
+    "cluster_identity",
     "cron_policy",
     "user_preference",
     "memory_config",
@@ -79,7 +80,16 @@ async def _purge_cron_job_table() -> int:
 async def _purge_enterprise_table(table: str) -> int:
     if table == "a2a_outbound_template":
         return await _purge_a2a_outbound_templates()
+    if table == "cluster_identity":
+        return await _purge_cluster_identity()
     return await _purge_enterprise_repository(require_enterprise_repository(table))
+
+
+async def _purge_cluster_identity() -> int:
+    """删掉唯一一行，并清掉本进程缓存。与 ClusterIdentityService.delete 同一契约。"""
+    from ..application_config.cluster_identity import ClusterIdentityService
+
+    return 1 if await ClusterIdentityService().delete() else 0
 
 
 async def _purge_a2a_outbound_templates() -> int:
@@ -124,7 +134,7 @@ async def purge_gateway_instance_data() -> dict[str, int]:
 
     前提：每网关独立数据库，无跨实例行级隔离。此操作不可逆，将删除本库内
     模板 / 资源 / 应用配置 / channel / cron / Manager 公钥等实例数据，
-    而非按 ``jiuwenclaw_id`` 过滤单实例。若未来改为多实例共享同一库，
+    而非按 ``cluster_id`` 过滤单实例。若未来改为多实例共享同一库，
     需重新引入按实例范围清理，否则会误删其它实例数据。
     """
     deleted_counts: dict[str, int] = {}

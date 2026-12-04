@@ -11,6 +11,7 @@ import pytest
 from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpChannel, AcpChannelConfig
+from tests._support.contract_snapshot import assert_contract_baseline
 
 
 class DummyBus:
@@ -216,6 +217,7 @@ async def test_jsonrpc_initialize_and_session_new(monkeypatch):
     assert capabilities.get("mcpCapabilities") == {"http": False, "sse": False}
     assert "fs" not in capabilities
     assert "terminal" not in capabilities
+    assert_contract_baseline("acp_initialize", responses)
 
     new_result = responses[1].get("result")
     assert isinstance(new_result, dict)
@@ -275,6 +277,7 @@ async def test_jsonrpc_session_load_is_rejected_when_capability_is_disabled(monk
             },
         }
     ]
+    assert_contract_baseline("acp_capability_error", fake_stdout.buffer.json_lines())
 
 
 @pytest.mark.asyncio

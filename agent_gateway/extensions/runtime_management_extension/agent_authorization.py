@@ -21,9 +21,9 @@ CHAT_METHODS = frozenset({
 })
 
 # 只读入口：不产生新执行、不修改会话内容。
-# 资源过期后仍放行——用户对自己历史对话的读取权不随 bot 授权到期而消失。
-# 注意：rename/fork/delete/switch/archive 等会改会话状态的**不在此列**，
-# 它们按写操作对待（过期后拒绝）。
+# 资源过期、被删或禁用后仍放行——用户对自己历史对话的读取权不随 bot
+# 授权消失而消失；会话归属仍由下游 AgentServer 校验。
+# 注意：rename/fork/switch 等会改会话状态、且依赖活 Agent 的**不在此列**。
 READ_ONLY_METHODS = frozenset({
     "history.get",
     "history.list_turns",
@@ -34,8 +34,14 @@ READ_ONLY_METHODS = frozenset({
     "team.snapshot",
 })
 
+# 会话打扫：Agent 资源没了或过期后仍允许删除自己的旧会话，避免孤儿会话。
+# 不包含 archive/fork/rename——那些仍要求资源可用。
+SESSION_CLEANUP_METHODS = frozenset({
+    "session.delete",
+})
+
 # 需要经过资源准入的方法全集。
-_ADMITTED_METHODS = CHAT_METHODS | READ_ONLY_METHODS
+_ADMITTED_METHODS = CHAT_METHODS | READ_ONLY_METHODS | SESSION_CLEANUP_METHODS
 # 同一业务族的新方法默认按写操作准入，避免新增写入口绕过过期检查。
 _RESOURCE_METHOD_PREFIXES = ("session.", "chat.", "history.", "command.", "team.")
 
@@ -63,6 +69,18 @@ def _enterprise_checkers():
             "Agent admission dependencies are unavailable", code="SERVICE_UNAVAILABLE",
         ) from exc
     return get_enterprise_record_repository, matches
+
+
+def _method_allowed_without_live_agent(method: str) -> bool:
+    """资源缺失/禁用/过期时仍可走的入口：只读查看 + 删会话打扫。"""
+    return method in READ_ONLY_METHODS or method in SESSION_CLEANUP_METHODS
+
+
+def _identity_in_scope(matches, row: dict, identity: dict) -> bool:
+    try:
+        return bool(matches(row.get("match_expr"), identity))
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 async def authorize_agent(envelope: E2AEnvelope) -> tuple[str, str, str] | None:
@@ -103,9 +121,14 @@ async def authorize_agent(envelope: E2AEnvelope) -> tuple[str, str, str] | None:
     # PostgreSQL 读回 bool，MySQL 布尔编解码器读回 1/0。
     enabled = row.get("enabled") if row is not None else None
     if enabled not in (1, True, "1"):
-        # 不存在或被主动禁用：只读也不放行。禁用是管理员的显式动作，
-        # 与「授权到期」语义不同，不应继续暴露会话内容。
-        raise FatalRouteError("Agent access denied", code="FORBIDDEN")
+        # 不存在或被主动禁用：不能再聊/改会话，但允许只读与删会话打扫。
+        # 资源行还在时仍校验 match_expr，防止跨用户用别人的 bot_id 偷看或乱删。
+        # 资源已删（无行）时无法做 match，放行后由 AgentServer 校验会话归属。
+        if not _method_allowed_without_live_agent(method):
+            raise FatalRouteError("Agent access denied", code="FORBIDDEN")
+        if row is not None and not _identity_in_scope(matches, row, identity):
+            raise FatalRouteError("Agent access denied", code="FORBIDDEN")
+        return group_id, bot_id, user_id
 
     expired = False
     try:
@@ -119,13 +142,9 @@ async def authorize_agent(envelope: E2AEnvelope) -> tuple[str, str, str] | None:
         # 过期时间读不出来时按「不可用」处理，不放行。
         raise FatalRouteError("Agent access denied", code="FORBIDDEN") from None
 
-    try:
-        in_scope = matches(row.get("match_expr"), identity)
-    except (ValueError, TypeError, AttributeError):
-        in_scope = False
-    if not in_scope:
+    if not _identity_in_scope(matches, row, identity):
         raise FatalRouteError("Agent access denied", code="FORBIDDEN")
 
-    if expired and method not in READ_ONLY_METHODS:
+    if expired and not _method_allowed_without_live_agent(method):
         raise FatalRouteError("Agent access denied", code="FORBIDDEN")
     return group_id, bot_id, user_id

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from e2a.message import ReqMethod
+from openjiuwen.core.events import PackageInstallOutcome
 
 from agent_gateway.extensions_v2.management.install_state import (
     ExtensionInstallRecord,
@@ -840,6 +841,93 @@ def _unique_rows(
     return list(merged.values())
 
 
+async def _sync_after_rejection(ok: bool, payload: dict[str, Any]) -> None:
+    if not ok:
+        await _sync_after_management(ok, payload)
+
+
+def _standalone_enable_reply(
+    params: Mapping[str, Any],
+) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None:
+    """Pin the same standalone copy the AgentServer selects before it changes the claim."""
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    package_id = params.get("package_id")
+    if runtime is None or not runtime.config.enabled or not isinstance(package_id, str) or params.get("version"):
+        return None
+    store = ExtensionInstallState.for_install_dir(runtime.config.install_dir)
+    if store.get_bundle(package_id) is not None:
+        return None
+    target = store.get(package_id)
+    if target is None or target.domain != DOMAIN_GATEWAY:
+        return None
+    deadline = asyncio.get_running_loop().time() + float(runtime.config.dependency_timeout)
+
+    async def complete(payload: dict[str, Any]) -> dict[str, Any]:
+        # A standalone enable always has one report. Preserve upstream errors.
+        reports = payload.get("reports")
+        if isinstance(reports, list) and len(reports) == 1:
+            report = reports[0]
+            if isinstance(report, dict) and report.get("package_id") == package_id and report.get("status") == "SUCCESS":
+                error = await _standalone_enable_error(runtime, store, target, deadline)
+                if error is not None:
+                    return {**payload, "reports": [{**report, "status": "FAILED", "error": error}]}
+                return payload
+        await _sync_after_management(True, payload)
+        return payload
+
+    return complete
+
+
+async def _standalone_enable_error(
+    runtime: Any, store: ExtensionInstallState, target: ExtensionInstallRecord, deadline: float,
+) -> dict[str, str] | None:
+    """Wait for this copy's result; a timeout must not cancel shared runtime work."""
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    if get_gateway_runtime() is not runtime:
+        return {"code": "SERVICE_UNAVAILABLE", "message": "Gateway extension runtime stopped"}
+    sync = runtime.request_member_sync()
+    loop = asyncio.get_running_loop()
+    while True:
+        record = await asyncio.to_thread(store.get, target.package_id, target.version)
+        if sync.cancelled() or get_gateway_runtime() is not runtime:
+            return {"code": "SERVICE_UNAVAILABLE", "message": "Gateway extension runtime stopped"}
+        outcome = next((
+            item for item in (sync.result() if sync.done() else ())
+            if isinstance(item, PackageInstallOutcome) and not item.container_id
+            and (item.package_id, item.version) == (target.package_id, target.version)
+        ), None)
+        if record is not None and record.status == "failed":
+            cause = record.error or (outcome.error if outcome is not None else "")
+            return {"code": "EXTENSION_LOAD_FAILED", "message": cause or "package did not load"}
+        if record is None or not record.active or not record.enabled or record.status not in {"pending", "active"}:
+            return {"code": "EXTENSION_LOAD_FAILED", "message": "Package is no longer selected for enablement"}
+        if outcome is not None:
+            if outcome.status == "failed":
+                return {"code": "EXTENSION_LOAD_FAILED", "message": outcome.error or "package did not load"}
+            if outcome.status == "success" and outcome.active and outcome.enabled:
+                return None
+        if record.status == "active":
+            # The AgentServer can publish the claim before the Gateway has loaded it.
+            active = runtime.active_record(target.package_id)
+            root = Path(record.install_path) if record.install_path else runtime.config.install_dir / target.package_id / target.version
+            if active is not None and active.version == target.version and Path(active.root).resolve() == root.resolve():
+                return None
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return {
+                "code": "EXTENSION_ENABLE_TIMEOUT",
+                "message": f"Timed out waiting for {target.package_id}@{target.version} to finish enabling",
+            }
+        delay = min(remaining, _SYNC_POLL_SECONDS)
+        if sync.done():
+            await asyncio.sleep(delay)
+        else:
+            await asyncio.wait({sync}, timeout=delay)
+
+
 async def _forward_with_member_sync(
     *,
     channel: Any,
@@ -857,25 +945,30 @@ async def _forward_with_member_sync(
     results, so one container succeeds only when every member loaded.
     """
 
-    task = asyncio.create_task(
-        proxy_unary_request(
-            channel=channel,
-            agent_client=resolve_client(),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=method,
-            label=method.value,
-            timeout_seconds=_request_timeout(),
-            drop_params=("session_id",),
-            preserve_error_payload=True,
-            on_done=_sync_after_management,
-            transform_payload=_refresh_management_payload,
-            metadata={"extensions_v2_require_all_members": True},
-        )
+    enable_reply = (
+        _standalone_enable_reply(params) if method == ReqMethod.EXTENSIONS_V2_SET_ENABLED else None
     )
+    forwarded = proxy_unary_request(
+        channel=channel,
+        agent_client=resolve_client(),
+        ws=ws,
+        req_id=req_id,
+        params=params,
+        session_id=session_id,
+        user_id=user_id,
+        req_method=method,
+        label=method.value,
+        timeout_seconds=_request_timeout(),
+        drop_params=("session_id",),
+        preserve_error_payload=True,
+        on_done=_sync_after_rejection if enable_reply else _sync_after_management,
+        transform_payload=enable_reply or _refresh_management_payload,
+        metadata={"extensions_v2_require_all_members": True},
+    )
+    if enable_reply is not None:
+        await forwarded
+        return
+    task = asyncio.create_task(forwarded)
     try:
         while True:
             done, _ = await asyncio.wait({task}, timeout=_SYNC_POLL_SECONDS)

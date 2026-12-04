@@ -92,8 +92,9 @@ connection and startup-timing inputs to `application/single.py`.
   never leave the Gateway, and unknown Web methods remain forwardable by default.
   `/acp` reuses the same decision: denied prefixes answer `METHOD_NOT_ALLOWED`,
   every remaining method, registered or not, passes the enterprise write-protection
-  check first; unregistered methods are then forwarded under their original name,
-  and `/tui` still forwards registered methods only.
+  check first; unregistered methods are then forwarded under their original name.
+  `/tui` reuses the same decision and forwards unregistered methods by default;
+  the strict-mode switch restores the allowlist behaviour.
 - `single.py` starts Web before dispatch/Cron and preserves configuration-updater
   start/stop ordering and the existing yield before TUI/ACP assembly.
   The Web readiness budget defaults to the process cold-start budget and can be

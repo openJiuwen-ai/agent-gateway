@@ -130,7 +130,7 @@ async def _authorize_finalize(
     params: dict[str, Any],
     request_id: str,
     authorization: str | None,
-    jiuwenclaw_id: str | None,
+    cluster_id: str | None,
 ) -> None:
     from agent_gateway.enterprise.capabilities.skill_upload.client import (
         CHECK_UNAVAILABLE,
@@ -140,7 +140,7 @@ async def _authorize_finalize(
     )
 
     token = str(authorization or "").strip()
-    cluster = str(jiuwenclaw_id or "").strip()
+    cluster = str(cluster_id or "").strip()
     order_num = str(params.get("order_num") or "").strip()
     upload_id = str(params.get("upload_id") or "").strip()
     if not token.lower().startswith("bearer ") or not cluster:
@@ -160,7 +160,7 @@ async def _authorize_finalize(
         )
 
     data = await query_upload_authorization(
-        authorization=token, jiuwenclaw_id=cluster, order_num=order_num
+        authorization=token, cluster_id=cluster, order_num=order_num
     )
     if str(data.get("upload_id") or "").strip() != upload_id:
         raise SkillUploadCheckError(
@@ -193,7 +193,7 @@ async def _authorize_finalize(
         request_id,
         {
             "authorization": token,
-            "jiuwenclaw_id": cluster,
+            "cluster_id": cluster,
             "order_num": order_num,
             "upload_id": upload_id,
             "digest": digest,
@@ -210,7 +210,7 @@ async def enterprise_skill_upload_denial(
     params: dict[str, Any],
     request_id: str,
     authorization: str | None,
-    jiuwenclaw_id: str | None,
+    cluster_id: str | None,
     agent_template_id: str | None = None,
 ) -> tuple[str, str] | None:
     """返回 ``(message, code)`` 表示拒绝；``None`` 表示放行。"""
@@ -227,7 +227,7 @@ async def enterprise_skill_upload_denial(
         )
 
         token = str(authorization or "").strip()
-        cluster = str(jiuwenclaw_id or "").strip()
+        cluster = str(cluster_id or "").strip()
         # 模板 id 只取自受信来源（HTTP 受信头 / WS 握手 query）。这里不回退
         # 到客户端请求体里的 agent_template_id，否则会绕过
         # GATEWAY_WEB_HTTP_TRUST_CLIENT_HEADERS 的关闭开关。
@@ -240,7 +240,7 @@ async def enterprise_skill_upload_denial(
         try:
             allowed = await query_allow_local_skill_upload(
                 authorization=token,
-                jiuwenclaw_id=cluster,
+                cluster_id=cluster,
                 agent_template_id=template,
             )
         except SkillUploadPolicyError as exc:
@@ -268,7 +268,7 @@ async def enterprise_skill_upload_denial(
             params=params,
             request_id=request_id,
             authorization=authorization,
-            jiuwenclaw_id=jiuwenclaw_id,
+            cluster_id=cluster_id,
         )
     except SkillUploadCheckError as exc:
         return (exc.message, exc.code)
@@ -361,7 +361,7 @@ async def report_pending_install_result(
     try:
         await report_install_result(
             authorization=record["authorization"],
-            jiuwenclaw_id=record["jiuwenclaw_id"],
+            cluster_id=record.get("cluster_id") or record.get("jiuwenclaw_id"),
             order_num=record["order_num"],
             upload_id=record["upload_id"],
             digest=record["digest"],

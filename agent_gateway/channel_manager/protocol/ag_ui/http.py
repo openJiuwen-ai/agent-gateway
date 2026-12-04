@@ -6,7 +6,7 @@ import asyncio
 import logging
 import os
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -33,23 +33,15 @@ ANONYMOUS_PRINCIPAL = "anonymous"
 class AGUIConfig:
     enabled: bool = False
     allowed_origins: tuple[str, ...] = ()
-    session_params: dict[str, Any] = field(default_factory=dict)
     store_path: Path | None = None
     execution_timeout: float = 600
     cancel_timeout: float = 20
 
     @classmethod
     def from_environment(cls) -> AGUIConfig:
-        params: dict[str, Any] = {
-            "role_instructions": os.getenv("AG_UI_ROLE_INSTRUCTIONS", "Help the application's user using the conversation, current application context, App tools and authorized host capabilities. Ask questions in ordinary text."),
-        }
-        for env, key in (("AG_UI_PROJECT_ID", "project_id"), ("AG_UI_MODEL_NAME", "model_name")):
-            if os.getenv(env):
-                params[key] = os.environ[env]
         return cls(
             enabled=os.getenv("AG_UI_ENABLED", "").strip() == "1",
             allowed_origins=tuple(value.strip() for value in os.getenv("AG_UI_ALLOWED_ORIGINS", "").split(",") if value.strip()),
-            session_params=params,
         )
 
 
@@ -147,7 +139,7 @@ def attach_ag_ui_routes(
             thread = db.claim(principal, run.thread_id, run.run_id)
             params, added = prepare_input(run, thread)
             if thread["session_id"] is None:
-                thread["session_id"] = await backend.create(principal, thread["create_token"], config.session_params)
+                thread["session_id"] = await backend.create(principal, thread["create_token"])
                 db.save(principal, run.thread_id, thread)
             elif thread["messages"]:
                 _verify_history(thread, await backend.history(principal, thread["session_id"]))

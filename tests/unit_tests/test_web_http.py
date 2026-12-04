@@ -21,6 +21,8 @@ from fastapi.testclient import TestClient
 
 import agent_gateway
 
+from tests._support.contract_snapshot import assert_contract_baseline
+
 ROOT = Path(agent_gateway.__file__).resolve().parent
 OUTBOUND_PATH = ROOT / "channel_manager" / "web" / "outbound.py"
 HTTP_PATH = ROOT / "channel_manager" / "web" / "web_http_routes.py"
@@ -719,6 +721,7 @@ def test_openapi_lists_core_routes(app_with_mock):
     app, _dispatch = app_with_mock
     client = TestClient(app, follow_redirects=False)
     spec = client.get("/openapi.json").json()
+    assert_contract_baseline("http_openapi", spec)
     assert "/api/v1/health" in spec["paths"]
     assert "/api/v1/chat/completions" in spec["paths"]
     assert "/api/v1/chat/send" not in spec["paths"]
@@ -781,9 +784,12 @@ def test_sessions_list_create_delete(app_with_mock):
     dispatch.side_effect = _disp
     client = TestClient(app)
 
-    r = client.get("/api/v1/sessions")
+    r = client.get("/api/v1/sessions", headers={"X-Request-Id": "session-list"})
     assert r.status_code == 200
     assert r.json()["data"]["total"] == 1
+    assert_contract_baseline(
+        "http_session_list", {"status": r.status_code, "body": r.json()}
+    )
 
     r = client.post("/api/v1/sessions", json={"session_id": "s_x"})
     assert r.status_code == 201
@@ -886,6 +892,7 @@ def test_chat_completions_sse(app_with_mock):
         text = "".join(resp.iter_text())
     assert "event: chat.delta" in text
     assert "event: chat.final" in text
+    assert_contract_baseline("http_chat_sse", text)
     dispatch.assert_called()
     assert dispatch.await_args.kwargs["method"] == "chat.send"
 

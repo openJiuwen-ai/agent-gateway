@@ -200,6 +200,7 @@ ST_WORKSWARM_CHAT=1 python -m pytest st_test/testcases_integration --no-cov
 | `st_test/testcases_integration` 全部 skip | 环境里没有 `jiuwenswarm-agentserver`；先安装 workswarm develop（`pip install -e /path/to/jiuwenswarm`） |
 | `st_test/testcases_integration` 启动 180s 超时 | 真实 AgentServer 首次启动要初始化工作区/MCP 预置包，机器较慢时可能超过默认等待；查看临时工作区下的 `agentserver.log` 与 `gateway-*.log` |
 | 端口占用 | 调整 `WEB_PORT` / `GATEWAY_PORT` / Mock 端口 |
+| 重新启用独立 Gateway 插件时返回 `EXTENSION_ENABLE_TIMEOUT` | Gateway 在等待时限内未确认所选版本已加载。稍后刷新插件详情查看状态；若返回 `EXTENSION_LOAD_FAILED`，可根据回执中的原因排查。 |
 | IM 频道未启动 | 属于正常行为：仅 `channels` 中显式启用的频道才会拉起 |
 | `uv sync` 很慢或超时 | 首次需拉取 openjiuwen 等 git 源；确认可访问 gitcode，或配置 `UV_DEFAULT_INDEX` 镜像 |
 

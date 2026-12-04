@@ -836,17 +836,16 @@ class WechatChannel(BaseChannel):
             return False
         if payload.get("is_complete") is not True:
             return False
-        # 仅当是「纯哨兵」帧才视作流结束标记：AgentServer 流式终帧 payload 正是
-        # ``{"is_complete": True}``（见 interface.py 中 AgentServer 流式终帧 payload），正文已由前置 chat.delta 下发。
-        # 但 /skills list 等非流式通知经 _send_channel_notice 也会带 is_complete=True，
-        # 且其正文在 payload.content 里——若不在此排除，整段技能列表会被当哨兵丢弃。
+        # Runtime may add execution identity to a transport completion marker.
+        # Business notices (such as /skills list) also carry is_complete, so
+        # preserve frames with content, errors, explicit events or other fields.
         if payload.get("content") not in (None, ""):
             return False
         if payload.get("error") not in (None, ""):
             return False
         if payload.get("event_type"):
             return False
-        return set(payload.keys()) <= {"is_complete"}
+        return set(payload.keys()) <= {"is_complete", "execution_id"}
 
     @staticmethod
     def _is_stream_accept_ack_only(msg: Message) -> bool:

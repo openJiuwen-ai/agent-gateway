@@ -256,7 +256,6 @@ CREATE TABLE IF NOT EXISTS team_quota_policy (
     max_teams_per_org INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT 'manual',
-    data TEXT,
     created_at TEXT NOT NULL,
     created_by TEXT,
     updated_at TEXT NOT NULL,
@@ -437,7 +436,6 @@ class TeamQuotaPolicyStore:
             "max_teams_per_org": z,
             "enabled": enabled,
             "source": _clean(body.get("source")) or "manual",
-            "data": body.get("data"),
             "created_at": now_iso,
             "created_by": _clean(body.get("created_by")) or None,
             "updated_at": now_iso,
@@ -457,8 +455,6 @@ class TeamQuotaPolicyStore:
             async def _op() -> None:
                 payload = dict(row)
                 payload["match_expr"] = json.dumps(expr, ensure_ascii=False)
-                data = payload["data"]
-                payload["data"] = None if data is None else json.dumps(data, ensure_ascii=False)
                 payload["enabled"] = policy_enabled_value(enabled)
                 payload["created_at"] = now_mysql
                 payload["updated_at"] = now_mysql
@@ -475,21 +471,20 @@ class TeamQuotaPolicyStore:
             conn.execute(
                 "INSERT INTO team_quota_policy ("
                 "policy_id, policy_name, policy_desc, match_expr, priority, "
-                "max_teams_per_user, max_teammates_per_team, max_teams_per_org, enabled, source, data, "
+                "max_teams_per_user, max_teammates_per_team, max_teams_per_org, enabled, source, "
                 "created_at, created_by, updated_at, updated_by"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(policy_id) DO UPDATE SET "
                 "policy_name=excluded.policy_name, policy_desc=excluded.policy_desc, "
                 "match_expr=excluded.match_expr, priority=excluded.priority, "
                 "max_teams_per_user=excluded.max_teams_per_user, "
                 "max_teammates_per_team=excluded.max_teammates_per_team, "
                 "max_teams_per_org=excluded.max_teams_per_org, "
-                "enabled=excluded.enabled, source=excluded.source, data=excluded.data, "
+                "enabled=excluded.enabled, source=excluded.source, "
                 "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
                 (
                     pid, name, row["policy_desc"], json.dumps(expr, ensure_ascii=False),
                     priority, x, y, z, 1 if enabled else 0, row["source"],
-                    json.dumps(row["data"], ensure_ascii=False) if row["data"] is not None else None,
                     now_iso, row["created_by"], now_iso, row["updated_by"],
                 ),
             )

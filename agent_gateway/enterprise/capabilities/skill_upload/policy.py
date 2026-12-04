@@ -58,7 +58,7 @@ def _authorization_header(authorization: str) -> str:
 async def query_allow_local_skill_upload(
     *,
     authorization: str,
-    jiuwenclaw_id: str,
+    cluster_id: str,
     agent_template_id: str,
 ) -> bool:
     """按用户可访问的 Agent 上下文查询模板开关；匹配不到按拒绝处理。"""
@@ -67,7 +67,7 @@ async def query_allow_local_skill_upload(
         raise SkillUploadPolicyError(
             POLICY_UNAVAILABLE, "manager endpoint is not configured"
         )
-    cluster = str(jiuwenclaw_id or "").strip()
+    cluster = str(cluster_id or "").strip()
     template = str(agent_template_id or "").strip()
     if not cluster or not template:
         return False
@@ -132,7 +132,10 @@ async def query_allow_local_skill_upload(
     for item in contexts:
         if not isinstance(item, dict):
             continue
-        if str(item.get("jiuwenclaw_id") or "").strip() != cluster:
+        item_cluster = str(
+            item.get("cluster_id") or item.get("jiuwenclaw_id") or ""
+        ).strip()
+        if item_cluster != cluster:
             continue
         if str(item.get("agent_template_id") or "").strip() != template:
             continue

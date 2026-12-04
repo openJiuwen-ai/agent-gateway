@@ -256,7 +256,6 @@ class TeamQuotaPolicyService:
             "max_teams_per_org": int(req.max_teams_per_org),
             "enabled": policy_enabled_value(req.enabled),
             "source": req.source,
-            "data": None,
             "created_at": now_mysql,
             "created_by": None,
             "updated_at": now_mysql,

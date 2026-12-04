@@ -1,0 +1,36 @@
+{
+  "a2a_metadata": {},
+  "acp_meta": {},
+  "agent_ref": null,
+  "auth": null,
+  "channel": "web",
+  "channel_context": {},
+  "chat_id": null,
+  "context_id": null,
+  "correlation_id": null,
+  "expected_output_modes": [],
+  "ext_method": null,
+  "identity_origin": "user",
+  "is_stream": false,
+  "jsonrpc_id": null,
+  "message_id": null,
+  "method": "config.get",
+  "params": {
+    "session_id": "st_pass_sess_0001"
+  },
+  "protocol_version": "1.0",
+  "provenance": {
+    "converted_at": null,
+    "converter": null,
+    "details": {},
+    "source_protocol": "e2a"
+  },
+  "request_id": "st-config.get-proxy",
+  "session_id": "st_pass_sess_0001",
+  "session_update_kind": null,
+  "source_agent_id": null,
+  "task_id": null,
+  "timestamp": "<dynamic>",
+  "traceparent": null,
+  "user_id": null
+}

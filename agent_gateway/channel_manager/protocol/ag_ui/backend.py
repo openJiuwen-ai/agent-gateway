@@ -30,10 +30,8 @@ class E2ABackend:
             raise AGUIError("AgentServer request failed", str(payload.get("code") or "HOST_ERROR"), 502)
         return payload
 
-    async def create(self, principal: str, token: str, config: dict) -> str:
-        payload = await self.unary(ReqMethod.SESSION_CREATE, principal, None, {
-            **config, "create_token": token,
-        })
+    async def create(self, principal: str, token: str) -> str:
+        payload = await self.unary(ReqMethod.SESSION_CREATE, principal, None, {"create_token": token})
         sid = payload.get("session_id")
         if not isinstance(sid, str) or not sid:
             raise AGUIError("session.create returned no session ID", "HOST_PROTOCOL_ERROR", 502)

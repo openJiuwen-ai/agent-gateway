@@ -14,11 +14,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 
 TEAM_ENTITY_TABLE_DEF = TableDefinition(
     table_name="team_entity",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition("team_id", "string", length=64, primary_key=True, nullable=False),
         ColumnDefinition("team_name", "string", length=128, nullable=False, unique=True),
         ColumnDefinition("owner_user_id", "string", length=64, nullable=False, default=""),
@@ -34,7 +35,7 @@ TEAM_ENTITY_TABLE_DEF = TableDefinition(
         ColumnDefinition("created_at", "double", nullable=False),
         ColumnDefinition("updated_at", "double", nullable=False),
         ColumnDefinition("extra", "json", nullable=False, default={}),
-    ],
+    ]),
     indexes=[
         IndexDefinition(
             ["owner_group_id", "owner_bot_id", "owner_user_id"],
@@ -46,7 +47,7 @@ TEAM_ENTITY_TABLE_DEF = TableDefinition(
 
 TEAM_MEMBERSHIP_TABLE_DEF = TableDefinition(
     table_name="team_membership",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "membership_id", "string", length=64, primary_key=True, nullable=False
         ),
@@ -60,9 +61,10 @@ TEAM_MEMBERSHIP_TABLE_DEF = TableDefinition(
         ColumnDefinition("permissions", "json", nullable=False, default=[]),
         ColumnDefinition("status", "string", length=32, nullable=False),
         ColumnDefinition("expires_at", "double", nullable=True),
+        ColumnDefinition("created_at", "double", nullable=True),
         ColumnDefinition("joined_at", "double", nullable=False),
         ColumnDefinition("updated_at", "double", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(
             ["team_id", "user_id"],
@@ -80,7 +82,7 @@ TEAM_MEMBERSHIP_TABLE_DEF = TableDefinition(
 
 TEAM_ROUTE_BINDING_TABLE_DEF = TableDefinition(
     table_name="team_route_binding",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "team_session_id", "string", length=128, primary_key=True, nullable=False
         ),
@@ -97,7 +99,7 @@ TEAM_ROUTE_BINDING_TABLE_DEF = TableDefinition(
         ColumnDefinition("created_at", "double", nullable=False),
         ColumnDefinition("updated_at", "double", nullable=False),
         ColumnDefinition("last_heartbeat_at", "double", nullable=False, default=0),
-    ],
+    ]),
     indexes=[
         IndexDefinition(
             ["team_id", "updated_at"],

@@ -705,16 +705,16 @@ class DingTalkChannel(BaseChannel):
             await self.bus.route_user_message(msg)
 
     def _validate_config(self) -> bool:
-        """验证配置是否有效"""
+        """验证配置是否有效；无效时抛出带原因的异常，供运行记录标记失败。"""
         if not DINGTALK_AVAILABLE:
             logger.error(
                 "钉钉Stream SDK未安装。请运行: pip install dingtalk-stream"
             )
-            return False
+            raise RuntimeError("dingtalk stream SDK is not installed")
 
         if not self.config.client_id or not self.config.client_secret:
             logger.error("钉钉 client_id 和 client_secret 未配置")
-            return False
+            raise RuntimeError("dingtalk client_id/client_secret are not configured")
 
         return True
 
@@ -735,8 +735,7 @@ class DingTalkChannel(BaseChannel):
     async def start(self) -> None:
         """启动钉钉机器人（Stream模式）"""
         try:
-            if not self._validate_config():
-                return
+            self._validate_config()
 
             self._running = True
             self._http = httpx.AsyncClient()
@@ -765,12 +764,16 @@ class DingTalkChannel(BaseChannel):
             try:
                 await self._stream_task
             except asyncio.CancelledError:
+                # 主动停止：任务被取消属于正常停止，不向运行记录传播失败。
                 logger.info("钉钉 Stream 任务已被取消")
             except Exception as e:
                 logger.warning(f"钉钉 Stream 任务异常退出: {e}")
+                # 启动/运行异常须上抛，供统一运行记录标记 FAILED 与 last_error。
+                raise
 
         except Exception as e:
             logger.exception(f"启动钉钉通道失败: {e}")
+            raise
 
     async def stop(self) -> None:
         """停止钉钉机器人"""

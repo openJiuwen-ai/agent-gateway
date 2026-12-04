@@ -54,7 +54,6 @@ CREATE TABLE IF NOT EXISTS team_swarmflow_policy (
     swarmflow TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT 'manual',
-    data TEXT,
     created_at TEXT NOT NULL,
     created_by TEXT,
     updated_at TEXT NOT NULL,

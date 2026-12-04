@@ -109,7 +109,6 @@ class WorkspaceQuotaPolicyService:
                         "source": source,
                         "source_order_num": source_order_num,
                         "enabled": enabled,
-                        "data": None,
                         "created_at": now,
                         "created_by": None,
                         "updated_at": now,
