@@ -398,8 +398,10 @@ class OptionalChannels:
         self._channels_stopped = False
         self._a2a_channel = None
         self._a2a_task: asyncio.Task[None] | None = None
-        # 已迁移到统一生命周期的族按 ChannelKey 记录运行实例；dingtalk/welink 暂留专属引擎。
+        # 所有配置驱动族都按 ChannelKey 记录运行实例；专属引擎只保留真实共享资源。
         self._runtimes: dict[ChannelKey, ChannelRuntime] = {}
+        # WeLink 共享 reader 的族级 owner；Channel 实例真源仍是 _runtimes。
+        self._welink_runtime_instance = None
         # 预建各族锁，避免在配置回调（可能被测试替换 asyncio）里再构造锁。
         self._family_locks: dict[str, asyncio.Lock] = {
             name: asyncio.Lock()
@@ -432,11 +434,13 @@ class OptionalChannels:
             ChannelType.FEISHU_ENTERPRISE.value: self._specs_feishu_enterprise,
             ChannelType.XIAOYI.value: self._specs_xiaoyi,
             ChannelType.DINGTALK.value: self._specs_dingtalk,
+            ChannelType.WELINK.value: self._specs_welink,
             ChannelType.SSH.value: self._specs_ssh,
         }
         self._post_reconcile_hooks: dict[str, Callable[[Any], None]] = {
             ChannelType.FEISHU.value: self._post_reconcile_feishu,
             ChannelType.XIAOYI.value: self._post_reconcile_xiaoyi,
+            ChannelType.WELINK.value: self._post_reconcile_welink,
             ChannelType.SSH.value: self._post_reconcile_ssh,
         }
         self._start_failed_hooks: dict[str, Callable[[BaseException], None]] = {
@@ -1009,11 +1013,92 @@ class OptionalChannels:
             )
         return specs
 
+    def _welink_runtime(self):
+        from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import WelinkRuntime
+
+        if self._welink_runtime_instance is None:
+            self._welink_runtime_instance = WelinkRuntime()
+        return self._welink_runtime_instance
+
+    @staticmethod
+    def _welink_reader_plan(section):
+        """返回 reader 设置与是否存在有效 binding；不构造 Channel。"""
+        from agent_gateway.channel_manager.im_platforms.welink.welink_binding import normalize_welink_section
+        from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import WelinkReaderSettings
+
+        conf = normalize_welink_section(section if isinstance(section, dict) else None)
+        bindings = [binding for binding in conf.get("bindings", []) if binding.get("enabled")]
+        if not conf.get("enabled") or not conf.get("cli_authorized") or not bindings:
+            return None, False
+        return WelinkReaderSettings(
+            account=str(conf.get("account") or ""),
+            credential_dir=str(conf.get("reader_credential_dir") or ""),
+            cli_path=str(conf.get("cli_path") or "welink-cli"),
+            env=str(conf.get("env") or "pro"),
+            poll_interval_seconds=float(conf.get("poll_interval_seconds") or 4),
+        ), True
+
+    def _specs_welink(self, section):
+        from agent_gateway.channel_manager.im_platforms.welink.welink_binding import normalize_welink_section
+
+        conf = normalize_welink_section(section if isinstance(section, dict) else None)
+        if not conf.get("enabled") or not conf.get("cli_authorized"):
+            return {}
+        specs = {}
+        for binding in conf.get("bindings", []):
+            if not binding.get("enabled"):
+                continue
+            config = {
+                "enabled": True,
+                "account": str(conf.get("account") or ""),
+                "agent_id": binding["persistent_agent_id"],
+                "credential_dir": str(binding.get("credential_dir") or ""),
+                "reader_credential_dir": str(conf.get("reader_credential_dir") or ""),
+                "cli_path": str(conf.get("cli_path") or "welink-cli"),
+                "env_name": str(conf.get("env") or "pro"),
+                "poll_interval_seconds": float(conf.get("poll_interval_seconds") or 4),
+                "assistant_credential_id": binding["assistant_credential_id"],
+                "assistant_secret": binding.get("assistant_secret", ""),
+                "assistant_account": str(binding.get("assistant_account") or ""),
+                "shared_reader": True,
+                "legacy_identity_fallback": bool(binding.get("legacy_identity_fallback")),
+            }
+            key = ChannelKey(ChannelType.WELINK.value, config["assistant_credential_id"])
+            if _duplicate_spec(specs, key, ChannelType.WELINK.value):
+                continue
+            specs[key] = ChannelSpec(
+                key=key, config=config, factory=lambda c=config: self._create_welink(c),
+            )
+        return specs
+
+    async def _create_welink(self, config):
+        from agent_gateway.channel_manager.im_platforms.welink.welink_binding import learn_assistant_account
+        from agent_gateway.channel_manager.im_platforms.welink.welink_connect import WelinkChannel, WelinkConfig
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+
+        cfg = WelinkConfig(**config)
+        channel = WelinkChannel(cfg, _DummyBus())
+        channel.remember_account = (
+            lambda account, agent_id=cfg.agent_id, credential_id=cfg.assistant_credential_id:
+            learn_assistant_account(agent_id, credential_id, account)
+        )
+        channel.set_inbound_handler(self._message_handler.handle_persistent_welink_event)
+        logger.info("[App] WelinkChannel registered from channels.welink: agent_id=%s", cfg.agent_id)
+        return channel
+
+    def _post_reconcile_welink(self, section):
+        mapping = {
+            key.app_id: rt.channel
+            for key, rt in self._runtimes.items()
+            if resolve_family(key.channel_id) == ChannelType.WELINK.value and rt.channel is not None
+        }
+        self._welink_runtime().replace_channels(mapping)
+
     async def _apply_channel_config(self, conf: dict) -> None:
         from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import WebProxyChannelConfig
         from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import WebPortManager
         from agent_gateway.channel_manager.web.app_web_handlers import (
-            _DummyBus, _normalize_feishu_conf, _normalize_xiaoyi_conf,
+            _normalize_feishu_conf, _normalize_xiaoyi_conf,
         )
         from agent_gateway.common.config import get_config
 
@@ -1072,21 +1157,26 @@ class OptionalChannels:
             )
 
         if ChannelType.WELINK.value in changed_channels:
-            from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import WelinkRuntime
-
-            runtime = getattr(self._channel_manager, "_welink_runtime", None)
-            if runtime is None:
-                runtime = WelinkRuntime(self._channel_manager, _DummyBus(), self._message_handler.handle_persistent_welink_event)
-                self._channel_manager._welink_runtime = runtime
-            try:
-                await runtime.apply(conf.get("welink") or {})
-                self._sync_engine_runtimes(
-                    ChannelType.WELINK.value, getattr(runtime, "channels", {}).values(),
-                    conf.get("welink") or {},
-                )
-            except Exception:
-                self._channel_manager.mark_channel_restart_pending(ChannelType.WELINK.value)
-                raise
+            runtime = self._welink_runtime()
+            async with self._family_locks[ChannelType.WELINK.value]:
+                section = self._channel_manager.get_conf(ChannelType.WELINK.value)
+                # reader 计划解析失败时保持现有 reader 不变。
+                settings = runtime.reader_settings
+                try:
+                    settings, has_desired = self._welink_reader_plan(section)
+                    # 设置变化或新期望集为空时，先停旧 reader，再停止/重建 Channel。
+                    if settings != runtime.reader_settings or not has_desired:
+                        await runtime.stop_reader()
+                    await self._reconcile_locked(
+                        ChannelType.WELINK.value, section,
+                        force=ChannelType.WELINK.value in restart_pending,
+                    )
+                except Exception:
+                    self._channel_manager.mark_channel_restart_pending(ChannelType.WELINK.value)
+                    raise
+                finally:
+                    # 部分实例启动失败时仍按最新视图恢复 reader，避免入站停摆。
+                    await runtime.reconcile_reader(settings)
 
         if ChannelType.DINGTALK.value in changed_channels:
             await self._reconcile(
@@ -1405,10 +1495,9 @@ class OptionalChannels:
             ChannelType.FEISHU.value, ChannelType.FEISHU_ENTERPRISE.value, ChannelType.XIAOYI.value,
         ):
             await self._stop_family_runtimes(family)
-        # welink 专属引擎仍从 channel_manager 清理；dingtalk 已由统一生命周期持有。
-        runtime = getattr(self._channel_manager, "_welink_runtime", None)
-        if runtime is not None:
-            await runtime.stop()
+        # 先停 WeLink 共享 reader，再由公共流程停止 Channel 实例。
+        if self._welink_runtime_instance is not None:
+            await self._welink_runtime_instance.stop()
         for _cid in (ChannelType.FEISHU.value, ChannelType.XIAOYI.value):
             for ch in self._channel_manager.pop_channels_by_id(_cid):
                 task = getattr(ch, "start_task", None)
@@ -1419,7 +1508,7 @@ class OptionalChannels:
         # DingTalk 关闭沿用原顺序：先等待启动任务结束，再调用 stop()，避免与 start 收尾竞争。
         for key in self._family_runtime_keys(ChannelType.DINGTALK.value):
             await self._stop_runtime(key, background_wait=False)
-        await self._stop_family_runtimes(ChannelType.WELINK.value, stop_channels=False)
+        await self._stop_family_runtimes(ChannelType.WELINK.value)
         for family in (
             ChannelType.TELEGRAM.value, ChannelType.DISCORD.value, ChannelType.SLACK.value,
             ChannelType.WHATSAPP.value, ChannelType.WECOM.value, ChannelType.WECHAT.value,
