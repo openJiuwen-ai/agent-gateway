@@ -25,6 +25,9 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
 )
 
 DEFAULT_AGENT_WORKSPACE_ROOT = "/home/agentos/users"
+# ``gateway.agentos.max_instances_per_node``: 0 = 不限制本 Gateway 进程可同时
+# 存在的 agent 实例数。计数与准入由生命周期侧实现，本模块只负责取值与校验。
+DEFAULT_MAX_INSTANCES_PER_NODE = 0
 # Env override for the startup seed of the Agent Sandbox idle timeout. At runtime the management-plane
 # (etcd) value applied by ConfigUpdater outranks this.
 SANDBOX_IDLE_TIMEOUT_ENV = "SANDBOX_IDLE_TIMEOUT_SECONDS"
@@ -93,6 +96,9 @@ class RouterConfig:
     # pop_if_idle safety check as the idle reaper (READY + task_count==0 +
     # last_active_at beyond this window). <= 0 disables disconnect cleanup.
     disconnect_cleanup_timeout_seconds: float = 60.0
+    # 单节点 agent 实例上限：本 Gateway 进程可同时存在的 agent 实例数
+    # （内置 + 第三方 agent、所有用户）。0 = 不限制。只读，生命周期侧在创建前读取。
+    max_instances_per_node: int = DEFAULT_MAX_INSTANCES_PER_NODE
     # Web/TUI connect warmup: create the builtin jiuwenswarm sandbox and open
     # the instance WS in the background so the first chat is not blocked on
     # create + cold-start 502 retries. Failure never drops the connection.
@@ -212,6 +218,38 @@ def _read_int(section: Mapping[str, Any], key: str, default: int) -> int:
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default
     return int(raw)
+
+
+def _read_non_negative_int(
+    section: Mapping[str, Any], key: str, default: int, *, field: str
+) -> int:
+    """Read a non-negative integer count; invalid values raise ``ValueError``.
+
+    Accepts ints, integral floats and numeric strings (values templated from
+    env vars arrive as strings). Booleans, non-integral numbers, non-numeric
+    strings and negative numbers are rejected instead of being coerced.
+    """
+    raw = section.get(key)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default
+    if isinstance(raw, bool):
+        # bool 是 int 子类, ``True`` -> 1 这种隐式转换在配置文件里几乎肯定是误写。
+        raise ValueError(f"{field} must be an integer, not a boolean")
+    if isinstance(raw, int):
+        number = raw
+    elif isinstance(raw, float):
+        if not raw.is_integer():
+            raise ValueError(f"{field} must be an integer, got {raw!r}")
+        number = int(raw)
+    elif isinstance(raw, str):
+        try:
+            number = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"{field} must be an integer, got {raw!r}") from exc
+    else:
+        raise ValueError(f"{field} must be an integer, got {raw!r}")
+    _require_non_negative(number, name=field)
+    return number
 
 
 def _read_int_env(name: str) -> int | None:
@@ -411,6 +449,13 @@ def load_router_config(
         if disconnect_cleanup_env is not None
         else _read_float(agentos, "disconnect_cleanup_timeout_seconds", 60.0)
     )
+    # 手动配置项：只在启动时读取，改完需重启 Gateway；不做运行期热更新。
+    max_instances_per_node = _read_non_negative_int(
+        agentos,
+        "max_instances_per_node",
+        DEFAULT_MAX_INSTANCES_PER_NODE,
+        field="gateway.agentos.max_instances_per_node",
+    )
 
     return RouterConfig(
         agent_namespace=str(agent_client.get("agent_namespace") or "default").strip() or "default",
@@ -439,6 +484,7 @@ def load_router_config(
             agentos, "sandbox_idle_check_interval_seconds", 30.0
         ),
         disconnect_cleanup_timeout_seconds=disconnect_cleanup_timeout_seconds,
+        max_instances_per_node=max_instances_per_node,
         connect_warmup_enabled=_read_bool(agentos, "connect_warmup_enabled", True),
         probes=_load_probe_settings(agentos),
         ssh=load_ssh_settings(agentos.get("ssh")),
