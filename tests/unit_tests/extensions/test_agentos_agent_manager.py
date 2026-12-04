@@ -10,6 +10,7 @@ from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed,
     AgentCreatingTimeout,
     AgentDeleted,
+    AgentInstanceLimitExceeded,
     AgentManager,
     AgentRuntime,
     classify_failure,
@@ -21,6 +22,86 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     AgentTimeoutError,
 )
 from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, AgentStatus
+
+
+@pytest.mark.asyncio
+async def test_instance_limit_rejects_new_key_but_reuses_existing_key() -> None:
+    manager = AgentManager()
+    manager.bind_instance_limit(lambda: 1)
+    create_calls = 0
+
+    async def creator(agent: AgentInfo) -> AgentInfo:
+        nonlocal create_calls
+        create_calls += 1
+        return agent
+
+    existing = await manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+    reused = await manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+    assert reused.info.agent_id == existing.info.agent_id
+
+    with pytest.raises(AgentInstanceLimitExceeded, match="AGENT_INSTANCE_LIMIT_REACHED"):
+        await manager.get_or_create_agent("u2", "jiuwenswarm", creator=creator)
+
+    assert create_calls == 1
+    assert await manager.get_agent("u2", "jiuwenswarm") is None
+
+
+@pytest.mark.asyncio
+async def test_lowering_instance_limit_preserves_existing_and_allows_retry_after_release() -> None:
+    limit = 2
+    manager = AgentManager()
+    manager.bind_instance_limit(lambda: limit)
+
+    first = await manager.get_or_create_agent("u1", "jiuwenswarm")
+    second = await manager.get_or_create_agent("u2", "jiuwenswarm")
+    limit = 1
+
+    with pytest.raises(AgentInstanceLimitExceeded):
+        await manager.get_or_create_agent("u3", "jiuwenswarm")
+
+    assert (await manager.get_agent("u1", "jiuwenswarm")).info.agent_id == first.info.agent_id
+    assert (await manager.get_agent("u2", "jiuwenswarm")).info.agent_id == second.info.agent_id
+    assert [runtime.info.status for runtime in await manager.list_all_agents()] == [
+        AgentStatus.READY, AgentStatus.READY,
+    ]
+
+    await manager.delete_agent("u2", "jiuwenswarm")
+    with pytest.raises(AgentInstanceLimitExceeded):
+        await manager.get_or_create_agent("u3", "jiuwenswarm")
+
+    await manager.delete_agent("u1", "jiuwenswarm")
+    replacement = await manager.get_or_create_agent("u3", "jiuwenswarm")
+    assert replacement.is_ready()
+
+    with pytest.raises(AgentInstanceLimitExceeded):
+        await manager.get_or_create_agent("u4", "jiuwenswarm")
+
+    limit = 2
+    assert (await manager.get_or_create_agent("u4", "jiuwenswarm")).is_ready()
+
+
+@pytest.mark.asyncio
+async def test_instance_limit_counts_creating_keys_atomically() -> None:
+    manager = AgentManager()
+    manager.bind_instance_limit(lambda: 1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def creator(agent: AgentInfo) -> AgentInfo:
+        started.set()
+        await release.wait()
+        return agent
+
+    first = asyncio.create_task(manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        with pytest.raises(AgentInstanceLimitExceeded):
+            await manager.get_or_create_agent("u2", "third-party")
+    finally:
+        release.set()
+        await first
+
+    assert len(await manager.list_all_agents()) == 1
 
 
 @pytest.mark.asyncio

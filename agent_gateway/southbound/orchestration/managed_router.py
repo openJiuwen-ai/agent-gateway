@@ -746,6 +746,7 @@ class ManagedRouter(SouthboundAgentClient):
         # 单节点 agent 实例上限；0 = 不限制。配置项侧只提供取值，
         # 计数与准入由生命周期逻辑决定。
         self._max_instances_per_node = int(max_instances_per_node)
+        self._agent_manager.bind_instance_limit(lambda: self.max_instances_per_node)
         self._connect_warmup_enabled = bool(connect_warmup_enabled)
         self._probe_settings = probe_settings or DEFAULT_RUNTIME_PROBE_SETTINGS
         self._idle_reaper_task: asyncio.Task[None] | None = None

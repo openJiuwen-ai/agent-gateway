@@ -17,6 +17,7 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [cron](#module-cron) |
 | [extensions/agentos](#module-extensions-agentos) |
+| [southbound/orchestration](#module-southbound-orchestration) |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
@@ -41,3 +42,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_workspace_placement](agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
+
+<a id="module-southbound-orchestration"></a>
+
+## southbound/orchestration
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_agentos-instance-admission](southbound/S_01_agentos-instance-admission.md) | S | AgentOS 实例创建准入规约 | ruiqiang2 | — |
