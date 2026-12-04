@@ -2157,7 +2157,17 @@ class CronSchedulerService:
             owner = str(state.exec_user_id or "").strip()
         if not owner and job is not None:
             owner = self._job_owner(job)
-        if await self._workspace_owner_allowed(owner) is not True:
+        ownership = await self._workspace_owner_allowed(owner)
+        if ownership is None:
+            if ev.kind == "push_update":
+                pending = self._runs.get(ev.run_id)
+                if pending is not None and pending.result_text and not pending.pushed_final:
+                    retry_at = datetime.fromtimestamp(
+                        self._now_fn() + self._workspace_ownership_refresh_interval, tz=ZoneInfo("UTC"),
+                    )
+                    self._schedule_event(retry_at, ev.kind, ev.job_id, ev.run_id)
+            return
+        if not ownership:
             logger.info(
                 "[Cron] %s skipped: job=%s is not owned by this workspace",
                 ev.kind,
