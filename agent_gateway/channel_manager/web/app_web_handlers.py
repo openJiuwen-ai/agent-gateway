@@ -2321,7 +2321,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
     async def _on_connect(ws):
         ac = _resolve(agent_client)
-        if ac is None or not getattr(ac, "server_ready", False):
+        lifecycle_status = getattr(ac, "lifecycle_status", None)
+        managed_personal = callable(lifecycle_status) and isinstance(lifecycle_status(), dict)
+        if not managed_personal and (ac is None or not getattr(ac, "server_ready", False)):
             logger.debug("[_on_connect] Agent 未就绪，跳过 connection.ack")
             return
         # V2: 复用 ws 握手时注册的占位 session_id，而不是另 make 一个新 sid。
@@ -5982,11 +5984,14 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     async def _connection_status(ws, req_id, params, session_id):
         """返回 Gateway / AgentServer 就绪状态，供 Web 客户端探测后端链路。"""
         ac = _resolve(agent_client)
+        lifecycle_status = getattr(ac, "lifecycle_status", None)
+        status = lifecycle_status() if callable(lifecycle_status) else None
         await channel.send_response(
             ws,
             req_id,
             ok=True,
             payload={
+                **(status if isinstance(status, dict) else {}),
                 # 优先读 agent_ready（Runtime 能否执行）；老客户端没这个属性时
                 # 退回 server_ready，避免把"传输连通"当成"可执行"。
                 "agent_ready": ac is not None

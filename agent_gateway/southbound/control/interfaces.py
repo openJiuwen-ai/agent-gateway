@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
 from agent_gateway.southbound.contracts import ConnectionTarget
@@ -14,7 +15,30 @@ RouteResultT = TypeVar("RouteResultT", covariant=True)
 QueryResult = TypeVar("QueryResult", covariant=True)
 
 
-class StaticControl(Protocol):
+@dataclass(frozen=True)
+class TargetRequest:
+    """Correlation and routing scope; fixed targets do not require a scope."""
+
+    session_id: str = ""
+    request_id: str = ""
+    group_id: str = ""
+    bot_id: str = ""
+    user_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ResolvedTarget:
+    target: ConnectionTarget
+    route_request_id: str | None = None
+
+
+class TargetControl(Protocol):
+    async def resolve_target(self, request: TargetRequest) -> ResolvedTarget:
+        """Select a connection target without asserting transport or execution readiness."""
+        ...
+
+
+class StaticControl(TargetControl, Protocol):
     def get_target(self) -> ConnectionTarget:
         """Read fixed configuration; never create or delete an agent."""
         ...

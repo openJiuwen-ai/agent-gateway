@@ -16,9 +16,7 @@ from agent_gateway.extensions.runtime_management_extension import runtime_routed
 from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import (
     RuntimeRoutedAgentClient,
 )
-from agent_gateway.southbound.control.runtime import (
-    RetryableRouteError,
-)
+from agent_gateway.southbound.control.runtime import RetryableRouteError, RouteResult
 
 
 class _FakeRoute:
@@ -36,14 +34,11 @@ class _FakeRoute:
                 "overloaded", code="TRANSPORT", retry_after=self._retry_after
             )
         index = len(self.calls)
-        return type(
-            "_Result",
-            (),
-            {
-                "pod_sse_url": f"http://pod{index}:8766/api/v1/sse",
-                "request_id": kwargs.get("request_id"),
-            },
-        )()
+        return RouteResult(
+            pod_sse_url=f"http://pod{index}:8766/api/v1/sse",
+            pod_id=f"pod{index}",
+            request_id=kwargs["request_id"],
+        )
 
     async def touch(self, **kwargs):
         return True
