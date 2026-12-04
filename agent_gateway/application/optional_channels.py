@@ -631,7 +631,15 @@ class OptionalChannels:
             rt.last_error = str(exc)
             raise
         rt.channel = channel
-        self._shared_inbound.register(self._channel_manager, key, channel)
+        try:
+            self._shared_inbound.register(self._channel_manager, key, channel)
+        except ValueError as exc:
+            # 该 ChannelKey 已被其它装配路径占用：跳过本实例并释放刚构造的资源，
+            # 不能让整族 reconcile 失败或进入无终止的重试循环。
+            logger.warning("[App] channel instance %r skipped: %s", key.app_id, exc)
+            await self._stop_channel(channel, None, key.channel_id, unregister=False)
+            self._runtimes.pop(key, None)
+            return
         rt.effective = spec.config
         task = asyncio.create_task(self._run_channel(rt), name=f"{key.channel_id}-{key.app_id}")
         rt.start_task = task
