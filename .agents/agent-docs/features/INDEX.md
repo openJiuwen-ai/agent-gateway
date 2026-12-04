@@ -14,30 +14,6 @@ generated: true
 
 | 模块 |
 |---|
-| [application](#module-application) |
-| [channel_manager/web](#module-channel_manager-web) |
-| [southbound](#module-southbound) |
+| — |
 
-<a id="module-application"></a>
-
-## application
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261202_1604_personal-lifecycle](F_20261202_1604_personal-lifecycle.md) | F | 个人版 AgentServer 终态恢复 | ruiqiang2 | D-20261126-1410-end-to-end-recovery（非本仓或待定位） |
-
-<a id="module-channel_manager-web"></a>
-
-## channel_manager/web
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261202_1604_personal-lifecycle](F_20261202_1604_personal-lifecycle.md) | F | 个人版 AgentServer 终态恢复 | ruiqiang2 | D-20261126-1410-end-to-end-recovery（非本仓或待定位） |
-
-<a id="module-southbound"></a>
-
-## southbound
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261202_1604_personal-lifecycle](F_20261202_1604_personal-lifecycle.md) | F | 个人版 AgentServer 终态恢复 | ruiqiang2 | D-20261126-1410-end-to-end-recovery（非本仓或待定位） |
+暂无文档。
