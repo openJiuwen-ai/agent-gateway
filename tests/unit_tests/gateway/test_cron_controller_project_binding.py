@@ -404,13 +404,12 @@ class _FakeScheduler:
         self.hiding_projects.add(project_id)
         self.revisions[project_id] = self.revisions.get(project_id, 0) + 1
 
-    def reopen_project_admission(self, project_id: str) -> None:
+    def reopen_project_admission(self, project_id: str, *, removed: bool = False) -> None:
+        self.hiding_projects.discard(project_id)
+        if removed:
+            self.revisions.pop(project_id, None)
+            return
         self.revisions[project_id] = self.revisions.get(project_id, 0) + 1
-        self.hiding_projects.discard(project_id)
-
-    def forget_project_admission(self, project_id: str) -> None:
-        self.hiding_projects.discard(project_id)
-        self.revisions.pop(project_id, None)
 
     async def project_execution_allowed(self, project_id, user_id=None, group_id=None, bot_id=None) -> bool:
         return True
@@ -745,6 +744,7 @@ async def test_hide_commit_rejection_restores_original_enabled_jobs():
     assert jobs["disabled"].enabled is False
     assert scheduler.reload.await_count == 2
     assert "project" not in scheduler.hiding_projects
+    assert scheduler.revisions == {"project": 2}
 
 
 @pytest.mark.asyncio

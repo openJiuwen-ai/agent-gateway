@@ -579,12 +579,7 @@ class CronController:
                 raise
             raise
         finally:
-            self._scheduler.reopen_project_admission(project_id)
-            if removed:
-                # The project itself is gone, so its revision no longer has to
-                # fence verdicts taken across a later hide or restore.  Drop it
-                # with the project instead of keeping one entry per removal.
-                self._scheduler.forget_project_admission(project_id)
+            self._scheduler.reopen_project_admission(project_id, removed=removed)
 
     async def get_job(
         self,

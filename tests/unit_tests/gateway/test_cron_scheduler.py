@@ -3539,23 +3539,23 @@ async def test_project_gate_discards_response_crossing_hide(tmp_path, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_forget_project_admission_releases_revision_and_hide_flag(tmp_path):
+async def test_reopen_removed_project_releases_revision_and_hide_flag(tmp_path):
     svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
     svc.close_project_admission("p")
     assert "p" in svc._project_admission_revisions
 
-    svc.forget_project_admission("p")
+    svc.reopen_project_admission("p", removed=True)
 
     assert "p" not in svc._project_admission_revisions
     assert "p" not in svc._hiding_projects
-    # 缺席版本号随 forget 前进，forget 前取到的值不会等于之后的状态。
+    # 缺席版本号随删除前进，删除前取到的值不会等于之后的状态。
     stale_absence = svc._project_admission_absence_revision
-    svc.forget_project_admission("other")
+    svc.reopen_project_admission("other", removed=True)
     assert svc._project_admission_absence_revision > stale_absence
 
 
 @pytest.mark.asyncio
-async def test_project_gate_discards_response_crossing_forget(tmp_path, monkeypatch):
+async def test_project_gate_discards_response_crossing_removal(tmp_path, monkeypatch):
     import asyncio
     from agent_gateway.routing import e2a_proxy
 
@@ -3572,8 +3572,7 @@ async def test_project_gate_discards_response_crossing_forget(tmp_path, monkeypa
     pending = asyncio.create_task(svc.project_execution_allowed("p"))
     await entered.wait()
     svc.close_project_admission("p")
-    svc.reopen_project_admission("p")
-    svc.forget_project_admission("p")
+    svc.reopen_project_admission("p", removed=True)
     release.set()
     assert await pending is False
 

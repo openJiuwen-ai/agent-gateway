@@ -408,9 +408,9 @@ class CronSchedulerService:
         self._lifecycle_mutation_lock = asyncio.Lock()
         self._hiding_projects: set[str] = set()
         self._project_admission_revisions: dict[str, int] = {}
-        # 单调发号器: 任何发出去过的版本号都不复用, 即使中间 forget 过。
+        # 项目删除后也不复用已发出的版本号。
         self._project_admission_sequence = itertools.count(1)
-        # 没有条目的项目共用的缺席版本号; forget 时推进, 让在飞判定作废。
+        # 没有条目的项目共用缺席版本号；删除项目时推进，让在途判定作废。
         self._project_admission_absence_revision = 0
         self._lifecycle_owners: set[str] = {""}
         from agent_gateway.cron.lifecycle_owners import LifecycleOwners
@@ -1322,29 +1322,20 @@ class CronSchedulerService:
             self._project_admission_sequence
         )
 
-    def reopen_project_admission(self, project_id: str) -> None:
-        """Release the admission fence; verdicts taken while it was held are void."""
-        self._project_admission_revisions[project_id] = next(
-            self._project_admission_sequence
-        )
-        self._hiding_projects.discard(project_id)
+    def reopen_project_admission(self, project_id: str, *, removed: bool = False) -> None:
+        """Release the local fence and invalidate outstanding admission queries.
 
-    def forget_project_admission(self, project_id: str) -> None:
-        """Drop the admission state of a project that no longer exists.
-
-        A removed project has no later state to fence, so keeping its entry
-        would only pin one row per removed project for the lifetime of the
-        process.  The version numbers are allocated from a global monotonic
-        sequence, so dropping the row cannot hand an old value to a later
-        state.  Advancing the absence revision also voids gate queries that
-        read the missing entry before this call; it applies to every project
-        without a row, which only ever errs towards refusing a stale verdict.
+        Keep a revision for recoverable projects. After a committed removal,
+        drop the row and advance the shared revision so queries that saw no
+        row before removal cannot admit a job with a stale verdict.
         """
         self._hiding_projects.discard(project_id)
-        self._project_admission_revisions.pop(project_id, None)
-        self._project_admission_absence_revision = next(
-            self._project_admission_sequence
-        )
+        revision = next(self._project_admission_sequence)
+        if removed:
+            self._project_admission_revisions.pop(project_id, None)
+            self._project_admission_absence_revision = revision
+        else:
+            self._project_admission_revisions[project_id] = revision
 
     def _project_admission_revision(self, project_id: str) -> int:
         """Current admission revision, or the epoch shared by absent rows."""
