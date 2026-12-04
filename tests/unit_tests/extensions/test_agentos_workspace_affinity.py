@@ -10,26 +10,27 @@ from agent_gateway.extensions.agentos.workspace_affinity import (
 
 
 @pytest.fixture
-def affinity(monkeypatch):
+def affinity(monkeypatch, workspace_node_ips):
     monkeypatch.setenv("JIUWENSWARM_RUNTIME_PROFILE", "agentos")
     monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
     monkeypatch.setenv("AGENTOS_WORKSPACE_AFFINITY", "true")
-    monkeypatch.setenv("AGENTOS_NODE_IP", "192.0.2.2")
+    monkeypatch.setenv("AGENTOS_NODE_IP", workspace_node_ips["node_b"])
     monkeypatch.delenv("AGENTOS_WORKSPACE_API_TLS", raising=False)
     monkeypatch.setenv("AGENTOS_WORKSPACE_API_PORT", "18889")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status,body,expected", [
-    (200, {"owner": "wang", "state": "ready", "node_ip": "192.0.2.2"}, True),
-    (200, {"owner": "wang", "state": "ready", "node_ip": "192.0.2.1"}, False),
-    (404, {}, False),
-    (503, {}, None),
-    (200, {"owner": "other", "state": "ready", "node_ip": "192.0.2.2"}, None),
+@pytest.mark.parametrize("status,owner,node,expected", [
+    (200, "wang", "node_b", True),
+    (200, "wang", "node_a", False),
+    (404, None, None, False),
+    (503, None, None, None),
+    (200, "other", "node_b", None),
 ])
-async def test_lookup_reads_single_workspace(affinity, status, body, expected):
+async def test_lookup_reads_single_workspace(affinity, workspace_node_ips, status, owner, node, expected):
     def respond(request):
         assert str(request.url) == "http://127.0.0.1:18889/v1/workspaces/wang"
+        body = {"owner": owner, "state": "ready", "node_ip": workspace_node_ips[node]} if node else {}
         return httpx.Response(status, json=body)
 
     ownership = workspace_ownership_from_env(transport=httpx.MockTransport(respond))

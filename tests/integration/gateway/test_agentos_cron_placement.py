@@ -11,15 +11,13 @@ from tests.unit_tests.gateway.test_cron_scheduler import FakeAgentClient, _creat
 
 
 @pytest.mark.asyncio
-async def test_two_gateways_dispatch_one_scheduled_chat(monkeypatch):
-    owner_ip = "192.0.2.2"
-
+async def test_two_gateways_dispatch_one_scheduled_chat(monkeypatch, workspace_node_ips):
     class WorkspaceAPI(BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path != "/v1/workspaces/wang":
                 self.send_error(404)
                 return
-            data = json.dumps({"owner": "wang", "state": "ready", "node_ip": owner_ip}).encode()
+            data = json.dumps({"owner": "wang", "state": "ready", "node_ip": workspace_node_ips["node_b"]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -41,8 +39,8 @@ async def test_two_gateways_dispatch_one_scheduled_chat(monkeypatch):
             clients = [FakeAgentClient(), FakeAgentClient()]
             schedulers = []
             clock = datetime.fromisoformat("2026-12-04T08:00:00+08:00").timestamp()
-            for node_ip, store, client in zip(("192.0.2.1", owner_ip), (store_a, store_b), clients):
-                monkeypatch.setenv("AGENTOS_NODE_IP", node_ip)
+            for node, store, client in zip(("node_a", "node_b"), (store_a, store_b), clients):
+                monkeypatch.setenv("AGENTOS_NODE_IP", workspace_node_ips[node])
                 schedulers.append(_make_scheduler(store, agent_client=client, now_fn=lambda: clock))
             await asyncio.gather(*(scheduler.reload() for scheduler in schedulers))
             wakes = [[event for _, _, event in scheduler.events if event.kind == "wake" and event.job_id == job.id]
