@@ -57,10 +57,7 @@ def _cookie_value(headers: dict[str, str], name: str) -> str:
 
 
 def _cluster_id_cookie(headers: dict[str, str]) -> str:
-    """Prefer ``cluster_id`` Cookie; fall back to legacy ``jiuwenclaw_id``."""
-    return _cookie_value(headers, "cluster_id") or _cookie_value(
-        headers, "jiuwenclaw_id"
-    )
+    return _cookie_value(headers, "cluster_id")
 
 
 def _build_http_ext(

@@ -136,8 +136,7 @@ def _ws_cookie(ws: Any, name: str) -> str:
 
 
 def _ws_cluster_id(ws: Any) -> str:
-    """Prefer ``cluster_id`` Cookie; fall back to legacy ``jiuwenclaw_id``."""
-    return _ws_cookie(ws, "cluster_id") or _ws_cookie(ws, "jiuwenclaw_id")
+    return _ws_cookie(ws, "cluster_id")
 
 
 # Manager 登录态会把 JWT 同步进这个 cookie，浏览器 new WebSocket 又无法设置

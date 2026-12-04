@@ -305,14 +305,6 @@ CREATE TABLE IF NOT EXISTS team_entity (
 );
 """
 
-def _ensure_sqlite_org_column(conn: sqlite3.Connection) -> None:
-    """Existing files keep the old policy table. CREATE IF NOT EXISTS will not add a column."""
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(team_quota_policy)")}
-    if "max_teams_per_org" not in cols:
-        conn.execute(
-            "ALTER TABLE team_quota_policy ADD COLUMN max_teams_per_org INTEGER NOT NULL DEFAULT 0"
-        )
-
 class TeamQuotaPolicyStore:
     """Manage policies and read usage without loading the team executor."""
 
@@ -355,7 +347,6 @@ class TeamQuotaPolicyStore:
                 pass
             conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_SQLITE_SCHEMA)
-            _ensure_sqlite_org_column(conn)
             self._conn = conn
         return self._conn
 

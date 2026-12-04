@@ -29,9 +29,6 @@ async def build_sync_context(body: BaseModel, method: str) -> SyncContext:
     # 填成 None，再经 model_validate 变成「已设置」，最终把 enabled 等 NOT NULL 列写成 null。
     raw = body.model_dump(mode="python", exclude_unset=True)
     business = split_business(raw)
-    # 历史信封字段。cluster_identity 落库的是 cluster_id，不再接收这一列。
-    if "jiuwenclaw_id" not in type(body).model_fields:
-        business.pop("jiuwenclaw_id", None)
     return SyncContext(
         business=business,
         method=method.upper(),
