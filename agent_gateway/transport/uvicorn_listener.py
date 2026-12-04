@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from collections.abc import Iterator
 import logging
 import socket
+import ssl
 
 from starlette.types import ASGIApp
 import uvicorn
@@ -16,6 +17,13 @@ _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _STOP_TIMEOUT_SECONDS = _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + 1.0
 _CANCEL_TIMEOUT_SECONDS = 1.0
 _logger = logging.getLogger("gateway")
+
+
+def _fixed_ssl_context(context: ssl.SSLContext | None):
+    """uvicorn factory serving an already validated context, or ``None`` for plaintext."""
+    if context is None:
+        return None
+    return lambda _config, _default_factory: context
 
 
 class _EmbeddedServer(uvicorn.Server):
@@ -58,11 +66,13 @@ class UvicornListener:
         host: str,
         port: int,
         ws_per_message_deflate: bool,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._app = app
         self._host = host
         self._port = port
         self._ws_per_message_deflate = ws_per_message_deflate
+        self._ssl_context = ssl_context
         self._ready = asyncio.Event()
         self._server: _EmbeddedServer | None = None
         self._task: asyncio.Task[None] | None = None
@@ -171,6 +181,7 @@ class UvicornListener:
                 http=guarded_http_protocol(),
                 ws=guarded_websockets_protocol(),
                 ws_per_message_deflate=self._ws_per_message_deflate,
+                ssl_context_factory=_fixed_ssl_context(self._ssl_context),
             )
             self._server = _EmbeddedServer(config, self._ready)
             self._server.should_exit = self._stop_requested

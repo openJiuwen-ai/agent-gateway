@@ -41,6 +41,7 @@ from agent_gateway.common.config_panel.external_cli_read import (
 )
 from agent_gateway.common.moa_config import flatten_moa_for_config_panel
 from agent_gateway.common.paths import get_env_file
+from agent_gateway.common.security.link_tls import server_tls_enabled
 from agent_gateway.common.version import get_runtime_version
 
 logger = logging.getLogger(__name__)
@@ -655,7 +656,8 @@ def build_external_cli_publish_url() -> str:
         host = f"[{host}]"
 
     port = str(os.getenv("WEB_PORT") or DEFAULT_EXTERNAL_CLI_PUBLISH_PORT).strip()
-    return f"ws://{host}:{port}{EXTERNAL_CLI_PUBLISH_PATH}"
+    scheme = "wss" if server_tls_enabled("web") else "ws"
+    return f"{scheme}://{host}:{port}{EXTERNAL_CLI_PUBLISH_PATH}"
 
 
 async def _clear_agent_config_cache(agent_client=None) -> None:

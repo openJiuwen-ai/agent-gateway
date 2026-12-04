@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import logging
+import ssl
 import threading
 import time
 import uuid
@@ -282,6 +283,13 @@ class WebChannelConfig:
     # the CPU cost outweighs the bandwidth saving, so it stays off by default.
     # Public-network deployments can re-enable it with WEB_WS_PERMESSAGE_DEFLATE=1.
     ws_permessage_deflate: bool = False
+    # Serves 19000; may require client certificates.
+    ssl_context: ssl.SSLContext | None = field(default=None, repr=False, compare=False)
+    # Serves browser-facing third-party web-proxy ports. It shares the
+    # certificate but stays one-way when 19000 enables client certificates.
+    web_proxy_listener_ssl_context: ssl.SSLContext | None = field(
+        default=None, repr=False, compare=False,
+    )
 
 
 class WebChannel(BaseWsChannel):
@@ -1066,6 +1074,7 @@ class WebChannel(BaseWsChannel):
             host=self.config.host,
             port=self.config.port,
             ws_per_message_deflate=self.config.ws_permessage_deflate,
+            ssl_context=self.config.ssl_context,
         )
         self._listener = listener
         self._listener_available.set()
@@ -1073,7 +1082,8 @@ class WebChannel(BaseWsChannel):
             await listener.start()
             self._running = True
             logger.info(
-                "WebChannel 已启动: ws://%s:%s%s (HTTP+WS same port)",
+                "WebChannel 已启动: %s://%s:%s%s (HTTP+WS same port)",
+                "wss" if self.config.ssl_context is not None else "ws",
                 self.config.host,
                 self.config.port,
                 self.config.path,

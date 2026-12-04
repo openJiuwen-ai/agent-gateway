@@ -23,6 +23,7 @@ from agent_gateway.application.optional_channels import OptionalChannels
 from agent_gateway.application.services import assemble_services
 from agent_gateway.application.web import assemble_web
 from agent_gateway.application.tui_acp import assemble_tui_acp
+from agent_gateway.common.security.link_tls import ServerTLS
 from agent_gateway.telemetry import shutdown_gateway_telemetry
 
 logger = logging.getLogger("gateway")
@@ -155,6 +156,16 @@ async def run_single(
         )
 
     log_startup_stage("run_entered")
+    # Certificates load before anything connects, so bad settings stop startup.
+    web_tls = ServerTLS.from_env("web")
+    web_ssl_context = web_tls.ssl_context(host=web_host)
+    # The dynamic web-proxy ports are browser-facing and share the certificate,
+    # but not 19000's optional mTLS requirement.
+    web_proxy_listener_ssl_context = (
+        web_tls.ssl_context(host=web_host, verify_clients=False)
+        if web_ssl_context is not None
+        else None
+    )
     restart_request = GatewayRestartRequest()
 
     services = await assemble_services(
@@ -244,6 +255,8 @@ async def run_single(
         heartbeat_controller=heartbeat_controller, updater_service=updater_service,
         host=web_host, port=web_port, path=web_path, ws_permessage_deflate=web_ws_deflate,
         preprocessor=preprocessor, log_stage=log_startup_stage,
+        ssl_context=web_ssl_context,
+        web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
     )
     web_task = await start_web_core(
         web_channel, channel_manager, cron_scheduler, config_updater, log_startup_stage,
@@ -296,7 +309,8 @@ async def run_single(
     )
     if web_channel is not None:
         logger.info(
-            "[App] started: Web ws://%s:%s%s  AgentServer: %s  Press Ctrl+C to exit. (elapsed %.2fs)",
+            "[App] started: Web %s://%s:%s%s  AgentServer: %s  Press Ctrl+C to exit. (elapsed %.2fs)",
+            "wss" if web_ssl_context is not None else "ws",
             web_host,
             web_port,
             web_path,

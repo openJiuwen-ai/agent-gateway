@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Callable
 import inspect
 import logging
+import ssl
 import time
 from typing import Any
 
@@ -38,6 +39,8 @@ def assemble_web(
     ws_permessage_deflate: bool,
     preprocessor: MessagePreprocessor,
     log_stage: Callable[[str], None],
+    ssl_context: ssl.SSLContext | None = None,
+    web_proxy_listener_ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[Any, asyncio.Event]:
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import register_3rdagent_web_method
     from agent_gateway.channel_manager.web.app_web_handlers import (
@@ -55,6 +58,8 @@ def assemble_web(
         port=web_port,
         path=web_path,
         ws_permessage_deflate=web_ws_deflate,
+        ssl_context=ssl_context,
+        web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
     )
     web_channel = WebChannel(
         web_config, _DummyBus(), agent_client=client,

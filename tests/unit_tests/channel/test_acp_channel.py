@@ -182,6 +182,36 @@ def test_main_passes_explicit_agent_server_url(monkeypatch: pytest.MonkeyPatch):
     assert captured["result"] == "ws://127.0.0.1:19001"
 
 
+def _run_main_with_auto_url(monkeypatch: pytest.MonkeyPatch):
+    import agent_gateway.channel_manager.protocol.acp.acp_connect as module
+
+    captured = {}
+    original_stdout = sys.stdout
+
+    def parse_args(_self):
+        return Namespace(agent_server_url=None, gateway_url=None)
+
+    def fake_run(url):
+        captured["url"] = url
+        return url
+
+    def fake_asyncio_run(result):
+        captured["result"] = result
+        return result
+
+    monkeypatch.setattr("argparse.ArgumentParser.parse_args", parse_args)
+    monkeypatch.setattr(module, "_run", fake_run)
+    monkeypatch.setattr("asyncio.run", fake_asyncio_run)
+    monkeypatch.delenv("GATEWAY_URL", raising=False)
+    monkeypatch.setenv("GATEWAY_HOST", "127.0.0.1")
+    monkeypatch.setenv("GATEWAY_PORT", "19001")
+    try:
+        module.main()
+    finally:
+        sys.stdout = original_stdout
+    return captured["url"]
+
+
 @pytest.mark.asyncio
 async def test_jsonrpc_initialize_and_session_new(monkeypatch):
     fake_stdin = FakeStdin(
