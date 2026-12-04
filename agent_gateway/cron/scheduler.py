@@ -1167,14 +1167,8 @@ class CronSchedulerService:
         if watch is None:
             return
 
-        async def _reload() -> None:
-            try:
-                await self.reload()
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("[Cron] store watch reload failed: %s", exc)
-
         try:
-            await watch(_reload)
+            await watch(self.reload)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[Cron] store watch exited: %s", exc)
 

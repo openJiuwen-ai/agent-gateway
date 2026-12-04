@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -335,3 +336,47 @@ async def test_watch_triggers_scheduler_reload():
         assert svc._jobs[job.id].name == "watched"
     finally:
         await svc.stop()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_retries_failed_reload_without_another_etcd_change(monkeypatch):
+    from agent_gateway.cron.scheduler import CronSchedulerService
+
+    monkeypatch.delenv("AGENTOS_WORKSPACE_AFFINITY", raising=False)
+    monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
+    monkeypatch.setattr("agent_gateway.runtime.cron.etcd_store._CONNECT_INITIAL_DELAY", 0)
+    store, client = _store()
+    midnight = datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()
+    scheduler = CronSchedulerService(
+        store=store, agent_client=AsyncMock(), message_handler=AsyncMock(), now_fn=lambda: midnight,
+    )
+    job = await store.create_job(
+        name="daily", cron_expr="0 9 * * *", timezone="UTC", description="daily", targets="web",
+    )
+
+    def push_times():
+        return [at for at, _, event in scheduler._events if event.kind == "push" and event.job_id == job.id]
+
+    await scheduler.start()
+    try:
+        await asyncio.wait_for(client.watch_started.wait(), timeout=2)
+        assert push_times() == [midnight + 9 * 3600]
+        client.watch_started.clear()
+        await store.update_job(job.id, {"cron_expr": "0 10 * * *"})
+        original_list = store.list_jobs
+        attempts = 0
+
+        async def list_jobs():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient reload failure")
+            return await original_list()
+
+        monkeypatch.setattr(store, "list_jobs", list_jobs)
+        await client.watch_queue.put([EtcdKv(key=store._job_key(job.id), value=b"{}", mod_revision=client.revision)])
+        await asyncio.wait_for(client.watch_started.wait(), timeout=2)
+        assert attempts == 2
+        assert push_times() == [midnight + 10 * 3600]
+    finally:
+        await scheduler.stop()
