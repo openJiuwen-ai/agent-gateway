@@ -72,6 +72,30 @@ def _telegram(monkeypatch):
     return instances
 
 
+def _dingtalk(monkeypatch):
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            # 与真实通道一致：默认应用 app_id 固定为 default，非默认才用 client_id。
+            self.app_id = 'default' if config.is_default else config.client_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    return instances
+
+
 async def test_disabled_placeholder_channels_do_not_import_their_sdks(monkeypatch):
     from agent_gateway.application import optional_channels
 
@@ -336,6 +360,48 @@ async def test_shutdown_cancels_configuration_and_joins_background_stop(monkeypa
     channel.stop.assert_awaited_once()
 
 
+async def test_dingtalk_shutdown_waits_for_start_task_before_stop(monkeypatch):
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    events = []
+    started = asyncio.Event()
+
+    class Config:
+        @classmethod
+        def model_validate(cls, settings):
+            return SimpleNamespace(**settings)
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus):
+            self.config = config
+            self.on_message = Mock()
+            self.start_task = None
+
+        async def start(self):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                events.append('task_stopped')
+
+        async def stop(self):
+            events.append('stopped')
+
+    monkeypatch.setattr(module, 'DingTalkConfig', Config)
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'cli', 'client_secret': 'secret', 'allow_from': []},
+        ]})
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await owner.stop_channels()
+        assert events == ['task_stopped', 'stopped']
+    finally:
+        await _close(owner)
+
+
 async def test_shutdown_stops_owned_channel_once_and_preserves_web_resources(monkeypatch):
     instances = _telegram(monkeypatch)
     owner, manager = _owner()
@@ -427,6 +493,91 @@ async def test_other_single_channels_keep_one_task_and_disable(monkeypatch, plat
         await manager.set_conf(platform, {'enabled': False})
         instances[0].stop.assert_awaited_once()
         assert manager.get_channel(platform) is None
+    finally:
+        await _close(owner)
+
+
+async def test_late_config_callback_uses_latest_committed_snapshot(monkeypatch):
+    instances = _telegram(monkeypatch)
+    owner, manager = _owner()
+    first = {'enabled': True, 'bot_token': 'test-token-one'}
+    second = {'enabled': True, 'bot_token': 'test-token-two'}
+    try:
+        await manager.set_conf('telegram', first)
+        await instances[0].started.wait()
+        await manager.set_conf('telegram', second)
+        await instances[1].started.wait()
+        # 较早的配置回调在新配置提交后迟到：锁内应以 manager 最新配置为准，不能回退实例。
+        await owner._apply_channel_config({'telegram': dict(first)})
+        assert len(instances) == 2
+        assert manager.get_conf('telegram') == second
+    finally:
+        await _close(owner)
+
+
+_WECOM_AVATAR_CONF = {
+    'enabled': True,
+    'bot_id': 'test-bot',
+    'secret': 'test-secret',
+    'my_user_id': 'me',
+    'bot_name': 'bot',
+}
+
+
+def _wecom_digital_avatar(monkeypatch):
+    connect = importlib.import_module('agent_gateway.channel_manager.im_platforms.wecom.wecom_connect')
+    adapter_module = importlib.import_module('agent_gateway.channel_manager.im_platforms.wecom.wecom_im_adapter')
+    adapters = []
+
+    class Adapter:
+        def __init__(self, *, my_user_id='', bot_name=''):
+            self.my_user_id = my_user_id
+            self.bot_name = bot_name
+            adapters.append(self)
+
+    class Channel:
+        channel_id = 'wecom'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(connect, 'WecomChannel', Channel)
+    monkeypatch.setattr(adapter_module, 'WecomIMPlatformAdapter', Adapter)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(register_adapter=Mock(), unregister_adapter=Mock())
+    owner._im_outbound = SimpleNamespace(register_adapter=Mock(), unregister_adapter=Mock())
+    return owner, manager, adapters
+
+
+async def test_wecom_digital_avatar_adapter_is_unregistered_on_disable(monkeypatch):
+    owner, manager, adapters = _wecom_digital_avatar(monkeypatch)
+    try:
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True})
+        assert (adapters[0].my_user_id, adapters[0].bot_name) == ('me', 'bot')
+        owner._im_inbound.register_adapter.assert_called_once_with('wecom', adapters[0])
+        owner._im_outbound.register_adapter.assert_called_once_with('wecom', adapters[0])
+        await manager.set_conf('wecom', {'enabled': False})
+        owner._im_inbound.unregister_adapter.assert_called_once_with('wecom')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('wecom')
+    finally:
+        await _close(owner)
+
+
+async def test_wecom_digital_avatar_adapter_is_unregistered_when_toggled_off(monkeypatch):
+    owner, manager, adapters = _wecom_digital_avatar(monkeypatch)
+    try:
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': True})
+        await manager.set_conf('wecom', {**_WECOM_AVATAR_CONF, 'group_digital_avatar': False})
+        owner._im_inbound.unregister_adapter.assert_called_once_with('wecom')
+        owner._im_outbound.unregister_adapter.assert_called_once_with('wecom')
+        # 关闭开关后的新实例不再创建数字分身 adapter。
+        owner._im_inbound.register_adapter.assert_called_once()
+        assert len(adapters) == 1
     finally:
         await _close(owner)
 
@@ -568,6 +719,46 @@ async def test_feishu_enterprise_bot_key_rename_restarts_instance(monkeypatch):
         assert len(instances) == 2
         instances[0].stop.assert_awaited_once()
         assert instances[1].config.bot_key == 'new-name'
+    finally:
+        await _close(owner)
+
+
+async def test_occupied_channel_key_is_skipped_without_failing_family(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.feishu.feishu_connect')
+    instances = []
+
+    class Channel:
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.app_id = config.app_id
+            self.channel_id = config.channel_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            instances.append(self)
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'FeishuChannel', Channel)
+    owner, manager = _owner()
+    owner._im_inbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    owner._im_outbound = SimpleNamespace(unregister_adapter=Mock(), register_adapter=Mock())
+    occupied = SimpleNamespace(
+        channel_id='feishu', on_message=Mock(), stop=AsyncMock(), start_task=None,
+    )
+    manager.register_channel_by_key(ChannelKey('feishu', 'a'), occupied)
+    try:
+        await manager.set_conf('feishu', {'apps': [
+            {'enabled': True, 'app_id': 'a', 'app_secret': 's'},
+            {'enabled': True, 'app_id': 'b', 'app_secret': 's'},
+        ]})
+        # 冲突键只跳过该实例：新构造的资源被释放，同族另一个应用照常 reconcile。
+        assert [instance.app_id for instance in instances] == ['a', 'b']
+        instances[0].stop.assert_awaited_once()
+        assert manager.get_by_key(ChannelKey('feishu', 'a')) is occupied
+        assert manager.get_by_key(ChannelKey('feishu', 'b')) is instances[1]
     finally:
         await _close(owner)
 
@@ -946,9 +1137,126 @@ async def test_dingtalk_instances_appear_in_unified_runtime_records(monkeypatch)
         rt = owner._runtimes[ChannelKey('dingtalk', 'default')]
         assert rt.channel is instances[0]
         assert rt.state is LifecycleState.RUNNING
-        assert rt.desired.get('apps')
+        assert rt.desired.get('client_id') == 'c1'
+        assert rt.desired.get('is_default') is True
         await _close(owner)
         assert not owner._runtimes
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_local_reload_keeps_unrelated_instance(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    instances = _dingtalk(monkeypatch)
+    owner, manager = _owner()
+    try:
+        apps = [
+            {'enabled': True, 'client_id': 'ordinary', 'client_secret': 's1'},
+            {'enabled': True, 'client_id': 'persistent', 'client_secret': 's2', 'persistent_agent_id': 'agent-1'},
+        ]
+        await manager.set_conf('dingtalk', {'apps': apps})
+        await asyncio.gather(*(channel.started.wait() for channel in instances))
+        default = manager.get_by_key(ChannelKey('dingtalk', 'default'))
+        persistent = manager.get_by_key(ChannelKey('dingtalk', 'persistent'))
+        assert default.config.client_id == 'ordinary'
+        # 仅修改默认应用 secret：持久应用不得重启或注销。
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'ordinary', 'client_secret': 's1-new'},
+            apps[1],
+        ]})
+        assert default.stop.await_count == 1
+        assert persistent.stop.await_count == 0
+        assert manager.get_by_key(ChannelKey('dingtalk', 'persistent')) is persistent
+        assert owner._runtimes[ChannelKey('dingtalk', 'default')].channel.config.client_secret == 's1-new'
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_default_election_flip_rebinds_keys(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    instances = _dingtalk(monkeypatch)
+    owner, manager = _owner()
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'a', 'client_secret': 's'},
+            {'enabled': True, 'client_id': 'b', 'client_secret': 's', 'persistent_agent_id': 'agent-1'},
+        ]})
+        await asyncio.gather(*(channel.started.wait() for channel in instances))
+        assert manager.get_by_key(ChannelKey('dingtalk', 'default')).config.client_id == 'a'
+        # 普通应用从 a 换到 b：default 键重投影，旧普通应用改按 client_id 运行。
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'a', 'client_secret': 's', 'persistent_agent_id': 'agent-2'},
+            {'enabled': True, 'client_id': 'b', 'client_secret': 's'},
+        ]})
+        await asyncio.gather(*(channel.started.wait() for channel in instances))
+        assert manager.get_by_key(ChannelKey('dingtalk', 'default')).config.client_id == 'b'
+        assert manager.get_by_key(ChannelKey('dingtalk', 'a')).config.client_id == 'a'
+        assert manager.get_by_key(ChannelKey('dingtalk', 'b')) is None
+        assert set(owner._runtimes) == {ChannelKey('dingtalk', 'default'), ChannelKey('dingtalk', 'a')}
+    finally:
+        await _close(owner)
+
+
+async def test_dingtalk_key_migration_stops_old_connection_before_new(monkeypatch):
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+    active = {}
+    overlaps = []
+
+    class Channel:
+        channel_id = 'dingtalk'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.client_id = config.client_id
+            self.on_message = Mock()
+
+        async def start(self):
+            if self.client_id in active:
+                overlaps.append(self.client_id)
+            active[self.client_id] = self
+            await asyncio.Event().wait()
+
+        async def stop(self):
+            # 让出一次事件循环，给未停止的旧连接与新连接制造可见的重叠窗口。
+            await asyncio.sleep(0)
+            active.pop(self.client_id, None)
+
+    monkeypatch.setattr(module, 'DingTalkChannel', Channel)
+    owner, manager = _owner()
+
+    async def wait_active(expected):
+        for _ in range(400):
+            if set(active) == set(expected) and all(
+                active[client_id] is manager.get_by_key(key) for client_id, key in expected.items()
+            ):
+                return
+            await asyncio.sleep(0.001)
+        identity = {
+            client_id: active.get(client_id) is manager.get_by_key(key)
+            for client_id, key in expected.items()
+        }
+        raise AssertionError(f'active channels never converged: {sorted(active)}; identity={identity}')
+    try:
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'a', 'client_secret': 's'},
+            {'enabled': True, 'client_id': 'b', 'client_secret': 's', 'persistent_agent_id': 'agent-1'},
+        ]})
+        await wait_active({
+            'a': ChannelKey('dingtalk', 'default'), 'b': ChannelKey('dingtalk', 'b'),
+        })
+        # 默认选举翻转：a 获得绑定、b 变为普通应用，运行键在 default 与 client_id 之间迁移。
+        await manager.set_conf('dingtalk', {'apps': [
+            {'enabled': True, 'client_id': 'a', 'client_secret': 's', 'persistent_agent_id': 'agent-2'},
+            {'enabled': True, 'client_id': 'b', 'client_secret': 's'},
+        ]})
+        await wait_active({
+            'a': ChannelKey('dingtalk', 'a'), 'b': ChannelKey('dingtalk', 'default'),
+        })
+        assert overlaps == []
     finally:
         await _close(owner)
 
@@ -1090,16 +1398,20 @@ async def test_multi_app_change_and_removal_keep_unrelated_instance(monkeypatch)
         await manager.set_conf('feishu', {'apps': apps})
         await asyncio.gather(*(c.started.wait() for c in instances))
         keep = next(c for c in instances if c.app_id == 'keep')
+        # 期望键、注册键与运行记录键保持一致。
+        assert set(owner._runtimes) == {ChannelKey('feishu', 'keep'), ChannelKey('feishu', 'change')}
         # 只修改 change 应用：keep 实例不得被重启。
         apps[1] = {'enabled': True, 'app_id': 'change', 'app_secret': 'new-secret'}
         await manager.set_conf('feishu', {'apps': apps})
         assert keep.stop.await_count == 0
         assert manager.get_by_key(ChannelKey('feishu', 'keep')) is keep
+        assert owner._runtimes[ChannelKey('feishu', 'keep')].channel is keep
         # 删除 change 应用：keep 仍保持运行。
         await manager.set_conf('feishu', {'apps': [apps[0]]})
         assert keep.stop.await_count == 0
         assert manager.get_by_key(ChannelKey('feishu', 'keep')) is keep
         assert manager.get_by_key(ChannelKey('feishu', 'change')) is None
+        assert set(owner._runtimes) == {ChannelKey('feishu', 'keep')}
     finally:
         await _close(owner)
 
@@ -1154,22 +1466,173 @@ async def test_feishu_digital_avatar_adapter_follows_config_order(monkeypatch):
         await _close(owner)
 
 
-async def test_welink_failure_keeps_restart_pending_and_reuses_runtime(monkeypatch):
-    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.welink.welink_runtime')
-    runtime = SimpleNamespace(apply=AsyncMock(side_effect=[RuntimeError('CLI unavailable'), None]), stop=AsyncMock())
-    factory = Mock(return_value=runtime)
-    monkeypatch.setattr(module, 'WelinkRuntime', factory)
+async def test_welink_failure_keeps_restart_pending_and_reuses_runtime(monkeypatch, tmp_path):
+    from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import WelinkRuntime
+
+    monkeypatch.setattr(WelinkRuntime, 'reconcile_reader', AsyncMock())
+    monkeypatch.setattr(WelinkRuntime, 'stop_reader', AsyncMock())
     owner, manager = _owner()
+    started = asyncio.Event()
+
+    async def start():
+        started.set()
+        await asyncio.Event().wait()
+
+    channel = SimpleNamespace(
+        channel_id='welink', app_id='ak-a', config=SimpleNamespace(agent_id='a'),
+        on_message=Mock(), stop=AsyncMock(), start=start, _running=True,
+    )
+    create = AsyncMock(side_effect=[RuntimeError('CLI unavailable'), channel])
+    monkeypatch.setattr(owner, '_create_welink', create)
+    conf = {
+        'enabled': True, 'cli_authorized': True, 'account': 'reader',
+        'reader_credential_dir': str(tmp_path / 'reader'),
+        'bindings': [{
+            'persistent_agent_id': 'a', 'assistant_credential_id': 'ak-a',
+            'assistant_secret': 'secret-a', 'credential_dir': str(tmp_path / 'a'), 'enabled': True,
+        }],
+    }
     try:
-        conf = {'enabled': False}
         with pytest.raises(RuntimeError, match='CLI unavailable'):
             await manager.set_conf('welink', conf)
         assert manager.get_conf('welink') == {}
+        runtime = owner._welink_runtime_instance
         await manager.set_conf('welink', conf)
-        factory.assert_called_once()
-        assert runtime.apply.await_count == 2
+        assert owner._welink_runtime_instance is runtime
+        assert create.await_count == 2
+        await asyncio.wait_for(started.wait(), timeout=2)
         await _close(owner)
-        runtime.stop.assert_awaited_once()
+        channel.stop.assert_awaited()
+    finally:
+        await _close(owner)
+
+
+async def test_welink_binding_partial_reload_keeps_other_channel_and_reader(monkeypatch, tmp_path):
+    from agent_gateway.channel_manager.im_platforms.welink import welink_connect
+    from agent_gateway.channel_manager.im_platforms.welink.welink_reader import WelinkReader
+    from agent_gateway.routing.keys import ChannelKey
+
+    class Channel:
+        channel_id = 'welink'
+
+        def __init__(self, config, bus):
+            self.config = config
+            self.app_id = config.assistant_credential_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+            self.started = asyncio.Event()
+            self.inbound = None
+
+        def set_inbound_handler(self, handler):
+            self.inbound = handler
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    async def wait_forever(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(welink_connect, 'WelinkChannel', Channel)
+    monkeypatch.setattr(WelinkReader, 'run', wait_forever)
+    owner, manager = _owner()
+    base = {
+        'enabled': True, 'cli_authorized': True, 'account': 'reader',
+        'reader_credential_dir': str(tmp_path / 'reader'),
+        'bindings': [
+            {'persistent_agent_id': 'a', 'assistant_credential_id': 'ak-a', 'assistant_secret': 'sa',
+             'credential_dir': str(tmp_path / 'a'), 'enabled': True},
+            {'persistent_agent_id': 'b', 'assistant_credential_id': 'ak-b', 'assistant_secret': 'sb',
+             'credential_dir': str(tmp_path / 'b'), 'enabled': True},
+        ],
+    }
+    try:
+        await manager.set_conf('welink', base)
+        alpha = owner._runtimes[ChannelKey('welink', 'ak-a')].channel
+        beta = owner._runtimes[ChannelKey('welink', 'ak-b')].channel
+        beta_task = beta.start_task
+        await asyncio.wait_for(asyncio.gather(alpha.started.wait(), beta.started.wait()), timeout=2)
+        runtime = owner._welink_runtime_instance
+        reader = runtime.reader
+        assert reader.channels is runtime.channel_view
+        # 只轮换 A 的 secret：B 的 channel/task 不变，reader 不重建。
+        rotated = {**base, 'bindings': [
+            {**base['bindings'][0], 'assistant_secret': 'rotated'}, base['bindings'][1],
+        ]}
+        await manager.set_conf('welink', rotated)
+        assert owner._runtimes[ChannelKey('welink', 'ak-b')].channel is beta
+        assert beta.start_task is beta_task
+        rotated_alpha = owner._runtimes[ChannelKey('welink', 'ak-a')].channel
+        assert rotated_alpha is not alpha
+        assert runtime.reader is reader
+        assert runtime.channel_view == {'ak-a': rotated_alpha, 'ak-b': beta}
+        # 删除 B：A 的 channel/task 不变，reader 不重建，视图原地收缩。
+        await manager.set_conf('welink', {**rotated, 'bindings': [rotated['bindings'][0]]})
+        assert owner._runtimes[ChannelKey('welink', 'ak-a')].channel is rotated_alpha
+        assert runtime.reader is reader
+        assert runtime.channel_view == {'ak-a': rotated_alpha}
+        # 最后一个 binding 删除：reader 停止且视图清空。
+        await manager.set_conf('welink', {**rotated, 'bindings': []})
+        assert runtime.reader is None and not runtime.channel_view
+    finally:
+        await _close(owner)
+
+
+async def test_welink_partial_start_failure_resyncs_view_and_restarts_reader(monkeypatch, tmp_path):
+    from agent_gateway.channel_manager.im_platforms.welink import welink_connect
+    from agent_gateway.channel_manager.im_platforms.welink.welink_reader import WelinkReader
+    from agent_gateway.routing.keys import ChannelKey
+
+    class Channel:
+        channel_id = 'welink'
+
+        def __init__(self, config, bus):
+            if config.assistant_secret == 'broken':
+                raise RuntimeError('binding start failed')
+            self.config = config
+            self.app_id = config.assistant_credential_id
+            self.on_message = Mock()
+            self.stop = AsyncMock()
+
+        def set_inbound_handler(self, handler):
+            pass
+
+        async def start(self):
+            await asyncio.Event().wait()
+
+    async def wait_forever(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(welink_connect, 'WelinkChannel', Channel)
+    monkeypatch.setattr(WelinkReader, 'run', wait_forever)
+    owner, manager = _owner()
+    base = {
+        'enabled': True, 'cli_authorized': True, 'account': 'reader',
+        'reader_credential_dir': str(tmp_path / 'reader'),
+        'bindings': [
+            {'persistent_agent_id': 'a', 'assistant_credential_id': 'ak-a', 'assistant_secret': 'sa',
+             'credential_dir': str(tmp_path / 'a'), 'enabled': True},
+            {'persistent_agent_id': 'b', 'assistant_credential_id': 'ak-b', 'assistant_secret': 'sb',
+             'credential_dir': str(tmp_path / 'b'), 'enabled': True},
+        ],
+    }
+    try:
+        await manager.set_conf('welink', base)
+        runtime = owner._welink_runtime_instance
+        assert runtime.reader is not None
+        # reader 设置与 B 的凭据同时变化，且 B 启动失败：视图与 reader 仍须反映实际存活实例。
+        broken = {
+            **base, 'poll_interval_seconds': 5,
+            'bindings': [base['bindings'][0], {**base['bindings'][1], 'assistant_secret': 'broken'}],
+        }
+        with pytest.raises(RuntimeError, match='binding start failed'):
+            await manager.set_conf('welink', broken)
+        alive = owner._runtimes[ChannelKey('welink', 'ak-a')].channel
+        assert owner._runtimes[ChannelKey('welink', 'ak-b')].channel is None
+        assert runtime.channel_view == {'ak-a': alive}
+        assert runtime.reader is not None
+        assert runtime.reader.channels is runtime.channel_view
+        assert runtime.reader_settings.poll_interval_seconds == 5
     finally:
         await _close(owner)
 
@@ -1503,3 +1966,59 @@ async def test_real_revision_edit_invalidates_retry_without_overwriting_user_cho
     assert len(instances) == (1 if replacement['enabled'] else 0)
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
+
+
+def test_build_specs_keys_match_declared_instance_identity():
+    from agent_gateway.routing.keys import ChannelKey
+
+    owner, _ = _owner()
+    feishu = owner._build_specs('feishu', {'apps': [
+        {'enabled': True, 'app_id': 'cli_a', 'app_secret': 's'},
+        {'enabled': True, 'app_id': 'cli_b', 'app_secret': 's'},
+    ]})
+    assert set(feishu) == {ChannelKey('feishu', 'cli_a'), ChannelKey('feishu', 'cli_b')}
+
+    enterprise = owner._build_specs(
+        'feishu_enterprise', {'bot-a': {'enabled': True, 'app_id': 'app-a', 'app_secret': 's'}},
+    )
+    assert set(enterprise) == {ChannelKey('feishu_enterprise:app-a', 'app-a')}
+
+    xiaoyi = owner._build_specs(
+        'xiaoyi', {'apps': [{'enabled': True, 'ak': 'a', 'sk': 's', 'agent_id': 'agent-a'}]},
+    )
+    assert set(xiaoyi) == {ChannelKey('xiaoyi', 'agent-a')}
+
+    for family, section in (
+        ('telegram', {'enabled': True, 'bot_token': 't'}),
+        ('discord', {'enabled': True, 'bot_token': 't'}),
+        ('wecom', {'enabled': True, 'bot_id': 'b', 'secret': 's'}),
+    ):
+        assert set(owner._build_specs(family, section)) == {ChannelKey(family, 'default')}
+
+
+def test_dingtalk_keys_follow_real_channel_app_id_projection():
+    from agent_gateway.channel_manager.im_platforms.dingtalk.configuration import dingtalk_channel_settings
+    from agent_gateway.routing.keys import ChannelKey
+
+    module = importlib.import_module('agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect')
+
+    def keys(section):
+        settings = dingtalk_channel_settings(section, api_base='https://api', oapi_base='https://oapi')
+        # 用真实配置模型与真实 app_id 语义计算运行键，避免替身与实现共同漂移。
+        return {
+            ChannelKey('dingtalk', module.DingTalkChannel(
+                module.DingTalkConfig.model_validate(item), Mock(),
+            ).app_id)
+            for item in settings
+        }
+
+    assert keys({'apps': [
+        {'enabled': True, 'client_id': 'ordinary', 'client_secret': 's'},
+        {'enabled': True, 'client_id': 'persistent', 'client_secret': 's', 'persistent_agent_id': 'agent-1'},
+    ]}) == {ChannelKey('dingtalk', 'default'), ChannelKey('dingtalk', 'persistent')}
+
+    # 默认选举按完整应用列表重算：普通应用换人后 default 键随之重投影。
+    assert keys({'apps': [
+        {'enabled': True, 'client_id': 'bound', 'client_secret': 's', 'persistent_agent_id': 'agent-2'},
+        {'enabled': True, 'client_id': 'ordinary', 'client_secret': 's'},
+    ]}) == {ChannelKey('dingtalk', 'bound'), ChannelKey('dingtalk', 'default')}
