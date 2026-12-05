@@ -1,0 +1,139 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""身份中心的会话接口客户端。
+
+``GET /v1/auth/user-session`` 用请求头里的凭据换回当前用户和组织列表。响应归为三类：
+通过（``IdentityCenterUser``）、拒绝（``IdentityCenterDenied``，携带 401 或 403）、
+不可用（``IdentityCenterUnavailable``：超时、网络错误、其他错误状态码、正文不是 JSON
+或缺少字段）。调用方据此区分“会话无效”和“依赖故障”，后者不能当成拒绝。
+
+每次调用都发起一次请求，不重试，也不缓存：用户状态和组织列表以身份中心的当前数据为准。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from http.cookies import CookieError, SimpleCookie
+from typing import Any, Mapping
+from urllib.parse import unquote
+
+import httpx
+
+_SESSION_PATH = "/v1/auth/user-session"
+_USER_SURFACE_HEADER = "X-Jiuwen-Web-Surface"
+_NO_ORG = "__none__"
+# 访问令牌所在的 cookie；请求头 Authorization 优先于它。
+_TOKEN_COOKIE = "openjiuwen_user_access_token"
+
+
+class IdentityCenterDenied(Exception):
+    """身份中心明确拒绝了这份凭据；``status`` 是它返回的 401 或 403。"""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(f"user session denied (status={status})")
+        self.status = status
+
+
+class IdentityCenterUnavailable(Exception):
+    """身份中心没有给出可用的答复：既不能放行，也不能判定为拒绝。"""
+
+
+@dataclass(frozen=True)
+class IdentityCenterUser:
+    """通过认证的用户。``groups`` 是组织标识到显示名称的映射。"""
+
+    user_id: str
+    groups: Mapping[str, str] = field(default_factory=dict)
+
+
+def header_values(headers: Any, name: str) -> list[str]:
+    """某个请求头的全部值。兼容 Starlette、websockets 和普通映射三种头容器。"""
+    for getter in ("getlist", "get_all"):
+        get_values = getattr(headers, getter, None)
+        if callable(get_values):
+            return [str(value) for value in get_values(name)]
+    items = getattr(headers, "items", None)
+    if not callable(items):
+        return []
+    return [str(value) for key, value in items() if str(key).lower() == name.lower()]
+
+
+def platform_credential(headers: Any) -> str:
+    """从请求头或 cookie 中取出调用身份中心用的 ``Authorization`` 值；没有时返回空串。"""
+    for value in header_values(headers, "authorization"):
+        if value:
+            return value
+    for cookie_header in header_values(headers, "cookie"):
+        jar = SimpleCookie()
+        try:
+            jar.load(cookie_header)
+        except CookieError:
+            continue
+        morsel = jar.get(_TOKEN_COOKIE)
+        if morsel is None:
+            continue
+        token = unquote(morsel.value or "")
+        if token:
+            return f"Bearer {token}"
+    return ""
+
+
+class IdentityCenterClient:
+    """调用身份中心的会话接口。``transport`` 供测试替换，生产环境留空。"""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout: float = 15.0,
+        connect_timeout: float = 5.0,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self._base_url = str(base_url or "").strip().rstrip("/")
+        self._timeout = httpx.Timeout(timeout, connect=connect_timeout)
+        self._transport = transport
+
+    async def user_session(self, authorization: str) -> IdentityCenterUser:
+        """校验一份凭据。``authorization`` 是请求头 ``Authorization`` 的原值。"""
+        try:
+            async with httpx.AsyncClient(
+                timeout=self._timeout, trust_env=False, transport=self._transport
+            ) as client:
+                response = await client.get(
+                    f"{self._base_url}{_SESSION_PATH}",
+                    headers={"Authorization": authorization, _USER_SURFACE_HEADER: "user"},
+                )
+        except httpx.HTTPError as exc:
+            # 类名足以定位问题；异常文本里可能带有 URL，不写入日志。
+            raise IdentityCenterUnavailable(type(exc).__name__) from exc
+        if response.status_code in (401, 403):
+            raise IdentityCenterDenied(response.status_code)
+        if response.status_code >= 400:
+            raise IdentityCenterUnavailable(f"status={response.status_code}")
+        return _parse_user(response)
+
+
+def _parse_user(response: httpx.Response) -> IdentityCenterUser:
+    try:
+        body = response.json()
+        user_id = body["user_id"]
+        if not isinstance(user_id, str) or not user_id:
+            raise ValueError("user_id")
+        groups = {
+            item["group_id"]: item.get("display_name") or item["group_id"]
+            for item in body["orgs"]
+            if item["group_id"] != _NO_ORG
+        }
+    except (ValueError, KeyError, TypeError) as exc:
+        raise IdentityCenterUnavailable("malformed response") from exc
+    return IdentityCenterUser(user_id=user_id, groups=groups)
+
+
+__all__ = [
+    "IdentityCenterClient",
+    "IdentityCenterDenied",
+    "IdentityCenterUnavailable",
+    "IdentityCenterUser",
+    "header_values",
+    "platform_credential",
+]
