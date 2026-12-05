@@ -23,6 +23,7 @@ from e2a.models import E2AEnvelope
 from e2a.message import ReqMethod
 
 from agent_gateway.channel_manager.base import ChannelType
+from agent_gateway.common.retry import jittered_delay
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.channel_manager.web.channel_sync import (
     merge_channel_snapshots,
@@ -346,6 +347,11 @@ _RETIRED_SANDBOX_LOG_EVERY = 10
 # 同一个 attempt 的创建结果不确定时，首次 + 最多 3 次同名重放；超限后
 # 退役当前实例并转 FAILED，避免确定性 5xx 让用户永远停在 pending。
 _MAX_UNCERTAIN_CREATE_ATTEMPTS = 4
+# 当前请求内的自动续建与跨请求总次数是两个独立上限：前者避免单次请求
+# 长期占用，后者避免确定性的平台错误让同一个 attempt 永远重放。
+_AUTO_RESUME_MAX_RETRIES = 3
+_AUTO_RESUME_INITIAL_BACKOFF_SECONDS = 0.5
+_AUTO_RESUME_MAX_BACKOFF_SECONDS = 2.0
 
 # 注册中心写操作的指数退避重试：初始 1s、倍率 2、上限 30s。
 # 连接类错误（RegistryConnectionError / 5xx）按此退避重试直至成功、agent 被
@@ -3522,7 +3528,8 @@ class ManagedRouter(SouthboundAgentClient):
         if attempt.uncertain_attempts < _MAX_UNCERTAIN_CREATE_ATTEMPTS:
             lifecycle.attempt = attempt
             raise AgentRebuildPending(
-                "AGENT_REBUILD_PENDING: the create result is unknown"
+                "AGENT_REBUILD_PENDING: the create result is unknown",
+                resume_same_attempt=True,
             ) from exc
 
         self._fence_retired_instance(lifecycle, attempt.deterministic_id)
@@ -3555,6 +3562,12 @@ class ManagedRouter(SouthboundAgentClient):
                 attempt.sandbox = await attempt.create()
         except (TimeoutError, AgentTimeoutError, AgentCreateUncertainError) as exc:
             await self._replay_or_fail_uncertain_create(lifecycle, attempt, exc)
+        except AgentRequestNotSentError as exc:
+            lifecycle.attempt = attempt
+            raise AgentRebuildPending(
+                "AGENT_REBUILD_PENDING: create request was not sent",
+                resume_same_attempt=True,
+            ) from exc
         except AgentGenerationMismatchError as exc:
             # A replay may find a name owned by another generation.
             lifecycle.attempt = None
@@ -3563,14 +3576,15 @@ class ManagedRouter(SouthboundAgentClient):
             status = getattr(exc, "status_code", None)
             if isinstance(exc, AgentApiError) and status == 429:
                 # 429 未创建新沙箱，但上一次结果不确定的 POST 可能已经建好实例。
-                # 保留 attempt 让下次请求重放，不要退役并删除这个可能存活的实例。
+                # 保留 attempt 供当前请求自动续建；预算耗尽后由后续请求继续。
                 raise AgentRebuildPending(
-                    "AGENT_REBUILD_PENDING: replacement creation was rate limited"
+                    "AGENT_REBUILD_PENDING: replacement creation was rate limited",
+                    resume_same_attempt=True,
                 ) from exc
             if isinstance(exc, AgentApiError) and (
                 status == 408 or (isinstance(status, int) and status >= 500)
             ):
-                # 408/5xx 的结果不确定：保留 attempt，下一次请求重放同一名称。
+                # 408/5xx 的结果不确定：保留 attempt，优先在当前请求内续建。
                 await self._replay_or_fail_uncertain_create(lifecycle, attempt, exc)
             # Retire this name so the next request starts a new generation instead of replaying a refused create.
             self._fence_retired_instance(lifecycle, attempt.deterministic_id)
@@ -3582,13 +3596,19 @@ class ManagedRouter(SouthboundAgentClient):
         self,
         lifecycle: _SandboxLifecycle,
         attempt: _SandboxAttempt,
+        deadline: float,
     ) -> SandboxInfo:
         if not lifecycle.retired_instance and lifecycle.attempt is None:
             try:
-                return await attempt.create()
+                async with asyncio.timeout_at(deadline):
+                    return await attempt.create()
             except AgentRequestNotSentError as exc:
-                raise AgentRebuildPending("AGENT_REBUILD_PENDING: create request was not sent") from exc
-            except (AgentTimeoutError, AgentCreateUncertainError) as exc:
+                lifecycle.attempt = attempt
+                raise AgentRebuildPending(
+                    "AGENT_REBUILD_PENDING: create request was not sent",
+                    resume_same_attempt=True,
+                ) from exc
+            except (TimeoutError, AgentTimeoutError, AgentCreateUncertainError) as exc:
                 # Keep this attempt so later callers replay the same name
                 # instead of minting a generation that could orphan this POST.
                 await self._replay_or_fail_uncertain_create(lifecycle, attempt, exc)
@@ -3607,11 +3627,10 @@ class ManagedRouter(SouthboundAgentClient):
                         f"limited: {exc}"
                     ) from exc
                 if status == 408 or (isinstance(status, int) and status >= 500):
-                    # 408/5xx 的结果不确定：保留 attempt，下一次请求重放同一名称。
+                    # 408/5xx 的结果不确定：保留 attempt，优先在当前请求内续建。
                     await self._replay_or_fail_uncertain_create(lifecycle, attempt, exc)
                 raise
 
-        deadline = asyncio.get_running_loop().time() + self._probe_settings.wait_running_timeout_seconds
         lifecycle.attempt = attempt
         if attempt.sandbox is None:
             if lifecycle.retired_instance:
@@ -3638,17 +3657,115 @@ class ManagedRouter(SouthboundAgentClient):
             await self._request_sandbox_delete(lifecycle)
             raise AgentRebuildPending("AGENT_REBUILD_PENDING: replacement sandbox failed to start") from exc
         except AgentNotVisibleError as exc:
-            if sandbox.sandbox_id == attempt.deterministic_id:
-                # A later caller can retry this same physical name after
-                # the acknowledged instance remains invisible.
+            resume_same_attempt = sandbox.sandbox_id == attempt.deterministic_id
+            if resume_same_attempt:
+                # Retry the same physical name after the acknowledged instance
+                # becomes visible; never mint another generation for this state.
                 attempt.sandbox = None
-            raise AgentRebuildPending("AGENT_REBUILD_PENDING: replacement sandbox is not visible yet") from exc
+            raise AgentRebuildPending(
+                "AGENT_REBUILD_PENDING: replacement sandbox is not visible yet",
+                resume_same_attempt=resume_same_attempt,
+            ) from exc
         except AgentApiError as exc:
             # Keep the candidate so the next caller can resume polling it.
-            raise AgentRebuildPending("AGENT_REBUILD_PENDING: replacement sandbox is not verified yet") from exc
+            raise AgentRebuildPending(
+                "AGENT_REBUILD_PENDING: replacement sandbox is not verified yet",
+                resume_same_attempt=True,
+            ) from exc
         self._clear_retired_instance(lifecycle)
         lifecycle.attempt = None
         return sandbox
+
+    async def _provision_sandbox_with_auto_resume(
+        self,
+        lifecycle: _SandboxLifecycle,
+        attempt: _SandboxAttempt,
+        *,
+        agent_info: AgentInfo,
+        operation: TraceOperation | None,
+    ) -> SandboxInfo:
+        """Resume a safe attempt inside the current request and one shared budget."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._probe_settings.wait_running_timeout_seconds
+        auto_attempt = 0
+        backoff = _AUTO_RESUME_INITIAL_BACKOFF_SECONDS
+        while True:
+            try:
+                sandbox = await self._provision_sandbox(lifecycle, attempt, deadline)
+            except AgentRebuildPending as exc:
+                if not exc.resume_same_attempt or lifecycle.attempt is not attempt:
+                    raise
+                remaining = deadline - loop.time()
+                reason = ""
+                delay = 0.0
+                if auto_attempt >= _AUTO_RESUME_MAX_RETRIES:
+                    reason = "retry_limit"
+                elif remaining <= 0:
+                    reason = "deadline"
+                else:
+                    delay = min(jittered_delay(backoff), remaining)
+                    if delay >= remaining:
+                        reason = "deadline"
+                if reason:
+                    log_agentos(
+                        logger,
+                        logging.WARNING,
+                        "sandbox.create.resume.exhausted",
+                        user_id=agent_info.user_id,
+                        session_id=str(agent_info.metadata.get("session_id") or ""),
+                        agent_type=agent_info.agent_type,
+                        instance=attempt.deterministic_id,
+                        attempt=auto_attempt,
+                        uncertain_attempts=attempt.uncertain_attempts,
+                        remaining_s=f"{max(0.0, remaining):.3f}",
+                        reason=reason,
+                        error=str(exc),
+                    )
+                    if operation is not None:
+                        operation.event(
+                            "agent.create.resume.exhausted",
+                            {"attempt": auto_attempt, "reason": reason},
+                        )
+                    raise
+                auto_attempt += 1
+                log_agentos(
+                    logger,
+                    logging.INFO,
+                    "sandbox.create.resume.scheduled",
+                    user_id=agent_info.user_id,
+                    session_id=str(agent_info.metadata.get("session_id") or ""),
+                    agent_type=agent_info.agent_type,
+                    instance=attempt.deterministic_id,
+                    attempt=auto_attempt,
+                    uncertain_attempts=attempt.uncertain_attempts,
+                    delay_s=f"{delay:.3f}",
+                    remaining_s=f"{remaining:.3f}",
+                    error=str(exc),
+                )
+                if operation is not None:
+                    operation.event(
+                        "agent.create.resume",
+                        {
+                            "attempt": auto_attempt,
+                            "instance_id": attempt.deterministic_id,
+                        },
+                    )
+                await asyncio.sleep(delay)
+                backoff = min(backoff * 2, _AUTO_RESUME_MAX_BACKOFF_SECONDS)
+                continue
+            if auto_attempt:
+                log_agentos(
+                    logger,
+                    logging.INFO,
+                    "sandbox.create.resume.succeeded",
+                    user_id=agent_info.user_id,
+                    session_id=str(agent_info.metadata.get("session_id") or ""),
+                    agent_type=agent_info.agent_type,
+                    instance=attempt.deterministic_id,
+                    attempt=auto_attempt,
+                    uncertain_attempts=attempt.uncertain_attempts,
+                )
+            return sandbox
 
     def _sandbox_physical_name(self, agent_info: AgentInfo) -> str:
         return f"gateway-{agent_info.agent_id}"
@@ -3847,7 +3964,9 @@ class ManagedRouter(SouthboundAgentClient):
                     attempt = lifecycle.attempt or _SandboxAttempt(
                         generation, deterministic_agent_instance_id(namespace, physical_name), _create_sandbox_once,
                     )
-                    sandbox = await self._provision_sandbox(lifecycle, attempt)
+                    sandbox = await self._provision_sandbox_with_auto_resume(
+                        lifecycle, attempt, agent_info=agent_info, operation=operation,
+                    )
                     lifecycle.shared_sandbox = sandbox if sandbox.sandbox_id == attempt.deterministic_id else None
                     lifecycle.shared_sandbox_owner = agent_info.agent_id if lifecycle.shared_sandbox else ""
                 # Protect the result before AgentManager publishes it as READY.
