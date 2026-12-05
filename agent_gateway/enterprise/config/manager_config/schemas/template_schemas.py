@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from .advanced_config_fields import DEFAULT_ADVANCED_CONFIG_SWITCHES
+from .a2ui_fields import DEFAULT_A2UI_PROTOCOL_VERSION, DEFAULT_A2UI_SWITCHES
 from .safe_text import SafeTextMixin
 
 
@@ -414,6 +415,32 @@ class AdvancedConfigTemplateCreateRequest(AdvancedConfigTemplateUpdateRequest):
     a4p_enabled: bool = Field(default=DEFAULT_ADVANCED_CONFIG_SWITCHES["a4p_enabled"])
     enable_kv_cache_affinity: bool = Field(
         default=DEFAULT_ADVANCED_CONFIG_SWITCHES["enable_kv_cache_affinity"]
+    )
+
+
+class A2UITemplateUpdateRequest(SafeTextMixin):
+    """对齐 a2ui_template。``enabled`` 是配方是否启用，``a2ui_enabled`` 才是界面开关。"""
+
+    template_name: str = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    enabled: bool = Field(default=None)
+    a2ui_enabled: bool = Field(default=None)
+    protocol_version: str = Field(default=None, min_length=1, max_length=16)
+    stream_validation_enabled: bool = Field(default=None)
+    dev_smoke_tools_enabled: bool = Field(default=None)
+    data: dict[str, Any] | None = None
+
+
+class A2UITemplateCreateRequest(A2UITemplateUpdateRequest):
+    template_id: str = Field(..., min_length=1, max_length=100)
+    template_name: str = Field(..., min_length=1, max_length=128)
+    a2ui_enabled: bool = Field(default=DEFAULT_A2UI_SWITCHES["a2ui_enabled"])
+    protocol_version: str = Field(default=DEFAULT_A2UI_PROTOCOL_VERSION, max_length=16)
+    stream_validation_enabled: bool = Field(
+        default=DEFAULT_A2UI_SWITCHES["stream_validation_enabled"]
+    )
+    dev_smoke_tools_enabled: bool = Field(
+        default=DEFAULT_A2UI_SWITCHES["dev_smoke_tools_enabled"]
     )
 
 

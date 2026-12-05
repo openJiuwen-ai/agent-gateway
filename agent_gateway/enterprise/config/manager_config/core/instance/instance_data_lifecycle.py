@@ -33,6 +33,7 @@ INSTANCE_PURGE_TABLES: tuple[str, ...] = (
     "permissions_template",
     "execution_guard_template",
     "advanced_config_template",
+    "a2ui_template",
     "react_template",
     "a2a_outbound_template",
     "a2a_access_policy_template",
