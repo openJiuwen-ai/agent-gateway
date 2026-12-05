@@ -34,6 +34,7 @@ class AuthMethod(StrEnum):
 
     TOKEN = "token"  # AgentOS IAM token；与既有 AuthResult.extensions["auth_method"] 的取值一致
     TRUSTED_HEADER = "trusted-header"  # 按既有信任开关接受客户端传入的身份头
+    PLATFORM_SESSION = "platform-session"  # 企业版用户面：身份中心校验通过的平台会话
     DECLARED = "declared"  # 兼容声明路径，没有认证器参与
 
 

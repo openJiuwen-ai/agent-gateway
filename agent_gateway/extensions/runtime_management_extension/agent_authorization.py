@@ -7,6 +7,10 @@
 
 ``NOT_APPLICABLE`` 把过去都记作 ``return None`` 的四种情况分开：个人版、无方法、方法不在
 范围、非聊天方法缺身份。``DENY`` 的 ``legacy`` 是调用点沿用的 (错误消息, 错误码)。
+
+组织归属：企业版用户面的入口把认证得出的组织列表放在信封的 ``channel_context`` 里
+（``user_groups``）。带了这个列表的请求，``group_id`` 必须属于其中，否则拒绝；规则与
+user-backend 相同。不带列表的请求不做这项核对。
 """
 import logging
 from datetime import datetime, timezone
@@ -18,6 +22,7 @@ from agent_gateway.extensions.auth.authorization import (
     Authorizer,
     Outcome,
 )
+from agent_gateway.common.request_identity import USER_GROUPS_METADATA_KEY
 from agent_gateway.extensions.auth.identity import IdentityContract, IdentitySource
 from agent_gateway.extensions.runtime_management_extension.invoke_ids import (
     routing_triple_from_envelope,
@@ -139,6 +144,10 @@ class AgentAdmissionAuthorizer:
             return AuthorizationDecision.deny(
                 "identity_required", ("Agent routing identity is required", "FORBIDDEN")
             )
+        # 组织归属：入口带上了认证得出的组织列表时，路由里的组织必须是其中之一。
+        groups = (request.principal.extensions or {}).get("groups") if request.principal else None
+        if groups is not None and identity["group_id"] not in groups:
+            return AuthorizationDecision.deny("group_not_member", _DENIED)
         try:
             get_enterprise_record_repository, matches = _enterprise_checkers()
         except FatalRouteError as exc:
@@ -206,14 +215,26 @@ class AgentAdmissionAuthorizer:
         )
 
 
+def _authenticated_groups(envelope: E2AEnvelope) -> dict[str, str] | None:
+    """入口随信封带来的组织列表；没有、或不是映射时返回 None。"""
+    context = getattr(envelope, "channel_context", None)
+    if not isinstance(context, dict):
+        return None
+    groups = context.get(USER_GROUPS_METADATA_KEY)
+    return dict(groups) if isinstance(groups, dict) else None
+
+
 def _request_from_envelope(envelope: E2AEnvelope) -> AuthorizationRequest:
     group_id, bot_id, user_id = routing_triple_from_envelope(envelope)
     method = envelope.method
+    groups = _authenticated_groups(envelope)
+    # 用户取信封里的路由身份：企业版用户面的入口已经用认证结果得出它。
     return AuthorizationRequest(
         principal=IdentityContract(
             user_id=user_id or None,
             scope={"group_id": group_id, "bot_id": bot_id},
             identity_source=IdentitySource.UPSTREAM_DECLARED if user_id else None,
+            extensions={"groups": groups} if groups is not None else {},
         ),
         operation=method or "",
         resource=(AGENT_RESOURCE, bot_id),

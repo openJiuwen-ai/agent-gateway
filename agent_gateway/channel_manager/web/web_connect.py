@@ -967,6 +967,24 @@ class WebChannel(BaseWsChannel):
         routing_key_user_id = cls._routing_key_user_id(connection_user_id, remote)
         return connection_user_id, routing_key_user_id
 
+    @classmethod
+    def _bound_connection_identity(
+        cls,
+        ws: Any,
+        flat_query: dict[str, str],
+        remote: Any,
+    ) -> tuple[str | None, str]:
+        """企业版用户面的连接身份取握手时认证出的用户，其余场景按声明值解析。
+
+        用户面的身份在握手被接受之前已经由平台会话认证得出，随连接带入；这里
+        直接使用，并把连接身份记在连接上，供后续每条消息读取。
+        """
+        bound = getattr(ws, "user_plane_identity", None)
+        if bound is not None:
+            setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, bound.user_id)
+            return bound.user_id, bound.user_id
+        return cls._resolve_ws_identity(ws, flat_query, remote)
+
     async def _invoke_method_handler(
             self,
             invocation: _MethodHandlerInvocation,
@@ -2429,27 +2447,31 @@ class WebChannel(BaseWsChannel):
             await ws.close(code=1008, reason=f"unsupported path: {request_path}")
             return
 
-        connection_user_id, _user_id = self._resolve_ws_identity(
-            ws, _flat_query, remote,
-        )
         # 连接级权威身份：user_id + group/bot/gateway（进站时再拆到顶层 / routing）。
-        # user_id 取上面解析出的连接身份（IAM 启用时即握手校验过的值），其余字段取 query。
-        # 取值规则收在 TrustedHeaderAuthenticator；每次连接记一行门禁决策。
+        # 用户面取握手时认证出的用户，其余取解析出的连接身份（IAM 启用时即握手
+        # 校验过的值），其余字段取 query。取值规则收在 TrustedHeaderAuthenticator；
+        # 每次连接记一行门禁决策。
+        _user_plane = getattr(ws, "user_plane_identity", None)
+        connection_user_id, _user_id = self._bound_connection_identity(ws, _flat_query, remote)
+
         from agent_gateway.enterprise import is_enterprise
 
-        identity = (
-            await UnifiedGate(TrustedHeaderAuthenticator(is_enterprise=is_enterprise)).decide(
-                GateRequest(
-                    entry=GateEntry.WS_HANDSHAKE,
-                    channel="web",
-                    path=raw_path,
-                    query=_flat_query,
-                    headers=_trusted.ws_header_source(ws),
-                    remote=remote,
-                    connection_user_id=getattr(ws, "verified_user_id", None),
+        if _user_plane is not None:
+            identity = _user_plane
+        else:
+            identity = (
+                await UnifiedGate(TrustedHeaderAuthenticator(is_enterprise=is_enterprise)).decide(
+                    GateRequest(
+                        entry=GateEntry.WS_HANDSHAKE,
+                        channel="web",
+                        path=raw_path,
+                        query=_flat_query,
+                        headers=_trusted.ws_header_source(ws),
+                        remote=remote,
+                        connection_user_id=getattr(ws, "verified_user_id", None),
+                    )
                 )
-            )
-        ).identity
+            ).identity
         _routing = dict(identity.scope)
         setattr(ws, "_web_routing", _routing)
         # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，
@@ -2754,7 +2776,7 @@ class WebChannel(BaseWsChannel):
         )
         handler = GitDiffWebSocketHandler(self, registry)
 
-        connection_user_id, _user_id = self._resolve_ws_identity(
+        connection_user_id, _user_id = self._bound_connection_identity(
             ws, flat_query, remote,
         )
         _app_id = flat_query.get("app_id") or "default"
@@ -2809,7 +2831,43 @@ class WebChannel(BaseWsChannel):
                 remote,
             )
 
+    async def _recheck_user_plane(self, ws: Any, bound: Any) -> bool:
+        """企业版用户面：转发一条上行消息之前复核会话、组织归属和实例准入。
+
+        通过返回 True；否则关闭连接并返回 False，这条消息不转发。拒绝的关闭码是
+        1008；身份中心或 Manager 库不可用不是这条消息违反策略，关闭码用 1011。
+
+        同一连接上同时到达的多条消息共用一次进行中的复核。复核结果不在时间上缓存，
+        每一批消息都重新校验，撤销的授权最迟在下一条消息生效。
+        """
+        pending = getattr(ws, "_user_plane_recheck", None)
+        if pending is None or pending.done():
+            from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+                get_user_plane_gate,
+            )
+
+            pending = asyncio.ensure_future(get_user_plane_gate().recheck(bound))
+            setattr(ws, "_user_plane_recheck", pending)
+        # shield：某个消息的处理被取消时，不取消其他消息正在共用的这次复核。
+        verdict = await asyncio.shield(pending)
+        if verdict.allowed:
+            return True
+        logger.warning(
+            "WebChannel 上行消息复核未通过，关闭连接: code=%s status=%s",
+            verdict.code,
+            verdict.status,
+        )
+        await ws.close(
+            code=1011 if verdict.status == 503 else 1008,
+            reason=verdict.code or "user plane recheck failed",
+        )
+        return False
+
     async def _handle_raw_message(self, ws: Any, raw: str, query: dict[str, list[str]]) -> None:
+        # 企业版用户面：连接带有握手时认证出的身份时，每条上行消息先复核再转发。
+        _bound_plane = getattr(ws, "user_plane_identity", None)
+        if _bound_plane is not None and not await self._recheck_user_plane(ws, _bound_plane):
+            return
         from agent_gateway.extensions_v2 import filter_gateway_raw_frame
 
         if isinstance(raw, str):
@@ -3085,6 +3143,7 @@ class WebChannel(BaseWsChannel):
         # chat.send / history.get still become stream in _normalize_gateway_message
         # even when the client omits this field.
         from agent_gateway.common.request_identity import (
+            USER_GROUPS_METADATA_KEY,
             apply_agent_identity_metadata,
             apply_routing_metadata,
             normalize_routing_identity,
@@ -3095,6 +3154,10 @@ class WebChannel(BaseWsChannel):
             _routing = normalize_routing_identity(
                 {"user_id": req_user_id} if req_user_id else None,
             )
+        # 企业版用户面：把认证得出的组织列表随消息带给 Agent 准入，用于核对组织归属。
+        # 与其他身份字段一样取自连接，不取客户端在消息里给出的同名键。
+        _plane_groups = getattr(getattr(ws, "user_plane_identity", None), "extensions", None)
+        _plane_groups = _plane_groups.get("groups") if isinstance(_plane_groups, dict) else None
         _meta = apply_agent_identity_metadata(
             apply_routing_metadata(
                 {
@@ -3106,6 +3169,11 @@ class WebChannel(BaseWsChannel):
                     # 登录会话id（握手时认的)。Gateway据此
                     # 给登录模型挂上**这个用户**的凭据，见 common/auth/passthrough.py。
                     "auth_session": getattr(ws, "_jiuwen_auth_session", "") or "",
+                    **(
+                        {USER_GROUPS_METADATA_KEY: dict(_plane_groups)}
+                        if isinstance(_plane_groups, dict) and _plane_groups
+                        else {}
+                    ),
                 },
                 _routing,
             ),

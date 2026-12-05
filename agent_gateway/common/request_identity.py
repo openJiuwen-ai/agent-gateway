@@ -52,6 +52,10 @@ from e2a.identity import (
 )
 
 AGENT_IDENTITY_METADATA_KEY = "agent_identity"
+# 认证得出的组织列表在 metadata 里的键名（E2A 上对应 ``channel_context`` 的同名键）。
+# 企业版用户面的入口写入，Agent 准入读取并核对 ``group_id`` 是否属于其中。
+# 值由 Gateway 按认证结果写入，不采信客户端提供的同名键。
+USER_GROUPS_METADATA_KEY = "user_groups"
 # 平台展示身份（由 Manager 计算），只在 metadata.agent_identity 内成组出现。
 # 其中 agent_template_id 亦供技能上传门禁使用。
 AGENT_IDENTITY_FIELDS = (
@@ -158,6 +162,7 @@ def merge_routing_into_params(
 __all__ = (
     "ROUTING_METADATA_KEY",
     "AGENT_IDENTITY_METADATA_KEY",
+    "USER_GROUPS_METADATA_KEY",
     "USER_ID_FIELD",
     "WEB_ROUTING_ID_FIELDS",
     "WEB_IDENTITY_FIELDS",
