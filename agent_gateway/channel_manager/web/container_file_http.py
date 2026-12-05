@@ -700,11 +700,16 @@ async def serve_file_chunks(
     content_length = 0 if total_size == 0 else end - start + 1
     if inline is None:
         inline = str(request.query_params.get("inline") or "").strip().lower() in {"1", "true"}
-    safe_inline = mime_type.startswith(("image/", "audio/", "video/")) and mime_type != "image/svg+xml"
+    is_document = mime_type in ("text/html", "application/xhtml+xml")
+    safe_inline = (
+        (mime_type.startswith(("image/", "audio/", "video/")) and mime_type != "image/svg+xml")
+        or is_document
+    )
     disposition = "inline" if inline and safe_inline else "attachment"
+    sandbox_csp = "sandbox allow-scripts allow-popups" if inline and is_document else "sandbox"
     headers = {
         "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "sandbox",
+        "Content-Security-Policy": sandbox_csp,
         "Cache-Control": "no-store",
         "Accept-Ranges": "bytes",
         "Content-Length": str(content_length),

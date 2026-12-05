@@ -94,12 +94,17 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         )
         mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
         inline = request.query_params.get("inline", "").lower() in {"1", "true"}
-        safe_inline = mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml"
+        is_document = mime in ("text/html", "application/xhtml+xml")
+        safe_inline = (
+            (mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
+            or is_document
+        )
         disposition = "inline" if inline and safe_inline else "attachment"
+        sandbox_csp = "sandbox allow-scripts allow-popups" if inline and is_document else "sandbox"
         response_headers = {
             "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(name, safe='')}",
             "Accept-Ranges": "bytes", "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox",
+            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": sandbox_csp,
         }
         for key in ("Content-Length", "Content-Range"):
             if upstream.headers.get(key):

@@ -263,7 +263,7 @@ async def test_inline_is_allowed_only_for_safe_media_types(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mime_type",
-    ["application/pdf", "text/html", "image/svg+xml", "application/octet-stream"],
+    ["application/pdf", "image/svg+xml", "application/octet-stream"],
 )
 async def test_inline_falls_back_to_attachment_for_active_or_unknown_content(
     mime_type: str,
@@ -285,6 +285,40 @@ async def test_safe_media_defaults_to_attachment_without_inline() -> None:
     assert response.headers["Content-Disposition"] == (
         "attachment; filename*=UTF-8''image.png"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mime_type", "name", "expected_filename"),
+    [
+        ("text/html", "preview.html", "preview.html"),
+        ("application/xhtml+xml", "preview.xhtml", "preview.xhtml"),
+    ],
+)
+async def test_inline_documents_render_with_scripts_allowed(
+    mime_type: str,
+    name: str,
+    expected_filename: str,
+) -> None:
+    response, _ = await _serve(inline="1", name=name, mime_type=mime_type)
+
+    assert response.status_code == 200
+    assert response.headers["Content-Disposition"] == (
+        f"inline; filename*=UTF-8''{expected_filename}"
+    )
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["Content-Security-Policy"] == "sandbox allow-scripts allow-popups"
+    assert await _response_body(response) == b"0123456789"
+
+
+@pytest.mark.asyncio
+async def test_html_document_without_inline_stays_attachment() -> None:
+    response, _ = await _serve(name="preview.html", mime_type="text/html")
+
+    assert response.headers["Content-Disposition"] == (
+        "attachment; filename*=UTF-8''preview.html"
+    )
+    assert response.headers["Content-Security-Policy"] == "sandbox"
 
 
 @pytest.mark.asyncio
