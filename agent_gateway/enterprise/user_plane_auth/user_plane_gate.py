@@ -8,6 +8,9 @@
 
 通过的请求得到一个身份：用户取自会话，作用域里的 ``group_id``、``bot_id`` 取客户端
 声明并已核对的值。握手的凭据随身份保存在连接上，供 WS 上行消息复核使用，不写入日志。
+
+WS 连接上的每条上行消息在转发之前复核一次（``UserPlaneGate.recheck``）：用握手时的
+凭据重新校验会话，确认握手时的组织仍然属于用户，再确认实例准入。``bot_id`` 不复核。
 """
 
 from __future__ import annotations
@@ -62,6 +65,8 @@ _USER_MISMATCH = (403, USER_MISMATCH, "user mismatch")
 _GROUP_NOT_MEMBER = (403, GROUP_NOT_MEMBER, "group is not one of the user's organizations")
 _AGENT_SCOPE_REQUIRED = (403, "AGENT_SCOPE_REQUIRED", "Agent scope required")
 _NOT_ADMITTED = (403, "INSTANCE_NOT_ADMITTED", "Agent or instance not admitted")
+# 依赖不可用时的说明；与实例准入在依赖故障时的说明相同。
+_UNAVAILABLE_MESSAGE = "User access data unavailable"
 
 # 握手凭据在身份的 extensions 里的键名。只保存在内存中的连接对象上。
 CREDENTIAL_KEY = "session_credential"
@@ -110,7 +115,7 @@ class UserPlaneVerdict:
             allowed=False,
             status=503,
             code="SERVICE_UNAVAILABLE",
-            message="User access data unavailable",
+            message=_UNAVAILABLE_MESSAGE,
         )
 
     def frame(self, request_id: str) -> dict[str, Any]:
@@ -123,6 +128,23 @@ class UserPlaneVerdict:
             "code": self.code,
             "payload": {},
         }
+
+
+@dataclass(frozen=True)
+class RecheckVerdict:
+    """WS 上行消息的复核结果。``status`` 为 0 表示通过，其余取值与 HTTP 入口的拒绝一致。"""
+
+    status: int = 0
+    code: str = ""
+    message: str = ""
+
+    @property
+    def allowed(self) -> bool:
+        return self.status == 0
+
+    @classmethod
+    def unavailable(cls) -> RecheckVerdict:
+        return cls(status=503, code="SERVICE_UNAVAILABLE", message=_UNAVAILABLE_MESSAGE)
 
 
 def multi_values(container: Any, name: str) -> list[str]:
@@ -205,6 +227,50 @@ class UserPlaneGate:
         )
         return verdict
 
+    async def recheck(self, bound: IdentityContract) -> RecheckVerdict:
+        """WS 上行消息转发之前的复核，``bound`` 是握手时得到的身份。
+
+        依次做三件事：用握手时的凭据重新校验会话；确认握手时的 ``group_id`` 仍然属于
+        用户的组织列表；用重新校验得到的用户确认实例准入。``bot_id`` 保持握手时的值。
+        本方法不抛错：依赖故障和未预料的异常都以“不可用”的结果返回，由连接关闭处理。
+        """
+        try:
+            return await self._recheck(bound)
+        except (IdentityCenterUnavailable, UserPlaneUnavailable) as exc:
+            logger.warning("[UserPlane] recheck unavailable reason=%s", exc)
+        except Exception:  # noqa: BLE001 - 复核出错时不能放行这条消息
+            logger.exception("[UserPlane] recheck failed")
+        return RecheckVerdict.unavailable()
+
+    async def _recheck(self, bound: IdentityContract) -> RecheckVerdict:
+        credential = str(bound.extensions.get(CREDENTIAL_KEY) or "")
+        if not credential:
+            # 连接上没有保存凭据，无法复核，按会话无效处理。
+            return RecheckVerdict(401, "UNAUTHORIZED", _SESSION_DENIED)
+        decision = await self._authenticator.authenticate_credential(credential)
+        fresh = decision.identity
+        if not decision.allowed or fresh is None or fresh.user_id != bound.user_id:
+            return RecheckVerdict(401, "UNAUTHORIZED", _SESSION_DENIED)
+        group = str(bound.scope.get("group_id") or "")
+        if group and group not in (fresh.extensions.get(GROUPS_KEY) or {}):
+            return RecheckVerdict(*_GROUP_NOT_MEMBER)
+        # 实例准入只看用户和组织列表，两者都取重新校验的结果；其余字段沿用握手时的值。
+        principal = IdentityContract(
+            user_id=fresh.user_id,
+            scope=dict(bound.scope),
+            auth_method=fresh.auth_method,
+            identity_source=fresh.identity_source,
+            extensions={**fresh.extensions, CREDENTIAL_KEY: credential},
+        )
+        admission = await self._authorizer.evaluate(
+            AuthorizationRequest(principal=principal, operation="instance.access")
+        )
+        if admission.outcome is Outcome.ERROR:
+            raise UserPlaneUnavailable(admission.reason)
+        if admission.outcome is not Outcome.ALLOW:
+            return RecheckVerdict(*_NOT_ADMITTED)
+        return RecheckVerdict()
+
 
 def _with_scope(
     identity: IdentityContract,
@@ -274,6 +340,7 @@ def reset_user_plane_gate() -> None:
 __all__ = [
     "CREDENTIAL_KEY",
     "TRUSTED_KEY",
+    "RecheckVerdict",
     "RequestFacts",
     "UserPlaneGate",
     "UserPlaneUnavailable",

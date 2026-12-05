@@ -2824,7 +2824,43 @@ class WebChannel(BaseWsChannel):
                 remote,
             )
 
+    async def _recheck_user_plane(self, ws: Any, bound: Any) -> bool:
+        """企业版用户面：转发一条上行消息之前复核会话、组织归属和实例准入。
+
+        通过返回 True；否则关闭连接并返回 False，这条消息不转发。拒绝的关闭码是
+        1008；身份中心或 Manager 库不可用不是这条消息违反策略，关闭码用 1011。
+
+        同一连接上同时到达的多条消息共用一次进行中的复核。复核结果不在时间上缓存，
+        每一批消息都重新校验，撤销的授权最迟在下一条消息生效。
+        """
+        pending = getattr(ws, "_user_plane_recheck", None)
+        if pending is None or pending.done():
+            from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+                get_user_plane_gate,
+            )
+
+            pending = asyncio.ensure_future(get_user_plane_gate().recheck(bound))
+            setattr(ws, "_user_plane_recheck", pending)
+        # shield：某个消息的处理被取消时，不取消其他消息正在共用的这次复核。
+        verdict = await asyncio.shield(pending)
+        if verdict.allowed:
+            return True
+        logger.warning(
+            "WebChannel 上行消息复核未通过，关闭连接: code=%s status=%s",
+            verdict.code,
+            verdict.status,
+        )
+        await ws.close(
+            code=1011 if verdict.status == 503 else 1008,
+            reason=verdict.code or "user plane recheck failed",
+        )
+        return False
+
     async def _handle_raw_message(self, ws: Any, raw: str, query: dict[str, list[str]]) -> None:
+        # 企业版用户面：连接带有握手时认证出的身份时，每条上行消息先复核再转发。
+        _bound_plane = getattr(ws, "user_plane_identity", None)
+        if _bound_plane is not None and not await self._recheck_user_plane(ws, _bound_plane):
+            return
         from agent_gateway.extensions_v2 import filter_gateway_raw_frame
 
         if isinstance(raw, str):

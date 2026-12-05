@@ -1,9 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""企业版用户面的 WS 入口：握手在被接受之前判定，连接使用门禁给出的身份。"""
+"""企业版用户面的 WS 入口：握手在被接受之前判定，连接使用门禁给出的身份，上行消息逐条复核。"""
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -17,6 +19,7 @@ from agent_gateway.channel_manager.web.web_channel_app import _serve_channel_web
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.enterprise.user_plane_auth import user_plane_gate as gate_mod
 from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+    RecheckVerdict,
     RequestFacts,
     UserPlaneUnavailable,
     UserPlaneVerdict,
@@ -238,3 +241,98 @@ class TestConnection:
 
         decide.assert_awaited_once()
         assert captured["key"].user_id == "u-bob"
+
+
+class TestUplinkRecheck:
+    """每条上行消息转发之前复核；不通过时这条消息不转发，连接关闭。"""
+
+    @staticmethod
+    def _install(monkeypatch: pytest.MonkeyPatch, verdict: RecheckVerdict) -> AsyncMock:
+        recheck = AsyncMock(return_value=verdict)
+        monkeypatch.setattr(gate_mod, "get_user_plane_gate", lambda: SimpleNamespace(recheck=recheck))
+        return recheck
+
+    @staticmethod
+    def _ws(identity: Any) -> SimpleNamespace:
+        return SimpleNamespace(user_plane_identity=identity, close=AsyncMock())
+
+    def _channel(self) -> WebChannel:
+        channel = _channel()
+        channel.send_response = AsyncMock()
+        return channel
+
+    @pytest.mark.asyncio
+    async def test_a_message_on_a_valid_connection_is_processed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._install(monkeypatch, RecheckVerdict())
+        channel = self._channel()
+        ws = self._ws(_identity())
+
+        # 一帧非法 JSON：复核通过后消息继续往下处理，按原有逻辑回错误响应。
+        await channel._handle_raw_message(ws, "not json", {})
+
+        channel.send_response.assert_awaited_once()
+        ws.close.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_a_message_after_revocation_is_not_forwarded_and_the_connection_closes_with_1008(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._install(monkeypatch, RecheckVerdict(401, "UNAUTHORIZED", "user session denied"))
+        channel = self._channel()
+        ws = self._ws(_identity())
+
+        await channel._handle_raw_message(ws, "not json", {})
+
+        channel.send_response.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1008, reason="UNAUTHORIZED")
+
+    @pytest.mark.asyncio
+    async def test_unavailable_dependencies_close_the_connection_with_1011(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._install(monkeypatch, RecheckVerdict.unavailable())
+        channel = self._channel()
+        ws = self._ws(_identity())
+
+        await channel._handle_raw_message(ws, "not json", {})
+
+        channel.send_response.assert_not_awaited()
+        ws.close.assert_awaited_once_with(code=1011, reason="SERVICE_UNAVAILABLE")
+
+    @pytest.mark.asyncio
+    async def test_connections_without_a_bound_identity_are_not_rechecked(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        recheck = self._install(monkeypatch, RecheckVerdict())
+        channel = self._channel()
+        ws = self._ws(None)
+
+        await channel._handle_raw_message(ws, "not json", {})
+
+        recheck.assert_not_awaited()
+        channel.send_response.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_messages_arriving_together_share_one_recheck(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        calls: list[Any] = []
+
+        class _Slow:
+            async def recheck(self, bound: Any) -> RecheckVerdict:
+                calls.append(bound)
+                started.set()
+                await release.wait()
+                return RecheckVerdict()
+
+        monkeypatch.setattr(gate_mod, "get_user_plane_gate", lambda: _Slow())
+        channel = self._channel()
+        ws = self._ws(_identity())
+
+        first = asyncio.create_task(channel._handle_raw_message(ws, "not json", {}))
+        await started.wait()
+        second = asyncio.create_task(channel._handle_raw_message(ws, "not json", {}))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second)
+        assert len(calls) == 1
+
+        # 复核结果不缓存：之后到达的消息重新复核。
+        await channel._handle_raw_message(ws, "not json", {})
+        assert len(calls) == 2
