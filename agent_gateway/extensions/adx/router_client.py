@@ -139,6 +139,7 @@ class AdxRouterClient(AdxFileMixin, SouthboundAgentClient):
             sandbox_idle_timeout_seconds=settings.sandbox_idle_timeout_seconds,
             sandbox_idle_check_interval_seconds=settings.sandbox_idle_check_interval_seconds,
             disconnect_cleanup_timeout_seconds=settings.disconnect_cleanup_timeout_seconds,
+            max_instances_per_node=settings.max_instances_per_node,
             connect_warmup_enabled=settings.connect_warmup_enabled,
             probe_settings=settings.probes, auth_client=auth_client,
             ssh_relay=AdxSshRelay(config, ssl_context=self.ingress_ssl_context),

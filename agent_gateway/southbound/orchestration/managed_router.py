@@ -695,6 +695,7 @@ class ManagedRouter(SouthboundAgentClient):
         tool_sandbox_memory: int = 4096,
         sandbox_idle_check_interval_seconds: float = 30.0,
         disconnect_cleanup_timeout_seconds: float = 60.0,
+        max_instances_per_node: int = 0,
         connect_warmup_enabled: bool = True,
         auth_client: AgentOSAuthenticator | None = None,
         ws_client_factory: Callable[[], WebSocketAgentServerClient] | None = None,
@@ -736,6 +737,9 @@ class ManagedRouter(SouthboundAgentClient):
         self._disconnect_cleanup_timeout_seconds = float(
             disconnect_cleanup_timeout_seconds
         )
+        # 单节点 agent 实例上限；0 = 不限制。配置项侧只提供取值，
+        # 计数与准入由生命周期逻辑决定。
+        self._max_instances_per_node = int(max_instances_per_node)
         self._connect_warmup_enabled = bool(connect_warmup_enabled)
         self._probe_settings = probe_settings or DEFAULT_RUNTIME_PROBE_SETTINGS
         self._idle_reaper_task: asyncio.Task[None] | None = None
@@ -1446,6 +1450,11 @@ class ManagedRouter(SouthboundAgentClient):
     def _uses_websocket(agent_type: str) -> bool:
         """Builtin swarm requests use the AgentServer WebSocket connection."""
         return str(agent_type or "").strip().lower() == BUILTIN_AGENT_TYPE
+
+    @property
+    def max_instances_per_node(self) -> int:
+        """单节点 agent 实例上限；0 = 不限制。创建前由生命周期逻辑读取。"""
+        return self._max_instances_per_node
 
     @property
     def server_ready(self) -> bool:
