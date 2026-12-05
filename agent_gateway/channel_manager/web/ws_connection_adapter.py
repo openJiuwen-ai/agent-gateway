@@ -25,6 +25,7 @@ class StarletteWsAdapter:
         authenticated_user_id: str | None = None,
         verified_user_id: str | None = None,
         verified_claims: Mapping[str, Any] | None = None,
+        user_plane_identity: Any = None,
     ) -> None:
         self._ws = websocket
         self.authenticated_user_id = authenticated_user_id
@@ -33,6 +34,8 @@ class StarletteWsAdapter:
         self.verified_user_id = verified_user_id
         # Claims issued by gateway.handshake; read-only facts for ops.gateway.identity.
         self.verified_claims: Mapping[str, Any] | None = verified_claims
+        # 企业版用户面：握手阶段由平台会话认证得出的身份；其他场景为 None。
+        self.user_plane_identity = user_plane_identity
         self._closed = False
         self._close_code = 1006
         self._close_reason = ""

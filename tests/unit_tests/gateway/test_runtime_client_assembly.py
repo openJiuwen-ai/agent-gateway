@@ -210,6 +210,10 @@ async def test_app_runtime_load_failure_never_constructs_websocket(monkeypatch):
 
     monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "runtime")
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    # 企业版 runtime 模式即用户面场景，启动校验要求身份中心和 Manager 库的配置齐全。
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_URL", "https://identity.example")
+    monkeypatch.setenv("GATEWAY_MANAGER_DB_TYPE", "sqlite")
+    monkeypatch.setenv("GATEWAY_MANAGER_DB_SQLITE_PATH", ":memory:")
     monkeypatch.setattr("agent_gateway.extensions.redis.init_gateway_redis_from_config", AsyncMock())
     monkeypatch.setattr("agent_gateway.storage_assembly.setup.start_gateway_storage", AsyncMock())
     monkeypatch.setattr("agent_gateway.common.config.get_config", lambda: {})
