@@ -145,6 +145,21 @@ def test_console_only_downgrade_reaches_console_handler(tmp_path):
     assert gateway_log.level == logging.INFO
 
 
+def test_harness_payload_does_not_lower_gateway_root(tmp_path):
+    """harness 不参与 gateway 文件级别和根 logger。"""
+    root = logging.getLogger("gateway")
+    gateway_log = _file_handler(tmp_path, "gateway.log")
+    agent_log = _file_handler(tmp_path, "agent_server.log")
+    root.addHandler(gateway_log)
+    root.addHandler(agent_log)
+
+    apply_logging_config_payload({"harness": "DEBUG"})
+
+    assert root.level == logging.INFO
+    assert gateway_log.level == logging.INFO
+    assert agent_log.level == logging.INFO
+
+
 def test_row_to_dict_supports_dict_and_object_rows():
     from types import SimpleNamespace
 

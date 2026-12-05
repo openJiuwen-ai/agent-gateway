@@ -13,6 +13,7 @@ from e2a.logging_config import (
     LOG_CONFIG_OP_FIELD,
 )
 from agent_gateway.common.logging_setup import apply_logging_config_payload
+from agent_gateway.config.logging.repository import LOGGING_STORED_FIELDS
 
 from ...infrastructure.repository_access import require_logging_repository
 
@@ -44,6 +45,7 @@ class LoggingConfigService:
         channel: str | None = None,
         agent_server: str | None = None,
         full: str | None = None,
+        harness: str | None = None,
         **_extra: Any,
     ) -> dict[str, Any] | None:
         repo = require_logging_repository()
@@ -54,19 +56,20 @@ class LoggingConfigService:
             "channel": channel,
             "agent_server": agent_server,
             "full": full,
+            "harness": harness,
         }
-        # 以本方法实际提供的字段为准，再按协议字段清单过滤：常量新增键时不会产生
-        # 缺失的占位项，也不依赖 provided 与常量键集合完全相等。
-        fields = {key: value for key, value in provided.items() if key in LOGGING_LEVEL_FIELDS}
+        # harness 入库，但不进入文件级别热更新。
+        stored = {key: value for key, value in provided.items() if key in LOGGING_STORED_FIELDS}
+        runtime = {key: value for key, value in stored.items() if key in LOGGING_LEVEL_FIELDS}
         updates: dict[str, Any] = {}
-        for key, value in fields.items():
+        for key, value in stored.items():
             if value is not None:
                 updates[key] = value
         if "level" not in updates:
             updates["level"] = level
         saved = await repo.merge_levels(updates)
         result = dict(saved.body)
-        _apply_log_levels(fields)
+        _apply_log_levels(runtime)
         return result
 
     async def delete(self) -> None:
