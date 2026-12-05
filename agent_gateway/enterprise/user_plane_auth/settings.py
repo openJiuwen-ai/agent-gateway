@@ -23,6 +23,8 @@ class UserPlaneSettings(BaseSettings):
 
     model_config = SettingsConfigDict(
         extra="ignore",
+        # 既可以用环境变量名构造，也可以直接按字段名传入（测试和代码内构造）。
+        populate_by_name=True,
         # 部署工具注入的空值等同于未配置；否则端口这类整数字段无法通过校验。
         env_ignore_empty=True,
     )
