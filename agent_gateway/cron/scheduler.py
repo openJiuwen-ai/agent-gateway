@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import itertools
 import json
 import logging
 import time
@@ -417,6 +418,10 @@ class CronSchedulerService:
         self._lifecycle_mutation_lock = asyncio.Lock()
         self._hiding_projects: set[str] = set()
         self._project_admission_revisions: dict[str, int] = {}
+        # 项目删除后也不复用已发出的版本号。
+        self._project_admission_sequence = itertools.count(1)
+        # 没有条目的项目共用缺席版本号；删除项目时推进，让在途判定作废。
+        self._project_admission_absence_revision = 0
         self._lifecycle_owners: set[str] = {""}
         from agent_gateway.cron.lifecycle_owners import LifecycleOwners
         # 登记谁跑过任务，方便网关重启后还能找到这个人。跟任务文件放在一起。
@@ -1448,16 +1453,30 @@ class CronSchedulerService:
         flight: they answer for the pre-hide state and must not let a job run.
         """
         self._hiding_projects.add(project_id)
-        self._project_admission_revisions[project_id] = (
-            self._project_admission_revisions.get(project_id, 0) + 1
+        self._project_admission_revisions[project_id] = next(
+            self._project_admission_sequence
         )
 
-    def reopen_project_admission(self, project_id: str) -> None:
-        """Release the admission fence; verdicts taken while it was held are void."""
-        self._project_admission_revisions[project_id] = (
-            self._project_admission_revisions.get(project_id, 0) + 1
-        )
+    def reopen_project_admission(self, project_id: str, *, removed: bool = False) -> None:
+        """Release the local fence and invalidate outstanding admission queries.
+
+        Keep a revision for recoverable projects. After a committed removal,
+        drop the row and advance the shared revision so queries that saw no
+        row before removal cannot admit a job with a stale verdict.
+        """
         self._hiding_projects.discard(project_id)
+        revision = next(self._project_admission_sequence)
+        if removed:
+            self._project_admission_revisions.pop(project_id, None)
+            self._project_admission_absence_revision = revision
+        else:
+            self._project_admission_revisions[project_id] = revision
+
+    def _project_admission_revision(self, project_id: str) -> int:
+        """Current admission revision, or the epoch shared by absent rows."""
+        return self._project_admission_revisions.get(
+            project_id, self._project_admission_absence_revision
+        )
 
     async def project_execution_allowed(
         self,
@@ -1475,7 +1494,7 @@ class CronSchedulerService:
             return True
         from agent_gateway.enterprise import is_enterprise
         from agent_gateway.routing.e2a_proxy import fetch_agent_unary
-        revision = self._project_admission_revisions.get(project_id, 0)
+        revision = self._project_admission_revision(project_id)
         _t0 = time.monotonic()
         # 企业版冷启动 Agent Pod 启动常超过 10s；超时会取消在飞部署并删除正在启动的 Agent Pod。
         # 个人版保持 10s；企业版放宽到 60s 盖过冷启。
@@ -1512,7 +1531,7 @@ class CronSchedulerService:
         # 防止任何路径(如历史数据)让隐藏项目的任务继续跑的执行层闸门。
         return bool(
             ok
-            and revision == self._project_admission_revisions.get(project_id, 0)
+            and revision == self._project_admission_revision(project_id)
             and project_id not in self._hiding_projects
             and payload.get("exists")
             and not payload.get("hidden")
