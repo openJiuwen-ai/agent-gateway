@@ -615,6 +615,17 @@ def attach_trajectory_routes(
             and not path.startswith(f"{TRAJECTORY_API_PREFIX}/")
         ):
             return await call_next(request)
+        # 企业版用户面：这些接口按请求里的用户标识读取轨迹，先过平台会话认证、
+        # 声明身份对账和实例准入；通过后按认证出的用户读取。
+        from agent_gateway.channel_manager.web.web_http_dispatch import (
+            guard_user_plane_request,
+        )
+
+        verdict = await guard_user_plane_request(request)
+        if verdict is not None and not verdict.allowed:
+            return _error_response(verdict.message, verdict.code, verdict.status)
+        if verdict is not None:
+            request.state.agentos_user_id = verdict.identity.user_id
         try:
             response = await call_next(request)
         except FileApiUserMismatch:
