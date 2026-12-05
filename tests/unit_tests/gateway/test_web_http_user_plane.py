@@ -51,7 +51,12 @@ def _identity(user: str = "u-alice", bot: str = "bot-1") -> IdentityContract:
         scope={"user_id": user, "group_id": "org-a", "bot_id": bot},
         auth_method=AuthMethod.PLATFORM_SESSION,
         identity_source=IdentitySource.VERIFIED,
-        extensions={"trusted": True, "display_trusted": True, "agent_identity": {}},
+        extensions={
+            "trusted": True,
+            "display_trusted": True,
+            "agent_identity": {},
+            "groups": {"org-a": "Organization A"},
+        },
     )
 
 
@@ -168,6 +173,8 @@ class TestDispatch:
         assert captured["user_id"] == "u-alice"
         assert captured["metadata"]["user_id"] == "u-alice"
         assert captured["metadata"]["routing"] == {"group_id": "org-a", "bot_id": "bot-1"}
+        # 认证得出的组织列表随请求带给 Agent 准入。
+        assert captured["metadata"]["user_groups"] == {"org-a": "Organization A"}
 
     @pytest.mark.asyncio
     async def test_a_declared_gateway_id_is_not_copied_into_the_request(
@@ -241,8 +248,9 @@ class TestDispatch:
         await channel.unregister_request_outbound(outbound)
 
         consult.assert_not_called()
-        # 沿用原来的入口：请求头里的用户标识就是转发的身份。
+        # 沿用原来的入口：请求头里的用户标识就是转发的身份，也没有组织列表。
         assert captured["user_id"] == "u-bob"
+        assert "user_groups" not in captured["metadata"]
 
 
 def _app() -> FastAPI:

@@ -64,6 +64,10 @@ AGENT_IDENTITY_METADATA_KEY = "agent_identity"
 AUTH_SESSION_METADATA_KEY = "auth_session"
 #: 登录会话的 cookie 名；与 ``/api/v1/auth/*`` 的会话 cookie 同一来源。
 AUTH_SESSION_COOKIE = "jiuwenswarm_auth"
+# 认证得出的组织列表在 metadata 里的键名（E2A 上对应 ``channel_context`` 的同名键）。
+# 企业版用户面的入口写入，Agent 准入读取并核对 ``group_id`` 是否属于其中。
+# 值由 Gateway 按认证结果写入，不采信客户端提供的同名键。
+USER_GROUPS_METADATA_KEY = "user_groups"
 
 logger = logging.getLogger(__name__)
 # 平台展示身份（由 Manager 计算），只在 metadata.agent_identity 内成组出现。
@@ -260,6 +264,7 @@ __all__ = (
     "AGENT_IDENTITY_METADATA_KEY",
     "AUTH_SESSION_METADATA_KEY",
     "AUTH_SESSION_COOKIE",
+    "USER_GROUPS_METADATA_KEY",
     "USER_ID_FIELD",
     "WEB_ROUTING_ID_FIELDS",
     "WEB_IDENTITY_FIELDS",

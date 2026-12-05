@@ -3136,6 +3136,7 @@ class WebChannel(BaseWsChannel):
         # chat.send / history.get still become stream in _normalize_gateway_message
         # even when the client omits this field.
         from agent_gateway.common.request_identity import (
+            USER_GROUPS_METADATA_KEY,
             build_message_metadata,
             normalize_routing_identity,
         )
@@ -3147,6 +3148,18 @@ class WebChannel(BaseWsChannel):
             )
         # 身份投影统一走 build_message_metadata；这里只提供入口事实与专属键。
         # 登录会话 id 在握手时认出，只用于凭据检索（见 application/inbound.py）。
+        # 企业版用户面：把认证得出的组织列表随消息带给 Agent 准入，用于核对组织归属。
+        # 与其他身份字段一样取自连接，不取客户端在消息里给出的同名键。
+        _plane_groups = getattr(getattr(ws, "user_plane_identity", None), "extensions", None)
+        _plane_groups = _plane_groups.get("groups") if isinstance(_plane_groups, dict) else None
+        _extra: dict[str, Any] = {
+            "query": query,
+            "method": method,
+            # V2: 注入 ws_id 供 MessageHandler 构造 WebDeliveryTarget(ws_id=真值)。
+            "ws_id": getattr(ws, "_jiuwen_ws_id", ""),
+        }
+        if isinstance(_plane_groups, dict) and _plane_groups:
+            _extra[USER_GROUPS_METADATA_KEY] = dict(_plane_groups)
         _meta = build_message_metadata(
             user_id=req_user_id,
             routing=_routing,
@@ -3154,12 +3167,7 @@ class WebChannel(BaseWsChannel):
             auth_session=getattr(ws, "_jiuwen_auth_session", "") or "",
             # WS 历史基线固定带顶层 user_id（无主体时为 None），保持 E2A 契约不变。
             include_user_id=True,
-            extra={
-                "query": query,
-                "method": method,
-                # V2: 注入 ws_id 供 MessageHandler 构造 WebDeliveryTarget(ws_id=真值)。
-                "ws_id": getattr(ws, "_jiuwen_ws_id", ""),
-            },
+            extra=_extra,
         )
         user_message = Message(
             id=req_id,

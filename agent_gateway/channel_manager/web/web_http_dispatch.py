@@ -389,22 +389,30 @@ async def dispatch_http_request(
     mode = str(params.get("mode") or "agent")
     agent_id = str(params.get("agent_id") or "default")
 
-    from agent_gateway.common.request_identity import build_message_metadata
+    from agent_gateway.common.request_identity import (
+        USER_GROUPS_METADATA_KEY,
+        build_message_metadata,
+    )
 
     setattr(outbound, "_web_routing", _routing)
     _agent_identity = dict(identity.extensions["agent_identity"])
     # 四个交互式入口共用同一身份投影出口；这里只提供入口专属键。
+    # 企业版用户面：把认证得出的组织列表随请求带给 Agent 准入，用于核对组织归属。
+    _groups = identity.extensions.get("groups")
+    _extra: dict[str, Any] = {
+        "query": query,
+        "method": method,
+        "ws_id": getattr(outbound, "_jiuwen_ws_id", ""),
+        "transport": "web-http",
+    }
+    if isinstance(_groups, dict) and _groups:
+        _extra[USER_GROUPS_METADATA_KEY] = dict(_groups)
     _meta = build_message_metadata(
         user_id=user_id,
         routing=_routing,
         agent_identity=_agent_identity,
         auth_session=auth_session,
-        extra={
-            "query": query,
-            "method": method,
-            "ws_id": getattr(outbound, "_jiuwen_ws_id", ""),
-            "transport": "web-http",
-        },
+        extra=_extra,
     )
 
     from agent_gateway.channel_manager.web.web_connect import WebChannel
