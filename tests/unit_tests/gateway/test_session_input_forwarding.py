@@ -155,6 +155,10 @@ async def test_unary_active_and_queued_tasks_are_cleaned_up(gateway, action):
         cancel.params = {"intent": "cancel"}
         await handler.publish_user_messages(cancel)
         await receive(handler, "cancel", event_type="chat.interrupt_result")
+        # STOP can return before the cancelled unary tasks release their bookkeeping.
+        async with asyncio.timeout(5):
+            while handler._non_stream_chat_tasks:
+                await asyncio.sleep(0)
     assert client.cancelled == ["original"]
     assert "queued" not in [e.request_id for e in client.calls]
     assert not handler._non_stream_chat_tasks

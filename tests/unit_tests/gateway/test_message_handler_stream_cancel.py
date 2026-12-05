@@ -6,13 +6,14 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from sqlalchemy.exc import TimeoutError as DatabaseTimeoutError
-from e2a.agent_models import AgentResponseChunk
+from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.gateway_normalize import e2a_from_agent_fields
-from e2a.message import ReqMethod
+from e2a.message import ReqMethod, SESSION_REQUEST_COMPLETED_EVENT
+from e2a.wire_codec import encode_agent_chunk_for_wire
 from e2a import Message
 
 from agent_gateway.message_handler.message_handler import ChannelMode, MessageHandler
@@ -315,6 +316,475 @@ async def _wait_for_sent_request_count(count: int, timeout: float = 0.2) -> None
         if asyncio.get_running_loop().time() >= deadline:
             return
         await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old_is_stream", [True, False])
+async def test_stopping_request_retry_is_rejected_before_chat_hooks(
+    monkeypatch: pytest.MonkeyPatch, old_is_stream: bool,
+) -> None:
+    old_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+
+    async def run_old_request() -> None:
+        old_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await release_cleanup.wait()
+
+    handler = _TestMessageHandler.create()
+    retry = _chat_send_message(channel_id="web", session_id="session", mode="agent")
+    old_task = asyncio.create_task(run_old_request())
+    tracking = handler._stream_tasks if old_is_stream else handler._non_stream_chat_tasks
+    tracking[retry.id] = old_task
+    new_task = _seed_stream_task(handler, rid="new-turn", channel_id="web", session_id="session")
+    prompt_hook = AsyncMock()
+    handler._gateway_hook_handler = SimpleNamespace(on_user_prompt_submit=prompt_hook)
+
+    async def rewrite_query(msg: Message) -> None:
+        msg.params["query"] = "hook rewrite"
+
+    before_hook = AsyncMock(side_effect=rewrite_query)
+    monkeypatch.setattr(handler, "_trigger_before_chat_request_hook", before_hook)
+
+    try:
+        await asyncio.wait_for(old_started.wait(), timeout=2)
+        handler._cancel_chat_task_for_stop(old_task)
+        await handler.start_forwarding()
+        await handler.publish_user_messages(retry)
+
+        # A late guard would still reject, but only after publishing the hook's
+        # update for the very same request ID.
+        messages = []
+        async with asyncio.timeout(2):
+            while True:
+                response = await handler.consume_robot_messages(timeout=None)
+                if response.id == retry.id and response.type == "res":
+                    break
+                messages.append(response)
+        assert not response.ok
+        assert "still stopping" in response.payload["error"]
+        assert not any(
+            (msg.payload or {}).get("event_type") == "chat.message_updated" for msg in messages
+        )
+        prompt_hook.assert_not_awaited()
+        before_hook.assert_not_awaited()
+        assert tracking[retry.id] is old_task
+        assert old_task.cancelling() == 1
+        assert not old_task.done()
+        assert handler._stream_tasks["new-turn"] is new_task
+        assert not new_task.done()
+    finally:
+        release_cleanup.set()
+        await handler.stop_forwarding()
+        await asyncio.gather(old_task, return_exceptions=True)
+
+
+def _web_stop_message() -> Message:
+    return Message(
+        id="stop-request",
+        type="req",
+        channel_id="web",
+        session_id="session",
+        params={"mode": "agent", "intent": "cancel"},
+        metadata={"ws_id": "stop-origin"},
+        timestamp=0.0,
+        ok=True,
+        req_method=ReqMethod.CHAT_CANCEL,
+        is_stream=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("result", "confirmed"),
+    [
+        ({"success": True, "work_stopped": True, "resumable": True, "outcome": "parked"}, True),
+        ({"success": False, "work_stopped": False, "resumable": False, "outcome": "pause_unconfirmed"}, False),
+        ({"success": True}, True),
+        ({"accepted": True}, False),
+        (None, False),
+    ],
+)
+async def test_team_pause_waits_for_result_and_only_drains_captured_streams(result, confirmed):
+    reached_agent = asyncio.Event()
+    release_result = asyncio.Event()
+
+    class Client:
+        async def send_request(self, env):
+            assert env.method == "chat.interrupt"
+            assert env.params["intent"] == "pause"
+            reached_agent.set()
+            await release_result.wait()
+            if result is None:
+                raise RuntimeError("pause transport failed")
+            payload = {"message": "AgentServer pause result", **result}
+            if "success" in result:
+                payload.update(event_type="chat.interrupt_result", intent="pause")
+            return AgentResponse(request_id=env.request_id, channel_id="web", ok=True, payload=payload)
+
+    handler = _TestMessageHandler.create_with_client(Client())
+
+    def seed_team(rid, session_id="session"):
+        task = _seed_stream_task(handler, rid=rid, channel_id="web", session_id=session_id)
+        handler._stream_modes[rid] = "team.work.normal"
+        return task
+
+    current = seed_team("current-team-stream")
+    unrelated = seed_team("unrelated-team-stream", "another-session")
+    expert = seed_team("expert-stream")
+    handler._stream_team_ids["expert-stream"] = "expert-team"
+    pause = _web_stop_message()
+    pause.params = {"mode": "team.work.normal", "intent": "pause"}
+    await handler.start_forwarding()
+    try:
+        await handler.publish_user_messages(pause)
+        await asyncio.wait_for(reached_agent.wait(), timeout=2)
+        assert not any(
+            (msg.payload or {}).get("event_type") == "chat.interrupt_result"
+            for msg in await _drain_robot_messages(handler)
+        )
+        assert not current.done()
+        newer = seed_team("new-team-stream")
+        release_result.set()
+        async with asyncio.timeout(2):
+            while True:
+                response = await handler.consume_robot_messages(timeout=None)
+                if (response.payload or {}).get("event_type") == "chat.interrupt_result":
+                    break
+
+        assert response.id == pause.id
+        assert response.session_id == pause.session_id
+        assert response.metadata["ws_id"] == "stop-origin"
+        assert response.payload["intent"] == "pause"
+        assert response.payload["success"] is confirmed
+        if result and "success" in result:
+            assert response.payload["message"] == "AgentServer pause result"
+            for key in ("work_stopped", "resumable", "outcome"):
+                if key in result:
+                    assert response.payload[key] == result[key]
+        if confirmed:
+            await asyncio.wait_for(asyncio.gather(current, return_exceptions=True), timeout=2)
+        else:
+            assert not current.done()
+        assert not newer.done()
+        assert not unrelated.done()
+        assert not expert.done()
+        assert not any(
+            (msg.payload or {}).get("event_type") == "chat.interrupt_result"
+            for msg in await _drain_robot_messages(handler)
+        )
+    finally:
+        release_result.set()
+        await handler.stop_forwarding()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", [
+    "success", "rejected", "rpc_rejected", "unconfirmed", "missing_success", "no_result", "transport_error",
+])
+async def test_explicit_stop_settles_before_old_stream_cleanup(
+    monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    old_started = asyncio.Event()
+    release_old_output = asyncio.Event()
+    old_cleanup_started = asyncio.Event()
+    release_old_cleanup = asyncio.Event()
+    interrupt_sent = asyncio.Event()
+    release_interrupt_response = asyncio.Event()
+    new_started = asyncio.Event()
+    replacement_started = asyncio.Event()
+    interrupt_requests = []
+
+    class Client:
+        async def send_request(self, env):
+            assert env.method == "chat.interrupt"
+            interrupt_requests.append(env)
+            interrupt_sent.set()
+            await release_interrupt_response.wait()
+            if outcome == "transport_error":
+                raise RuntimeError("synthetic interrupt transport failure")
+            payload = {"event_type": "chat.interrupt_result"}
+            if outcome != "missing_success":
+                payload["success"] = outcome not in ("rejected", "no_result")
+            if outcome == "success":
+                payload["todos"] = [{"content": "Fetch attachment", "status": "cancelled"}]
+            else:
+                payload["error"] = "AgentServer did not stop the task"
+            if outcome == "unconfirmed":
+                payload["stop_confirmed"] = False
+            elif outcome == "no_result":
+                payload = {"accepted": True, "message": "Awaiting stop confirmation"}
+            return AgentResponse(
+                request_id=env.request_id,
+                channel_id="web",
+                ok=outcome != "rpc_rejected",
+                payload=payload,
+            )
+
+        async def send_request_stream(self, env):
+            if env.request_id == "old-turn":
+                old_started.set()
+                try:
+                    await release_old_output.wait()
+                    yield AgentResponseChunk(
+                        request_id=env.request_id,
+                        channel_id="web",
+                        payload={"event_type": "chat.delta", "content": "Original stream is still running"},
+                    )
+                    await asyncio.Event().wait()
+                finally:
+                    old_cleanup_started.set()
+                    while not release_old_cleanup.is_set():
+                        try:
+                            await release_old_cleanup.wait()
+                        except asyncio.CancelledError:
+                            # A duplicate cancel must not make blocked cleanup look complete.
+                            continue
+            else:
+                started = {"new-turn": new_started, "replacement-turn": replacement_started}
+                started[env.request_id].set()
+                await asyncio.Event().wait()
+            yield AgentResponseChunk(
+                request_id=env.request_id,
+                channel_id="web",
+                payload={"event_type": "chat.final", "content": "done"},
+            )
+
+    handler = _TestMessageHandler.create_with_client(Client())
+    handler.on_chat_completed = Mock()
+    handler._gateway_hook_handler = None
+    monkeypatch.setattr(handler, "_trigger_before_chat_request_hook", AsyncMock())
+    unrelated = _seed_stream_task(
+        handler, rid="unrelated", channel_id="web", session_id="other-session",
+    )
+    old_turn = _chat_send_message(channel_id="web", session_id="session", mode="agent")
+    old_turn.id = "old-turn"
+    old_task = None
+
+    await handler.start_forwarding()
+    try:
+        await handler.publish_user_messages(old_turn)
+        await asyncio.wait_for(old_started.wait(), timeout=2)
+        old_task = handler._stream_tasks[old_turn.id]
+
+        await handler.publish_user_messages(_web_stop_message())
+        await asyncio.wait_for(interrupt_sent.wait(), timeout=2)
+        assert interrupt_requests[0].session_id == "session"
+        assert not old_cleanup_started.is_set()
+        assert not any(
+            (msg.payload or {}).get("event_type") == "chat.interrupt_result"
+            for msg in await _drain_robot_messages(handler)
+        )
+
+        if outcome == "success":
+            await handler._handle_agent_server_push(encode_agent_chunk_for_wire(
+                AgentResponseChunk(
+                    request_id=old_turn.id,
+                    channel_id="",
+                    payload={"event_type": SESSION_REQUEST_COMPLETED_EVENT},
+                ),
+                response_id=old_turn.id,
+                sequence=0,
+            ))
+        release_interrupt_response.set()
+        async with asyncio.timeout(2):
+            while True:
+                result = await handler.consume_robot_messages(timeout=None)
+                if (result.payload or {}).get("event_type") == "chat.interrupt_result":
+                    break
+        assert result.session_id == "session"
+        assert result.metadata["ws_id"] == "stop-origin"
+        assert result.payload["success"] is (outcome == "success")
+        if outcome == "success":
+            assert result.payload["todos"] == [{"content": "Fetch attachment", "status": "cancelled"}]
+        elif outcome == "transport_error":
+            assert "synthetic interrupt transport failure" in result.payload["message"]
+        elif outcome == "no_result":
+            assert result.payload["message"] == "Awaiting stop confirmation"
+        else:
+            assert result.payload["error"] == "AgentServer did not stop the task"
+
+        if outcome != "success":
+            assert not old_cleanup_started.is_set()
+            release_old_output.set()
+            async with asyncio.timeout(2):
+                while True:
+                    output = await handler.consume_robot_messages(timeout=None)
+                    if output.id == old_turn.id and (output.payload or {}).get("event_type") == "chat.delta":
+                        break
+            assert output.payload["content"] == "Original stream is still running"
+            assert handler._stream_tasks[old_turn.id] is old_task
+            assert not old_task.done()
+            assert not old_cleanup_started.is_set()
+            old_task.cancel()
+            await asyncio.wait_for(old_cleanup_started.wait(), timeout=2)
+            return
+
+        await asyncio.wait_for(old_cleanup_started.wait(), timeout=2)
+        assert not old_task.done()
+        if outcome == "success":
+            retry = _chat_send_message(channel_id="web", session_id="session", mode="agent")
+            retry.id = old_turn.id
+            await handler.publish_user_messages(retry)
+            async with asyncio.timeout(2):
+                while True:
+                    response = await handler.consume_robot_messages(timeout=None)
+                    if response.id == retry.id and response.type == "res":
+                        break
+            assert not response.ok
+            assert "still stopping" in response.payload["error"]
+            assert handler._stream_tasks[retry.id] is old_task
+
+        new_turn = _chat_send_message(channel_id="web", session_id="session", mode="agent")
+        new_turn.id = "new-turn"
+        await handler.publish_user_messages(new_turn)
+        await asyncio.wait_for(new_started.wait(), timeout=2)
+        new_task = handler._stream_tasks[new_turn.id]
+        assert not old_task.done()
+
+        active_turn = new_turn
+        active_task = new_task
+        if outcome == "success":
+            replacement = _chat_send_message(channel_id="web", session_id="session", mode="agent")
+            replacement.id = "replacement-turn"
+            await handler.publish_user_messages(replacement)
+            await asyncio.wait_for(replacement_started.wait(), timeout=2)
+            assert new_task.done()
+            assert new_turn.id not in handler._stream_tasks
+            assert not old_task.done()
+            assert old_task.cancelling() == 1
+            active_turn = replacement
+            active_task = handler._stream_tasks[replacement.id]
+        await _drain_robot_messages(handler)
+
+        release_old_cleanup.set()
+        await asyncio.wait_for(asyncio.gather(old_task, return_exceptions=True), timeout=2)
+        assert old_turn.id not in handler._stream_tasks
+        if outcome == "success":
+            assert old_turn.id not in handler._awaiting_host_completion
+            assert handler.on_chat_completed.call_args_list == [
+                call("session", new_turn.id),
+                call("session", old_turn.id),
+            ]
+        assert handler._stream_tasks[active_turn.id] is active_task
+        assert not active_task.done()
+        assert not unrelated.done()
+        assert len(interrupt_requests) == (2 if outcome == "success" else 1)
+        assert not any(
+            msg.session_id == "session"
+            and (msg.payload or {}).get("event_type") == "chat.processing_status"
+            and msg.payload.get("is_processing") is False
+            for msg in await _drain_robot_messages(handler)
+        )
+    finally:
+        release_interrupt_response.set()
+        release_old_cleanup.set()
+        await handler.stop_forwarding()
+        if old_task is not None:
+            await asyncio.gather(old_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_explicit_stop_cancels_queued_unary_turn_before_interrupt_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active_started = asyncio.Event()
+    active_cleanup_started = asyncio.Event()
+    release_active_cleanup = asyncio.Event()
+    queued_registered = asyncio.Event()
+    interrupt_sent = asyncio.Event()
+    release_interrupt_response = asyncio.Event()
+    sent_chat_ids = []
+
+    class Client:
+        async def send_request(self, env):
+            if env.method == "chat.send":
+                sent_chat_ids.append(env.request_id)
+                if env.request_id == "active-unary":
+                    active_started.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        active_cleanup_started.set()
+                        await release_active_cleanup.wait()
+                return AgentResponse(request_id=env.request_id, channel_id="web", ok=True)
+
+            assert env.method == "chat.interrupt"
+            interrupt_sent.set()
+            await release_interrupt_response.wait()
+            return AgentResponse(
+                request_id=env.request_id,
+                channel_id="web",
+                ok=True,
+                payload={"event_type": "chat.interrupt_result", "intent": "cancel", "success": True},
+            )
+
+    handler = _TestMessageHandler.create_with_client(Client())
+    handler._gateway_hook_handler = None
+    monkeypatch.setattr(handler, "_trigger_before_chat_request_hook", AsyncMock())
+    start_unary = handler._start_non_stream_chat_task
+
+    async def track_queued_unary(msg, env):
+        await start_unary(msg, env)
+        if msg.id == "queued-unary":
+            queued_registered.set()
+
+    monkeypatch.setattr(handler, "_start_non_stream_chat_task", track_queued_unary)
+    await handler.start_forwarding()
+    try:
+        for rid, started in (("active-unary", active_started), ("queued-unary", queued_registered)):
+            msg = _chat_send_message(channel_id="web", session_id="session", mode="agent")
+            msg.id = rid
+            msg.is_stream = False
+            await handler.publish_user_messages(msg)
+            await asyncio.wait_for(started.wait(), timeout=2)
+        active = handler._non_stream_chat_tasks["active-unary"]
+        queued = handler._non_stream_chat_tasks["queued-unary"]
+        assert sent_chat_ids == ["active-unary"]
+        assert not queued.done()
+
+        await handler.publish_user_messages(_web_stop_message())
+
+        await asyncio.wait_for(active_cleanup_started.wait(), timeout=2)
+        await asyncio.wait_for(interrupt_sent.wait(), timeout=2)
+        assert not active.done()
+        await asyncio.wait_for(asyncio.gather(queued, return_exceptions=True), timeout=2)
+        assert queued.cancelled()
+
+        release_interrupt_response.set()
+        async with asyncio.timeout(2):
+            while True:
+                result = await handler.consume_robot_messages(timeout=None)
+                if (result.payload or {}).get("event_type") == "chat.interrupt_result":
+                    break
+            assert await handler.cancel_agent_sessions_on_disconnect([("web", "session")])
+        assert not active.done()
+        assert active.cancelling() == 1
+
+        release_active_cleanup.set()
+        await asyncio.wait_for(asyncio.gather(active, return_exceptions=True), timeout=2)
+        assert sent_chat_ids == ["active-unary"]
+    finally:
+        release_active_cleanup.set()
+        release_interrupt_response.set()
+        await handler.stop_forwarding()
+
+
+@pytest.mark.asyncio
+async def test_deferred_stop_requires_awaiting_the_agent_server() -> None:
+    handler = _TestMessageHandler.create()
+
+    with pytest.raises(ValueError, match="Deferred gateway cleanup requires awaiting"):
+        await handler._cancel_agent_work_for_session(
+            _web_stop_message(),
+            "session",
+            agent_notify="fire_and_forget",
+            defer_gateway_cleanup=True,
+        )
+
+    assert not _FakeAgentClient.sent_requests
 
 
 @pytest.mark.asyncio

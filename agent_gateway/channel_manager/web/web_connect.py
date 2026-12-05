@@ -2033,6 +2033,8 @@ class WebChannel(BaseWsChannel):
         # 无条件合成 true 会在无活跃轮次时把前端翻回转圈, 直到下一次 pause
         # 才能终结 (issue 5762 的二次 pause 场景).
         if event_name == "chat.interrupt_result" and not str(payload.get("source") or "").startswith("org_"):
+            if not msg.ok or payload.get("success") is False:
+                return
             intent = payload.get("intent", "cancel") if isinstance(payload, dict) else "cancel"
             if intent in ("pause", "resume"):
                 return
@@ -2238,8 +2240,8 @@ class WebChannel(BaseWsChannel):
         事件语义:
           - chat.processing_status: 直接取 payload.is_processing,
             session_id 缺失时回退 msg.session_id
-          - chat.interrupt_result: pause/supplement/resume 视为仍在处理,
-            其余 intent(cancel)视为已结束
+          - chat.interrupt_result: successful pause/supplement/resume keeps the session busy.
+            Successful cancel clears it, and failures leave it unchanged.
         """
         if isinstance(msg.payload, dict) and msg.payload.get("output_suppressed") is True:
             return
@@ -2293,7 +2295,13 @@ class WebChannel(BaseWsChannel):
             if sid:
                 self._session_busy[sid] = bool(payload.get("is_processing", False))
         elif event_name == "chat.interrupt_result":
+            if not msg.ok or (payload is not None and payload.get("success") is False):
+                return
             intent = payload.get("intent", "cancel") if payload is not None else "cancel"
+            if intent == "pause" and payload is not None and "work_stopped" in payload:
+                # The Team's processing frame owns session busy state; a late
+                # pause receipt must not reopen the turn or stop a newer one.
+                return
             if msg.session_id:
                 self._session_busy[msg.session_id] = intent in ("pause", "supplement", "resume")
 
