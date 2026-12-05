@@ -41,6 +41,7 @@ from agent_gateway.enterprise.user_plane_auth.settings import (
     get_user_plane_settings,
 )
 from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+    RecheckVerdict,
     RequestFacts,
     UserPlaneGate,
     UserPlaneUnavailable,
@@ -61,6 +62,7 @@ __all__ = [
     "ManagerDbGrantSource",
     "PlatformSessionAuthenticator",
     "ScopeConflict",
+    "RecheckVerdict",
     "RequestFacts",
     "UserPlaneConfigurationError",
     "UserPlaneGate",

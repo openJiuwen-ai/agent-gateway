@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""用户面门禁：认证、对账、入口要求、实例准入的判定顺序和每种结论。"""
+"""用户面门禁：认证、对账、入口要求、实例准入的判定顺序和每种结论，以及上行消息的复核。"""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from agent_gateway.enterprise.user_plane_auth.platform_session_authenticator imp
 )
 from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
     CREDENTIAL_KEY,
+    RecheckVerdict,
     RequestFacts,
     UserPlaneGate,
     UserPlaneUnavailable,
@@ -26,7 +27,7 @@ from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
     multi_values,
     reset_user_plane_gate,
 )
-from agent_gateway.extensions.auth.identity import AuthMethod, IdentitySource
+from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract, IdentitySource
 
 _SESSION = {"user_id": "u-alice", "orgs": [{"group_id": "org-a"}, {"group_id": "org-b"}]}
 _GRANTED = [GrantRow("user", "u-alice", "allow", True, None)]
@@ -329,6 +330,129 @@ class TestSharedInstance:
             assert get_user_plane_gate() is not first
         finally:
             reset_user_plane_gate()
+
+
+class TestRecheck:
+    """WS 上行消息的复核：会话、握手时的组织、实例准入。"""
+
+    async def _bound(self, gate: UserPlaneGate, headers=None) -> IdentityContract:
+        verdict = await gate.decide(_facts(headers=headers))
+        assert verdict.allowed is True
+        return verdict.identity
+
+    @pytest.mark.asyncio
+    async def test_a_valid_connection_passes(self) -> None:
+        gate, session, grants = _gate()
+
+        verdict = await gate.recheck(await self._bound(gate))
+
+        assert verdict.allowed is True
+        assert len(session.calls) == 2
+        assert grants.calls == [("u-alice", ["org-a", "org-b"])] * 2
+
+    @pytest.mark.asyncio
+    async def test_a_session_revoked_after_the_handshake_is_refused(self) -> None:
+        gate, session, grants = _gate()
+        bound = await self._bound(gate)
+        session.response = httpx.Response(401, json={})
+
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status, verdict.code) == (False, 401, "UNAUTHORIZED")
+        # 会话没有通过，不再查询实例授权；列表里只有握手时的那一次。
+        assert len(grants.calls) == 1
+
+    @pytest.mark.asyncio
+    async def test_an_organization_left_after_the_handshake_is_refused(self) -> None:
+        gate, session, _ = _gate()
+        bound = await self._bound(gate, headers={"Authorization": "Bearer t", "X-Group-Id": "org-b", **_BOT})
+        session.response = httpx.Response(200, json={"user_id": "u-alice", "orgs": [{"group_id": "org-a"}]})
+
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status, verdict.code) == (False, 403, "GROUP_NOT_MEMBER")
+
+    @pytest.mark.asyncio
+    async def test_no_organization_at_the_handshake_means_nothing_to_confirm(self) -> None:
+        gate, session, _ = _gate()
+        bound = await self._bound(gate)
+        session.response = httpx.Response(200, json={"user_id": "u-alice", "orgs": []})
+
+        assert (await gate.recheck(bound)).allowed is True
+
+    @pytest.mark.asyncio
+    async def test_a_different_user_for_the_same_credential_is_refused(self) -> None:
+        gate, session, _ = _gate()
+        bound = await self._bound(gate)
+        session.response = httpx.Response(200, json={"user_id": "u-bob", "orgs": []})
+
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status) == (False, 401)
+
+    @pytest.mark.asyncio
+    async def test_instance_admission_removed_after_the_handshake_is_refused(self) -> None:
+        gate, _, grants = _gate()
+        bound = await self._bound(gate)
+        grants.rows = []
+
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status, verdict.code) == (False, 403, "INSTANCE_NOT_ADMITTED")
+
+    @pytest.mark.asyncio
+    async def test_the_bot_of_the_handshake_is_not_checked_again(self) -> None:
+        gate, _, _ = _gate()
+        bound = await self._bound(gate)
+
+        # 握手时带了 bot_id，复核时没有可以再核对它的输入；连接照常通过。
+        assert bound.scope["bot_id"] == "bot-1"
+        assert (await gate.recheck(bound)).allowed is True
+
+    @pytest.mark.asyncio
+    async def test_an_unavailable_identity_center_is_not_a_rejection(self) -> None:
+        gate, session, _ = _gate()
+        bound = await self._bound(gate)
+        session.response = httpx.ConnectError("down")
+
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status, verdict.code) == (False, 503, "SERVICE_UNAVAILABLE")
+
+    @pytest.mark.asyncio
+    async def test_unavailable_grant_data_is_not_a_rejection(self) -> None:
+        gate, _, grants = _gate()
+        bound = await self._bound(gate)
+        grants.error = GrantsUnavailable("OperationalError")
+
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status) == (False, 503)
+
+    @pytest.mark.asyncio
+    async def test_an_unexpected_failure_never_passes_the_message(self) -> None:
+        gate, _, grants = _gate()
+        bound = await self._bound(gate)
+
+        async def _crash(user_id, org_ids):
+            raise RuntimeError("unexpected")
+
+        grants.active_grants = _crash
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status) == (False, 503)
+
+    @pytest.mark.asyncio
+    async def test_a_connection_without_a_stored_credential_is_refused(self) -> None:
+        gate, session, _ = _gate()
+        bound = await self._bound(gate)
+        extensions = dict(bound.extensions)
+        extensions.pop(CREDENTIAL_KEY)
+
+        verdict = await gate.recheck(IdentityContract(user_id=bound.user_id, scope=bound.scope, extensions=extensions))
+
+        assert (verdict.allowed, verdict.status) == (False, 401)
+        assert len(session.calls) == 1
 
 
 class TestMultiValues:
