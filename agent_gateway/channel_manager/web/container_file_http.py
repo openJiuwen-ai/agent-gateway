@@ -668,10 +668,33 @@ async def serve_verified_download(
     return await serve_file_chunks(request, _verified_chunk)
 
 
+# HTML/XHTML 产物按不可信内容内联渲染：允许脚本渲染（图表类自包含报告依赖内联 JS）。
+# 缺省 allow-same-origin 使文档处于不透明来源，读不到应用 Cookie/storage/DOM；
+# default-src 'none' + connect-src 'none' + img-src data:/blob: 阻止脚本外发请求与
+# 加载外部资源（含跟踪像素），base-uri/form-action 阻断二次跳转与表单提交。
+# 已知残余（本响应头无法根治，需独立预览 origin 才能彻底消除）：
+#   - allow-popups 允许 window.open，弹窗继承 sandbox 标志但不继承本文档 CSP，
+#     可把用户带离到任意外部站点（弹出式钓鱼面）；
+#   - 文档自导航（location.href= / <meta http-equiv=refresh>）始终被浏览器允许。
+# 严禁加入 allow-same-origin / allow-top-navigation / allow-popups-to-escape-sandbox。
+_DOCUMENT_INLINE_CSP = (
+    "sandbox allow-scripts allow-popups; "
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "img-src data: blob:; "
+    "connect-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'"
+)
+
+
 async def serve_file_chunks(
     request: Request,
     read_chunk: Callable[[int, int], Awaitable[tuple[bytes, int, str, str, bool] | JSONResponse]],
-    *, inline: bool | None = None,
+    *,
+    inline: bool | None = None,
+    inline_media_by_default: bool = False,
 ) -> Response:
     """Stream a bounded AgentServer reader with shared HEAD/Range semantics."""
 
@@ -700,11 +723,19 @@ async def serve_file_chunks(
     content_length = 0 if total_size == 0 else end - start + 1
     if inline is None:
         inline = str(request.query_params.get("inline") or "").strip().lower() in {"1", "true"}
-    safe_inline = mime_type.startswith(("image/", "audio/", "video/")) and mime_type != "image/svg+xml"
-    disposition = "inline" if inline and safe_inline else "attachment"
+    is_document = mime_type in ("text/html", "application/xhtml+xml")
+    is_media = (
+        mime_type.startswith(("image/", "audio/", "video/"))
+        and mime_type != "image/svg+xml"
+    )
+    safe_inline = is_media or is_document
+    # 文档（HTML/XHTML）始终需要显式 inline=1 才内联；安全媒体在 raw-file 语义下可默认内联。
+    effective_inline = inline or (inline_media_by_default and is_media)
+    disposition = "inline" if effective_inline and safe_inline else "attachment"
+    sandbox_csp = _DOCUMENT_INLINE_CSP if effective_inline and is_document else "sandbox"
     headers = {
         "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "sandbox",
+        "Content-Security-Policy": sandbox_csp,
         "Cache-Control": "no-store",
         "Accept-Ranges": "bytes",
         "Content-Length": str(content_length),

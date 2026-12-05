@@ -10,7 +10,11 @@ import pytest
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from agent_gateway.channel_manager.web.container_file_http import serve_file_chunks
+from agent_gateway.channel_manager.web.container_file_http import (
+    _DOCUMENT_INLINE_CSP,
+    serve_file_chunks,
+)
+from agent_gateway.channel_manager.web.enterprise_files import serve_presigned_download
 from agent_gateway.common.client import agent_http_bridge
 from agent_gateway.common.file_download_token import WebFileDownloadManager
 
@@ -263,7 +267,7 @@ async def test_inline_is_allowed_only_for_safe_media_types(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mime_type",
-    ["application/pdf", "text/html", "image/svg+xml", "application/octet-stream"],
+    ["application/pdf", "image/svg+xml", "application/octet-stream"],
 )
 async def test_inline_falls_back_to_attachment_for_active_or_unknown_content(
     mime_type: str,
@@ -285,6 +289,199 @@ async def test_safe_media_defaults_to_attachment_without_inline() -> None:
     assert response.headers["Content-Disposition"] == (
         "attachment; filename*=UTF-8''image.png"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mime_type", "name", "expected_filename"),
+    [
+        ("text/html", "preview.html", "preview.html"),
+        ("application/xhtml+xml", "preview.xhtml", "preview.xhtml"),
+    ],
+)
+async def test_inline_documents_render_with_scripts_allowed(
+    mime_type: str,
+    name: str,
+    expected_filename: str,
+) -> None:
+    response, _ = await _serve(inline="1", name=name, mime_type=mime_type)
+
+    assert response.status_code == 200
+    assert response.headers["Content-Disposition"] == (
+        f"inline; filename*=UTF-8''{expected_filename}"
+    )
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+    assert response.headers["Content-Security-Policy"] == _DOCUMENT_INLINE_CSP
+    assert await _response_body(response) == b"0123456789"
+
+
+@pytest.mark.asyncio
+async def test_html_document_without_inline_stays_attachment() -> None:
+    response, _ = await _serve(name="preview.html", mime_type="text/html")
+
+    assert response.headers["Content-Disposition"] == (
+        "attachment; filename*=UTF-8''preview.html"
+    )
+    assert response.headers["Content-Security-Policy"] == "sandbox"
+
+
+@pytest.mark.asyncio
+async def test_inline_media_by_default_inlines_safe_media_without_query() -> None:
+    reader = _MemoryFile(b"0123456789", name="image.png", mime_type="image/png")
+    response = await serve_file_chunks(_request(), reader.read, inline_media_by_default=True)
+
+    assert response.headers["Content-Disposition"] == (
+        "inline; filename*=UTF-8''image.png"
+    )
+
+
+@pytest.mark.asyncio
+async def test_inline_media_by_default_keeps_document_attachment_without_inline() -> None:
+    reader = _MemoryFile(b"0123456789", name="preview.html", mime_type="text/html")
+    response = await serve_file_chunks(_request(), reader.read, inline_media_by_default=True)
+
+    assert response.headers["Content-Disposition"] == (
+        "attachment; filename*=UTF-8''preview.html"
+    )
+    assert response.headers["Content-Security-Policy"] == "sandbox"
+
+
+@pytest.mark.asyncio
+async def test_inline_media_by_default_inlines_document_with_explicit_inline() -> None:
+    reader = _MemoryFile(b"0123456789", name="preview.html", mime_type="text/html")
+    response = await serve_file_chunks(
+        _request(inline="1"), reader.read, inline_media_by_default=True,
+    )
+
+    assert response.headers["Content-Disposition"] == (
+        "inline; filename*=UTF-8''preview.html"
+    )
+    assert response.headers["Content-Security-Policy"] == _DOCUMENT_INLINE_CSP
+
+
+def test_document_inline_csp_stays_opaque_and_blocks_network() -> None:
+    # 安全红线：脚本可渲染，但文档处于不透明来源、无法外发数据或加载外部资源。
+    assert "allow-scripts" in _DOCUMENT_INLINE_CSP
+    assert "allow-same-origin" not in _DOCUMENT_INLINE_CSP
+    assert "default-src 'none'" in _DOCUMENT_INLINE_CSP
+    assert "connect-src 'none'" in _DOCUMENT_INLINE_CSP
+    assert "img-src data: blob:" in _DOCUMENT_INLINE_CSP
+    assert "base-uri 'none'" in _DOCUMENT_INLINE_CSP
+
+
+class _FakeUpstream:
+    def __init__(self) -> None:
+        self.status = 200
+        self.headers: dict = {}
+
+    def close(self) -> None:
+        pass
+
+    def release_conn(self) -> None:
+        pass
+
+    def read(self, _n: int) -> bytes:
+        return b""
+
+
+class _FakeTransport:
+    def request(self, *_args, **_kwargs) -> _FakeUpstream:
+        return _FakeUpstream()
+
+    def clear(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+async def test_presigned_mime_ignores_client_controlled_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeStore:
+        @staticmethod
+        def from_env() -> "_FakeStore":
+            return _FakeStore()
+
+        def download_key(self, _url: str, _tenant: str) -> str:
+            return "downloads/scope/assetid/report.txt"
+
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.enterprise_files.AttachmentStore",
+        _FakeStore,
+    )
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.enterprise_files._obs_http_client",
+        lambda: _FakeTransport(),
+    )
+
+    request = Request({
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "HEAD",
+        "scheme": "http",
+        "path": "/file-api/download",
+        "raw_path": b"/file-api/download",
+        "query_string": b"name=x.html&inline=1",
+        "headers": [],
+        "client": ("127.0.0.1", 1234),
+        "server": ("testserver", 80),
+    })
+    response = await serve_presigned_download(
+        request,
+        "http://obs.invalid/bucket/downloads/scope/assetid/report.txt",
+        {"group_id": "g", "bot_id": "b", "user_id": "u"},
+    )
+
+    # ?name=x.html 不能把真实为 report.txt 的产物升级成可执行 HTML
+    assert response.headers["Content-Type"].startswith("text/plain")
+    assert response.headers["Content-Disposition"].startswith("attachment")
+    assert response.headers["Content-Security-Policy"] == "sandbox"
+
+
+@pytest.mark.asyncio
+async def test_presigned_inlines_verified_html_document(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeStore:
+        @staticmethod
+        def from_env() -> "_FakeStore":
+            return _FakeStore()
+
+        def download_key(self, _url: str, _tenant: str) -> str:
+            return "downloads/scope/assetid/report.html"
+
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.enterprise_files.AttachmentStore",
+        _FakeStore,
+    )
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.enterprise_files._obs_http_client",
+        lambda: _FakeTransport(),
+    )
+
+    request = Request({
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "HEAD",
+        "scheme": "http",
+        "path": "/file-api/download",
+        "raw_path": b"/file-api/download",
+        "query_string": b"inline=1",
+        "headers": [],
+        "client": ("127.0.0.1", 1234),
+        "server": ("testserver", 80),
+    })
+    response = await serve_presigned_download(
+        request,
+        "http://obs.invalid/bucket/downloads/scope/assetid/report.html",
+        {"group_id": "g", "bot_id": "b", "user_id": "u"},
+    )
+
+    # 正向分支：真实对象为 .html 且显式 inline=1 时，按文档内联渲染 + 严格文档 CSP。
+    assert response.headers["Content-Type"].startswith("text/html")
+    assert response.headers["Content-Disposition"].startswith("inline")
+    assert response.headers["Content-Security-Policy"] == _DOCUMENT_INLINE_CSP
 
 
 @pytest.mark.asyncio
