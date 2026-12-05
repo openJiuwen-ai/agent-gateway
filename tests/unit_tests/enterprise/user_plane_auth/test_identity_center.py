@@ -1,0 +1,143 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+"""身份中心会话接口的客户端：响应归类和凭据提取。"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+from starlette.datastructures import Headers
+
+from agent_gateway.enterprise.user_plane_auth.identity_center import (
+    IdentityCenterClient,
+    IdentityCenterDenied,
+    IdentityCenterUnavailable,
+    platform_credential,
+)
+
+_BASE = "https://identity.example"
+_BODY = {
+    "user_id": "u-alice",
+    "orgs": [
+        {"group_id": "org-a", "display_name": "Team A"},
+        {"group_id": "org-b"},
+        {"group_id": "__none__", "display_name": "无组织"},
+    ],
+}
+
+
+def _client(handler, **kwargs) -> IdentityCenterClient:
+    return IdentityCenterClient(_BASE, transport=httpx.MockTransport(handler), **kwargs)
+
+
+def _ok(request: httpx.Request) -> httpx.Response:
+    return httpx.Response(200, json=_BODY)
+
+
+class TestUserSession:
+
+    @pytest.mark.asyncio
+    async def test_success_returns_the_user_and_orgs(self):
+        user = await _client(_ok).user_session("Bearer abc")
+        assert user.user_id == "u-alice"
+        assert user.groups == {"org-a": "Team A", "org-b": "org-b"}
+
+    @pytest.mark.asyncio
+    async def test_request_carries_the_credential_and_the_user_surface(self):
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json=_BODY)
+
+        await _client(handler).user_session("Bearer abc")
+        request = seen[0]
+        assert str(request.url) == f"{_BASE}/v1/auth/user-session"
+        assert request.headers["Authorization"] == "Bearer abc"
+        assert request.headers["X-Jiuwen-Web-Surface"] == "user"
+
+    @pytest.mark.asyncio
+    async def test_trailing_slash_in_base_url_is_tolerated(self):
+        client = IdentityCenterClient(f"{_BASE}/", transport=httpx.MockTransport(_ok))
+        user = await client.user_session("Bearer abc")
+        assert user.user_id == "u-alice"
+
+    @pytest.mark.parametrize("status", [401, 403])
+    @pytest.mark.asyncio
+    async def test_denied_keeps_the_identity_center_status(self, status):
+        client = _client(lambda request: httpx.Response(status, json={"detail": "denied"}))
+        with pytest.raises(IdentityCenterDenied) as caught:
+            await client.user_session("Bearer abc")
+        assert caught.value.status == status
+
+    @pytest.mark.parametrize("status", [404, 429, 500, 503])
+    @pytest.mark.asyncio
+    async def test_other_error_statuses_are_unavailable(self, status):
+        client = _client(lambda request: httpx.Response(status, text="oops"))
+        with pytest.raises(IdentityCenterUnavailable):
+            await client.user_session("Bearer abc")
+
+    @pytest.mark.asyncio
+    async def test_non_json_body_is_unavailable(self):
+        client = _client(lambda request: httpx.Response(200, text="<html>login</html>"))
+        with pytest.raises(IdentityCenterUnavailable):
+            await client.user_session("Bearer abc")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            {"orgs": []},
+            {"user_id": "", "orgs": []},
+            {"user_id": 42, "orgs": []},
+            {"user_id": "u-alice"},
+            {"user_id": "u-alice", "orgs": "org-a"},
+            {"user_id": "u-alice", "orgs": [{"display_name": "x"}]},
+        ],
+    )
+    @pytest.mark.asyncio
+    async def test_malformed_body_is_unavailable(self, body):
+        client = _client(lambda request: httpx.Response(200, json=body))
+        with pytest.raises(IdentityCenterUnavailable):
+            await client.user_session("Bearer abc")
+
+    @pytest.mark.parametrize("error", [httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ConnectError])
+    @pytest.mark.asyncio
+    async def test_transport_errors_are_unavailable(self, error):
+        def handler(request: httpx.Request) -> httpx.Response:
+            raise error("unreachable", request=request)
+
+        with pytest.raises(IdentityCenterUnavailable):
+            await _client(handler).user_session("Bearer abc")
+
+
+class TestPlatformCredential:
+
+    def test_authorization_header_wins(self):
+        headers = Headers({"authorization": "Bearer from-header", "cookie": "openjiuwen_user_access_token=from-cookie"})
+        assert platform_credential(headers) == "Bearer from-header"
+
+    def test_cookie_is_url_decoded_and_prefixed_with_bearer(self):
+        headers = Headers({"cookie": "a=1; openjiuwen_user_access_token=tok%2Fen%3D; b=2"})
+        assert platform_credential(headers) == "Bearer tok/en="
+
+    def test_all_cookie_headers_are_considered(self):
+        headers = Headers(scope={"type": "http", "headers": [
+            (b"cookie", b"a=1"), (b"cookie", b"openjiuwen_user_access_token=from-second"),
+        ]})
+        assert platform_credential(headers) == "Bearer from-second"
+
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            Headers({}),
+            Headers({"cookie": "a=1"}),
+            Headers({"cookie": "openjiuwen_user_access_token="}),
+            Headers({"cookie": "not a cookie at all;;"}),
+            Headers({"authorization": ""}),
+        ],
+    )
+    def test_no_credential(self, headers):
+        assert platform_credential(headers) == ""
+
+    def test_plain_mapping_headers(self):
+        assert platform_credential({"Authorization": "Bearer x"}) == "Bearer x"
