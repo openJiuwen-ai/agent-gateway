@@ -5713,10 +5713,38 @@ async def test_auto_resume_shares_deadline_and_stops_overdue_backoff(
         assert len(deadlines) == 1
 
 
+async def test_initial_create_keeps_backend_timeout_beyond_resume_budget(recovery_router):
+    router, frontend, _ = recovery_router()
+    router._probe_settings = replace(
+        router._probe_settings, wait_running_timeout_seconds=0.02,
+    )
+    posts = []
+
+    async def slow_create(**kwargs):
+        posts.append(kwargs)
+        await asyncio.sleep(0.05)
+        return SandboxInfo(deterministic_agent_instance_id("default", kwargs["name"]))
+
+    frontend.create_sandbox.side_effect = slow_create
+    try:
+        runtime = await asyncio.wait_for(_create_recovery_runtime(router), 1)
+        assert runtime.is_ready()
+        assert runtime.info.sandbox_id == deterministic_agent_instance_id(
+            "default", posts[0]["name"],
+        )
+        assert len(posts) == 1
+        frontend.delete_sandbox.assert_not_awaited()
+        frontend.wait_until_running.assert_not_awaited()
+        lifecycle = router._sandbox_lifecycles.get("user+jiuwenswarm")
+        assert lifecycle is None or lifecycle.attempt is None
+    finally:
+        await router.shutdown()
+
+
 async def test_auto_resume_cancellation_preserves_attempt(recovery_router, monkeypatch):
     router, frontend, _ = recovery_router()
     router._probe_settings = replace(
-        router._probe_settings, wait_running_timeout_seconds=10,
+        router._probe_settings, wait_running_timeout_seconds=120,
     )
     scheduled = asyncio.Event()
     posts = []
@@ -5739,9 +5767,15 @@ async def test_auto_resume_cancellation_preserves_attempt(recovery_router, monke
     try:
         task = asyncio.create_task(_create_recovery_runtime(router))
         await asyncio.wait_for(scheduled.wait(), 1)
+        # Let the creator reach the 60-second sleep before cancelling it.
+        await asyncio.sleep(0)
+        assert not task.done()
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        outcomes = await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert isinstance(outcomes[0], asyncio.CancelledError)
         assert len(posts) == 1
+        assert await router._agent_manager.get_agent("user", "jiuwenswarm") is None
         lifecycle = router._sandbox_lifecycles["user+jiuwenswarm"]
         assert lifecycle.attempt is not None
 

@@ -3600,15 +3600,17 @@ class ManagedRouter(SouthboundAgentClient):
     ) -> SandboxInfo:
         if not lifecycle.retired_instance and lifecycle.attempt is None:
             try:
-                async with asyncio.timeout_at(deadline):
-                    return await attempt.create()
+                # The initial create keeps the backend's own timeout. The shared
+                # resume budget starts constraining work only after an attempt
+                # exists, so wait_running settings cannot cancel a slow create.
+                return await attempt.create()
             except AgentRequestNotSentError as exc:
                 lifecycle.attempt = attempt
                 raise AgentRebuildPending(
                     "AGENT_REBUILD_PENDING: create request was not sent",
                     resume_same_attempt=True,
                 ) from exc
-            except (TimeoutError, AgentTimeoutError, AgentCreateUncertainError) as exc:
+            except (AgentTimeoutError, AgentCreateUncertainError) as exc:
                 # Keep this attempt so later callers replay the same name
                 # instead of minting a generation that could orphan this POST.
                 await self._replay_or_fail_uncertain_create(lifecycle, attempt, exc)
