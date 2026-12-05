@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_gateway.enterprise import is_enterprise
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 from agent_gateway.channel_manager.web.http_routes.mapped import (
     WebHttpMappedRoute,
     catalog_entries,
@@ -202,6 +203,11 @@ def _envelope_from_res(
         "UNAUTHORIZED": 401,
         "IDENTITY_CONFLICT": 400,
         "FORBIDDEN": 403,
+        "AMBIGUOUS_USER_ID": 403,
+        "USER_MISMATCH": 403,
+        "GROUP_NOT_MEMBER": 403,
+        "AGENT_SCOPE_REQUIRED": 403,
+        "INSTANCE_NOT_ADMITTED": 403,
         "NOT_FOUND": 404,
         "METHOD_NOT_FOUND": 404,
         "CONFLICT": 409,
@@ -585,6 +591,9 @@ async def _history_json(
     """Collect AgentServer history.message frames into a REST envelope."""
     outbound = None
     req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    rejected, plane_identity = await _user_plane_guard(request, params, req_id, "history.get")
+    if rejected is not None:
+        return rejected
     try:
         outbound, rid, _sid = await dispatch_http_request(
             channel,
@@ -595,6 +604,9 @@ async def _history_json(
             is_stream=True,
             use_sse=True,
             client_host=_request_client_host(request),
+            path=request.url.path,
+            query=request.query_params,
+            user_plane_identity=plane_identity,
         )
         messages: list[Any] = []
         total_pages: Any = None
@@ -724,6 +736,42 @@ def _chat_identity_error(
     return None
 
 
+async def _user_plane_guard(
+    request: Request,
+    params: dict[str, Any],
+    req_id: str,
+    method: str,
+) -> tuple[JSONResponse | None, Any]:
+    """企业版用户面门禁在路由层的入口。
+
+    返回 ``(拒绝响应, 身份)``：被拒绝时响应带有状态码，身份为 None；放行时响应为
+    None，身份交给 ``dispatch_http_request`` 使用；未启用用户面认证时两者都是 None。
+    在路由层判定，流式接口才能在开始输出之前返回 401、403 或 503。
+    """
+    verdict = None
+    if user_plane_enabled():
+        from agent_gateway.channel_manager.web.web_http_dispatch import decide_user_plane_http
+
+        verdict = await decide_user_plane_http(
+            path=request.url.path,
+            headers=request.headers,
+            query=request.query_params,
+            body=params,
+        )
+    if verdict is None:
+        return None, None
+    if verdict.allowed:
+        return None, verdict.identity
+    body, status = _envelope_from_res(verdict.frame(req_id), req_id, rpc_method=method)
+    logger.warning(
+        "[WebHTTP] user plane rejected method=%s status=%s code=%s",
+        method,
+        status,
+        verdict.code,
+    )
+    return JSONResponse(body, status_code=status, headers=_response_headers(req_id, method)), None
+
+
 async def _unary(
     request: Request,
     channel: Any,
@@ -737,6 +785,9 @@ async def _unary(
 ) -> JSONResponse:
     outbound = None
     req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    rejected, plane_identity = await _user_plane_guard(request, params, req_id, method)
+    if rejected is not None:
+        return rejected
     error = _chat_identity_error(request, method, params, req_id)
     if error is not None:
         return error
@@ -751,6 +802,9 @@ async def _unary(
             use_sse=False,
             bind_session_param=bind_session_param,
             client_host=_request_client_host(request),
+            path=request.url.path,
+            query=request.query_params,
+            user_plane_identity=plane_identity,
         )
         timeout = resolve_web_http_unary_timeout()
         if method == "chat.interrupt":
@@ -857,6 +911,9 @@ async def _session_live(request: Request, channel: Any, session_id: str) -> Resp
             status_code=400,
             headers=_response_headers(req_id, "session.live"),
         )
+    rejected, _plane_identity = await _user_plane_guard(request, {}, req_id, "session.live")
+    if rejected is not None:
+        return rejected
 
     async def gen() -> AsyncIterator[str]:
         outbound = HttpSseOutbound(session_id=sid, path="/api/v1/sessions/live")
@@ -902,6 +959,9 @@ async def _stream(
     params: dict[str, Any],
 ) -> Response:
     req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    rejected, plane_identity = await _user_plane_guard(request, params, req_id, method)
+    if rejected is not None:
+        return rejected
     error = _chat_identity_error(request, method, params, req_id)
     if error is not None:
         return error
@@ -918,6 +978,9 @@ async def _stream(
                 is_stream=True,
                 use_sse=True,
                 client_host=_request_client_host(request),
+                path=request.url.path,
+                query=request.query_params,
+                user_plane_identity=plane_identity,
             )
             async for frame in outbound.iter_sse_frames(
                 rid,

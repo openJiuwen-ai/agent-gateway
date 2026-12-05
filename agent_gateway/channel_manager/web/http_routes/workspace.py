@@ -98,6 +98,8 @@ async def workspace_download_response(request: Request, channel: Any) -> Respons
             use_sse=False,
             bind_session_param=False,
             client_host=_request_client_host(request),
+            path=request.url.path,
+            query=request.query_params,
         )
         timeout = max(float(resolve_web_http_unary_timeout()), 180.0)
         frame = await outbound.wait_response(req_id, timeout=timeout)
