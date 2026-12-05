@@ -345,12 +345,18 @@ async def dispatch_http_request(
     agent_id = str(params.get("agent_id") or "default")
 
     from agent_gateway.common.request_identity import (
+        USER_GROUPS_METADATA_KEY,
         apply_agent_identity_metadata,
         apply_routing_metadata,
     )
 
     setattr(outbound, "_web_routing", _routing)
     _agent_identity = dict(identity.extensions["agent_identity"])
+    # 企业版用户面：把认证得出的组织列表随请求带给 Agent 准入，用于核对组织归属。
+    _groups = identity.extensions.get("groups")
+    _extra_meta: dict[str, Any] = {}
+    if isinstance(_groups, dict) and _groups:
+        _extra_meta[USER_GROUPS_METADATA_KEY] = dict(_groups)
     _meta = apply_agent_identity_metadata(
         apply_routing_metadata(
             {
@@ -358,6 +364,7 @@ async def dispatch_http_request(
                 "method": method,
                 "ws_id": getattr(outbound, "_jiuwen_ws_id", ""),
                 "transport": "web-http",
+                **_extra_meta,
             },
             _routing,
         ),

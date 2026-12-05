@@ -3143,6 +3143,7 @@ class WebChannel(BaseWsChannel):
         # chat.send / history.get still become stream in _normalize_gateway_message
         # even when the client omits this field.
         from agent_gateway.common.request_identity import (
+            USER_GROUPS_METADATA_KEY,
             apply_agent_identity_metadata,
             apply_routing_metadata,
             normalize_routing_identity,
@@ -3153,6 +3154,10 @@ class WebChannel(BaseWsChannel):
             _routing = normalize_routing_identity(
                 {"user_id": req_user_id} if req_user_id else None,
             )
+        # 企业版用户面：把认证得出的组织列表随消息带给 Agent 准入，用于核对组织归属。
+        # 与其他身份字段一样取自连接，不取客户端在消息里给出的同名键。
+        _plane_groups = getattr(getattr(ws, "user_plane_identity", None), "extensions", None)
+        _plane_groups = _plane_groups.get("groups") if isinstance(_plane_groups, dict) else None
         _meta = apply_agent_identity_metadata(
             apply_routing_metadata(
                 {
@@ -3164,6 +3169,11 @@ class WebChannel(BaseWsChannel):
                     # 登录会话id（握手时认的)。Gateway据此
                     # 给登录模型挂上**这个用户**的凭据，见 common/auth/passthrough.py。
                     "auth_session": getattr(ws, "_jiuwen_auth_session", "") or "",
+                    **(
+                        {USER_GROUPS_METADATA_KEY: dict(_plane_groups)}
+                        if isinstance(_plane_groups, dict) and _plane_groups
+                        else {}
+                    ),
                 },
                 _routing,
             ),
