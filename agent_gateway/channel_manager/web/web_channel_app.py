@@ -9,7 +9,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI, WebSocket
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from agent_gateway.common.security.ws_origin import (
     get_header_value,
@@ -17,6 +17,7 @@ from agent_gateway.common.security.ws_origin import (
     is_origin_check_enabled,
 )
 from agent_gateway.channel_manager.web.ws_connection_adapter import StarletteWsAdapter
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 from agent_gateway.extensions.agentos.workspace_handshake import (
     verify_workspace_handshake,
 )
@@ -200,6 +201,15 @@ async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) ->
     if denied:
         return
 
+    # 企业版用户面：握手已由 IAM 或扩展绑定身份时沿用原有路径，否则在握手被接受
+    # 之前完成平台会话认证、声明身份对账和实例准入，被拒绝时返回带状态码的响应。
+    user_plane_identity = None
+    if user_plane_enabled() and verified_user_id is None:
+        rejection, user_plane_identity = await _decide_user_plane_handshake(websocket)
+        if rejection is not None:
+            await websocket.send_denial_response(rejection)
+            return
+
     decision = await verify_workspace_handshake(
         headers=websocket.headers,
         auth_result=auth_results[0] if auth_results else None,
@@ -219,7 +229,10 @@ async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) ->
         verified_user_id = decision.username
 
     adapter = StarletteWsAdapter(
-        websocket, authenticated_user_id=authenticated_user_id, verified_user_id=verified_user_id,
+        websocket,
+        authenticated_user_id=authenticated_user_id,
+        verified_user_id=verified_user_id,
+        user_plane_identity=user_plane_identity,
     )
     await adapter.accept()
     try:
@@ -232,6 +245,47 @@ async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) ->
         )
         if not adapter.closed:
             await adapter.close(code=1011, reason="internal error")
+
+
+async def _decide_user_plane_handshake(
+    websocket: WebSocket,
+) -> tuple[JSONResponse | None, Any]:
+    """企业版用户面的握手门禁。返回 ``(拒绝响应, 身份)``，两者只在其中一边有值。
+
+    依赖不可用时按 503 拒绝这次握手：握手阶段没有既有的连接可以关闭。
+    """
+    from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+        RequestFacts,
+        UserPlaneUnavailable,
+        UserPlaneVerdict,
+        get_user_plane_gate,
+    )
+
+    try:
+        verdict = await get_user_plane_gate().decide(
+            RequestFacts(
+                path=websocket.url.path,
+                headers=websocket.headers,
+                query=websocket.query_params,
+            ),
+            websocket=True,
+        )
+    except UserPlaneUnavailable as exc:
+        logger.warning(
+            "WebChannel 握手拒绝 path=%s reason=user_plane_unavailable detail=%s",
+            websocket.url.path,
+            exc,
+        )
+        verdict = UserPlaneVerdict.unavailable()
+    if verdict.allowed and verdict.identity is not None:
+        return None, verdict.identity
+    logger.warning(
+        "WebChannel 握手拒绝 path=%s reason=user_plane status=%s code=%s",
+        websocket.url.path,
+        verdict.status,
+        verdict.code,
+    )
+    return JSONResponse({"detail": verdict.message}, status_code=verdict.status), None
 
 
 async def _reject_disallowed_origin(websocket: WebSocket) -> bool:

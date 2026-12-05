@@ -2,9 +2,16 @@
 
 """企业版用户面的认证与准入：平台会话认证、声明身份对账、实例准入。
 
-判定规则与 user-backend 相同，接入位置见各入口模块。AgentOS 场景和个人版不使用这个包。
+判定规则与 user-backend 相同，接入位置见各入口模块。AgentOS 场景和个人版不使用这个包：
+``user_plane_enabled`` 只在企业版且 runtime 模式下为真，各入口据此决定走哪条路径。
 """
 
+from agent_gateway.enterprise.user_plane_auth.enabled import (
+    UserPlaneConfigurationError,
+    bot_id_required,
+    user_plane_enabled,
+    validate_user_plane_configuration,
+)
 from agent_gateway.enterprise.user_plane_auth.grants import (
     GrantRow,
     GrantsUnavailable,
@@ -34,6 +41,14 @@ from agent_gateway.enterprise.user_plane_auth.settings import (
     UserPlaneSettings,
     get_user_plane_settings,
 )
+from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+    RequestFacts,
+    UserPlaneGate,
+    UserPlaneUnavailable,
+    UserPlaneVerdict,
+    get_user_plane_gate,
+    reset_user_plane_gate,
+)
 
 __all__ = [
     "GrantRow",
@@ -47,10 +62,20 @@ __all__ = [
     "ManagerDbGrantSource",
     "PlatformSessionAuthenticator",
     "ScopeConflict",
+    "RequestFacts",
+    "UserPlaneConfigurationError",
+    "UserPlaneGate",
     "UserPlaneSettings",
+    "UserPlaneUnavailable",
+    "UserPlaneVerdict",
+    "bot_id_required",
     "check_declared",
     "credential_headers",
     "declared_scope",
+    "get_user_plane_gate",
     "get_user_plane_settings",
     "platform_credential",
+    "reset_user_plane_gate",
+    "user_plane_enabled",
+    "validate_user_plane_configuration",
 ]

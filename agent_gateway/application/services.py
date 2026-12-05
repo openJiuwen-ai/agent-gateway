@@ -163,6 +163,13 @@ async def assemble_services(
     agent_client_mode = read_agent_client_mode()
     validate_agent_client_configuration(startup_config, mode=agent_client_mode)
 
+    # 企业版用户面认证依赖身份中心和 Manager 库，配置不完整时在启动期报错。
+    from agent_gateway.enterprise.user_plane_auth.enabled import (
+        validate_user_plane_configuration,
+    )
+
+    validate_user_plane_configuration()
+
     from agent_gateway.application.preparation import callback_framework, preload_callback_modules
     extension_registry = ExtensionRegistry.create_instance(
         callback_framework=None,

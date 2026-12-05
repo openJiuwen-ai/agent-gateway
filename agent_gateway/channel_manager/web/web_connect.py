@@ -968,6 +968,24 @@ class WebChannel(BaseWsChannel):
         routing_key_user_id = cls._routing_key_user_id(connection_user_id, remote)
         return connection_user_id, routing_key_user_id
 
+    @classmethod
+    def _bound_connection_identity(
+        cls,
+        ws: Any,
+        flat_query: dict[str, str],
+        remote: Any,
+    ) -> tuple[str | None, str]:
+        """企业版用户面的连接身份取握手时认证出的用户，其余场景按声明值解析。
+
+        用户面的身份在握手被接受之前已经由平台会话认证得出，随连接带入；这里
+        直接使用，并把连接身份记在连接上，供后续每条消息读取。
+        """
+        bound = getattr(ws, "user_plane_identity", None)
+        if bound is not None:
+            setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, bound.user_id)
+            return bound.user_id, bound.user_id
+        return cls._resolve_ws_identity(ws, flat_query, remote)
+
     async def _invoke_method_handler(
             self,
             invocation: _MethodHandlerInvocation,
@@ -2437,27 +2455,31 @@ class WebChannel(BaseWsChannel):
             await ws.close(code=1008, reason=f"unsupported path: {request_path}")
             return
 
-        connection_user_id, _user_id = self._resolve_ws_identity(
-            ws, _flat_query, remote,
-        )
         # 连接级权威身份：user_id + group/bot/gateway（进站时再拆到顶层 / routing）。
-        # user_id 取上面解析出的连接身份（IAM 启用时即握手校验过的值），其余字段取 query。
-        # 取值规则收在 TrustedHeaderAuthenticator；每次连接记一行门禁决策。
+        # 用户面取握手时认证出的用户，其余取解析出的连接身份（IAM 启用时即握手
+        # 校验过的值），其余字段取 query。取值规则收在 TrustedHeaderAuthenticator；
+        # 每次连接记一行门禁决策。
+        _user_plane = getattr(ws, "user_plane_identity", None)
+        connection_user_id, _user_id = self._bound_connection_identity(ws, _flat_query, remote)
+
         from agent_gateway.enterprise import is_enterprise
 
-        identity = (
-            await UnifiedGate(TrustedHeaderAuthenticator(is_enterprise=is_enterprise)).decide(
-                GateRequest(
-                    entry=GateEntry.WS_HANDSHAKE,
-                    channel="web",
-                    path=raw_path,
-                    query=_flat_query,
-                    headers=_trusted.ws_header_source(ws),
-                    remote=remote,
-                    connection_user_id=getattr(ws, "verified_user_id", None),
+        if _user_plane is not None:
+            identity = _user_plane
+        else:
+            identity = (
+                await UnifiedGate(TrustedHeaderAuthenticator(is_enterprise=is_enterprise)).decide(
+                    GateRequest(
+                        entry=GateEntry.WS_HANDSHAKE,
+                        channel="web",
+                        path=raw_path,
+                        query=_flat_query,
+                        headers=_trusted.ws_header_source(ws),
+                        remote=remote,
+                        connection_user_id=getattr(ws, "verified_user_id", None),
+                    )
                 )
-            )
-        ).identity
+            ).identity
         _routing = dict(identity.scope)
         setattr(ws, "_web_routing", _routing)
         # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，
@@ -2762,7 +2784,7 @@ class WebChannel(BaseWsChannel):
         )
         handler = GitDiffWebSocketHandler(self, registry)
 
-        connection_user_id, _user_id = self._resolve_ws_identity(
+        connection_user_id, _user_id = self._bound_connection_identity(
             ws, flat_query, remote,
         )
         _app_id = flat_query.get("app_id") or "default"
