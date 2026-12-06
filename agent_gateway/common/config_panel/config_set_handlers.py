@@ -205,6 +205,85 @@ def get_nested_config_value(source: dict[str, Any], path: tuple[str, ...], defau
     return default if current is None else current
 
 
+async def _overlay_enterprise_a2ui_panel(panel: dict[str, Any], ws: Any) -> None:
+    """企业版 ``config.get``：用当前机器人 Agent 模板上的 A2UI 开关覆盖面板。
+
+    企业版 Web 的 ``config.get`` 走 Gateway 本地 handler（读 yaml），不会到
+    AgentServer 的 ConfigAdapter overlay。前端靠这里的 ``a2ui_enabled`` 决定
+    是否把 ``<a2ui-json>`` 渲成表单；权威源是 Manager → Gateway 的
+    ``a2ui_template.a2ui_enabled``（经 agent 资源 → agent_template.template_ref.a2ui）。
+    """
+    try:
+        from agent_gateway.enterprise import is_enterprise
+    except Exception:  # noqa: BLE001
+        return
+    if not is_enterprise():
+        return
+
+    routing = getattr(ws, "_web_routing", None) or {}
+    bot_id = str(routing.get("bot_id") or "").strip()
+    if not bot_id:
+        # 未选机器人：保持 yaml 默认（fail-closed 为 false）
+        return
+
+    try:
+        from agent_gateway.enterprise.config.effective import db_queries
+        from agent_gateway.enterprise.config.effective.schemas import (
+            normalize_template_ref,
+        )
+
+        resources = await db_queries.list_records(
+            "instance_agent_resource",
+            filters={"enabled": True, "resource_id": bot_id},
+        )
+        if not resources:
+            panel["a2ui_enabled"] = "false"
+            return
+        ref_template_id = str(resources[0].get("ref_template_id") or "").strip()
+        if not ref_template_id:
+            panel["a2ui_enabled"] = "false"
+            return
+
+        templates = await db_queries.list_records(
+            "agent_template",
+            filters={"enabled": True, "template_id": ref_template_id},
+        )
+        if not templates:
+            panel["a2ui_enabled"] = "false"
+            return
+
+        refs = normalize_template_ref(templates[0].get("template_ref"))
+        a2ui_ids = [
+            str(tid).strip()
+            for tid in (refs.get("a2ui") or [])
+            if str(tid or "").strip()
+        ]
+        if not a2ui_ids:
+            panel["a2ui_enabled"] = "false"
+            return
+
+        rows = await db_queries.list_records(
+            "a2ui_template",
+            filters={"enabled": True, "template_id": a2ui_ids},
+        )
+        by_id = {
+            str(row.get("template_id") or "").strip(): row
+            for row in rows
+            if str(row.get("template_id") or "").strip()
+        }
+        row = next((by_id[tid] for tid in a2ui_ids if tid in by_id), None)
+        if row is None:
+            panel["a2ui_enabled"] = "false"
+            return
+        panel["a2ui_enabled"] = "true" if bool(row.get("a2ui_enabled")) else "false"
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "[config.get] enterprise a2ui panel overlay failed; fail-closed",
+            exc_info=True,
+        )
+        panel["a2ui_enabled"] = "false"
+
+
 async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
     """Return startup switches and version info for the enterprise Web client.
 
@@ -245,6 +324,7 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
     panel["app_version"] = get_runtime_version()
     panel["runtime_platform"] = (os.getenv("JIUWENSWARM_RUNTIME_PLATFORM") or "").strip().lower() or "default"
     panel["setup_guide_enabled"] = "false"
+    await _overlay_enterprise_a2ui_panel(panel, ws)
     await channel.send_response(ws, req_id, ok=True, payload=panel)
 
 
