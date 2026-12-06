@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
 import threading
+import time
 from typing import Any
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
@@ -62,12 +64,15 @@ class StubAgentServer:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
         self._connections: set[Any] = set()
+        self._stopped = False
+        self._port: int | None = None
         # gateway 启动探测会先 TCP 连一下就断开，ws 服务端默认会打一条
         # "opening handshake failed" 错误日志，这里静音避免污染用例输出。
         ws_logger = logging.getLogger("stub-agent-server.ws")
         ws_logger.propagate = False
         ws_logger.setLevel(logging.CRITICAL)
         self._server = serve(self._handle, "127.0.0.1", 0, logger=ws_logger)
+        self._port = int(self._server.socket.getsockname()[1])
         self._thread = threading.Thread(
             target=self._server.serve_forever,
             name="stub-agent-server",
@@ -79,7 +84,9 @@ class StubAgentServer:
     # ------------------------------------------------------------------ #
     @property
     def port(self) -> int:
-        return int(self._server.socket.getsockname()[1])
+        if self._port is None:
+            raise RuntimeError("stub agent server has no bound port")
+        return self._port
 
     @property
     def url(self) -> str:
@@ -91,24 +98,69 @@ class StubAgentServer:
         return self
 
     def stop(self) -> None:
-        # shutdown() 只停止 accept，已建立的连接要显式关闭，
-        # 否则模拟“南向掉线”的用例会一直拿到正常应答。
+        # 顺序很关键：先标记停止并关掉监听，再扫连接。
+        # 若先 close 连接、后 shutdown，gateway 的请求驱动重连可能在
+        # 监听仍开着时重新握手，新连接漏进窗口后会继续回固定成功包，
+        # 导致「南向不可用」用例 15s 内一直看到 ok=True。
+        self._stopped = True
+        try:
+            self._server.shutdown()
+        except Exception:  # noqa: BLE001 - 重复 stop / 已关闭
+            pass
+        self._close_connections()
+        # shutdown 后仍可能有握手中的连接刚进 _handle，再扫一遍。
+        self._close_connections()
+        self._thread.join(timeout=5)
+        if not self._wait_until_unreachable(timeout=2.0):
+            raise RuntimeError(
+                f"stub agent server still accepting on 127.0.0.1:{self.port}"
+            )
+
+    def _close_connections(self) -> None:
         for connection in list(self._connections):
             try:
                 connection.close()
             except Exception:  # noqa: BLE001 - 连接可能已被对端关闭
                 pass
-        self._server.shutdown()
-        self._thread.join(timeout=5)
+
+    def _wait_until_unreachable(self, *, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if not self._port_accepting():
+                return True
+            time.sleep(0.05)
+        return not self._port_accepting()
+
+    def _port_accepting(self) -> bool:
+        try:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
+                return True
+        except OSError:
+            return False
 
     # ------------------------------------------------------------------ #
     # 协议处理
     # ------------------------------------------------------------------ #
     def _handle(self, connection) -> None:
+        if self._stopped:
+            try:
+                connection.close()
+            except Exception:  # noqa: BLE001 - 关停窗口内丢弃即可
+                pass
+            return
         self._connections.add(connection)
+        if self._stopped:
+            self._connections.discard(connection)
+            try:
+                connection.close()
+            except Exception:  # noqa: BLE001
+                pass
+            return
         connection.send(json.dumps(CONNECTION_ACK))
         try:
             for raw in connection:
+                if self._stopped:
+                    break
                 envelope = json.loads(raw)
                 self.requests.append(envelope)
                 request_id = str(envelope.get("request_id") or "")
