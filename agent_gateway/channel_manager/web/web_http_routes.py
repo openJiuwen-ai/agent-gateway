@@ -110,7 +110,16 @@ class ChatSendBody(_ExtraAllow):
         },
     )
     session_id: str = Field(..., description="已有会话 id（先 POST /sessions）")
-    query: str = Field(..., description="用户消息，对齐 RPC chat.send")
+    # 普通聊天是字符串；A2UI 表单提交等结构化入站是对象（如 a2ui.client_event）。
+    # 企业版 HTTP 入口若只允许 str，会在 Pydantic 层 422，前端只能看到 request rejected。
+    query: str | dict[str, Any] = Field(
+        ...,
+        description="用户消息或结构化 content（对齐 RPC chat.send 的 query/content）",
+    )
+    content: str | dict[str, Any] | None = Field(
+        default=None,
+        description="与 query 同义；结构化入站时常与 query 同时携带",
+    )
     mode: str | None = "agent"
     enable_streaming: bool = True
 

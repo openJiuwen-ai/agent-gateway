@@ -1058,7 +1058,17 @@ class MessageHandler(ABC):
         session_id = str(msg.session_id or "").strip()
         if not session_id:
             return
-        query = str(msg.params.get("query") or msg.params.get("content") or "").strip()
+        raw = msg.params.get("query")
+        if raw is None:
+            raw = msg.params.get("content")
+        if isinstance(raw, str):
+            query = raw.strip()
+        elif isinstance(raw, dict):
+            # A2UI 等结构化入站：只记 type，避免把整份表单塞进 last-query 缓存。
+            kind = str(raw.get("type") or "").strip() or "structured"
+            query = f"[{kind}]"
+        else:
+            query = str(raw or "").strip()
         if not query:
             return
         self._session_last_user_query[session_id] = query[:8000]

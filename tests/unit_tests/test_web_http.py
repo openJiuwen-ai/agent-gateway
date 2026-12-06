@@ -989,6 +989,52 @@ def test_chat_send_compat_path(app_with_mock):
     assert dispatch.await_args.kwargs["method"] == "chat.send"
 
 
+def test_chat_completions_accepts_structured_a2ui_query(app_with_mock):
+    """A2UI form.submit 走结构化 query/content，不能在 HTTP 入口被 422 掉。"""
+    app, dispatch = app_with_mock
+    captured: dict = {}
+
+    async def _disp(*args, **kwargs):
+        captured["params"] = kwargs.get("params")
+        rid = kwargs.get("request_id") or "r"
+        peer = _FakePeer([
+            {"type": "res", "id": rid, "ok": True, "payload": {"accepted": True}},
+            {"type": "event", "event": "chat.final", "payload": {}},
+        ])
+        return peer, rid, "sess_1"
+
+    dispatch.side_effect = _disp
+    a2ui_event = {
+        "type": "a2ui.client_event",
+        "protocolVersion": "0.8",
+        "event": {
+            "userAction": {
+                "name": "form.submit",
+                "surfaceId": "s1",
+                "sourceComponentId": "btn",
+                "context": {"name": "张三"},
+            }
+        },
+    }
+    client = TestClient(app)
+    with client.stream(
+        "POST",
+        "/api/v1/chat/completions",
+        json={
+            "session_id": "sess_1",
+            "query": a2ui_event,
+            "content": a2ui_event,
+            "enable_streaming": True,
+        },
+        headers={"Accept": "text/event-stream", "X-Request-Id": "r-a2ui"},
+    ) as resp:
+        assert resp.status_code == 200, resp.read()
+        "".join(resp.iter_text())
+    assert dispatch.await_args.kwargs["method"] == "chat.send"
+    assert captured["params"]["query"]["type"] == "a2ui.client_event"
+    assert captured["params"]["content"]["type"] == "a2ui.client_event"
+
+
 def test_resolve_web_http_timeouts_defaults_and_env(monkeypatch: pytest.MonkeyPatch):
     for key in (
         "GATEWAY_WEB_HTTP_SSE_TIMEOUT",
