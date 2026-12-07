@@ -22,13 +22,13 @@ AG-UI 随 WebChannel 默认启用。按[快速开始](tutorial/01-quick-start.md
 uv run agent-gateway --port 19000
 ```
 
-入口允许任意 Origin，响应返回 `Access-Control-Allow-Origin: *`。跨域客户端可通过 `Authorization` 请求头传递令牌。
+默认允许任意 Origin，响应返回 `Access-Control-Allow-Origin: *`。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 后，AG-UI 的预检和运行请求都按 WebSocket 的规则校验 Origin。通过 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 配置允许的 hostname，以逗号分隔。列表中的 `none` 放行不带 Origin 头的请求。`Origin: null` 会被拒绝。通过校验的跨域响应返回请求的 Origin，被拒绝的请求返回 HTTP 403 和 `ORIGIN_NOT_ALLOWED`。
 
 入口复用 WebChannel 的认证，未配置认证时使用匿名身份。身份与权限由服务端确定，不能通过应用状态覆盖。
 
 ### 生产部署建议
 
-生产环境应配置认证，或通过前置反向代理限制 `/api/ag-ui/run` 的浏览器来源。Origin 限制仅约束浏览器跨域访问。对公网或不受信任的网络开放时，应要求调用方提供有效凭据。
+Origin 校验关闭且未配置认证时，任何能访问 Gateway 的网页都可以跨站以匿名身份调用 Agent 并读取 SSE 响应，即使 Gateway 只监听本机地址。生产环境应配置认证，并可通过上述开关或前置反向代理限制浏览器来源。对公网或不受信任的网络开放时，应要求调用方提供有效凭据。浏览器应用可通过 `Authorization` 请求头传递令牌。
 
 ## 3. 发起对话
 

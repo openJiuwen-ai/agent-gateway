@@ -95,14 +95,6 @@ def test_register_http_routes_personal_skips_core(monkeypatch: pytest.MonkeyPatc
     auth.register_auth_routes = lambda app: None  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, auth.__name__, auth)
 
-    # security.ws_origin used at import of web_channel_app
-    sec = ModuleType("agent_gateway.common.security.ws_origin")
-    sec.get_header_value = lambda *a, **k: None  # type: ignore[attr-defined]
-    sec.is_allowed_browser_origin = lambda *a, **k: True  # type: ignore[attr-defined]
-    sec.is_origin_check_enabled = lambda: False  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "agent_gateway.common.security", ModuleType("agent_gateway.common.security"))
-    monkeypatch.setitem(sys.modules, sec.__name__, sec)
-
     common = ModuleType("jiuwenswarm.common")
     common.__path__ = []  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "jiuwenswarm.common", common)
@@ -191,11 +183,8 @@ def test_register_http_routes_enterprise_mounts_core(monkeypatch: pytest.MonkeyP
     auth.register_auth_routes = lambda app: None  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, auth.__name__, auth)
 
-    sec = ModuleType("agent_gateway.common.security.ws_origin")
-    sec.get_header_value = lambda *a, **k: None  # type: ignore[attr-defined]
-    sec.is_allowed_browser_origin = lambda *a, **k: True  # type: ignore[attr-defined]
-    sec.is_origin_check_enabled = lambda: False  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, sec.__name__, sec)
+    monkeypatch.delenv("AGENT_GATEWAY_ENABLE_ORIGIN_CHECK", raising=False)
+    monkeypatch.delenv("JIUWENSWARM_ENABLE_ORIGIN_CHECK", raising=False)
 
     adapter = ModuleType("agent_gateway.channel_manager.web.ws_connection_adapter")
     adapter.StarletteWsAdapter = object  # type: ignore[attr-defined]

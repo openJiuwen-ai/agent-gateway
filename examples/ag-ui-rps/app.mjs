@@ -80,7 +80,7 @@ for (const button of choices) button.addEventListener("click", async () => {
     clearTimeout(timeout);
     busy = false;
     render();
-    if (lastError) $("status").textContent = `${lastError}。请检查地址、Origin 白名单和宿主能力，然后点“新开一局”。`;
+    if (lastError) $("status").textContent = `${lastError}。请确认 Gateway 的 HTTP 端口、认证配置和 AgentServer 的 App 工具能力，然后点“新开一局”。`;
   }
 });
 

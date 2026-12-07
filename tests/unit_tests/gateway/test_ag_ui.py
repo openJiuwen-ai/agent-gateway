@@ -233,7 +233,9 @@ async def test_invalid_first_inputs_do_not_create_session(tmp_path, messages):
     assert not host.creates
 
 
-async def test_default_route_accepts_cross_origin_with_auth(tmp_path):
+async def test_default_route_accepts_cross_origin_with_auth(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_GATEWAY_ENABLE_ORIGIN_CHECK", raising=False)
+    monkeypatch.delenv("JIUWENSWARM_ENABLE_ORIGIN_CHECK", raising=False)
     app = FastAPI()
     host = Host()
     attach_ag_ui_routes(app, Channel(), backend=host, store=ThreadStore(tmp_path / "mapping.sqlite3"))
@@ -258,6 +260,45 @@ async def test_default_route_accepts_cross_origin_with_auth(tmp_path):
         assert response.headers["access-control-allow-origin"] == "*"
         assert "access-control-allow-credentials" not in response.headers
         assert decode(response)[-1]["type"] == "RUN_FINISHED"
+
+
+@pytest.mark.parametrize(
+    ("origin", "allowed_hosts", "allowed"),
+    [
+        ("https://app.example:444", "APP.EXAMPLE", True),
+        ("https://other.example", "app.example", False),
+        ("null", "app.example,none", False),
+        (None, "app.example", False),
+        (None, "app.example,none", True),
+    ],
+)
+async def test_shared_origin_check_applies_to_preflight_and_run(
+    tmp_path, monkeypatch, origin, allowed_hosts, allowed,
+):
+    monkeypatch.setenv("AGENT_GATEWAY_ENABLE_ORIGIN_CHECK", "1")
+    monkeypatch.setenv("AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS", allowed_hosts)
+    app, host, _ = make_app(tmp_path)
+    headers = {"Origin": origin} if origin is not None else {}
+    async with client(app) as http:
+        preflight = await http.options(RUN_PATH, headers={
+            **headers, "Access-Control-Request-Method": "POST",
+        })
+        assert not host.creates
+        response = await http.post(RUN_PATH, json=body(), headers=headers)
+
+    if allowed:
+        assert preflight.status_code == 204
+        assert decode(response)[-1]["type"] == "RUN_FINISHED"
+        for result in (preflight, response):
+            assert result.headers.get("access-control-allow-origin") == origin
+            assert result.headers["vary"] == "Origin"
+    else:
+        for result in (preflight, response):
+            assert result.status_code == 403
+            assert result.json()["code"] == "ORIGIN_NOT_ALLOWED"
+            assert "access-control-allow-origin" not in result.headers
+        assert not host.creates
+        assert not host.inputs
 
 
 @pytest.mark.parametrize("behavior", ["truncated", "interaction", "approval", "hang"])

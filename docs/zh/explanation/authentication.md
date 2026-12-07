@@ -113,7 +113,7 @@ IM / cron 渠道的请求没有登录会话，但对话可能在用免费模型�
 
 WebChannel 的 WebSocket 升级经过两道可选闸门（`channel_manager/web/web_channel_app.py`）：
 
-- **Origin 校验**（`common/security/ws_origin.py`）：`AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 启用（默认关）。允许的 hostname 列表由 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS`（逗号分隔）给出，列表含 `none` 时才放行无 Origin 请求；不匹配返回 403。轨迹 HTTP 旁路同规则，且 `Sec-Fetch-Site: cross-site` 直接 403。
+- **Origin 校验**（`common/security/ws_origin.py`）。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 启用，默认关闭。允许的 hostname 由 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 指定，以逗号分隔。列表含 `none` 时放行无 Origin 请求。来源被拒绝时返回 403。WebChannel 的 WebSocket 握手、AG-UI 预检和运行请求复用此规则。轨迹 HTTP 旁路还检查 `Sec-Fetch-Site`，跨站时直接返回 403。
 - **IAM 握手鉴权**：南向为 AgentOS 路由时，握手请求的 token 交 agent-os IAM 校验（见下），失败返回 401。
 
 ### AgentOS IAM 鉴权

@@ -16,7 +16,7 @@ python3 -m http.server 19801 --bind 127.0.0.1 --directory examples/ag-ui-rps
 
 浏览器打开 **http://127.0.0.1:19801**，点击手势开始。页面默认连接 `http://127.0.0.1:19000/api/ag-ui/run`。如果 Gateway 使用其他地址，可在页面修改。默认无需 token；若部署要求 Bearer 认证，在页面填写。凭据仅保留在当前页面内存中，不写入本地存储。
 
-请通过 HTTP 访问。AG-UI 接受任意 Origin，HTTPS 页面应连接 HTTPS Gateway，避免浏览器阻止混合内容。
+请通过 HTTP 访问。AG-UI 默认接受任意 Origin。HTTPS 页面应连接 HTTPS Gateway，避免浏览器阻止混合内容。
 
 ### 出现 Failed to fetch
 
@@ -37,7 +37,7 @@ curl -i -X OPTIONS http://127.0.0.1:19000/api/ag-ui/run \
   -H 'Access-Control-Request-Headers: content-type'
 ```
 
-预期返回 `204` 和 `Access-Control-Allow-Origin: *`。连接失败表示地址或监听有问题；`404` 表示该端口未提供 AG-UI 入口。修正后刷新页面或点“新开一局”。
+默认返回 `204` 和 `Access-Control-Allow-Origin: *`。启用共享 Origin 校验后，允许的来源会收到与请求 Origin 一致的响应头。连接失败时请检查地址和监听端口。修正后刷新页面或点“新开一局”。
 
 ## 对局流程
 
