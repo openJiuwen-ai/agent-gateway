@@ -46,7 +46,7 @@ designs: [D-20261204-1625-agentos-instance-admission]
 | 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 / 记录链接 | 实际结果 | 未覆盖项 / 失败原因 |
 | --- | --- | --- | --- | --- |
 | 2026-12-04；AgentManager、AgentOS ADX 路由与限额现有测试、ADX 生命周期恢复、AgentOS Router 回归 | PR !571 head + 当前 worktree；macOS，Python 3.13.14、pytest 9.1.1、本仓 `.venv` 依赖 | `PYTHONPATH=. ../../../.venv/bin/python -m pytest -q --no-cov -o log_cli=false tests/unit_tests/extensions/{test_agentos_agent_manager,test_adx_router,test_agentos_router,test_agentos_router_max_instances,test_adx_router_recovery}.py -k 'not test_web_moa_status_routes_to_authenticated_user_runtime'` | 300 passed，1 deselected；覆盖现存同 key 复用、限额拒绝、新 CREATING 占位原子计数、降限不清除实例、释放后再准入、升限后再创建、配置值 0 不限、AgentOS 请求路由的 ADX create 调用次数与拒绝输出。 | 未运行被排除用例；原因见下文基线复核。未对真实 AgentOS/ADX 服务、重启后远端存量重建做联调。 |
-| 2026-12-04；被排除用例基线复核 | 未改动 PR !571 HEAD 工作树归档快照，依赖同上 | `PYTHONPATH=<HEAD归档快照> ../../../.venv/bin/python -m pytest -q --no-cov -o log_cli=false <HEAD快照>/tests/unit_tests/extensions/test_agentos_router.py::test_web_moa_status_routes_to_authenticated_user_runtime` | 与候选相同失败：环境安装的 `openjiuwen.core.events` 缺少 `PackageInstallOutcome`。 | 明确为变更前即存在的依赖不匹配，不计为本次回归；需用匹配 pinned 依赖重验被跳过用例。 |
+| 2026-12-07；移到已含 PR 571 配置的 develop 基线后复验 | 重放后的候选 commit `1aaa5802a`，macOS，Python 3.13.14、pytest 9.1.1 | 同上，并排除同一个本地依赖不匹配用例 | 305 passed，1 deselected。 | 仍未实测真实 AgentOS/ADX 服务。 |
 
 ### 可见行为、副作用与证据有效范围
 
