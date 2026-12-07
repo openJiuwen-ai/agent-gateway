@@ -324,6 +324,47 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
     panel["app_version"] = get_runtime_version()
     panel["runtime_platform"] = (os.getenv("JIUWENSWARM_RUNTIME_PLATFORM") or "").strip().lower() or "default"
     panel["setup_guide_enabled"] = "false"
+    # Authoritative swarmflow gate for the web landing page: the welcome
+    # session has no metadata snapshot, so the web client derives toggle
+    # visibility from this key. resolve_swarmflow is a synchronous process-store
+    # lookup, so it runs via to_thread off the event loop with an empty
+    # OwnerIdentity (unconditional policies only, same semantics as the
+    # recovery path). The enterprise import degrades like the a2ui overlay
+    # above: a missing bundle means the keys are simply not emitted. Community
+    # editions never emit the key — clients treat a missing key as allowed.
+    try:
+        from agent_gateway.enterprise.edition import is_enterprise
+    except Exception:  # noqa: BLE001 - enterprise bundle absent: degrade, keep the panel alive
+        is_enterprise = None
+    if is_enterprise is not None and is_enterprise():
+        try:
+            import asyncio as _asyncio
+
+            from agent_gateway.enterprise.team.quota_policy import OwnerIdentity
+            from agent_gateway.enterprise.team.swarmflow_policy import resolve_swarmflow
+
+            policy = await _asyncio.to_thread(resolve_swarmflow, OwnerIdentity())
+            if not isinstance(policy, dict):
+                logger.warning(
+                    "[config_panel] swarmflow policy resolve returned %s; failing closed",
+                    type(policy).__name__,
+                )
+                policy = None
+            allowed = isinstance(policy, dict) and policy.get("allowed") is True
+            panel["swarmflow_allowed"] = "true" if allowed else "false"
+            # Landing-page default for the toggle: only an explicitly delivered
+            # default_enabled mirrors as "on"; an undelivered key (management
+            # plane left it unset) keeps the toggle at its off default.
+            if isinstance(policy, dict) and "default_enabled" in policy:
+                panel["swarmflow_default_enabled"] = (
+                    "true" if policy.get("default_enabled") is True else "false"
+                )
+        except Exception:
+            logger.warning(
+                "[config_panel] swarmflow policy resolve failed; failing closed",
+                exc_info=True,
+            )
+            panel["swarmflow_allowed"] = "false"
     await _overlay_enterprise_a2ui_panel(panel, ws)
     await channel.send_response(ws, req_id, ok=True, payload=panel)
 
