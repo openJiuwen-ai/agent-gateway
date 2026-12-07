@@ -51,10 +51,19 @@ def expiry(value: Any) -> datetime | None:
     return value
 
 
+def enabled_flag(value: Any) -> bool:
+    """授权行的启用标记是否表示启用。
+
+    只认三种取值：PostgreSQL 读回的布尔值、MySQL 读回的 1、文本 ``"1"``，与 Agent
+    准入的写法相同。其余取值（0、"0"、"false"、空值、字节）一律按未启用处理：
+    读不出明确的启用标记时不能放行。
+    """
+    return value in (1, True, "1")
+
+
 def grant_is_active(row: Any, now: datetime) -> bool:
     """这一行授权当前是否有效：已启用，并且没有过期。"""
-    # 启用标记按真值判断：PostgreSQL 读回布尔值，MySQL 读回 1 或 0。
-    if not row.enabled:
+    if not enabled_flag(row.enabled):
         return False
     try:
         expires = expiry(row.expires_at)
@@ -111,6 +120,7 @@ __all__ = [
     "SUBJECT_ORG",
     "SUBJECT_USER",
     "admitted",
+    "enabled_flag",
     "expiry",
     "grant_is_active",
     "login_policy",

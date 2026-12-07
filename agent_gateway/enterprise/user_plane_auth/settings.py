@@ -10,12 +10,11 @@ from __future__ import annotations
 
 from typing import Optional
 
+from openjiuwen_runtime.foundation.db.utils import is_mysql, is_postgresql, is_sqlite
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from agent_gateway.enterprise.config.manager_config.infrastructure.config import load_env
-
-_NETWORK_DB_TYPES = ("mysql", "postgresql")
 
 
 class UserPlaneSettings(BaseSettings):
@@ -65,12 +64,13 @@ class UserPlaneSettings(BaseSettings):
                 "GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT (must not exceed GATEWAY_IDENTITY_CENTER_TIMEOUT)"
             )
         db_type = str(self.manager_db_type or "").strip().lower()
+        # 数据库类型是否受支持，与创建连接句柄时使用同一组判定，别名在这里同样有效。
         if not db_type:
             missing.append("GATEWAY_MANAGER_DB_TYPE")
-        elif db_type == "sqlite":
+        elif is_sqlite(db_type):
             if not str(self.manager_db_sqlite_path or "").strip():
                 missing.append("GATEWAY_MANAGER_DB_SQLITE_PATH")
-        elif db_type in _NETWORK_DB_TYPES:
+        elif is_mysql(db_type) or is_postgresql(db_type):
             for field, env_name in (
                 ("manager_db_host", "GATEWAY_MANAGER_DB_HOST"),
                 ("manager_db_port", "GATEWAY_MANAGER_DB_PORT"),

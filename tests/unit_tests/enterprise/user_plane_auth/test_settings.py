@@ -19,6 +19,7 @@ _MYSQL = {
     "GATEWAY_MANAGER_DB_PASSWORD": "secret",
     "GATEWAY_MANAGER_DB_NAME": "manager",
 }
+_COMPLETE = {**_MYSQL, "GATEWAY_IDENTITY_CENTER_URL": "https://identity.example"}
 
 
 def _settings(monkeypatch, values: dict[str, str]) -> UserPlaneSettings:
@@ -83,6 +84,38 @@ class TestMissingConfiguration:
         assert settings.missing_configuration() == [
             "GATEWAY_MANAGER_DB_TYPE (unsupported value: redis)"
         ]
+
+    @pytest.mark.parametrize("alias", ["mariadb", "postgres", "pg"])
+    def test_database_type_aliases_are_accepted(self, monkeypatch, alias):
+        """建句柄时认识的类型别名，在校验配置时同样有效。"""
+        settings = _settings(monkeypatch, {**_COMPLETE, "GATEWAY_MANAGER_DB_TYPE": alias})
+        assert settings.missing_configuration() == []
+
+    @pytest.mark.parametrize("name", ["mysql", "mariadb", "postgresql", "postgres", "pg"])
+    def test_every_type_that_can_build_a_handler_passes_validation(self, monkeypatch, name):
+        from agent_gateway.enterprise.user_plane_auth.grants import create_manager_handler
+
+        settings = _settings(monkeypatch, {**_COMPLETE, "GATEWAY_MANAGER_DB_TYPE": name})
+        assert settings.missing_configuration() == []
+        assert create_manager_handler(settings) is not None
+
+    @pytest.mark.parametrize("name", ["gaussdb", "opengauss", "oracle"])
+    def test_every_type_that_cannot_build_a_handler_fails_validation(self, name):
+        from agent_gateway.enterprise.user_plane_auth.grants import (
+            GrantsUnavailable,
+            create_manager_handler,
+        )
+
+        settings = UserPlaneSettings(
+            identity_center_url="https://identity.example",
+            manager_db_type=name, manager_db_host="manager-db.internal", manager_db_port=3306,
+            manager_db_user="reader", manager_db_password="secret", manager_db_name="manager",
+        )
+        assert settings.missing_configuration() == [
+            f"GATEWAY_MANAGER_DB_TYPE (unsupported value: {name})"
+        ]
+        with pytest.raises(GrantsUnavailable):
+            create_manager_handler(settings)
 
     def test_blank_url_counts_as_missing(self, monkeypatch):
         settings = _settings(monkeypatch, {"GATEWAY_IDENTITY_CENTER_URL": "   "})

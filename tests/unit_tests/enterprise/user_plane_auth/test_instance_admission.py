@@ -17,6 +17,7 @@ from agent_gateway.enterprise.user_plane_auth.grants import (
 from agent_gateway.enterprise.user_plane_auth.instance_admission import (
     InstanceAdmissionAuthorizer,
     admitted,
+    enabled_flag,
     grant_is_active,
 )
 from agent_gateway.enterprise.user_plane_auth.platform_session_authenticator import GROUPS_KEY
@@ -192,3 +193,20 @@ class TestAuthorizer:
         decision = await InstanceAdmissionAuthorizer(source).evaluate(AuthorizationRequest())
         assert decision.outcome is Outcome.DENY
         assert source.calls == []
+
+
+class TestEnabledFlag:
+    """启用标记只认明确的启用值；其余取值不能让一行授权生效。"""
+
+    @pytest.mark.parametrize("value", [1, True, "1"])
+    def test_explicit_enabled_values(self, value):
+        assert enabled_flag(value) is True
+
+    @pytest.mark.parametrize("value", [0, False, "0", "false", "False", "", None, b"\x00", b"1", "yes", 2])
+    def test_every_other_value_means_disabled(self, value):
+        assert enabled_flag(value) is False
+
+    @pytest.mark.parametrize("value", ["0", "false", b"\x00"])
+    def test_a_disabled_grant_in_text_or_bytes_form_does_not_admit(self, value):
+        assert grant_is_active(_row(enabled=value), _NOW) is False
+        assert admitted([_row(enabled=value)], _NOW) is False

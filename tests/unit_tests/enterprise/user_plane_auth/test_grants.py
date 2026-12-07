@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from types import SimpleNamespace
+
 import pytest
 from openjiuwen_runtime.foundation.db.mysql_handler import MySQLHandler
 from openjiuwen_runtime.foundation.db.postgresql_handler import PostgreSQLHandler
@@ -11,6 +14,7 @@ from openjiuwen_runtime.foundation.db.sqlite_handler import SQLiteHandler
 from sqlalchemy import text
 
 from agent_gateway.enterprise.user_plane_auth.grants import (
+    GrantRow,
     GrantsUnavailable,
     ManagerDbGrantSource,
     create_manager_handler,
@@ -93,6 +97,58 @@ class TestQuery:
         assert source._handler is manager_db
 
 
+# 查询返回的一行，形状与真实驱动给出的映射相同。
+_ROW = {"subject_type": "user", "subject_id": "u-alice", "login_policy": "allow", "enabled": 1, "expires_at": None}
+
+
+class _FakeResult:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def mappings(self):
+        return self
+
+    def all(self):
+        self._connection.fetch_state.append("open" if self._connection.open else "closed")
+        return list(self._connection.rows)
+
+
+class _FakeConnection:
+    """记录取行发生在连接关闭之前还是之后。"""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.open = False
+        self.fetch_state = []
+
+    async def __aenter__(self):
+        self.open = True
+        return self
+
+    async def __aexit__(self, *exc):
+        self.open = False
+        return False
+
+    async def execute(self, statement):
+        return _FakeResult(self)
+
+
+class _FakeHandler:
+    """``connect`` 之后才有可用的引擎，与真实句柄的顺序相同。"""
+
+    def __init__(self, connection):
+        self._connection = connection
+        self.engine = None
+        self.calls = []
+
+    async def connect(self):
+        self.calls.append("connect")
+        self.engine = SimpleNamespace(connect=lambda: self._connection)
+
+    async def init_database(self):
+        self.calls.append("init_database")
+
+
 class TestFailures:
 
     @pytest.mark.asyncio
@@ -117,6 +173,56 @@ class TestFailures:
         source = ManagerDbGrantSource(settings, handler=_Broken(), instance_id=lambda: "cluster-a")
         with pytest.raises(GrantsUnavailable):
             await source.active_grants("u-alice", [])
+
+    @pytest.mark.asyncio
+    async def test_rows_are_read_before_the_connection_is_returned(self):
+        connection = _FakeConnection(rows=[_ROW])
+
+        rows = await ManagerDbGrantSource(
+            UserPlaneSettings(), handler=_FakeHandler(connection), instance_id=lambda: "cluster-a"
+        ).active_grants("u-alice", [])
+
+        assert rows == [GrantRow("user", "u-alice", "allow", 1, None)]
+        assert connection.fetch_state == ["open"]
+
+    @pytest.mark.asyncio
+    async def test_a_query_that_exceeds_the_timeout_is_unavailable(self):
+        class _SlowConnection(_FakeConnection):
+            async def execute(self, statement):
+                await asyncio.sleep(1)
+                return await super().execute(statement)
+
+        source = ManagerDbGrantSource(
+            UserPlaneSettings(manager_db_query_timeout_s=0.05),
+            handler=_FakeHandler(_SlowConnection(rows=[])),
+            instance_id=lambda: "cluster-a",
+        )
+        with pytest.raises(GrantsUnavailable):
+            await source.active_grants("u-alice", [])
+
+    @pytest.mark.asyncio
+    async def test_a_handler_without_an_engine_after_connecting_is_unavailable(self):
+        class _NoEngine:
+            async def connect(self):
+                return None
+
+        source = ManagerDbGrantSource(
+            UserPlaneSettings(), handler=_NoEngine(), instance_id=lambda: "cluster-a"
+        )
+        with pytest.raises(GrantsUnavailable):
+            await source.active_grants("u-alice", [])
+
+    @pytest.mark.asyncio
+    async def test_connecting_does_not_initialize_the_database(self):
+        """Manager 库由 Manager 管理，这里用只读账号读取，不能执行建库、建 schema 的步骤。"""
+        handler = _FakeHandler(_FakeConnection(rows=[]))
+        source = ManagerDbGrantSource(
+            UserPlaneSettings(), handler=handler, instance_id=lambda: "cluster-a"
+        )
+
+        await source.active_grants("u-alice", [])
+
+        assert handler.calls == ["connect"]
 
     @pytest.mark.asyncio
     async def test_close_failure_is_not_raised(self):

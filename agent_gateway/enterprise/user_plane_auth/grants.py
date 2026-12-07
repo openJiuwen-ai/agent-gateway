@@ -151,20 +151,26 @@ class ManagerDbGrantSource:
             async with asyncio.timeout(self._settings.manager_db_query_timeout_s):
                 async with handler.engine.connect() as connection:
                     result = await connection.execute(statement)
+                    # 取行要在连接归还之前完成，并且计入查询超时。
+                    rows = [GrantRow(**dict(row)) for row in result.mappings().all()]
         except (SQLAlchemyError, TimeoutError, OSError) as exc:
             # 只记录异常类名；数据库错误文本里可能带有连接信息。
             raise GrantsUnavailable(type(exc).__name__) from exc
-        return [GrantRow(**dict(row)) for row in result.mappings().all()]
+        return rows
 
     async def _ensure_handler(self) -> DBHandler:
         async with self._ready:
             if self._handler is not None and getattr(self._handler, "engine", None) is not None:
                 return self._handler
             handler = self._handler or create_manager_handler(self._settings)
+            # 只建连。不调用 init_database()：它执行建库、建 schema 的 DDL，适用于
+            # Gateway 自己的库；Manager 库由 Manager 管理，这里用的是只读账号。
             try:
                 await handler.connect()
             except Exception as exc:  # noqa: BLE001 - 任何建连失败都归为数据不可用
                 raise GrantsUnavailable(type(exc).__name__) from exc
+            if getattr(handler, "engine", None) is None:
+                raise GrantsUnavailable("manager database engine is not ready")
             self._handler = handler
             return handler
 
