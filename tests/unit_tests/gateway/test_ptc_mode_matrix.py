@@ -43,7 +43,7 @@ from agent_gateway.message_handler.message_handler import (
 from agent_gateway.runtime.cron.models import CRON_JOB_MODES
 
 
-def _chat_send(*, mode: str) -> Message:
+def _chat_send(*, mode: str, enable_streaming: bool = True) -> Message:
     return Message(
         id="msg-ptc-1",
         type="request",
@@ -53,7 +53,7 @@ def _chat_send(*, mode: str) -> Message:
         params={"content": "scan files", "mode": mode},
         timestamp=0.0,
         ok=True,
-        enable_streaming=True,
+        enable_streaming=enable_streaming,
     )
 
 
@@ -182,6 +182,16 @@ def test_unknown_ptc_mode_send_is_rejected(mode: str):
 def test_known_ptc_mode_inputs_are_allowed(mode: str):
     assert MessageHandler._is_unknown_ptc_mode_send(_chat_send(mode=mode)) is False
     assert canonicalize_mode_text(mode) in PTC_CANONICAL_MODES
+
+
+@pytest.mark.parametrize("mode", _KNOWN_PTC_MODE_INPUTS)
+def test_non_stream_ptc_send_is_rejected(mode: str):
+    assert MessageHandler._is_unsupported_non_stream_ptc_send(
+        _chat_send(mode=mode, enable_streaming=False)
+    ) is True
+    assert MessageHandler._is_unsupported_non_stream_ptc_send(
+        _chat_send(mode=mode, enable_streaming=True)
+    ) is False
 
 
 @pytest.mark.asyncio

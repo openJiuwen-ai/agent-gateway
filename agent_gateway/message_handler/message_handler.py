@@ -197,6 +197,10 @@ _NON_STREAM_TEAM_NOTICE = (
     "集群模式需要开启流式输出才能运行（成员协作事件是流式下发的）。"
     "请在该通道配置中开启 enable_streaming，或改用单 Agent 模式。"
 )
+_NON_STREAM_PTC_NOTICE = (
+    "PTC 模式需要开启流式输出才能运行（run_code/wait_code 执行事件是流式下发的）。"
+    "请在该通道配置中开启 enable_streaming，或改用单 Agent 模式。"
+)
 _DELIVERY_IDENTITY_METADATA_KEYS = frozenset({
     "app_id",
     "chat_type",
@@ -1149,6 +1153,12 @@ class MessageHandler(ABC):
             return False
         return ChannelMode.is_team_mode(str(msg.params.get("mode") or ""))
 
+    @staticmethod
+    def _is_ptc_chat_send(msg: "Message") -> bool:
+        if not isinstance(msg.params, dict):
+            return False
+        return ChannelMode.is_ptc_mode(str(msg.params.get("mode") or ""))
+
     @classmethod
     def _is_unknown_team_mode_send(cls, msg: "Message") -> bool:
         """True when a chat.send mode starts with "team" but is not a known team mode.
@@ -1271,6 +1281,18 @@ class MessageHandler(ABC):
             return False
         return cls._is_chat_send_message(msg) and cls._is_team_chat_send(msg)
 
+    @classmethod
+    def _is_unsupported_non_stream_ptc_send(cls, msg: "Message") -> bool:
+        """Whether this is a PTC ``chat.send`` on a non-streaming channel.
+
+        PTC execution activity and the PTC rail are delivered by the streaming
+        AgentServer path.  The unary path has no PTC branch and would otherwise
+        execute the same request as a regular single Agent turn.
+        """
+        if getattr(msg, "enable_streaming", True):
+            return False
+        return cls._is_chat_send_message(msg) and cls._is_ptc_chat_send(msg)
+
     async def _reject_non_stream_team_send(self, msg: "Message") -> None:
         """Answer a non-streaming team request with an explanation."""
         from e2a.message import EventType, Message
@@ -1299,6 +1321,40 @@ class MessageHandler(ABC):
         await self.publish_robot_messages(out)
         logger.warning(
             "[MessageHandler] rejected non-streaming team chat.send: "
+            "channel_id=%s session_id=%s mode=%s",
+            msg.channel_id,
+            msg.session_id,
+            (msg.params or {}).get("mode") if isinstance(msg.params, dict) else None,
+        )
+
+    async def _reject_non_stream_ptc_send(self, msg: "Message") -> None:
+        """Answer a non-streaming PTC request with an explanation."""
+        from e2a.message import EventType, Message
+
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else None
+        out = Message(
+            id=msg.id,
+            type="event",
+            channel_id=msg.channel_id,
+            session_id=msg.session_id,
+            params={},
+            timestamp=time.time(),
+            ok=True,
+            payload={
+                "event_type": EventType.CHAT_FINAL.value,
+                "content": _NON_STREAM_PTC_NOTICE,
+                "is_complete": True,
+            },
+            event_type=EventType.CHAT_FINAL,
+            metadata=metadata,
+            enable_streaming=False,
+        )
+        operation = get_message_trace(msg)
+        if operation is not None:
+            attach_message_trace(out, operation)
+        await self.publish_robot_messages(out)
+        logger.warning(
+            "[MessageHandler] rejected non-streaming PTC chat.send: "
             "channel_id=%s session_id=%s mode=%s",
             msg.channel_id,
             msg.session_id,
@@ -5962,8 +6018,8 @@ class MessageHandler(ABC):
                     msg.params["input_mode"] = resolve_session_input_mode(msg.params).value
                     msg.params.pop("runtime_mode", None)
 
-                # mode is only known after _apply_channel_state, so the team
-                # guards (unknown team.* mode / non-streaming) refuse here —
+                # mode is only known after _apply_channel_state, so the team/PTC
+                # guards (unknown mode / non-streaming) refuse here —
                 # before GodView registration, which would otherwise subscribe
                 # for a round that never runs.
                 if self._is_unknown_team_mode_send(msg):
@@ -5974,6 +6030,9 @@ class MessageHandler(ABC):
                     continue
                 if self._is_unsupported_non_stream_team_send(msg):
                     await self._reject_non_stream_team_send(msg)
+                    continue
+                if self._is_unsupported_non_stream_ptc_send(msg):
+                    await self._reject_non_stream_ptc_send(msg)
                     continue
 
                 # V2: _apply_channel_state has resolved msg.session_id to the real team
