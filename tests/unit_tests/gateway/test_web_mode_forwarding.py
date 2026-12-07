@@ -189,6 +189,22 @@ async def test_non_string_mode_is_refused_locally_and_not_forwarded(mode) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["rns.list", "rns.restore", "rns.status"])
+async def test_web_channel_does_not_expose_rns_methods(method: str) -> None:
+    channel, manager = _recording_web_channel()
+    tab = _connect(channel, 1001)
+    await channel.register_ws(tab, None)
+
+    await channel._handle_raw_message(tab, _mode_frame("rns-1", method, {"session_id": "s-1"}), {})
+    await _flush_writes(channel, tab)
+
+    assert manager.delivered == []
+    assert [(frame["id"], frame["ok"], frame["code"]) for frame in tab.sent] == [
+        ("rns-1", False, "METHOD_NOT_FOUND"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_mode_request_carries_the_connection_identity_not_frame_params() -> None:
     """AgentServer authorizes against the connection's user and channel; frame params cannot change them."""
     async with _gateway_with_agent_server() as gateway:

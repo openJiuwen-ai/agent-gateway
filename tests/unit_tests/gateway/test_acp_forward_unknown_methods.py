@@ -96,6 +96,23 @@ async def test_acp_denied_prefix_is_rejected(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["rns.list", "rns.restore", "rns.status"])
+async def test_acp_blocks_rns_even_when_unknown_methods_are_forwarded(method, monkeypatch):
+    monkeypatch.delenv("AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS", raising=False)
+    server = build_server()
+    ws = FakeWebSocket()
+    forwarded = []
+    server.on_message(forwarded.append)
+
+    await server.handle_raw_message_public(ws, _request_frame(method))
+
+    assert forwarded == []
+    assert len(ws.sent_frames) == 1
+    response = ws.sent_frames[0]
+    assert (response["id"], response["ok"], response["code"]) == ("req-opaque", False, "METHOD_NOT_ALLOWED")
+
+
+@pytest.mark.asyncio
 async def test_acp_enterprise_write_is_rejected_on_passthrough(monkeypatch):
     monkeypatch.delenv("AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS", raising=False)
     from agent_gateway.channel_manager.web import invoke as invoke_module
