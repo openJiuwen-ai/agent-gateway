@@ -123,6 +123,49 @@ class EtcdCronJobStore:
             return [CronJob.from_dict(item) for item in jobs_raw]
         return parse_cron_jobs(jobs_raw)
 
+    async def list_jobs_read_failure_safe(self) -> list[CronJob]:
+        """Read all jobs, raising when etcd itself is unreachable.
+
+        ``list_jobs(strict=True)`` would also raise on a single corrupt entry,
+        which would stop the scheduler from picking up every other job. This
+        variant only turns an *unreachable etcd* into an error, so callers can
+        tell "read failed" from "store is genuinely empty" while keeping the
+        per-entry tolerance of :func:`parse_cron_jobs`.
+        """
+        try:
+            result = await self._client.range(
+                self._prefix_bytes(),
+                range_end=prefix_range_end(self._prefix_bytes()),
+            )
+        except EtcdError:
+            # Do not swallow: a failed read must not look like "all jobs deleted".
+            raise
+        self._revision = result.revision or self._revision
+        jobs_raw: list[Any] = []
+        for kv in result.kvs:
+            try:
+                item = json.loads(kv.value.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(item, dict):
+                jobs_raw.append(item)
+        jobs_raw, changed = migrate_work_mode_on_items(jobs_raw)
+        if changed:
+            for item in jobs_raw:
+                if not isinstance(item, dict):
+                    continue
+                job_id = str(item.get("id") or "").strip()
+                if not job_id:
+                    continue
+                try:
+                    await self._client.put(
+                        self._job_key(job_id),
+                        json.dumps(item, ensure_ascii=False).encode("utf-8"),
+                    )
+                except EtcdError as exc:
+                    logger.warning("[Cron] etcd work_mode migrate put failed job=%s: %s", job_id, exc)
+        return parse_cron_jobs(jobs_raw)
+
     async def get_job(self, job_id: str) -> CronJob | None:
         job_id = str(job_id or "").strip()
         if not job_id:
@@ -268,14 +311,30 @@ class EtcdCronJobStore:
 
     async def watch(self, callback: Callable[[], Awaitable[None]]) -> None:
         delay = _CONNECT_INITIAL_DELAY
+
+        async def _reload_unless_unreachable() -> None:
+            """Probe etcd first; skip the reload when the read itself failed.
+
+            A watch-driven reload must not turn an unreachable etcd into an
+            empty job table: the scheduler would treat that as "every job was
+            deleted" and cancel all in-flight runs. Probing here keeps the
+            scheduler's memory state intact when etcd cannot be read.
+            """
+            try:
+                await self.list_jobs_read_failure_safe()
+            except EtcdError as exc:
+                logger.warning("[Cron] etcd watch reload skipped, read failed: %s", exc)
+                return
+            await callback()
+
         while True:
             try:
                 if not self._client.endpoints:
                     raise self._unavailable("watch")
-                await callback()
+                await _reload_unless_unreachable()
                 delay = _CONNECT_INITIAL_DELAY
                 async for _events in self._client.watch_prefix(self._prefix_bytes()):
-                    await callback()
+                    await _reload_unless_unreachable()
             except EtcdWatchReconciled:
                 # Periodic full re-read, not a failure: loop back immediately
                 # without backoff or an error log.

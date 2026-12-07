@@ -109,6 +109,7 @@ async def test_watch_read_timeout_detects_silent_connection() -> None:
     server.setblocking(False)
     port = server.getsockname()[1]
     accepted = asyncio.Event()
+    release = asyncio.Event()
 
     async def serve() -> None:
         loop = asyncio.get_running_loop()
@@ -122,8 +123,10 @@ async def test_watch_read_timeout_detects_silent_connection() -> None:
         )
         body = b'{"result":{"header":{}}}\n'
         await loop.sock_sendall(conn, b"%x\r\n" % len(body) + body + b"\r\n")
-        # Then stay connected but send nothing: the "false alive" case.
-        await asyncio.sleep(5)
+        # Stay connected but send nothing: the "false alive" case. Hold the
+        # connection open until the test is done, so the client can only end
+        # via its own read timeout rather than a server-side close.
+        await release.wait()
         conn.close()
 
     task = asyncio.create_task(serve())
@@ -135,6 +138,7 @@ async def test_watch_read_timeout_detects_silent_connection() -> None:
             )
         assert accepted.is_set()
     finally:
+        release.set()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         server.close()
