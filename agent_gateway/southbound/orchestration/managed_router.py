@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 from dataclasses import dataclass, field
 import logging
+import random
 import re
 import shlex
 import stat
@@ -330,6 +331,11 @@ _DISCONNECT_CLEANUP_IDLE_GRACE_SECONDS = 1.0
 # 过长则用户等待成本过高。实际回收发生在超过阈值后的下一个巡检周期
 # （_sandbox_idle_check_interval_seconds，默认 30 秒）。
 _FAILED_RUNTIME_RECLAIM_SECONDS = 300.0
+
+# 断连后的后台预重连：先随机错开首次尝试，再限制全局并发，避免平台恢复瞬间
+# 被大量在线沙箱同时重连打满。真实请求不经过这个并发上限。
+_PRE_RECONNECT_MAX_DELAY_SECONDS = 5.0
+_PRE_RECONNECT_MAX_CONCURRENCY = 4
 
 # 在线用户 READY 沙箱的低频探针：只查询平台状态，确认 failed/deleted/missing
 # 后才清理；网络错误、5xx、超时一律跳过，避免瞬时抖动误删。
@@ -757,6 +763,11 @@ class ManagedRouter(SouthboundAgentClient):
         self._pending_cleanups: dict[str, asyncio.Task[None]] = {}
         # Web/TUI 连接预热：user_id → in-flight warmup task（同用户合并）
         self._warmup_tasks: dict[str, asyncio.Task[None]] = {}
+        # 断连后台预重连：instance_id → in-flight task（同一沙箱合并）
+        self._pre_reconnect_tasks: dict[str, asyncio.Task[None]] = {}
+        self._pre_reconnect_semaphore = asyncio.Semaphore(
+            _PRE_RECONNECT_MAX_CONCURRENCY
+        )
         # create 后走 Environment frontend 的 WS 代理直连 instance（不走 invoke 链路）：
         # instance_id(sandbox_id) → 已连接的 WebSocketAgentServerClient
         self._ws_pool = ManagedWebSocketPool(ws_client_factory or WebSocketAgentServerClient)
@@ -1484,6 +1495,10 @@ class ManagedRouter(SouthboundAgentClient):
                 task.cancel()
         self._pending_cleanups.clear()
         self._warmup_tasks.clear()
+        for task in self._pre_reconnect_tasks.values():
+            if not task.done():
+                task.cancel()
+        self._pre_reconnect_tasks.clear()
         for task in list(self._inflight_switches):
             if not task.done():
                 task.cancel()
@@ -1846,7 +1861,7 @@ class ManagedRouter(SouthboundAgentClient):
         instance_id: str,
         reason: str,
     ) -> None:
-        """南向实例 WS 断开：摘除死 client 缓存，并把既有延迟清理提前排上。
+        """南向实例 WS 断开：摘除死 client，在线时后台预重连，离线时排延迟清理。
 
         清理复用北向断连的 :meth:`_delayed_cleanup`（连接数复核 → task_count 复核 → pop_if_idle
         in-flight 请求持有 task_count 时会拒绝删除），不走 ``_cleanup_agent_on_network_failure``
@@ -1861,14 +1876,20 @@ class ManagedRouter(SouthboundAgentClient):
         await self._ws_pool.discard(instance_id, client)
         log_agentos(logger, logging.WARNING, "agent.ws.closed", user_id=user_id, session_id=session_id,
                     sandbox_id=instance_id, agent_type=agent_type, instance=instance_id, reason=reason)
-        if self._disconnect_cleanup_timeout_seconds <= 0:
-            # 与北向断连同一开关：<=0 关闭延迟清理路径
-            return
         if self._agent_manager.get_user_connection_count(user_id) > 0:
-            # 用户在线：实例真死由请求路径很快发现并走其网络失败清理
-            # （基于数据面真实异常，比这里更准）；控制面抖动时不抢跑。
+            # 用户在线：后台提前重连，避免下一条消息承担冷启动延迟。必须放在
+            # “延迟清理总开关”之前，关闭延迟清理的部署也要享受预重连。
+            await self._schedule_pre_reconnect(
+                user_id=user_id,
+                session_id=session_id,
+                agent_type=agent_type,
+                instance_id=instance_id,
+            )
             log_agentos(logger, logging.INFO, "agent.ws.cleanup.skip_online", user_id=user_id,
                         session_id=session_id, sandbox_id=instance_id, agent_type=agent_type, instance=instance_id)
+            return
+        if self._disconnect_cleanup_timeout_seconds <= 0:
+            # 与北向断连同一开关：<=0 关闭延迟清理路径
             return
         existing = self._pending_cleanups.get(user_id)
         if existing is not None and not existing.done():
@@ -1884,6 +1905,163 @@ class ManagedRouter(SouthboundAgentClient):
         self._pending_cleanups[user_id] = task
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    def _agent_key_values(self, session_id: str) -> dict[str, str] | None:
+        if "session_id" in self._agent_manager.key_fields and session_id:
+            return {"session_id": session_id}
+        return None
+
+    async def _schedule_pre_reconnect(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        agent_type: str,
+        instance_id: str,
+    ) -> None:
+        """Schedule one best-effort background reconnect for an online sandbox."""
+        if self._closed or not instance_id or not self._uses_websocket(agent_type):
+            return
+        existing = self._pre_reconnect_tasks.get(instance_id)
+        if existing is not None and not existing.done():
+            return
+        try:
+            runtime = await self._agent_manager.get_agent(
+                user_id, agent_type,
+                key_values=self._agent_key_values(session_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - scheduling must not affect disconnect handling
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "agent.ws.pre_reconnect.schedule_fail",
+                user_id=user_id,
+                session_id=session_id,
+                sandbox_id=instance_id,
+                agent_type=agent_type,
+                instance=instance_id,
+                error=type(exc).__name__,
+            )
+            return
+        if (
+            runtime is None
+            or not runtime.is_ready()
+            or runtime.info.sandbox_id != instance_id
+        ):
+            return
+        with bind_request_trace(None):
+            task = asyncio.create_task(
+                self._pre_reconnect_impl(
+                    user_id=user_id,
+                    session_id=session_id,
+                    agent_type=agent_type,
+                    instance_id=instance_id,
+                    expected_agent_id=runtime.info.agent_id,
+                ),
+                name=f"agentos-pre-reconnect-{instance_id[:24]}",
+            )
+        self._pre_reconnect_tasks[instance_id] = task
+        self._background_tasks.add(task)
+
+        def _on_done(done: asyncio.Task[None]) -> None:
+            self._background_tasks.discard(done)
+            if self._pre_reconnect_tasks.get(instance_id) is done:
+                self._pre_reconnect_tasks.pop(instance_id, None)
+
+        task.add_done_callback(_on_done)
+        log_agentos(
+            logger,
+            logging.INFO,
+            "agent.ws.pre_reconnect.scheduled",
+            user_id=user_id,
+            session_id=session_id,
+            sandbox_id=instance_id,
+            agent_type=agent_type,
+            instance=instance_id,
+        )
+
+    async def _pre_reconnect_impl(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        agent_type: str,
+        instance_id: str,
+        expected_agent_id: str,
+    ) -> None:
+        """Reconnect once after rechecking shutdown, online state and generation."""
+        try:
+            await asyncio.sleep(random.uniform(0.0, _PRE_RECONNECT_MAX_DELAY_SECONDS))
+            async with self._pre_reconnect_semaphore:
+                if self._closed:
+                    return
+                if self._agent_manager.get_user_connection_count(user_id) <= 0:
+                    self._log_pre_reconnect_skip(
+                        user_id, session_id, agent_type, instance_id, "user_offline",
+                    )
+                    return
+                runtime = await self._agent_manager.get_agent(
+                    user_id, agent_type,
+                    key_values=self._agent_key_values(session_id),
+                )
+                if runtime is None or not runtime.is_ready():
+                    self._log_pre_reconnect_skip(
+                        user_id, session_id, agent_type, instance_id, "no_runtime",
+                    )
+                    return
+                if (
+                    runtime.info.agent_id != expected_agent_id
+                    or runtime.info.sandbox_id != instance_id
+                ):
+                    self._log_pre_reconnect_skip(
+                        user_id, session_id, agent_type, instance_id, "generation_changed",
+                    )
+                    return
+                await self._get_ws_client(runtime)
+            log_agentos(
+                logger,
+                logging.INFO,
+                "agent.ws.pre_reconnect.ok",
+                user_id=user_id,
+                session_id=session_id,
+                sandbox_id=instance_id,
+                agent_type=agent_type,
+                instance=instance_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - background recovery is best-effort only
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "agent.ws.pre_reconnect.fail",
+                user_id=user_id,
+                session_id=session_id,
+                sandbox_id=instance_id,
+                agent_type=agent_type,
+                instance=instance_id,
+                error=type(exc).__name__,
+            )
+
+    @staticmethod
+    def _log_pre_reconnect_skip(
+        user_id: str,
+        session_id: str,
+        agent_type: str,
+        instance_id: str,
+        reason: str,
+    ) -> None:
+        log_agentos(
+            logger,
+            logging.INFO,
+            "agent.ws.pre_reconnect.skip",
+            user_id=user_id,
+            session_id=session_id,
+            sandbox_id=instance_id,
+            agent_type=agent_type,
+            instance=instance_id,
+            reason=reason,
+        )
 
     async def send_request(
         self,
