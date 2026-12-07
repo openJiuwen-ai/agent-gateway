@@ -24,6 +24,6 @@ python scripts/check_no_jiuwenswarm_import.py --update-baseline <json> # 更新�
 ## 消费点分布
 
 - openjiuwen import 集中在 extensions_v2、config/enterprise/tables、enterprise/db、
-  hooks/executor、common/security/link_mtls 等；e2a import 散布 channel_manager/protocol、
+  hooks/executor、enterprise/plane 等；e2a import 散布 channel_manager/protocol、
   southbound/data、routing、common/protocol_methods、application 等。
 - 升级上游 rev 时沿这些消费点核对契约变化，并在 feature 记录实际验证的上游版本。

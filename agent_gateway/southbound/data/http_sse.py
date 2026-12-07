@@ -9,7 +9,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -26,7 +26,7 @@ from e2a.wire_codec import (
     parse_agent_server_wire_chunk,
 )
 
-from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+from agent_gateway.enterprise.plane import require_gateway_link_profile
 from agent_gateway.southbound.data.rest_map import (
     HttpMethodNotHandled,
     RestAssemblyError,
@@ -34,6 +34,9 @@ from agent_gateway.southbound.data.rest_map import (
     normalize_agent_http_base,
 )
 from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
+
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
 
 logger = logging.getLogger(__name__)
 
@@ -174,10 +177,11 @@ class HttpSseConnection:
         *,
         timeout_s: float = AGENT_REQUEST_TIMEOUT_SECONDS,
         http_client: httpx.AsyncClient | None = None,
-        link_mtls_config: LinkMTLSConfig | None = None,
+        link_profile: LinkProfile | None = None,
         retry_push_connect: bool = True,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        require_gateway_link_profile(link_profile)
         self._timeout_s = float(timeout_s)
         self._http = http_client
         self._owns_http = http_client is None
@@ -199,16 +203,11 @@ class HttpSseConnection:
         # 事件循环只持 task 弱引用：清理任务必须在此留引用，否则 GC 提前回收
         # 后 rid 永不 discard，同名 request_id 的后续帧会被永久丢弃。
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
-        self._link_mtls = link_mtls_config
+        self._link_profile = link_profile
         # False：连续 TCP 失败后停（企业按 Pod IP）。True：继续重连（开源固定 URL）。
         self._retry_push_connect = retry_push_connect
         self._push_connect_failures = 0
         self._extra_headers = dict(extra_headers or {})
-
-    def _link_config(self) -> LinkMTLSConfig:
-        if self._link_mtls is None:
-            self._link_mtls = LinkMTLSConfig.from_env()
-        return self._link_mtls
 
     async def _assemble_request(self, envelope: E2AEnvelope, api_root: str):
         return assemble_rest_request(envelope, base_url=api_root)
@@ -216,7 +215,8 @@ class HttpSseConnection:
     def _request_headers(self, headers: dict[str, str] | None = None) -> dict[str, str]:
         merged = dict(self._extra_headers)
         merged.update(headers or {})
-        merged.update(self._link_config().binding_headers())
+        if self._link_profile is not None:
+            merged.update(self._link_profile.headers())
         return merged
 
     def set_or_update_server_config(
@@ -268,7 +268,7 @@ class HttpSseConnection:
 
     def _ensure_http(self) -> httpx.AsyncClient:
         if self._http is None:
-            link_mtls = self._link_config()
+            profile = self._link_profile
             max_conns = _env_int("GATEWAY_AGENT_HTTP_MAX_CONNECTIONS", 200)
             max_keepalive = _env_int("GATEWAY_AGENT_HTTP_MAX_KEEPALIVE", 20)
             self._http = httpx.AsyncClient(
@@ -276,7 +276,7 @@ class HttpSseConnection:
                 limits=httpx.Limits(max_connections=max_conns, max_keepalive_connections=max_keepalive),
                 follow_redirects=False,
                 trust_env=False,
-                **link_mtls.client_kwargs(role="agentserver"),
+                **(profile.client_kwargs(role="agentserver") if profile is not None else {}),
             )
             self._owns_http = True
         return self._http
@@ -285,14 +285,16 @@ class HttpSseConnection:
         if base_url:
             # 企业路由可能直接给某个 Pod 的地址，不先走 connect。
             # 强制模式时这里同样改地址，避免用明文 HTTP 绕过。
-            base_url = self._link_config().resolve_endpoint(base_url, role="agentserver")
+            if self._link_profile is not None:
+                base_url = self._link_profile.endpoint(base_url, role="agentserver")
             return normalize_agent_http_base(base_url)
         if not self._running or not self._api_root:
             raise RuntimeError("未连接 AgentServer HTTP，请先调用 connect(uri)")
         return self._api_root
 
     async def connect(self, uri: str) -> None:
-        uri = self._link_config().resolve_endpoint(uri, role="agentserver")
+        if self._link_profile is not None:
+            uri = self._link_profile.endpoint(uri, role="agentserver")
         if self._running:
             await self.disconnect()
         scheme = (urlsplit(uri).scheme or "").lower()
@@ -303,7 +305,6 @@ class HttpSseConnection:
             )
         self._base_url = uri.rstrip("/")
         self._api_root = normalize_agent_http_base(uri)
-        self._link_config().require_secure_url(uri, label="AgentServer URL")
         self._ensure_http()
         health_url = f"{self._api_root}/health"
         logger.info("[HttpSseAgentServerClient] 正在连接: %s", health_url)

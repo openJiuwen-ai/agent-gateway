@@ -67,12 +67,16 @@ class UvicornListener:
         port: int,
         ws_per_message_deflate: bool,
         ssl_context: ssl.SSLContext | None = None,
+        http_protocol: type[asyncio.Protocol] | None = None,
+        ws_enabled: bool = True,
     ) -> None:
         self._app = app
         self._host = host
         self._port = port
         self._ws_per_message_deflate = ws_per_message_deflate
         self._ssl_context = ssl_context
+        self._http_protocol = http_protocol
+        self._ws_enabled = ws_enabled
         self._ready = asyncio.Event()
         self._server: _EmbeddedServer | None = None
         self._task: asyncio.Task[None] | None = None
@@ -178,8 +182,8 @@ class UvicornListener:
                 ws_ping_interval=20.0,
                 ws_ping_timeout=60.0,
                 timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
-                http=guarded_http_protocol(),
-                ws=guarded_websockets_protocol(),
+                http=self._http_protocol or guarded_http_protocol(),
+                ws=guarded_websockets_protocol() if self._ws_enabled else "none",
                 ws_per_message_deflate=self._ws_per_message_deflate,
                 ssl_context_factory=_fixed_ssl_context(self._ssl_context),
             )

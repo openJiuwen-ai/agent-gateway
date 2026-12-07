@@ -7,13 +7,17 @@ from __future__ import annotations
 import logging
 import os
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
 import httpx
 
-from agent_gateway.common.security.link_mtls import LinkMTLSConfig, MTLSDeploymentIdentity
+from agent_gateway.enterprise.plane import require_gateway_link_profile
 from agent_gateway.southbound.contracts import ConnectionTarget, TransportKind
 from agent_gateway.southbound.control.interfaces import DelegatedControl, ResolvedTarget, TargetRequest
+
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +80,8 @@ class RuntimeTargetControl:
             raise FatalRouteError("invalid pod_sse_url", code="VALIDATION")
         binding = None
         if result.mtls_deployment_id and result.mtls_binding_id and result.mtls_binding_epoch > 0:
+            from openjiuwen_runtime.foundation.security.link_mtls_config import MTLSDeploymentIdentity
+
             binding = MTLSDeploymentIdentity(
                 result.mtls_deployment_id, result.mtls_binding_id, result.mtls_binding_epoch,
             )
@@ -95,8 +101,9 @@ class RuntimeSessionRouteClient:
         base_url: str | None = None,
         timeout_seconds: float | None = None,
         http_client: httpx.AsyncClient | None = None,
-        link_mtls_config: LinkMTLSConfig | None = None,
+        link_profile: LinkProfile | None = None,
     ) -> None:
+        require_gateway_link_profile(link_profile)
         root = (
             (
                 base_url
@@ -107,14 +114,11 @@ class RuntimeSessionRouteClient:
         )
         if not root:
             root = "http://127.0.0.1:8091"
-        self._link_mtls = link_mtls_config or LinkMTLSConfig.from_env()
-        if (
-            self._link_mtls.profile is not None
-            and base_url is None
-            and not os.getenv("GATEWAY_RUNTIME_MANAGER_URL", "")
-        ):
-            root = "link://runtime"
-        root = self._link_mtls.resolve_endpoint(root, role="runtime")
+        self._link_profile = link_profile
+        if link_profile is not None:
+            if base_url is None and not os.getenv("GATEWAY_RUNTIME_MANAGER_URL", ""):
+                root = "link://runtime"
+            root = link_profile.endpoint(root, role="runtime")
         self._route_url = f"{root}/api/session/route"
         self._touch_url = f"{root}/api/session/touch"
         self._rebind_url = f"{root}/api/session/rebind"
@@ -135,7 +139,7 @@ class RuntimeSessionRouteClient:
                 timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
                 follow_redirects=False,
                 trust_env=False,
-                **self._link_mtls.client_kwargs(role="runtime"),
+                **(link_profile.client_kwargs(role="runtime") if link_profile is not None else {}),
             )
             self._owns_http = True
 
@@ -279,7 +283,7 @@ class RuntimeSessionRouteClient:
             response = await self._http.post(
                 url,
                 json=envelope,
-                headers=self._link_mtls.binding_headers(),
+                headers=self._link_profile.headers() if self._link_profile is not None else {},
             )
         except httpx.RequestError as exc:
             logger.warning("[SessionRoute] transport error: url=%s error=%s", url, exc)
@@ -292,20 +296,13 @@ class RuntimeSessionRouteClient:
         return body
 
     def _validate_route_binding(self, result: RouteResult) -> None:
-        identity = self._link_mtls.identity
-        if not self._link_mtls.enforced:
+        profile = self._link_profile
+        if profile is None:
             return
-        if identity is None:
-            # enforced 为真却拿不到本端绑定身份：配置损坏而非"无绑定"，静默
-            # 跳过会让 mTLS 校验形同虚设，直接拒绝。
-            raise FatalRouteError(
-                "link enforced but identity is missing",
-                code="LINK_BINDING_MISMATCH",
-            )
         if (
-            result.mtls_deployment_id != identity.mtls_deployment_id
-            or result.mtls_binding_id != identity.mtls_binding_id
-            or result.mtls_binding_epoch != identity.mtls_binding_epoch
+            result.mtls_deployment_id != profile.mtls_deployment_id
+            or result.mtls_binding_id != profile.mtls_binding_id
+            or result.mtls_binding_epoch != profile.mtls_binding_epoch
         ):
             raise FatalRouteError(
                 "runtime route response link binding mismatch",

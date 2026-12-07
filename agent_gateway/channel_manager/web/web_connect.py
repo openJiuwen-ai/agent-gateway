@@ -1295,12 +1295,18 @@ class WebChannel(BaseWsChannel):
         from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
         from agent_gateway.transport.uvicorn_listener import UvicornListener
 
+        app = build_web_channel_app(self)
+        ssl_context = getattr(app.state, "web_listener_ssl_context", self.config.ssl_context)
+        ws_enabled = getattr(app.state, "web_listener_ws_enabled", True)
+        scheme = ("wss" if ws_enabled else "https") if ssl_context is not None else "ws"
         listener = UvicornListener(
-            build_web_channel_app(self),
+            app,
             host=self.config.host,
             port=self.config.port,
             ws_per_message_deflate=self.config.ws_permessage_deflate,
-            ssl_context=self.config.ssl_context,
+            ssl_context=ssl_context,
+            http_protocol=getattr(app.state, "web_listener_http_protocol", None),
+            ws_enabled=ws_enabled,
         )
         self._listener = listener
         self._listener_available.set()
@@ -1308,8 +1314,8 @@ class WebChannel(BaseWsChannel):
             await listener.start()
             self._running = True
             logger.info(
-                "WebChannel 已启动: %s://%s:%s%s (HTTP+WS same port)",
-                "wss" if self.config.ssl_context is not None else "ws",
+                "WebChannel 已启动: %s://%s:%s%s",
+                scheme,
                 self.config.host,
                 self.config.port,
                 self.config.path,

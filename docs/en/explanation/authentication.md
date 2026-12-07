@@ -171,7 +171,9 @@ An A2A outbound agent's domain record stores only the credential reference `a2a/
 
 ### Management-plane link mTLS and key system
 
-Enterprise management-plane routes (`/api/v1/*` templates, config sync) are guarded by link mTLS (`common/security/link_mtls.py`): modes off / observe / enforce are chosen by environment variables, and **the default off means no application-layer auth**; enforce mode requires the TLS peer-certificate scope to match the binding header, otherwise 403. `enterprise/config/manager_config/security/` additionally provides a signing-and-encryption primitive set (X25519 envelope encryption + Ed25519 signatures, byte-identical on the Gateway and Manager sides), reserved for signed/encrypted config distribution; the current sync path treats traffic as unsigned and unencrypted, relying on link mTLS for transport security.
+Enterprise management-plane routes (`/api/v1/*` templates, config sync) support managed mTLS binding checks. The enterprise assembly (`enterprise/plane.py`) selects off, observe, or enforce mode, with off as the default. In enforce mode the shared TLS listener authenticates client certificates, and Foundation checks the certificate role, fingerprint, and request binding headers. Requests that fail the binding check receive HTTP 403. `enterprise/config/manager_config/security/` additionally provides a signing-and-encryption primitive set (X25519 envelope encryption + Ed25519 signatures, byte-identical on the Gateway and Manager sides), reserved for signed/encrypted config distribution; the current sync path treats traffic as unsigned and unencrypted, relying on link mTLS for transport security.
+
+To diagnose binding failures, search the Gateway logs for `mTLS link rejected`. The entry includes the reason, exception type, recognized certificate filename, and a valid `X-Request-ID`. Unrecognized or missing filenames and invalid or missing request IDs appear as `-`.
 
 ---
 
