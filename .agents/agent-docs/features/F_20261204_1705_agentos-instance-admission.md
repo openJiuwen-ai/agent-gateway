@@ -64,6 +64,12 @@ designs: [D-20261204-1625-agentos-instance-admission]
 
 已盘点并理解 PR 571 的 AgentOS 扩展 → `AdxRouterClient` → `ManagedRouter` → `AgentManager` 创建入口，以及删除经同一 manager 状态表释放 key 的行为；已检视锁内复用/占位边界；已执行 300 个定向行为测试。新增南向生命周期规约；未修改用户配置文档（配置语义/所有权不变）。单测证据不覆盖真实 ADX API 和其他进程。
 
+## CI 回归修复（2026-12-07）
+
+!585 首轮 CI 的 UT 报告只有一条失败：`test_delete_records_swallowed_failure_and_preserves_parent` 使用只实现查询与删除的 `SimpleNamespace` 充当 `AgentManager`，无法满足路由初始化时新增的限额绑定接口。本地复现同一 `AttributeError`。改用真实 `AgentManager`，仅替换本用例所需的查询和删除方法；保留原追踪断言，不修改生产限额逻辑。
+
+本地复跑清理追踪和 AgentOS/ADX 生命周期相关用例：329 通过、1 项因上述已知本地依赖问题排除。远端 CI 待复验。
+
 ## 已知遗留
 
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
