@@ -22,6 +22,7 @@ from agent_gateway.common.etcd.client import (
     _WATCH_RECONCILE_SECONDS,
     EtcdError,
     EtcdJsonClient,
+    EtcdWatchReconciled,
     _b64,
 )
 
@@ -104,6 +105,8 @@ async def test_watch_read_timeout_detects_silent_connection() -> None:
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind(("127.0.0.1", 0))
     server.listen(1)
+    # asyncio requires a non-blocking socket for sock_accept / sock_recv.
+    server.setblocking(False)
     port = server.getsockname()[1]
     accepted = asyncio.Event()
 
@@ -117,7 +120,8 @@ async def test_watch_read_timeout_detects_silent_connection() -> None:
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
             b"Transfer-Encoding: chunked\r\n\r\n",
         )
-        await loop.sock_sendall(conn, b"1c\r\n{\"result\":{\"header\":{}}}\n\r\n")
+        body = b'{"result":{"header":{}}}\n'
+        await loop.sock_sendall(conn, b"%x\r\n" % len(body) + body + b"\r\n")
         # Then stay connected but send nothing: the "false alive" case.
         await asyncio.sleep(5)
         conn.close()
@@ -137,50 +141,60 @@ async def test_watch_read_timeout_detects_silent_connection() -> None:
         await client.aclose()
 
 
-@pytest.mark.asyncio
-async def test_watch_reconciles_periodically_without_raising() -> None:
-    """Periodic reconcile ends the stream cleanly instead of raising.
+def _endless_progress_stream() -> Any:
+    """An async byte stream that keeps emitting progress notifications.
 
-    A healthy stream that keeps answering must still be re-ranged eventually,
-    and doing so must not route through the caller's backoff path.
+    ``MockTransport`` returns a finite body, so the stream would end before any
+    reconcile deadline can be reached. This keeps the stream alive and busy so
+    the reconcile branch is actually exercised.
+    """
+
+    async def gen():
+        while True:
+            yield b'{"result":{"header":{"revision":"1"}}}\n'
+            await asyncio.sleep(0.01)
+
+    return gen()
+
+
+@pytest.mark.asyncio
+async def test_watch_reconcile_raises_dedicated_signal() -> None:
+    """A healthy stream must be recycled with ``EtcdWatchReconciled``.
+
+    The signal has to be distinguishable from a real failure, otherwise callers
+    log a healthy reconcile as an error and back off for up to 60s.
     """
     captured: list[dict[str, Any]] = []
 
     async def handler(request: httpx.Request) -> httpx.Response:
         captured.append(json.loads(request.content.decode("utf-8")))
-        # Keep producing progress notifications so the stream stays "healthy".
-        body = '{"result":{"header":{"revision":"1"}}}\n'
-        return httpx.Response(200, content=body.encode("utf-8"))
+        return httpx.Response(200, content=_endless_progress_stream())
 
     client = _client(handler)
     try:
-        batches = await asyncio.wait_for(
-            _drain(client, reconcile_seconds=0.05), 3
-        )
+        with pytest.raises(EtcdWatchReconciled):
+            await asyncio.wait_for(_drain(client, reconcile_seconds=0.05), 5)
     finally:
         await client.aclose()
 
-    assert batches == []
     assert captured, "watch request was not sent"
 
 
 @pytest.mark.asyncio
 async def test_watch_reconcile_can_be_disabled() -> None:
-    """``reconcile_seconds=0`` keeps the stream open (opt-out)."""
-    chunks = ['{"result":{"header":{"revision":"1"}}}']
-
+    """``reconcile_seconds=0`` keeps a healthy stream open (opt-out)."""
     async def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content="".join(chunks).encode("utf-8"))
+        return httpx.Response(200, content=_endless_progress_stream())
 
     client = _client(handler)
     try:
-        batches = await asyncio.wait_for(
-            _drain(client, reconcile_seconds=0, read_timeout_seconds=5), 3
-        )
+        # Would raise EtcdWatchReconciled if reconcile were still active.
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(
+                _drain(client, reconcile_seconds=0, read_timeout_seconds=5), 0.3
+            )
     finally:
         await client.aclose()
-
-    assert batches == []
 
 
 def test_default_keepalive_constants_are_bounded() -> None:
@@ -189,8 +203,12 @@ def test_default_keepalive_constants_are_bounded() -> None:
     Asserts literal bounds rather than comparing constants to each other, so
     disabling a default cannot make this test pass.
     """
+    # etcd's default --experimental-watch-progress-notify-interval is 10m.
+    # A read timeout below it tears down healthy idle watches every cycle.
+    ETCD_DEFAULT_PROGRESS_NOTIFY_INTERVAL = 600.0
     assert _WATCH_PROGRESS_NOTIFY is True
-    assert 0 < _WATCH_READ_TIMEOUT < 3600
+    assert _WATCH_READ_TIMEOUT > ETCD_DEFAULT_PROGRESS_NOTIFY_INTERVAL
+    assert _WATCH_READ_TIMEOUT < 3600
     # Reconcile must outlast a read timeout, otherwise the stream would be
     # recycled by the timeout before the reconcile interval is ever reached.
     assert _WATCH_READ_TIMEOUT < _WATCH_RECONCILE_SECONDS < 86400

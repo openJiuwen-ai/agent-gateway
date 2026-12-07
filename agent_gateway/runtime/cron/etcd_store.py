@@ -12,6 +12,7 @@ from agent_gateway.common.etcd.client import (
     EtcdCasError,
     EtcdError,
     EtcdJsonClient,
+    EtcdWatchReconciled,
     etcd_ssl_context,
     prefix_range_end,
 )
@@ -275,6 +276,10 @@ class EtcdCronJobStore:
                 delay = _CONNECT_INITIAL_DELAY
                 async for _events in self._client.watch_prefix(self._prefix_bytes()):
                     await callback()
+            except EtcdWatchReconciled:
+                # Periodic full re-read, not a failure: loop back immediately
+                # without backoff or an error log.
+                delay = _CONNECT_INITIAL_DELAY
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[Cron] etcd watch/connect retry in %.1fs: %s", delay, exc)
                 await asyncio.sleep(delay)

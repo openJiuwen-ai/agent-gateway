@@ -21,17 +21,29 @@ from agent_gateway.common.security.link_tls import ClientTLS, LinkTLSError
 
 logger = logging.getLogger(__name__)
 
-#: etcd sends progress notifications at its own cadence (server-decided, load
-#: dependent), so the read timeout must stay comfortably above it. A silent
-#: connection -- peer power loss sends no close signal -- is only detectable by
-#: the absence of *any* bytes, progress notifications included.
+#: etcd answers an idle watcher with event-less progress notifications, but only
+#: every ``--experimental-watch-progress-notify-interval`` (etcd default: 10m).
+#: The read timeout bounds how long we accept *zero bytes*, so it MUST stay above
+#: that server interval: with a 60s timeout a perfectly healthy idle watch would
+#: be torn down every minute. Keep this above the etcd default of 600s.
 _WATCH_PROGRESS_NOTIFY = True
-_WATCH_READ_TIMEOUT = 60.0
-_WATCH_RECONCILE_SECONDS = 300.0
+_WATCH_READ_TIMEOUT = 900.0
+#: Periodic reconcile must outlast the read timeout, otherwise a silent stream
+#: would be recycled by the timeout before reconcile is ever reached.
+_WATCH_RECONCILE_SECONDS = 1800.0
 
 
 class EtcdError(RuntimeError):
     """etcd request failed."""
+
+
+class EtcdWatchReconciled(EtcdError):
+    """The watch stream ended on purpose for a periodic full re-read.
+
+    Not a failure: the connection looked healthy, we just want the caller's
+    reconnect path to re-range the whole prefix. Callers must treat this as a
+    normal recycle -- reset their backoff and do not log it as an error.
+    """
 
 
 class EtcdCasError(EtcdError):
@@ -268,14 +280,16 @@ class EtcdJsonClient:
         ``read_timeout_seconds`` bounds the silence between *any* two reads.
         With ``progress_notify`` enabled etcd answers an idle watcher with
         event-less responses, so a healthy connection keeps producing bytes and
-        a silent one is a dead peer rather than an idle one. ``None`` disables
-        the timeout (previous behaviour).
+        a silent one is a dead peer rather than an idle one. It defaults to
+        :data:`_WATCH_READ_TIMEOUT`; pass ``0`` to disable it entirely.
 
         ``reconcile_seconds`` ends the stream periodically even when it looks
         healthy, so the caller's reconnect path re-ranges the whole prefix.
-        Callers already full-read on every reconnect, so this turns a
-        "connection alive but no longer delivering" fault into a bounded stall
-        instead of an unbounded one. ``None`` disables periodic reconciliation.
+        This covers the second kind of "false alive": bytes keep flowing but
+        change events are no longer delivered, which no read timeout can see.
+        It defaults to :data:`_WATCH_RECONCILE_SECONDS`; pass ``0`` to disable
+        it. When it fires, :class:`EtcdWatchReconciled` is raised -- callers
+        must treat that as a normal recycle, not a failure.
         """
         if not self._endpoints:
             raise EtcdError("etcd endpoints are empty")
@@ -313,15 +327,16 @@ class EtcdJsonClient:
                     )
                     async for events in _iter_watch_events(resp):
                         if deadline is not None and time.monotonic() >= deadline:
-                            # End the stream cleanly: the caller's loop re-ranges
-                            # the whole prefix and re-watches. Raising here would
-                            # route a healthy periodic reconcile through the
-                            # backoff path and add needless delay.
+                            # Deliberate recycle, not a failure: raise a dedicated
+                            # signal so callers can skip backoff and error logs.
+                            # Must not be swallowed by the endpoint loop below.
                             logger.info("[etcd] watch reconcile interval reached endpoint=%s", base)
-                            return
+                            raise EtcdWatchReconciled("etcd watch reconcile interval reached")
                         if events:
                             yield events
                 return
+            except EtcdWatchReconciled:
+                raise
             except (httpx.HTTPError, EtcdError, json.JSONDecodeError) as exc:
                 last_error = exc
                 logger.warning("[etcd] watch failed endpoint=%s error=%s", base, exc)
