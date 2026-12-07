@@ -25,8 +25,9 @@ from agent_gateway.enterprise import is_enterprise
 
 logger = logging.getLogger(__name__)
 
-# Trace enrichment runs on the chat.send path, so keep its I/O budget short.
-_MANAGER_TIMEOUT_S = 0.1
+# A turn can stop waiting while the shared Manager request is still in flight.
+_CHAT_WAIT_S = 0.1
+_MANAGER_TIMEOUT_S = 1.0
 _CACHE_TTL_S = 30.0
 _CACHE_MAX_ENTRIES = 256
 _ROUTING_FIELDS = ("user_id", "group_id", "bot_id")
@@ -91,6 +92,7 @@ class TraceAgentNameLookup:
         cluster_id: str,
         authorization: str,
         access_token: str,
+        prefetch_only: bool = False,
     ) -> dict[str, Any] | None:
         mode = deprecate_mode(params.get("mode", "agent"))
         if not is_enterprise() or not (is_single_agent_mode(mode) or is_team_mode(mode)):
@@ -108,12 +110,13 @@ class TraceAgentNameLookup:
         if scheme.lower() != "bearer" or not credential.strip():
             return metadata
 
-        scope = (cluster_id, user_id, group_id, bot_id)
+        task = self._get_or_start((cluster_id, user_id, group_id, bot_id), authorization)
+        if task is None or prefetch_only:
+            return metadata
         try:
-            name = await self._lookup(scope, authorization)
-        except Exception as exc:
-            # A failed lookup must not interrupt chat. Do not log credentials.
-            logger.debug("[WebChannel] Agent display name lookup failed: %s", type(exc).__name__)
+            async with asyncio.timeout(_CHAT_WAIT_S):
+                name = await asyncio.shield(task)
+        except TimeoutError:
             return metadata
         if not name:
             return metadata
@@ -127,15 +130,28 @@ class TraceAgentNameLookup:
             return metadata
         return attach_to_metadata(metadata, ext=ext)
 
-    async def _lookup(self, scope: AgentContextScope, authorization: str) -> str | None:
+    @staticmethod
+    async def _resolve(scope: AgentContextScope, authorization: str) -> str | None:
+        try:
+            return await _query_agent_name(scope, authorization)
+        except Exception as exc:
+            # A prefetch may never have a waiter. Never log the credential.
+            logger.debug("[WebChannel] Agent display name lookup failed: %s", type(exc).__name__)
+            return None
+
+    def _get_or_start(self, scope: AgentContextScope, authorization: str) -> asyncio.Task[str | None] | None:
         # An authorization result can only be reused by the same credential and routing scope.
         key = (scope, hashlib.sha256(authorization.encode()).digest())
         now = monotonic()
         expires_at, task = self._lookups.get(key, (0.0, None))
         if task is None or (task.done() and expires_at <= now):
-            task = asyncio.create_task(_query_agent_name(scope, authorization))
+            if task is None and len(self._lookups) >= _CACHE_MAX_ENTRIES:
+                # Keep in-flight tasks discoverable and cap speculative requests.
+                oldest_done = next((k for k, (_, t) in self._lookups.items() if t.done()), None)
+                if oldest_done is None:
+                    return None
+                del self._lookups[oldest_done]
+            task = asyncio.create_task(self._resolve(scope, authorization))
             self._lookups[key] = (now + _CACHE_TTL_S, task)
         self._lookups.move_to_end(key)
-        if len(self._lookups) > _CACHE_MAX_ENTRIES:
-            self._lookups.popitem(last=False)
-        return await asyncio.shield(task)
+        return task

@@ -2414,6 +2414,16 @@ class WebChannel(BaseWsChannel):
 
     # ── 内部实现 ──────────────────────────────────────────
 
+    async def _ws_trace_metadata(
+        self, ws: Any, routing: dict[str, str], params: dict[str, Any],
+        metadata: dict[str, Any] | None = None, *, prefetch_only: bool = False,
+    ) -> dict[str, Any] | None:
+        return await self.trace_agent_names.attach(
+            params=params, metadata=metadata, routing=routing, prefetch_only=prefetch_only,
+            cluster_id=_ws_cluster_id(ws), authorization=_ws_header(ws, "authorization"),
+            access_token=_ws_cookie(ws, USER_ACCESS_TOKEN_COOKIE) or _ws_cookie(ws, LEGACY_ACCESS_TOKEN_COOKIE),
+        )
+
     async def handle_connection(self, ws: Any, path: str | None = None) -> None:
         """Public entry for serving one accepted WebSocket (FastAPI adapter or tests)."""
         await self._connection_handler(ws, path=path)
@@ -2614,6 +2624,8 @@ class WebChannel(BaseWsChannel):
                 welcome["event"],
                 welcome_payload if isinstance(welcome_payload, dict) else {},
             )
+
+        await self._ws_trace_metadata(ws, _routing, {"mode": _mode}, prefetch_only=True)
 
         # 上报连接事件
         self.report_connect(ws)
@@ -3121,15 +3133,7 @@ class WebChannel(BaseWsChannel):
             getattr(ws, "_web_agent_identity", None),
         )
         if method == ReqMethod.CHAT_SEND.value:
-            _meta = await self.trace_agent_names.attach(
-                params=params,
-                metadata=_meta,
-                routing=_routing,
-                cluster_id=_ws_cluster_id(ws),
-                authorization=_ws_header(ws, "authorization"),
-                access_token=_ws_cookie(ws, USER_ACCESS_TOKEN_COOKIE)
-                or _ws_cookie(ws, LEGACY_ACCESS_TOKEN_COOKIE),
-            )
+            _meta = await self._ws_trace_metadata(ws, _routing, params, _meta)
         user_message = Message(
             id=req_id,
             type="req",

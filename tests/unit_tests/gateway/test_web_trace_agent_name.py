@@ -36,7 +36,7 @@ def _install_manager(monkeypatch, handler):
 
 
 def _ws(credential):
-    headers = {"cookie": "jiuwenclaw_id=cluster"}
+    headers = {"cookie": "cluster_id=cluster"}
     if credential == "browser":
         headers["cookie"] = "cluster_id=cluster; jiuwenclaw_id=old; openjiuwen_user_access_token=browser-token"
     elif credential == "insight":
@@ -140,22 +140,120 @@ async def test_lookup_failures_keep_existing_metadata(monkeypatch, failure):
 @pytest.mark.asyncio
 async def test_slow_manager_does_not_hold_up_chat(monkeypatch):
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
-    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
 
     async def manager(request):
-        started.set()
-        await asyncio.Event().wait()
+        calls.append(request)
+        await release.wait()
+        return httpx.Response(200, json={"data": {"contexts": [{**_SCOPE, "agent_name": _NAME}]}})
 
     _install_manager(monkeypatch, manager)
+    lookup = trace_agent_name.TraceAgentNameLookup()
     metadata = {METADATA_KEY: {"custom": "kept"}}
-    # Leave scheduling headroom while detecting a regression to the former one-second wait.
-    async with asyncio.timeout(0.6):
-        result = await trace_agent_name.TraceAgentNameLookup().attach(
+
+    async def send():
+        return await lookup.attach(
             params={}, metadata=metadata, routing=dict(_ROUTING),
             cluster_id="cluster", authorization="Bearer browser-token", access_token="",
         )
-    assert started.is_set()
-    assert result is metadata
+
+    try:
+        async with asyncio.timeout(0.6):
+            assert await send() is metadata
+    finally:
+        release.set()
+    assert (await send())[METADATA_KEY][TRACE_AGENT_NAME_KEY]["name"] == _NAME
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["ws", "http"])
+async def test_prefetch_starts_before_first_chat(monkeypatch, entry):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def manager(request):
+        calls.append(request.headers["authorization"])
+        started.set()
+        await release.wait()
+        return httpx.Response(200, json={"data": {"contexts": [{**_SCOPE, "agent_name": _NAME}]}})
+
+    _install_manager(monkeypatch, manager)
+    channel = web_connect.WebChannel(web_connect.WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel.ensure_extensions = AsyncMock()
+    captured = AsyncMock()
+    monkeypatch.setattr(web_http_dispatch, "invoke_web_request", captured)
+    headers = {
+        "Cookie": "cluster_id=cluster; openjiuwen_access_token=browser-token",
+        "X-User-Id": "user", "X-Bot-Id": "bot", "X-Group-Id": "group",
+    }
+
+    async def http_dispatch(method):
+        outbound, _, _ = await web_http_dispatch.dispatch_http_request(
+            channel, method=method, params={"mode": "team", "session_id": "session"},
+            headers=headers, client_host="127.0.0.1",
+        )
+        await channel.unregister_request_outbound(outbound)
+
+    class Socket:
+        request_headers = {"cookie": headers["Cookie"]}
+        remote_address = ("127.0.0.1", 1234)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+    try:
+        async with asyncio.timeout(0.6):
+            if entry == "ws":
+                await channel.handle_connection(Socket(), path="/ws?user_id=user&group_id=group&bot_id=bot&mode=team")
+            else:
+                await http_dispatch("session.create")
+                metadata = captured.await_args.kwargs["user_message"].metadata
+                assert TRACE_AGENT_NAME_KEY not in metadata.get(METADATA_KEY, {})
+            await started.wait()
+    finally:
+        release.set()
+
+    await http_dispatch("chat.send")
+    ext = captured.await_args.kwargs["user_message"].metadata[METADATA_KEY]
+    assert ext[TRACE_AGENT_NAME_KEY] == {"bot_id": "bot", "name": _NAME}
+    assert calls == ["Bearer browser-token"]
+
+
+@pytest.mark.asyncio
+async def test_full_prefetch_cache_reuses_inflight_and_reopens_after_completion(monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    monkeypatch.setattr(trace_agent_name, "_CACHE_MAX_ENTRIES", 1)
+    release = asyncio.Event()
+
+    async def resolve(scope, authorization):
+        await release.wait()
+        return scope[-1]
+
+    manager = AsyncMock(side_effect=resolve)
+    monkeypatch.setattr(trace_agent_name, "_query_agent_name", manager)
+    lookup = trace_agent_name.TraceAgentNameLookup()
+
+    async def attach(bot_id, prefetch=False):
+        return await lookup.attach(
+            params={}, metadata={}, routing={**_ROUTING, "bot_id": bot_id}, cluster_id="cluster",
+            authorization="Bearer browser-token", access_token="", prefetch_only=prefetch,
+        )
+
+    try:
+        await attach("first", prefetch=True)
+        await attach("first", prefetch=True)
+        assert await attach("second") == {}
+    finally:
+        release.set()
+    assert (await attach("first"))[METADATA_KEY][TRACE_AGENT_NAME_KEY]["name"] == "first"
+    assert (await attach("second"))[METADATA_KEY][TRACE_AGENT_NAME_KEY]["name"] == "second"
+    assert manager.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -272,7 +370,8 @@ async def test_http_dispatch_adds_verified_name_to_existing_ext(
 
 
 @pytest.mark.asyncio
-async def test_http_ignores_untrusted_routing_headers(monkeypatch):
+@pytest.mark.parametrize("method", ["session.create", "chat.send"])
+async def test_http_ignores_untrusted_routing_headers(monkeypatch, method):
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setenv("GATEWAY_WEB_HTTP_TRUST_CLIENT_HEADERS", "false")
     captured = AsyncMock()
@@ -282,10 +381,10 @@ async def test_http_ignores_untrusted_routing_headers(monkeypatch):
     channel = web_connect.WebChannel(web_connect.WebChannelConfig(enabled=True), RobotMessageRouter())
 
     outbound, _, _ = await web_http_dispatch.dispatch_http_request(
-        channel, method="chat.send", params={"mode": "agent", "session_id": "session"},
+        channel, method=method, params={"mode": "agent", "session_id": "session"},
         headers={
             "Authorization": "Bearer browser-token",
-            "Cookie": "jiuwenclaw_id=cluster",
+            "Cookie": "cluster_id=cluster",
             "X-User-Id": "user",
             "X-Bot-Id": "bot",
         },

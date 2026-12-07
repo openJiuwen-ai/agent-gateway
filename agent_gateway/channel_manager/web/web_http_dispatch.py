@@ -280,10 +280,11 @@ async def dispatch_http_request(
     authorization = _get_header(hdrs, "authorization")
     cluster_id = _cluster_id_cookie(hdrs)
     metadata = _ext_attach(_meta, ext=ext)
-    if method == ReqMethod.CHAT_SEND.value and trust_tenant_headers:
+    if trust_tenant_headers and method in (ReqMethod.SESSION_CREATE.value, ReqMethod.CHAT_SEND.value):
         metadata = await channel.trace_agent_names.attach(
             params=params,
             metadata=metadata,
+            prefetch_only=method == ReqMethod.SESSION_CREATE.value,
             routing=_routing,
             cluster_id=cluster_id,
             authorization=authorization,

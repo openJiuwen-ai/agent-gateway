@@ -116,7 +116,7 @@ WebChannel 的 WebSocket 升级经过两道可选闸门（`channel_manager/web/w
 - **Origin 校验**（`common/security/ws_origin.py`）。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 启用，默认关闭。允许的 hostname 由 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 指定，以逗号分隔。列表含 `none` 时放行无 Origin 请求。来源被拒绝时返回 403。WebChannel 的 WebSocket 握手、AG-UI 预检和运行请求复用此规则。轨迹 HTTP 旁路还检查 `Sec-Fetch-Site`，跨站时直接返回 403。
 - **IAM 握手鉴权**：南向为 AgentOS 路由时，握手请求的 token 交 agent-os IAM 校验（见下），失败返回 401。
 
-企业版 HTTP 和 WebSocket 的 `chat.send` 查询 Trace 展示名时，Gateway 优先使用 `Authorization` 头，其次使用 `openjiuwen_user_access_token` Cookie，最后尝试旧的 `openjiuwen_access_token` Cookie。缓存未命中时，Manager 查询的超时为 100 毫秒。超时后 Gateway 继续转发本轮对话，AgentServer 使用原有的 Trace 命名规则。
+企业版 HTTP 和 WebSocket 的 `chat.send` 查询 Trace 展示名时，Gateway 优先使用 `Authorization` 头，其次使用 `openjiuwen_user_access_token` Cookie，最后尝试旧的 `openjiuwen_access_token` Cookie。当凭据和路由身份齐全时，Gateway 在 WebSocket 建连或 HTTP 创建会话时后台预取名称。发送消息时复用同一 Gateway 进程中相同凭据及路由的查询，未命中时按需查询。每轮最多等待 100 毫秒，超时后 Gateway 继续转发，AgentServer 使用原有的 Trace 命名规则。后台查询最多等待 Manager 1 秒，后续消息可以使用这段时间内返回的名称。
 
 ### AgentOS IAM 鉴权
 
