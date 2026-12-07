@@ -219,3 +219,57 @@ def test_extract_data_event_with_non_string_msg_detail():
     """P3 回归：wrapped 分支对 msgDetail 非字符串同样容错。"""
     channel = _channel()
     assert channel._extract_data_event({"msgType": "data", "msgDetail": {"already": "dict"}}) is None
+
+
+@pytest.mark.asyncio
+async def test_message_stream_with_non_string_ids_does_not_crash():
+    """ID 字段为 list/dict 时不得进入会话映射：它们会被用作 dict 键 / set
+    成员，unhashable TypeError 依旧打穿整条 WS 连接（检视意见 206845243）。"""
+    channel = _channel()
+    channel.bus.route_user_message = AsyncMock()
+    await channel._handle_message_stream({
+        "method": "message/stream",
+        "sessionId": ["phys"],                       # list → 视为缺失
+        "params": {
+            "sessionId": {"bad": 1},                 # dict → 视为缺失
+            "id": [1, 2],                            # list → 视为缺失
+            "message": {"parts": [{"kind": "text", "text": "你好"}]},
+        },
+        "agentId": ["agent-x"],                      # list → 回退 config.agent_id
+    })
+    _cancel_timeout_tasks(channel)
+    routed: Message = channel.bus.route_user_message.await_args.args[0]
+    assert routed.session_id == ""                   # 无合法逻辑会话
+    assert routed.chat_id == ""                      # 物理回发地址同样视为缺失
+    assert routed.bot_id == "agent-1"                # agentId 回退到配置
+    assert routed.metadata["xiaoyi_session_id"] == ""
+    # 会话映射的键与值全部是可哈希字符串
+    assert all(isinstance(k, str) and isinstance(v, str) for k, v in channel._session_task_map.items())
+
+
+@pytest.mark.asyncio
+async def test_tasks_cancel_with_non_string_ids_does_not_crash():
+    channel = _channel()
+    channel._ws_connections = {"primary": object()}
+    channel._send_agent_response = AsyncMock()
+    channel._stop_session_heartbeat = AsyncMock()
+    await channel._handle_tasks_cancel({"sessionId": {"x": 1}, "params": {"id": [1]}})
+    # 非字符串 ID 视为缺失：不回停心跳，但取消响应照常回发
+    channel._stop_session_heartbeat.assert_not_awaited()
+    channel._send_agent_response.assert_awaited_once()
+
+
+def test_extract_data_event_with_non_string_ids():
+    channel = _channel()
+    event = channel._extract_data_event({
+        "sessionId": ["s"],
+        "params": {
+            "id": {"bad": 1},
+            "message": {"parts": [{"kind": "data", "data": {
+                "events": [{"intentName": "GetCurrentLocation", "outputs": {}}]
+            }}]},
+        },
+    })
+    assert event is not None
+    assert event.session_id == ""
+    assert event.task_id == ""

@@ -202,6 +202,18 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _as_str_id(value: Any) -> str:
+    """帧内 ID 字段（sessionId / taskId / agentId 等）必须是非空字符串。
+
+    这些值随后会作为 dict 键 / set 成员写入会话映射
+    （``_session_task_map`` / ``_session_active`` / ``_task_timeout_tasks``），
+    list / dict 直接进入映射即抛 ``TypeError: unhashable type``，坏帧仍会
+    打穿整条 WS 连接。非字符串一律视为缺失（返回 ``""``），走既有的
+    回退链（如 agentId 回退 ``config.agent_id``）。
+    """
+    return value if isinstance(value, str) and value else ""
+
+
 def _build_ssl_context(host: str | None) -> ssl.SSLContext:
     """Build the TLS context used by the Xiaoyi WebSocket connection.
 
@@ -1469,18 +1481,17 @@ class XiaoyiChannel(BaseChannel):
         """处理 message/stream 消息，转换为 JiuwenSwarm Message."""
         # V2: 区分两层 sessionId —— 顶层 sessionId 是物理回发地址（临时），
         # conversationId / params.sessionId 是逻辑会话（跨请求稳定）。
-        top_session_id = message.get("sessionId", "") or ""
+        top_session_id = _as_str_id(message.get("sessionId"))
         params = _as_dict(message.get("params"))
         conversation_id = (
-                message.get("conversationId")
-                or params.get("sessionId", "")
-                or ""
+                _as_str_id(message.get("conversationId"))
+                or _as_str_id(params.get("sessionId"))
         )
         # 兼容旧逻辑：inbound 的 session_id 取顶层（物理），逻辑会话独立存 metadata
         session_id = top_session_id or conversation_id
-        task_id = params.get("id", "") or message.get("id", "") or ""
-        agent_id = message.get("agentId", "") or self.config.agent_id
-        device_id = message.get("deviceId", "") or ""
+        task_id = _as_str_id(params.get("id")) or _as_str_id(message.get("id"))
+        agent_id = _as_str_id(message.get("agentId")) or self.config.agent_id
+        device_id = _as_str_id(message.get("deviceId"))
         user_message = _as_dict(params.get("message"))
         raw_parts = user_message.get("parts")
         # 先校验容器类型再过滤：parts 为数字等不可迭代标量时，`or []` 不生效，
@@ -1541,7 +1552,7 @@ class XiaoyiChannel(BaseChannel):
             elif kind == "data":
                 data = part.get("data", {})
                 if isinstance(data, dict):
-                    pid = _as_dict(_as_dict(data.get("variables")).get("systemVariables")).get("push_id", "")
+                    pid = _as_str_id(_as_dict(_as_dict(data.get("variables")).get("systemVariables")).get("push_id"))
                     if pid:
                         push_id = pid
         # =================================================================
@@ -1858,7 +1869,7 @@ class XiaoyiChannel(BaseChannel):
 
     async def _handle_clear_context(self, message: dict[str, Any]) -> None:
         """处理清空上下文请求."""
-        session_id = message.get("sessionId", "")
+        session_id = _as_str_id(message.get("sessionId"))
         logger.info(f"XiaoyiChannel 清空上下文: {session_id}")
 
         # Check if there's an active task for this session
@@ -1881,8 +1892,8 @@ class XiaoyiChannel(BaseChannel):
 
     async def _handle_tasks_cancel(self, message: dict[str, Any]) -> None:
         """处理取消任务请求."""
-        session_id = message.get("sessionId", "")
-        task_id = _as_dict(message.get("params")).get("id") or message.get("taskId", "")
+        session_id = _as_str_id(message.get("sessionId"))
+        task_id = _as_str_id(_as_dict(message.get("params")).get("id")) or _as_str_id(message.get("taskId"))
         logger.info(f"XiaoyiChannel 取消任务: {session_id} {task_id}")
         if session_id:
             await self._stop_session_heartbeat(session_id)
@@ -2306,7 +2317,7 @@ class XiaoyiChannel(BaseChannel):
                 params = _as_dict(a2a_request).get("params")
                 msg = _as_dict(_as_dict(params).get("message"))
                 parts = msg.get("parts", [])
-                session_id = message.get("sessionId", "")
+                session_id = _as_str_id(message.get("sessionId"))
             except (json.JSONDecodeError, TypeError) as e:
                 # TypeError: msgDetail 非字符串（数字/对象等）时 json.loads 直接抛
                 logger.info(
@@ -2323,7 +2334,7 @@ class XiaoyiChannel(BaseChannel):
             params = message.get("params")
             msg = _as_dict(_as_dict(params).get("message"))
             parts = msg.get("parts", [])
-            session_id = message.get("sessionId", "")
+            session_id = _as_str_id(message.get("sessionId"))
 
         if not isinstance(parts, list) or not parts:
             return None
@@ -2375,8 +2386,8 @@ class XiaoyiChannel(BaseChannel):
                         intent_name=intent_name,
                         outputs=outputs,
                         status=status,
-                        session_id=message.get("sessionId", ""),
-                        task_id=_as_dict(params).get("id", ""),
+                        session_id=_as_str_id(message.get("sessionId")),
+                        task_id=_as_str_id(_as_dict(params).get("id")),
                     )
 
         return None
