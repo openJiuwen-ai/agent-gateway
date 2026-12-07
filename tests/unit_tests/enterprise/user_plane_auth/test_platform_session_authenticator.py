@@ -8,6 +8,7 @@ import httpx
 import pytest
 from starlette.datastructures import Headers
 
+from agent_gateway.enterprise import user_plane_auth
 from agent_gateway.enterprise.user_plane_auth.identity_center import (
     IdentityCenterClient,
     IdentityCenterUnavailable,
@@ -114,6 +115,8 @@ class TestDecision:
         assert decision.code == SESSION_DENIED
         assert decision.extensions[STATUS_KEY] == status
         assert decision.identity is None
+        # 接入处拿到的是 AuthResult，状态码在同一个键下。
+        assert decision.to_auth_result().extensions == {STATUS_KEY: status}
 
     @pytest.mark.asyncio
     async def test_unavailable_is_raised_not_denied(self):
@@ -121,6 +124,23 @@ class TestDecision:
         authenticator, _ = _authenticator(httpx.Response(503, text="down"))
         with pytest.raises(IdentityCenterUnavailable):
             await UnifiedGate(authenticator).decide(_request(Headers({"authorization": "Bearer abc"})))
+
+
+class TestPublicContract:
+
+    def test_denial_keeps_the_status_under_the_documented_key(self):
+        """设计文档约定拒绝结论用 extensions["status"] 带回状态码"""
+        assert STATUS_KEY == "status"
+
+    @pytest.mark.asyncio
+    async def test_credential_headers_wrap_a_stored_credential(self):
+        """上行复核用包导出的 credential_headers 包装已经保存的凭据"""
+        headers = user_plane_auth.credential_headers("Bearer stored")
+        authenticator, recorder = _authenticator()
+        decision = await authenticator.authenticate_frame(_request(headers, GateEntry.WS_FRAME))
+        assert decision.outcome is GateOutcome.ALLOW
+        assert recorder.authorizations == ["Bearer stored"]
+        assert "credential_headers" in user_plane_auth.__all__
 
 
 class TestEntries:

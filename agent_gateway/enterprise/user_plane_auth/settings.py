@@ -28,9 +28,11 @@ class UserPlaneSettings(BaseSettings):
     )
 
     identity_center_url: str = Field(default="", validation_alias="GATEWAY_IDENTITY_CENTER_URL")
+    # 读、写和连接池阶段的超时。建立连接由下一项单独限制，一次调用的最坏耗时是两项之和。
     identity_center_timeout_s: float = Field(
         default=15.0, gt=0, validation_alias="GATEWAY_IDENTITY_CENTER_TIMEOUT"
     )
+    # 建立连接的超时。不得大于上一项，相反的取值由 missing_configuration() 报出。
     identity_center_connect_timeout_s: float = Field(
         default=5.0, gt=0, validation_alias="GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT"
     )
@@ -52,10 +54,14 @@ class UserPlaneSettings(BaseSettings):
     )
 
     def missing_configuration(self) -> list[str]:
-        """返回启用用户面认证时缺少的配置项；空列表表示配置完整。"""
+        """返回启用用户面认证时缺少或互相矛盾的配置项；空列表表示配置完整。"""
         missing: list[str] = []
         if not str(self.identity_center_url or "").strip():
             missing.append("GATEWAY_IDENTITY_CENTER_URL")
+        if self.identity_center_connect_timeout_s > self.identity_center_timeout_s:
+            missing.append(
+                "GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT (must not exceed GATEWAY_IDENTITY_CENTER_TIMEOUT)"
+            )
         db_type = str(self.manager_db_type or "").strip().lower()
         if not db_type:
             missing.append("GATEWAY_MANAGER_DB_TYPE")

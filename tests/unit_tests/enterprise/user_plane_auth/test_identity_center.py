@@ -141,3 +141,14 @@ class TestPlatformCredential:
 
     def test_plain_mapping_headers(self):
         assert platform_credential({"Authorization": "Bearer x"}) == "Bearer x"
+
+
+class TestTimeouts:
+
+    def test_the_request_timeout_does_not_cover_connecting(self):
+        """第一个超时参数只约束读、写和连接池阶段，建立连接由另一个参数限制"""
+        client = IdentityCenterClient(_BASE, timeout=12.5, connect_timeout=3.25)
+        assert client._timeout.read == 12.5
+        assert client._timeout.write == 12.5
+        assert client._timeout.pool == 12.5
+        assert client._timeout.connect == 3.25

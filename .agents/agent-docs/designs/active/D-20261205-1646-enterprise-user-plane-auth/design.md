@@ -279,8 +279,8 @@ Gateway 新增一个企业版包 `agent_gateway/enterprise/user_plane_auth/`，�
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `GATEWAY_IDENTITY_CENTER_URL` | 空 | 身份中心的地址。启用用户面门禁时必填，缺失时 Gateway 启动报错 |
-| `GATEWAY_IDENTITY_CENTER_TIMEOUT` | 15 | 调用身份中心的总超时，单位秒 |
-| `GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT` | 5 | 建立连接的超时，单位秒 |
+| `GATEWAY_IDENTITY_CENTER_TIMEOUT` | 15 | 等待身份中心应答的超时，单位秒。它约束读、写和连接池阶段，不是一次调用的总耗时上限 |
+| `GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT` | 5 | 建立连接的超时，单位秒。不得大于 `GATEWAY_IDENTITY_CENTER_TIMEOUT`，取值相反时启用用户面门禁的 Gateway 启动报错；一次调用的最坏耗时是这两项之和 |
 | `GATEWAY_MANAGER_DB_TYPE` | 空 | Manager 库的类型：`sqlite`、`mysql` 或 `postgresql`。启用用户面门禁时必填 |
 | `GATEWAY_MANAGER_DB_HOST`、`GATEWAY_MANAGER_DB_PORT`、`GATEWAY_MANAGER_DB_USER`、`GATEWAY_MANAGER_DB_PASSWORD`、`GATEWAY_MANAGER_DB_NAME` | 空 | Manager 库的连接信息，使用只读账号 |
 | `GATEWAY_MANAGER_PG_SCHEMA` | `public` | PostgreSQL 的 schema |

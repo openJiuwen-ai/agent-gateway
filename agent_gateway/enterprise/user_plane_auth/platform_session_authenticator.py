@@ -28,8 +28,8 @@ from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract,
 NOT_AUTHENTICATED = "UNAUTHORIZED"
 # 身份中心拒绝会话时的错误码。
 SESSION_DENIED = "USER_SESSION_DENIED"
-# 身份中心返回的状态码在结论里的键名。
-STATUS_KEY = "session_status"
+# 身份中心返回的状态码在结论里的键名，与设计文档约定的 extensions["status"] 一致。
+STATUS_KEY = "status"
 # 组织列表在身份的 extensions 里的键名。
 GROUPS_KEY = "groups"
 

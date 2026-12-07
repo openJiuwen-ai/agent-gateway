@@ -14,6 +14,7 @@ from agent_gateway.enterprise.user_plane_auth.identity_center import (
 )
 from agent_gateway.enterprise.user_plane_auth.platform_session_authenticator import (
     PlatformSessionAuthenticator,
+    credential_headers,
 )
 from agent_gateway.enterprise.user_plane_auth.settings import (
     UserPlaneSettings,
@@ -27,6 +28,7 @@ __all__ = [
     "IdentityCenterUser",
     "PlatformSessionAuthenticator",
     "UserPlaneSettings",
+    "credential_headers",
     "get_user_plane_settings",
     "platform_credential",
 ]

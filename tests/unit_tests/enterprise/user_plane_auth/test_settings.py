@@ -89,6 +89,36 @@ class TestMissingConfiguration:
         assert "GATEWAY_IDENTITY_CENTER_URL" in settings.missing_configuration()
 
 
+class TestIdentityCenterTimeouts:
+
+    def test_connect_timeout_may_not_exceed_the_request_timeout(self, monkeypatch):
+        """读超时不是总超时：连接超时更大时，一次调用可以远超读超时才结束"""
+        settings = _settings(
+            monkeypatch,
+            {
+                "GATEWAY_IDENTITY_CENTER_URL": "https://identity.example",
+                **_MYSQL,
+                "GATEWAY_IDENTITY_CENTER_TIMEOUT": "5",
+                "GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT": "30",
+            },
+        )
+        assert settings.missing_configuration() == [
+            "GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT (must not exceed GATEWAY_IDENTITY_CENTER_TIMEOUT)"
+        ]
+
+    def test_equal_timeouts_are_accepted(self, monkeypatch):
+        settings = _settings(
+            monkeypatch,
+            {
+                "GATEWAY_IDENTITY_CENTER_URL": "https://identity.example",
+                **_MYSQL,
+                "GATEWAY_IDENTITY_CENTER_TIMEOUT": "5",
+                "GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT": "5",
+            },
+        )
+        assert settings.missing_configuration() == []
+
+
 class TestReadFromEnvironment:
 
     def test_process_environment_wins_and_is_read_every_time(self, monkeypatch):

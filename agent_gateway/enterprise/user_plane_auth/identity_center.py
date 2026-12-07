@@ -79,7 +79,11 @@ def platform_credential(headers: Any) -> str:
 
 
 class IdentityCenterClient:
-    """调用身份中心的会话接口。``transport`` 供测试替换，生产环境留空。"""
+    """调用身份中心的会话接口。``transport`` 供测试替换，生产环境留空。
+
+    ``timeout`` 约束读、写和连接池三个阶段，``connect_timeout`` 单独约束建立连接：
+    一次调用的最坏耗时是两者之和，配置校验要求后者不大于前者。
+    """
 
     def __init__(
         self,
