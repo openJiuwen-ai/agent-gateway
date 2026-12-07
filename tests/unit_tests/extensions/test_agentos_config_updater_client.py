@@ -307,11 +307,12 @@ async def test_watch_loop_treats_reconcile_as_normal_recycle(monkeypatch, caplog
     async def watch_prefix(prefix, *, start_revision=None):
         reconciles["n"] += 1
         if reconciles["n"] > 2:
+            # Hold the stream open so the test can settle; the yield stays
+            # reachable inside the loop, so this is a real async generator.
             while True:
                 await asyncio.sleep(3600)
-            yield []
+                yield []
         raise EtcdWatchReconciled("reconcile")
-        yield []
 
     monkeypatch.setattr(fake, "watch_prefix", watch_prefix)
 
