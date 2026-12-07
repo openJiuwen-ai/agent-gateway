@@ -2288,7 +2288,13 @@ async def test_pre_reconnect_uses_real_ws_path_when_cleanup_disabled(monkeypatch
         monkeypatch, disconnect_cleanup_timeout_seconds=0,
     )
     runtime = await _ready_pre_reconnect_runtime(manager, agent_port=18092)
-    last_active_at = runtime.last_active_at
+    # get_or_create_agent 返回分离快照，task_count / last_active_at 按值拷贝；
+    # 断言快照等于恒真，必须取 manager 中存活的 runtime 才能守住
+    # “预重连不占 task_count、不刷新空闲时钟”。
+    live = manager._runtimes[runtime.key]
+    assert live is not runtime
+    assert live.task_count == 0
+    last_active_at = live.last_active_at
     try:
         await _close_agent_ws(client)
         task = client._pre_reconnect_tasks.get("fake-sbx")
@@ -2297,8 +2303,8 @@ async def test_pre_reconnect_uses_real_ws_path_when_cleanup_disabled(monkeypatch
 
         assert yuanrong.wait_running_calls == ["fake-sbx"]
         assert len(yuanrong.ws_connect_uris) == 1
-        assert runtime.task_count == 0
-        assert runtime.last_active_at == last_active_at
+        assert live.task_count == 0
+        assert live.last_active_at == last_active_at
     finally:
         await client.shutdown()
 
