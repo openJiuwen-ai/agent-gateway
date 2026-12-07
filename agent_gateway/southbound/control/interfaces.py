@@ -45,7 +45,7 @@ class StaticControl(TargetControl, Protocol):
 
 
 class ManagedControl(Protocol[CreateRequest, Resource, QueryResult]):
-    """YuanRong/ADX adapters retain their existing typed resource contracts.
+    """Platform adapters (currently ADX) retain their existing typed resource contracts.
 
     CreateRequest carries the platform-specific namespace, physical name,
     workspace, runtime spec and environment. Resource can be the

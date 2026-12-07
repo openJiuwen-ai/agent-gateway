@@ -1346,9 +1346,10 @@ class WebChannel(BaseWsChannel):
     async def ensure_web_proxy_http_session(self) -> aiohttp.ClientSession:
         """HTTP-only session. Each request closes its socket.
 
-        YuanRong's frontend answers the second request on a keep-alive
-        connection with an empty 404, which shows up as a blank SPA and
-        failed module loads. WebSocket stays on ``ensure_web_proxy_session``.
+        Some sandbox frontends answer the second request on a keep-alive
+        connection with an empty 404 (first seen on the retired YuanRong
+        frontend), which shows up as a blank SPA and failed module loads.
+        WebSocket stays on ``ensure_web_proxy_session``.
         """
         session = self.web_proxy_http_session
         if session is not None and not session.closed:

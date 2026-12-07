@@ -7,24 +7,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_gateway.extensions.adx.control_adapter import AdxControl
-from agent_gateway.extensions.agentos.agentos_router.control_adapter import YuanRongControl
 from agent_gateway.southbound.contracts import ConnectionTarget, TransportKind
 from agent_gateway.southbound.control.interfaces import ManagedControl
 from agent_gateway.southbound.control.local import FixedTargetControl
 from agent_gateway.southbound.control.managed import ManagedSandboxControl, SandboxCreateRequest, SandboxInfo
-
-
-@pytest.mark.parametrize("endpoint,ws,http", [
-    ("https://frontend/", "wss://frontend", "https://frontend"),
-    ("http://frontend", "ws://frontend", "http://frontend"),
-    ("", "ws://", "http://"),
-])
-def test_yuanrong_endpoints(endpoint, ws, http):
-    control = YuanRongControl(SimpleNamespace(frontend_endpoint=endpoint, agent_namespace="tenant"))
-    suffix = "?instance=instance&tenant_id=tenant&port=8080"
-    assert control.ws_url("instance", 8080) == f"{ws}/serverless/v1/ws{suffix}"
-    assert control.http_url("instance", 8080) == f"{http}/serverless/v1/http{suffix}"
-    assert control.web_ws_url("instance", 8080) == f"{ws}/serverless/v1/http{suffix}"
 
 
 def test_adx_endpoints_follow_backend_configuration():
@@ -39,13 +25,12 @@ def test_adx_endpoints_follow_backend_configuration():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("adapter", [YuanRongControl, AdxControl])
-async def test_managed_operations_preserve_arguments_results_and_errors(adapter):
+async def test_managed_operations_preserve_arguments_results_and_errors():
     resource = SandboxInfo("physical-instance")
     info = {"status": "running"}
     backend = SimpleNamespace(create_sandbox=AsyncMock(return_value=resource),
                               get_agent_info=AsyncMock(return_value=info), delete_sandbox=AsyncMock())
-    control = adapter(backend)
+    control = AdxControl(backend)
     request = SandboxCreateRequest("ns", "name", "/workspace", {"runtime": "python"}, {"A": "B"})
     assert await control.create(request) is resource
     backend.create_sandbox.assert_awaited_once_with(namespace="ns", name="name", workspace="/workspace",
