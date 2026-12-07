@@ -63,6 +63,8 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("session.switch", "POST", "/sessions/{session_id}/actions/switch"),
     # 企业版模型下拉持久化：北向缺行前端 METHOD_NOT_FOUND；南向缺行 HttpMethodNotHandled。
     ("session.selection.set", "POST", "/sessions/{session_id}/actions/selection"),
+    # 企业南向：缺行则 recommendation.job 走 HTTP 时 HttpMethodNotHandled。
+    ("recommendation.job", "POST", "/sessions/{session_id}/recommendation"),
     ("session.fork", "POST", "/sessions/{session_id}/actions/fork"),
     ("session.rewind", "POST", "/sessions/{session_id}/actions/rewind"),
     ("session.rewind_and_restore", "POST", "/sessions/{session_id}/actions/rewind-restore"),

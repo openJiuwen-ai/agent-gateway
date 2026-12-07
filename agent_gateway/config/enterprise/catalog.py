@@ -36,6 +36,7 @@ ENTERPRISE_RECORD_SPECS: dict[str, EnterpriseRecordSpec] = {
     "execution_guard_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "advanced_config_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "a2ui_template": EnterpriseRecordSpec(key_fields=("template_id",)),
+    "recommendation_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "react_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "agent_template": EnterpriseRecordSpec(key_fields=("template_id",)),
     "a2a_outbound_template": EnterpriseRecordSpec(key_fields=("template_id",)),

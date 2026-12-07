@@ -19,6 +19,11 @@ from pydantic import (
 
 from .advanced_config_fields import DEFAULT_ADVANCED_CONFIG_SWITCHES
 from .a2ui_fields import DEFAULT_A2UI_PROTOCOL_VERSION, DEFAULT_A2UI_SWITCHES
+from .recommendation_fields import (
+    DEFAULT_RECOMMENDATION_MODEL,
+    DEFAULT_RECOMMENDATION_SWITCHES,
+    RECOMMENDATION_MODEL_MAX_LENGTH,
+)
 from .safe_text import SafeTextMixin
 
 
@@ -416,6 +421,26 @@ class AdvancedConfigTemplateCreateRequest(AdvancedConfigTemplateUpdateRequest):
     enable_kv_cache_affinity: bool = Field(
         default=DEFAULT_ADVANCED_CONFIG_SWITCHES["enable_kv_cache_affinity"]
     )
+
+
+class RecommendationTemplateUpdateRequest(SafeTextMixin):
+    """对齐 recommendation_template。``enabled`` 是配方是否启用。"""
+
+    template_name: str = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    enabled: bool = Field(default=None)
+    topic_enabled: bool = Field(default=None)
+    prompt_enabled: bool = Field(default=None)
+    model: str = Field(default=None, max_length=RECOMMENDATION_MODEL_MAX_LENGTH)
+    data: dict[str, Any] | None = None
+
+
+class RecommendationTemplateCreateRequest(RecommendationTemplateUpdateRequest):
+    template_id: str = Field(..., min_length=1, max_length=100)
+    template_name: str = Field(..., min_length=1, max_length=128)
+    topic_enabled: bool = Field(default=DEFAULT_RECOMMENDATION_SWITCHES["topic_enabled"])
+    prompt_enabled: bool = Field(default=DEFAULT_RECOMMENDATION_SWITCHES["prompt_enabled"])
+    model: str = Field(default=DEFAULT_RECOMMENDATION_MODEL, max_length=RECOMMENDATION_MODEL_MAX_LENGTH)
 
 
 class A2UITemplateUpdateRequest(SafeTextMixin):

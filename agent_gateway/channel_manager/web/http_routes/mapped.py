@@ -772,6 +772,19 @@ _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True,
     ),
     WebHttpMappedRoute(
+        "GET", "/sessions/{session_id}/prompt-suggestions", "prompt_suggestion.get",
+        "sessions", "读当前会话输入框推荐词",
+        path_to_param={"session_id": "session_id"},
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/prompt-suggestions/events", "prompt_suggestion.event",
+        "sessions", "上报推荐词展示/采纳/忽略",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
         "POST", "/sessions/actions/archive", "session.archive",
         "sessions", "归档会话（body.session_ids）",
         accept_body=True,
