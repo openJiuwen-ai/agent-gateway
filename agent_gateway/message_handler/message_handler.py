@@ -1771,10 +1771,15 @@ class MessageHandler(ABC):
         """Confirm the Team pause before touching its stream consumers or UI state."""
         resp = await self._send_interrupt_to_agent(env)
         payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
+        params = env.params if isinstance(env.params, dict) else {}
         is_pause_result = (
             resp is not None and resp.ok is True
-            and payload.get("event_type") == "chat.interrupt_result"
-            and payload.get("intent") == "pause"
+            and payload.get("event_type", "chat.interrupt_result") == "chat.interrupt_result"
+            and payload.get("intent", "pause") == "pause"
+            and payload.get("queued") is not True
+            and "stop_confirmed" not in payload
+            and not payload.get("target_request_id")
+            and not params.get("target_request_id")
         )
         success = (
             is_pause_result and payload.get("success") is True
@@ -1960,14 +1965,12 @@ class MessageHandler(ABC):
         if agent_notify == "fire_and_forget":
             # Still forward cancelled_tools once AgentServer responds — otherwise
             # the UI keeps spinning until refresh (history was written, live push not).
-            task = self._start_interrupt_task(
+            self._start_interrupt_task(
                 env_interrupt,
                 channel_id=msg.channel_id,
                 session_id=sid_for_agent,
                 metadata=cancel_metadata or None,
             )
-            self._fire_and_forget_tasks.add(task)
-            task.add_done_callback(self._fire_and_forget_tasks.discard)
             logger.info(
                 "[MessageHandler] 已 fire-and-forget 发送 AgentServer 中断: session_id=%s",
                 sid_for_agent,
@@ -6905,7 +6908,7 @@ class MessageHandler(ABC):
         self, env: "E2AEnvelope", *, channel_id: str | None = None,
         session_id: str | None = None, metadata: dict | None = None,
     ) -> asyncio.Task:
-        """Keep a derived request associated until its background task exits."""
+        """Keep a derived request tracked until its background task exits."""
         operation = current_request_trace()
         if operation is not None and not operation.finished and operation.channel == (env.channel or ""):
             setattr(env, "_gateway_trace_operation", operation)
@@ -6924,6 +6927,8 @@ class MessageHandler(ABC):
             task.add_done_callback(lambda done: operation.release_delivery(
                 reason="task_cancelled" if done.cancelled() else "",
             ))
+        self._fire_and_forget_tasks.add(task)
+        task.add_done_callback(self._fire_and_forget_tasks.discard)
         return task
 
     def _start_pause_task(

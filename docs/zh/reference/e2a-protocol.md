@@ -462,8 +462,11 @@ Gateway 消费仅用于结束传输的 `is_complete: true` 标记，不将其发
 Web `chat.interrupt` 的 `accepted=true` 只表示请求已受理。普通团队会话的暂停结果由
 Gateway 在收到 AgentServer 回包后通过 `chat.interrupt_result` 通知。Gateway 仅在外层
 `ok=true`、暂停结果 `success=true`，且 `work_stopped` 存在时为 `true` 的情况下，清理发起
-暂停时记录的目标流。旧版回包缺少 `work_stopped` 时仍可用明确的 `success=true` 确认暂停。
-拒绝、超时和无法确认的回包不触发撤流。后发任务仍在运行时，旧暂停结果不将会话标为空闲。
+暂停时记录的目标流。旧版回包可省略 `event_type`、`intent` 和 `work_stopped`；若提供
+`event_type` 或 `intent`，其值必须分别为 `chat.interrupt_result` 或 `pause`。
+带 `target_request_id` 的定向请求、定向停止结果（带有 `target_request_id` 或 `stop_confirmed`）
+及仅撤销排队请求的回包（`queued=true`）不确认团队暂停。拒绝、超时和无法确认的回包不触发撤流。后发任务仍在运行时，
+旧暂停结果不将会话标为空闲。
 
 ## 13. 安全建议
 

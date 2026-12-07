@@ -542,9 +542,12 @@ The Web `chat.interrupt` response `accepted=true` only acknowledges receipt. For
 session, the Gateway sends `chat.interrupt_result` after the AgentServer replies. The Gateway closes
 only the target streams recorded when sending the pause, and only if `ok` and the pause result's
 `success` are both `true`, with `work_stopped` also `true` when present. A legacy reply without
-`work_stopped` can still confirm a pause with an explicit `success=true`. Rejected, timed-out, or
-unconfirmed pauses do not close streams. A late pause result does not mark the session idle while
-newer work is running.
+`event_type`, `intent`, or `work_stopped` can still confirm a pause; if `event_type` or `intent` is
+present, it must be `chat.interrupt_result` or `pause`, respectively. A targeted request or stop
+result (marked by `target_request_id` or `stop_confirmed`) or a reply that only confirms cancellation
+of queued work (`queued=true`) does not confirm a Team pause. Rejected, timed-out, or unconfirmed
+pauses do not close streams. A late pause result does not mark the session idle while newer work is
+running.
 
 ## 13. Security notes
 
