@@ -196,6 +196,8 @@ def attach_ag_ui_routes(
                                     thread["pending"] = []
                                     db.save(principal, run.thread_id, thread)
                                     continue
+                            if payload.get("event_type") == "keepalive":
+                                continue
                             if not payload or set(payload) <= {"is_complete"}:
                                 continue
                             if not accepted:

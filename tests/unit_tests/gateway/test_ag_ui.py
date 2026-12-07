@@ -689,3 +689,22 @@ async def test_output_without_acceptance_fact_fails_closed(tmp_path, payload):
     assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
     assert not any(event["type"] == "RUN_FINISHED" for event in events)
     assert host.cancelled[0][2] == host.inputs[0][2]
+
+
+async def test_keepalive_before_acceptance_is_ignored(tmp_path):
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        host.inputs.append((principal, sid, request_id, params))
+        yield {"event_type": "keepalive"}
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"event_type": "chat.final", "content": "hello world"}
+        yield {"event_type": "execution.status", "request_id": request_id,
+               "state": "completed", "pending_client_tools": []}
+
+    host.stream = stream
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert not host.cancelled

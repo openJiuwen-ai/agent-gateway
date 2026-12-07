@@ -17,6 +17,7 @@ files: [agent_gateway/channel_manager/protocol/ag_ui/http.py, agent_gateway/chan
 - 开启校验时，通过来源校验的运行响应和成功预检返回 `Vary: Origin`，并在请求带 Origin 时以该值返回 `Access-Control-Allow-Origin`。
 - 预检接受 `POST`，允许 `Content-Type`、`Authorization` 和 `Accept` 请求头。其他预检方法或请求头返回 HTTP 403 和 `CORS_NOT_ALLOWED`。
 - `POST` 复用 WebChannel 握手认证。认证未配置时使用匿名身份。认证失败时返回 HTTP 401，且不创建宿主会话。
+- Gateway 忽略宿主 `event_type=keepalive` 控制帧。业务事件须在同一执行的 `execution.status` 确认为 `accepted` 后到达，否则流以 `RUN_ERROR` 和 `HOST_PROTOCOL_ERROR` 结束。
 
 ## 生产部署
 
