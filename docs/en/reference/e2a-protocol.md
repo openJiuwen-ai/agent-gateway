@@ -56,6 +56,17 @@ recovery. `connection.status` retains `agent_ready` and adds
 neither queues nor replays chat requests during recovery. A disconnect without
 a terminal signal follows the existing connection logic without restarting the process.
 
+End-to-end recovery also requires Swarm integration. The launcher must inject
+the recovery callback, and AgentServer Front must publish
+`payload.agentserver_instance_id` in `connection.ack` and
+`payload.instance_state=terminal_failed` in `runtime.state`. At the same address,
+the replacement must report a new instance ID and execution readiness using
+`payload.readiness` in the ACK or `payload.runtime_state` in a state event. A
+connected WebSocket alone does not establish execution readiness. This change
+implements only the Gateway consumer; it does not include the Swarm producer
+or end-to-end validation. After a recovery failure, Gateway reconnects with
+backoff without calling process recovery again.
+
 ---
 
 ## 1.1 TUI session interface contract

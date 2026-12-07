@@ -6,7 +6,9 @@ from contextlib import aclosing
 from unittest.mock import AsyncMock
 
 import pytest
-from websockets.exceptions import ConnectionClosedError, InvalidHandshake
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidStatus
+from websockets.http11 import Response
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.constants import E2A_WIRE_SERVER_PUSH_KEY
@@ -158,6 +160,53 @@ async def test_worker_failure_does_not_restart_and_adapter_failure_is_visible(so
                 await asyncio.sleep(0.01)
         assert client.lifecycle_status()["recovery_state"] == "ready"
         restart.assert_awaited_once_with(None)
+    finally:
+        await client.disconnect()
+
+
+class LegacyHandshakeStatus(InvalidHandshake):
+    status_code = 401
+
+
+@pytest.mark.parametrize("error", ["legacy-401", "modern-401", "unexpected"])
+async def test_recovery_keeps_reconnecting_after_handshake_rejection(sockets, monkeypatch, error):
+    from websockets.legacy import client as ws_client
+
+    original_connect = ws_client.connect
+    failures = iter({
+        "legacy-401": [LegacyHandshakeStatus("Unauthorized")] * 2,
+        "modern-401": [InvalidStatus(Response(401, "Unauthorized", Headers()))] * 2,
+        "unexpected": [RuntimeError("Connection setup unavailable")] * 2,
+    }[error])
+
+    async def restart(_instance_id):
+        sockets[0].frames.put_nowait(ConnectionClosedError(None, None))
+
+    async def connect(uri, **kwargs):
+        if sockets:
+            failure = next(failures, None)
+            if failure is not None:
+                raise failure
+        return await original_connect(uri, **kwargs)
+
+    monkeypatch.setattr("websockets.legacy.client.connect", connect)
+    restart_adapter = AsyncMock(side_effect=restart)
+    client = build_static_client(URL, restart_agentserver=restart_adapter)
+    try:
+        await client.connect(URL)
+        sockets[0].frames.put_nowait(json.dumps({
+            "event": "runtime.state", "payload": {"instance_state": "terminal_failed"},
+        }))
+        async with asyncio.timeout(2):
+            while client.lifecycle_status()["recovery_state"] != "recovery_failed":
+                await asyncio.sleep(0.01)
+        assert not client.agent_ready
+        async with asyncio.timeout(5):
+            while not client.agent_ready:
+                await asyncio.sleep(0.01)
+        restart_adapter.assert_awaited_once_with(None)
+        assert client.lifecycle_status()["recovery_state"] == "ready"
+        assert len(sockets) == 2
     finally:
         await client.disconnect()
 

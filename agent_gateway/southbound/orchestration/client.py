@@ -163,7 +163,7 @@ def assemble_client(
         if not enterprise:
             return build_static_client(
                 uri, shared_directory_layout=True, ssl_context=ssl_context,
-                **({"restart_agentserver": restart_agentserver} if restart_agentserver is not None else {}),
+                restart_agentserver=restart_agentserver,
             )
         client = WebSocketAgentServerClient(
             ping_interval=20.0, ping_timeout=600.0, ssl_context=ssl_context,

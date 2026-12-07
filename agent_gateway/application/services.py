@@ -258,7 +258,7 @@ async def assemble_services(
     client = assemble_client(
         agent_server_ext, mode=agent_client_mode, enterprise=is_enterprise(), uri=agent_server_url,
         ssl_context=agent_server_ssl_context,
-        **({"restart_agentserver": restart_agentserver} if restart_agentserver is not None else {}),
+        restart_agentserver=restart_agentserver,
     )
     if agent_server_ext is not None:
         logger.info("[App] using extension AgentServerClient: %s", agent_server_ext.metadata.name)

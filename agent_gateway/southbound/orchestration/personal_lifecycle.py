@@ -6,13 +6,21 @@ import asyncio
 import logging
 from typing import Any
 
-from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatusCode
+from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
 from agent_gateway.southbound.contracts import ConnectionTarget
 from agent_gateway.southbound.control.local import PersonalRecoveryControl
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 
 logger = logging.getLogger(__name__)
+
+
+def _handshake_status(exc: InvalidHandshake) -> int | None:
+    """Read the HTTP status from either WebSocket client implementation."""
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status if isinstance(status, int) else None
 
 
 class PersonalLifecycle:
@@ -92,9 +100,9 @@ class PersonalLifecycle:
                 return
             except TimeoutError:
                 delay = min(delay * 2, 30.0)
-            except Exception:
-                logger.warning("Personal AgentServer reconnect stopped", exc_info=True)
-                return
+            except Exception as exc:
+                logger.warning("Personal AgentServer reconnect failed; retrying with backoff: %s", type(exc).__name__)
+                delay = min(delay * 2, 30.0)
 
     async def _reconnect(self, instance: str | None) -> None:
         # Keep the current socket if it already belongs to a ready replacement.
@@ -110,11 +118,12 @@ class PersonalLifecycle:
             await self._transport.disconnect(self._target)
             try:
                 await self._transport.connect(self._target)
-            except InvalidStatusCode as exc:
-                if exc.status_code < 500:
-                    raise
+            except InvalidHandshake as exc:
+                status = _handshake_status(exc)
+                if status is not None and status < 500:
+                    raise  # Leave the fast retry loop; recovery will back off.
                 await asyncio.sleep(self._retry_interval)
-            except (OSError, ConnectionClosed, InvalidHandshake):
+            except (OSError, ConnectionClosed):
                 await asyncio.sleep(self._retry_interval)
 
     async def close(self) -> None:

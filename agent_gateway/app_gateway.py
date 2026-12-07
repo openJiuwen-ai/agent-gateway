@@ -252,7 +252,7 @@ async def _run(
         agent_server_url=agent_server_url, web_host=web_host, web_port=web_port,
         web_path=web_path, shutdown_event=shutdown_event, web_ws_deflate=web_ws_deflate,
         required_client_type=required_client_type,
-        **({"restart_agentserver": restart_agentserver} if restart_agentserver is not None else {}),
+        restart_agentserver=restart_agentserver,
         config_saved_factory=_build_config_saved_callback,
         restart_gateway=_exec_gateway_restart,
         process_start_t0=_PROCESS_START_T0,

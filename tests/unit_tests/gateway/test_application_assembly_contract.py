@@ -448,8 +448,9 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     class StaticClient:
         requires_initial_connection = True
 
-        def __init__(self, uri, *, shared_directory_layout=False, ssl_context=None):
+        def __init__(self, uri, *, shared_directory_layout=False, ssl_context=None, restart_agentserver=None):
             assert uri == 'ws://example/ws'
+            assert restart_agentserver is None
             assert ssl_context is None
             events.append('client.created')
             self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
