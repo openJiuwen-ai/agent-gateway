@@ -10,11 +10,8 @@ from __future__ import annotations
 
 from typing import Optional
 
-from openjiuwen_runtime.foundation.db.utils import is_mysql, is_postgresql, is_sqlite
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
-
-from agent_gateway.enterprise.config.manager_config.infrastructure.config import load_env
 
 
 class UserPlaneSettings(BaseSettings):
@@ -64,6 +61,9 @@ class UserPlaneSettings(BaseSettings):
                 "GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT (must not exceed GATEWAY_IDENTITY_CENTER_TIMEOUT)"
             )
         db_type = str(self.manager_db_type or "").strip().lower()
+        # 使用时才导入，理由同 get_user_plane_settings()：启动时会导入本包做这项校验。
+        from openjiuwen_runtime.foundation.db.utils import is_mysql, is_postgresql, is_sqlite
+
         # 数据库类型是否受支持，与创建连接句柄时使用同一组判定，别名在这里同样有效。
         if not db_type:
             missing.append("GATEWAY_MANAGER_DB_TYPE")
@@ -87,5 +87,9 @@ class UserPlaneSettings(BaseSettings):
 
 def get_user_plane_settings() -> UserPlaneSettings:
     """每次重新读取环境变量，部署工具后续注入的配置能够生效。"""
+    # 启动时会导入本模块做配置校验，而加载 .env 的那个模块依赖 openjiuwen_runtime，
+    # 所以在使用时才导入；没有启用用户面认证的部署可以不安装这个包。
+    from agent_gateway.enterprise.config.manager_config.infrastructure.config import load_env
+
     load_env()
     return UserPlaneSettings()

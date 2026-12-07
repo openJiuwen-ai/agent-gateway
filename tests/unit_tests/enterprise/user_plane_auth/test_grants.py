@@ -5,6 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -59,6 +63,32 @@ def _source(handler, instance_id="cluster-a"):
 
     settings = UserPlaneSettings(manager_db_query_timeout_s=5)
     return ManagerDbGrantSource(settings, handler=handler, instance_id=read_instance)
+
+
+class TestImports:
+
+    def test_the_package_imports_without_the_runtime_foundation(self):
+        """启动时会导入本包做配置校验；没有启用用户面认证的部署可以不安装 openjiuwen_runtime"""
+        probe = textwrap.dedent(
+            """
+            import sys
+            sys.modules["openjiuwen_runtime"] = None
+            import agent_gateway.enterprise.user_plane_auth
+            from agent_gateway.enterprise.user_plane_auth import grants, settings
+            assert callable(settings.get_user_plane_settings)
+            assert callable(grants.create_manager_handler)
+            print("imported")
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            cwd=Path(__file__).resolve().parents[4],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip().endswith("imported")
 
 
 class TestQuery:

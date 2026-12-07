@@ -17,17 +17,15 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from openjiuwen_runtime.foundation.db.handler import DBHandler
-from openjiuwen_runtime.foundation.db.mysql_handler import MySQLHandler
-from openjiuwen_runtime.foundation.db.postgresql_handler import PostgreSQLHandler
-from openjiuwen_runtime.foundation.db.sqlite_handler import SQLiteHandler
-from openjiuwen_runtime.foundation.db.utils import is_mysql, is_postgresql, is_sqlite
 from sqlalchemy import Column, MetaData, Table, and_, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from agent_gateway.enterprise.user_plane_auth.settings import UserPlaneSettings
+
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.db.handler import DBHandler
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +71,13 @@ class InstanceGrantSource(Protocol):
 
 def create_manager_handler(settings: UserPlaneSettings) -> DBHandler:
     """按配置创建连接 Manager 库的句柄；配置不受支持时抛出 ``GrantsUnavailable``。"""
+    # 启动时会导入本包做配置校验，所以句柄的类型在使用时才导入：
+    # 没有启用用户面认证的部署可以不安装 openjiuwen_runtime。
+    from openjiuwen_runtime.foundation.db.mysql_handler import MySQLHandler
+    from openjiuwen_runtime.foundation.db.postgresql_handler import PostgreSQLHandler
+    from openjiuwen_runtime.foundation.db.sqlite_handler import SQLiteHandler
+    from openjiuwen_runtime.foundation.db.utils import is_mysql, is_postgresql, is_sqlite
+
     kind = str(settings.manager_db_type or "").strip().lower()
     if is_sqlite(kind):
         return SQLiteHandler(str(settings.manager_db_sqlite_path))
