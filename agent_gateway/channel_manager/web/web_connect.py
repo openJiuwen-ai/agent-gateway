@@ -103,27 +103,12 @@ def _resolve_ws_auth_session(
     握手之后，所以「WS 已连上再去登录」时这里拿到的是登录前那份（空串或已被顶掉的
     旧会话 id），凭据会挂不上。前端因此在登录态变化后主动重连一次
     """
-    headers = getattr(ws, "request_headers", None)
+    headers = _trusted.ws_header_source(ws)
     if headers is None:
         return ""
-    try:
-        header_value = headers.get("x-auth-session") or headers.get("X-Auth-Session")
-        if header_value and str(header_value).strip():
-            return str(header_value).strip()
-        raw_cookie = headers.get("cookie") or headers.get("Cookie") or ""
-    except Exception:  # noqa: BLE001 — 握手头拿不到不该让连接建不起来
-        logger.debug("[WebChannel] 读取登录会话失败", exc_info=True)
-        return ""
-    for part in str(raw_cookie).split(";"):
-        name, _, value = part.strip().partition("=")
-        if name == "jiuwenswarm_auth" and value.strip():
-            return value.strip()
-    values = query.get("auth_session") if query else None
-    if values:
-        value = str(values[0] or "").strip()
-        if value:
-            return value
-    return ""
+    from agent_gateway.common.request_identity import resolve_auth_session
+
+    return resolve_auth_session(headers, query)
 
 
 def _ws_header(ws: Any, name: str) -> str:
@@ -3115,8 +3100,7 @@ class WebChannel(BaseWsChannel):
         # chat.send / history.get still become stream in _normalize_gateway_message
         # even when the client omits this field.
         from agent_gateway.common.request_identity import (
-            apply_agent_identity_metadata,
-            apply_routing_metadata,
+            build_message_metadata,
             normalize_routing_identity,
         )
 
@@ -3125,21 +3109,21 @@ class WebChannel(BaseWsChannel):
             _routing = normalize_routing_identity(
                 {"user_id": req_user_id} if req_user_id else None,
             )
-        _meta = apply_agent_identity_metadata(
-            apply_routing_metadata(
-                {
-                    "query": query,
-                    "method": method,
-                    "user_id": req_user_id,
-                    # V2: 注入 ws_id 供 MessageHandler 构造 WebDeliveryTarget(ws_id=真值)。
-                    "ws_id": getattr(ws, "_jiuwen_ws_id", ""),
-                    # 登录会话id（握手时认的)。Gateway据此
-                    # 给登录模型挂上**这个用户**的凭据，见 common/auth/passthrough.py。
-                    "auth_session": getattr(ws, "_jiuwen_auth_session", "") or "",
-                },
-                _routing,
-            ),
-            getattr(ws, "_web_agent_identity", None),
+        # 身份投影统一走 build_message_metadata；这里只提供入口事实与专属键。
+        # 登录会话 id 在握手时认出，只用于凭据检索（见 application/inbound.py）。
+        _meta = build_message_metadata(
+            user_id=req_user_id,
+            routing=_routing,
+            agent_identity=getattr(ws, "_web_agent_identity", None),
+            auth_session=getattr(ws, "_jiuwen_auth_session", "") or "",
+            # WS 历史基线固定带顶层 user_id（无主体时为 None），保持 E2A 契约不变。
+            include_user_id=True,
+            extra={
+                "query": query,
+                "method": method,
+                # V2: 注入 ws_id 供 MessageHandler 构造 WebDeliveryTarget(ws_id=真值)。
+                "ws_id": getattr(ws, "_jiuwen_ws_id", ""),
+            },
         )
         user_message = Message(
             id=req_id,

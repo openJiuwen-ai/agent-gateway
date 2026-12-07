@@ -46,7 +46,7 @@ from agent_gateway.routing.agent_request_timeout import (
     coerce_client_timeout_ms,
     resolve_agent_request_timeout_seconds,
 )
-from agent_gateway.common.request_identity import apply_routing_metadata, normalize_routing_identity
+from agent_gateway.common.request_identity import normalize_routing_identity
 from agent_gateway.routing.session_sharing import RoutingTarget
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 
@@ -1660,25 +1660,35 @@ class ProtocolRuntime(BaseWebChannel):
                         route.channel_id, session_id, exc_info=True,
                     )
 
-            # 从 params 中提取 cwd/project_dir，注入到 metadata 中
-            # cwd 供 message_handler 解析 @file 引用；project_dir 供 session.list 按项目过滤
-            metadata = apply_routing_metadata({"method": method}, getattr(ws, "_web_routing", None))
+            # 从 params 中提取 cwd/project_dir 等入口专属键；身份投影统一走
+            # build_message_metadata，TUI 的身份事实来自握手缓存 + 头（不接门禁）。
+            from agent_gateway.common.request_identity import build_message_metadata
+
+            extra: dict[str, Any] = {"method": method}
             if _ws_id_for_metadata:
-                metadata["ws_id"] = _ws_id_for_metadata
+                extra["ws_id"] = _ws_id_for_metadata
             cwd = params.get("cwd")
             if cwd and isinstance(cwd, str) and cwd.strip():
-                metadata["cwd"] = cwd.strip()
+                extra["cwd"] = cwd.strip()
             project_dir = params.get("project_dir")
             if project_dir and isinstance(project_dir, str) and project_dir.strip():
-                metadata["project_dir"] = project_dir.strip()
+                extra["project_dir"] = project_dir.strip()
                 # 记录会话首条消息时所在的 git 分支，供 /resume 按分支过滤（Ctrl+B）。
                 # 非 git/detached/失败时为哨兵 "HEAD"。
                 from agent_gateway.common.paths import resolve_git_branch
 
-                metadata["git_branch"] = resolve_git_branch(project_dir.strip())
+                extra["git_branch"] = resolve_git_branch(project_dir.strip())
             client_timeout_ms = coerce_client_timeout_ms(data.get("timeout_ms"))
             if route.channel_id == "tui" and client_timeout_ms is not None:
-                metadata["client_timeout_ms"] = client_timeout_ms
+                extra["client_timeout_ms"] = client_timeout_ms
+
+            metadata = build_message_metadata(
+                # 只有 TUI 把连接身份投影进 metadata；ACP 没有主体身份，
+                # 不得因 Message.user_id 存在就新增 metadata.user_id。
+                user_id=req_user_id if route.channel_id == "tui" else None,
+                routing=getattr(ws, "_web_routing", None),
+                extra=extra,
+            )
 
             is_stream = bool(data.get("is_stream", False))
 

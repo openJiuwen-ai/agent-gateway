@@ -375,24 +375,21 @@ async def dispatch_http_request(
     mode = str(params.get("mode") or "agent")
     agent_id = str(params.get("agent_id") or "default")
 
-    from agent_gateway.common.request_identity import (
-        apply_agent_identity_metadata,
-        apply_routing_metadata,
-    )
+    from agent_gateway.common.request_identity import build_message_metadata
 
     setattr(outbound, "_web_routing", _routing)
     _agent_identity = dict(identity.extensions["agent_identity"])
-    _meta = apply_agent_identity_metadata(
-        apply_routing_metadata(
-            {
-                "query": query,
-                "method": method,
-                "ws_id": getattr(outbound, "_jiuwen_ws_id", ""),
-                "transport": "web-http",
-            },
-            _routing,
-        ),
-        _agent_identity,
+    # 四个交互式入口共用同一身份投影出口；这里只提供入口专属键。
+    _meta = build_message_metadata(
+        user_id=user_id,
+        routing=_routing,
+        agent_identity=_agent_identity,
+        extra={
+            "query": query,
+            "method": method,
+            "ws_id": getattr(outbound, "_jiuwen_ws_id", ""),
+            "transport": "web-http",
+        },
     )
 
     from agent_gateway.channel_manager.web.web_connect import WebChannel

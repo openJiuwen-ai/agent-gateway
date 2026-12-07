@@ -48,8 +48,9 @@ parse_dotenv_early("agent-gateway-acp")
 
 # --- Now safe to import jiuwenswarm modules ---
 from agent_gateway.channel_manager.base import BaseChannel, RobotMessageRouter
-from agent_gateway.common.version import get_runtime_version
+from agent_gateway.common.request_identity import build_message_metadata
 from agent_gateway.common.request_method import parse_request_method, request_method_name
+from agent_gateway.common.version import get_runtime_version
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -334,7 +335,11 @@ class AcpGatewayBridge:
                         ok=True,
                         req_method=ReqMethod.CHAT_SEND,
                         mode=Mode.AGENT,
-                        metadata={"acp": {"jsonrpc_id": rpc_id, "method": method}},
+                        # 进程内 AcpGatewayBridge 与其它交互入口共用投影出口；
+                        # ACP 无主体身份时不得补空 user_id / routing / agent_identity。
+                        metadata=build_message_metadata(
+                            extra={"acp": {"jsonrpc_id": rpc_id, "method": method}}
+                        ),
                     )
                 )
                 return True
