@@ -1689,7 +1689,7 @@ class ManagedRouter(SouthboundAgentClient):
             context=dict(user_id=user_id, session_id=session_id, sandbox_id=instance_id,
                          agent_type=agent_type, instance=instance_id, trace_id=extract_trace_id(headers)),
             strict_headers=self._strict_ws_headers,
-            jitter=not self._strict_ws_headers,
+            jitter=True,
         )
 
     async def _wait_environment_running(

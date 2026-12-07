@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 
 import httpx
 
+from agent_gateway.common.retry import jittered_delay
 from agent_gateway.extensions.adx.config import AdxRouterConfig, validate_local_rootfs
 from agent_gateway.extensions.agentos.agentos_router.backend import (
     SandboxInfo, AgentApiError, AgentTimeoutError,
@@ -202,6 +203,12 @@ class AdxControlClient:
         generation = result.get('stdout')
         return generation.strip() or None if isinstance(generation, str) else None
 
+    async def _wait_before_next_status_poll(self, expires: float) -> None:
+        """Spread status polls without sleeping beyond the shared deadline."""
+        remaining = max(0.0, expires - asyncio.get_running_loop().time())
+        interval = self.config.router.probes.wait_running_interval_seconds
+        await asyncio.sleep(min(jittered_delay(interval), remaining))
+
     async def wait_until_running(self, instance_id: str, *, trace_id: str | None = None,
                                  expected_generation: str | None = None, deadline: float | None = None,
                                  confirmed_runtime_id: str | None = None) -> dict:
@@ -218,7 +225,7 @@ class AdxControlClient:
                     except AdxEnvironmentNotFoundError:
                         if expected_generation is None:
                             raise
-                        await asyncio.sleep(self.config.router.probes.wait_running_interval_seconds)
+                        await self._wait_before_next_status_poll(expires)
                         continue
                     observed = True
                     terminal = value.get('status') in ('deleted', 'deleting') or (
@@ -236,7 +243,7 @@ class AdxControlClient:
                             # This name alone cannot authorize deletion of another incarnation.
                             raise AdxCreateUncertain('Terminal ADX Environment ownership is unknown', outcome='unknown')
                         if actual is None:
-                            await asyncio.sleep(self.config.router.probes.wait_running_interval_seconds)
+                            await self._wait_before_next_status_poll(expires)
                             continue
                     if value.get('status') in ('running', 'paused', 'pausing', 'resuming'):
                         return value
@@ -244,7 +251,7 @@ class AdxControlClient:
                         if expected_generation is not None:
                             raise AgentFailedError('ADX replacement Environment is not available')
                         raise AdxControlError('ADX Environment is not available')
-                    await asyncio.sleep(self.config.router.probes.wait_running_interval_seconds)
+                    await self._wait_before_next_status_poll(expires)
         except TimeoutError as exc:
             if expected_generation is not None and not observed:
                 raise AgentNotVisibleError('ADX replacement Environment is not visible yet') from exc

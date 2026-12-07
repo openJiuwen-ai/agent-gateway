@@ -419,6 +419,48 @@ async def test_wait_running_honors_probe_deadline_beyond_connect_timeout(monkeyp
         await client.close()
 
 
+@pytest.mark.asyncio
+async def test_wait_running_poll_uses_shared_jitter(monkeypatch, tmp_path):
+    cfg = config(monkeypatch, tmp_path)
+    client = AdxControlClient(cfg)
+    client.get_agent_info = AsyncMock(side_effect=[{'status': 'creating'}, {'status': 'running'}])
+    sleep = AsyncMock()
+    monkeypatch.setattr(
+        'agent_gateway.extensions.adx.control_client.jittered_delay',
+        lambda base: base * 1.5,
+    )
+    monkeypatch.setattr('agent_gateway.extensions.adx.control_client.asyncio.sleep', sleep)
+    try:
+        deadline = asyncio.get_running_loop().time() + 10
+        assert await client.wait_until_running('test-alice', deadline=deadline) == {'status': 'running'}
+        interval = cfg.router.probes.wait_running_interval_seconds
+        sleep.assert_awaited_once_with(interval * 1.5)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_running_poll_never_sleeps_past_deadline(monkeypatch, tmp_path):
+    cfg = config(monkeypatch, tmp_path)
+    client = AdxControlClient(cfg)
+    client.get_agent_info = AsyncMock(side_effect=[{'status': 'creating'}, {'status': 'running'}])
+    sleep = AsyncMock()
+    monkeypatch.setattr(
+        'agent_gateway.extensions.adx.control_client.jittered_delay',
+        lambda _base: 100.0,
+    )
+    monkeypatch.setattr('agent_gateway.extensions.adx.control_client.asyncio.sleep', sleep)
+    try:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        deadline = started + 0.05
+        assert await client.wait_until_running('test-alice', deadline=deadline) == {'status': 'running'}
+        delay = sleep.await_args.args[0]
+        assert 0 <= delay <= deadline - started
+    finally:
+        await client.close()
+
+
 def test_built_in_prepared_local_rootfs_and_image_environment(monkeypatch, tmp_path):
     from dataclasses import replace
 

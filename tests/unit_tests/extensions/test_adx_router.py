@@ -135,6 +135,22 @@ def _router(config, *, auth_client=None):
     return router, clients
 
 
+async def test_adx_ws_retry_keeps_jitter_with_strict_headers(monkeypatch):
+    router, _ = _router(_config(monkeypatch))
+    connect = AsyncMock(return_value=object())
+    monkeypatch.setattr(router._router._ws_pool, 'connect_until_ready', connect)
+    try:
+        result = await router._router._connect_ws_until_ready(
+            instance_id='test-alice+jiuwenswarm', agent_port=18092,
+            user_id='alice', session_id='session', agent_type='jiuwenswarm',
+        )
+        assert result is connect.return_value
+        assert connect.await_args.kwargs['strict_headers'] is True
+        assert connect.await_args.kwargs['jitter'] is True
+    finally:
+        await router.shutdown()
+
+
 @pytest.mark.parametrize('failure', ['migration', 'uninitialized'])
 async def test_workspace_failure_blocks_only_its_user_and_is_retryable(monkeypatch, failure):
     from agent_gateway.extensions.adx.workspace import MIGRATION_ERROR_FILE
