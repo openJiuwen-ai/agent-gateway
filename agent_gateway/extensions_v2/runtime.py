@@ -174,6 +174,7 @@ class GatewayRuntime:
         self._closed = False
         self._management: Any = None
         self._package_retry_task: asyncio.Task[None] | None = None
+        self._release_pending = False
         self._member_sync_tasks: set[asyncio.Task[list[Any]]] = set()
         self._package_sync_lock = asyncio.Lock()
         self._started = False
@@ -370,7 +371,17 @@ class GatewayRuntime:
         from agent_gateway.extensions_v2.management import containers
         from agent_gateway.extensions_v2.management.install_state import ExtensionInstallState
 
+        self._release_pending = False
         store = ExtensionInstallState.for_install_dir(self.config.install_dir)
+        if self.packages.startup_pending:
+            if self.packages.local_startup_pending:
+                logger.debug("[GatewayExtensions] deferring member sync until local startup completes")
+                return []
+            logger.debug("[GatewayExtensions] deferring loads while the peer resolves startup conflicts")
+            self._release_pending = await containers.sync_removals(self.packages, store)
+            if schedule and (self._release_pending or _has_pending_gateway_work(store)):
+                self._schedule_package_retry()
+            return []
 
         async def trigger(operation: str, package_id: str, version: str, container_id: str, container_version: str):
             return await self.bus.trigger(
@@ -421,7 +432,7 @@ class GatewayRuntime:
                     from agent_gateway.extensions_v2.management.install_state import ExtensionInstallState
 
                     store = ExtensionInstallState.for_install_dir(self.config.install_dir)
-                    if not _has_pending_gateway_work(store):
+                    if not self._release_pending and not _has_pending_gateway_work(store):
                         return
             except asyncio.CancelledError:
                 raise

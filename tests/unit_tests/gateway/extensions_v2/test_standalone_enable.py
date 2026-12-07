@@ -123,6 +123,28 @@ async def test_pending_enable_waits_for_same_standalone_instance(enable, final):
 
 
 @pytest.mark.asyncio
+async def test_pending_conflict_bypasses_both_member_sync_and_ack_wait(enable):
+    store, runtime, _ = enable
+    runtime.config = replace(runtime.config, dependency_timeout=300.0)
+    runtime.sync_container_members.side_effect = AssertionError("No load was admitted")
+    callback = handlers._standalone_enable_reply({"package_id": PACKAGE, "enable": True})
+    payload = {"pending_conflict": True, "reports": []}
+    assert await asyncio.wait_for(callback(payload), timeout=1.0) == payload
+    await handlers._sync_after_management(True, payload)
+    runtime.sync_container_members.assert_not_awaited()
+    assert store.get(PACKAGE, VERSION).status == "disabled"
+
+
+@pytest.mark.asyncio
+async def test_web_enable_ack_does_not_use_the_full_startup_wait(enable, monkeypatch):
+    _, runtime, request = enable
+    runtime.config = replace(runtime.config, dependency_timeout=300.0)
+    monkeypatch.setattr(handlers, "_ENABLE_ACK_TIMEOUT", 0.02)
+    report = await asyncio.wait_for(request(), timeout=1.0)
+    assert report["error"]["code"] == "EXTENSION_ENABLE_TIMEOUT"
+
+
+@pytest.mark.asyncio
 async def test_enable_timeout_leaves_retryable_record(enable):
     store, runtime, request = enable
     runtime.config = replace(runtime.config, dependency_timeout=0.015)
