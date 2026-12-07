@@ -311,6 +311,59 @@ async def test_gateway_disabled_package_keeps_the_copy_without_publishing(tmp_pa
     assert runtime.user_handler_count == 0
 
 
+async def test_pending_enable_is_detected_and_can_be_uninstalled(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        archive = _package_zip(tmp_path, enable=False,
+                               requires={"packages": [{"id": "missing", "version": ">=1.0.0"}]})
+        assert (await manager.install([archive]))[0].status == "SUCCESS"
+        manager._diagnostics.set_pending_enable("gateway", "demo.gateway", "0.1.0")
+        issues = await manager.conflict_snapshot()
+        assert len(issues) == 1 and issues[0]["options"] == ["demo.gateway"]
+        await manager.resolve_conflict(issues[0]["id"], "demo.gateway", action="uninstall")
+        assert not (manager.install_dir / "demo.gateway" / "0.1.0").exists()
+        assert manager._diagnostics.pending_enables() == {}
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_stale_pending_enable_cannot_block_queries_or_replace_running_version(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        assert (await manager.install([_package_zip(tmp_path)]))[0].status == "SUCCESS"
+        manager._diagnostics.set_pending_enable("gateway", "demo.gateway", "0.2.0")
+        assert await manager.conflict_snapshot() == []
+        assert manager._diagnostics.pending_enables() == {}
+        assert runtime.active_record("demo.gateway").version == "0.1.0"
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_uninstall_conflicting_gateway_upgrade_keeps_running_old_version(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        old = _package_zip(tmp_path / "old", version="0.1.0")
+        new = _package_zip(tmp_path / "new", version="0.2.0", enable=False,
+                           requires={"packages": [{"id": "missing", "version": ">=1.0.0"}]})
+        assert (await manager.install([old]))[0].status == "SUCCESS"
+        assert (await manager.install([new]))[0].status == "SUCCESS"
+        manager._diagnostics.set_pending_enable("gateway", "demo.gateway", "0.2.0")
+        issue = (await manager.conflict_snapshot())[0]
+        await manager.resolve_conflict(issue["id"], "demo.gateway", action="uninstall")
+        assert (await manager._report.read_packages())["demo.gateway"].active_version == "0.1.0"
+        assert not (manager.install_dir / "demo.gateway" / "0.2.0").exists()
+        assert runtime.active_record("demo.gateway").version == "0.1.0"
+        assert (manager.install_dir / "demo.gateway" / "0.1.0").is_dir()
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
 async def test_enable_version_republishes_a_disabled_copy_and_persists_enablement(tmp_path):
     runtime = await _runtime(tmp_path)
     manager = runtime.packages
@@ -521,6 +574,385 @@ async def _reported_manager(tmp_path: Path, runtime: GatewayRuntime | None = Non
     )
     await manager.init()
     return manager
+
+
+async def test_reported_conflict_stages_then_installs_disabled_candidate(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        source = _package_zip(
+            tmp_path, requires={"packages": [{"id": "missing", "version": ">=1.0.0"}]},
+        )
+        assert await manager.install([source]) == []
+        assert manager.gateway_installed("demo.gateway") == []
+        issue = (await manager.conflict_snapshot())[0]
+        assert issue["options"] == ["demo.gateway"]
+        assert "missing" in issue["message"]
+
+        result = await manager.resolve_conflict(issue["id"], "demo.gateway")
+
+        assert result["conflicts"] == []
+        root = manager.gateway_installed("demo.gateway")[0].root
+        assert json.loads((root / "manifest.json").read_text(encoding="utf-8"))["enable"] is False
+        assert runtime.user_handler_count == 0
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_reported_disabled_copy_skips_enable_conditions(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        source = _package_zip(
+            tmp_path, enable=False,
+            requires={"host": ">=99.0.0", "packages": [{"id": "missing", "version": ">=1.0.0"}]},
+        )
+        report = (await manager.install([source]))[0]
+
+        assert report.status == "SUCCESS"
+        assert runtime.user_handler_count == 0
+        assert (await manager.set_enabled("demo.gateway", True)).status == "FAILED"
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_startup_conflict_disables_the_selected_newest_version(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        for version in ("0.1.0", "0.2.0"):
+            archive = _package_zip(
+                tmp_path / version, version=version,
+                requires={"host": ">=99.0.0"} if version == "0.2.0" else None,
+            )
+            root = manager.install_dir / "demo.gateway" / version
+            root.mkdir(parents=True)
+            with zipfile.ZipFile(archive) as package:
+                package.extractall(root)
+        assert await manager.load_installed() == []
+        issue = (await manager.conflict_snapshot())[0]
+
+        manager._diagnostics.replace_domain("agentserver", manager._diagnostics.issues())
+        result = await manager.resolve_conflict(issue["id"], "demo.gateway")
+
+        assert result["conflicts"] == []
+        old = json.loads((manager.install_dir / "demo.gateway/0.1.0/manifest.json").read_text())
+        newest = json.loads((manager.install_dir / "demo.gateway/0.2.0/manifest.json").read_text())
+        assert old.get("enable", True) is True
+        assert newest["enable"] is False
+        assert runtime.active_packages() == ()
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_cancelled_conflict_replay_preserves_staged_candidate(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        archive = _package_zip(tmp_path, requires={"host": ">=99.0.0"})
+        assert await manager.install([archive]) == []
+        manager._diagnostics.disable_candidate("gateway", "demo.gateway")
+        before = manager._diagnostics.candidates("gateway")
+        monkeypatch.setattr(manager, "_install_batch", AsyncMock(side_effect=asyncio.CancelledError))
+
+        with pytest.raises(asyncio.CancelledError):
+            await manager._resume_conflicts_locked()
+
+        assert manager._diagnostics.candidates("gateway") == before
+        assert all(root.is_dir() for _, root in before)
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_disabling_staged_upgrade_keeps_the_running_version_and_claim(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        assert (await manager.install([_package_zip(tmp_path / "old")]))[0].status == "SUCCESS"
+        state = ExtensionInstallState.for_install_dir(manager.install_dir)
+        old_root = manager.install_dir / "demo.gateway/0.1.0"
+        state.upsert(ExtensionInstallRecord(
+            package_id="demo.gateway", version="0.1.0", origin="user", domain="gateway",
+            install_path=str(old_root), enabled=True, active=True, status="active",
+        ))
+        source = _package_zip(tmp_path / "new", version="0.2.0", requires={"host": ">=99.0.0"})
+        assert await manager.install([source]) == []
+        issue = (await manager.conflict_snapshot())[0]
+
+        await manager.resolve_conflict(issue["id"], "demo.gateway")
+
+        assert state.active_instance("demo.gateway").version == "0.1.0"
+        assert runtime.active_record("demo.gateway").version == "0.1.0"
+        newest = manager.install_dir / "demo.gateway/0.2.0/manifest.json"
+        assert json.loads(newest.read_text())["enable"] is False
+        assert await manager.conflict_snapshot() == []
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_conflict_scan_accepts_a_legitimate_peer_dependency_after_startup(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        await manager.load_installed()
+        dependency = _package_zip(tmp_path / "peer", package_id="demo.peer", domain="agentserver")
+        peer_root = manager.install_dir / "demo.peer/0.1.0"
+        peer_root.mkdir(parents=True)
+        with zipfile.ZipFile(dependency) as package:
+            package.extractall(peer_root)
+        consumer = _package_zip(
+            tmp_path / "consumer", requires={"packages": [{"id": "demo.peer", "version": ">=0.1.0"}]},
+        )
+        with manager._store.open_source(consumer) as opened:
+            assert manager._scan_conflicts((opened.root,))
+            state = ExtensionInstallState.for_install_dir(manager.install_dir)
+            state.upsert(ExtensionInstallRecord(
+                package_id="demo.peer", version="0.1.0", origin="user", domain="agentserver",
+                install_path=str(peer_root), enabled=True, active=True, status="active",
+            ))
+            assert manager._scan_conflicts((opened.root,)) == ()
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_container_recovery_waits_for_startup_conflict_resolution(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from agent_gateway.extensions_v2.management import containers
+
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    runtime._management = manager
+    manager._startup_roots = ()
+    sync = AsyncMock(return_value=[])
+    monkeypatch.setattr(containers, "sync_members", sync)
+    try:
+        assert await runtime.sync_container_members() == []
+        sync.assert_not_awaited()
+        manager._startup_loaded = True
+        await runtime.sync_container_members()
+        sync.assert_awaited_once()
+    finally:
+        await runtime.shutdown()
+
+
+async def test_invalid_installed_identity_is_not_a_conflict(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        archive = _package_zip(tmp_path / "source", requires={"host": ">=99.0.0"})
+        root = manager.install_dir / "wrong.id/0.1.0"
+        root.mkdir(parents=True)
+        with zipfile.ZipFile(archive) as package:
+            package.extractall(root)
+        manager._accepted_roots.add(root.resolve())
+        assert manager._scan_conflicts() == ()
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_candidate_cannot_hide_an_installed_cross_domain_identity_collision(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        archive = _package_zip(tmp_path / "peer", domain="agentserver")
+        root = manager.install_dir / "demo.gateway/0.1.0"
+        root.mkdir(parents=True)
+        with zipfile.ZipFile(archive) as package:
+            package.extractall(root)
+        manager._accepted_roots.add(root.resolve())
+        candidate = _package_zip(tmp_path / "candidate", version="0.2.0", requires={"host": ">=99.0.0"})
+        with manager._store.open_source(candidate) as opened:
+            assert manager._scan_conflicts((opened.root,)) == ()
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_startup_conflict_refuses_new_installs_before_opening_source(tmp_path):
+    from openjiuwen.core.extension.conflicts import StartupConflictPendingError
+
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        source = _package_zip(tmp_path / "source", requires={"host": ">=99.0.0"})
+        root = manager.install_dir / "demo.gateway/0.1.0"
+        root.mkdir(parents=True)
+        with zipfile.ZipFile(source) as archive:
+            archive.extractall(root)
+        await manager.load_installed()
+
+        with pytest.raises(StartupConflictPendingError, match="请先处理启动时发现的插件冲突"):
+            await manager.install([tmp_path / "does-not-exist.zip"])
+
+        assert manager._diagnostics.candidates("gateway") == ()
+        issue = (await manager.conflict_snapshot())[0]
+        await manager.resolve_conflict(issue["id"], "demo.gateway")
+        assert manager.startup_pending is False
+        fresh = _package_zip(tmp_path / "fresh", package_id="demo.fresh")
+        assert (await manager.install([fresh]))[0].status == "SUCCESS"
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_peer_startup_blocks_install_and_is_rechecked_after_source_open(tmp_path, monkeypatch):
+    from openjiuwen.core.extension.conflicts import StartupConflictPendingError
+
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        await manager.load_installed()
+        archive = _package_zip(tmp_path / "source")
+        original = manager._inspection.open_source
+
+        def peer_starts(path):
+            opened = original(path)
+            manager._diagnostics.set_startup_pending("agentserver", True)
+            return opened
+
+        monkeypatch.setattr(manager._inspection, "open_source", peer_starts)
+        with pytest.raises(StartupConflictPendingError):
+            await manager.install([archive])
+        assert manager.gateway_installed() == []
+        assert manager._diagnostics.candidates("gateway") == ()
+        with pytest.raises(StartupConflictPendingError):
+            await manager.install([tmp_path / "missing.zip"])
+    finally:
+        manager._diagnostics.set_startup_pending("agentserver", False)
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_restart_candidates_do_not_satisfy_startup_dependencies(tmp_path, monkeypatch):
+    from openjiuwen.core.extension.manifest import load_manifest
+    from unittest.mock import Mock
+
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    sync = Mock()
+    monkeypatch.setattr(runtime, "request_member_sync", sync)
+    try:
+        candidate = _package_zip(tmp_path / "candidate", package_id="demo.dependency")
+        with manager._inspection.open_source(candidate) as opened:
+            manager._diagnostics.stage("gateway", ((opened.manifest, opened.root),))
+        source = _package_zip(
+            tmp_path / "startup", requires={"packages": [{"id": "demo.dependency", "version": ">=0.1.0"}]},
+        )
+        root = manager.install_dir / "demo.gateway/0.1.0"
+        root.mkdir(parents=True)
+        with zipfile.ZipFile(source) as archive:
+            archive.extractall(root)
+        manager._diagnostics.set_startup_pending("agentserver", True)
+
+        assert await manager.load_installed() == []
+        issue = (await manager.conflict_snapshot())[0]
+        assert issue["options"] == ["demo.gateway"]
+        await manager.resolve_conflict(issue["id"], "demo.gateway")
+        assert manager._startup_loaded is True
+        assert manager._diagnostics.candidates("gateway")
+        assert runtime.active_packages() == ()
+        assert load_manifest(root).enable is False
+        sync.assert_not_called()
+
+        manager._diagnostics.set_startup_pending("agentserver", False)
+        assert await manager.conflict_snapshot() == []
+        assert manager._diagnostics.candidates("gateway") == ()
+        assert {item.package_id for item in runtime.active_packages()} == {"demo.dependency"}
+        sync.assert_called_once()
+    finally:
+        manager._diagnostics.set_startup_pending("agentserver", False)
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_startup_choice_does_not_modify_a_same_id_old_candidate(tmp_path):
+    from openjiuwen.core.extension.manifest import load_manifest
+
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        candidate = _package_zip(tmp_path / "candidate", version="0.2.0", requires={"host": ">=99.0.0"})
+        with manager._inspection.open_source(candidate) as opened:
+            manager._diagnostics.stage("gateway", ((opened.manifest, opened.root),))
+        source = _package_zip(tmp_path / "startup", requires={"host": ">=99.0.0"})
+        root = manager.install_dir / "demo.gateway/0.1.0"
+        root.mkdir(parents=True)
+        with zipfile.ZipFile(source) as archive:
+            archive.extractall(root)
+        await manager.load_installed()
+        issue = (await manager.conflict_snapshot())[0]
+
+        result = await manager.resolve_conflict(issue["id"], "demo.gateway")
+
+        assert load_manifest(root).enable is False
+        staged = manager._diagnostics.candidates("gateway")
+        assert len(staged) == 1 and load_manifest(staged[0][1]).enable is True
+        assert result["conflicts"] and result["conflicts"][0]["id"] != issue["id"]
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_explicitly_disabled_gateway_clears_its_stale_startup_marker(tmp_path, monkeypatch):
+    from openjiuwen.core.extension.conflicts import ConflictDiagnostics
+
+    diagnostics = ConflictDiagnostics(_report_path(tmp_path))
+    diagnostics.set_startup_pending("gateway", True)
+    monkeypatch.setattr(assembly, "_ASSEMBLY", None)
+
+    result = await assembly.install_gateway_extensions(
+        Channel(), GatewayExtensionConfig(enabled=False, report_path=_report_path(tmp_path)),
+    )
+
+    assert result is None
+    assert diagnostics.startup_pending() is False
+
+
+async def test_failed_startup_keeps_installation_guard(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+    from openjiuwen.core.extension.conflicts import StartupConflictPendingError
+
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    monkeypatch.setattr(manager._report, "prepare_startup", AsyncMock(side_effect=RuntimeError("startup failed")))
+    try:
+        with pytest.raises(RuntimeError, match="startup failed"):
+            await manager.load_installed()
+        assert manager._diagnostics.startup_pending() is True
+        with pytest.raises(StartupConflictPendingError):
+            await manager.install([tmp_path / "missing.zip"])
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_reported_late_file_copy_is_not_accepted(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        assert await manager.load_installed() == []
+        archive = _package_zip(tmp_path)
+        raw = manager.install_dir / "demo.gateway" / "0.1.0"
+        raw.mkdir(parents=True)
+        with zipfile.ZipFile(archive) as package:
+            package.extractall(raw)
+
+        assert manager.gateway_installed("demo.gateway") == []
+        assert manager.query()["installed"] == []
+        assert await manager.load_installed() == []
+        assert runtime.user_handler_count == 0
+    finally:
+        await manager.close()
+        await runtime.shutdown()
 
 
 async def test_reported_disable_and_enable_keep_copy_and_settle_report(tmp_path):
@@ -832,6 +1264,172 @@ def _installed_package(tmp_path: Path, package_id: str, domain: str | None) -> P
     }), encoding="utf-8")
     root.joinpath("extension.py").write_text(ENTRY, encoding="utf-8")
     return root
+
+
+def _requires(root: Path, package_id: str) -> None:
+    path = root / "manifest.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["requires"] = {"packages": [{"id": package_id, "version": ">=0.1.0"}]}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+async def test_gateway_waits_for_planned_agentserver_dependency_at_startup(tmp_path):
+    from openjiuwen.core.extension.install_report import PackageInstallReport
+    from openjiuwen.core.extension.package_manager import PackageManager
+    from openjiuwen.core.extension.schema.records import ActivationReport, ActivePackageRecord
+
+    _requires(_installed_package(tmp_path, "demo.gateway", "gateway"), "demo.agent")
+    agent_root = _installed_package(tmp_path, "demo.agent", "agentserver")
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    startup = asyncio.create_task(manager.load_installed())
+    agent = PackageInstallReport(_report_path(tmp_path), conflict_detection=True)
+    store = PackageManager(manager.install_dir, domain="agentserver", allowed_domains=("gateway", "agentserver"))
+    store.install_report = agent
+    try:
+        async with asyncio.timeout(3):
+            while not (await manager._report.read_packages()).get("demo.gateway"):
+                await asyncio.sleep(0.02)
+        assert not startup.done()
+        assert not manager._diagnostics.issues()
+        await agent.open(store.store, domain="agentserver")
+        plan = await agent.prepare_startup(store)
+        assert [item.package_id for item in plan.ordered] == ["demo.agent", "demo.gateway"]
+        token = await agent.begin_operation(plan.ordered[0], "install", startup=True)
+        await agent.wait_for_dependencies(token)
+        await agent.finish_operation(
+            token, report=ActivationReport("", "demo.agent", "install", "SUCCESS", None, 1),
+            active=ActivePackageRecord("demo.agent", "0.1.0", agent_root, 1, (), "agentserver"),
+        )
+        await agent.mark_started()
+        assert (await asyncio.wait_for(startup, timeout=3))[0].status == "SUCCESS"
+        assert runtime.active_record("demo.gateway").version == "0.1.0"
+    finally:
+        startup.cancel()
+        await asyncio.gather(startup, return_exceptions=True)
+        await agent.close()
+        await manager.close()
+        await runtime.shutdown()
+
+
+async def test_gateway_pauses_before_wait_if_agentserver_dependency_has_a_conflict(tmp_path):
+    _requires(_installed_package(tmp_path, "demo.gateway", "gateway"), "demo.agent")
+    _requires(_installed_package(tmp_path, "demo.agent", "agentserver"), "missing")
+    manager = await _reported_manager(tmp_path)
+    try:
+        assert await asyncio.wait_for(manager.load_installed(), timeout=2) == []
+        issue = (await manager.conflict_snapshot())[0]
+        assert issue["options"] == ["demo.agent"]
+        assert "missing" in issue["message"]
+        assert manager._report._read()["startup_order"] is None
+        with pytest.raises(ValueError):
+            await manager.resolve_conflict(issue["id"], "demo.agent", action="uninstall")
+        assert (manager.install_dir / "demo.agent" / "0.1.0").is_dir()
+    finally:
+        await manager.close()
+
+
+async def test_startup_standalone_stays_loaded_after_sync_and_disabled_copy_can_be_managed(tmp_path):
+    root = _installed_package(tmp_path, "demo.gateway", "gateway")
+    other = _installed_package(tmp_path, "demo.off", "gateway")
+    path = other / "manifest.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "enable": False}))
+    _requires(other, "missing")
+    runtime = GatewayRuntime(
+        channel=Channel(), config=GatewayExtensionConfig(
+            install_dir=root.parent.parent, report_path=_report_path(tmp_path), recovery_data_dir=tmp_path / "extension",
+        ),
+    )
+    try:
+        await runtime.start()
+        await runtime.sync_container_members()
+        diagnostics = _report_path(tmp_path).with_name("extension_install_report-conflicts.json")
+        assert json.loads(diagnostics.read_text(encoding="utf-8"))["workspace_install_dir"] == str(root.parent.parent)
+        assert runtime.active_record("demo.gateway").root == root
+        state = ExtensionInstallState.for_install_dir(root.parent.parent)
+        assert state.get("demo.gateway").status == "active"
+        assert state.get("demo.off").status == "disabled"
+        assert not await runtime.packages.conflict_snapshot()
+        runtime.packages._diagnostics.set_pending_enable("gateway", "demo.off", "0.1.0")
+        issue = (await asyncio.wait_for(runtime.packages.conflict_snapshot(), timeout=2))[0]
+        assert issue["options"] == ["demo.off"]
+        await runtime.packages.resolve_conflict(issue["id"], "demo.off")
+        assert not state.get("demo.off").enabled
+        assert runtime.active_record("demo.gateway").root == root
+    finally:
+        await runtime.shutdown()
+
+
+def _installed_bundle_member(manager, tmp_path, *, package_id, domain, requires=None):
+    from agent_gateway.extensions_v2.management import containers
+    from agent_gateway.extensions_v2.management.install_state import (
+        BundleMemberRecord, ExtensionBundleMember, ExtensionBundleRecord,
+    )
+
+    state = ExtensionInstallState.for_install_dir(manager.install_dir)
+    bundle = manager.install_dir / "demo.bundle" / "1.0.0"
+    root = bundle / "plugins" / package_id
+    root.mkdir(parents=True)
+    (bundle / "manifest.json").write_text(json.dumps({
+        "package_type": "extension", "schemaVersion": 1, "is_bundle": True,
+        "package": {"id": "demo.bundle", "version": "1.0.0", "displayName": "Demo Suite"},
+        "members": [{"id": package_id, "version": "0.1.0", "domain": domain}],
+    }), encoding="utf-8")
+    archive = _package_zip(tmp_path, package_id=package_id, domain=domain, requires=requires)
+    with zipfile.ZipFile(archive) as package:
+        package.extractall(root)
+    state.upsert_bundle(ExtensionBundleRecord(
+        "demo.bundle", "1.0.0", "user",
+        members=(ExtensionBundleMember(package_id, "0.1.0", domain),),
+        member_records=(BundleMemberRecord(
+            package_id, "0.1.0", domain, str(root), enabled=True, active=True, status="active",
+        ),), active=True, status="active",
+    ))
+    containers.register_active_managed_roots(manager)
+    return root
+
+
+async def test_gateway_plans_agentserver_bundle_member_without_owning_it(tmp_path):
+    manager = await _reported_manager(tmp_path)
+    try:
+        root = _installed_bundle_member(manager, tmp_path, package_id="demo.agent", domain="agentserver")
+        assert await manager.load_installed() == []
+        assert manager._report._read()["startup_order"] == ["demo.agent"]
+        assert not manager._store.is_managed_root(root)
+        assert not manager.owns("demo.agent")
+        assert not manager.active_records()
+    finally:
+        await manager.close()
+
+
+async def test_startup_bundle_shows_exact_owner_and_routes_only_uninstall_to_agentserver(tmp_path, monkeypatch):
+    from agent_gateway.channel_manager.web.extension_package_handlers import _resolve_gateway_conflict
+
+    manager = await _reported_manager(tmp_path)
+    try:
+        root = _installed_bundle_member(
+            manager, tmp_path, package_id="demo.gateway", domain="gateway",
+            requires={"packages": [{"id": "missing", "version": ">=0.1.0"}]},
+        )
+        assert await manager.load_installed() == []
+        issue = (await manager.conflict_snapshot())[0]
+        assert issue["bundles"] == {
+            "demo.gateway": {"id": "demo.bundle", "name": "Demo Suite", "version": "1.0.0", "staged": False},
+        }
+        channel = Channel()
+        runtime = SimpleNamespace(config=SimpleNamespace(report_path=_report_path(tmp_path)), packages=manager)
+        monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+        params = {"issue_id": issue["id"], "package_id": "demo.gateway", "enable": False}
+        assert not await _resolve_gateway_conflict(
+            channel, None, "uninstall", {**params, "conflict_action": "uninstall"},
+        )
+        assert not channel.responses
+        assert await _resolve_gateway_conflict(channel, None, "disable", params)
+        assert channel.responses[0]["ok"]
+        assert json.loads((root / "manifest.json").read_text())["enable"] is False
+        assert not await manager.conflict_snapshot()
+    finally:
+        await manager.close()
 
 
 async def test_reported_startup_rejects_packages_outside_the_host_domains(tmp_path):
@@ -1157,7 +1755,8 @@ async def test_accept_version_replaces_a_same_version_member_root(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_reported_remove_standalone_copy_deletes_only_the_standard_copy(tmp_path):
+@pytest.mark.parametrize("run_member", [False, True])
+async def test_reported_remove_standalone_copy_deletes_only_the_standard_copy(tmp_path, run_member):
     runtime = await _runtime(tmp_path)
     manager = await _reported_manager(tmp_path, runtime)
     install_dir = tmp_path / "extension_pkgs"
@@ -1168,12 +1767,33 @@ async def test_reported_remove_standalone_copy_deletes_only_the_standard_copy(tm
         member = install_dir / "demo.bundle" / "1.0.0" / "plugins" / "demo.gateway"
         _write_gateway_copy(member)
         manager.register_managed_root("demo.gateway", "0.1.0", member)
+        if run_member:
+            assert (await manager.enable_version("demo.gateway", "0.1.0", skip_dependencies=True)).status == "SUCCESS"
+            assert runtime.active_record("demo.gateway").root == member
 
         report = await manager.remove_standalone_copy("demo.gateway", "0.1.0")
 
         assert report.status == "SUCCESS"
         assert not standard.exists()
         assert member.is_dir()
+        if run_member:
+            assert runtime.active_record("demo.gateway").root == member
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_remove_standalone_copy_refuses_the_running_instance(tmp_path):
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        assert (await manager.install([_package_zip(tmp_path)]))[0].status == "SUCCESS"
+        active = runtime.active_record("demo.gateway")
+        report = await manager.remove_standalone_copy("demo.gateway", "0.1.0")
+        assert report.status == "FAILED"
+        assert active.root.is_dir()
+        assert runtime.active_record("demo.gateway") == active
     finally:
         await manager.close()
         await runtime.shutdown()

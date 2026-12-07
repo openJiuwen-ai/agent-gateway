@@ -30,12 +30,13 @@ from typing import Any
 
 from e2a.message import ReqMethod
 from openjiuwen.core.events import PackageInstallOutcome
+from openjiuwen.core.extension.conflicts import ConflictDiagnostics, StartupConflictPendingError
 
 from agent_gateway.extensions_v2.management.install_state import (
     ExtensionInstallRecord,
     ExtensionInstallState,
 )
-from agent_gateway.extensions_v2.manifest import DOMAIN_GATEWAY
+from agent_gateway.extensions_v2.manifest import DOMAIN_AGENT_SERVER, DOMAIN_GATEWAY
 from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
 _SYNC_METHODS = frozenset(
@@ -62,6 +63,18 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
             session_id: str | None,
             user_id: str | None = None,
         ) -> None:
+            inspecting = method == ReqMethod.EXTENSIONS_V2_IMPORT and params.get("inspect") is True
+            if method in (ReqMethod.EXTENSIONS_V2_IMPORT, ReqMethod.EXTENSIONS_V2_INSTALL) and not inspecting:
+                from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+                runtime = get_gateway_runtime()
+                if runtime is not None:
+                    try:
+                        runtime.packages.ensure_install_allowed()
+                    except StartupConflictPendingError as exc:
+                        locale = "en" if params.get("locale") == "en" else "zh"
+                        await channel.send_response(ws, req_id, ok=False, error=exc.message(locale))
+                        return
             # Install/import (and enabling a container) may return pending
             # members; load this domain while the AgentServer works, then once
             # more before the response is sent.
@@ -89,6 +102,9 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
                     user_id=user_id,
                 )
                 return
+            if method == ReqMethod.EXTENSIONS_V2_SET_ENABLED and params.get("issue_id"):
+                if await _resolve_gateway_conflict(channel, ws, req_id, params):
+                    return
             if method == ReqMethod.EXTENSIONS_V2_CATALOG:
                 await _forward_catalog_with_local_state(
                     channel=channel,
@@ -138,6 +154,9 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
 
 
 _SYNC_POLL_SECONDS = 0.5
+# Runtime enable waits for one actual loader acknowledgement only. The shared
+# report's longer dependency window is reserved for cross-process startup.
+_ENABLE_ACK_TIMEOUT = 30.0
 
 
 async def _sync_gateway_members() -> None:
@@ -161,7 +180,8 @@ async def _sync_after_management(ok: bool, payload: dict[str, Any]) -> None:
     the Gateway must also release anything it loaded from the temporary claims.
     """
 
-    del ok, payload
+    if ok and payload.get("pending_conflict"):
+        return
     await _sync_gateway_members()
 
 
@@ -238,6 +258,10 @@ def _gateway_package_state(package_id: str) -> _PackageState:
         for entry in (Path(runtime.config.install_dir) / package_id).iterdir():
             if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
                 versions.add(entry.name)
+    except FileNotFoundError:
+        # A cancelled candidate never had an installed directory. The last
+        # installed copy can also disappear between the before/after checks.
+        pass
     except OSError:
         logger.warning("[GatewayExtensions] could not read the installed %s versions", package_id, exc_info=True)
     return loaded, managed, frozenset(versions)
@@ -312,9 +336,20 @@ async def _forward_query_with_local_state(
     from agent_gateway.extensions_v2.assembly import get_gateway_runtime
 
     runtime = get_gateway_runtime()
+    if params.get("conflicts") is True and runtime is not None and runtime.config.report_path is not None:
+        locale = params.get("locale", "zh")
+        if locale not in {"zh", "en"} or set(params) - {"conflicts", "locale"}:
+            await channel.send_response(ws, req_id, ok=False, error="Invalid conflict query", code="INVALID_PARAMS")
+            return
+        snapshot = await runtime.packages.conflict_snapshot(locale)
+        diagnostics = ConflictDiagnostics(runtime.config.report_path)
+        await channel.send_response(ws, req_id, ok=True, payload={
+            "conflicts": snapshot, "cancelled_operations": diagnostics.cancelled_operations(),
+        })
+        return
     manager = None
     install_dir: Path | None = None
-    if runtime is not None and runtime.config.enabled:
+    if runtime is not None and runtime.config.enabled and params.get("conflicts") is not True:
         try:
             manager = runtime.packages
         except Exception:  # noqa: BLE001 - the AgentServer response stays authoritative
@@ -374,6 +409,59 @@ async def _forward_query_with_local_state(
             _merge_remote_query(state, records) if manager is not None else None
         ),
     )
+
+
+async def _resolve_gateway_conflict(
+    channel: Any, ws: Any, req_id: str, params: dict[str, Any],
+) -> bool:
+    """Handle a selected Gateway package locally; forward AgentServer choices."""
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    if runtime is None or runtime.config.report_path is None:
+        return False
+    package_id = params.get("package_id")
+    issue_id = params.get("issue_id")
+    if not isinstance(package_id, str) or not isinstance(issue_id, str):
+        return False
+    manager = runtime.packages
+    diagnostics = ConflictDiagnostics(runtime.config.report_path)
+    if params.get("conflict_action") == "uninstall":
+        # The selected copy can be a standalone package and a member with
+        # the same id/version can still be running. Use the scoped issue,
+        # never the presence of an unrelated bundle in the installation log.
+        if any(issue.issue_id == issue_id and package_id in issue.bundles for issue in diagnostics.issues()):
+            return False
+    # An AgentServer installation may stage a new version of a Gateway-owned
+    # id. Its candidate, rather than the old installed copy, owns the choice.
+    startup_pending = getattr(manager, "startup_pending", False)
+    if not startup_pending and any(
+        candidate_id == package_id for candidate_id, _ in diagnostics.candidates(DOMAIN_AGENT_SERVER)
+    ):
+        return False
+    staged = () if startup_pending else diagnostics.candidates(DOMAIN_GATEWAY)
+    pending_enable = diagnostics.pending_enables().get(DOMAIN_GATEWAY, {})
+    gateway_choice = pending_enable.get("package_id") == package_id or any(
+        candidate_id == package_id for candidate_id, _ in staged
+    )
+    if not gateway_choice:
+        gateway_choice = await manager.get_package_domain(package_id) == DOMAIN_GATEWAY
+    if not gateway_choice:
+        return False
+    try:
+        if params.get("enable") is not False or params.get("locale", "zh") not in {"zh", "en"}:
+            raise ValueError(
+                "Invalid conflict selection."
+                if params.get("locale") == "en" else "冲突处理选项无效。"
+            )
+        action = params.get("conflict_action", "disable")
+        if action not in {"disable", "uninstall"}:
+            raise ValueError("Invalid conflict action." if params.get("locale") == "en" else "冲突处理方式无效。")
+        result = await manager.resolve_conflict(issue_id, package_id, params.get("locale", "zh"), action=action)
+        await channel.send_response(ws, req_id, ok=True, payload=result)
+    except (ValueError, OSError) as exc:
+        await channel.send_response(ws, req_id, ok=False, error=str(exc))
+    return True
 
 
 def _merge_remote_query(
@@ -1008,7 +1096,9 @@ def _standalone_enable_reply(
 
     runtime = get_gateway_runtime()
     package_id = params.get("package_id")
-    if runtime is None or not runtime.config.enabled or not isinstance(package_id, str) or params.get("version"):
+    if runtime is None or not runtime.config.enabled:
+        return None
+    if not isinstance(package_id, str) or params.get("version"):
         return None
     store = ExtensionInstallState.for_install_dir(runtime.config.install_dir)
     if store.get_bundle(package_id) is not None:
@@ -1016,9 +1106,14 @@ def _standalone_enable_reply(
     target = store.get(package_id)
     if target is None or target.domain != DOMAIN_GATEWAY:
         return None
-    deadline = asyncio.get_running_loop().time() + float(runtime.config.dependency_timeout)
+    timeout = min(_ENABLE_ACK_TIMEOUT, float(runtime.config.dependency_timeout))
+    deadline = asyncio.get_running_loop().time() + timeout
 
     async def complete(payload: dict[str, Any]) -> dict[str, Any]:
+        # Preflight did not publish a claim. No Gateway load can finish
+        # before the user acts, so do not enter either synchronization path.
+        if payload.get("pending_conflict"):
+            return payload
         # A standalone enable always has one report. Preserve upstream errors.
         reports = payload.get("reports")
         if isinstance(reports, list) and len(reports) == 1:
@@ -1056,7 +1151,8 @@ async def _standalone_enable_error(
         if record is not None and record.status == "failed":
             cause = record.error or (outcome.error if outcome is not None else "")
             return {"code": "EXTENSION_LOAD_FAILED", "message": cause or "package did not load"}
-        if record is None or not record.active or not record.enabled or record.status not in {"pending", "active"}:
+        selected = record is not None and record.active and record.enabled
+        if not selected or record.status not in {"pending", "active"}:
             return {"code": "EXTENSION_LOAD_FAILED", "message": "Package is no longer selected for enablement"}
         if outcome is not None:
             if outcome.status == "failed":

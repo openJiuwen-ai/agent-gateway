@@ -17,12 +17,16 @@ import shutil
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
+from importlib import metadata
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension import ActivationReport, ExtensionFailure
 from openjiuwen.core.extension.data.files import run_file_operation
+from openjiuwen.core.extension.conflicts import (
+    ConflictDiagnostics, ConflictIssue, StartupConflictPendingError, detect_conflicts,
+)
 from openjiuwen.core.extension.errors import OperationError, operation_error
 from openjiuwen.core.extension.install_report import PackageInstallReport, PackageOperationToken
 from openjiuwen.core.extension.manifest import has_manifest, load_manifest
@@ -31,6 +35,7 @@ from openjiuwen.core.extension.schema.manifest import Manifest, PackageDependenc
 from openjiuwen.core.extension.schema.records import ActivePackageRecord
 from openjiuwen.core.extension.selection import evaluate_reload, resolve_install_set
 
+from agent_gateway.common.extension_conflicts import select_conflict_packages
 from agent_gateway.common.system_plugin_recovery import SystemPluginRecovery
 from agent_gateway.extensions_v2.host_version import host_version
 from agent_gateway.extensions_v2.loader import (
@@ -39,6 +44,7 @@ from agent_gateway.extensions_v2.loader import (
     package_supports_host,
 )
 from agent_gateway.extensions_v2.manifest import DOMAIN_AGENT_SERVER, DOMAIN_GATEWAY
+from agent_gateway.extensions_v2.management.install_state import ExtensionInstallRecord, ExtensionInstallState
 
 if TYPE_CHECKING:
     from agent_gateway.extensions_v2.runtime import GatewayRuntime
@@ -75,7 +81,7 @@ class GatewayPackageManager:
         recovery_data_dir: Path | None = None,
     ) -> None:
         self._runtime = runtime
-        self.install_dir = Path(install_dir).expanduser()
+        self.install_dir = Path(install_dir).expanduser().resolve()
         # Same domain whitelist as AgentServer: the shared startup plan must
         # discover both hosts, and packages with a missing or unknown
         # ``package.domain`` are rejected instead of entering the shared order.
@@ -89,6 +95,7 @@ class GatewayPackageManager:
                 poll_interval=poll_interval,
                 dependency_timeout=dependency_timeout,
                 lock_timeout=lock_timeout,
+                conflict_detection=True,
             )
             if report_path is not None
             else None
@@ -103,7 +110,13 @@ class GatewayPackageManager:
         self._inited = False
         self._stopping = False
         self._startup_loaded = False
+        self._startup_sync_pending = False
+        self._startup_roots: tuple[Path, ...] | None = None
+        self._diagnostics = ConflictDiagnostics(Path(report_path)) if report_path is not None else None
+        self._conflict_retry_task: asyncio.Task[None] | None = None
         self._accepted_roots: set[Path] = set()
+        self._conflict_roots: dict[str, Path] = {}
+        self._peer_startup_members: dict[tuple[str, str], Path] = {}
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -116,6 +129,7 @@ class GatewayPackageManager:
             return
         await self._report.open(self._store.store, domain=DOMAIN_GATEWAY)
         self._inited = True
+        self._diagnostics.set_host_version(DOMAIN_GATEWAY, _host_version(), install_dir=self.install_dir)
         await self._report.reconcile_packages(self._runtime.active_package_records())
 
     async def load_installed(self) -> list[ActivationReport]:
@@ -123,14 +137,27 @@ class GatewayPackageManager:
 
         if self._report is None or self._startup_loaded:
             return []
+        self._diagnostics.set_startup_pending(DOMAIN_GATEWAY, True)
         # Snapshot the roots present when the host starts: a directory left
         # behind by an interrupted copy/unpack must not be reported as an
         # accepted package before its install operation succeeds.
-        roots = tuple(root.resolve() for root in self._store.list_installed())
-        self._startup_loaded = True
-        self._accepted_roots.update(roots)
+        roots = self._startup_roots
+        if roots is None:
+            roots = tuple(root.resolve() for root in self._store.list_installed())
+            self._startup_roots = roots
+            self._accepted_roots.update(roots)
         self._prefer_managed_roots()
-        plan = await self._report.prepare_startup(self._store)
+        if self._scan_conflicts():
+            self._start_conflict_retry()
+            return []
+        plan = await self._report.prepare_startup(
+            self._store, tuple(root for root in roots if root in self._accepted_roots),
+        )
+        # Only the shared plan needs the other host's bundle roots. Do not
+        # expose them as locally managed packages or retain stale registrations.
+        for (package_id, version), member in self._peer_startup_members.items():
+            self.unregister_managed_root(package_id, version, root=member)
+        self._peer_startup_members.clear()
         reports: list[ActivationReport] = []
         for manifest in plan.ordered:
             if manifest.domain != DOMAIN_GATEWAY:
@@ -146,8 +173,247 @@ class GatewayPackageManager:
                 )
                 continue
             reports.append(await self._install_manifest(manifest, root, startup=True))
+        await asyncio.to_thread(self._record_startup_copies)
         await self._report.mark_started()
+        self._startup_loaded = True
+        self._diagnostics.set_startup_pending(DOMAIN_GATEWAY, False)
+        self._startup_sync_pending = self._diagnostics.startup_pending()
+        if (self._diagnostics.candidates(DOMAIN_GATEWAY) or self._diagnostics.startup_pending()
+                or self._diagnostics.pending_enables().get(DOMAIN_GATEWAY)):
+            self._start_conflict_retry()
         return reports
+
+    def _record_startup_copies(self) -> None:
+        """Keep accepted standalone copies visible to the shared management entry.
+
+        Without an installation row the first member reconciliation would
+        release a freshly loaded startup copy and ignore a later enable.
+        """
+        state = ExtensionInstallState.for_install_dir(self.install_dir)
+        known = {(item.package_id, item.version) for item in state.packages()}
+        missing = []
+        for package_id, root in self._conflict_roots.items():
+            if (root not in self._accepted_roots or root.parent != self.install_dir / package_id
+                    or (package_id, root.name) in known):
+                continue
+            try:
+                manifest = load_manifest(root, require_domain=True)
+            except ExtensionFailure:
+                continue
+            if manifest.domain != DOMAIN_GATEWAY:
+                continue
+            active = self._runtime.active_record(package_id)
+            if manifest.enable and (active is None or Path(active.root).resolve() != root):
+                continue
+            missing.append(ExtensionInstallRecord(
+                package_id, manifest.version, "user", install_path=str(root), domain=DOMAIN_GATEWAY,
+                active=manifest.enable, enabled=manifest.enable, status="active" if manifest.enable else "disabled",
+            ))
+        state.upsert_many(missing)
+
+    @property
+    def startup_pending(self) -> bool:
+        """Keep container recovery behind the same startup conflict barrier."""
+        return (
+            self._startup_roots is not None and not self._startup_loaded
+        ) or (self._diagnostics is not None and self._diagnostics.startup_pending())
+
+    def ensure_install_allowed(self) -> None:
+        """Reject new work until both hosts finish their startup conflict flow."""
+        if self.startup_pending:
+            raise StartupConflictPendingError()
+
+    def _scan_conflicts(
+        self, extra_roots: Sequence[Path] = (), *, resolved_issue_id: str | None = None,
+    ) -> tuple[ConflictIssue, ...]:
+        if self._diagnostics is None:
+            return ()
+        starting = self.startup_pending
+        packages, bundles = ExtensionInstallState.for_install_dir(self.install_dir).record_snapshot()
+        selection = select_conflict_packages(
+            self._store, self._diagnostics, accepted=self._accepted_roots,
+            active=self._runtime.active_package_records(), packages=packages, bundles=bundles,
+            starting=starting, extra_roots=extra_roots,
+        )
+        self._conflict_roots = selection.roots
+        manifests = selection.manifests
+        versions = self._diagnostics.host_versions()
+        versions[DOMAIN_GATEWAY] = _host_version()
+        if starting and not versions.get(DOMAIN_AGENT_SERVER):
+            # Both hosts use the workswarm distribution. A source checkout
+            # without metadata must let AgentServer supply its own version.
+            try:
+                versions[DOMAIN_AGENT_SERVER] = metadata.version("workswarm").strip()
+            except (metadata.PackageNotFoundError, ValueError):
+                manifests = [
+                    replace(item, requires_host=None) if item.domain == DOMAIN_AGENT_SERVER else item
+                    for item in manifests
+                ]
+        # Before publishing the shared startup order, also catch a broken
+        # dependency on the other host. Otherwise Gateway could wait for an
+        # AgentServer package whose own startup is paused at the dialog.
+        issues = detect_conflicts(
+            manifests, versions, domain=None if starting else DOMAIN_GATEWAY,
+            bundles=selection.bundles,
+        )
+        if not extra_roots:
+            self._diagnostics.replace_domain(DOMAIN_GATEWAY, issues, resolved_issue_id=resolved_issue_id)
+        return issues
+
+    def _start_conflict_retry(self) -> None:
+        if self._conflict_retry_task is None or self._conflict_retry_task.done():
+            self._conflict_retry_task = asyncio.create_task(self._retry_conflicts())
+
+    async def _retry_conflicts(self) -> None:
+        while not self._stopping:
+            await asyncio.sleep(1)
+            async with self._lock:
+                if self._scan_conflicts():
+                    continue
+                if await self._resume_conflicts_locked():
+                    return
+
+    async def conflict_snapshot(self, locale: str = "zh") -> list[dict[str, Any]]:
+        """Refresh this host and read both hosts' durable pending issues."""
+        if self._diagnostics is None:
+            return []
+        async with self._lock:
+            if not self._scan_conflicts():
+                await self._resume_conflicts_locked()
+        return self._diagnostics.public_issues(locale)
+
+    async def resolve_conflict(
+        self, issue_id: str, package_id: str, locale: str = "zh", *, action: str = "disable",
+    ) -> dict[str, Any]:
+        """Apply a Gateway-owned choice only when the stable issue is current."""
+        if self._diagnostics is None:
+            raise ValueError(
+                "Conflict status is unavailable. Please try again."
+                if locale.startswith("en") else "暂时无法读取冲突状态，请重试。"
+            )
+        async with self._lock:
+            issues = self._scan_conflicts()
+            issue = next((item for item in issues if item.issue_id == issue_id), None)
+            if issue is None or package_id not in issue.options:
+                raise ValueError(
+                    "This conflict changed. Choose again."
+                    if locale.startswith("en") else "冲突内容已变化，请重新选择。"
+                )
+            if action not in {"disable", "uninstall"}:
+                raise ValueError("Invalid conflict action." if locale.startswith("en") else "冲突处理方式无效。")
+            root = self._conflict_roots[package_id]
+            manifest = load_manifest(root, require_domain=True)
+            if manifest.domain != DOMAIN_GATEWAY or manifest.package_id != package_id:
+                raise ValueError("This conflict changed. Choose again." if locale.startswith("en")
+                                 else "冲突内容已变化，请重新选择。")
+            if action == "uninstall":
+                cancelled_packages = []
+                candidate = None if self.startup_pending else self._diagnostics.candidate_container(
+                    DOMAIN_GATEWAY, package_id,
+                )
+                if candidate is not None:
+                    manifest = load_manifest(candidate, require_domain=False)
+                    cancelled_packages.append({"package_id": manifest.package_id, "version": manifest.version})
+                    self._diagnostics.clear_candidates(DOMAIN_GATEWAY, roots=[candidate], cancelled=True)
+                else:
+                    if root != self.install_dir / package_id / manifest.version:
+                        raise ValueError("Remove the containing bundle from Extensions." if locale.startswith("en")
+                                         else "请在扩展页面卸载该插件所属的组合包。")
+                    active = self._runtime.active_record(package_id)
+                    if active is not None and Path(active.root).resolve() == root:
+                        report = await self._uninstall_version(package_id, manifest.version)
+                    else:
+                        # A standalone copy and an active bundle member may
+                        # share id and version. Never remove the member here.
+                        report = await self.remove_standalone_copy(package_id, manifest.version)
+                    if report.status != "SUCCESS":
+                        raise ValueError("Could not uninstall this plugin. Please try again." if locale.startswith("en")
+                                         else "未能卸载这个插件，请重试。")
+                    self._accepted_roots.discard(Path(root).resolve())
+                    ExtensionInstallState.for_install_dir(self.install_dir).remove(package_id, manifest.version)
+                    existing_pending = self._diagnostics.pending_enables().get(DOMAIN_GATEWAY, {})
+                    if not self.startup_pending or existing_pending.get("version") == manifest.version:
+                        self._diagnostics.clear_pending_enable(DOMAIN_GATEWAY, package_id)
+                if not self._scan_conflicts(resolved_issue_id=issue_id):
+                    await self._resume_conflicts_locked()
+                return {"resolved": True, "conflicts": self._diagnostics.public_issues(locale),
+                        "cancelled_packages": cancelled_packages}
+            cancelled_enable = (not self.startup_pending and
+                                self._diagnostics.clear_pending_enable(DOMAIN_GATEWAY, package_id))
+            staged_choice = cancelled_enable or (not self.startup_pending and self._diagnostics.disable_candidate(
+                DOMAIN_GATEWAY, package_id,
+            ))
+            if not staged_choice:
+                if self._store.version_dir(package_id, manifest.version).resolve() != root:
+                    raise ValueError(
+                        "This conflict changed. Choose again."
+                        if locale.startswith("en") else "冲突内容已变化，请重新选择。"
+                    )
+                report = await self._set_enabled_reported(root, manifest, False)
+                if report.status != "SUCCESS":
+                    raise ValueError(
+                        "Could not disable this plugin. Please try again."
+                        if locale.startswith("en") else "未能关闭这个插件，请重试。"
+                    )
+                state = ExtensionInstallState.for_install_dir(self.install_dir)
+                claim = state.active_instance(package_id)
+                if claim is not None and claim.version == manifest.version:
+                    state.disable_instance(
+                        package_id, kind=claim.kind, version=claim.version,
+                        bundle_id=claim.bundle_id, bundle_version=claim.bundle_version,
+                    )
+            remaining = self._scan_conflicts(resolved_issue_id=issue_id)
+            if not remaining:
+                await self._resume_conflicts_locked()
+        return {"resolved": True, "conflicts": self._diagnostics.public_issues(locale)}
+
+    async def _resume_conflicts_locked(self) -> bool:
+        if self._startup_roots is not None and not self._startup_loaded:
+            await self.load_installed()
+            self._startup_sync_pending = True
+        if self._diagnostics is None:
+            return True
+        if self.startup_pending:
+            self._start_conflict_retry()
+            return False
+        if self._startup_sync_pending:
+            self._runtime.request_member_sync()
+            self._startup_sync_pending = False
+        # Candidates from an interrupted earlier install were excluded from
+        # startup. Recheck them only after both hosts finish startup.
+        if self._scan_conflicts():
+            self._start_conflict_retry()
+            return False
+        pending = self._diagnostics.pending_enables().get(DOMAIN_GATEWAY)
+        if pending:
+            package_id, version = pending["package_id"], pending["version"]
+            state = ExtensionInstallState.for_install_dir(self.install_dir)
+            record = state.get(package_id, version)
+            root = (self.install_dir / package_id / version).resolve()
+            unavailable = record is None or record.domain != DOMAIN_GATEWAY or record.status == "uninstalling"
+            if unavailable or self._conflict_roots.get(package_id) != root or not has_manifest(root):
+                # An uninstall while the app was closed can invalidate this
+                # request. Do not replay it against a different version or
+                # prevent subsequent queries from returning the other issues.
+                logger.info("[GatewayExtensions] ignoring stale enable for %s@%s", package_id, version)
+            else:
+                self._accepted_roots.add(root)
+                report = await self._enable_version_locked(package_id, version)
+                if report.status != "SUCCESS":
+                    raise ValueError("The plugin could not be enabled after resolving its conflict.")
+                from agent_gateway.extensions_v2.management.install_state import ActiveInstance
+
+                state.mark(package_id, version=version, active=True, enabled=True, status="active")
+                state.switch_active_instance(ActiveInstance(package_id, version, "standalone"))
+            self._diagnostics.clear_pending_enable(DOMAIN_GATEWAY, package_id)
+            if self._scan_conflicts():
+                return False
+        candidates = self._diagnostics.candidates(DOMAIN_GATEWAY)
+        if candidates:
+            roots = [root for _, root in candidates]
+            await self._install_batch(roots, resume=True)
+            self._diagnostics.clear_candidates(DOMAIN_GATEWAY, roots=roots)
+        return True
 
     async def begin_shutdown(self) -> None:
         """Reject new operations before the runtime releases handlers."""
@@ -161,6 +427,10 @@ class GatewayPackageManager:
     async def close(self) -> None:
         """Release the process lock held by the shared report."""
 
+        if self._conflict_retry_task is not None:
+            self._conflict_retry_task.cancel()
+            await asyncio.gather(self._conflict_retry_task, return_exceptions=True)
+            self._conflict_retry_task = None
         if self._report is None:
             return
         await self._report.close()
@@ -174,7 +444,11 @@ class GatewayPackageManager:
         # Before the startup plan has been read (for example a manager created
         # outside the runtime) the store is the only source of truth; after it
         # the snapshot filters directories that never completed an install.
-        roots = sorted(self._accepted_roots) if self._startup_loaded else self._store.list_installed()
+        roots = (
+            sorted(self._accepted_roots)
+            if self._startup_roots is not None or self._startup_loaded
+            else self._store.list_installed()
+        )
         for root in roots:
             if not root.is_dir() or not has_manifest(root):
                 continue
@@ -218,6 +492,12 @@ class GatewayPackageManager:
             (Path(self.install_dir) / package_id / version).resolve()
         )
         return registered
+
+    def register_peer_startup_root(self, package_id: str, version: str, root: Path) -> None:
+        """Make AgentServer members available to the shared startup plan only."""
+
+        registered = self._store.register_managed_root(package_id, version, root, match_domain=False)
+        self._peer_startup_members[package_id, version] = registered
 
     def accept_version(self, package_id: str, version: str) -> None:
         """Accept a standalone copy the AgentServer wrote after this host's startup snapshot."""
@@ -372,6 +652,7 @@ class GatewayPackageManager:
         """Copy each Gateway source into the shared store and publish it."""
 
         async with self._lock:
+            self.ensure_install_allowed()
             if self._report is None:
                 reports = [await self._legacy_install_path(Path(path)) for path in paths]
             else:
@@ -405,6 +686,8 @@ class GatewayPackageManager:
         """
 
         async with self._lock:
+            if source is not None:
+                self.ensure_install_allowed()
             report = await self._enable_version_locked(
                 package_id, version, source=source, skip_dependencies=skip_dependencies,
             )
@@ -648,7 +931,9 @@ class GatewayPackageManager:
         token: PackageOperationToken | None = None
         report: ActivationReport | None = None
         try:
-            token = await service.begin_operation(manifest, "uninstall")
+            token = await service.begin_operation(
+                manifest, "uninstall", retained_active=self._runtime.active_record(package_id), removal_root=root,
+            )
             await service.validate_operation(token, manifest, "uninstall")
             with service.operation_scope(token):
                 await run_file_operation(
@@ -758,7 +1043,9 @@ class GatewayPackageManager:
         token: PackageOperationToken | None = None
         report: ActivationReport | None = None
         try:
-            token = await service.begin_operation(manifest, "uninstall")
+            token = await service.begin_operation(
+                manifest, "uninstall", retained_active=None if is_active else self._runtime.active_record(package_id),
+            )
             await service.validate_operation(token, manifest, "uninstall")
             if is_active:
                 await self._close_splashes(package_id)
@@ -801,8 +1088,10 @@ class GatewayPackageManager:
 
     # ── shared-report install ─────────────────────────────────────────────
 
-    async def _install_batch(self, paths: Sequence[Path]) -> list[ActivationReport]:
+    async def _install_batch(self, paths: Sequence[Path], *, resume: bool = False) -> list[ActivationReport]:
         assert self._report is not None
+        if not resume:
+            self.ensure_install_allowed()
         reports: list[ActivationReport] = []
         opened_sources = []
         parsed: list[tuple[Manifest, Path]] = []
@@ -833,6 +1122,18 @@ class GatewayPackageManager:
             if not parsed:
                 return reports
 
+            if not resume:
+                self.ensure_install_allowed()
+
+            if not resume and len({manifest.package_id for manifest, _ in parsed}) == len(parsed):
+                existing = self._diagnostics.candidates(DOMAIN_GATEWAY) if self._diagnostics else ()
+                issues = self._scan_conflicts(tuple(root for _, root in parsed))
+                if issues or existing:
+                    self._diagnostics.stage(DOMAIN_GATEWAY, parsed)
+                    self._scan_conflicts()
+                    self._start_conflict_retry()
+                    return reports
+
             switches: list[tuple[Manifest, Path]] = []
             candidates: list[tuple[Manifest, Path]] = []
             counts: dict[str, int] = {}
@@ -855,6 +1156,22 @@ class GatewayPackageManager:
                 if (self.install_dir / manifest.package_id / manifest.version).is_dir():
                     # Keep the stored copy; Core refuses to overwrite it.
                     candidates.append((manifest, root))
+                    continue
+                if active is not None and not manifest.enable:
+                    # A disabled additional version is storage only. Admitting
+                    # an activation would replace/reject the existing active
+                    # report row. The immutable copy keeps that row and runtime
+                    # untouched, as the AgentServer container path does.
+                    try:
+                        copied = await run_file_operation(
+                            lambda: PackageManager(
+                                self.install_dir, allowed_domains=(DOMAIN_GATEWAY, DOMAIN_AGENT_SERVER),
+                            ).copy_into_store(root, manifest)
+                        )
+                        self._accepted_roots.add(copied.resolve())
+                        reports.append(_success(manifest.package_id, "install", active=active))
+                    except ExtensionFailure as exc:
+                        reports.append(_failure(manifest.package_id, "install", exc.as_error()))
                     continue
                 if active is not None and active.version != manifest.version and manifest.enable:
                     switches.append((manifest, root))
@@ -879,6 +1196,7 @@ class GatewayPackageManager:
                 self._runtime.active_package_records(),
                 _host_version(),
                 external_packages=states,
+                conflict_detection=True,
             )
             if resolved.fatal is not None:
                 for manifest, _ in candidates:
@@ -896,7 +1214,7 @@ class GatewayPackageManager:
 
             for manifest in resolved.ordered:
                 blocked = sorted(
-                    item.package_id for item in manifest.requires_packages if item.package_id in failed
+                    item.package_id for item in manifest.requires_packages if manifest.enable and item.package_id in failed
                 )
                 if blocked:
                     failed.add(manifest.package_id)
@@ -994,7 +1312,9 @@ class GatewayPackageManager:
                 )
             self._store.validate_manifest(manifest, match_domain=False)
             await self.discard_stale_report_row(manifest.package_id)
-            token = await service.begin_operation(manifest, "install", startup=startup)
+            token = await service.begin_operation(
+                manifest, "install", startup=startup, skip_dependencies=not manifest.enable,
+            )
             await service.wait_for_dependencies(token)
             await service.validate_operation(token, manifest, "install")
             with service.operation_scope(token):
@@ -1002,7 +1322,10 @@ class GatewayPackageManager:
                     lambda: self._store.copy_into_store(source_root, manifest)
                 )
             created = root != Path(source_root).resolve()
-            report = await self._publish_manifest(manifest, root, "install")
+            report = (
+                await self._publish_manifest(manifest, root, "install")
+                if manifest.enable else _success(manifest.package_id, "install", active=None)
+            )
             if report.status == "SUCCESS":
                 self._accepted_roots.add(root.resolve())
             if report.status != "SUCCESS" and created and self._runtime.active_record(
@@ -1651,7 +1974,8 @@ class GatewayPackageManager:
         """Delete exactly ``<store>/<id>/<version>``, never a registered member root."""
 
         for part in (package_id, version):
-            if not part or part in {".", ".."} or "/" in part or "\\" in part:
+            invalid_name = not part or part in {".", ".."}
+            if invalid_name or "/" in part or "\\" in part:
                 raise ExtensionFailure(
                     StatusCode.EXTENSION_INSTALL_COPY_FAILED,
                     reason="refusing to delete a package path with invalid components",

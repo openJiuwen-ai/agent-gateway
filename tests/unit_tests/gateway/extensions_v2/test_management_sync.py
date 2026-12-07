@@ -9,6 +9,19 @@ import pytest
 from agent_gateway.channel_manager.web import extension_package_handlers as handlers
 
 
+def test_cancelled_candidate_has_no_installed_versions_or_read_error(tmp_path, monkeypatch, caplog):
+    from types import SimpleNamespace
+    from agent_gateway.extensions_v2 import assembly
+
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(enabled=True, install_dir=tmp_path),
+        packages=SimpleNamespace(active_records=lambda: ()),
+    )
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    assert handlers._gateway_package_state("demo.cancelled") == (None, None, frozenset())
+    assert "could not read the installed" not in caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ok", [True, False])
 async def test_management_sync_runs_after_failed_responses(monkeypatch, ok: bool) -> None:
@@ -156,6 +169,128 @@ class _FakeManager:
         return self.domains.get(package_id)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("startup_pending", [False, True])
+async def test_conflict_choice_follows_staging_owner_before_installed_domain(monkeypatch, tmp_path, startup_pending):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from agent_gateway.extensions_v2 import assembly
+
+    manager = SimpleNamespace(
+        get_package_domain=AsyncMock(return_value="gateway"),
+        resolve_conflict=AsyncMock(return_value={"resolved": True, "conflicts": []}),
+        startup_pending=startup_pending,
+    )
+    runtime = SimpleNamespace(packages=manager, config=SimpleNamespace(report_path=tmp_path / "report.yaml"))
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    monkeypatch.setattr(handlers, "ConflictDiagnostics", lambda _: SimpleNamespace(
+        candidates=lambda owner: (("demo.gateway", tmp_path / "staged"),) if owner == "agentserver" else (),
+        pending_enables=lambda: {},
+    ))
+
+    handled = await handlers._resolve_gateway_conflict(
+        _FakeChannel(), object(), "req", {"issue_id": "issue", "package_id": "demo.gateway", "enable": False},
+    )
+
+    assert handled is startup_pending
+    if startup_pending:
+        manager.resolve_conflict.assert_awaited_once()
+    else:
+        manager.resolve_conflict.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_conflict_query_is_forwarded_when_gateway_runtime_is_unavailable(monkeypatch):
+    from agent_gateway.extensions_v2 import assembly
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    proxy = AsyncMock()
+    monkeypatch.setattr(handlers, "proxy_unary_request", proxy)
+    channel = _FakeChannel()
+
+    await handlers._forward_query_with_local_state(
+        channel=channel, resolve_client=lambda: object(), ws=object(), req_id="req",
+        params={"conflicts": True, "locale": "zh"}, session_id=None, user_id=None,
+    )
+
+    proxy.assert_awaited_once()
+    assert proxy.call_args.kwargs["params"] == {"conflicts": True, "locale": "zh"}
+    assert channel.responses == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["extensions.v2.install", "extensions.v2.import"])
+@pytest.mark.parametrize("locale", ["zh", "en"])
+async def test_new_install_is_refused_before_forwarding_during_startup(monkeypatch, method, locale):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from agent_gateway.extensions_v2 import assembly
+    from openjiuwen.core.extension.conflicts import StartupConflictPendingError
+
+    runtime = SimpleNamespace(packages=SimpleNamespace(
+        ensure_install_allowed=Mock(side_effect=StartupConflictPendingError),
+    ))
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    forwarded = AsyncMock()
+    monkeypatch.setattr(handlers, "_forward_with_member_sync", forwarded)
+    channel = _FakeChannel()
+    handlers.register_extension_package_handlers(channel, lambda: object())
+
+    await channel.methods[method](object(), "req", {"locale": locale, "package_ids": ["demo.plugin"]}, None)
+
+    forwarded.assert_not_awaited()
+    assert channel.responses[0]["ok"] is False
+    assert channel.responses[0]["error"] == StartupConflictPendingError().message(locale)
+    assert channel.responses[0]["code"] is None
+
+
+@pytest.mark.asyncio
+async def test_import_inspection_remains_available_during_startup(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from agent_gateway.extensions_v2 import assembly
+    from openjiuwen.core.extension.conflicts import StartupConflictPendingError
+
+    guard = Mock(side_effect=StartupConflictPendingError)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: SimpleNamespace(
+        packages=SimpleNamespace(ensure_install_allowed=guard),
+    ))
+    forwarded = AsyncMock()
+    monkeypatch.setattr(handlers, "_forward_with_member_sync", forwarded)
+    channel = _FakeChannel()
+    handlers.register_extension_package_handlers(channel, lambda: object())
+    params = {"path": "/tmp/demo.zip", "inspect": True}
+
+    await channel.methods["extensions.v2.import"](object(), "req", params, None)
+
+    guard.assert_not_called()
+    forwarded.assert_awaited_once()
+    assert forwarded.call_args.kwargs["params"] == params
+    assert channel.responses == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locale", ["zh", "en"])
+async def test_local_cli_refuses_new_installs_during_startup(monkeypatch, locale):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+    from agent_gateway.extensions_v2.management import local_cli
+    from openjiuwen.core.extension.conflicts import StartupConflictPendingError
+
+    monkeypatch.setattr(local_cli, "LocalControl", lambda _name, handle, **_kwargs: SimpleNamespace(
+        start=AsyncMock(), close=AsyncMock(), handler=handle,
+    ))
+    runtime = SimpleNamespace(packages=SimpleNamespace(
+        ensure_install_allowed=Mock(side_effect=StartupConflictPendingError),
+    ))
+    control = await local_cli.start_local_cli(runtime)
+
+    response = await control.handler("install", {"paths": ["missing.zip"], "locale": locale})
+
+    assert response == {"ok": False, "payload": {"error": StartupConflictPendingError().message(locale)}}
+
+
 def _query_fixture() -> tuple[_FakeManager, dict]:
     local_state = {
         "active": [
@@ -248,6 +383,36 @@ async def test_query_merges_gateway_state_into_agentserver_response(monkeypatch)
     assert merged["published"] == {"workswarm.theme": ["theme"], "token.weather.glass": ["weather"]}
     # Installed-but-inactive ids are not successful activations.
     assert set(merged["package_ids"]) == {"workswarm.theme", "token.weather.glass"}
+
+
+@pytest.mark.asyncio
+async def test_conflict_query_reads_current_snapshot_without_forwarding(monkeypatch, tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from e2a.message import ReqMethod
+
+    from agent_gateway.extensions_v2 import assembly
+
+    class Manager:
+        async def conflict_snapshot(self, locale):
+            assert locale == "en"
+            return [{"id": "stable", "message": "A requires B", "packages": ["a", "b"],
+                     "options": ["a"], "domain": "agentserver"}]
+
+    monkeypatch.setattr(
+        assembly, "get_gateway_runtime",
+        lambda: SimpleNamespace(config=SimpleNamespace(report_path=tmp_path / "report.yaml"),
+                                packages=Manager()),
+    )
+    channel = _FakeChannel()
+    handlers.register_extension_package_handlers(channel, lambda: None)
+
+    await channel.methods[ReqMethod.EXTENSIONS_V2_QUERY.value](
+        None, "req-conflict", {"conflicts": True, "locale": "en"}, None, None,
+    )
+
+    assert channel.responses[0]["payload"]["conflicts"][0]["message"] == "A requires B"
+    assert "code" not in channel.responses[0]["payload"]["conflicts"][0]
 
 
 @pytest.mark.asyncio
