@@ -9,6 +9,7 @@ import base64
 import json
 import logging
 import ssl
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
@@ -19,6 +20,14 @@ import httpx
 from agent_gateway.common.security.link_tls import ClientTLS, LinkTLSError
 
 logger = logging.getLogger(__name__)
+
+#: etcd sends progress notifications at its own cadence (server-decided, load
+#: dependent), so the read timeout must stay comfortably above it. A silent
+#: connection -- peer power loss sends no close signal -- is only detectable by
+#: the absence of *any* bytes, progress notifications included.
+_WATCH_PROGRESS_NOTIFY = True
+_WATCH_READ_TIMEOUT = 60.0
+_WATCH_RECONCILE_SECONDS = 300.0
 
 
 class EtcdError(RuntimeError):
@@ -251,8 +260,23 @@ class EtcdJsonClient:
         prefix: bytes,
         *,
         start_revision: int | None = None,
+        read_timeout_seconds: float | None = None,
+        reconcile_seconds: float | None = None,
     ) -> AsyncIterator[list[EtcdKv]]:
-        """Yield batches of changed kvs until the stream dies."""
+        """Yield batches of changed kvs until the stream dies.
+
+        ``read_timeout_seconds`` bounds the silence between *any* two reads.
+        With ``progress_notify`` enabled etcd answers an idle watcher with
+        event-less responses, so a healthy connection keeps producing bytes and
+        a silent one is a dead peer rather than an idle one. ``None`` disables
+        the timeout (previous behaviour).
+
+        ``reconcile_seconds`` ends the stream periodically even when it looks
+        healthy, so the caller's reconnect path re-ranges the whole prefix.
+        Callers already full-read on every reconnect, so this turns a
+        "connection alive but no longer delivering" fault into a bounded stall
+        instead of an unbounded one. ``None`` disables periodic reconciliation.
+        """
         if not self._endpoints:
             raise EtcdError("etcd endpoints are empty")
         client = await self._http()
@@ -260,10 +284,17 @@ class EtcdJsonClient:
             "create_request": {
                 "key": _b64(prefix),
                 "range_end": _b64(prefix_range_end(prefix)),
+                "progress_notify": _WATCH_PROGRESS_NOTIFY,
             }
         }
         if start_revision is not None and int(start_revision) > 0:
             body["create_request"]["start_revision"] = str(int(start_revision))
+        read_timeout = (
+            _WATCH_READ_TIMEOUT if read_timeout_seconds is None else read_timeout_seconds
+        )
+        reconcile_after = (
+            _WATCH_RECONCILE_SECONDS if reconcile_seconds is None else reconcile_seconds
+        )
         last_error: Exception | None = None
         for _ in range(max(1, len(self._endpoints))):
             base = self._next_base()
@@ -273,12 +304,23 @@ class EtcdJsonClient:
                     "POST",
                     url,
                     json=body,
-                    timeout=None,
+                    timeout=httpx.Timeout(None, read=read_timeout) if read_timeout else None,
                 ) as resp:
                     if resp.status_code >= 400:
                         raise EtcdError(f"{url}: HTTP {resp.status_code}")
+                    deadline = (
+                        time.monotonic() + reconcile_after if reconcile_after else None
+                    )
                     async for events in _iter_watch_events(resp):
-                        yield events
+                        if deadline is not None and time.monotonic() >= deadline:
+                            # End the stream cleanly: the caller's loop re-ranges
+                            # the whole prefix and re-watches. Raising here would
+                            # route a healthy periodic reconcile through the
+                            # backoff path and add needless delay.
+                            logger.info("[etcd] watch reconcile interval reached endpoint=%s", base)
+                            return
+                        if events:
+                            yield events
                 return
             except (httpx.HTTPError, EtcdError, json.JSONDecodeError) as exc:
                 last_error = exc
@@ -288,6 +330,12 @@ class EtcdJsonClient:
 
 
 async def _iter_watch_events(resp: httpx.Response) -> AsyncIterator[list[EtcdKv]]:
+    """Yield one batch per decoded watch response, progress ones included.
+
+    Progress notifications carry no events, so the caller receives an empty
+    batch for them. Surfacing them (rather than filtering them out) is what
+    lets the periodic reconcile deadline advance on an idle-but-healthy stream.
+    """
     decoder = json.JSONDecoder()
     buf = ""
     async for chunk in resp.aiter_text():
@@ -299,9 +347,7 @@ async def _iter_watch_events(resp: httpx.Response) -> AsyncIterator[list[EtcdKv]
             except json.JSONDecodeError:
                 break
             buf = buf[idx:].lstrip()
-            events = _extract_watch_kvs(obj)
-            if events:
-                yield events
+            yield _extract_watch_kvs(obj)
 
 
 def _extract_watch_kvs(obj: Any) -> list[EtcdKv]:
