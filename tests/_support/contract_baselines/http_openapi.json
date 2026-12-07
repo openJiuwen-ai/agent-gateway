@@ -31,6 +31,22 @@
           "session_id": "web_xxx"
         },
         "properties": {
+          "content": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "与 query 同义；结构化入站时常与 query 同时携带",
+            "title": "Content"
+          },
           "enable_streaming": {
             "default": true,
             "title": "Enable Streaming",
@@ -49,9 +65,17 @@
             "title": "Mode"
           },
           "query": {
-            "description": "用户消息，对齐 RPC chat.send",
-            "title": "Query",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "additionalProperties": true,
+                "type": "object"
+              }
+            ],
+            "description": "用户消息或结构化 content（对齐 RPC chat.send 的 query/content）",
+            "title": "Query"
           },
           "session_id": {
             "description": "已有会话 id（先 POST /sessions）",
