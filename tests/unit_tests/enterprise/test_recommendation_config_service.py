@@ -11,12 +11,16 @@ pytest.importorskip("e2a")
 from agent_gateway.enterprise.config.manager_config.core.template.recommendation_template import (
     _build_row_from_template,
     _merge_switches_for_create,
+    update_recommendation_template,
 )
 from agent_gateway.enterprise.config.manager_config.schemas.recommendation_fields import (
     DEFAULT_RECOMMENDATION_SWITCHES,
     normalize_recommendation_model,
     normalize_recommendation_switches,
     validate_recommendation_data,
+)
+from agent_gateway.enterprise.config.manager_config.schemas.template_schemas import (
+    RecommendationTemplateUpdateRequest,
 )
 
 
@@ -73,3 +77,31 @@ def test_build_row_from_template_applies_defaults_and_data() -> None:
     assert row["prompt_enabled"] is True
     assert row["model"] == "llm-small"
     assert row["data"] == {"extra": True}
+
+
+@pytest.mark.asyncio
+async def test_update_rejects_blank_template_name() -> None:
+    """update 与 create 一致：template_name 去空白后不能为空。"""
+    existing = {"template_id": "rec-1", "template_name": "旧名"}
+    blank = RecommendationTemplateUpdateRequest.model_validate(
+        {"template_name": "   "}
+    )
+    with pytest.raises(ValueError, match="non-empty template_name"):
+        await update_recommendation_template(
+            repo=None,  # type: ignore[arg-type]
+            template_id="rec-1",
+            request=blank,
+            existing=existing,
+        )
+
+    class _NullNameRequest:
+        def model_dump(self, *, exclude_unset: bool = True) -> dict:
+            return {"template_name": None}
+
+    with pytest.raises(ValueError, match="non-empty template_name"):
+        await update_recommendation_template(
+            repo=None,  # type: ignore[arg-type]
+            template_id="rec-1",
+            request=_NullNameRequest(),  # type: ignore[arg-type]
+            existing=existing,
+        )

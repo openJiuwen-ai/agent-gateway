@@ -49,8 +49,13 @@ async def update_recommendation_template(
         return None
 
     updates = request.model_dump(exclude_unset=True)
-    if "template_name" in updates and updates["template_name"] is not None:
-        updates["template_name"] = updates["template_name"].strip()
+    if "template_name" in updates:
+        name_raw = updates["template_name"]
+        if name_raw is None or not str(name_raw).strip():
+            raise ValueError(
+                "recommendation_templates.update requires non-empty template_name"
+            )
+        updates["template_name"] = str(name_raw).strip()
 
     bool_payload = {
         key: updates[key]

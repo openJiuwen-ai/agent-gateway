@@ -4399,6 +4399,74 @@
         ]
       }
     },
+    "/api/v1/sessions/{session_id}/prompt-suggestions": {
+      "get": {
+        "description": "读当前会话输入框推荐词",
+        "operationId": "webhttp_prompt_suggestion_get_GET__sessions__session_id__prompt_suggestions_api_v1_sessions__session_id__prompt_suggestions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读当前会话输入框推荐词",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/prompt-suggestions/events": {
+      "post": {
+        "description": "上报推荐词展示/采纳/忽略",
+        "operationId": "webhttp_prompt_suggestion_event_POST__sessions__session_id__prompt_suggestions_events_api_v1_sessions__session_id__prompt_suggestions_events_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "上报推荐词展示/采纳/忽略",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/api/v1/sessions/{session_id}/team/history": {
       "get": {
         "description": "读取团队面板历史",
