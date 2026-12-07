@@ -102,7 +102,6 @@ def _ssh_channel(
 class FakeYuanRongClient:
     def __init__(self) -> None:
         self.server_ready = True
-        self.function_version_urn = "urn:test:function:1"
         self.agent_namespace = "default"
         self.frontend_endpoint = "http://yuanrong.test:8888"
         self.send_calls = 0
@@ -110,7 +109,6 @@ class FakeYuanRongClient:
         self.create_payloads: list[dict[str, Any]] = []
         self.delete_calls: list[str] = []
         self.config = SimpleNamespace(token="test-adx-token")
-        self.push_handler = None
         self.ws_connect_uris: list[str] = []
         self.wait_running_calls: list[str] = []
         self.get_info_statuses: list[str] = []
@@ -201,18 +199,6 @@ class FakeYuanRongClient:
             channel_id=str(envelope.channel or ""),
             is_complete=True,
         )
-
-    def set_or_update_server_config(
-        self,
-        *,
-        config: dict[str, Any],
-        env: dict[str, str] | None = None,
-    ) -> None:
-        del env
-        self.server_config = config
-
-    def set_server_push_handler(self, handler) -> None:
-        self.push_handler = handler
 
 
 class FakeAgentWsClient:
@@ -3525,7 +3511,6 @@ def test_load_router_config_disconnect_cleanup_knobs(monkeypatch) -> None:
     base_agent_client = {
         "type": "agentos_router",
         "frontend_endpoint": "http://yuanrong.test",
-        "function_version_urn": "urn:test",
     }
     monkeypatch.delenv("DISCONNECT_CLEANUP_TIMEOUT_SECONDS", raising=False)
 
@@ -3570,7 +3555,6 @@ def test_load_router_config_connect_warmup_knobs() -> None:
     base_agent_client = {
         "type": "agentos_router",
         "frontend_endpoint": "http://yuanrong.test",
-        "function_version_urn": "urn:test",
     }
 
     defaults = load_router_config({"gateway": {"agent_client": base_agent_client}})
@@ -3627,7 +3611,6 @@ def test_load_router_config_agent_key_fields() -> None:
             "agent_client": {
                 "type": "agentos_router",
                 "frontend_endpoint": "http://yuanrong.test",
-                "function_version_urn": "urn:test",
             },
             "agentos": {
                 "agent_key_fields": ["user_id", "agent_type", "session_id"],
@@ -3652,7 +3635,6 @@ def test_load_router_config_agent_key_fields() -> None:
             "gateway": {
                 "agent_client": {
                     "frontend_endpoint": "http://yuanrong.test",
-                    "function_version_urn": "urn:test",
                 }
             }
         }
@@ -3666,7 +3648,6 @@ def test_load_router_config_sandbox_idle_knobs(monkeypatch) -> None:
     base_agent_client = {
         "type": "agentos_router",
         "frontend_endpoint": "http://yuanrong.test",
-        "function_version_urn": "urn:test",
     }
     monkeypatch.delenv("SANDBOX_IDLE_TIMEOUT_SECONDS", raising=False)
 
@@ -3726,7 +3707,6 @@ def test_load_router_config_agent_sandbox_resources(monkeypatch) -> None:
     base_agent_client = {
         "type": "agentos_router",
         "frontend_endpoint": "http://yuanrong.test",
-        "function_version_urn": "urn:test",
     }
     monkeypatch.delenv("AGENTOS_BUILTIN_AGENT_CPU", raising=False)
     monkeypatch.delenv("AGENTOS_BUILTIN_AGENT_MEMORY", raising=False)
@@ -3816,7 +3796,6 @@ def test_load_router_config_probe_knobs(monkeypatch) -> None:
     base_agent_client = {
         "type": "agentos_router",
         "frontend_endpoint": "http://yuanrong.test",
-        "function_version_urn": "urn:test",
     }
     for name in (
         "AGENTOS_WAIT_RUNNING_TIMEOUT_SECONDS",
@@ -3924,7 +3903,6 @@ def test_load_router_config_clamps_wait_running_below_probe_budget(
     base_agent_client = {
         "type": "agentos_router",
         "frontend_endpoint": "http://yuanrong.test",
-        "function_version_urn": "urn:test",
     }
     for name in (
         "AGENTOS_WAIT_RUNNING_TIMEOUT_SECONDS",
@@ -4051,7 +4029,6 @@ async def test_agentos_extension_registers_when_selected(
             "agent_client": {
                 "type": selector,
                 "frontend_endpoint": "http://yuanrong.test",
-                "function_version_urn": "urn:test",
             },
         }
     }

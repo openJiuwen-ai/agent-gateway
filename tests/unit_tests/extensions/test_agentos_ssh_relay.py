@@ -280,7 +280,6 @@ def test_load_router_config_parses_ssh_block() -> None:
             "agent_client": {
                 "type": "agentos_router",
                 "frontend_endpoint": "http://yuanrong.test",
-                "function_version_urn": "urn:test",
             },
             "agentos": {
                 "ssh": {"port": 2222},
@@ -307,7 +306,6 @@ def test_load_router_config_ssh_channel_requires_enabled() -> None:
             "agent_client": {
                 "type": "agentos_router",
                 "frontend_endpoint": "http://yuanrong.test",
-                "function_version_urn": "urn:test",
             },
         },
         "channels": {
