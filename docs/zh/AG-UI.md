@@ -26,6 +26,10 @@ uv run agent-gateway --port 19000
 
 入口复用 WebChannel 的认证，未配置认证时使用匿名身份。身份与权限由服务端确定，不能通过应用状态覆盖。
 
+### 生产部署建议
+
+生产环境应配置认证，或通过前置反向代理限制 `/api/ag-ui/run` 的浏览器来源。Origin 限制仅约束浏览器跨域访问。对公网或不受信任的网络开放时，应要求调用方提供有效凭据。
+
 ## 3. 发起对话
 
 请求使用 `Content-Type: application/json` 和 `Accept: text/event-stream`。下面是首轮请求体：

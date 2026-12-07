@@ -32,6 +32,8 @@ Entry points: `agent-gateway` (gateway + channels) and `agent-gateway-acp` (ACP 
 
 AG-UI is enabled by default on WebChannel. `POST /api/ag-ui/run` accepts requests from any origin.
 
+In production, configure authentication or use a reverse proxy to restrict browser origins for `/api/ag-ui/run`. Origin restrictions apply to cross-origin browser access. Require valid credentials when exposing the endpoint to public or untrusted networks.
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel bind host |
