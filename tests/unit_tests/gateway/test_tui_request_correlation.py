@@ -122,6 +122,54 @@ async def pair(request):
             await channel.stop()
 
 
+@pytest.fixture
+def direct_worker_pair(pair):
+    binding = build_cli_route_binding(
+        CliRouteBindParams(path="/tui", agent_client=SimpleNamespace(direct_worker_websocket=True)),
+    )
+    pair.route.forward_methods = binding.forward_methods
+    pair.route.forward_no_local_handler_methods = binding.forward_no_local_handler_methods
+    return pair
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["rns.list", "rns.restore", "rns.status"])
+async def test_non_direct_tui_blocks_rns_even_when_unknown_methods_are_forwarded(pair, method, monkeypatch):
+    monkeypatch.delenv("AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS", raising=False)
+    ws = pair.sockets[0]
+
+    await pair.request(ws, "rns-denied", method, "old-0")
+
+    assert pair.forwarded == []
+    response = ws.frames[-1]
+    assert (response["id"], response["ok"], response["code"]) == ("rns-denied", False, "METHOD_NOT_ALLOWED")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("agent_type", "is_stream", "params", "code", "error_text"), [
+    ("external", False, {"session_id": "old-0"}, "UNSUPPORTED", "JiuwenSwarm"),
+    ("jiuwenswarm", True, {"session_id": "old-0"}, "BAD_REQUEST", "unary"),
+    ("jiuwenswarm", False, {}, "BAD_REQUEST", "session_id"),
+    ("jiuwenswarm", False, {"session_id": "../invalid"}, "BAD_REQUEST", "session_id"),
+])
+async def test_direct_tui_rejects_invalid_rns_requests(
+    direct_worker_pair, agent_type, is_stream, params, code, error_text,
+):
+    pair = direct_worker_pair
+    ws = pair.sockets[0]
+    ws._gateway_agent_type = agent_type
+    frame = json.dumps({
+        "type": "req", "id": "rns-denied", "method": "rns.list", "is_stream": is_stream, "params": params,
+    })
+
+    await pair.server._handle_raw_message(ws, frame, "/tui", pair.route)
+
+    assert pair.forwarded == []
+    response = ws.frames[-1]
+    assert (response["id"], response["ok"], response["code"]) == ("rns-denied", False, code)
+    assert error_text in response["error"]
+
+
 @pytest.mark.asyncio
 async def test_identical_client_ids_route_replies_and_references_to_their_own_socket(pair):
     requests = [await pair.send(index, "req-1") for index in range(2)]
@@ -542,6 +590,41 @@ async def test_only_a_reconnecting_windows_own_request_reattaches(pair):
 
     await pair.request(fresh, "c-own", "mode.get", "old-0")
     assert pair.server.is_session_bound_to_client("tui", "old-0", fresh)
+
+
+@pytest.mark.asyncio
+async def test_rns_forwards_without_taking_over_detached_tui_session(direct_worker_pair):
+    pair = direct_worker_pair
+    stream = await _drop_mid_stream(pair)
+    server = pair.server
+    session_id = "old-0"
+    record = server._detached_tui_sessions[session_id]
+    assert stream.id in record.origins
+    fresh = _Socket(pair.sockets[0]._gateway_user_id)
+    unscheduled = pair.handler.unscheduled.copy()
+
+    for method in ("rns.list", "rns.restore", "rns.status"):
+        before = len(pair.forwarded)
+        await pair.request(fresh, method, method, session_id)
+        assert len(pair.forwarded) == before + 1
+        forwarded = pair.forwarded[-1]
+        assert forwarded.req_method == method
+        assert forwarded.session_id == session_id
+        await pair.respond(forwarded)
+        await _settle()
+        assert (fresh.frames[-1]["id"], fresh.frames[-1]["ok"]) == (method, True)
+        assert not server.is_session_bound_to_client("tui", session_id, fresh)
+        assert server._detached_tui_sessions[session_id] is record
+        assert pair.handler.unscheduled == unscheduled
+
+    await _stream_more(pair, stream)
+    assert fresh.contents() == []
+
+    await pair.request(fresh, "ordinary", "mode.get", session_id)
+    assert server.is_session_bound_to_client("tui", session_id, fresh)
+    assert session_id not in server._detached_tui_sessions
+    await _stream_more(pair, stream)
+    assert fresh.contents() == ["still-streaming"]
 
 
 @pytest.mark.asyncio

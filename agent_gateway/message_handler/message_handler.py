@@ -59,6 +59,7 @@ from agent_gateway.common.mode_matrix import (
     is_team_mode,
 )
 from agent_gateway.common.cron_events import CRON_SESSION_STREAM_KEY
+from agent_gateway.common.protocol_compat import RNS_METHODS
 from agent_gateway.hooks.handler import GatewayHookHandler
 from agent_gateway.im_pipeline.im_session_input import (
     prepare_im_session_input,
@@ -5909,10 +5910,12 @@ class MessageHandler(ABC):
                 # V2: _apply_channel_state has resolved msg.session_id to the real team
                 # session_id and injected params.mode; register GodView now so it lands
                 # under the same session team-event dispatch uses.
-                await self._maybe_register_godview(msg)
+                rns_control = getattr(msg.req_method, "value", msg.req_method) in RNS_METHODS
+                if not rns_control:
+                    await self._maybe_register_godview(msg)
 
                 # Gateway hook: UserPromptSubmit
-                if self._gateway_hook_handler:
+                if self._gateway_hook_handler and not rns_control:
                     try:
                         params = msg.params if isinstance(msg.params, dict) else {}
                         prompt_text = str(params.get("query") or params.get("content") or "")

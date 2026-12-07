@@ -34,6 +34,7 @@ class SouthboundAgentClient(AgentServerClient):
     configured URI with retries during startup.
     managed_routing identifies managed per-user routing when selecting
     application policies.
+    direct_worker_websocket identifies a fixed WebSocket connection to an AgentServer.
     """
 
     agent_client_mode: str | None = None
@@ -41,6 +42,7 @@ class SouthboundAgentClient(AgentServerClient):
     shared_directory_layout = False
     requires_initial_connection = False
     managed_routing = False
+    direct_worker_websocket = False
 
 
 class StaticAgentClient(SouthboundAgentClient):
@@ -48,6 +50,7 @@ class StaticAgentClient(SouthboundAgentClient):
 
     agent_client_mode = "websocket"
     requires_initial_connection = True
+    direct_worker_websocket = True
 
     def __init__(self, control: StaticControl, router: RoutePolicy, transport: StaticWebSocketTransport,
                  *, shared_directory_layout: bool = False,

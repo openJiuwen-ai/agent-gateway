@@ -17,6 +17,7 @@ from agent_gateway.common.config import (
 )
 from agent_gateway.common.config_panel import tui_models_handlers
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
+from agent_gateway.common.protocol_compat import RNS_METHODS
 from agent_gateway.routing.agent_request_timeout import (
     resolve_agent_request_timeout_seconds,
     send_agent_request_with_timeout,
@@ -2755,11 +2756,17 @@ def build_cli_route_binding(bind: CliRouteBindParams) -> GatewayRouteBinding:
         bind_lifecycle = getattr(gateway_server, "_bind_tui_lifecycle_session", None)
         return bind_lifecycle(session_id) if channel_id == "tui" and callable(bind_lifecycle) else None
 
+    rns_methods = (
+        RNS_METHODS
+        if bind.channel_id == "tui"
+        and getattr(_resolve_agent_client(bind.agent_client), "direct_worker_websocket", False) is True
+        else frozenset()
+    )
     return GatewayRouteBinding(
         path=bind.path,
         channel_id=bind.channel_id,
-        forward_methods=CLI_FORWARD_REQ_METHODS,
-        forward_no_local_handler_methods=CLI_FORWARD_NO_LOCAL_HANDLER_METHODS,
+        forward_methods=CLI_FORWARD_REQ_METHODS | rns_methods,
+        forward_no_local_handler_methods=CLI_FORWARD_NO_LOCAL_HANDLER_METHODS | rns_methods,
         install=_install,
         disconnect_handler=_tui_disconnect,
         session_bind_handler=_tui_session_bound,

@@ -40,6 +40,7 @@ class WebSocketAgentServerClient(WebSocketConnection, SouthboundAgentClient):
     shared_directory_layout = True
     agent_client_mode = "websocket"
     requires_initial_connection = True
+    direct_worker_websocket = True
 
     async def _prepare_envelope(self, envelope: E2AEnvelope) -> None:
         await _stamp_expert_packages(envelope)

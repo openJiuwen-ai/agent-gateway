@@ -2,6 +2,7 @@
 """Exercise the running Gateway queue, not just the mode predicates."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -84,6 +85,31 @@ async def receive(handler, rid, *, event_type=None, ok=None):
             if ok is not None and msg.ok != ok:
                 continue
             return msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["rns.list", "rns.restore", "rns.status"])
+async def test_rns_forwards_without_godview_or_prompt_submit(gateway, method):
+    handler, client = gateway
+    godview = AsyncMock()
+    prompt_submit = AsyncMock()
+    handler._maybe_register_godview = godview
+    handler._gateway_hook_handler = SimpleNamespace(on_user_prompt_submit=prompt_submit)
+    request = message(method, channel="tui")
+    request.req_method = method
+
+    await handler.publish_user_messages(request)
+    await receive(handler, method, ok=True)
+
+    assert client.calls[-1].method == method
+    godview.assert_not_called()
+    prompt_submit.assert_not_called()
+
+    await handler.publish_user_messages(message("ordinary", channel="tui"))
+    await receive(handler, "ordinary", ok=True)
+
+    godview.assert_awaited_once()
+    prompt_submit.assert_awaited_once_with("sess-input-gateway", "ordinary")
 
 
 @pytest.mark.asyncio
