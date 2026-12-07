@@ -649,3 +649,24 @@ async def test_malformed_event_entry_does_not_poison_the_batch(monkeypatch):
     assert (ws_a, "session.lifecycle") in delivered_ws_events
     assert (ws_b, "session.lifecycle") in delivered_ws_events
     assert all(e != "session.restored" for _, e in delivered_ws_events)
+
+
+def test_lifecycle_entry_revision_normalization():
+    """整值浮点 revision 与 int 同口径接受（检视意见 C2），非整值仍硬拒。"""
+    base = {
+        "event": "session.lifecycle",
+        "kind": "archive",
+        "completed": True,
+        "payload": {"resource_id": "s1", "revision": 3.0},
+        "result": {"session_id": "s1", "ok": True},
+    }
+    fields = lifecycle_handlers._lifecycle_entry(base)
+    assert fields is not None
+    assert fields.revision == 3 and isinstance(fields.revision, int)
+
+    assert lifecycle_handlers._lifecycle_entry(
+        {**base, "payload": {"resource_id": "s1", "revision": 3.5}}
+    ) is None
+    assert lifecycle_handlers._lifecycle_entry(
+        {**base, "payload": {"resource_id": "s1", "revision": True}}
+    ) is None

@@ -84,7 +84,14 @@ def _lifecycle_entry(entry) -> _ParsedEntry | None:
     revision = payload.get("revision")
     if not isinstance(resource_id, str) or not resource_id:
         return None
-    if isinstance(revision, bool) or not isinstance(revision, int):
+    # revision 是去重与投递序的依据，非整值无法安全归一，硬拒整条事件；
+    # 但整值浮点（如 3.0，服务端序列化差异）与 int 同口径接受，
+    # 对齐 #571 _read_non_negative_int 的处理，避免与 kind 的归一口径不对称
+    if isinstance(revision, bool):
+        return None
+    if isinstance(revision, float) and revision.is_integer():
+        revision = int(revision)
+    elif not isinstance(revision, int):
         return None
     result = entry.get("result")
     if not isinstance(result, dict):
