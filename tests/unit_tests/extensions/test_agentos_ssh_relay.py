@@ -35,7 +35,7 @@ from agent_gateway.extensions.agentos.agentos_router.backend import AgentApiErro
 
 from tests.unit_tests.extensions.test_agentos_router import (
     FakeRegistryClient,
-    FakeYuanRongClient,
+    FakeAdxControlClient,
 )
 
 
@@ -89,7 +89,7 @@ class StubSshRelay:
     def __init__(
         self,
         *,
-        backend_host: str = "frontend.yuanrong.test",
+        backend_host: str = "frontend.adx.test",
         backend_port: int = 2222,
     ) -> None:
         self.ran: list[tuple[str, str, str]] = []
@@ -131,9 +131,9 @@ class StubSshRelay:
 def test_backend_host_from_frontend_endpoint() -> None:
     relay = SshRelay(
         SshSettings(port=2200),
-        endpoint="http://frontend.yuanrong.test:31220",
+        endpoint="http://frontend.adx.test:31220",
     )
-    assert relay.backend_host == "frontend.yuanrong.test"
+    assert relay.backend_host == "frontend.adx.test"
     assert relay.backend_port == 2200
 
 
@@ -208,9 +208,9 @@ async def test_thirdagent_switch_waits_for_sshd_after_create() -> None:
             self.ready_calls.append((instance_id, user_id))
 
     relay = _WaitRelay()
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         AgentManager(),
         ssh_relay=relay,
@@ -226,7 +226,7 @@ async def test_thirdagent_switch_waits_for_sshd_after_create() -> None:
         await client.shutdown()
 
     assert response["ok"] is True
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
     assert relay.ready_calls == [("sbx-1", "alice")]
 
 
@@ -237,7 +237,7 @@ async def test_thirdagent_switch_sshd_not_ready_fails() -> None:
             raise ConnectionRefusedError("SSH connection closed")
 
     client = AgentOSRouterClient(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         FakeRegistryClient(),
         AgentManager(),
         ssh_relay=_WaitRelay(),
@@ -279,7 +279,7 @@ def test_load_router_config_parses_ssh_block() -> None:
         "gateway": {
             "agent_client": {
                 "type": "agentos_router",
-                "frontend_endpoint": "http://yuanrong.test",
+                "frontend_endpoint": "http://adx.test",
             },
             "agentos": {
                 "ssh": {"port": 2222},
@@ -305,7 +305,7 @@ def test_load_router_config_ssh_channel_requires_enabled() -> None:
         "gateway": {
             "agent_client": {
                 "type": "agentos_router",
-                "frontend_endpoint": "http://yuanrong.test",
+                "frontend_endpoint": "http://adx.test",
             },
         },
         "channels": {
@@ -329,7 +329,7 @@ async def test_ssh_relay_creates_instance_and_starts_relay() -> None:
     stub_relay = StubSshRelay()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         FakeRegistryClient(),
         agent_manager,
         ssh_relay=stub_relay,
@@ -356,10 +356,10 @@ async def test_ssh_relay_creates_instance_and_starts_relay() -> None:
 
 @pytest.mark.asyncio
 async def test_ssh_relay_reuses_existing_instance() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     stub_relay = StubSshRelay()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         AgentManager(),
         ssh_relay=stub_relay,
@@ -372,7 +372,7 @@ async def test_ssh_relay_reuses_existing_instance() -> None:
         await client.send_request(_ssh_envelope(second, agent_type="opencode"))
         await asyncio.wait_for(second.done.wait(), timeout=5)
 
-        assert yuanrong.create_calls == 1
+        assert backend.create_calls == 1
         assert [item[1] for item in stub_relay.ran] == ["sbx-1", "sbx-1"]
     finally:
         await client.shutdown()
@@ -381,11 +381,11 @@ async def test_ssh_relay_reuses_existing_instance() -> None:
 @pytest.mark.asyncio
 async def test_ssh_relay_follows_user_current_agent_type() -> None:
     """SSH 未显式指定 agent_type 时，跟随 3rdagent.switch 切换后的用户当前值。"""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     stub_relay = StubSshRelay()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         ssh_relay=stub_relay,
@@ -405,7 +405,7 @@ async def test_ssh_relay_follows_user_current_agent_type() -> None:
         await client.send_request(_ssh_envelope(session, agent_type=None))
         await asyncio.wait_for(session.done.wait(), timeout=5)
 
-        assert yuanrong.create_calls == 1  # switch 已创建，SSH 复用
+        assert backend.create_calls == 1  # switch 已创建，SSH 复用
         assert stub_relay.ran == [("ssh_alice_switch", "sbx-1", "alice")]
         agents = await agent_manager.list_user_agents("alice")
         assert [a.info.agent_type for a in agents] == ["opencode"]
@@ -417,7 +417,7 @@ async def test_ssh_relay_follows_user_current_agent_type() -> None:
 async def test_disconnect_releases_current_agent_type_cache() -> None:
     """客户端生命周期结束时，用户当前 agent_type 缓存随之释放。"""
     client = AgentOSRouterClient(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         FakeRegistryClient(),
         AgentManager(),
         ssh_relay=StubSshRelay(),
@@ -454,7 +454,7 @@ async def test_disconnect_prevents_inflight_switch_from_repopulating_cache() -> 
                 return
 
     client = AgentOSRouterClient(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         FakeRegistryClient(),
         AgentManager(),
         ssh_relay=_GatedWaitRelay(),
@@ -482,7 +482,7 @@ async def test_switch_back_to_builtin_and_runtime_reclaim_release_user_hint() ->
     """运行期切回内置 agent_type 或离线沙箱回收后，对应用户的缓存条目应及时释放。"""
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         FakeRegistryClient(),
         agent_manager,
         ssh_relay=StubSshRelay(),
@@ -526,11 +526,11 @@ async def test_switch_back_to_builtin_and_runtime_reclaim_release_user_hint() ->
 @pytest.mark.asyncio
 async def test_ssh_relay_without_switch_uses_opencode_command_prefix() -> None:
     """未 switch：``ssh ... "opencode ..."`` 按指令首词拉起 opencode。"""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     stub_relay = StubSshRelay()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         ssh_relay=stub_relay,
@@ -542,7 +542,7 @@ async def test_ssh_relay_without_switch_uses_opencode_command_prefix() -> None:
         )
         await asyncio.wait_for(session.done.wait(), timeout=5)
 
-        assert yuanrong.create_calls == 1
+        assert backend.create_calls == 1
         assert stub_relay.ran == [("ssh_alice_opencode_cmd", "sbx-1", "alice")]
         agents = await agent_manager.list_user_agents("alice")
         assert [a.info.agent_type for a in agents] == ["opencode"]
@@ -554,11 +554,11 @@ async def test_ssh_relay_without_switch_uses_opencode_command_prefix() -> None:
 @pytest.mark.asyncio
 async def test_ssh_relay_without_switch_or_command_fails() -> None:
     """未 switch 且无指令前缀：无法选择第三方 sandbox，应失败。"""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     stub_relay = StubSshRelay()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         ssh_relay=stub_relay,
@@ -568,7 +568,7 @@ async def test_ssh_relay_without_switch_or_command_fails() -> None:
         await client.send_request(_ssh_envelope(session, agent_type=None))
         await asyncio.wait_for(session.done.wait(), timeout=5)
 
-        assert yuanrong.create_calls == 0
+        assert backend.create_calls == 0
         assert stub_relay.ran == []
         assert len(stub_relay.failed) == 1
         assert "derived from its first token" in stub_relay.failed[0][1]
@@ -581,10 +581,10 @@ async def test_ssh_relay_without_switch_or_command_fails() -> None:
 @pytest.mark.asyncio
 async def test_ssh_relay_explicit_jiuwenswarm_still_fails() -> None:
     """显式指定内置 agent_type 时仍无 sandbox，应失败。"""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     stub_relay = StubSshRelay()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         AgentManager(),
         ssh_relay=stub_relay,
@@ -594,7 +594,7 @@ async def test_ssh_relay_explicit_jiuwenswarm_still_fails() -> None:
         await client.send_request(_ssh_envelope(session, agent_type="jiuwenswarm"))
         await asyncio.wait_for(session.done.wait(), timeout=5)
 
-        assert yuanrong.create_calls == 0
+        assert backend.create_calls == 0
         assert stub_relay.ran == []
         assert len(stub_relay.failed) == 1
         assert "builtin agent_type has no AgentOS sandbox for SSH" in stub_relay.failed[0][1]
@@ -606,7 +606,7 @@ async def test_ssh_relay_explicit_jiuwenswarm_still_fails() -> None:
 @pytest.mark.asyncio
 async def test_ssh_relay_missing_session_returns_error() -> None:
     client = AgentOSRouterClient(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         FakeRegistryClient(),
         AgentManager(),
         ssh_relay=StubSshRelay(),
@@ -623,7 +623,7 @@ async def test_ssh_relay_missing_session_returns_error() -> None:
 async def test_ssh_relay_without_relay_configured_fails_session() -> None:
     session = _relay_session("ssh_norelay")
     client = AgentOSRouterClient(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         FakeRegistryClient(),
         AgentManager(),
     )
@@ -638,7 +638,7 @@ async def test_ssh_relay_without_relay_configured_fails_session() -> None:
 
 @pytest.mark.asyncio
 async def test_ssh_relay_agent_creation_failure_releases_session() -> None:
-    class FailingEnvironment(FakeYuanRongClient):
+    class FailingEnvironment(FakeAdxControlClient):
         async def create_sandbox(self, **kwargs: Any):
             raise RuntimeError("create failed")
 
@@ -910,7 +910,7 @@ async def test_router_disconnect_cancels_background_ssh_relay() -> None:
 
     session = _relay_session("ssh_drain")
     client = AgentOSRouterClient(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         FakeRegistryClient(),
         AgentManager(),
         ssh_relay=HangingRelay(),
@@ -1056,11 +1056,11 @@ class ConnectFailsRelay(StubSshRelay):
 @pytest.mark.asyncio
 async def test_ssh_relay_connect_unreachable_cleans_up_dead_sandbox() -> None:
     """南向连接网络不可达（重试耗尽）→ 强制清理（删沙箱+注销+移除 runtime）。"""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         registry,
         agent_manager,
         ssh_relay=ConnectFailsRelay(
@@ -1078,8 +1078,8 @@ async def test_ssh_relay_connect_unreachable_cleans_up_dead_sandbox() -> None:
         await asyncio.sleep(0.05)
 
         assert session.exit_code == 1
-        assert yuanrong.create_calls == 1
-        assert yuanrong.delete_calls == ["sbx-1"]
+        assert backend.create_calls == 1
+        assert backend.delete_calls == ["sbx-1"]
         assert len(registry.unregistered) == 1
         agents = await agent_manager.list_user_agents("alice")
         assert agents == []
@@ -1090,11 +1090,11 @@ async def test_ssh_relay_connect_unreachable_cleans_up_dead_sandbox() -> None:
 @pytest.mark.asyncio
 async def test_ssh_relay_connect_auth_failure_keeps_sandbox() -> None:
     """密钥/认证失败（不可重试）→ 沙箱可能正常，不清理。"""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         registry,
         agent_manager,
         ssh_relay=ConnectFailsRelay(RuntimeError("Permission denied")),
@@ -1109,7 +1109,7 @@ async def test_ssh_relay_connect_auth_failure_keeps_sandbox() -> None:
         await asyncio.sleep(0.05)
 
         assert session.exit_code == 1
-        assert yuanrong.delete_calls == []
+        assert backend.delete_calls == []
         assert registry.unregistered == []
         agents = await agent_manager.list_user_agents("alice")
         assert len(agents) == 1
@@ -1117,7 +1117,7 @@ async def test_ssh_relay_connect_auth_failure_keeps_sandbox() -> None:
         await client.shutdown()
 
 
-class _GateDeleteEnvironment(FakeYuanRongClient):
+class _GateDeleteEnvironment(FakeAdxControlClient):
     """delete_sandbox 卡住，模拟北向 cancel 打在清理链 await 上。"""
 
     def __init__(self) -> None:
@@ -1134,11 +1134,11 @@ class _GateDeleteEnvironment(FakeYuanRongClient):
 @pytest.mark.asyncio
 async def test_ssh_relay_cleanup_survives_northbound_cancel() -> None:
     """RELSSH-001b：北向取消 relay 不得打断南向不可达触发的强制清理。"""
-    yuanrong = _GateDeleteEnvironment()
+    backend = _GateDeleteEnvironment()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         registry,
         agent_manager,
         ssh_relay=ConnectFailsRelay(ConnectionRefusedError("SSH connection closed")),
@@ -1150,7 +1150,7 @@ async def test_ssh_relay_cleanup_survives_northbound_cancel() -> None:
         )
         assert response.ok
         await asyncio.wait_for(session.done.wait(), timeout=5)
-        await asyncio.wait_for(yuanrong.delete_started.wait(), timeout=5)
+        await asyncio.wait_for(backend.delete_started.wait(), timeout=5)
 
         relay_task = session.relay_task
         assert relay_task is not None and not relay_task.done()
@@ -1158,7 +1158,7 @@ async def test_ssh_relay_cleanup_survives_northbound_cancel() -> None:
         with pytest.raises(asyncio.CancelledError):
             await asyncio.wait_for(relay_task, timeout=5)
 
-        yuanrong.delete_continue.set()
+        backend.delete_continue.set()
         pending = [task for task in client._background_tasks if not task.done()]
         if pending:
             await asyncio.wait_for(
@@ -1166,11 +1166,11 @@ async def test_ssh_relay_cleanup_survives_northbound_cancel() -> None:
                 timeout=5,
             )
 
-        assert yuanrong.delete_calls == ["sbx-1"]
+        assert backend.delete_calls == ["sbx-1"]
         assert len(registry.unregistered) == 1
         assert await agent_manager.list_user_agents("alice") == []
     finally:
-        yuanrong.delete_continue.set()
+        backend.delete_continue.set()
         await client.shutdown()
 
 
@@ -1178,7 +1178,7 @@ async def test_ssh_relay_cleanup_survives_northbound_cancel() -> None:
 async def test_thirdagent_switch_cleans_dead_runtime_on_instance_unavailable() -> None:
     """wait_running 确认实例不存在时强制清残留 runtime，下次 switch 才能自愈。"""
 
-    class _MissingInstance(FakeYuanRongClient):
+    class _MissingInstance(FakeAdxControlClient):
         async def wait_until_running(self, instance_id: str) -> dict:
             self.wait_running_calls.append(instance_id)
             raise AgentApiError(
@@ -1186,10 +1186,10 @@ async def test_thirdagent_switch_cleans_dead_runtime_on_instance_unavailable() -
                 f"instance_id={instance_id}, last=instance not found"
             )
 
-    yuanrong = _MissingInstance()
+    backend = _MissingInstance()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         ssh_relay=StubSshRelay(),
@@ -1203,8 +1203,8 @@ async def test_thirdagent_switch_cleans_dead_runtime_on_instance_unavailable() -
         )
         assert response["ok"] is False
         assert response["code"] == "SSH_NOT_READY"
-        assert yuanrong.create_calls == 1
-        assert yuanrong.delete_calls == ["sbx-1"]
+        assert backend.create_calls == 1
+        assert backend.delete_calls == ["sbx-1"]
         assert await agent_manager.list_user_agents("alice") == []
     finally:
         await client.shutdown()
@@ -1217,10 +1217,10 @@ async def test_thirdagent_switch_sshd_not_ready_keeps_runtime() -> None:
         async def wait_until_ready(self, instance_id: str, *, user_id: str = "") -> None:
             raise ConnectionRefusedError("SSH connection closed")
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         ssh_relay=_WaitRelay(),
@@ -1234,7 +1234,7 @@ async def test_thirdagent_switch_sshd_not_ready_keeps_runtime() -> None:
         )
         assert response["ok"] is False
         assert response["code"] == "SSH_NOT_READY"
-        assert yuanrong.delete_calls == []
+        assert backend.delete_calls == []
         agents = await agent_manager.list_user_agents("alice")
         assert len(agents) == 1
     finally:

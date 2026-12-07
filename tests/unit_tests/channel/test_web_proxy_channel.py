@@ -98,7 +98,7 @@ def test_web_proxy_config_from_dict_defaults() -> None:
     assert cfg.auth_enabled is False
 
 
-def test_append_tail_yuanrong_query_url() -> None:
+def test_append_tail_keeps_query_string() -> None:
     url = "http://yr:8888/serverless/v1/http?instance=x&port=18789&tenant_id=default"
     assert _append_tail(url, "api/foo") == (
         "http://yr:8888/serverless/v1/http/api/foo"
@@ -599,8 +599,8 @@ async def _proxied_upstream(handler, *, resolver=None, with_releaser: bool = Fal
     """Start an upstream + channel + port client; clean everything up after.
 
     *resolver* overrides the default ``http://127.0.0.1:<port>`` resolver; it
-    takes ``(user_id, agent_type, protocol, upstream_port)`` (e.g. the YuanRong
-    tunnel form with route query). Yields :class:`_ProxyUpstream`.
+    takes ``(user_id, agent_type, protocol, upstream_port)`` (e.g. a tunnel URL
+    that carries the route in its query string). Yields :class:`_ProxyUpstream`.
     """
     runner, upstream_port = await _upstream(handler)
     resolver_calls: list[tuple[str, str, str]] = []

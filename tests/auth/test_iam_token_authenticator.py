@@ -20,7 +20,7 @@ from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 from agent_gateway.extensions.auth.gate import GateEntry, GateOutcome, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentitySource
-from tests.unit_tests.extensions.test_agentos_router import FakeYuanRongClient, _router_client
+from tests.unit_tests.extensions.test_agentos_router import FakeAdxControlClient, _router_client
 
 _LOGGER = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
 _IAM_USER_ID = "d8e63255-9dfd-4aa0-8b59-2b9096442154"
@@ -72,7 +72,7 @@ class TestScenario:
     async def test_router_wires_the_gate_with_the_same_verifier(self):
         """ManagedRouter 用同一个认证器构造门禁，auth_enabled 仍看认证器"""
         iam = _Iam()
-        client = _router_client(FakeYuanRongClient(), auth_client=iam)
+        client = _router_client(FakeAdxControlClient(), auth_client=iam)
         try:
             assert client.auth_enabled is True
             assert client._gate.scenario == "agentos"

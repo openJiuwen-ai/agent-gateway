@@ -99,11 +99,11 @@ def _ssh_channel(
     return SshChannelEndpoint(ip=ip, port=port)
 
 
-class FakeYuanRongClient:
+class FakeAdxControlClient:
     def __init__(self) -> None:
         self.server_ready = True
         self.agent_namespace = "default"
-        self.frontend_endpoint = "http://yuanrong.test:8888"
+        self.frontend_endpoint = "http://adx.test:8888"
         self.send_calls = 0
         self.create_calls = 0
         self.create_payloads: list[dict[str, Any]] = []
@@ -202,10 +202,10 @@ class FakeYuanRongClient:
 
 
 class FakeAgentWsClient:
-    """create 后 WS 直连 instance 的假客户端：send 委托给 FakeYuanRongClient 计数。"""
+    """create 后 WS 直连 instance 的假客户端：send 委托给 FakeAdxControlClient 计数。"""
 
-    def __init__(self, yuanrong: FakeYuanRongClient) -> None:
-        self._backend = yuanrong
+    def __init__(self, backend: FakeAdxControlClient) -> None:
+        self._backend = backend
         self.connected_uris: list[str] = []
         self.disconnected = False
         self.push_handler = None
@@ -247,8 +247,8 @@ class FlakyAgentWsClient(FakeAgentWsClient):
     fail_times = 2
     instances: list["FlakyAgentWsClient"] = []
 
-    def __init__(self, yuanrong: FakeYuanRongClient) -> None:
-        super().__init__(yuanrong)
+    def __init__(self, backend: FakeAdxControlClient) -> None:
+        super().__init__(backend)
         self.connect_attempts = 0
         self.connect_headers: list[dict] = []
         type(self).instances.append(self)
@@ -263,14 +263,14 @@ class FlakyAgentWsClient(FakeAgentWsClient):
 
 
 def _router_client(
-    yuanrong: FakeYuanRongClient,
+    backend: FakeAdxControlClient,
     registry: FakeRegistryClient | None = None,
     agent_manager: AgentManager | None = None,
     **kwargs: Any,
 ) -> AgentOSRouterClient:
-    kwargs.setdefault("ws_client_factory", lambda: FakeAgentWsClient(yuanrong))
+    kwargs.setdefault("ws_client_factory", lambda: FakeAgentWsClient(backend))
     return AgentOSRouterClient(
-        yuanrong,
+        backend,
         registry if registry is not None else FakeRegistryClient(),
         agent_manager if agent_manager is not None else AgentManager(),
         **kwargs,
@@ -387,10 +387,10 @@ def _envelope(*, agent_type: str | None = None) -> E2AEnvelope:
 async def test_swarm_request_creates_builtin_supervisor_runtime() -> None:
     """jiuwenswarm (builtin) now goes through _resolve_agent/_create_agent,
     using an inline supervisor+code_path runtime_spec (no registry image lookup)."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
     envelope = _envelope()
 
     response = await client.send_request(envelope)
@@ -401,11 +401,11 @@ async def test_swarm_request_creates_builtin_supervisor_runtime() -> None:
     assert response.ok
     # Builtin path does not consult the image registry.
     assert registry.image_lookups == 0
-    # Builtin path creates a supervisor sandbox (no longer a direct yuanrong invoke).
-    assert yuanrong.create_calls == 1
-    assert yuanrong.send_calls == 1
+    # Builtin path creates a supervisor sandbox instead of invoking a platform function.
+    assert backend.create_calls == 1
+    assert backend.send_calls == 1
     # The builtin runtime_spec uses supervisor + cmds (no registry image lookup).
-    spec = yuanrong.create_payloads[0]["runtime_spec"]
+    spec = backend.create_payloads[0]["runtime_spec"]
     assert spec["sandbox_type"] == "supervisor"
     assert spec["runtime"] == "python3.11"
     fixed_port = "18092"
@@ -430,28 +430,28 @@ async def test_swarm_request_creates_builtin_supervisor_runtime() -> None:
     assert spec["memory"] == 4096
     assert spec["rootfs"]["imageurl"] == "jiuwenswarm-agent-runtime:latest"
     assert spec["rootfs"]["user"] == "agentos"
-    env = dict(yuanrong.create_payloads[0]["env_vars"])
+    env = dict(backend.create_payloads[0]["env_vars"])
     generation = env.pop(AGENT_GENERATION_ENV)
-    assert yuanrong.create_payloads[0]["name"] == f"gateway-{generation}"
+    assert backend.create_payloads[0]["name"] == f"gateway-{generation}"
     # builtin 路径不注入 AGENT_SERVER_HOST: 留空让沙箱内 agentserver 自行检测
     # 沙箱本地非 loopback IP(ISOLATED 模式 bind veth 地址, 见
     # app_agentserver._resolve_bind_host); 单机版默认仍 127.0.0.1。
     assert "AGENT_SERVER_HOST" not in env
     assert env == {
-        USER_DIRECTORY_ENV_KEY: yuanrong.create_payloads[0]["workspace"],
+        USER_DIRECTORY_ENV_KEY: backend.create_payloads[0]["workspace"],
         "JIUWENSWARM_RUNTIME_PROFILE": "agentos",
         "TOOL_SANDBOX_IDLE_TIMEOUT": "600",
         "TOOL_SANDBOX_CPU": "2000",
         "TOOL_SANDBOX_MEMORY": "4096",
     }
     # create 后通过 frontend WS 代理直连 instance（不走 invoke 链路）。
-    assert yuanrong.ws_connect_uris == [
-        "ws://yuanrong.test:8888/agent/ws"
+    assert backend.ws_connect_uris == [
+        "ws://adx.test:8888/agent/ws"
         f"?target=urn%3Aadx%3Ainstance%3Asbx-1&port={fixed_port}"
     ]
     # WS 连前 wait running；后台注册再 wait 一次，把 placeholder address
     # PATCH 成 Environment/jiuwenbox 的实际 node/sandbox IP。
-    assert yuanrong.wait_running_calls == ["sbx-1", "sbx-1"]
+    assert backend.wait_running_calls == ["sbx-1", "sbx-1"]
     assert registry.updated_instances == [
         {
             "service_id": instance_service_id("u1", "jiuwenswarm"),
@@ -484,13 +484,13 @@ async def test_web_moa_status_routes_to_authenticated_user_runtime(monkeypatch: 
         _register_web_handlers,
     )
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
-    client = _router_client(yuanrong, agent_manager=manager)
+    client = _router_client(backend, agent_manager=manager)
     client._server_ready = True
     payload = {"configured": True, "aggregator_model_name": "model-a", "aggregator_alias": "Alias a"}
     send_request = AsyncMock(return_value=AgentResponse(request_id="status", channel_id="web", payload=payload))
-    monkeypatch.setattr(yuanrong, "send_request", send_request)
+    monkeypatch.setattr(backend, "send_request", send_request)
     channel = SimpleNamespace(
         channel_id="web", methods={}, send_response=AsyncMock(),
         on_connect=lambda _: None, on_disconnect=lambda _: None,
@@ -525,9 +525,9 @@ async def test_web_moa_status_routes_to_authenticated_user_runtime(monkeypatch: 
 @pytest.mark.asyncio
 async def test_new_sandbox_uses_overridden_agent_sandbox_resources() -> None:
     """A management-plane override is passed to the next created sandbox."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     client = _router_client(
-        yuanrong,
+        backend,
         agent_sandbox_cpu=2000,
         agent_sandbox_memory=4096,
     )
@@ -539,7 +539,7 @@ async def test_new_sandbox_uses_overridden_agent_sandbox_resources() -> None:
     await asyncio.sleep(0.05)
 
     assert response.ok
-    spec = yuanrong.create_payloads[0]["runtime_spec"]
+    spec = backend.create_payloads[0]["runtime_spec"]
     assert spec["cpu"] == 8000
     assert spec["memory"] == 16384
 
@@ -547,9 +547,9 @@ async def test_new_sandbox_uses_overridden_agent_sandbox_resources() -> None:
 @pytest.mark.asyncio
 async def test_new_agentserver_instance_carries_tool_sandbox_env() -> None:
     """Tool Sandbox settings ride the builtin AgentServer create request."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     client = _router_client(
-        yuanrong,
+        backend,
         tool_sandbox_idle_timeout_seconds=120,
         tool_sandbox_cpu=3000,
         tool_sandbox_memory=5000,
@@ -562,7 +562,7 @@ async def test_new_agentserver_instance_carries_tool_sandbox_env() -> None:
     await asyncio.sleep(0.05)
 
     assert response.ok
-    env_vars = yuanrong.create_payloads[0]["env_vars"]
+    env_vars = backend.create_payloads[0]["env_vars"]
     assert env_vars["TOOL_SANDBOX_IDLE_TIMEOUT"] == "45"
     assert env_vars["TOOL_SANDBOX_CPU"] == "4000"
     assert env_vars["TOOL_SANDBOX_MEMORY"] == "8192"
@@ -570,9 +570,9 @@ async def test_new_agentserver_instance_carries_tool_sandbox_env() -> None:
 
 @pytest.mark.asyncio
 async def test_builtin_create_honors_probe_settings() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         AgentManager(),
         probe_settings=RuntimeProbeSettings(
@@ -587,7 +587,7 @@ async def test_builtin_create_honors_probe_settings() -> None:
     try:
         await client.send_request(_envelope())
         await asyncio.sleep(0.05)
-        assert yuanrong.create_payloads[0]["runtime_spec"]["probes"] == {
+        assert backend.create_payloads[0]["runtime_spec"]["probes"] == {
             "startup": {
                 "tcpSocket": {"port": 18092},
                 "initialDelaySeconds": 5,
@@ -607,7 +607,7 @@ async def test_builtin_create_honors_probe_settings() -> None:
 
 @pytest.mark.asyncio
 async def test_third_party_create_honors_probe_settings() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     custom = RuntimeProbeSettings(
         startup_initial_delay_seconds=5,
         startup_period_seconds=4,
@@ -617,14 +617,14 @@ async def test_third_party_create_honors_probe_settings() -> None:
         liveness_failure_threshold=5,
     )
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         AgentManager(),
         probe_settings=custom,
     )
     try:
         await client.send_request(_envelope(agent_type="opencode"))
-        assert yuanrong.create_payloads[0]["runtime_spec"]["probes"] == {
+        assert backend.create_payloads[0]["runtime_spec"]["probes"] == {
             "startup": {
                 "tcpSocket": {"port": 2222},
                 "initialDelaySeconds": 5,
@@ -712,20 +712,20 @@ async def test_get_ws_client_retries_http_502_until_ready(monkeypatch) -> None:
     monkeypatch.setattr(router_mod, "_WS_CONNECT_RETRY_INTERVAL_SECONDS", 0.01)
     monkeypatch.setattr(router_mod, "_WS_CONNECT_READY_TIMEOUT_SECONDS", 2.0)
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     FlakyAgentWsClient.instances = []
     FlakyAgentWsClient.fail_times = 2
     client = _router_client(
-        yuanrong,
-        ws_client_factory=lambda: FlakyAgentWsClient(yuanrong),
+        backend,
+        ws_client_factory=lambda: FlakyAgentWsClient(backend),
     )
 
     response = await client.send_request(_envelope())
     await client.shutdown()
 
     assert response.ok
-    assert yuanrong.send_calls == 1
-    assert len(yuanrong.ws_connect_uris) == 1
+    assert backend.send_calls == 1
+    assert len(backend.ws_connect_uris) == 1
     assert sum(c.connect_attempts for c in FlakyAgentWsClient.instances) == 3
     trace_ids = [
         str(hdr.get("X-Trace-Id") or "")
@@ -738,18 +738,18 @@ async def test_get_ws_client_retries_http_502_until_ready(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_ws_client_waits_until_yuanrong_status_running() -> None:
+async def test_get_ws_client_waits_until_environment_status_running() -> None:
     """连 WS 前先 GET 等到 Environment status=running。"""
-    yuanrong = FakeYuanRongClient()
-    yuanrong.get_info_statuses = ["creating", "running"]
-    client = _router_client(yuanrong)
+    backend = FakeAdxControlClient()
+    backend.get_info_statuses = ["creating", "running"]
+    client = _router_client(backend)
 
     response = await client.send_request(_envelope())
     await client.shutdown()
 
     assert response.ok
-    assert yuanrong.wait_running_calls == ["sbx-1"]
-    assert yuanrong.ws_connect_uris
+    assert backend.wait_running_calls == ["sbx-1"]
+    assert backend.ws_connect_uris
 
 
 @pytest.mark.asyncio
@@ -760,12 +760,12 @@ async def test_get_ws_client_coalesces_concurrent_first_connect(monkeypatch) -> 
     monkeypatch.setattr(router_mod, "_WS_CONNECT_RETRY_INTERVAL_SECONDS", 0.01)
     monkeypatch.setattr(router_mod, "_WS_CONNECT_READY_TIMEOUT_SECONDS", 2.0)
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     FlakyAgentWsClient.instances = []
     FlakyAgentWsClient.fail_times = 1
     client = _router_client(
-        yuanrong,
-        ws_client_factory=lambda: FlakyAgentWsClient(yuanrong),
+        backend,
+        ws_client_factory=lambda: FlakyAgentWsClient(backend),
     )
 
     results = await asyncio.gather(
@@ -775,8 +775,8 @@ async def test_get_ws_client_coalesces_concurrent_first_connect(monkeypatch) -> 
     await client.shutdown()
 
     assert all(r.ok for r in results)
-    assert yuanrong.create_calls == 1
-    assert yuanrong.send_calls == 2
+    assert backend.create_calls == 1
+    assert backend.send_calls == 2
     # leader 重试 2 次 connect；followers 共用结果，不再另起一轮 connect 风暴
     assert sum(c.connect_attempts for c in FlakyAgentWsClient.instances) == 2
 
@@ -784,10 +784,10 @@ async def test_get_ws_client_coalesces_concurrent_first_connect(monkeypatch) -> 
 @pytest.mark.asyncio
 async def test_swarm_request_repeated_reuses_single_runtime() -> None:
     """Repeated jiuwenswarm requests reuse a single runtime (single-flight create)."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     await client.send_request(_envelope())
     await client.send_request(_envelope())
@@ -795,8 +795,8 @@ async def test_swarm_request_repeated_reuses_single_runtime() -> None:
 
     assert registry.image_lookups == 0
     # Single-flight: only the first request creates the sandbox.
-    assert yuanrong.create_calls == 1
-    assert yuanrong.send_calls == 2
+    assert backend.create_calls == 1
+    assert backend.send_calls == 2
     # Only one runtime is tracked for the user.
     agents = await agent_manager.list_user_agents("u1")
     assert len(agents) == 1
@@ -806,9 +806,9 @@ async def test_swarm_request_repeated_reuses_single_runtime() -> None:
 @pytest.mark.asyncio
 async def test_chat_interrupt_does_not_cold_start_when_no_runtime() -> None:
     """chat.interrupt 在没有就绪实例时不得冷启动沙箱（no-op 成功）。"""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
 
     cancel = E2AEnvelope(
         request_id="req-cancel",
@@ -827,7 +827,7 @@ async def test_chat_interrupt_does_not_cold_start_when_no_runtime() -> None:
         "success": True,
         "session_id": "sess-1",
     }
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
     assert await agent_manager.list_user_agents("u1") == []
 
     await client.shutdown()
@@ -836,9 +836,9 @@ async def test_chat_interrupt_does_not_cold_start_when_no_runtime() -> None:
 @pytest.mark.asyncio
 async def test_chat_interrupt_forwards_to_ready_runtime() -> None:
     """chat.interrupt 在已有 READY builtin 时正常转发，不额外建沙箱。"""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
 
     # 正常 chat 先冷启动 builtin 实例。
     await client.send_request(_envelope())
@@ -856,8 +856,8 @@ async def test_chat_interrupt_forwards_to_ready_runtime() -> None:
     response = await client.send_request(cancel)
 
     assert response.ok
-    assert yuanrong.create_calls == 1
-    assert yuanrong.send_calls == 2
+    assert backend.create_calls == 1
+    assert backend.send_calls == 2
     await client.shutdown()
 
 
@@ -897,11 +897,11 @@ async def test_missing_workspace_precreate_failure_is_retryable(tmp_path) -> Non
     删除重建用户时，workspace 目录可能在首次请求瞬间尚未就绪；这类发生在
     ``create_sandbox`` 之前的失败应允许下一次请求重试，而不是一直回放错误。
     """
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     workspace_root = tmp_path / "ws"
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         workspace_root=str(workspace_root),
@@ -911,7 +911,7 @@ async def test_missing_workspace_precreate_failure_is_retryable(tmp_path) -> Non
     first = await client.send_request(_envelope())
     assert not first.ok
     assert "agent workspace does not exist" in str(first.payload.get("error"))
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
     # 不留下 FAILED runtime，下一次请求可重新创建。
     assert await agent_manager.list_user_agents("u1") == []
 
@@ -920,7 +920,7 @@ async def test_missing_workspace_precreate_failure_is_retryable(tmp_path) -> Non
     second = await client.send_request(_envelope())
     await asyncio.sleep(0.05)
     assert second.ok
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
     assert len(await agent_manager.list_user_agents("u1")) == 1
 
     await client.shutdown()
@@ -944,10 +944,10 @@ async def test_third_party_image_lookup_failure_is_precreate_retryable(
                 raise RegistryConnectionError("registry temporarily unavailable")
             return await super().get_image_info(image_name)
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FlakyRegistry()
     manager = AgentManager()
-    client = _router_client(yuanrong, registry, manager)
+    client = _router_client(backend, registry, manager)
 
     with pytest.raises(AgentPreCreateError, match="image lookup failed"):
         await manager.get_or_create_agent(
@@ -955,13 +955,13 @@ async def test_third_party_image_lookup_failure_is_precreate_retryable(
         )
 
     assert await manager.list_user_agents("u1") == []
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
 
     created = await manager.get_or_create_agent(
         "u1", "opencode", creator=client._create_agent,
     )
     assert created.info.status is AgentStatus.READY
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
     await client.shutdown()
 
 
@@ -971,7 +971,7 @@ async def test_third_party_create_429_is_precreate_retryable(
 ) -> None:
     """A first-attempt 429 explicitly rejected the create, so no sandbox exists."""
 
-    class RateLimitedOnceYuanRong(FakeYuanRongClient):
+    class RateLimitedOnceAdxControlClient(FakeAdxControlClient):
         def __init__(self) -> None:
             super().__init__()
             self.rate_limited = True
@@ -984,9 +984,9 @@ async def test_third_party_create_429_is_precreate_retryable(
                 )
             return await super().create_sandbox(**kwargs)
 
-    yuanrong = RateLimitedOnceYuanRong()
+    backend = RateLimitedOnceAdxControlClient()
     manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), manager)
+    client = _router_client(backend, FakeRegistryClient(), manager)
 
     with pytest.raises(AgentPreCreateError, match="rate limited"):
         await manager.get_or_create_agent(
@@ -994,44 +994,44 @@ async def test_third_party_create_429_is_precreate_retryable(
         )
 
     assert await manager.list_user_agents("u1") == []
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
 
     created = await manager.get_or_create_agent(
         "u1", "opencode", creator=client._create_agent,
     )
     assert created.info.status is AgentStatus.READY
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
     await client.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_third_party_type_creates_via_yuanrong(agentos_workspace_root: str) -> None:
+async def test_third_party_type_creates_via_backend(agentos_workspace_root: str) -> None:
     class RegistryWithEnvVars(FakeRegistryClient):
         async def get_image_info(self, image_name: str) -> ImageInfo:
             info = await super().get_image_info(image_name)
             info.metadata["env_vars"] = {"TRACE_ID": "registry-trace", "FEATURE_FLAG": 1}
             return info
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, RegistryWithEnvVars(), agent_manager)
+    client = _router_client(backend, RegistryWithEnvVars(), agent_manager)
 
     response = await client.send_request(_envelope(agent_type="opencode"))
 
     assert not response.ok
     assert "does not use websocket" in str(response.payload)
-    assert yuanrong.create_calls == 1
-    assert yuanrong.create_payloads[0]["workspace"] == str(
+    assert backend.create_calls == 1
+    assert backend.create_payloads[0]["workspace"] == str(
         Path(agentos_workspace_root) / "u1"
     )
-    env_vars = dict(yuanrong.create_payloads[0]["env_vars"])
+    env_vars = dict(backend.create_payloads[0]["env_vars"])
     assert env_vars.pop(AGENT_GENERATION_ENV)
     assert env_vars == {
         "TRACE_ID": "registry-trace",
         "FEATURE_FLAG": "1",
     }
-    assert USER_DIRECTORY_ENV_KEY not in yuanrong.create_payloads[0]["env_vars"]
-    spec = yuanrong.create_payloads[0]["runtime_spec"]
+    assert USER_DIRECTORY_ENV_KEY not in backend.create_payloads[0]["env_vars"]
+    spec = backend.create_payloads[0]["runtime_spec"]
     assert spec["rootfs"]["ports"] == ["tcp:22"]
     assert spec["probes"] == {
         "startup": {
@@ -1047,8 +1047,8 @@ async def test_third_party_type_creates_via_yuanrong(agentos_workspace_root: str
             "failureThreshold": 3,
         },
     }
-    assert yuanrong.send_calls == 0
-    assert yuanrong.ws_connect_uris == []
+    assert backend.send_calls == 0
+    assert backend.ws_connect_uris == []
     agents = await agent_manager.list_user_agents("u1")
     assert agents[0].info.agent_type == "opencode"
     assert agents[0].info.status is AgentStatus.READY
@@ -1070,11 +1070,11 @@ async def test_third_party_keeps_registry_probes() -> None:
             info.metadata["runtime_spec"] = spec
             return info
 
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong, RegistryWithProbes(), AgentManager())
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, RegistryWithProbes(), AgentManager())
     try:
         await client.send_request(_envelope(agent_type="opencode"))
-        assert yuanrong.create_payloads[0]["runtime_spec"]["probes"] == {
+        assert backend.create_payloads[0]["runtime_spec"]["probes"] == {
             "startup": {"tcpSocket": {"port": 22}, "initialDelaySeconds": 9},
         }
     finally:
@@ -1091,11 +1091,11 @@ async def test_third_party_web_access_mode_probes_web_port() -> None:
             ]
             return info
 
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong, RegistryWithWeb(), AgentManager())
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, RegistryWithWeb(), AgentManager())
     try:
         await client.send_request(_envelope(agent_type="openclaw"))
-        probes = yuanrong.create_payloads[0]["runtime_spec"]["probes"]
+        probes = backend.create_payloads[0]["runtime_spec"]["probes"]
         assert probes["startup"]["tcpSocket"]["port"] == 18979
         assert probes["liveness"]["tcpSocket"]["port"] == 18979
     finally:
@@ -1115,11 +1115,11 @@ async def test_third_party_web_access_mode_from_launch_spec_probes_web_port() ->
             }
             return info
 
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong, RegistryWithLaunchSpecWeb(), AgentManager())
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, RegistryWithLaunchSpecWeb(), AgentManager())
     try:
         await client.send_request(_envelope(agent_type="openclaw"))
-        probes = yuanrong.create_payloads[0]["runtime_spec"]["probes"]
+        probes = backend.create_payloads[0]["runtime_spec"]["probes"]
         assert probes["startup"]["tcpSocket"]["port"] == 18979
         assert probes["liveness"]["tcpSocket"]["port"] == 18979
     finally:
@@ -1134,10 +1134,10 @@ async def test_agent_switch_creates_without_forwarding_chat() -> None:
             info.metadata["env_vars"] = {"TRACE_ID": "switch-trace", "ENABLE_FLAG": True}
             return info
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong, RegistryWithEnvVars(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, RegistryWithEnvVars(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
 
     response = await client.thirdagent_switch(
@@ -1148,21 +1148,21 @@ async def test_agent_switch_creates_without_forwarding_chat() -> None:
     await client.shutdown()
 
     assert response["ok"] is True
-    assert yuanrong.create_calls == 1
-    assert yuanrong.send_calls == 0
-    assert USER_DIRECTORY_ENV_KEY not in yuanrong.create_payloads[0]["env_vars"]
+    assert backend.create_calls == 1
+    assert backend.send_calls == 0
+    assert USER_DIRECTORY_ENV_KEY not in backend.create_payloads[0]["env_vars"]
     assert response["payload"]["agent_type"] == "opencode"
     assert response["payload"]["sandbox_id"] == "sbx-1"
     assert response["payload"]["ssh_ip"] == "0.0.0.0"
     assert response["payload"]["ssh_port"] == 2222
-    env_vars = dict(yuanrong.create_payloads[0]["env_vars"])
+    env_vars = dict(backend.create_payloads[0]["env_vars"])
     assert env_vars.pop(AGENT_GENERATION_ENV)
     assert env_vars == {
         "TRACE_ID": "switch-trace",
         "ENABLE_FLAG": "True",
     }
-    assert yuanrong.create_payloads[0]["runtime_spec"]["rootfs"]["ports"] == ["tcp:22"]
-    assert yuanrong.create_payloads[0]["runtime_spec"]["probes"] == {
+    assert backend.create_payloads[0]["runtime_spec"]["rootfs"]["ports"] == ["tcp:22"]
+    assert backend.create_payloads[0]["runtime_spec"]["probes"] == {
         "startup": {
             "tcpSocket": {"port": 2222},
             "initialDelaySeconds": 2,
@@ -1183,9 +1183,9 @@ async def test_agent_switch_creates_without_forwarding_chat() -> None:
 
 @pytest.mark.asyncio
 async def test_agent_switch_fails_without_ssh_endpoint() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
 
     response = await client.thirdagent_switch(
         user_id="u1",
@@ -1197,15 +1197,15 @@ async def test_agent_switch_fails_without_ssh_endpoint() -> None:
     assert response["ok"] is False
     assert response["code"] == "SSH_ENDPOINT_UNAVAILABLE"
     assert "ssh" in response["error"].lower()
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
 
 
 @pytest.mark.asyncio
 async def test_agent_list_returns_registry_images_without_creating() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     response = await client.thirdagent_list(
         user_id="u1",
@@ -1215,8 +1215,8 @@ async def test_agent_list_returns_registry_images_without_creating() -> None:
     await client.shutdown()
 
     assert response["ok"] is True
-    assert yuanrong.create_calls == 0
-    assert yuanrong.send_calls == 0
+    assert backend.create_calls == 0
+    assert backend.send_calls == 0
     assert registry.list_user_images_calls == ["u1"]
     assert response["payload"]["current_agent_type"] == "jiuwenswarm"
     assert [item["agent_type"] for item in response["payload"]["agents"]] == [
@@ -1233,7 +1233,7 @@ async def test_agent_list_returns_registry_images_without_creating() -> None:
 
 @pytest.mark.asyncio
 async def test_agent_list_cmd_follows_requested_access_mode() -> None:
-    client = _router_client(FakeYuanRongClient(), FakeRegistryClient(), AgentManager())
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
 
     tui = await client.thirdagent_list(
         user_id="u1", current_agent_type="jiuwenswarm", access_mode="tui"
@@ -1273,10 +1273,10 @@ async def test_agent_list_and_switch_preserve_registry_name_case() -> None:
             assert image_name == "Claude-Code"
             return await super().get_image_info(image_name)
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = MixedCaseRegistry()
     client = _router_client(
-        yuanrong, registry, AgentManager(), ssh_channel_endpoint=_ssh_channel()
+        backend, registry, AgentManager(), ssh_channel_endpoint=_ssh_channel()
     )
 
     listed = await client.thirdagent_list(
@@ -1299,7 +1299,7 @@ async def test_agent_list_and_switch_preserve_registry_name_case() -> None:
     assert listed["payload"]["agents"][0]["cmd"] == "claude"
     assert switched["ok"] is True
     assert switched["payload"]["agent_type"] == "Claude-Code"
-    assert yuanrong.create_payloads[0]["name"].startswith("gateway-")
+    assert backend.create_payloads[0]["name"].startswith("gateway-")
     assert builtin["ok"] is True
     assert builtin["payload"]["agent_type"] == "jiuwenswarm"
     assert client.get_current_agent_type("u1") == "jiuwenswarm"
@@ -1307,10 +1307,10 @@ async def test_agent_list_and_switch_preserve_registry_name_case() -> None:
 
 @pytest.mark.asyncio
 async def test_agent_switch_reuses_existing_agent() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
 
     first = await client.thirdagent_switch(
@@ -1326,8 +1326,8 @@ async def test_agent_switch_reuses_existing_agent() -> None:
     await client.shutdown()
 
     assert first["ok"] and second["ok"]
-    assert yuanrong.create_calls == 1
-    assert yuanrong.send_calls == 0
+    assert backend.create_calls == 1
+    assert backend.send_calls == 0
     assert first["payload"]["agent_id"] == second["payload"]["agent_id"]
     assert first["payload"]["ssh_ip"] == second["payload"]["ssh_ip"]
     assert first["payload"]["ssh_port"] == second["payload"]["ssh_port"]
@@ -1335,10 +1335,10 @@ async def test_agent_switch_reuses_existing_agent() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_after_switch_reuses_agent() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
 
     switch_resp = await client.thirdagent_switch(
@@ -1354,19 +1354,19 @@ async def test_chat_after_switch_reuses_agent() -> None:
     # 3rdagent 交互走 SSH，chat/send_request 不再走 agentserver WS。
     assert not chat_resp.ok
     assert "does not use websocket" in str(chat_resp.payload)
-    assert yuanrong.create_calls == 1
-    assert yuanrong.send_calls == 0
-    assert yuanrong.ws_connect_uris == []
+    assert backend.create_calls == 1
+    assert backend.send_calls == 0
+    assert backend.ws_connect_uris == []
     assert chat_envelope.channel_context["agent_id"] == switch_resp["payload"]["agent_id"]
     assert chat_envelope.channel_context["agent_type"] == "opencode"
 
 
 @pytest.mark.asyncio
 async def test_switch_to_jiuwenswarm_is_direct_without_create() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
 
     response = await client.thirdagent_switch(
@@ -1377,8 +1377,8 @@ async def test_switch_to_jiuwenswarm_is_direct_without_create() -> None:
     await client.shutdown()
 
     assert response["ok"] is True
-    assert yuanrong.create_calls == 0
-    assert yuanrong.send_calls == 0
+    assert backend.create_calls == 0
+    assert backend.send_calls == 0
     assert response["payload"]["agent_type"] == "jiuwenswarm"
     assert response["payload"]["sandbox_id"] == ""
     assert response["payload"]["ssh_ip"] == "0.0.0.0"
@@ -1390,10 +1390,10 @@ async def test_switch_to_jiuwenswarm_is_direct_without_create() -> None:
 
 @pytest.mark.asyncio
 async def test_agent_switch_includes_ephemeral_ssh_private_key_when_issuer_set() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
 
     class _Issuer:
@@ -1418,10 +1418,10 @@ async def test_agent_switch_includes_ephemeral_ssh_private_key_when_issuer_set()
 
 @pytest.mark.asyncio
 async def test_agent_switch_fails_when_key_issuance_raises() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
 
     class _BrokenIssuer:
@@ -1440,15 +1440,15 @@ async def test_agent_switch_fails_when_key_issuance_raises() -> None:
     assert response["code"] == "SSH_KEY_ISSUE_FAILED"
     assert "asyncssh missing" in response["error"]
     # Fail fast: no sandbox is created for an unusable switch.
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
 
 
 @pytest.mark.asyncio
 async def test_agent_switch_fails_when_issuer_returns_empty_key() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
     client.set_key_issuer(
         SimpleNamespace(issue_ephemeral_key=lambda **kwargs: ""),
@@ -1468,10 +1468,10 @@ async def test_agent_switch_fails_when_issuer_returns_empty_key() -> None:
 
 @pytest.mark.asyncio
 async def test_agent_switch_omits_ssh_private_key_when_issuer_cleared() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = AgentOSRouterClient(
-        yuanrong, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
     client.set_key_issuer(
         SimpleNamespace(
@@ -1492,11 +1492,11 @@ async def test_agent_switch_omits_ssh_private_key_when_issuer_cleared() -> None:
 
 
 @pytest.mark.asyncio
-async def test_delete_agent_releases_yuanrong_sandbox() -> None:
-    yuanrong = FakeYuanRongClient()
+async def test_delete_agent_releases_sandbox() -> None:
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     await client.send_request(_envelope(agent_type="opencode"))
     agents = await agent_manager.list_user_agents("u1")
@@ -1505,7 +1505,7 @@ async def test_delete_agent_releases_yuanrong_sandbox() -> None:
 
     assert await client.delete_agent("u1", "opencode") is True
 
-    assert yuanrong.delete_calls == ["sbx-1"]
+    assert backend.delete_calls == ["sbx-1"]
     assert await agent_manager.list_user_agents("u1") == []
     assert registry.unregistered == [
         {"agent_id": agent_id, "user_id": "u1", "agent_type": "opencode"}
@@ -1515,7 +1515,7 @@ async def test_delete_agent_releases_yuanrong_sandbox() -> None:
 @pytest.mark.asyncio
 async def test_delete_agent_missing_is_noop() -> None:
     client = _router_client(
-        FakeYuanRongClient(), FakeRegistryClient(), AgentManager()
+        FakeAdxControlClient(), FakeRegistryClient(), AgentManager()
     )
     assert await client.delete_agent("u1", "opencode") is False
 
@@ -1596,18 +1596,18 @@ def test_third_agent_probe_port_prefers_web_access_mode() -> None:
 
 @pytest.mark.asyncio
 async def test_reap_idle_once_deletes_idle_sandbox() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         registry,
         agent_manager,
         sandbox_idle_timeout_seconds=0.01,
     )
 
     await client.send_request(_envelope(agent_type="opencode"))
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
     agents = await agent_manager.list_user_agents("u1")
     agent_id = agents[0].info.agent_id
 
@@ -1616,7 +1616,7 @@ async def test_reap_idle_once_deletes_idle_sandbox() -> None:
     await client.shutdown()
 
     assert reaped == 1
-    assert yuanrong.delete_calls == ["sbx-1"]
+    assert backend.delete_calls == ["sbx-1"]
     assert await agent_manager.list_user_agents("u1") == []
     assert registry.unregistered == [
         {"agent_id": agent_id, "user_id": "u1", "agent_type": "opencode"}
@@ -1624,10 +1624,10 @@ async def test_reap_idle_once_deletes_idle_sandbox() -> None:
 
 @pytest.mark.asyncio
 async def test_reap_idle_once_skips_recently_active_and_held_agents() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         sandbox_idle_timeout_seconds=60.0,
@@ -1644,23 +1644,23 @@ async def test_reap_idle_once_skips_recently_active_and_held_agents() -> None:
     client._sandbox_idle_timeout_seconds = 0.01
     await asyncio.sleep(0.05)
     assert await client._reap_idle_once() == 0
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
 
     # Released and stale: reclaimed.
     await agent_manager.release(held.key)
     await asyncio.sleep(0.05)
     assert await client._reap_idle_once() == 1
-    assert yuanrong.delete_calls == ["sbx-1"]
+    assert backend.delete_calls == ["sbx-1"]
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_ssh_relay_holds_sandbox_until_disconnect() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     ssh_relay = StubSshRelay()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         ssh_relay=ssh_relay,
@@ -1672,12 +1672,12 @@ async def test_ssh_relay_holds_sandbox_until_disconnect() -> None:
         client._run_ssh_relay(_envelope(agent_type="opencode"), relay_session)
     )
     await ssh_relay.started.wait()
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
 
     # A silent-but-live SSH session holds the task count: never reclaimed.
     await asyncio.sleep(0.05)
     assert await client._reap_idle_once() == 0
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
 
     # Disconnect releases the hold; the idle clock starts now.
     ssh_relay.finish.set()
@@ -1685,17 +1685,17 @@ async def test_ssh_relay_holds_sandbox_until_disconnect() -> None:
     assert relay_session.done.is_set()
     await asyncio.sleep(0.05)
     assert await client._reap_idle_once() == 1
-    assert yuanrong.delete_calls == ["sbx-1"]
+    assert backend.delete_calls == ["sbx-1"]
     assert await agent_manager.list_user_agents("u1") == []
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_stale_failed_runtime_is_reclaimed_without_rebuild() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         manager,
         sandbox_idle_timeout_seconds=600.0,
@@ -1715,8 +1715,8 @@ async def test_stale_failed_runtime_is_reclaimed_without_rebuild() -> None:
     assert await client._reap_idle_once() == 1
 
     assert await manager.list_user_agents("u1") == []
-    assert yuanrong.create_calls == 0
-    assert yuanrong.delete_calls == []
+    assert backend.create_calls == 0
+    assert backend.delete_calls == []
 
     async def good_creator(agent_info: AgentInfo) -> AgentInfo:
         agent_info.sandbox_id = "rebuilt-sbx"
@@ -1732,10 +1732,10 @@ async def test_stale_failed_runtime_is_reclaimed_without_rebuild() -> None:
 
 @pytest.mark.asyncio
 async def test_stale_failed_runtime_retires_unused_provisioned_sandbox() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         manager,
         sandbox_idle_timeout_seconds=600.0,
@@ -1755,7 +1755,7 @@ async def test_stale_failed_runtime_retires_unused_provisioned_sandbox() -> None
 
     assert await client._reap_idle_once() == 1
 
-    assert yuanrong.delete_calls == ["orphan-sbx"]
+    assert backend.delete_calls == ["orphan-sbx"]
     assert await manager.list_user_agents("u1") == []
     await client.shutdown()
 
@@ -1763,12 +1763,12 @@ async def test_stale_failed_runtime_retires_unused_provisioned_sandbox() -> None
 @pytest.mark.asyncio
 @pytest.mark.parametrize("alias_status", [AgentStatus.READY, AgentStatus.CREATING])
 async def test_stale_failed_runtime_keeps_sandbox_used_by_alias(alias_status) -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager(
         key_fields=["user_id", "agent_type", "session_id"],
     )
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         manager,
         sandbox_idle_timeout_seconds=600.0,
@@ -1800,7 +1800,7 @@ async def test_stale_failed_runtime_keeps_sandbox_used_by_alias(alias_status) ->
 
     assert await client._reap_idle_once() == 1
 
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
     assert await manager.get_agent(
         "u1", "opencode", key_values={"session_id": "one"},
     ) is not None
@@ -1812,10 +1812,10 @@ async def test_stale_failed_runtime_keeps_sandbox_used_by_alias(alias_status) ->
 
 @pytest.mark.asyncio
 async def test_stale_failed_runtime_keeps_unfinished_create_attempt() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         manager,
         sandbox_idle_timeout_seconds=600.0,
@@ -1840,7 +1840,7 @@ async def test_stale_failed_runtime_keeps_unfinished_create_attempt() -> None:
 
     assert await client._reap_idle_once() == 1
 
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
     assert await manager.list_user_agents("u1") == []
     lifecycle = client._sandbox_lifecycles.get(sandbox_name("u1", "opencode"))
     assert lifecycle is not None
@@ -1851,10 +1851,10 @@ async def test_stale_failed_runtime_keeps_unfinished_create_attempt() -> None:
 
 @pytest.mark.asyncio
 async def test_stale_failed_runtime_defers_pop_while_sandbox_retiring() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         manager,
         sandbox_idle_timeout_seconds=600.0,
@@ -1876,24 +1876,24 @@ async def test_stale_failed_runtime_defers_pop_while_sandbox_retiring() -> None:
     manager._runtimes[runtime.key].info.updated_at = time.time() - 301
 
     assert await client._reap_idle_once() == 0
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
     assert await manager.list_user_agents("u1") != []
 
     async with client._sandbox_lifecycle(lifecycle_name) as lifecycle:
         lifecycle.retired_instance = ""
 
     assert await client._reap_idle_once() == 1
-    assert yuanrong.delete_calls == ["new-sbx"]
+    assert backend.delete_calls == ["new-sbx"]
     assert await manager.list_user_agents("u1") == []
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_idle_delete_emits_idle_reaper_reason(caplog) -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         manager,
         sandbox_idle_timeout_seconds=600.0,
@@ -1924,10 +1924,10 @@ async def test_idle_delete_emits_idle_reaper_reason(caplog) -> None:
 
 @pytest.mark.asyncio
 async def test_failed_reclaim_runs_when_idle_reaper_disabled() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         manager,
         sandbox_idle_timeout_seconds=0,
@@ -1950,16 +1950,16 @@ async def test_failed_reclaim_runs_when_idle_reaper_disabled() -> None:
 
 @pytest.mark.asyncio
 async def test_idle_reaper_disabled_with_nonpositive_timeout() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         sandbox_idle_timeout_seconds=0,
     )
 
-    await client.connect("http://yuanrong.test")
+    await client.connect("http://adx.test")
     # The reaper loop also reclaims stale FAILED runtimes, so it stays alive
     # even when idle reclamation is disabled.
     assert client._idle_reaper_task is not None
@@ -1970,21 +1970,21 @@ async def test_idle_reaper_disabled_with_nonpositive_timeout() -> None:
     assert await client._reap_idle_once() == 0
     await client.shutdown()
 
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
     assert len(await agent_manager.list_user_agents("u1")) == 1
 
 
 @pytest.mark.asyncio
 async def test_idle_reaper_task_lifecycle_on_connect_disconnect() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         AgentManager(),
         sandbox_idle_timeout_seconds=600.0,
     )
 
-    await client.connect("http://yuanrong.test")
+    await client.connect("http://adx.test")
     task = client._idle_reaper_task
     assert task is not None and not task.done()
 
@@ -1995,9 +1995,9 @@ async def test_idle_reaper_task_lifecycle_on_connect_disconnect() -> None:
 
 @pytest.mark.asyncio
 async def test_sandbox_probe_task_lifecycle_on_connect_disconnect() -> None:
-    client = _router_client(FakeYuanRongClient(), FakeRegistryClient(), AgentManager())
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
 
-    await client.connect("http://yuanrong.test")
+    await client.connect("http://adx.test")
     task = client._sandbox_probe_task
     assert task is not None and not task.done()
 
@@ -2020,7 +2020,7 @@ async def test_sandbox_probe_reclaims_only_terminal_status(
     monkeypatch, status, expected,
 ) -> None:
     manager = AgentManager()
-    client = _router_client(FakeYuanRongClient(), agent_manager=manager)
+    client = _router_client(FakeAdxControlClient(), agent_manager=manager)
     runtime = await manager.get_or_create_agent(
         "u1", "jiuwenswarm", creator=_ready_creator,
     )
@@ -2055,7 +2055,7 @@ async def test_sandbox_probe_reclaims_only_terminal_status(
 @pytest.mark.asyncio
 async def test_sandbox_probe_does_not_warm_when_delete_rejected(monkeypatch) -> None:
     manager = AgentManager()
-    client = _router_client(FakeYuanRongClient(), agent_manager=manager)
+    client = _router_client(FakeAdxControlClient(), agent_manager=manager)
     runtime = await manager.get_or_create_agent(
         "u1", "jiuwenswarm", creator=_ready_creator,
     )
@@ -2085,7 +2085,7 @@ async def test_sandbox_probe_does_not_warm_when_delete_rejected(monkeypatch) -> 
 @pytest.mark.asyncio
 async def test_sandbox_probe_reclaims_missing_instance(monkeypatch) -> None:
     manager = AgentManager()
-    client = _router_client(FakeYuanRongClient(), agent_manager=manager)
+    client = _router_client(FakeAdxControlClient(), agent_manager=manager)
     await manager.get_or_create_agent(
         "u1", "jiuwenswarm", creator=_ready_creator,
     )
@@ -2117,7 +2117,7 @@ async def test_sandbox_probe_reclaims_missing_instance(monkeypatch) -> None:
 ])
 async def test_sandbox_probe_skips_transient_query_errors(monkeypatch, error) -> None:
     manager = AgentManager()
-    client = _router_client(FakeYuanRongClient(), agent_manager=manager)
+    client = _router_client(FakeAdxControlClient(), agent_manager=manager)
     await manager.get_or_create_agent(
         "u1", "jiuwenswarm", creator=_ready_creator,
     )
@@ -2138,7 +2138,7 @@ async def test_sandbox_probe_skips_transient_query_errors(monkeypatch, error) ->
 @pytest.mark.asyncio
 async def test_sandbox_probe_skips_offline_and_busy(monkeypatch) -> None:
     manager = AgentManager()
-    client = _router_client(FakeYuanRongClient(), agent_manager=manager)
+    client = _router_client(FakeAdxControlClient(), agent_manager=manager)
     await manager.get_or_create_agent(
         "u1", "jiuwenswarm", creator=_ready_creator,
     )
@@ -2184,11 +2184,11 @@ async def test_agentos_third_agent_list_and_switch() -> None:
         AgentOSThirdAgent,
     )
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong, registry, agent_manager, ssh_channel_endpoint=_ssh_channel(port=2223)
+        backend, registry, agent_manager, ssh_channel_endpoint=_ssh_channel(port=2223)
     )
     third = AgentOSThirdAgent(client)
 
@@ -2209,7 +2209,7 @@ async def test_agentos_third_agent_list_and_switch() -> None:
     assert switched["payload"]["agent_type"] == "opencode"
     assert switched["payload"]["ssh_ip"] == "0.0.0.0"
     assert switched["payload"]["ssh_port"] == 2223
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
 
 
 # ---------------------------------------------------------------------------
@@ -2227,13 +2227,13 @@ async def _ready_creator(agent_info: AgentInfo) -> AgentInfo:
 def _pre_reconnect_client(monkeypatch, manager=None, **kwargs):
     """Build a router with deterministic zero pre-reconnect delay."""
     resolved_manager = manager if manager is not None else AgentManager()
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong, FakeRegistryClient(), resolved_manager, **kwargs)
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), resolved_manager, **kwargs)
     monkeypatch.setattr(
         "agent_gateway.southbound.orchestration.managed_router.random.uniform",
         lambda _low, _high: 0.0,
     )
-    return client, yuanrong, resolved_manager
+    return client, backend, resolved_manager
 
 
 async def _ready_pre_reconnect_runtime(
@@ -2270,7 +2270,7 @@ async def _close_agent_ws(
 
 @pytest.mark.asyncio
 async def test_pre_reconnect_uses_real_ws_path_when_cleanup_disabled(monkeypatch) -> None:
-    client, yuanrong, manager = _pre_reconnect_client(
+    client, backend, manager = _pre_reconnect_client(
         monkeypatch, disconnect_cleanup_timeout_seconds=0,
     )
     runtime = await _ready_pre_reconnect_runtime(manager, agent_port=18092)
@@ -2287,8 +2287,8 @@ async def test_pre_reconnect_uses_real_ws_path_when_cleanup_disabled(monkeypatch
         assert task is not None
         await asyncio.wait_for(task, 2)
 
-        assert yuanrong.wait_running_calls == ["fake-sbx"]
-        assert len(yuanrong.ws_connect_uris) == 1
+        assert backend.wait_running_calls == ["fake-sbx"]
+        assert len(backend.ws_connect_uris) == 1
         assert live.task_count == 0
         assert live.last_active_at == last_active_at
     finally:
@@ -2403,7 +2403,7 @@ async def test_pre_reconnect_limits_global_concurrency(monkeypatch) -> None:
 
 @pytest.mark.asyncio
 async def test_pre_reconnect_failure_does_not_delete_or_retry(monkeypatch) -> None:
-    client, yuanrong, manager = _pre_reconnect_client(monkeypatch)
+    client, backend, manager = _pre_reconnect_client(monkeypatch)
     await _ready_pre_reconnect_runtime(manager)
     reconnect = AsyncMock(side_effect=RuntimeError("boom"))
     monkeypatch.setattr(client, "_get_ws_client", reconnect)
@@ -2415,7 +2415,7 @@ async def test_pre_reconnect_failure_does_not_delete_or_retry(monkeypatch) -> No
 
         assert task.result() is None
         reconnect.assert_awaited_once()
-        assert yuanrong.delete_calls == []
+        assert backend.delete_calls == []
         assert await manager.get_agent("u1", "jiuwenswarm") is not None
     finally:
         await client.shutdown()
@@ -2478,10 +2478,10 @@ async def test_pre_reconnect_is_cancelled_on_shutdown(monkeypatch) -> None:
 async def test_delayed_cleanup_uses_configured_timeout() -> None:
     """The wait must follow ``disconnect_cleanup_timeout_seconds``,
     not the old hardcoded 60s."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         disconnect_cleanup_timeout_seconds=0.05,
@@ -2503,10 +2503,10 @@ async def test_delayed_cleanup_uses_configured_timeout() -> None:
 async def test_delayed_cleanup_skips_held_agents() -> None:
     """Like the idle reaper, a held agent (task_count > 0) must not be killed
     by the disconnect cleanup even after the timeout elapses."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         disconnect_cleanup_timeout_seconds=0.01,
@@ -2522,7 +2522,7 @@ async def test_delayed_cleanup_skips_held_agents() -> None:
 
     # pop_if_idle must have refused the held agent → nothing deleted.
     assert await agent_manager.get_agent("u1", "jiuwenswarm") is not None
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
 
     await agent_manager.release(held.key)
     await client.shutdown()
@@ -2532,11 +2532,11 @@ async def test_delayed_cleanup_skips_held_agents() -> None:
 async def test_delayed_cleanup_deletes_unheld_idle_builtin() -> None:
     """When the task is ended (task_count == 0) and idle past the timeout,
     the disconnect cleanup must delete the agent (mirroring the idle reaper)."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         registry,
         agent_manager,
         disconnect_cleanup_timeout_seconds=0.01,
@@ -2550,7 +2550,7 @@ async def test_delayed_cleanup_deletes_unheld_idle_builtin() -> None:
     await client._delayed_cleanup("u1")
 
     assert await agent_manager.get_agent("u1", "jiuwenswarm") is None
-    assert yuanrong.delete_calls == ["fake-sbx"]
+    assert backend.delete_calls == ["fake-sbx"]
     assert registry.unregistered == [
         {
             "agent_id": runtime.info.agent_id,
@@ -2565,10 +2565,10 @@ async def test_delayed_cleanup_deletes_unheld_idle_builtin() -> None:
 async def test_delayed_cleanup_skips_creating_or_non_builtin_agents() -> None:
     """Cleanup is gated by the same READY+task_count==0+idle triple as the
     idle reaper, so non-READY runtimes are not force-deleted."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         disconnect_cleanup_timeout_seconds=0.01,
@@ -2587,17 +2587,17 @@ async def test_delayed_cleanup_skips_creating_or_non_builtin_agents() -> None:
 
     # Still tracked, not deleted.
     assert await agent_manager.get_agent("u1", "jiuwenswarm") is not None
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_delayed_cleanup_cancelled_on_reconnect() -> None:
     """Reconnect during the wait window must cancel the pending cleanup task."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         # Long enough that the cleanup task is still asleep when we reconnect.
@@ -2624,7 +2624,7 @@ async def test_delayed_cleanup_cancelled_on_reconnect() -> None:
     with pytest.raises(asyncio.CancelledError):
         await pending
     assert "u1" not in client._pending_cleanups
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
     await client.shutdown()
 
 
@@ -2648,16 +2648,16 @@ async def _await_warmup(client: AgentOSRouterClient, user_id: str) -> None:
 
 @pytest.mark.asyncio
 async def test_web_connect_warms_builtin_sandbox_and_ws() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
 
     await client._on_channel_event(_channel_event("u1", "connected", "web"))
     await _await_warmup(client, "u1")
 
-    assert yuanrong.create_calls == 1
-    assert yuanrong.ws_connect_uris == [
-        "ws://yuanrong.test:8888/agent/ws"
+    assert backend.create_calls == 1
+    assert backend.ws_connect_uris == [
+        "ws://adx.test:8888/agent/ws"
         "?target=urn%3Aadx%3Ainstance%3Asbx-1&port=18092"
     ]
     runtime = await agent_manager.get_agent("u1", "jiuwenswarm")
@@ -2668,32 +2668,32 @@ async def test_web_connect_warms_builtin_sandbox_and_ws() -> None:
 
 @pytest.mark.asyncio
 async def test_tui_connect_warms_builtin_sandbox() -> None:
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong)
+    backend = FakeAdxControlClient()
+    client = _router_client(backend)
 
     await client._on_channel_event(_channel_event("u1", "connected", "tui"))
     await _await_warmup(client, "u1")
 
-    assert yuanrong.create_calls == 1
-    assert yuanrong.ws_connect_uris
+    assert backend.create_calls == 1
+    assert backend.ws_connect_uris
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_ssh_connect_does_not_warmup() -> None:
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong)
+    backend = FakeAdxControlClient()
+    client = _router_client(backend)
 
     await client._on_channel_event(_channel_event("u1", "connected", "ssh"))
 
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
     assert client._warmup_tasks == {}
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_connect_warmup_coalesces_inflight_for_same_user() -> None:
-    class SlowControlClient(FakeYuanRongClient):
+    class SlowControlClient(FakeAdxControlClient):
         def __init__(self) -> None:
             super().__init__()
             self.gate = asyncio.Event()
@@ -2702,8 +2702,8 @@ async def test_connect_warmup_coalesces_inflight_for_same_user() -> None:
             await self.gate.wait()
             return await super().create_sandbox(**kwargs)
 
-    yuanrong = SlowControlClient()
-    client = _router_client(yuanrong)
+    backend = SlowControlClient()
+    client = _router_client(backend)
 
     await client._on_channel_event(_channel_event("u1", "connected", "web"))
     first = client._warmup_tasks.get("u1")
@@ -2711,29 +2711,29 @@ async def test_connect_warmup_coalesces_inflight_for_same_user() -> None:
     second = client._warmup_tasks.get("u1")
     assert first is not None and first is second
 
-    yuanrong.gate.set()
+    backend.gate.set()
     await first
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_connect_warmup_disabled_skips_create() -> None:
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong, connect_warmup_enabled=False)
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, connect_warmup_enabled=False)
 
     await client._on_channel_event(_channel_event("u1", "connected", "web"))
 
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
     assert client._warmup_tasks == {}
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_connect_warmup_skips_when_session_id_in_key_fields() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     client = _router_client(
-        yuanrong,
+        backend,
         agent_manager=AgentManager(
             key_fields=("user_id", "agent_type", "session_id")
         ),
@@ -2741,25 +2741,25 @@ async def test_connect_warmup_skips_when_session_id_in_key_fields() -> None:
 
     await client._on_channel_event(_channel_event("u1", "connected", "web"))
 
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
     assert client._warmup_tasks == {}
     await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_connect_warmup_failure_does_not_raise() -> None:
-    class FailingControlClient(FakeYuanRongClient):
+    class FailingControlClient(FakeAdxControlClient):
         async def create_sandbox(self, **kwargs: Any) -> SandboxInfo:
             raise RuntimeError("create failed")
 
-    yuanrong = FailingControlClient()
+    backend = FailingControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, agent_manager=agent_manager)
+    client = _router_client(backend, agent_manager=agent_manager)
 
     await client._on_channel_event(_channel_event("u1", "connected", "tui"))
     await _await_warmup(client, "u1")
 
-    assert yuanrong.create_calls == 0
+    assert backend.create_calls == 0
     assert await agent_manager.get_agent("u1", "jiuwenswarm") is None
     await client.shutdown()
 
@@ -2775,7 +2775,7 @@ async def test_network_failure_cleanup_schedules_warmup(
     monkeypatch, agent_type, online, deleted, expected,
 ) -> None:
     manager = AgentManager()
-    client = _router_client(FakeYuanRongClient(), agent_manager=manager)
+    client = _router_client(FakeAdxControlClient(), agent_manager=manager)
     runtime = await manager.get_or_create_agent(
         "u1", agent_type, creator=_ready_creator,
     )
@@ -2797,16 +2797,16 @@ async def test_network_failure_cleanup_schedules_warmup(
 
 @pytest.mark.asyncio
 async def test_failure_warmup_rechecks_online_before_create() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
-    client = _router_client(yuanrong, agent_manager=manager)
+    client = _router_client(backend, agent_manager=manager)
     try:
         await client._warmup_user_agent("u1", require_online=True)
-        assert yuanrong.create_calls == 0
+        assert backend.create_calls == 0
 
         manager.increment_user_connections("u1")
         await client._warmup_user_agent("u1", require_online=True)
-        assert yuanrong.create_calls == 1
+        assert backend.create_calls == 1
     finally:
         await client.shutdown()
 
@@ -2814,7 +2814,7 @@ async def test_failure_warmup_rechecks_online_before_create() -> None:
 @pytest.mark.asyncio
 async def test_network_failure_warmup_schedule_error_does_not_raise(monkeypatch) -> None:
     manager = AgentManager()
-    client = _router_client(FakeYuanRongClient(), agent_manager=manager)
+    client = _router_client(FakeAdxControlClient(), agent_manager=manager)
     runtime = await manager.get_or_create_agent(
         "u1", "jiuwenswarm", creator=_ready_creator,
     )
@@ -2835,7 +2835,7 @@ async def test_network_failure_warmup_schedule_error_does_not_raise(monkeypatch)
 async def test_chat_after_failed_warmup_create_retries() -> None:
     """Warmup create failure must not pin a FAILED runtime that blocks chat."""
 
-    class FailOnceEnvironment(FakeYuanRongClient):
+    class FailOnceEnvironment(FakeAdxControlClient):
         def __init__(self) -> None:
             super().__init__()
             self._fail_next = True
@@ -2846,9 +2846,9 @@ async def test_chat_after_failed_warmup_create_retries() -> None:
                 raise RuntimeError("create failed")
             return await super().create_sandbox(**kwargs)
 
-    yuanrong = FailOnceEnvironment()
+    backend = FailOnceEnvironment()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, agent_manager=agent_manager)
+    client = _router_client(backend, agent_manager=agent_manager)
 
     await client._on_channel_event(_channel_event("u1", "connected", "web"))
     await _await_warmup(client, "u1")
@@ -2857,7 +2857,7 @@ async def test_chat_after_failed_warmup_create_retries() -> None:
 
     response = await client.send_request(_envelope())
     assert response.ok
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
     runtime = await agent_manager.get_agent("u1", "jiuwenswarm")
     assert runtime is not None
     assert runtime.is_ready()
@@ -2872,12 +2872,12 @@ async def test_warmup_ws_failure_keeps_ready_runtime() -> None:
         async def connect(self, uri: str) -> None:
             raise RuntimeError("ws failed")
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         agent_manager=agent_manager,
-        ws_client_factory=lambda: FailingWsClient(yuanrong),
+        ws_client_factory=lambda: FailingWsClient(backend),
     )
 
     await client._on_channel_event(_channel_event("u1", "connected", "web"))
@@ -2887,7 +2887,7 @@ async def test_warmup_ws_failure_keeps_ready_runtime() -> None:
     assert runtime is not None
     assert runtime.is_ready()
     assert runtime.info.sandbox_id == "sbx-1"
-    assert yuanrong.create_calls == 1
+    assert backend.create_calls == 1
     await client.shutdown()
 
 
@@ -2907,25 +2907,25 @@ async def test_sandbox_prewarm_lifecycle_protected_during_warmup(monkeypatch) ->
     class GatedWsClient(FakeAgentWsClient):
         """connect 阻塞在 gate 上，模拟实例 WS 预热在途窗口。"""
 
-        def __init__(self, yuanrong: FakeYuanRongClient) -> None:
-            super().__init__(yuanrong)
+        def __init__(self, backend: FakeAdxControlClient) -> None:
+            super().__init__(backend)
             self.gate = asyncio.Event()
 
         async def connect(self, uri: str) -> None:
             await self.gate.wait()
             await super().connect(uri)
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     gated_clients: list[GatedWsClient] = []
 
     def ws_factory() -> GatedWsClient:
-        gated = GatedWsClient(yuanrong)
+        gated = GatedWsClient(backend)
         gated_clients.append(gated)
         return gated
 
     client = _router_client(
-        yuanrong,
+        backend,
         agent_manager=agent_manager,
         ws_client_factory=ws_factory,
         disconnect_cleanup_timeout_seconds=0.01,
@@ -2955,7 +2955,7 @@ async def test_sandbox_prewarm_lifecycle_protected_during_warmup(monkeypatch) ->
 
     survived = await agent_manager.get_agent("u1", "jiuwenswarm")
     assert survived is not None and survived.is_ready()
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
 
     # 预热终态（WS 打通）→ 释放 task_count → 再次清理可正常删除。
     for gated in gated_clients:
@@ -2968,7 +2968,7 @@ async def test_sandbox_prewarm_lifecycle_protected_during_warmup(monkeypatch) ->
     await client._delayed_cleanup("u1")
 
     assert await agent_manager.get_agent("u1", "jiuwenswarm") is None
-    assert yuanrong.delete_calls == ["sbx-1"]
+    assert backend.delete_calls == ["sbx-1"]
     await client.shutdown()
 
 
@@ -2979,25 +2979,25 @@ async def test_leader_cancel_wakes_follower_and_clears_inflight() -> None:
     gate = asyncio.Event()
 
     class GatedWsClient(FakeAgentWsClient):
-        def __init__(self, yuanrong: FakeYuanRongClient) -> None:
-            super().__init__(yuanrong)
+        def __init__(self, backend: FakeAdxControlClient) -> None:
+            super().__init__(backend)
             self.gate = gate
 
         async def connect(self, uri: str) -> None:
             await self.gate.wait()
             await super().connect(uri)
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     gated_clients: list[GatedWsClient] = []
 
     def ws_factory() -> GatedWsClient:
-        gated = GatedWsClient(yuanrong)
+        gated = GatedWsClient(backend)
         gated_clients.append(gated)
         return gated
 
     client = _router_client(
-        yuanrong,
+        backend,
         agent_manager=agent_manager,
         ws_client_factory=ws_factory,
     )
@@ -3038,17 +3038,17 @@ async def test_leader_cancel_wakes_follower_and_clears_inflight() -> None:
 
 @pytest.mark.asyncio
 async def test_chat_after_connect_warmup_reuses_sandbox() -> None:
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong)
+    backend = FakeAdxControlClient()
+    client = _router_client(backend)
 
     await client._on_channel_event(_channel_event("u1", "connected", "web"))
     await _await_warmup(client, "u1")
     response = await client.send_request(_envelope())
 
     assert response.ok
-    assert yuanrong.create_calls == 1
-    assert yuanrong.send_calls == 1
-    assert len(yuanrong.ws_connect_uris) == 1
+    assert backend.create_calls == 1
+    assert backend.send_calls == 1
+    assert len(backend.ws_connect_uris) == 1
     await client.shutdown()
 
 
@@ -3088,7 +3088,7 @@ async def test_register_agent_retries_connection_error_until_success() -> None:
     )
     agent_manager = AgentManager()
     info = await _seed_ready_runtime(agent_manager)
-    client = _router_client(FakeYuanRongClient(), registry, agent_manager)
+    client = _router_client(FakeAdxControlClient(), registry, agent_manager)
 
     with patch(
         "agent_gateway.extensions.agentos.agentos_router.router_client.asyncio.sleep",
@@ -3098,7 +3098,7 @@ async def test_register_agent_retries_connection_error_until_success() -> None:
 
     assert registry.register_calls == 3
     assert len(registry.registered) == 1
-    # placement 更新（FakeYuanRongClient.get_agent_info 返回 node/sandbox ip）
+    # placement 更新（FakeAdxControlClient.get_agent_info 返回 node/sandbox ip）
     assert len(registry.updated_instances) == 1
     await client.shutdown()
 
@@ -3111,7 +3111,7 @@ async def test_register_agent_conflict_retries_once() -> None:
     )
     agent_manager = AgentManager()
     info = await _seed_ready_runtime(agent_manager)
-    client = _router_client(FakeYuanRongClient(), registry, agent_manager)
+    client = _router_client(FakeAdxControlClient(), registry, agent_manager)
 
     await client._register_agent(info)
 
@@ -3128,7 +3128,7 @@ async def test_register_agent_validation_fails_fast() -> None:
     )
     agent_manager = AgentManager()
     info = await _seed_ready_runtime(agent_manager)
-    client = _router_client(FakeYuanRongClient(), registry, agent_manager)
+    client = _router_client(FakeAdxControlClient(), registry, agent_manager)
 
     await client._register_agent(info)
 
@@ -3143,7 +3143,7 @@ async def test_register_agent_stops_when_agent_deleted_mid_retry() -> None:
     """退避重试期间 agent 被删除：终止重试，不把已清理实例写回注册中心。"""
     registry = FlakyRegistryClient([RegistryConnectionError("boom")])
     agent_manager = AgentManager()
-    client = _router_client(FakeYuanRongClient(), registry, agent_manager)
+    client = _router_client(FakeAdxControlClient(), registry, agent_manager)
     info = await _seed_ready_runtime(agent_manager)
 
     release = asyncio.Event()
@@ -3184,7 +3184,7 @@ async def test_register_agent_gives_up_at_backoff_cap() -> None:
     )
     agent_manager = AgentManager()
     info = await _seed_ready_runtime(agent_manager)
-    client = _router_client(FakeYuanRongClient(), registry, agent_manager)
+    client = _router_client(FakeAdxControlClient(), registry, agent_manager)
 
     with patch(
         "agent_gateway.extensions.agentos.agentos_router.router_client.asyncio.sleep",
@@ -3213,7 +3213,7 @@ def test_extract_placement_ips_accepts_jiuwenbox_aliases() -> None:
     ) == ("", "10.64.0.2")
 
 
-class DelayedPlacementYuanRongClient(FakeYuanRongClient):
+class DelayedPlacementAdxControlClient(FakeAdxControlClient):
     """GET before running has no IPs; wait_until_running then returns real IPs."""
 
     def __init__(self) -> None:
@@ -3238,7 +3238,7 @@ class DelayedPlacementYuanRongClient(FakeYuanRongClient):
         return await self.get_agent_info(instance_id)
 
 
-class JiuwenboxIpYuanRongClient(FakeYuanRongClient):
+class JiuwenboxIpAdxControlClient(FakeAdxControlClient):
     """Environment GET exposes jiuwenbox ``ip_address`` instead of sandbox_ip."""
 
     async def get_agent_info(self, instance_id: str) -> dict:
@@ -3257,15 +3257,15 @@ class JiuwenboxIpYuanRongClient(FakeYuanRongClient):
 @pytest.mark.asyncio
 async def test_register_agent_patches_placement_after_running() -> None:
     """create 后立即 GET 没有 IP；等到 running 再 PATCH 真实 node/sandbox IP."""
-    yuanrong = DelayedPlacementYuanRongClient()
+    backend = DelayedPlacementAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     info = await _seed_ready_runtime(agent_manager)
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     await client._register_agent(info)
 
-    assert yuanrong.wait_running_calls == ["sbx-1"]
+    assert backend.wait_running_calls == ["sbx-1"]
     assert registry.updated_instances == [
         {
             "service_id": instance_service_id("u1", "jiuwenswarm"),
@@ -3281,11 +3281,11 @@ async def test_register_agent_patches_placement_after_running() -> None:
 @pytest.mark.asyncio
 async def test_register_agent_patches_jiuwenbox_ip_address() -> None:
     """Environment 透传 jiuwenbox ip_address 时，注册中心 address 仍 patch 为实际 IP."""
-    yuanrong = JiuwenboxIpYuanRongClient()
+    backend = JiuwenboxIpAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     info = await _seed_ready_runtime(agent_manager)
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     await client._register_agent(info)
 
@@ -3304,16 +3304,16 @@ async def test_register_agent_patches_jiuwenbox_ip_address() -> None:
 @pytest.mark.asyncio
 async def test_register_agent_skips_placement_when_ips_missing() -> None:
     """running 后仍无 IP：不 PATCH，保留注册时的 placeholder address."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
 
     async def _empty_info(instance_id: str) -> dict:
         return {"instance_id": instance_id, "status": "running"}
 
-    yuanrong.get_agent_info = _empty_info  # type: ignore[method-assign]
+    backend.get_agent_info = _empty_info  # type: ignore[method-assign]
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     info = await _seed_ready_runtime(agent_manager)
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     await client._register_agent(info)
 
@@ -3322,7 +3322,7 @@ async def test_register_agent_skips_placement_when_ips_missing() -> None:
     await client.shutdown()
 
 
-class NeverRunningYuanRongClient(FakeYuanRongClient):
+class NeverRunningAdxControlClient(FakeAdxControlClient):
     async def wait_until_running(self, instance_id: str, **_kwargs: Any) -> dict:
         self.wait_running_calls.append(instance_id)
         raise AgentApiError(
@@ -3333,18 +3333,18 @@ class NeverRunningYuanRongClient(FakeYuanRongClient):
 @pytest.mark.asyncio
 async def test_register_agent_deletes_sandbox_and_registry_when_never_running() -> None:
     """create 已登记但一直未 running：删 Environment 沙箱并注销注册中心条目。"""
-    yuanrong = NeverRunningYuanRongClient()
+    backend = NeverRunningAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     info = await _seed_ready_runtime(agent_manager)
     live = (await agent_manager.list_user_agents("u1"))[0]
     agent_id = live.info.agent_id
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     await client._register_agent(info)
 
-    assert yuanrong.wait_running_calls == ["sbx-1"]
-    assert yuanrong.delete_calls == ["sbx-1"]
+    assert backend.wait_running_calls == ["sbx-1"]
+    assert backend.delete_calls == ["sbx-1"]
     assert len(registry.registered) == 1
     assert registry.unregistered == [
         {
@@ -3361,17 +3361,17 @@ async def test_register_agent_deletes_sandbox_and_registry_when_never_running() 
 @pytest.mark.asyncio
 async def test_send_request_cleans_up_when_create_never_reaches_running() -> None:
     """请求路径 create 成功后探针不过：删沙箱、注销登记、不留下 READY runtime。"""
-    yuanrong = NeverRunningYuanRongClient()
+    backend = NeverRunningAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
     try:
         response = await client.send_request(_envelope())
         await asyncio.sleep(0.05)
 
         assert not response.ok
         assert "agent instance unavailable" in str(response.payload.get("error"))
-        assert "sbx-1" in yuanrong.delete_calls
+        assert "sbx-1" in backend.delete_calls
         assert registry.unregistered
         assert await agent_manager.list_user_agents("u1") == []
     finally:
@@ -3381,7 +3381,7 @@ async def test_send_request_cleans_up_when_create_never_reaches_running() -> Non
 # ── Environment 删除幂等 + 强制清理不被中断（issue #3497 §7.3） ────────────────
 
 
-class FailingDeleteYuanRongClient(FakeYuanRongClient):
+class FailingDeleteAdxControlClient(FakeAdxControlClient):
     async def delete_sandbox(self, sandbox_id: str) -> None:
         self.delete_calls.append(sandbox_id)
         raise AgentApiError(
@@ -3390,12 +3390,12 @@ class FailingDeleteYuanRongClient(FakeYuanRongClient):
 
 
 @pytest.mark.asyncio
-async def test_delete_agent_survives_yuanrong_delete_failure() -> None:
+async def test_delete_agent_survives_environment_delete_failure() -> None:
     """强制删除路径：Environment 删除失败不阻断内存 runtime 移除与注册中心注销。"""
-    yuanrong = FailingDeleteYuanRongClient()
+    backend = FailingDeleteAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     await client.send_request(_envelope())
     agents = await agent_manager.list_user_agents("u1")
@@ -3404,7 +3404,7 @@ async def test_delete_agent_survives_yuanrong_delete_failure() -> None:
 
     assert await client.delete_agent("u1", "jiuwenswarm") is True
 
-    assert yuanrong.delete_calls == ["sbx-1"]
+    assert backend.delete_calls == ["sbx-1"]
     assert await agent_manager.list_user_agents("u1") == []
     assert registry.unregistered == [
         {"agent_id": agent_id, "user_id": "u1", "agent_type": "jiuwenswarm"}
@@ -3415,7 +3415,7 @@ async def test_delete_agent_survives_yuanrong_delete_failure() -> None:
 # ── create 超时幂等回查（issue #3497 §7.2） ────────────────────────────────
 
 
-class TimeoutOnceYuanRongClient(FakeYuanRongClient):
+class TimeoutOnceAdxControlClient(FakeAdxControlClient):
     """首次 create 抛超时（半成功模拟），重试（同名幂等回查）成功。"""
 
     def __init__(self) -> None:
@@ -3453,7 +3453,7 @@ class TimeoutOnceYuanRongClient(FakeYuanRongClient):
         )
 
 
-class AlwaysTimeoutYuanRongClient(FakeYuanRongClient):
+class AlwaysTimeoutAdxControlClient(FakeAdxControlClient):
     def __init__(self) -> None:
         super().__init__()
         self.create_attempts = 0
@@ -3470,18 +3470,18 @@ async def test_create_agent_timeout_auto_resumes_with_same_name(monkeypatch) -> 
         "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
         lambda _: 0.001,
     )
-    yuanrong = TimeoutOnceYuanRongClient()
+    backend = TimeoutOnceAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     response = await client.send_request(_envelope())
 
     assert response.ok
-    assert len(yuanrong.attempt_payloads) == 2
-    assert yuanrong.attempt_payloads[1] == yuanrong.attempt_payloads[0]
-    assert yuanrong.attempt_payloads[0]["name"].startswith("gateway-")
-    assert yuanrong.send_calls == 1
+    assert len(backend.attempt_payloads) == 2
+    assert backend.attempt_payloads[1] == backend.attempt_payloads[0]
+    assert backend.attempt_payloads[0]["name"].startswith("gateway-")
+    assert backend.send_calls == 1
     await client.shutdown()
 
 
@@ -3492,16 +3492,16 @@ async def test_create_agent_repeated_timeout_fails_after_bounded_auto_resume(mon
         "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
         lambda _: 0.001,
     )
-    yuanrong = AlwaysTimeoutYuanRongClient()
+    backend = AlwaysTimeoutAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
 
     response = await client.send_request(_envelope())
 
     assert not response.ok
-    assert yuanrong.create_attempts == _MAX_UNCERTAIN_CREATE_ATTEMPTS
-    assert yuanrong.send_calls == 0
+    assert backend.create_attempts == _MAX_UNCERTAIN_CREATE_ATTEMPTS
+    assert backend.send_calls == 0
     runtimes = await agent_manager.list_user_agents("u1")
     assert len(runtimes) == 1 and runtimes[0].is_failed()
     await client.shutdown()
@@ -3510,7 +3510,7 @@ async def test_create_agent_repeated_timeout_fails_after_bounded_auto_resume(mon
 def test_load_router_config_disconnect_cleanup_knobs(monkeypatch) -> None:
     base_agent_client = {
         "type": "agentos_router",
-        "frontend_endpoint": "http://yuanrong.test",
+        "frontend_endpoint": "http://adx.test",
     }
     monkeypatch.delenv("DISCONNECT_CLEANUP_TIMEOUT_SECONDS", raising=False)
 
@@ -3554,7 +3554,7 @@ def test_load_router_config_disconnect_cleanup_knobs(monkeypatch) -> None:
 def test_load_router_config_connect_warmup_knobs() -> None:
     base_agent_client = {
         "type": "agentos_router",
-        "frontend_endpoint": "http://yuanrong.test",
+        "frontend_endpoint": "http://adx.test",
     }
 
     defaults = load_router_config({"gateway": {"agent_client": base_agent_client}})
@@ -3596,13 +3596,6 @@ def test_agentos_selected_by_agent_client_type() -> None:
             }
         }
     )
-    assert not agentos_router_selected(
-        {
-            "gateway": {
-                "agent_client": {"type": "yuanrong"},
-            }
-        }
-    )
 
 
 def test_load_router_config_agent_key_fields() -> None:
@@ -3610,7 +3603,7 @@ def test_load_router_config_agent_key_fields() -> None:
         "gateway": {
             "agent_client": {
                 "type": "agentos_router",
-                "frontend_endpoint": "http://yuanrong.test",
+                "frontend_endpoint": "http://adx.test",
             },
             "agentos": {
                 "agent_key_fields": ["user_id", "agent_type", "session_id"],
@@ -3634,7 +3627,7 @@ def test_load_router_config_agent_key_fields() -> None:
         {
             "gateway": {
                 "agent_client": {
-                    "frontend_endpoint": "http://yuanrong.test",
+                    "frontend_endpoint": "http://adx.test",
                 }
             }
         }
@@ -3647,7 +3640,7 @@ def test_load_router_config_agent_key_fields() -> None:
 def test_load_router_config_sandbox_idle_knobs(monkeypatch) -> None:
     base_agent_client = {
         "type": "agentos_router",
-        "frontend_endpoint": "http://yuanrong.test",
+        "frontend_endpoint": "http://adx.test",
     }
     monkeypatch.delenv("SANDBOX_IDLE_TIMEOUT_SECONDS", raising=False)
 
@@ -3706,7 +3699,7 @@ def test_load_router_config_sandbox_idle_knobs(monkeypatch) -> None:
 def test_load_router_config_agent_sandbox_resources(monkeypatch) -> None:
     base_agent_client = {
         "type": "agentos_router",
-        "frontend_endpoint": "http://yuanrong.test",
+        "frontend_endpoint": "http://adx.test",
     }
     monkeypatch.delenv("AGENTOS_BUILTIN_AGENT_CPU", raising=False)
     monkeypatch.delenv("AGENTOS_BUILTIN_AGENT_MEMORY", raising=False)
@@ -3795,7 +3788,7 @@ def test_read_mapping_path(config, path, expected) -> None:
 def test_load_router_config_probe_knobs(monkeypatch) -> None:
     base_agent_client = {
         "type": "agentos_router",
-        "frontend_endpoint": "http://yuanrong.test",
+        "frontend_endpoint": "http://adx.test",
     }
     for name in (
         "AGENTOS_WAIT_RUNNING_TIMEOUT_SECONDS",
@@ -3902,7 +3895,7 @@ def test_load_router_config_clamps_wait_running_below_probe_budget(
     """GET wait shorter than startup probe budget is warned and raised."""
     base_agent_client = {
         "type": "agentos_router",
-        "frontend_endpoint": "http://yuanrong.test",
+        "frontend_endpoint": "http://adx.test",
     }
     for name in (
         "AGENTOS_WAIT_RUNNING_TIMEOUT_SECONDS",
@@ -3988,12 +3981,12 @@ def test_load_router_config_clamps_wait_running_below_probe_budget(
 
 @pytest.mark.asyncio
 async def test_create_uses_configured_workspace_root(tmp_path) -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     ws_user = tmp_path / "ws" / "u1"
     ws_user.mkdir(parents=True)
     ws_user.chmod(0o777)
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         AgentManager(),
         ssh_channel_endpoint=_ssh_channel(),
@@ -4006,8 +3999,8 @@ async def test_create_uses_configured_workspace_root(tmp_path) -> None:
             session_id="sess-1",
         )
         assert response["ok"] is True
-        assert yuanrong.create_payloads[0]["workspace"] == str(ws_user)
-        assert USER_DIRECTORY_ENV_KEY not in yuanrong.create_payloads[0]["env_vars"]
+        assert backend.create_payloads[0]["workspace"] == str(ws_user)
+        assert USER_DIRECTORY_ENV_KEY not in backend.create_payloads[0]["env_vars"]
     finally:
         await client.shutdown()
 
@@ -4028,7 +4021,7 @@ async def test_agentos_extension_registers_when_selected(
         "gateway": {
             "agent_client": {
                 "type": selector,
-                "frontend_endpoint": "http://yuanrong.test",
+                "frontend_endpoint": "http://adx.test",
             },
         }
     }
@@ -4122,14 +4115,14 @@ async def test_send_request_cleans_up_when_ws_connect_exhausted(monkeypatch) -> 
     monkeypatch.setattr(router_mod, "_WS_CONNECT_RETRY_INTERVAL_SECONDS", 0.01)
     monkeypatch.setattr(router_mod, "_WS_CONNECT_READY_TIMEOUT_SECONDS", 0.05)
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         registry,
         agent_manager,
-        ws_client_factory=lambda: NeverReadyWsClient(yuanrong),
+        ws_client_factory=lambda: NeverReadyWsClient(backend),
     )
     try:
         response = await client.send_request(_envelope())
@@ -4137,7 +4130,7 @@ async def test_send_request_cleans_up_when_ws_connect_exhausted(monkeypatch) -> 
 
         assert not response.ok
         assert "agent server unreachable" in str(response.payload.get("error"))
-        assert yuanrong.delete_calls == ["sbx-1"]
+        assert backend.delete_calls == ["sbx-1"]
         assert len(registry.unregistered) == 1
         assert registry.unregistered[0]["agent_type"] == "jiuwenswarm"
         agents = await agent_manager.list_user_agents("u1")
@@ -4149,19 +4142,19 @@ async def test_send_request_cleans_up_when_ws_connect_exhausted(monkeypatch) -> 
 @pytest.mark.asyncio
 async def test_send_request_cleans_up_on_network_error_during_send() -> None:
     """请求阶段连接断开（connection closed）→ 强制清理沙箱与注册条目."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
     shared: dict[str, SendFailsWsClient] = {}
 
     def _factory() -> SendFailsWsClient:
-        ws_client = SendFailsWsClient(yuanrong)
+        ws_client = SendFailsWsClient(backend)
         ws_client.send_error = RuntimeError("AgentServer WebSocket connection closed")
         shared["client"] = ws_client
         return ws_client
 
     client = _router_client(
-        yuanrong, registry, agent_manager, ws_client_factory=_factory
+        backend, registry, agent_manager, ws_client_factory=_factory
     )
     try:
         response = await client.send_request(_envelope())
@@ -4170,7 +4163,7 @@ async def test_send_request_cleans_up_on_network_error_during_send() -> None:
         assert not response.ok
         assert "agent server request failed" in str(response.payload.get("error"))
         # 强制清理：沙箱删除 + 注册中心注销 + 内存 runtime 移除
-        assert yuanrong.delete_calls == ["sbx-1"]
+        assert backend.delete_calls == ["sbx-1"]
         assert len(registry.unregistered) == 1
         agents = await agent_manager.list_user_agents("u1")
         assert agents == []
@@ -4181,19 +4174,19 @@ async def test_send_request_cleans_up_on_network_error_during_send() -> None:
 @pytest.mark.asyncio
 async def test_send_request_stream_cleans_up_on_unary_timeout() -> None:
     """流式请求遇网络层超时 → 清理 + 产出错误 chunk（不裸抛）."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
 
     def _factory() -> SendFailsWsClient:
-        ws_client = SendFailsWsClient(yuanrong)
+        ws_client = SendFailsWsClient(backend)
         ws_client.send_error = RuntimeError(
             "AgentServer 非流式请求超时 (request_id=req-1, timeout=300s)"
         )
         return ws_client
 
     client = _router_client(
-        yuanrong, registry, agent_manager, ws_client_factory=_factory
+        backend, registry, agent_manager, ws_client_factory=_factory
     )
     try:
         chunks = [chunk async for chunk in client.send_request_stream(_envelope())]
@@ -4202,7 +4195,7 @@ async def test_send_request_stream_cleans_up_on_unary_timeout() -> None:
         assert len(chunks) == 1
         assert chunks[0].is_complete
         assert "agent server request failed" in str(chunks[0].payload.get("error"))
-        assert yuanrong.delete_calls == ["sbx-1"]
+        assert backend.delete_calls == ["sbx-1"]
         assert len(registry.unregistered) == 1
         agents = await agent_manager.list_user_agents("u1")
         assert agents == []
@@ -4213,26 +4206,26 @@ async def test_send_request_stream_cleans_up_on_unary_timeout() -> None:
 @pytest.mark.asyncio
 async def test_send_request_non_network_error_not_cleaned_up() -> None:
     """业务层错误（非网络）原样抛出，不触发清理."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
 
     def _factory() -> SendFailsWsClient:
-        ws_client = SendFailsWsClient(yuanrong)
+        ws_client = SendFailsWsClient(backend)
         ws_client.send_error = RuntimeError(
             "duplicate in-flight request_id='req-1'; refusing to register queue"
         )
         return ws_client
 
     client = _router_client(
-        yuanrong, registry, agent_manager, ws_client_factory=_factory
+        backend, registry, agent_manager, ws_client_factory=_factory
     )
     try:
         with pytest.raises(RuntimeError, match="duplicate in-flight"):
             await client.send_request(_envelope())
         await asyncio.sleep(0.05)
 
-        assert yuanrong.delete_calls == []
+        assert backend.delete_calls == []
         assert registry.unregistered == []
         agents = await agent_manager.list_user_agents("u1")
         assert len(agents) == 1
@@ -4243,10 +4236,10 @@ async def test_send_request_non_network_error_not_cleaned_up() -> None:
 @pytest.mark.asyncio
 async def test_register_agent_skips_when_runtime_already_cleaned() -> None:
     """清理先于后台注册执行时，迟到的注册不得把僵尸条目写回注册中心."""
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, registry, agent_manager)
+    client = _router_client(backend, registry, agent_manager)
     try:
         response = await client.send_request(_envelope())
         await asyncio.sleep(0.05)
@@ -4270,7 +4263,7 @@ async def test_register_agent_skips_when_runtime_already_cleaned() -> None:
 # --------------------------------------------------------------------------
 
 def test_apply_remote_overrides_updates_idle_timeout() -> None:
-    client = _router_client(FakeYuanRongClient(), sandbox_idle_timeout_seconds=600.0)
+    client = _router_client(FakeAdxControlClient(), sandbox_idle_timeout_seconds=600.0)
 
     client.apply_remote_overrides(
         {"agent_sandbox": {"idle_timeout": 120}}
@@ -4281,7 +4274,7 @@ def test_apply_remote_overrides_updates_idle_timeout() -> None:
 
 def test_apply_remote_overrides_updates_agent_sandbox_resources() -> None:
     client = _router_client(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         agent_sandbox_cpu=2000,
         agent_sandbox_memory=4096,
     )
@@ -4295,7 +4288,7 @@ def test_apply_remote_overrides_updates_agent_sandbox_resources() -> None:
 
 
 def test_apply_remote_overrides_logs_tool_sandbox_only_on_change() -> None:
-    client = _router_client(FakeYuanRongClient())
+    client = _router_client(FakeAdxControlClient())
     log_path = "agent_gateway.extensions.agentos.agentos_router.router_client.log_agentos"
     overrides = {"tool_sandbox": {"idle_timeout": 45, "cpu": 4000, "memory": 8192}}
 
@@ -4314,7 +4307,7 @@ def test_apply_remote_overrides_logs_tool_sandbox_only_on_change() -> None:
 
 def test_apply_remote_overrides_ignores_unrelated_sections() -> None:
     client = _router_client(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         sandbox_idle_timeout_seconds=600.0,
         agent_sandbox_cpu=2000,
         agent_sandbox_memory=4096,
@@ -4334,7 +4327,7 @@ def test_apply_remote_overrides_ignores_unrelated_sections() -> None:
 
 def test_apply_remote_overrides_tolerates_missing_path() -> None:
     client = _router_client(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         sandbox_idle_timeout_seconds=600.0,
         agent_sandbox_cpu=2000,
         agent_sandbox_memory=4096,
@@ -4354,7 +4347,7 @@ def test_apply_remote_overrides_env_does_not_win_over_remote(monkeypatch) -> Non
     monkeypatch.setenv("AGENTOS_BUILTIN_AGENT_CPU", "1111")
     monkeypatch.setenv("AGENTOS_BUILTIN_AGENT_MEMORY", "2222")
     client = _router_client(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         sandbox_idle_timeout_seconds=600.0,
         agent_sandbox_cpu=1111,
         agent_sandbox_memory=2222,
@@ -4376,7 +4369,7 @@ def test_apply_remote_overrides_absent_field_does_not_roll_back() -> None:
     # the last pushed value stays (last-known-good), it is not treated as a
     # signal to fall back to env/yaml.
     client = _router_client(
-        FakeYuanRongClient(),
+        FakeAdxControlClient(),
         sandbox_idle_timeout_seconds=600.0,
         agent_sandbox_cpu=2000,
         agent_sandbox_memory=4096,
@@ -4399,7 +4392,7 @@ def test_apply_remote_overrides_absent_field_does_not_roll_back() -> None:
 
 @pytest.mark.asyncio
 async def test_apply_remote_overrides_disables_idle_reclaim_but_keeps_reaper() -> None:
-    client = _router_client(FakeYuanRongClient(), sandbox_idle_timeout_seconds=600.0)
+    client = _router_client(FakeAdxControlClient(), sandbox_idle_timeout_seconds=600.0)
     client._closed = False
     client._ensure_idle_reaper_task()
     task = client._idle_reaper_task
@@ -4417,7 +4410,7 @@ async def test_apply_remote_overrides_disables_idle_reclaim_but_keeps_reaper() -
 
 @pytest.mark.asyncio
 async def test_apply_remote_overrides_starts_reaper_when_enabled() -> None:
-    client = _router_client(FakeYuanRongClient(), sandbox_idle_timeout_seconds=0)
+    client = _router_client(FakeAdxControlClient(), sandbox_idle_timeout_seconds=0)
     client._closed = False
     assert client._idle_reaper_task is None
 
@@ -4432,7 +4425,7 @@ async def test_apply_remote_overrides_starts_reaper_when_enabled() -> None:
 
 @pytest.mark.asyncio
 async def test_apply_remote_overrides_keeps_reaper_running_on_value_change() -> None:
-    client = _router_client(FakeYuanRongClient(), sandbox_idle_timeout_seconds=600.0)
+    client = _router_client(FakeAdxControlClient(), sandbox_idle_timeout_seconds=600.0)
     client._closed = False
     client._ensure_idle_reaper_task()
     existing = client._idle_reaper_task
@@ -4448,10 +4441,10 @@ async def test_apply_remote_overrides_keeps_reaper_running_on_value_change() -> 
 
 @pytest.mark.asyncio
 async def test_openclaw_create_does_not_default_web_port() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
+        backend, FakeRegistryClient(), agent_manager, ssh_channel_endpoint=_ssh_channel()
     )
     try:
         response = await client.thirdagent_switch(
@@ -4459,7 +4452,7 @@ async def test_openclaw_create_does_not_default_web_port() -> None:
             agent_type="openclaw",
         )
         assert response["ok"] is True
-        ports = yuanrong.create_payloads[0]["runtime_spec"]["rootfs"]["ports"]
+        ports = backend.create_payloads[0]["runtime_spec"]["rootfs"]["ports"]
         assert "tcp:22" in ports
         runtime = await agent_manager.get_agent("u1", "openclaw")
         assert runtime is not None
@@ -4479,10 +4472,10 @@ async def test_http_web_access_mode_records_web_port() -> None:
             ]
             return info
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         RegistryWithHttpWeb(),
         agent_manager,
         ssh_channel_endpoint=_ssh_channel(),
@@ -4493,10 +4486,10 @@ async def test_http_web_access_mode_records_web_port() -> None:
             agent_type="claude-code",
         )
         assert response["ok"] is True
-        ports = yuanrong.create_payloads[0]["runtime_spec"]["rootfs"]["ports"]
+        ports = backend.create_payloads[0]["runtime_spec"]["rootfs"]["ports"]
         assert "tcp:22" in ports
         assert "tcp:18789" not in ports
-        assert yuanrong.create_payloads[0]["runtime_spec"]["cmds"] == [["serve"]]
+        assert backend.create_payloads[0]["runtime_spec"]["cmds"] == [["serve"]]
         runtime = await agent_manager.get_agent("u1", "claude-code")
         assert runtime is not None
         assert runtime.info.metadata.get("web_port") == 18789
@@ -4506,9 +4499,9 @@ async def test_http_web_access_mode_records_web_port() -> None:
 
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_http_and_ws() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
     key = AgentRuntime.build_key(
         agent_manager.key_fields, user_id="u1", agent_type="openclaw"
     )
@@ -4524,11 +4517,11 @@ async def test_resolve_web_endpoint_http_and_ws() -> None:
         http_url = await client.resolve_web_endpoint("u1", "openclaw", "http")
         ws_url = await client.resolve_web_endpoint("u1", "openclaw", "ws")
         assert http_url == (
-            "http://yuanrong.test:8888/agent/http"
+            "http://adx.test:8888/agent/http"
             "?target=urn%3Aadx%3Ainstance%3Asbx-web&port=18789"
         )
         assert ws_url == (
-            "ws://yuanrong.test:8888/agent/ws"
+            "ws://adx.test:8888/agent/ws"
             "?target=urn%3Aadx%3Ainstance%3Asbx-web&port=18789"
         )
         assert "/agent/http" not in ws_url
@@ -4540,9 +4533,9 @@ async def test_resolve_web_endpoint_http_and_ws() -> None:
 
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_unknown_protocol_and_wss_scheme() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
     key = AgentRuntime.build_key(
         agent_manager.key_fields, user_id="u1", agent_type="openclaw"
     )
@@ -4559,10 +4552,10 @@ async def test_resolve_web_endpoint_unknown_protocol_and_wss_scheme() -> None:
     try:
         assert await client.resolve_web_endpoint("u1", "openclaw", "tcp") is None
         # https ingress → wss, using the ADX WebSocket tunnel
-        yuanrong.frontend_endpoint = "https://yuanrong.test:8888"
+        backend.frontend_endpoint = "https://adx.test:8888"
         wss_url = await client.resolve_web_endpoint("u1", "openclaw", "ws")
         assert wss_url == (
-            "wss://yuanrong.test:8888/agent/ws"
+            "wss://adx.test:8888/agent/ws"
             "?target=urn%3Aadx%3Ainstance%3Asbx-web&port=18789"
         )
     finally:
@@ -4571,10 +4564,10 @@ async def test_resolve_web_endpoint_unknown_protocol_and_wss_scheme() -> None:
 
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_acquire_holds_idle_reaper() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
     client = _router_client(
-        yuanrong,
+        backend,
         FakeRegistryClient(),
         agent_manager,
         sandbox_idle_timeout_seconds=0.01,
@@ -4600,22 +4593,22 @@ async def test_resolve_web_endpoint_acquire_holds_idle_reaper() -> None:
         assert agent_manager._runtimes[key].task_count == 1
         await asyncio.sleep(0.05)
         assert await client._reap_idle_once() == 0
-        assert "sbx-web" not in yuanrong.delete_calls
+        assert "sbx-web" not in backend.delete_calls
         await client.release_web_endpoint("u1", "openclaw")
         assert agent_manager._runtimes[key].task_count == 0
         agent_manager._runtimes[key].last_active_at = 0.0
         await asyncio.sleep(0.05)
         assert await client._reap_idle_once() == 1
-        assert yuanrong.delete_calls == ["sbx-web"]
+        assert backend.delete_calls == ["sbx-web"]
     finally:
         await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_acquire_without_port_does_not_hold() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
     key = AgentRuntime.build_key(
         agent_manager.key_fields, user_id="u1", agent_type="openclaw"
     )
@@ -4638,9 +4631,9 @@ async def test_resolve_web_endpoint_acquire_without_port_does_not_hold() -> None
 
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_requires_web_port() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
     key = AgentRuntime.build_key(
         agent_manager.key_fields, user_id="u1", agent_type="openclaw"
     )
@@ -4668,14 +4661,14 @@ async def test_resolve_web_endpoint_creates_when_missing() -> None:
             ]
             return info
 
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, RegistryWithHttpWeb(), agent_manager)
+    client = _router_client(backend, RegistryWithHttpWeb(), agent_manager)
     try:
         url = await client.resolve_web_endpoint("u1", "claude-code", "http")
-        assert yuanrong.create_calls == 1
+        assert backend.create_calls == 1
         assert url == (
-            "http://yuanrong.test:8888/agent/http"
+            "http://adx.test:8888/agent/http"
             "?target=urn%3Aadx%3Ainstance%3Asbx-1&port=18789"
         )
         runtime = await agent_manager.get_agent("u1", "claude-code")
@@ -4683,16 +4676,16 @@ async def test_resolve_web_endpoint_creates_when_missing() -> None:
         assert runtime.info.metadata.get("web_port") == 18789
         again = await client.resolve_web_endpoint("u1", "claude-code", "http")
         assert again == url
-        assert yuanrong.create_calls == 1
+        assert backend.create_calls == 1
     finally:
         await client.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_creating_raises_busy() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
     key = AgentRuntime.build_key(
         agent_manager.key_fields, user_id="u1", agent_type="openclaw"
     )
@@ -4707,7 +4700,7 @@ async def test_resolve_web_endpoint_creating_raises_busy() -> None:
         with pytest.raises(AgentCreating) as exc_info:
             await client.resolve_web_endpoint("u1", "openclaw", "http")
         assert exc_info.value.retry_after_seconds == 5
-        assert yuanrong.create_calls == 0
+        assert backend.create_calls == 0
     finally:
         await client.shutdown()
 
@@ -4730,7 +4723,7 @@ async def test_agentos_router_extension_delegates_web_endpoint() -> None:
     assert captured["args"] == ("u1", "openclaw", "http", True)
 
 
-class _GatedEnvironment(FakeYuanRongClient):
+class _GatedEnvironment(FakeAdxControlClient):
     """Blocks ``wait_until_running`` until released; queues one token per entry."""
 
     def __init__(self) -> None:
@@ -4759,7 +4752,7 @@ class _RegistryWithHttpWeb(FakeRegistryClient):
 
 
 _WEB_HTTP_URL = (
-    "http://yuanrong.test:8888/agent/http"
+    "http://adx.test:8888/agent/http"
     "?target=urn%3Aadx%3Ainstance%3Asbx-web&port=18789"
 )
 
@@ -4793,9 +4786,9 @@ async def _drain_tasks(tasks: list[asyncio.Task]) -> None:
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_concurrent_requests_share_readiness() -> None:
     """All requests for one sandbox wait the same readiness, not just the creator."""
-    yuanrong = _GatedEnvironment()
+    backend = _GatedEnvironment()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
     _seed_ready_web_runtime(agent_manager)
     tasks: list[asyncio.Task] = []
     try:
@@ -4806,16 +4799,16 @@ async def test_resolve_web_endpoint_concurrent_requests_share_readiness() -> Non
             asyncio.create_task(client.resolve_web_endpoint("u1", "openclaw", "http"))
         )
         # Both requests must reach the readiness wait (one token each).
-        await asyncio.wait_for(yuanrong.wait_entries.get(), timeout=2)
-        await asyncio.wait_for(yuanrong.wait_entries.get(), timeout=2)
+        await asyncio.wait_for(backend.wait_entries.get(), timeout=2)
+        await asyncio.wait_for(backend.wait_entries.get(), timeout=2)
         assert not tasks[0].done()
         assert not tasks[1].done()
 
-        yuanrong.release()
+        backend.release()
         assert await tasks[0] == _WEB_HTTP_URL
         assert await tasks[1] == _WEB_HTTP_URL
     finally:
-        yuanrong.release()
+        backend.release()
         await _drain_tasks(tasks)
         await client.shutdown()
 
@@ -4823,9 +4816,9 @@ async def test_resolve_web_endpoint_concurrent_requests_share_readiness() -> Non
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_cancel_releases_activity_hold() -> None:
     """Cancelling the readiness wait must release the acquired activity hold."""
-    yuanrong = _GatedEnvironment()
+    backend = _GatedEnvironment()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, FakeRegistryClient(), agent_manager)
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
     _seed_ready_web_runtime(agent_manager)
     tasks: list[asyncio.Task] = []
     try:
@@ -4833,7 +4826,7 @@ async def test_resolve_web_endpoint_cancel_releases_activity_hold() -> None:
             client.resolve_web_endpoint("u1", "openclaw", "http", acquire=True)
         )
         tasks.append(task)
-        await asyncio.wait_for(yuanrong.wait_entries.get(), timeout=2)
+        await asyncio.wait_for(backend.wait_entries.get(), timeout=2)
         assert not task.done()
         runtime = await agent_manager.get_agent("u1", "openclaw")
         assert runtime is not None and runtime.task_count == 1
@@ -4845,7 +4838,7 @@ async def test_resolve_web_endpoint_cancel_releases_activity_hold() -> None:
         runtime = await agent_manager.get_agent("u1", "openclaw")
         assert runtime is not None and runtime.task_count == 0
     finally:
-        yuanrong.release()
+        backend.release()
         await _drain_tasks(tasks)
         await client.shutdown()
 
@@ -4853,26 +4846,26 @@ async def test_resolve_web_endpoint_cancel_releases_activity_hold() -> None:
 @pytest.mark.asyncio
 async def test_resolve_web_endpoint_waits_for_running_after_create() -> None:
     """Real create path: the resolving request only returns once the sandbox runs."""
-    yuanrong = _GatedEnvironment()
+    backend = _GatedEnvironment()
     agent_manager = AgentManager()
-    client = _router_client(yuanrong, _RegistryWithHttpWeb(), agent_manager)
+    client = _router_client(backend, _RegistryWithHttpWeb(), agent_manager)
     tasks: list[asyncio.Task] = []
     try:
         task = asyncio.create_task(
             client.resolve_web_endpoint("u1", "claude-code", "http")
         )
         tasks.append(task)
-        await asyncio.wait_for(yuanrong.wait_entries.get(), timeout=2)
-        assert yuanrong.create_calls == 1
+        await asyncio.wait_for(backend.wait_entries.get(), timeout=2)
+        assert backend.create_calls == 1
         assert not task.done()
 
-        yuanrong.release()
+        backend.release()
         assert await task == (
-            "http://yuanrong.test:8888/agent/http"
+            "http://adx.test:8888/agent/http"
             "?target=urn%3Aadx%3Ainstance%3Asbx-1&port=18789"
         )
     finally:
-        yuanrong.release()
+        backend.release()
         await _drain_tasks(tasks)
         await client.shutdown()
 
