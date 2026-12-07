@@ -59,6 +59,7 @@ from agent_gateway.extensions.agentos.agentos_router.registry_client import (
 from agent_gateway.extensions.agentos.agentos_router.router_client import (
     USER_DIRECTORY_ENV_KEY,
     AgentOSRouterClient,
+    _AUTO_RESUME_MAX_RETRIES,
     _MAX_UNCERTAIN_CREATE_ATTEMPTS,
     _RETIRED_SANDBOX_BUDGET_SECONDS,
     _RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS,
@@ -3227,8 +3228,12 @@ class AlwaysTimeoutYuanRongClient(FakeYuanRongClient):
 
 
 @pytest.mark.asyncio
-async def test_create_agent_timeout_does_not_repost_blindly() -> None:
-    """An ambiguous create result is never re-POSTed by the same request."""
+async def test_create_agent_timeout_auto_resumes_with_same_name(monkeypatch) -> None:
+    """One business request may resume an idempotent create, never replay the message."""
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+        lambda _: 0.001,
+    )
     yuanrong = TimeoutOnceYuanRongClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
@@ -3236,15 +3241,21 @@ async def test_create_agent_timeout_does_not_repost_blindly() -> None:
 
     response = await client.send_request(_envelope())
 
-    assert not response.ok
-    assert len(yuanrong.attempt_payloads) == 1
+    assert response.ok
+    assert len(yuanrong.attempt_payloads) == 2
+    assert yuanrong.attempt_payloads[1] == yuanrong.attempt_payloads[0]
     assert yuanrong.attempt_payloads[0]["name"].startswith("gateway-")
+    assert yuanrong.send_calls == 1
     await client.shutdown()
 
 
 @pytest.mark.asyncio
-async def test_create_agent_repeated_timeout_stays_pending() -> None:
-    """Repeated ambiguous create results keep rebuild pending; no blind retry."""
+async def test_create_agent_repeated_timeout_fails_after_bounded_auto_resume(monkeypatch) -> None:
+    """Persistent uncertain creates stop at the shared hard limit."""
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+        lambda _: 0.001,
+    )
     yuanrong = AlwaysTimeoutYuanRongClient()
     registry = FakeRegistryClient()
     agent_manager = AgentManager()
@@ -3253,8 +3264,10 @@ async def test_create_agent_repeated_timeout_stays_pending() -> None:
     response = await client.send_request(_envelope())
 
     assert not response.ok
-    assert yuanrong.create_attempts == 1
-    assert await agent_manager.list_user_agents("u1") == []
+    assert yuanrong.create_attempts == _MAX_UNCERTAIN_CREATE_ATTEMPTS
+    assert yuanrong.send_calls == 0
+    runtimes = await agent_manager.list_user_agents("u1")
+    assert len(runtimes) == 1 and runtimes[0].is_failed()
     await client.shutdown()
 
 
@@ -4975,8 +4988,12 @@ async def test_mismatched_replacement_generation_stays_pending(monkeypatch, tmp_
 
 
 @pytest.mark.parametrize("recovered", [False, True])
-async def test_ambiguous_create_timeout_replays_only_the_same_name(tmp_path, recovered):
+async def test_ambiguous_create_timeout_replays_only_the_same_name(tmp_path, recovered, monkeypatch):
     (tmp_path / 'u1').mkdir()
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+        lambda _: 0.001,
+    )
     posts = []
 
     class Frontend:
@@ -5002,17 +5019,15 @@ async def test_ambiguous_create_timeout_replays_only_the_same_name(tmp_path, rec
     router = AgentOSRouterClient(Frontend(), registry, manager, workspace_root=str(tmp_path))
     router._register_agent_traced = AsyncMock()
     try:
-        with pytest.raises(AgentRebuildPending):
-            await manager.get_or_create_agent('u1', 'jiuwenswarm', creator=router._create_agent)
         if recovered:
             result = await manager.get_or_create_agent('u1', 'jiuwenswarm', creator=router._create_agent)
             assert result.info.sandbox_id == deterministic_agent_instance_id('default', posts[0]['name'])
         else:
-            with pytest.raises(AgentRebuildPending):
+            with pytest.raises(AgentCreateFailed, match="stayed uncertain"):
                 await manager.get_or_create_agent('u1', 'jiuwenswarm', creator=router._create_agent)
-        # The replay never mints a new generation that could orphan the first POST.
-        assert len(posts) == 2
-        assert posts[1] == posts[0]
+        # Automatic resumes never mint a generation that could orphan the first POST.
+        assert len(posts) == (2 if recovered else _MAX_UNCERTAIN_CREATE_ATTEMPTS)
+        assert all(post == posts[0] for post in posts)
     finally:
         await router.shutdown()
 
@@ -5065,6 +5080,10 @@ async def test_delete_joins_inflight_creation_before_reclaim(monkeypatch, tmp_pa
 @pytest.mark.parametrize("all_absent", [False, True])
 async def test_pending_candidate_recovery(monkeypatch, tmp_path, all_absent):
     (tmp_path / 'u1').mkdir()
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+        lambda _: 0.001,
+    )
     posts, expected = [], []
 
     class Frontend:
@@ -5103,11 +5122,11 @@ async def test_pending_candidate_recovery(monkeypatch, tmp_path, all_absent):
     try:
         await create()
         assert await router.delete_agent('u1', 'jiuwenswarm')
-        with pytest.raises(AgentRebuildPending):
-            await create()
-        assert len(posts) == 2
-        assert (await create()).info.sandbox_id == deterministic_agent_instance_id('default', posts[-1]['name'])
+        recovered = await create()
+        # Explicit absence replays the same create; a still-starting candidate
+        # only repeats verification. Both stay within this business request.
         assert len(posts) == (3 if all_absent else 2)
+        assert recovered.info.sandbox_id == deterministic_agent_instance_id('default', posts[-1]['name'])
         assert expected == [posts[-1]['env_vars'][AGENT_GENERATION_ENV]] * 2
     finally:
         await router.shutdown()
@@ -5160,6 +5179,10 @@ async def test_cancelled_rebuild_wait_can_be_resumed(monkeypatch, tmp_path):
 @pytest.fixture
 def recovery_router(tmp_path, monkeypatch):
     (tmp_path / "user").mkdir()
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+        lambda _: 0.001,
+    )
 
     def build():
         frontend = SimpleNamespace(
@@ -5426,6 +5449,7 @@ async def test_exhausted_retirement_recovers_after_manual_delete(recovery_router
             sandbox = await router._provision_sandbox(
                 lifecycle,
                 _SandboxAttempt("generation-new", "old-sbx", create),
+                asyncio.get_running_loop().time() + 1,
             )
             assert sandbox.sandbox_id == "new-sbx"
             assert lifecycle.retired_instance == ""
@@ -5480,16 +5504,17 @@ async def test_retired_delete_failure_logs_are_sparse(recovery_router, caplog):
         await router.shutdown()
 
 
-async def test_create_that_was_not_sent_can_be_retried(recovery_router):
+async def test_create_that_was_not_sent_is_retried_in_current_request(recovery_router):
     router, frontend, _ = recovery_router()
     frontend.create_sandbox.side_effect = [
         AgentRequestNotSentError("connection refused"), SandboxInfo("instance"),
     ]
     try:
-        with pytest.raises(AgentRebuildPending, match="not sent"):
-            await _create_recovery_runtime(router)
-        assert (await _create_recovery_runtime(router)).info.sandbox_id == "instance"
-        frontend.wait_until_running.assert_not_awaited()
+        runtime = await _create_recovery_runtime(router)
+        assert runtime.info.sandbox_id == "instance"
+        assert frontend.create_sandbox.await_count == 2
+        assert frontend.create_sandbox.await_args_list[0] == frontend.create_sandbox.await_args_list[1]
+        assert frontend.wait_until_running.await_count == 1
     finally:
         await router.shutdown()
 
@@ -5515,13 +5540,8 @@ async def test_uncertain_create_is_replayed_with_the_same_name(recovery_router, 
 
     frontend.create_sandbox.side_effect = create
     try:
-        for count in range(1, failures + 1):
-            with pytest.raises(AgentRebuildPending, match="unknown"):
-                await _create_recovery_runtime(router)
-            assert len(posts) == count  # Each request replays instead of only polling.
-
         runtime = await _create_recovery_runtime(router)
-        # Same name, payload and generation: the backend deduplicates by name.
+        # One business request resumes the same name, payload and generation.
         assert len(posts) == failures + 1
         assert all(post == posts[0] for post in posts)
         instance_id = deterministic_agent_instance_id("default", posts[0]["name"])
@@ -5547,9 +5567,6 @@ async def test_persistent_uncertain_create_fails_after_replay_limit(recovery_rou
 
     frontend.create_sandbox.side_effect = create
     try:
-        for _ in range(_MAX_UNCERTAIN_CREATE_ATTEMPTS - 1):
-            with pytest.raises(AgentRebuildPending, match="unknown"):
-                await _create_recovery_runtime(router)
         with pytest.raises(AgentCreateFailed, match="stayed uncertain"):
             await _create_recovery_runtime(router)
 
@@ -5582,8 +5599,8 @@ async def test_rejected_replay_retires_the_name_and_starts_a_new_generation(reco
 
     frontend.create_sandbox.side_effect = create
     try:
-        with pytest.raises(AgentRebuildPending, match="unknown"):
-            await _create_recovery_runtime(router)
+        # The uncertain create resumes once in this request; the definite 400
+        # then stops the loop because a new generation is required.
         with pytest.raises(AgentRebuildPending, match="rejected"):
             await _create_recovery_runtime(router)
         assert posts[1] == posts[0]
@@ -5615,20 +5632,206 @@ async def test_rate_limited_replay_keeps_the_original_attempt(recovery_router):
 
     frontend.create_sandbox.side_effect = create
     try:
-        with pytest.raises(AgentRebuildPending, match="unknown"):
-            await _create_recovery_runtime(router)
+        runtime = await _create_recovery_runtime(router)
+        assert len(posts) == 3
+        assert all(post == posts[0] for post in posts)
+        assert runtime.info.sandbox_id == deterministic_agent_instance_id("default", posts[0]["name"])
+        assert frontend.delete_sandbox.await_count == 0
+        lifecycle = router._sandbox_lifecycles["user+jiuwenswarm"]
+        assert lifecycle.attempt is None
+    finally:
+        await router.shutdown()
+
+
+async def test_auto_resume_retry_limit_preserves_attempt_for_next_request(recovery_router):
+    router, frontend, _ = recovery_router()
+    posts = []
+    recovered = False
+
+    async def create(**kwargs):
+        posts.append(kwargs)
+        if len(posts) == 1:
+            raise AgentTimeoutError("response lost")
+        if not recovered:
+            raise AgentApiError("rate limited", status_code=429)
+        return SandboxInfo(deterministic_agent_instance_id("default", kwargs["name"]))
+
+    frontend.create_sandbox.side_effect = create
+    try:
         with pytest.raises(AgentRebuildPending, match="rate limited"):
             await _create_recovery_runtime(router)
+        assert len(posts) == _AUTO_RESUME_MAX_RETRIES + 1
         lifecycle = router._sandbox_lifecycles["user+jiuwenswarm"]
         assert lifecycle.attempt is not None
         assert frontend.delete_sandbox.await_count == 0
-        assert posts[1] == posts[0]
 
+        recovered = True
         runtime = await _create_recovery_runtime(router)
-        assert posts[2] == posts[0]
-        assert runtime.info.sandbox_id == deterministic_agent_instance_id("default", posts[0]["name"])
-        assert frontend.delete_sandbox.await_count == 0
+        assert runtime.is_ready()
+        assert len(posts) == _AUTO_RESUME_MAX_RETRIES + 2
+        assert all(post == posts[0] for post in posts)
         assert lifecycle.attempt is None
+    finally:
+        await router.shutdown()
+
+
+async def test_auto_resume_shares_deadline_and_stops_overdue_backoff(
+    recovery_router, monkeypatch,
+):
+    router, _, _ = recovery_router()
+    deadlines = []
+
+    async with router._sandbox_lifecycle("user+jiuwenswarm") as lifecycle:
+        attempt = _SandboxAttempt("generation", "instance", AsyncMock())
+
+        async def pending(lifecycle_arg, attempt_arg, deadline):
+            deadlines.append(deadline)
+            lifecycle_arg.attempt = attempt_arg
+            raise AgentRebuildPending("pending", resume_same_attempt=True)
+
+        monkeypatch.setattr(router, "_provision_sandbox", pending)
+        info = AgentInfo(user_id="user", agent_type="jiuwenswarm")
+        with pytest.raises(AgentRebuildPending):
+            await router._provision_sandbox_with_auto_resume(
+                lifecycle, attempt, agent_info=info, operation=None,
+            )
+        assert len(deadlines) == _AUTO_RESUME_MAX_RETRIES + 1
+        assert len(set(deadlines)) == 1
+
+        deadlines.clear()
+        router._probe_settings = replace(
+            router._probe_settings, wait_running_timeout_seconds=0.001,
+        )
+        monkeypatch.setattr(
+            "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+            lambda _: 1,
+        )
+        with pytest.raises(AgentRebuildPending):
+            await router._provision_sandbox_with_auto_resume(
+                lifecycle, attempt, agent_info=info, operation=None,
+            )
+        assert len(deadlines) == 1
+
+
+async def test_initial_create_keeps_backend_timeout_beyond_resume_budget(recovery_router):
+    router, frontend, _ = recovery_router()
+    router._probe_settings = replace(
+        router._probe_settings, wait_running_timeout_seconds=0.02,
+    )
+    posts = []
+
+    async def slow_create(**kwargs):
+        posts.append(kwargs)
+        await asyncio.sleep(0.05)
+        return SandboxInfo(deterministic_agent_instance_id("default", kwargs["name"]))
+
+    frontend.create_sandbox.side_effect = slow_create
+    try:
+        runtime = await asyncio.wait_for(_create_recovery_runtime(router), 1)
+        assert runtime.is_ready()
+        assert runtime.info.sandbox_id == deterministic_agent_instance_id(
+            "default", posts[0]["name"],
+        )
+        assert len(posts) == 1
+        frontend.delete_sandbox.assert_not_awaited()
+        frontend.wait_until_running.assert_not_awaited()
+        lifecycle = router._sandbox_lifecycles.get("user+jiuwenswarm")
+        assert lifecycle is None or lifecycle.attempt is None
+    finally:
+        await router.shutdown()
+
+
+async def test_auto_resume_cancellation_preserves_attempt(recovery_router, monkeypatch):
+    router, frontend, _ = recovery_router()
+    router._probe_settings = replace(
+        router._probe_settings, wait_running_timeout_seconds=120,
+    )
+    scheduled = asyncio.Event()
+    posts = []
+
+    def long_delay(_):
+        scheduled.set()
+        return 60
+
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+        long_delay,
+    )
+
+    async def create(**kwargs):
+        posts.append(kwargs)
+        raise AgentTimeoutError("response lost")
+
+    frontend.create_sandbox.side_effect = create
+    task = None
+    try:
+        task = asyncio.create_task(_create_recovery_runtime(router))
+        await asyncio.wait_for(scheduled.wait(), 1)
+        # Let the creator reach the 60-second sleep before cancelling it.
+        await asyncio.sleep(0)
+        assert not task.done()
+        task.cancel()
+        outcomes = await asyncio.gather(task, return_exceptions=True)
+        assert task.cancelled()
+        assert isinstance(outcomes[0], asyncio.CancelledError)
+        assert len(posts) == 1
+        assert await router._agent_manager.get_agent("user", "jiuwenswarm") is None
+        lifecycle = router._sandbox_lifecycles["user+jiuwenswarm"]
+        assert lifecycle.attempt is not None
+
+        async def succeed(**kwargs):
+            posts.append(kwargs)
+            return SandboxInfo(deterministic_agent_instance_id("default", kwargs["name"]))
+
+        frontend.create_sandbox.side_effect = succeed
+        monkeypatch.setattr(
+            "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+            lambda _: 0.001,
+        )
+        runtime = await _create_recovery_runtime(router)
+        assert runtime.is_ready()
+        assert len(posts) == 2
+        assert posts[1] == posts[0]
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await router.shutdown()
+
+
+async def test_concurrent_requests_share_auto_resume(recovery_router, monkeypatch):
+    router, frontend, _ = recovery_router()
+    router._probe_settings = replace(
+        router._probe_settings, wait_running_timeout_seconds=2,
+    )
+    scheduled = asyncio.Event()
+    posts = []
+
+    def delayed(_):
+        scheduled.set()
+        return 0.1
+
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay",
+        delayed,
+    )
+
+    async def create(**kwargs):
+        posts.append(kwargs)
+        if len(posts) == 1:
+            raise AgentTimeoutError("response lost")
+        return SandboxInfo(deterministic_agent_instance_id("default", kwargs["name"]))
+
+    frontend.create_sandbox.side_effect = create
+    try:
+        first = asyncio.create_task(_create_recovery_runtime(router))
+        await asyncio.wait_for(scheduled.wait(), 1)
+        second = asyncio.create_task(_create_recovery_runtime(router))
+        first_runtime, second_runtime = await asyncio.gather(first, second)
+        assert first_runtime.info.agent_id == second_runtime.info.agent_id
+        assert first_runtime.info.sandbox_id == second_runtime.info.sandbox_id
+        assert len(posts) == 2
+        assert posts[1] == posts[0]
     finally:
         await router.shutdown()
 

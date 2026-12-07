@@ -7,11 +7,12 @@ import asyncio
 import base64
 import json
 import mimetypes
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from agent_gateway.channel_manager.web.container_file_http import _DOCUMENT_INLINE_CSP
 from agent_gateway.common.attachment_safety import safe_upload_filename
 from agent_gateway.common.obs_files import (
     AttachmentStore,
@@ -36,7 +37,7 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
     try:
         store = AttachmentStore.from_env()
         tenant = build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"])
-        store.download_key(url, tenant)
+        key = store.download_key(url, tenant)
     except (ValueError, KeyError):
         return JSONResponse({"error": "forbidden_download_url"}, status_code=403)
     except RuntimeError:
@@ -88,18 +89,26 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
             close()
             return JSONResponse({"error": "download_context_mismatch"}, status_code=403)
-        name = safe_upload_filename(
-            request.query_params.get("name") or unquote(urlsplit(url).path.rsplit("/", 1)[-1]),
+        # mime 从可信对象名（签名 URL 验证过的真实对象 key 末段）推导，不信客户端可控的
+        # ?name=，否则 ?name=x.html 可把任意文本产物伪装成可执行 HTML（越权放大）。
+        object_name = key.rsplit("/", 1)[-1]
+        display_name = safe_upload_filename(
+            request.query_params.get("name") or object_name,
             fallback="download",
         )
-        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        mime = mimetypes.guess_type(object_name)[0] or "application/octet-stream"
         inline = request.query_params.get("inline", "").lower() in {"1", "true"}
-        safe_inline = mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml"
+        is_document = mime in ("text/html", "application/xhtml+xml")
+        safe_inline = (
+            (mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
+            or is_document
+        )
         disposition = "inline" if inline and safe_inline else "attachment"
+        sandbox_csp = _DOCUMENT_INLINE_CSP if inline and is_document else "sandbox"
         response_headers = {
-            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(name, safe='')}",
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
             "Accept-Ranges": "bytes", "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox",
+            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": sandbox_csp,
         }
         for key in ("Content-Length", "Content-Range"):
             if upstream.headers.get(key):
@@ -165,7 +174,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 {"error": "invalid_upload_response"}, status_code=502
             )
 
-        return await serve_file_chunks(request, read_chunk, inline=True)
+        return await serve_file_chunks(request, read_chunk, inline_media_by_default=True)
 
     @app.post("/file-api/upload-obs")
     async def upload(request: Request) -> JSONResponse:

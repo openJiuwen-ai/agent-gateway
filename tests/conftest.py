@@ -6,10 +6,18 @@ from __future__ import annotations
 
 import logging
 import tempfile
+from ipaddress import IPv4Address
 from pathlib import Path
+from socket import INADDR_LOOPBACK
 from typing import Generator
 
 import pytest
+
+
+@pytest.fixture
+def workspace_node_ips() -> dict[str, str]:
+    loopback = IPv4Address(INADDR_LOOPBACK)
+    return {"node_a": str(loopback), "node_b": str(loopback + 1)}
 
 
 @pytest.fixture(autouse=True)

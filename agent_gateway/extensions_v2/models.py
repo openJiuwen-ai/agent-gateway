@@ -18,6 +18,12 @@ from typing import Any
 EVENT_GATEWAY_REQUEST = "gateway.request"
 #: One Upgrade attempt, before ``accept()``: allow, deny or keep the V1 decision.
 EVENT_GATEWAY_HANDSHAKE = "gateway.handshake"
+EVENT_GATEWAY_CONNECT = "gateway.connect"
+EVENT_GATEWAY_RESPONSE = "gateway.response"
+EVENT_GATEWAY_FRAME = "gateway.frame"
+EVENT_GATEWAY_STREAM = "gateway.stream"
+EVENT_GATEWAY_RECONNECT = "gateway.reconnect"
+EVENT_GATEWAY_HEARTBEAT = "gateway.heartbeat"
 EVENT_UI_RENDER = "ui.render"
 EVENT_GATEWAY_DISCONNECT = "gateway.disconnect"
 #: Host actions a package asks for through Ops; each runs as its own chain with a CORE default.
@@ -94,6 +100,8 @@ class GatewayRequestInput:
     routing: Mapping[str, str] = field(default_factory=_empty_headers)
     #: Which trigger point raised the event: ``ws_frame`` / ``http_pre_route`` / ``http_dispatch``.
     entry: str = "ws_frame"
+    #: Context written by ``gateway.connect``; read-only for later frames.
+    connection_context: Mapping[str, Any] = field(default_factory=_empty_mapping)
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,9 +133,19 @@ class GatewayHandshakeOutput:
 
 @dataclass(frozen=True, slots=True)
 class GatewayDisconnectInput:
-    """Lifecycle notification before a browser connection is discarded."""
+    """Lifecycle notification before a browser connection is discarded.
+
+    Only ``connection_id`` is required; the remaining fields are filled by the
+    channel when it has them. They never change the cleanup order.
+    """
 
     connection_id: str
+    session_ids: tuple[str, ...] = ()
+    user_id: str | None = None
+    routing_key: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    close_code: int | None = None
+    reason: str = ""
+    lifetime_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,3 +186,136 @@ class HttpFetchOutput:
     body: Any = None
     elapsed_ms: int = 0
     code: str | None = None
+
+
+# ── Transport-boundary events ─────────────────────────────────────────────
+#: Decisions are plain strings so packages can import only this module.
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayConnectInput:
+    """One browser connection that finished registration."""
+
+    connection_id: str
+    session_id: str | None = None
+    user_id: str | None = None
+    app_id: str = "default"
+    agent_mode: str = "agent"
+    agent_id: str = "default"
+    remote: str = ""
+    path: str = ""
+    query: Mapping[str, str] = field(default_factory=_empty_headers)
+    auth_session_id: str | None = None
+    headers: Mapping[str, str] = field(default_factory=_empty_headers)
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayConnectOutput:
+    """Connection-level policy; ``deny`` closes the socket with ``close_code``."""
+
+    decision: str = "allow"
+    close_code: int = 1008
+    context: Mapping[str, Any] | None = None
+    welcome: Mapping[str, Any] | None = None
+    meta: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayResponseInput:
+    """One outbound ``res``/``event`` frame before it is queued."""
+
+    connection_id: str
+    kind: str = "response"
+    request_id: str = ""
+    method: str | None = None
+    session_id: str | None = None
+    user_id: str | None = None
+    ok: bool = True
+    payload: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    error: str | None = None
+    code: str | None = None
+    stream_id: str | None = None
+    seq: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayResponseOutput:
+    """``forward`` keeps the frame, ``replace`` applies the new fields, ``drop`` discards it."""
+
+    decision: str = "forward"
+    payload: Mapping[str, Any] | None = None
+    error: str | None = None
+    code: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayFrameInput:
+    """One raw inbound frame before JSON parsing."""
+
+    connection_id: str
+    size_bytes: int = 0
+    preview: str = ""
+    transport: str = "websocket"
+    remote: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayFrameOutput:
+    """``drop`` discards silently, ``close`` closes the socket with ``close_code``."""
+
+    decision: str = "allow"
+    close_code: int = 1008
+    meta: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayStreamInput:
+    """One streamed chat chunk before fan-out."""
+
+    connection_id: str
+    session_id: str | None = None
+    event: str = ""
+    chunk_index: int = 0
+    delta: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    done: bool = False
+    method: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayStreamOutput:
+    """``replace`` writes ``delta`` back, ``drop`` discards the chunk, ``stop`` ends the stream."""
+
+    decision: str = "forward"
+    delta: Mapping[str, Any] | None = None
+    final: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayReconnectInput:
+    """One connection that rebinds an existing session."""
+
+    connection_id: str
+    previous_connection_id: str = ""
+    user_id: str | None = None
+    session_id: str | None = None
+    path: str = ""
+    query: Mapping[str, str] = field(default_factory=_empty_headers)
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayReconnectOutput:
+    """Reconnection policy; ``deny`` closes the new socket with 1008."""
+
+    decision: str = "allow"
+    close_code: int = 1008
+    bind_session_id: str | None = None
+    meta: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GatewayHeartbeatInput:
+    """One heartbeat relay about to be broadcast; observation only."""
+
+    connection_id: str = ""
+    interval_ms: int | None = None
+    payload: Mapping[str, Any] = field(default_factory=_empty_mapping)

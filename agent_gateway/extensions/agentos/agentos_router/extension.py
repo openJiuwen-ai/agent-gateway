@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 from typing import Any
 
 from agent_gateway.common.client.agent_client import AgentServerClient
@@ -10,6 +11,7 @@ from agent_gateway.common.client.third_agent import ThirdAgent
 from agent_gateway.extensions.sdk.agent_server_client import AgentServerClientExtension
 from agent_gateway.extensions.sdk.third_agent import ThirdAgentExtension
 from agent_gateway.common.config import get_config
+from agent_gateway.common.security.link_tls import ClientTLS
 from agent_gateway.extensions.agentos.agentos_router.agentos_authenticator import AgentOSAuthenticator
 from agent_gateway.extensions.agentos.agentos_router.config import (
     agentos_router_selected,
@@ -27,8 +29,12 @@ class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
         from agent_gateway.extensions.adx.router_client import AdxRouterClient
         self._config = config
         settings = config.router
-        auth_client = (AgentOSAuthenticator(settings.auth_service_url, settings.timeout)
-                       if settings.auth_enabled else None)
+        auth_client = None
+        if settings.auth_enabled:
+            auth_client = AgentOSAuthenticator(
+                settings.auth_service_url, settings.timeout,
+                ssl_context=ClientTLS.from_env("auth_service").ssl_context(settings.auth_service_url),
+            )
         self._router_client = AdxRouterClient(config, auth_client=auth_client)
         self._third_agent = AgentOSThirdAgent(self._router_client)
         self._closed = False
@@ -41,6 +47,11 @@ class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
 
     def get_third_agent(self) -> ThirdAgent:
         return self._third_agent
+
+    @property
+    def web_ssl_context(self) -> ssl.SSLContext | None:
+        """Trust settings for the web-proxy upstream, which is the ADX ingress."""
+        return self._router_client.ingress_ssl_context
 
     async def resolve_web_endpoint(
         self,

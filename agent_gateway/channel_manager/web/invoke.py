@@ -150,7 +150,7 @@ async def dispatch_web_request(
     ``outbound`` is the reply target: a real WebSocket peer or request-scoped
     HTTP Outbound (``HttpJsonOutbound`` / ``HttpSseOutbound``).
 
-    ``authorization`` / ``cluster_id``（Cookie ``cluster_id`` 解析值，兼容旧 Cookie ``jiuwenclaw_id``）只用于企业版上传资格校验，不写入
+    ``authorization`` / ``cluster_id``（Cookie ``cluster_id``）只用于企业版上传资格校验，不写入
     params 或 metadata，因此不会被转发到 AgentServer。
     """
     # 安装结果回写不在这里：finalize 的 res 无论是走 WS 还是 HTTP，都由

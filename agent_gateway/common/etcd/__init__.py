@@ -12,6 +12,7 @@ from agent_gateway.common.etcd.client import (
     EtcdJsonClient,
     EtcdKv,
     EtcdRangeResult,
+    etcd_ssl_context,
     prefix_range_end,
 )
 
@@ -21,5 +22,6 @@ __all__ = [
     "EtcdJsonClient",
     "EtcdKv",
     "EtcdRangeResult",
+    "etcd_ssl_context",
     "prefix_range_end",
 ]

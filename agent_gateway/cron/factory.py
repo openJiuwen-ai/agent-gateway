@@ -28,6 +28,18 @@ async def create_gateway_cron_store(
     config: dict[str, Any] | None = None,
 ) -> CronJobStoreBackend:
     """进程启动时选一次，之后不再在文件和数据库之间来回换。"""
+    from agent_gateway.extensions.agentos.workspace_affinity import workspace_affinity_enabled
+
+    if workspace_affinity_enabled():
+        from agent_gateway.common.config import get_config
+        from agent_gateway.common.cron_settings import load_cron_store_settings
+
+        if config is None:
+            config = get_config()
+        settings = load_cron_store_settings(config)
+        if settings.backend != "etcd" or not settings.endpoints:
+            raise ValueError("AgentOS workspace affinity requires a shared etcd cron store with endpoints")
+
     if is_enterprise():
         _require_enterprise_database_host()
         from agent_gateway.cron.db_store import GatewayDbCronJobStore

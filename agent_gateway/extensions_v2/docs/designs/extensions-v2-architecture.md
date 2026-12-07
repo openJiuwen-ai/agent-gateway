@@ -151,10 +151,19 @@ sequenceDiagram
 | 事件 | 触发点 | 层级使用者 | CORE 默认动作 |
 | --- | --- | --- | --- |
 | `gateway.request` | `WebChannel` 原生分发前 | USER 请求策略、BUILTIN 浏览器分派器 | 校验 method，默认 `forward` |
+| `gateway.connect` | 连接注册后 | USER 包 | `allow`，可拒绝、写入连接上下文与下发欢迎帧 |
+| `gateway.response` | 出站帧入队前 | USER 包 | `forward`，可整帧替换或丢弃 |
+| `gateway.frame` | 原始入站帧 JSON 解析前 | USER 包 | `allow`，可丢弃或关闭连接 |
+| `gateway.stream` | 流式块扇出前 | USER 包 | `forward`，可增量改写、丢弃或结束流 |
+| `gateway.reconnect` | 重连注册前 | USER 包 | `allow`，可拒绝或改绑会话 |
+| `gateway.heartbeat` | 心跳广播前 | USER 包（只观察） | 忽略，不改变广播 |
 | `ui.render` | `ops.ui.render` 或运行时 | USER 包、BUILTIN 渲染归属校验 | 校验渲染树并下发 |
 | `ui.store` | `ops.ui.store` | USER 包 | 写入存储并立即下发 |
 | `ui.click` | `webui.dispatch` 上行帧 | USER 包 | 校验实例登记并回执 |
 | `ops.build` | 装配期一次 | BUILTIN | 无 CORE，由 Events 内置定义 |
+
+传输边界事件的决策值、字段与超时预算见 [S_12](../specs/S_12_gateway-transport-events-and-ops.md)；
+`gateway.request`、`gateway.handshake` 与 `gateway.disconnect` 仍由 [S_01](../specs/S_01_gateway-extension-runtime.md) 维护。
 
 ### 5.2 匹配函数
 
@@ -216,6 +225,10 @@ USER handler 在允许请求后调用 `next_handler`，独立浏览器分派器�
 | 命名空间.方法 | 所属 | 语义 |
 | --- | --- | --- |
 | `ops.gateway.request` | `handler_ops/gateway_ops.py` | 用当前 `session_context` 再触发一次 `gateway.request` |
+| `ops.gateway.connections` | `handler_ops/gateway_ops.py` | 只读连接快照，默认限定为调用者本人 |
+| `ops.gateway.identity` | `handler_ops/gateway_ops.py` | 读取连接身份；跨连接要求握手校验身份且主体相同 |
+| `ops.gateway.send` | `handler_ops/gateway_ops.py` | 向连接推送一个 `event` 帧 |
+| `ops.gateway.close` | `handler_ops/gateway_ops.py` | 以白名单关闭码关闭连接 |
 | `ops.ui.render` | `handler_ops/ui.py` | 触发一次 `ui.render` |
 | `ops.ui.store` | `handler_ops/ui.py` | 触发一次 `ui.store` |
 | `ops.ui.click` | `handler_ops/ui.py` | 触发一次 `ui.click` |

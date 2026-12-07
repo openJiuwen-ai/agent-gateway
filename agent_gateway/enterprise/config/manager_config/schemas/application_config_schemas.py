@@ -16,6 +16,8 @@ class LoggingConfigUpsertRequest(BaseModel):
     channel: str | None = Field(default=None, max_length=16)
     agent_server: str | None = Field(default=None, max_length=16)
     full: str | None = Field(default=None, max_length=16)
+    # openjiuwen core 根级别。省略则不改库内值；不参与 Gateway 文件日志热更新。
+    harness: str | None = Field(default=None, max_length=16)
 
 
 class ClusterIdentityUpsertRequest(BaseModel):

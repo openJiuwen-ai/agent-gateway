@@ -11,13 +11,20 @@ from dataclasses import dataclass
 import logging
 from typing import Any
 
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.common.client.agent_client import update_agent_channel_config
 
 logger = logging.getLogger(__name__)
 
 _SYNC_TIMEOUT_SECONDS = 5.0
 _AS_CHANNEL_SECTIONS = frozenset(
-    {"feishu", "feishu_enterprise", "dingtalk", "welink", "xiaoyi"}
+    {
+        ChannelType.FEISHU.value,
+        ChannelType.FEISHU_ENTERPRISE.value,
+        ChannelType.DINGTALK.value,
+        ChannelType.WELINK.value,
+        ChannelType.XIAOYI.value,
+    }
 )
 _PENDING_CHANNEL_SYNC_TASKS: set[asyncio.Task[Any]] = set()
 

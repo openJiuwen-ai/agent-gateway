@@ -8,7 +8,7 @@
 | 编号 / slug | `S_01 / gateway-extension-runtime` |
 | 所属模块 | `jiuwenswarm/gateway/extensions_v2/` |
 | 设计依据 | [详细架构](../designs/extensions-v2-architecture.md) |
-| 最近一次修订日期 | 2026-11-28 |
+| 最近一次修订日期 | 2026-12-02 |
 | 契约状态 | 已实现；本文是 Gateway 扩展对外契约的唯一维护位置 |
 
 本文维护 Gateway 扩展运行时的对外契约：入口函数、事件数据类、路由语义、错误码、配置键与不变量。具体实现方案与决策历史见对应 feature 文档。
@@ -22,6 +22,13 @@
 | `authenticate_gateway_handshake` | `async (channel, *, path, headers=None, query=None, remote_addr="", channel_id="web", transport="websocket") -> GatewayHandshakeOutput \| None` | Upgrade 前询问 `gateway.handshake`；`None` 表示无 V2 意见，调用方保持 V1 决策；不置 `_extensions_active` |
 | `intercept_gateway_http` | `async (*, channel=None, method, params, headers=None, session_id=None, request_id="", routing=None, user_id=None, connection_id="", channel_id="web", outbound=None) -> tuple[bool, dict, str \| None]` | HTTP 业务分发询问 `gateway.request`；返回 `(handled, params, verified_user_id)`，`handled=True` 表示已注入合成帧；运行时未装配且提供 `channel` 时优先调用其 `start_extensions()` 装配，`deny` 注入失败会抛 `GatewayHttpDenyInjectionError` |
 | `notify_gateway_disconnect` | `async (ws, session_ids=None) -> None` | 对齐 WebChannel 断连回调，向运行时传递会话集合并清理该连接的 connection 作用域状态；不抛异常 |
+| `notify_gateway_connect` | `async (ws) -> bool` | 向运行时声明连接；返回是否真正下发，未激活时返回 `false` 且不标记已声明 |
+| `apply_gateway_connect` | `async (ws, **kwargs) -> GatewayConnectOutput \| None` | 触发 `gateway.connect`；`None` 表示无运行时或异常，调用方按原生路径处理 |
+| `intercept_gateway_response` | `async (ws, **kwargs) -> GatewayResponseOutput \| None` | 出站帧入队前触发 `gateway.response`；`None` 表示 `forward` |
+| `filter_gateway_raw_frame` | `async (ws, *, size_bytes, preview="", remote="") -> GatewayFrameOutput \| None` | JSON 解析前触发 `gateway.frame`；`None` 表示 `allow` |
+| `intercept_gateway_stream` | `async (connection_id, **kwargs) -> GatewayStreamOutput \| None` | 流式块扇出前触发 `gateway.stream`；`None` 表示 `forward` |
+| `intercept_gateway_reconnect` | `async (ws, **kwargs) -> GatewayReconnectOutput \| None` | 重连注册前触发 `gateway.reconnect`；`None` 表示 `allow` |
+| `observe_gateway_heartbeat` | `async (*, connection_id="", interval_ms=None, payload=None) -> None` | 心跳广播前触发 `gateway.heartbeat`，只观察，不改变广播 |
 
 这些入口均幂等或 fail-open：任何异常都不得阻断 Gateway 的原生路径；`http_pre_route` 中间件是唯一例外，保持 fail-closed。
 
@@ -130,6 +137,12 @@ Gateway 过了提交点会先完成收尾再抛出取消，调用方收到的仍
 | --- | --- | --- | --- |
 | `gateway.request` | `GatewayRequestInput` | `GatewayRequestOutput` | 校验 method，`forward` |
 | `gateway.handshake` | `GatewayHandshakeInput` | `GatewayHandshakeOutput` | CORE 显式返回无意见：`handled=false`、`allow=true`，调用方沿用 V1 握手钩子 |
+| `gateway.connect` | `GatewayConnectInput` | `GatewayConnectOutput` | `allow`；处理器提供的 `context` 写入连接上下文，`welcome` 按连接下发一次（[S_12](S_12_gateway-transport-events-and-ops.md)） |
+| `gateway.response` | `GatewayResponseInput` | `GatewayResponseOutput` | `forward`；`replace` 为整帧替换，`drop` 丢弃（S_12） |
+| `gateway.frame` | `GatewayFrameInput` | `GatewayFrameOutput` | `allow`；JSON 解析前触发，只暴露大小与来源（S_12） |
+| `gateway.stream` | `GatewayStreamInput` | `GatewayStreamOutput` | `forward`；`replace` 以原 payload 为基底合并 `delta`（S_12） |
+| `gateway.reconnect` | `GatewayReconnectInput` | `GatewayReconnectOutput` | `allow`；可拒绝或改绑 `bind_session_id`（S_12） |
+| `gateway.heartbeat` | `GatewayHeartbeatInput` | 无 | 观察后忽略，不改变广播（S_12） |
 | `ui.render` | `UiRenderInput` | `UiRenderOutput` | 校验并下发 |
 | `ui.ready` / `ui.click` / `ui.select` / `ui.change` / `ui.press_enter` / `ui.search` / `ui.clear` | `UiActionInput` | `UiActionOutput` | 默认未接管；浏览器分派器在触发前校验当前实例及动作 |
 | `ui.closed` | `UiActionInput` | `UiActionOutput` | 通知真实容器已关闭；开场见 S_09，应用形态的版本与容器序号校验见 S_11 |

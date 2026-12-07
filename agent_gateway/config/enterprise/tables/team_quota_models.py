@@ -15,9 +15,6 @@ from openjiuwen_runtime.foundation.db.table_def import (
     TableDefinition,
     with_reserve_columns,
 )
-from sqlalchemy import inspect, text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine
 
 TEAM_QUOTA_POLICY_TABLE_DEF = TableDefinition(
     table_name="team_quota_policy",
@@ -107,42 +104,3 @@ TEAM_QUOTA_TABLES: tuple[TableDefinition, ...] = (
     TEAM_QUOTA_ORG_ACCOUNT_TABLE_DEF,
     TEAM_QUOTA_LEASE_TABLE_DEF,
 )
-
-
-async def ensure_team_quota_org_column(engine: AsyncEngine) -> None:
-    """Add ``max_teams_per_org`` and the org lease index on databases created earlier."""
-    table_name = TEAM_QUOTA_POLICY_TABLE_DEF.table_name
-
-    def upgrade(connection):
-        inspector = inspect(connection)
-        quote = connection.dialect.identifier_preparer.quote
-        if inspector.has_table(table_name):
-            cols = {col["name"] for col in inspector.get_columns(table_name)}
-            if "max_teams_per_org" not in cols:
-                connection.execute(text(
-                    f"ALTER TABLE {quote(table_name)} "
-                    f"ADD COLUMN {quote('max_teams_per_org')} INTEGER NOT NULL DEFAULT 0"
-                ))
-        lease = TEAM_QUOTA_LEASE_TABLE_DEF.table_name
-        if inspector.has_table(lease):
-            names = {idx.get("name") for idx in inspector.get_indexes(lease)}
-            if "idx_team_quota_lease_org" not in names:
-                connection.execute(text(
-                    f"CREATE INDEX {quote('idx_team_quota_lease_org')} "
-                    f"ON {quote(lease)} (kind, group_id, status)"
-                ))
-
-    def ready(connection):
-        inspector = inspect(connection)
-        if not inspector.has_table(table_name):
-            return True
-        cols = {col["name"] for col in inspector.get_columns(table_name)}
-        return "max_teams_per_org" in cols
-
-    try:
-        async with engine.begin() as connection:
-            await connection.run_sync(upgrade)
-    except DBAPIError as exc:
-        async with engine.connect() as connection:
-            if not await connection.run_sync(ready):
-                raise exc

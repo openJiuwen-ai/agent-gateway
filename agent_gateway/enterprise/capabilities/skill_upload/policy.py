@@ -132,9 +132,7 @@ async def query_allow_local_skill_upload(
     for item in contexts:
         if not isinstance(item, dict):
             continue
-        item_cluster = str(
-            item.get("cluster_id") or item.get("jiuwenclaw_id") or ""
-        ).strip()
+        item_cluster = str(item.get("cluster_id") or "").strip()
         if item_cluster != cluster:
             continue
         if str(item.get("agent_template_id") or "").strip() != template:

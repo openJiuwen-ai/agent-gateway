@@ -361,7 +361,7 @@ async def report_pending_install_result(
     try:
         await report_install_result(
             authorization=record["authorization"],
-            cluster_id=record.get("cluster_id") or record.get("jiuwenclaw_id"),
+            cluster_id=record.get("cluster_id"),
             order_num=record["order_num"],
             upload_id=record["upload_id"],
             digest=record["digest"],

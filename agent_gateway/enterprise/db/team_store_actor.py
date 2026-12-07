@@ -280,7 +280,6 @@ class TeamStoreActor:
         )
         from agent_gateway.config.enterprise.tables.team_quota_models import (
             TEAM_QUOTA_TABLES,
-            ensure_team_quota_org_column,
         )
         from agent_gateway.config.enterprise.tables.team_swarmflow_models import (
             TEAM_SWARMFLOW_TABLES,
@@ -317,16 +316,6 @@ class TeamStoreActor:
         await handler.connect()
         for table_def in (*TEAM_CONTROL_TABLES, *TEAM_QUOTA_TABLES, *TEAM_SWARMFLOW_TABLES):
             await handler.init_table(table_def)
-        from openjiuwen_runtime.foundation.db.schema_migration import drop_columns
-
-        await drop_columns(
-            handler,
-            (
-                ("team_quota_policy", "data"),
-                ("team_swarmflow_policy", "data"),
-            ),
-        )
-        await ensure_team_quota_org_column(handler.get_engine())
         self._handler = handler
         logger.info(
             "[TeamStore] connected %s:%s/%s",

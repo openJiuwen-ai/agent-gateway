@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
+from functools import partial
 from typing import Awaitable, Callable
 
 from agent_gateway.common.etcd.client import EtcdJsonClient, prefix_range_end
@@ -36,11 +38,12 @@ class RegistryWatcherClient:
         namespace: str | None = None,
         fetch_timeout_seconds: float = _DEFAULT_FETCH_TIMEOUT,
         etcd_client_factory: Callable[..., EtcdJsonClient] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._endpoints = [str(e).strip() for e in etcd_endpoints if str(e).strip()]
         self._prefix = registry_prefix(namespace).encode("utf-8")
         self._timeout = float(fetch_timeout_seconds)
-        self._factory = etcd_client_factory or EtcdJsonClient
+        self._factory = etcd_client_factory or partial(EtcdJsonClient, ssl_context=ssl_context)
         self._client: EtcdJsonClient | None = None
 
     @property

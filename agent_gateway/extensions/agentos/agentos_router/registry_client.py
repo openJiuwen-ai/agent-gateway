@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import ssl
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
@@ -336,9 +337,10 @@ def _wrap_http_error(resp: httpx.Response) -> RegistryHTTPError:
 class RegistryClient:
     """httpx long-lived client for Agent OS registry (gateway write path)."""
 
-    def __init__(self, config: RegistryConfig) -> None:
+    def __init__(self, config: RegistryConfig, *, ssl_context: ssl.SSLContext | None = None) -> None:
         self._config = config
         self._base_url = _normalize_base_url(config.endpoint)
+        self._ssl_context = ssl_context
         self._http: httpx.AsyncClient | None = None
         # Local fallback / agent_id → service_id bookkeeping.
         self._registered_agents: dict[str, AgentInfo] = {}
@@ -896,6 +898,7 @@ class RegistryClient:
                 base_url=self._base_url,
                 timeout=timeout,
                 headers={"Accept": "application/json"},
+                verify=self._ssl_context if self._ssl_context is not None else True,
                 limits=httpx.Limits(
                     max_keepalive_connections=4,
                     max_connections=8,

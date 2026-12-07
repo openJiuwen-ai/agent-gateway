@@ -7,6 +7,10 @@ from typing import Any
 
 from e2a.logging_config import LOGGING_LEVEL_FIELDS
 
+# 只入库。不进入 update_gateway_log_levels，避免被根 logger 的 min() 纳入。
+HARNESS_LOG_LEVEL_FIELD = "harness"
+LOGGING_STORED_FIELDS = LOGGING_LEVEL_FIELDS + (HARNESS_LOG_LEVEL_FIELD,)
+
 from agent_gateway.config.section import (
     DbFlatSectionCodec,
     SectionDocument,
@@ -48,7 +52,7 @@ class LoggingConfigRepository:
         cleaned = {
             key: value
             for key, value in updates.items()
-            if key in LOGGING_LEVEL_FIELDS and value is not None
+            if key in LOGGING_STORED_FIELDS and value is not None
         }
         return await self._inner.merge(cleaned)
 
@@ -57,7 +61,9 @@ class LoggingConfigRepository:
 
 
 __all__ = [
+    "HARNESS_LOG_LEVEL_FIELD",
     "LOGGING_CONFIG_STORE_NAME",
     "LOGGING_LEVEL_FIELDS",
+    "LOGGING_STORED_FIELDS",
     "LoggingConfigRepository",
 ]

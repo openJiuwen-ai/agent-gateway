@@ -77,9 +77,10 @@ def log_decision(
     outcome: str,
     identity_source: str | None = None,
     code: str = "",
+    allow_level: int = logging.INFO,
 ) -> None:
-    """记一行门禁决策：放行用 INFO，拒绝用 WARNING。调用方只传这六个字段。"""
-    level = logging.INFO if outcome == "allow" else logging.WARNING
+    """记一行门禁决策：放行用 ``allow_level``（默认 INFO），其余一律 WARNING。调用方只传这几个字段。"""
+    level = allow_level if outcome == "allow" else logging.WARNING
     if not logger.isEnabledFor(level):
         return
     logger.log(

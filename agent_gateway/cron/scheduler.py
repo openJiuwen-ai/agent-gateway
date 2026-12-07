@@ -440,9 +440,90 @@ class CronSchedulerService:
         # 任务编号 -> (到期时间, 还在等的会话)。人还没点完时，到点不再开一轮。
         # 三份网关同时在跑，本机这份记不住别的机器上停住的题，所以再抄一份到 Redis。
         self._permission_hold: dict[str, tuple[float, str]] = {}
+        from agent_gateway.extensions.agentos.workspace_affinity import (
+            workspace_ownership_from_env,
+        )
+
+        self._workspace_ownership = workspace_ownership_from_env()
+        self._workspace_ownership_by_owner: dict[str, bool | None] = {}
+        self._workspace_ownership_snapshot_at = 0.0
+        self._workspace_ownership_refresh_interval = 30.0
+        self._local_job_ids: set[str] = set()
 
     def set_credential_access(self, access: CredentialAccess) -> None:
         self._credential_access = access
+
+    @staticmethod
+    def _job_owner(job: CronJob) -> str:
+        return str(getattr(job, "user_id", "") or "").strip()
+
+    async def _workspace_owner_allowed(self, owner: str) -> bool | None:
+        """Ask the authority for a fresh answer and update the snapshot."""
+        provider = self._workspace_ownership
+        if provider is None:
+            return True
+        owner = str(owner or "").strip()
+        first_lookup = owner not in self._workspace_ownership_by_owner
+        previous = self._workspace_ownership_by_owner.get(owner)
+        try:
+            owned = bool(await provider.owns(owner))
+        except Exception as exc:  # noqa: BLE001
+            if previous is not None or first_lookup:
+                logger.warning(
+                    "[Cron] workspace ownership lookup failed owner=%s: %s",
+                    owner,
+                    exc,
+                )
+            self._workspace_ownership_by_owner[owner] = None
+            return None
+        if previous is None and owned:
+            logger.info("[Cron] workspace ownership recovered owner=%s", owner)
+        self._workspace_ownership_by_owner[owner] = owned
+        return owned
+
+    async def _resolve_local_job_ids(self, jobs: list[CronJob]) -> set[str]:
+        """Return the globally existing jobs this gateway may schedule."""
+        if self._workspace_ownership is None:
+            return {job.id for job in jobs}
+        now = self._now_fn()
+        refresh = (
+            now - self._workspace_ownership_snapshot_at
+            >= self._workspace_ownership_refresh_interval
+        )
+        owners = {self._job_owner(job) for job in jobs}
+        if refresh:
+            self._workspace_ownership_by_owner = {
+                owner: owned
+                for owner, owned in self._workspace_ownership_by_owner.items()
+                if owner in owners
+            }
+        for owner in owners:
+            if refresh or owner not in self._workspace_ownership_by_owner:
+                await self._workspace_owner_allowed(owner)
+        if refresh:
+            self._workspace_ownership_snapshot_at = now
+        return {
+            job.id for job in jobs
+            if self._workspace_ownership_by_owner.get(self._job_owner(job)) is True
+        }
+
+    async def _retry_workspace_ownership(self) -> bool:
+        if self._workspace_ownership is None:
+            return False
+        now = self._now_fn()
+        refresh = (
+            now - self._workspace_ownership_snapshot_at
+            >= self._workspace_ownership_refresh_interval
+        )
+        changed = False
+        for owner, before in list(self._workspace_ownership_by_owner.items()):
+            if before is True and not refresh:
+                continue
+            if await self._workspace_owner_allowed(owner) != before:
+                changed = True
+        if refresh:
+            self._workspace_ownership_snapshot_at = now
+        return changed
 
     async def _login_model_auth_for_bound_job(self, job: CronJob) -> dict[str, Any] | None:
         from agent_gateway.auth.login_credentials import is_credential_ref
@@ -872,8 +953,11 @@ class CronSchedulerService:
         self._last_store_mtime = float(revision)
 
     async def _check_store_changed(self) -> bool:
-        """If the job store changed externally, reload and return True."""
+        """If the job store or workspace ownership changed, reload."""
         if bool(getattr(self._store, "supports_watch", False)):
+            if await self._retry_workspace_ownership():
+                await self.reload()
+                return True
             return False
         try:
             revision = int(await self._store.get_revision())
@@ -899,6 +983,9 @@ class CronSchedulerService:
                     self._last_store_revision,
                     revision,
                 )
+            await self.reload()
+            return True
+        if await self._retry_workspace_ownership():
             await self.reload()
             return True
         return False
@@ -1049,7 +1136,15 @@ class CronSchedulerService:
         # 不应被误判为运行期而恢复原先要避免的重复执行风险。
         self._boot_time = self._now_fn()
         try:
-            await self.reload()
+            try:
+                await self.reload()
+            except Exception as exc:  # noqa: BLE001
+                if self._workspace_ownership is None:
+                    raise
+                logger.warning(
+                    "[Cron] initial store load failed; scheduler will retry: %s",
+                    exc,
+                )
             self._task = asyncio.create_task(self._loop(), name="cron-scheduler")
             if bool(getattr(self._store, "supports_watch", False)):
                 self._watch_task = asyncio.create_task(
@@ -1071,6 +1166,7 @@ class CronSchedulerService:
         watch = getattr(self._store, "watch", None)
         if watch is None:
             return
+
         try:
             await watch(self.reload)
         except Exception as exc:  # noqa: BLE001
@@ -1113,7 +1209,10 @@ class CronSchedulerService:
         are cancelled and their state cleaned up, preventing "ghost" tasks that
         continue executing and pushing results despite having no persistent record.
         """
-        jobs = await self._store.list_jobs()
+        if self._workspace_ownership is not None:
+            jobs = await self._store.list_jobs(strict=True)
+        else:
+            jobs = await self._store.list_jobs()
         store_label = self._store_label()
         # A scheduler holding zero jobs is otherwise indistinguishable from a
         # healthy one, which is how a relocated store goes unnoticed.
@@ -1127,7 +1226,14 @@ class CronSchedulerService:
                 store_path.exists() if store_path is not None else "n/a",
             )
         self._jobs = {j.id: j for j in jobs}
-        new_job_ids = set(self._jobs.keys())
+        new_global_job_ids = set(self._jobs.keys())
+        self._local_job_ids = await self._resolve_local_job_ids(jobs)
+        if len(self._local_job_ids) != len(jobs):
+            logger.info(
+                "[Cron] workspace ownership admitted %d/%d job(s)",
+                len(self._local_job_ids),
+                len(jobs),
+            )
 
         # 保留飞行中的 push_update 事件，但仅限于仍存在于 store 中的 job。
         # 不存在的 job 的 push_update 不应继续推送：store 已无记录意味着
@@ -1136,7 +1242,7 @@ class CronSchedulerService:
         pending_push_updates = [
             (at_ts, seq, ev)
             for at_ts, seq, ev in self._events
-            if ev.kind == "push_update" and ev.job_id in new_job_ids
+            if ev.kind == "push_update" and ev.job_id in new_global_job_ids
         ]
         # 已到点但尚未被主循环消费的 wake/push 事件必须原样保留。
         # 运行期 reload 可能恰好落在触发边界之后、事件被消费之前——
@@ -1154,7 +1260,7 @@ class CronSchedulerService:
         due_unconsumed_events = [
             (at_ts, seq, ev)
             for at_ts, seq, ev in self._events
-            if ev.kind in ("wake", "push") and at_ts <= now_ts and ev.job_id in new_job_ids
+            if ev.kind in ("wake", "push") and at_ts <= now_ts and ev.job_id in new_global_job_ids
         ]
         due_unconsumed_job_ids = {ev.job_id for _, _, ev in due_unconsumed_events}
         self._events.clear()
@@ -1183,7 +1289,7 @@ class CronSchedulerService:
         # 仍会继续执行 LLM 请求（用户看到的"后台还在派发"现象）。
         ghost_run_ids = [
             rid for rid, state in self._runs.items()
-            if state.job_id not in new_job_ids
+            if state.job_id not in new_global_job_ids
         ]
         for rid in ghost_run_ids:
             state = self._runs[rid]
@@ -1213,9 +1319,16 @@ class CronSchedulerService:
         self._crash_recovery_skipped_runs = {
             run_id: job_id
             for run_id, job_id in self._crash_recovery_skipped_runs.items()
-            if job_id in new_job_ids
+            if job_id in new_global_job_ids
         }
         for job in jobs:
+            if job.id not in self._local_job_ids:
+                logger.debug(
+                    "[Cron] skipping non-owned job=%s owner=%s",
+                    job.id,
+                    self._job_owner(job),
+                )
+                continue
             if not is_scheduled_task_supported(job.targets):
                 logger.info(
                     "[Cron] skipping unsupported target job=%s target=%s",
@@ -1539,6 +1652,13 @@ class CronSchedulerService:
         job = self._jobs.get(job_id) or await self._store.get_job(job_id)
         if job is None:
             raise KeyError("job not found")
+        ownership = await self._workspace_owner_allowed(self._job_owner(job))
+        if ownership is None:
+            raise RuntimeError(
+                "cron workspace ownership unavailable; refusing new run (fail-closed)"
+            )
+        if not ownership:
+            raise ValueError("cron job is not owned by this workspace")
         # Reject before allocating a session: the wake handler drops disabled
         # jobs, so accepting here would leave an empty execution session behind.
         # The Web panel already disables these buttons; the API/TUI callers need
@@ -1557,6 +1677,7 @@ class CronSchedulerService:
         # 新建任务后立刻「立即执行」：本机 _jobs 可能还没 reload。
         # 先塞进字典，否则马上到期的 wake 会在 _handle_event 里因查不到而静默丢掉。
         self._jobs[job.id] = job
+        self._local_job_ids.add(job.id)
         if (
             not self._use_db_schedule()
             and not await self.project_execution_allowed(
@@ -2030,6 +2151,29 @@ class CronSchedulerService:
                     ev.kind,
                     ev.run_id,
                 )
+        state = self._runs.get(ev.run_id)
+        owner = ""
+        if ev.kind == "push_update" and state is not None:
+            owner = str(state.exec_user_id or "").strip()
+        if not owner and job is not None:
+            owner = self._job_owner(job)
+        ownership = await self._workspace_owner_allowed(owner)
+        if ownership is None:
+            if ev.kind == "push_update":
+                pending = self._runs.get(ev.run_id)
+                if pending is not None and pending.result_text and not pending.pushed_final:
+                    retry_at = datetime.fromtimestamp(
+                        self._now_fn() + self._workspace_ownership_refresh_interval, tz=ZoneInfo("UTC"),
+                    )
+                    self._schedule_event(retry_at, ev.kind, ev.job_id, ev.run_id)
+            return
+        if not ownership:
+            logger.info(
+                "[Cron] %s skipped: job=%s is not owned by this workspace",
+                ev.kind,
+                ev.job_id,
+            )
+            return
         if job is not None and not is_scheduled_task_supported(job.targets):
             logger.info(
                 "[Cron] dropping unsupported target event job=%s target=%s",

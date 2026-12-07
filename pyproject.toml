@@ -27,6 +27,8 @@ dependencies = [
     "websocket-client>=1.8,<2",
     "websockets>=12.0,<16",
     "httpx[http2,socks]>=0.27,<1.0",
+    # TLS 证书启动校验（common/security/link_tls.py，仅配置证书时导入），此前仅靠传递依赖带入
+    "cryptography>=42,<51",
     "openai>=1.0,<3",
     "imageio-ffmpeg>=0.6,<1",
     "aiohttp>=3.9,<4",
@@ -66,7 +68,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # 企业版审计、DB 与 Runtime HTTP/SSE mTLS。
-# foundation 随 agent-runtime 仓演进；钉 commit（含 schema_migration），勿回退 PyPI 旧包。
+# foundation 随 agent-runtime 仓演进；钉 commit，勿回退 PyPI 旧包。
 enterprise = [
     "openjiuwen-runtime-foundation @ git+https://gitcode.com/openJiuwen/agent-runtime.git@70548ece15a0080da705237ae5900883678f1940#subdirectory=foundation",
 ]

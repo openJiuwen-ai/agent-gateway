@@ -1,7 +1,7 @@
 # AgentOS（一体机）Gateway 渲染模板
 #
 # 由 Gateway 模板 config.yaml 复制并按 AgentOS 覆盖生成；保留原注释。
-# 部署脚本替换 <<VAR>> 后写入 root 的 Gateway 配置。
+# 部署脚本替换占位符后写入 Gateway 专属配置。
 # AgentServer 的用户配置由 jiuwenswarm 模板单独提供，不包含在本文件中。
 #
 # 应用版本与打包日期：例如 "0.2.8 · 2026-10-26"，日期按 UTC+08:00 记录。
@@ -105,6 +105,10 @@ gateway:
     # task_count==0 + 空闲超阈值的安全检查。环境变量
     # DISCONNECT_CLEANUP_TIMEOUT_SECONDS 优先于本配置。
     disconnect_cleanup_timeout_seconds: 60
+    # 单节点 agent 实例上限：本 Gateway 进程可同时存在的 agent 实例数
+    # （内置 + 第三方 agent、所有用户）。0 = 不限制。修改后重启 Gateway 生效。
+    # 仅 agent_client.type=agentos_router 时生效。
+    max_instances_per_node: 0
     registry:
       # Agent OS 注册中心地址（空=本地 stub，不发 HTTP）。一体机默认 http://127.0.0.1:8000
       endpoint: http://<<INGRESS_VIP>>:<<REGISTRY_PORT>>

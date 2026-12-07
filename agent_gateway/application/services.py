@@ -155,6 +155,26 @@ async def assemble_services(
     from agent_gateway.message_handler.message_handler import MessageHandler
     from agent_gateway.southbound.orchestration.client import assemble_client
 
+    from agent_gateway.common.cron_settings import load_cron_store_settings
+    from agent_gateway.common.etcd.client import etcd_ssl_context
+    from agent_gateway.common.security.link_tls import ClientTLS
+
+    # Validate before creating resources or starting optional watchers, which
+    # otherwise isolate their errors and could keep invalid TLS settings alive.
+    startup_config = get_config() or {}
+    etcd_ssl_context(load_cron_store_settings(startup_config).endpoints)
+
+    from agent_gateway.agent_client_mode import (
+        _validate_agent_client_registration,
+        read_agent_client_mode,
+        validate_agent_client_configuration,
+    )
+
+    # Reject an invalid client selection before the process-wide registry exists,
+    # so a retry does not see a half-initialized singleton.
+    agent_client_mode = read_agent_client_mode()
+    validate_agent_client_configuration(startup_config, mode=agent_client_mode)
+
     from agent_gateway.application.preparation import callback_framework, preload_callback_modules
     extension_registry = ExtensionRegistry.create_instance(
         callback_framework=None,
@@ -163,17 +183,27 @@ async def assemble_services(
         config={},
         logger=logger,
     )
-    from agent_gateway.agent_client_mode import (
-        _validate_agent_client_registration,
-        read_agent_client_mode,
-        validate_agent_client_configuration,
-    )
-
-    agent_client_mode = read_agent_client_mode()
-    validate_agent_client_configuration(get_config() or {}, mode=agent_client_mode)
-    extension_manager = ExtensionManager(registry=extension_registry)
-    log_stage("extension_manager_created")
-    await extension_manager.load_all_extensions()
+    extension_manager = None
+    try:
+        extension_manager = ExtensionManager(registry=extension_registry)
+        log_stage("extension_manager_created")
+        await extension_manager.load_all_extensions()
+    except BaseException:
+        try:
+            if extension_manager is not None:
+                try:
+                    await extension_manager.shutdown_all_extensions()
+                except Exception:
+                    logger.exception("[App] extension shutdown after load failure failed")
+            close_registry = getattr(extension_registry, "aclose", None)
+            if callable(close_registry):
+                try:
+                    await close_registry()
+                except Exception:
+                    logger.exception("[App] extension registry close after load failure failed")
+        finally:
+            ExtensionRegistry.reset_instance()
+        raise
     logger.info(
         "[App] extensions loaded: %d (elapsed %.2fs)",
         len(extension_manager.list_extensions()),
@@ -206,6 +236,16 @@ async def assemble_services(
 
     # 从扩展注册表获取 AgentServerClient（WebSocket 或其他扩展实现）
     agent_server_ext = extension_registry.get_agent_server_client_extension()
+    agent_server_tls = ClientTLS.from_env("agent_server")
+    if agent_server_ext is None:
+        agent_server_ssl_context = agent_server_tls.ssl_context(agent_server_url)
+    else:
+        agent_server_ssl_context = None
+        if agent_server_tls.configured:
+            logger.warning(
+                "AGENT_GATEWAY_AGENT_SERVER_TLS_* is ignored: %s owns the AgentServer client",
+                type(agent_server_ext).__name__,
+            )
     full_cfg = get_config()
     _validate_agent_client_registration(full_cfg, agent_server_ext, required_type=required_client_type)
     configure_gateway_telemetry(
@@ -217,6 +257,7 @@ async def assemble_services(
     _reject_removed_agent_client_type(agent_client_config)
     client = assemble_client(
         agent_server_ext, mode=agent_client_mode, enterprise=is_enterprise(), uri=agent_server_url,
+        ssl_context=agent_server_ssl_context,
         **({"restart_agentserver": restart_agentserver} if restart_agentserver is not None else {}),
     )
     if agent_server_ext is not None:

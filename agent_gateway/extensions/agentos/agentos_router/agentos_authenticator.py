@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
@@ -37,7 +38,8 @@ class AgentOSAuthenticator(CredentialAuthenticator):
     """
 
     def __init__(self, auth_service_url: str,  # agent-os 后端地址，例如 "http://localhost:8000"
-                 timeout: float = 8.0):  # 认证总预算秒数（含重试），上限 8 秒
+                 timeout: float = 8.0,  # 认证总预算秒数（含重试），上限 8 秒
+                 *, ssl_context: ssl.SSLContext | None = None):
         self._auth_service_url = auth_service_url.rstrip("/")
         # The configured value is a *total* budget, not a single-request
         # timeout. The Web/TUI handshake has a 10 s hard limit, so auth must
@@ -52,7 +54,9 @@ class AgentOSAuthenticator(CredentialAuthenticator):
                 _AUTH_MAX_BUDGET_SECONDS,
             )
         self._timeout = max(0.1, min(configured, _AUTH_MAX_BUDGET_SECONDS))
-        self._auth_client = httpx.AsyncClient(timeout=self._timeout)
+        self._auth_client = httpx.AsyncClient(
+            timeout=self._timeout, verify=ssl_context if ssl_context is not None else True,
+        )
 
     @staticmethod
     def _failure(error: str, code: str) -> AuthResult:

@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import ssl
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Awaitable, Callable
 
 import yaml
@@ -47,13 +49,14 @@ class ConfigUpdaterClient:
         key: str = CONFIG_SYNC_KEY,
         fetch_timeout_seconds: float = _DEFAULT_FETCH_TIMEOUT,
         etcd_client_factory: Callable[..., EtcdJsonClient] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self._endpoints = [
             str(item).strip() for item in etcd_endpoints if str(item).strip()
         ]
         self._key = key
         self._timeout = float(fetch_timeout_seconds)
-        self._factory = etcd_client_factory or EtcdJsonClient
+        self._factory = etcd_client_factory or partial(EtcdJsonClient, ssl_context=ssl_context)
         self._client: EtcdJsonClient | None = None
 
     @property

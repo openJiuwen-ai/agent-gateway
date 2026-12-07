@@ -50,9 +50,10 @@ class _ConnectedSsh:
 
 
 class AdxSshRelay(SshRelay):
-    def __init__(self, config: AdxRouterConfig) -> None:
+    def __init__(self, config: AdxRouterConfig, *, ssl_context: ssl.SSLContext | None = None) -> None:
         super().__init__(config.router.ssh, endpoint=config.ingress_url)
         self._adx = config
+        self._ssl_context = ssl_context
 
     async def _connect_until_ready(self, instance_id: str, *, user_id: str = '',
                                    session_id: str = '') -> Any:
@@ -82,7 +83,7 @@ class AdxSshRelay(SshRelay):
         origin = urlsplit(self._adx.ingress_url)
         tls = origin.scheme == 'https'
         reader, writer = await asyncio.open_connection(origin.hostname, origin.port or (443 if tls else 80),
-            ssl=ssl.create_default_context() if tls else None,
+            ssl=(self._ssl_context or ssl.create_default_context()) if tls else None,
             server_hostname=origin.hostname if tls else None)
         peer_writer = None
         client_socket = None

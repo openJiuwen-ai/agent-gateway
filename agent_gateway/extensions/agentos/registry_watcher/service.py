@@ -7,6 +7,7 @@ import asyncio
 import logging
 from typing import Awaitable, Callable
 
+from agent_gateway.common.etcd.client import etcd_ssl_context
 from agent_gateway.extensions.agentos.registry_watcher.client import RegistryWatcherClient
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ class RegistryWatcherService:
         client: RegistryWatcherClient | None = None,
     ) -> None:
         self._endpoints = [str(e).strip() for e in etcd_endpoints if str(e).strip()]
+        self._ssl_context = etcd_ssl_context(self._endpoints)
         self._namespace = namespace
         self._on_desired = on_desired
         self._client = client
@@ -44,7 +46,7 @@ class RegistryWatcherService:
             return
 
         client = self._client or RegistryWatcherClient(
-            etcd_endpoints=self._endpoints, namespace=self._namespace
+            etcd_endpoints=self._endpoints, namespace=self._namespace, ssl_context=self._ssl_context,
         )
         self._task = asyncio.create_task(self._watch(client), name="registry-watcher")
         logger.info("[RegistryWatcher] watcher started endpoints=%s", self._endpoints)
