@@ -799,6 +799,9 @@ class ChannelManager(ABC):
                     msg.channel_id,
                 )
             channel = self._get_channel_by_id(msg.channel_id)
+            # 可选能力适配：``reject_inbound`` 只有交互式通道（当前为 Web）实现，
+            # 且这些通道都是单实例，按 channel_id 取首个实例即可精确回执；
+            # 多实例族（IM）不实现该能力，继续在队列上背压而不丢消息。
             reject = getattr(channel, "reject_inbound", None)
             if callable(reject) and await self._reject_inbound_busy(msg, reject):
                 return
