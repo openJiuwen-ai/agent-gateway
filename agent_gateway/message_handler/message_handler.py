@@ -1774,8 +1774,8 @@ class MessageHandler(ABC):
         params = env.params if isinstance(env.params, dict) else {}
         is_pause_result = (
             resp is not None and resp.ok is True
-            and payload.get("event_type", "chat.interrupt_result") == "chat.interrupt_result"
-            and payload.get("intent", "pause") == "pause"
+            and payload.get("event_type") in (None, "chat.interrupt_result")
+            and payload.get("intent") in (None, "pause")
             and payload.get("queued") is not True
             and "stop_confirmed" not in payload
             and not payload.get("target_request_id")

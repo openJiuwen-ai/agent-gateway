@@ -212,7 +212,12 @@ async def test_unconfirmed_pause_keeps_stream_and_reports_failure(gateway, respo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("result_tags", [{}, {"event_type": "chat.interrupt_result"}, {"intent": "pause"}])
+@pytest.mark.parametrize("result_tags", [
+    {},
+    {"event_type": "chat.interrupt_result"},
+    {"intent": "pause"},
+    {"event_type": None, "intent": None},
+])
 async def test_legacy_team_pause_success_releases_old_stream(gateway, result_tags):
     handler, client = gateway
     handler._send_interrupt_to_agent = AsyncMock(return_value=AgentResponse(
