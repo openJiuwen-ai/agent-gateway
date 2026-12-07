@@ -24,18 +24,6 @@ from agent_gateway.telemetry import configure_gateway_telemetry
 
 logger = logging.getLogger("gateway")
 
-_REMOVED_AGENT_CLIENT_TYPES = frozenset({"yuanrong"})
-
-
-def _reject_removed_agent_client_type(agent_client_config: dict[str, Any]) -> None:
-    """已移除的 ``gateway.agent_client.type`` 直接拒绝，不静默回落 WebSocket."""
-    client_type = str(agent_client_config.get("type") or "").strip().lower()
-    if client_type in _REMOVED_AGENT_CLIENT_TYPES:
-        raise RuntimeError(
-            f"gateway.agent_client.type={client_type} 已移除（FaaS invoke 链路已删除），"
-            "请改用 agentos_router（ADX 部署）或 websocket（本地 AgentServer）"
-        )
-
 
 class MessageHandlerCredentialUpdateSink:
     """Publish through the exact handler owned by this service graph."""
@@ -252,9 +240,6 @@ async def assemble_services(
         full_cfg or {},
         user_id_formatter=lambda value: mask_sensitive(f"user_id={value}").removeprefix("user_id="),
     )
-    gateway_config = full_cfg.get("gateway") or {}
-    agent_client_config = gateway_config.get("agent_client") or {}
-    _reject_removed_agent_client_type(agent_client_config)
     client = assemble_client(
         agent_server_ext, mode=agent_client_mode, enterprise=is_enterprise(), uri=agent_server_url,
         ssl_context=agent_server_ssl_context,

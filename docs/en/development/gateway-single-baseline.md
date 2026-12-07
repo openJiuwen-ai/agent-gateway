@@ -108,7 +108,6 @@ Private monkeypatch targets follow the defining module after this extraction:
 | `configure_gateway_telemetry` | `agent_gateway.application.services.configure_gateway_telemetry` |
 | `_agent_prewarm_enabled` / `_AGENT_PREWARM_EXCLUDED_CHANNELS` | `agent_gateway.application.single` |
 | `_stop_web_runtime` / `_wait_for_web_channel_listening` | `agent_gateway.application.connection` |
-| `_reject_removed_agent_client_type` | `agent_gateway.application.services` |
 | `_build_acp_route_binding` / `_build_route_config_map` | `agent_gateway.application.tui_acp` |
 | inbound preprocessing helpers | `agent_gateway.application.inbound` |
 

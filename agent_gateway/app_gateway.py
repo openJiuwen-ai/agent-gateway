@@ -115,7 +115,6 @@ from agent_gateway.application.connection import (  # noqa: F401
     _stop_web_runtime,
     _wait_for_web_channel_listening,
 )
-from agent_gateway.application.services import _reject_removed_agent_client_type  # noqa: F401
 
 # IM 平台官方 API 域名（仅作为 config.yaml 缺字段时的加载兜底，不在 Config 类里硬编码）
 _FEISHU_DEFAULT_API_BASE = "https://open.feishu.cn"
