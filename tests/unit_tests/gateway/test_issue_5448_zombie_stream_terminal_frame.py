@@ -29,7 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from e2a.agent_models import AgentResponseChunk
+from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import Message, ReqMethod
 
 from agent_gateway.message_handler.message_handler import MessageHandler
@@ -72,6 +72,7 @@ class HangingClient:
 
     def __init__(self):
         self.scripts: dict[str, list[AgentResponseChunk]] = {}
+        self.updates: dict[str, asyncio.Queue[AgentResponseChunk]] = {}
         self.started = asyncio.Queue()
         self.release = asyncio.Event()
 
@@ -80,6 +81,9 @@ class HangingClient:
         await self.started.put(rid)
         for chunk in self.scripts.get(rid, []):
             yield chunk
+        if rid in self.updates:
+            while True:
+                yield await self.updates[rid].get()
         await self.release.wait()
 
 
@@ -122,6 +126,9 @@ async def _drain_frontend(handler: MessageHandler, window: float) -> list[dict]:
                 "rid": msg.id,
                 "event_type": payload.get("event_type", ""),
                 "is_processing": payload.get("is_processing"),
+                "success": payload.get("success"),
+                "message": payload.get("message"),
+                "has_active_task": payload.get("has_active_task"),
             })
     except (asyncio.TimeoutError, TimeoutError):
         return frames
@@ -132,6 +139,139 @@ def _processing_false_frames(frames: list[dict]) -> list[dict]:
         f for f in frames
         if f["event_type"] == "chat.processing_status" and f["is_processing"] is False
     ]
+
+
+def _pause_response(*, success: bool = True, **result) -> AgentResponse:
+    return AgentResponse(
+        request_id="pause", channel_id="web", ok=True,
+        payload={
+            "event_type": "chat.interrupt_result", "intent": "pause", "success": success,
+            **result,
+        },
+    )
+
+
+def _team_pause_message() -> Message:
+    return Message(
+        id="pause", type="req", channel_id="web", session_id=SESSION_ID,
+        req_method=ReqMethod.CHAT_CANCEL, is_stream=False, timestamp=0, ok=True,
+        params={"intent": "pause", "mode": TEAM_MODE},
+        metadata={"ws_id": "ws-5448", "user_id": "u-5448"},
+    )
+
+
+async def _send_delta(client: HangingClient, rid: str) -> None:
+    await client.updates[rid].put(AgentResponseChunk(
+        request_id=rid, channel_id="web",
+        payload={"event_type": "chat.delta", "delta": "still running"},
+    ))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("response", "message"),
+    [
+        (_pause_response(success=False, work_stopped=False, message="轮次不匹配"), "轮次不匹配"),
+        (_pause_response(work_stopped=False, message="团队已暂停"), "未确认暂停"),
+        (_pause_response(work_stopped=None), "未确认暂停"),
+        (_pause_response(intent="resume"), "未确认暂停"),
+        (AgentResponse(request_id="pause", channel_id="web", ok=True, payload={}), "未确认暂停"),
+        (AgentResponse(request_id="pause", channel_id="web", ok=False), "未确认暂停"),
+        (None, "未确认暂停"),
+    ],
+)
+async def test_unconfirmed_pause_keeps_stream_and_reports_failure(gateway, response, message):
+    handler, client = gateway
+    handler._send_interrupt_to_agent = AsyncMock(return_value=response)
+    client.updates["round"] = asyncio.Queue()
+    await _start_stream(handler, "round")
+    assert await asyncio.wait_for(client.started.get(), 2) == "round"
+
+    pause = _team_pause_message()
+    await handler._start_pause_task(handler.message_to_e2a(pause), pause, TEAM_MODE)
+    await _send_delta(client, "round")
+
+    frames = await _drain_frontend(handler, 0.1)
+    assert any(frame["rid"] == "round" and frame["event_type"] == "chat.delta" for frame in frames)
+    assert not _processing_false_frames(frames)
+    results = [frame for frame in frames if frame["event_type"] == "chat.interrupt_result"]
+    assert len(results) == 1
+    assert results[0]["success"] is False
+    assert results[0]["message"] == message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reuse_request_id", [False, True])
+async def test_pause_ack_only_closes_streams_registered_before_request(gateway, reuse_request_id):
+    handler, client = gateway
+    sent = asyncio.Event()
+    reply = asyncio.get_running_loop().create_future()
+
+    async def send_interrupt(_env):
+        sent.set()
+        return await reply
+
+    handler._send_interrupt_to_agent = send_interrupt
+    await _start_stream(handler, "old-round")
+    assert await asyncio.wait_for(client.started.get(), 2) == "old-round"
+    old_task = handler._stream_tasks["old-round"]
+    await handler.publish_user_messages(_team_pause_message())
+    await asyncio.wait_for(sent.wait(), 2)
+    early_frames = await _drain_frontend(handler, 0.05)
+
+    new_rid = "old-round" if reuse_request_id else "new-round"
+    if reuse_request_id:
+        old_task.cancel()
+        await asyncio.wait_for(old_task, 2)
+        await _drain_frontend(handler, 0.05)
+    client.updates[new_rid] = asyncio.Queue()
+    await _start_stream(handler, new_rid)
+    assert await asyncio.wait_for(client.started.get(), 2) == new_rid
+    new_task = handler._stream_tasks[new_rid]
+    pause_task, = handler._fire_and_forget_tasks
+    reply.set_result(_pause_response(work_stopped=True))
+    await asyncio.wait_for(pause_task, 2)
+    await _send_delta(client, new_rid)
+
+    frames = early_frames + await _drain_frontend(handler, 0.1)
+    assert old_task.done()
+    assert handler._stream_tasks.get(new_rid) is new_task
+    assert not new_task.done()
+    assert any(frame["rid"] == new_rid and frame["event_type"] == "chat.delta" for frame in frames)
+    assert not any(frame["event_type"] == "chat.interrupt_result" for frame in frames)
+    assert not _processing_false_frames(frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_old_stream", [False, True])
+async def test_pause_rechecks_idle_before_queueing_final_status(gateway, has_old_stream):
+    handler, client = gateway
+    handler._send_interrupt_to_agent = AsyncMock(return_value=_pause_response(work_stopped=True))
+    finalizing = asyncio.Event()
+    resume_publish = asyncio.Event()
+
+    async def apply_outbound(message):
+        if message.payload.get("is_processing") is False:
+            finalizing.set()
+            await resume_publish.wait()
+
+    handler.set_outbound_pipeline(SimpleNamespace(apply=apply_outbound))
+    if has_old_stream:
+        await _start_stream(handler, "old-round")
+        assert await asyncio.wait_for(client.started.get(), 2) == "old-round"
+    pause = _team_pause_message()
+    pause_task = handler._start_pause_task(handler.message_to_e2a(pause), pause, TEAM_MODE)
+    try:
+        await asyncio.wait_for(finalizing.wait(), 2)
+        await _start_stream(handler, "new-round")
+        assert await asyncio.wait_for(client.started.get(), 2) == "new-round"
+    finally:
+        resume_publish.set()
+    await asyncio.wait_for(pause_task, 2)
+
+    frames = await _drain_frontend(handler, 0.1)
+    assert not _processing_false_frames(frames)
+    assert not any(frame["event_type"] == "chat.interrupt_result" for frame in frames)
 
 
 @pytest.mark.asyncio
@@ -237,7 +377,7 @@ async def test_team_second_round_false_passes_with_first_round_alive(gateway):
 async def test_pause_cancels_gateway_stream_consumers(gateway):
     handler, client = gateway
     handler._send_interrupt_to_agent = AsyncMock(
-        return_value=SimpleNamespace(ok=True, request_id="pause-req-1")
+        return_value=_pause_response()
     )
 
     # A running round plus a PERSISTENT survivor from an earlier round.
@@ -274,6 +414,7 @@ async def test_pause_cancels_gateway_stream_consumers(gateway):
     # finalizes itself (process_stream finally), so the spinner stops.
     frames = await _drain_frontend(handler, 0.5)
     assert _processing_false_frames(frames)
+    assert any(frame["event_type"] == "chat.interrupt_result" and frame["success"] is True for frame in frames)
 
 
 @pytest.mark.asyncio
@@ -287,7 +428,7 @@ async def test_pause_on_idle_session_broadcasts_false(gateway):
     """
     handler, client = gateway
     handler._send_interrupt_to_agent = AsyncMock(
-        return_value=SimpleNamespace(ok=True, request_id="pause-req-2")
+        return_value=_pause_response(work_stopped=True, outcome="already_idle", has_active_task=False)
     )
 
     pause_msg = Message(
@@ -300,6 +441,10 @@ async def test_pause_on_idle_session_broadcasts_false(gateway):
 
     frames = await _drain_frontend(handler, 0.5)
     assert _processing_false_frames(frames)
+    results = [frame for frame in frames if frame["event_type"] == "chat.interrupt_result"]
+    assert len(results) == 1
+    assert results[0]["success"] is True
+    assert results[0]["has_active_task"] is False
 
 
 @pytest.mark.asyncio
@@ -347,7 +492,7 @@ async def test_pause_governance_skipped_when_interrupt_rejected(gateway):
     """
     handler, client = gateway
     handler._send_interrupt_to_agent = AsyncMock(
-        return_value=SimpleNamespace(ok=False, request_id="pause-req-4")
+        return_value=AgentResponse(request_id="pause-req-4", channel_id="web", ok=False)
     )
 
     await _start_stream(handler, "team-round-1")
