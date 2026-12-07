@@ -116,6 +116,8 @@ The WebChannel WebSocket upgrade passes two optional gates (`channel_manager/web
 - **Origin check** (`common/security/ws_origin.py`): enabled with `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` (off by default). Allowed hostnames come from `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` (comma-separated); requests without an Origin are only allowed if the list contains `none`; anything else gets 403. The trajectory HTTP side path follows the same rule and rejects `Sec-Fetch-Site: cross-site` outright.
 - **IAM handshake auth**: when the southbound side is an AgentOS router, the handshake token is verified by agent-os IAM (below); failure returns 401.
 
+For enterprise HTTP and WebSocket `chat.send` requests, Gateway looks up the Trace display name using the `Authorization` header first, then the `openjiuwen_user_access_token` cookie, then the legacy `openjiuwen_access_token` cookie. On a cache miss, the Manager lookup has a 100 ms timeout. If it times out, Gateway forwards the chat request and AgentServer uses its fallback Trace name.
+
 ### AgentOS IAM auth
 
 `extensions/agentos/agentos_router/agentos_authenticator.py` submits the token to IAM `POST /api/v1/auth/verify`. Token priority: query `?token=` → `Authorization: Bearer` → `X-Token` header. Gateway **consumes only `valid` in the response (identity validity)**, not `authorized` (resource-level). When IAM auth is disabled it falls back to trusting the `X-User-Id` handshake header. The authenticator implements the `CredentialAuthenticator` interface from `extensions/auth/credential_authenticator.py`, is attached to Web / TUI channels via `set_handshake_auth()`, and the same interface reserves room for future API-key and SSH-certificate methods.

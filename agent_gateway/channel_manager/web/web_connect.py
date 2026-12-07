@@ -40,6 +40,7 @@ from agent_gateway.channel_manager.web import trusted_header_authenticator as _t
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
 from agent_gateway.channel_manager.web.trace_agent_name import (
+    LEGACY_ACCESS_TOKEN_COOKIE,
     USER_ACCESS_TOKEN_COOKIE,
     TraceAgentNameLookup,
 )
@@ -149,11 +150,6 @@ def _ws_cluster_id(ws: Any) -> str:
     return _ws_cookie(ws, "cluster_id")
 
 
-# Manager 登录态会把 JWT 同步进这个 cookie，浏览器 new WebSocket 又无法设置
-# Authorization 头，所以 WS 握手只能靠它携带凭据。
-_WS_ACCESS_TOKEN_COOKIE = "openjiuwen_access_token"
-
-
 def _ws_authorization(ws: Any) -> str | None:
     """Return the upload credential carried by the WS handshake.
 
@@ -165,7 +161,7 @@ def _ws_authorization(ws: Any) -> str | None:
     header = _ws_header(ws, "authorization")
     if header:
         return header
-    token = _ws_cookie(ws, _WS_ACCESS_TOKEN_COOKIE)
+    token = _ws_cookie(ws, LEGACY_ACCESS_TOKEN_COOKIE)
     return f"Bearer {token}" if token else None
 
 
@@ -3132,7 +3128,7 @@ class WebChannel(BaseWsChannel):
                 cluster_id=_ws_cluster_id(ws),
                 authorization=_ws_header(ws, "authorization"),
                 access_token=_ws_cookie(ws, USER_ACCESS_TOKEN_COOKIE)
-                or _ws_cookie(ws, _WS_ACCESS_TOKEN_COOKIE),
+                or _ws_cookie(ws, LEGACY_ACCESS_TOKEN_COOKIE),
             )
         user_message = Message(
             id=req_id,

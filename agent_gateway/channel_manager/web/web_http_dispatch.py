@@ -20,7 +20,7 @@ from agent_gateway.channel_manager.web.trusted_header_authenticator import (
 )
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
-from agent_gateway.channel_manager.web.trace_agent_name import USER_ACCESS_TOKEN_COOKIE
+from agent_gateway.channel_manager.web.trace_agent_name import LEGACY_ACCESS_TOKEN_COOKIE, USER_ACCESS_TOKEN_COOKIE
 from agent_gateway.channel_manager.web.outbound import (
     HttpJsonOutbound,
     HttpSseOutbound,
@@ -287,7 +287,8 @@ async def dispatch_http_request(
             routing=_routing,
             cluster_id=cluster_id,
             authorization=authorization,
-            access_token=_cookie_value(hdrs, USER_ACCESS_TOKEN_COOKIE),
+            access_token=_cookie_value(hdrs, USER_ACCESS_TOKEN_COOKIE)
+            or _cookie_value(hdrs, LEGACY_ACCESS_TOKEN_COOKIE),
         )
 
     user_message = Message(

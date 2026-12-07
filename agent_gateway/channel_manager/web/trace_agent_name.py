@@ -25,11 +25,13 @@ from agent_gateway.enterprise import is_enterprise
 
 logger = logging.getLogger(__name__)
 
-_MANAGER_TIMEOUT_S = 1.0
+# Trace enrichment runs on the chat.send path, so keep its I/O budget short.
+_MANAGER_TIMEOUT_S = 0.1
 _CACHE_TTL_S = 30.0
 _CACHE_MAX_ENTRIES = 256
 _ROUTING_FIELDS = ("user_id", "group_id", "bot_id")
 USER_ACCESS_TOKEN_COOKIE = "openjiuwen_user_access_token"
+LEGACY_ACCESS_TOKEN_COOKIE = "openjiuwen_access_token"
 
 AgentContextScope = tuple[str, str, str, str]
 

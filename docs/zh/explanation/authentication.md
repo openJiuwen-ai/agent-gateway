@@ -116,6 +116,8 @@ WebChannel 的 WebSocket 升级经过两道可选闸门（`channel_manager/web/w
 - **Origin 校验**（`common/security/ws_origin.py`）。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 启用，默认关闭。允许的 hostname 由 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 指定，以逗号分隔。列表含 `none` 时放行无 Origin 请求。来源被拒绝时返回 403。WebChannel 的 WebSocket 握手、AG-UI 预检和运行请求复用此规则。轨迹 HTTP 旁路还检查 `Sec-Fetch-Site`，跨站时直接返回 403。
 - **IAM 握手鉴权**：南向为 AgentOS 路由时，握手请求的 token 交 agent-os IAM 校验（见下），失败返回 401。
 
+企业版 HTTP 和 WebSocket 的 `chat.send` 查询 Trace 展示名时，Gateway 优先使用 `Authorization` 头，其次使用 `openjiuwen_user_access_token` Cookie，最后尝试旧的 `openjiuwen_access_token` Cookie。缓存未命中时，Manager 查询的超时为 100 毫秒。超时后 Gateway 继续转发本轮对话，AgentServer 使用原有的 Trace 命名规则。
+
 ### AgentOS IAM 鉴权
 
 `extensions/agentos/agentos_router/agentos_authenticator.py` 把 token 提交 IAM `POST /api/v1/auth/verify`。token 来源优先级：query `?token=` → `Authorization: Bearer` → `X-Token` 头。Gateway **只消费响应中的 `valid`（身份合法性）**，不消费资源级 `authorized`。IAM 鉴权未启用时回落信任握手头 `X-User-Id`。该认证器实现 `extensions/auth/credential_authenticator.py` 的 `CredentialAuthenticator` 接口，经 `set_handshake_auth()` 挂到 Web / TUI 渠道，同一接口也为将来的 API-KEY、SSH 证书预留。

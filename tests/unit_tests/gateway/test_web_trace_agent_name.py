@@ -30,8 +30,8 @@ def _install_manager(monkeypatch, handler):
     client = httpx.AsyncClient
     monkeypatch.setattr(instance_service, "resolve_manager_http_base", lambda: "https://manager.test")
     monkeypatch.setattr(
-        trace_agent_name.httpx, "AsyncClient",
-        lambda **kwargs: client(transport=httpx.MockTransport(handler), **kwargs),
+        trace_agent_name, "httpx",
+        SimpleNamespace(AsyncClient=lambda **kwargs: client(transport=httpx.MockTransport(handler), **kwargs)),
     )
 
 
@@ -138,6 +138,27 @@ async def test_lookup_failures_keep_existing_metadata(monkeypatch, failure):
 
 
 @pytest.mark.asyncio
+async def test_slow_manager_does_not_hold_up_chat(monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    started = asyncio.Event()
+
+    async def manager(request):
+        started.set()
+        await asyncio.Event().wait()
+
+    _install_manager(monkeypatch, manager)
+    metadata = {METADATA_KEY: {"custom": "kept"}}
+    # Leave scheduling headroom while detecting a regression to the former one-second wait.
+    async with asyncio.timeout(0.6):
+        result = await trace_agent_name.TraceAgentNameLookup().attach(
+            params={}, metadata=metadata, routing=dict(_ROUTING),
+            cluster_id="cluster", authorization="Bearer browser-token", access_token="",
+        )
+    assert started.is_set()
+    assert result is metadata
+
+
+@pytest.mark.asyncio
 async def test_failed_lookup_task_still_forwards_each_ws_turn(monkeypatch):
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     lookup = AsyncMock(side_effect=RuntimeError("Unexpected lookup failure"))
@@ -190,8 +211,15 @@ def test_reserved_name_is_ignored_by_client_header_forwarding():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("use_sse,auth_header", [(True, True), (False, False)])
-async def test_http_dispatch_adds_verified_name_to_existing_ext(monkeypatch, use_sse, auth_header):
+@pytest.mark.parametrize("use_sse,cookies,auth_header,expected_token", [
+    (True, "openjiuwen_user_access_token=new; openjiuwen_access_token=old", True, "header-token"),
+    (False, "openjiuwen_user_access_token=new; openjiuwen_access_token=old", False, "new"),
+    (True, "openjiuwen_access_token=old", False, "old"),
+    (False, "openjiuwen_access_token=old", False, "old"),
+])
+async def test_http_dispatch_adds_verified_name_to_existing_ext(
+    monkeypatch, use_sse, cookies, auth_header, expected_token,
+):
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     captured = AsyncMock()
     monkeypatch.setattr(web_http_dispatch, "invoke_web_request", captured)
@@ -210,7 +238,7 @@ async def test_http_dispatch_adds_verified_name_to_existing_ext(monkeypatch, use
     register = Mock(wraps=channel.register_request_outbound)
     monkeypatch.setattr(channel, "register_request_outbound", register)
     headers = {
-        "Cookie": "cluster_id=cluster; openjiuwen_user_access_token=browser-token",
+        "Cookie": f"cluster_id=cluster; {cookies}",
         "X-User-Id": "user",
         "X-Bot-Id": "42",
         "X-Agent-Name": "unverified",
@@ -229,7 +257,7 @@ async def test_http_dispatch_adds_verified_name_to_existing_ext(monkeypatch, use
 
     await asyncio.gather(dispatch(), dispatch())
 
-    assert credentials == ["Bearer header-token" if auth_header else "Bearer browser-token"]
+    assert credentials == [f"Bearer {expected_token}"]
     assert captured.await_count == 2
     assert register.call_count == captured.await_count
     for call in captured.await_args_list:
