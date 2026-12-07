@@ -34,9 +34,10 @@
    - TUI：握手缓存 + 头，不经信任开关（已知差异，见 ``protocol_runtime``）。
    - ACP：无主体身份，``metadata`` 只有 ``acp``（当前契约，不得补空身份键）。
    ``auth_session`` 只用于凭据检索：``X-Auth-Session`` 头 > cookie
-   ``jiuwenswarm_auth`` > WS query ``auth_session``。它与 WS 既有口径一致，
-   属于客户端携带的凭据定位符而非主体身份，不受 ``trust_client_identity_headers``
-   约束（该开关只管理身份头与展示身份）。
+   ``jiuwenswarm_auth`` > WS query ``auth_session``。它是客户端携带的凭据定位符，
+   不参与身份推导。HTTP 入口只在门禁给出主体身份时才采信（主体为空按缺失处理，
+   写空串），避免匿名请求凭一个泄露的会话 id 就能让 Gateway 用别人的模型凭据
+   发起调用；WS 沿用握手既有口径。
 
 实现已收口到 ``e2a.identity``（gateway 与 AgentServer 共用的
 唯一来源）；本模块只 re-export 并保留 gateway 本地 handler 的

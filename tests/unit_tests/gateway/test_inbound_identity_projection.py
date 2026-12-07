@@ -214,6 +214,7 @@ async def test_acp_route_metadata_has_no_user_id(monkeypatch: pytest.MonkeyPatch
     assert seen[0].user_id == "alice"
     assert "user_id" not in seen[0].metadata
 
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("connection_user_id", "expected_user_id"),
@@ -253,3 +254,54 @@ async def test_tui_route_projects_connection_user_id(
         assert "user_id" not in seen[0].metadata
     else:
         assert seen[0].metadata["user_id"] == expected_user_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("client_host", "headers", "expected"),
+    [
+        ("127.0.0.1", {"X-User-Id": "alice", "X-Auth-Session": "login-1"}, "login-1"),
+        ("127.0.0.1", {"X-User-Id": "alice", "cookie": "jiuwenswarm_auth=login-2"}, "login-2"),
+        # 信任开关关闭：伪造的 X-User-Id 不生效，登录会话不得采信。
+        ("10.0.0.1", {"X-User-Id": "alice", "X-Auth-Session": "login-1"}, ""),
+        # 信任开关开启但没有主体身份：同样不得采信。
+        ("127.0.0.1", {"X-Auth-Session": "login-1"}, ""),
+    ],
+)
+async def test_http_auth_session_requires_gate_subject(
+    monkeypatch: pytest.MonkeyPatch,
+    client_host: str,
+    headers: dict[str, str],
+    expected: str,
+) -> None:
+    """HTTP 登录会话只在门禁给出主体身份时采信，避免匿名请求盗用他人模型凭据。"""
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web import web_http_dispatch as dispatch_mod
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    captured = {}
+    real_message = dispatch_mod.Message
+
+    def _capture_message(**kwargs):
+        captured.update(kwargs)
+        return real_message(**kwargs)
+
+    async def _noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    monkeypatch.setattr(dispatch_mod, "Message", _capture_message)
+    monkeypatch.setattr(dispatch_mod, "invoke_web_request", _noop)
+
+    channel = WebChannel(WebChannelConfig(host="127.0.0.1", port=0), RobotMessageRouter())
+    outbound, _rid, _sid = await dispatch_mod.dispatch_http_request(
+        channel,
+        method="chat.send",
+        params={"content": "hi"},
+        headers={"X-Request-Id": "req-1", **headers},
+        client_host=client_host,
+    )
+    await channel.unregister_request_outbound(outbound)
+
+    assert captured["metadata"]["auth_session"] == expected
+    assert outbound._jiuwen_auth_session == expected

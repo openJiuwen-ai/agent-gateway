@@ -152,10 +152,12 @@ def _cookie_value(headers: dict[str, str], name: str) -> str:
     raw = _get_header(headers, "cookie")
     if not raw:
         return ""
+    from agent_gateway.common.request_identity import strip_optional_quotes
+
     for chunk in raw.split(";"):
         key, _, value = chunk.strip().partition("=")
         if key == name and value:
-            return value.strip().strip('"')
+            return strip_optional_quotes(value.strip())
     return ""
 
 
@@ -253,6 +255,11 @@ async def dispatch_http_request(
     """
     hdrs = _header_map(headers)
     params = dict(params or {})
+    from agent_gateway.common.request_identity import resolve_auth_session
+
+    # 登录会话只用于凭据检索（见 application/inbound.py）。取值口径与 WS 握手一致，
+    # 采信与否在门禁给出主体身份之后决定，见下方 ``if not user_id`` 分支。
+    auth_session = resolve_auth_session(hdrs)
     req_id = (request_id or _get_header(hdrs, "X-Request-Id") or uuid.uuid4().hex).strip()
     session_id, params = bind_http_session(
         method,
@@ -335,8 +342,15 @@ async def dispatch_http_request(
         _routing = dict(_routing)
         _routing["user_id"] = verified_user_id
 
+    # 客户端携带的登录会话只在门禁给出主体身份时才采信：主体为空（含信任开关关闭、
+    # 头缺失）时按缺失处理。否则任何能访问该端点的客户端只要提供一个已知/泄露的
+    # 会话 id，就能让 Gateway 用该会话所属用户的模型凭据发起请求。
+    if not user_id:
+        auth_session = ""
+
     setattr(outbound, _WEB_CONNECTION_USER_ID_ATTR, user_id)
     setattr(outbound, "_jiuwen_app_id", app_id)
+    setattr(outbound, "_jiuwen_auth_session", auth_session)
 
     # 仅新建会话且解析到 user_id 时打 http_resolve_identity UA。
     if method == "session.create" and user_id:
@@ -384,6 +398,7 @@ async def dispatch_http_request(
         user_id=user_id,
         routing=_routing,
         agent_identity=_agent_identity,
+        auth_session=auth_session,
         extra={
             "query": query,
             "method": method,
