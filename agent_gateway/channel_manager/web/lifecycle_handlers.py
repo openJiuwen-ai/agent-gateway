@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from typing import NamedTuple
 
 from e2a.message import ReqMethod
 
@@ -48,7 +49,24 @@ def _lifecycle_item_pending(item: dict) -> bool:
     )
 
 
-def _lifecycle_entry(entry) -> tuple | None:
+class _ParsedEntry(NamedTuple):
+    """``_lifecycle_entry`` 的解析产物。
+
+    字段名即契约：消费点（:173 的 changed 判断、主循环）一律用属性访问 /
+    命名解包，禁止裸下标——7 个位置、两类消费点，插入或调序字段时裸下标
+    会静默错绑（相邻的 resource_id 与 revision 类型恰好兼容，不会立刻炸）。
+    """
+
+    event: str
+    payload: dict
+    resource_id: str
+    revision: int
+    kind: str | None
+    completed: bool
+    result: dict
+
+
+def _lifecycle_entry(entry) -> _ParsedEntry | None:
     """解析服务端 ``project.lifecycle`` 事件条目，畸形条目返回 None。
 
     events 来自跨进程 RPC，字段可能缺失或类型不符（服务端版本 skew、字段更名）。
@@ -78,7 +96,15 @@ def _lifecycle_entry(entry) -> tuple | None:
     if not isinstance(kind, str):
         kind = None
     completed = bool(entry.get("completed")) and not _lifecycle_item_pending(result)
-    return event, payload, resource_id, revision, kind, completed, result
+    return _ParsedEntry(
+        event=event,
+        payload=payload,
+        resource_id=resource_id,
+        revision=revision,
+        kind=kind,
+        completed=completed,
+        result=result,
+    )
 
 
 def register_lifecycle_handlers(
@@ -169,9 +195,9 @@ def register_lifecycle_handlers(
                     client_projects = None
                     if project_ids_for_client is not None:
                         changed = any(
-                            fields[0].startswith("project.")
-                            and fields[3] > revisions.get((fields[0], fields[2]), -1)
-                            for fields in parsed_events
+                            e.event.startswith("project.")
+                            and e.revision > revisions.get((e.event, e.resource_id), -1)
+                            for e in parsed_events
                         )
                         client_projects = list(zip(clients, await asyncio.gather(*(
                             project_ids_for_client(
