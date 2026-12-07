@@ -30,6 +30,8 @@ Entry points: `agent-gateway` (gateway + channels) and `agent-gateway-acp` (ACP 
 
 ### Upstream entry points
 
+AG-UI is enabled by default on WebChannel. `POST /api/ag-ui/run` accepts requests from any origin.
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel bind host |

@@ -130,7 +130,7 @@ def make_app(tmp_path, host=None, timeout=600):
     store = ThreadStore(tmp_path / "mapping.sqlite3")
     app = FastAPI()
     attach_ag_ui_routes(app, Channel(), backend=host, store=store, config=AGUIConfig(
-        enabled=True, allowed_origins=("https://app.example",), execution_timeout=timeout,
+        execution_timeout=timeout,
     ))
     return app, host, store
 
@@ -233,36 +233,31 @@ async def test_invalid_first_inputs_do_not_create_session(tmp_path, messages):
     assert not host.creates
 
 
-async def test_auth_cors_preflight_and_disabled_route(tmp_path, monkeypatch):
-    monkeypatch.setenv("AG_UI_ENABLED", "1")
-    monkeypatch.setenv("AG_UI_ALLOWED_ORIGINS", "https://app.example, https://other.example")
+async def test_default_route_accepts_cross_origin_with_auth(tmp_path):
     app = FastAPI()
     host = Host()
     attach_ag_ui_routes(app, Channel(), backend=host, store=ThreadStore(tmp_path / "mapping.sqlite3"))
     async with client(app) as http:
         origin = {"Origin": "https://app.example:444"}
-        denied = await http.post(RUN_PATH, json=body(), headers=origin)
-        assert denied.status_code == 403
-        assert denied.json()["code"] == "ORIGIN_NOT_ALLOWED"
-        assert (await http.post(RUN_PATH, json=body(), headers={"Authorization": ""})).status_code == 401
+        unauthorized = await http.post(RUN_PATH, json=body(), headers={**origin, "Authorization": ""})
+        assert unauthorized.status_code == 401
+        assert unauthorized.headers["access-control-allow-origin"] == "*"
         preflight = {"Access-Control-Request-Method": "POST",
                      "Access-Control-Request-Headers": "authorization,content-type"}
-        for allowed_origin in ("https://app.example", "https://other.example"):
-            allowed = await http.options(RUN_PATH, headers={**preflight, "Origin": allowed_origin})
+        for source in (origin["Origin"], "null"):
+            allowed = await http.options(RUN_PATH, headers={**preflight, "Origin": source})
             assert allowed.status_code == 204
-            assert allowed.headers["access-control-allow-origin"] == allowed_origin
-        denied = await http.options(RUN_PATH, headers={**preflight, **origin})
-        assert denied.status_code == 403
-        assert denied.json()["code"] == "ORIGIN_NOT_ALLOWED"
+            assert allowed.headers["access-control-allow-origin"] == "*"
+            assert allowed.headers["access-control-allow-methods"] == "POST"
+            assert "Authorization" in allowed.headers["access-control-allow-headers"]
         bad = await http.options(RUN_PATH, headers={"Origin": "https://app.example",
             "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "x-user-id"})
         assert bad.status_code == 403
-    assert not host.creates
-    monkeypatch.delenv("AG_UI_ENABLED")
-    disabled = FastAPI()
-    attach_ag_ui_routes(disabled, Channel())
-    async with client(disabled) as http:
-        assert (await http.post(RUN_PATH, json=body())).status_code == 404
+        assert not host.creates
+        response = await http.post(RUN_PATH, json=body(), headers=origin)
+        assert response.headers["access-control-allow-origin"] == "*"
+        assert "access-control-allow-credentials" not in response.headers
+        assert decode(response)[-1]["type"] == "RUN_FINISHED"
 
 
 @pytest.mark.parametrize("behavior", ["truncated", "interaction", "approval", "hang"])
@@ -475,7 +470,7 @@ async def test_no_auth_configuration_allows_tokenless_runs(tmp_path):
         return None
     app = FastAPI()
     attach_ag_ui_routes(app, SimpleNamespace(authenticate_handshake=authenticate), backend=host,
-                       store=ThreadStore(tmp_path / "no-auth.sqlite3"), config=AGUIConfig(enabled=True))
+                       store=ThreadStore(tmp_path / "no-auth.sqlite3"))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
         first = decode(await http.post(RUN_PATH, json=body(forwardedProps={"user_id": "mallory"})))
         assert first[-1]["type"] == "RUN_FINISHED"

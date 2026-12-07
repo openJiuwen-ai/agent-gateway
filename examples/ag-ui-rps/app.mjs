@@ -8,8 +8,6 @@ let game = createGame();
 let busy = false;
 let failed = false;
 
-$("origin-hint").textContent = `当前页面 Origin：${location.origin}。请在 Gateway 进程设置 AG_UI_ALLOWED_ORIGINS 包含此地址，并重启 Gateway。`;
-
 function render() {
   for (const side of ["player", "ai", "draw"]) $(`${side}-score`).textContent = game.state.scores[side];
   for (const button of choices) button.disabled = busy || failed;
@@ -73,7 +71,7 @@ for (const button of choices) button.addEventListener("click", async () => {
     if (error.name === "AbortError") {
       lastError = "等待超时";
     } else if (error instanceof TypeError) {
-      lastError = `无法连接 ${endpoint.href}，或请求被浏览器跨域策略拦截。确认 Gateway 的 HTTP 端口，并在 Gateway 进程设置 AG_UI_ALLOWED_ORIGINS 包含 ${location.origin} 后重启`;
+      lastError = `无法连接 ${endpoint.href}。请确认 Gateway 的 HTTP 端口和认证配置`;
     } else {
       lastError = error.message;
     }

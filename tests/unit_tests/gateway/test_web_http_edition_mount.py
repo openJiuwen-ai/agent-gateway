@@ -124,6 +124,7 @@ def test_register_http_routes_personal_skips_core(monkeypatch: pytest.MonkeyPatc
     )
     paths = {getattr(r, "path", None) for r in app.routes}
     assert "/share-api/jobs" in paths
+    assert "/api/ag-ui/run" in paths
     assert "/api/v1/chat/completions" not in paths
     assert "/api/v1/health" not in paths
     assert "/api/v1/catalog" not in paths
@@ -258,6 +259,12 @@ def test_register_http_routes_enterprise_mounts_core(monkeypatch: pytest.MonkeyP
         for middleware in app.user_middleware
     ), app.user_middleware
     client = TestClient(app)
+    preflight = client.options("/api/ag-ui/run", headers={
+        "Origin": "https://app.example",
+        "Access-Control-Request-Method": "POST",
+    })
+    assert preflight.status_code == 204
+    assert preflight.headers["Access-Control-Allow-Origin"] == "*"
     assert client.get("/api/v1/health").status_code == 200
     catalog = client.get("/api/v1/catalog").json()
     paths = [r["path"] for r in catalog["data"]["routes"]]

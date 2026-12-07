@@ -14,8 +14,17 @@ generated: true
 
 | 模块 |
 |---|
+| [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [cron](#module-cron) |
 | [extensions/agentos](#module-extensions-agentos) |
+
+<a id="module-channel_manager-protocol-ag_ui"></a>
+
+## channel_manager/protocol/ag_ui
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261207_1141_ag_ui_default_access](F_20261207_1141_ag_ui_default_access.md) | F | AG-UI 默认启用与开放跨域访问 | Yukuan Jia | 无独立 D：本次是现有 AG-UI 入口默认行为的小范围修正，没有独立设计文档。 |
 
 <a id="module-cron"></a>
 

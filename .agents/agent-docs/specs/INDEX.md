@@ -14,8 +14,17 @@ generated: true
 
 | 模块 |
 |---|
+| [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [cron](#module-cron) |
 | [extensions/agentos](#module-extensions-agentos) |
+
+<a id="module-channel_manager-protocol-ag_ui"></a>
+
+## channel_manager/protocol/ag_ui
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_http_ingress](ag_ui/S_01_http_ingress.md) | S | AG-UI HTTP 入口规约 | Yukuan Jia | — |
 
 <a id="module-cron"></a>
 

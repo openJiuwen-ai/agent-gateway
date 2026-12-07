@@ -10,26 +10,21 @@ Gateway 按调用身份和 `threadId` 关联宿主会话，`runId` 标识一次�
 
 同一线程不能并发运行。Gateway 将会话绑定、消息引用和待返回工具批次保存在工作区的 `agent/.checkpoint/ag_ui.sqlite3`。
 
-## 2. 启用入口
+## 2. 连接入口
 
 需要部署包含 AG-UI 路由的 agent-gateway，以及支持客户端工具和 `execution.status` 的 JiuwenSwarm。
 
-| Gateway 环境变量 | 用途 |
-| --- | --- |
-| `AG_UI_ENABLED=1` | 开启接口，默认关闭 |
-| `AG_UI_ALLOWED_ORIGINS` | 允许的浏览器 Origin，多个值用逗号分隔 |
-
 新建 AG-UI 会话的模型由 AgentServer 配置决定。
 
-按[快速开始](tutorial/01-quick-start.md)配置下游连接后，设置上述环境变量并启动 Gateway：
+AG-UI 随 WebChannel 默认启用。按[快速开始](tutorial/01-quick-start.md)配置下游连接后启动 Gateway：
 
 ```bash
-export AG_UI_ENABLED=1
-export AG_UI_ALLOWED_ORIGINS=http://localhost:3000
 uv run agent-gateway --port 19000
 ```
 
-入口复用 WebChannel 的认证；未配置认证时使用匿名身份。有 Origin 的请求必须命中允许列表，`null` Origin 会被拒绝。身份与权限由服务端确定，不能通过应用状态覆盖。
+入口允许任意 Origin，响应返回 `Access-Control-Allow-Origin: *`。跨域客户端可通过 `Authorization` 请求头传递令牌。
+
+入口复用 WebChannel 的认证，未配置认证时使用匿名身份。身份与权限由服务端确定，不能通过应用状态覆盖。
 
 ## 3. 发起对话
 

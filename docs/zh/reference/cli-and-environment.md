@@ -30,6 +30,8 @@
 
 ### 上游入口
 
+AG-UI 随 WebChannel 默认启用，`POST /api/ag-ui/run` 接受任意 Origin。[AG-UI 接入指南](../AG-UI.md)
+
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel 绑定地址 |
