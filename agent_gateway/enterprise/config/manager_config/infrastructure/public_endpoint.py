@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+from agent_gateway.enterprise.plane import load_gateway_link_profile
 
 from .config import Settings, get_settings
 
@@ -23,5 +23,5 @@ def resolve_public_endpoint(cfg: Settings | None = None) -> str:
     else:
         port = int(cfg.gateway_config_http_port or 19000)
     host = (cfg.gateway_config_public_host or "").strip() or "127.0.0.1"
-    scheme = "https" if LinkMTLSConfig.from_env().enforced else cfg.gateway_config_public_scheme
+    scheme = "https" if load_gateway_link_profile() is not None else cfg.gateway_config_public_scheme
     return f"{scheme}://{host}:{port}"

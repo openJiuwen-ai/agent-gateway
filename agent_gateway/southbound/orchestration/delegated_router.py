@@ -12,7 +12,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -30,6 +30,9 @@ from agent_gateway.southbound.control.runtime import (
 from agent_gateway.southbound.data.http_sse import HttpSseConnection
 from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
 from agent_gateway.southbound.data.push_hub import EndpointPushPool
+
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
 
 logger = logging.getLogger(__name__)
 
@@ -344,6 +347,7 @@ class DelegatedRouter(SouthboundAgentClient):
         self,
         *,
         route_client: RuntimeSessionRouteClient | None = None,
+        link_profile: LinkProfile | None = None,
         authorize: Callable[[E2AEnvelope], Awaitable[tuple[str, str, str] | None]],
         prepare_envelope: Callable[[E2AEnvelope], Any],
         http_factory: Callable[..., HttpSseConnection],
@@ -351,7 +355,7 @@ class DelegatedRouter(SouthboundAgentClient):
         touch_interval_seconds: float = _TOUCH_INTERVAL_SECONDS,
         route_attempts: int = _ROUTE_ATTEMPTS,
     ) -> None:
-        self._route = route_client or RuntimeSessionRouteClient()
+        self._route = route_client or RuntimeSessionRouteClient(link_profile=link_profile)
         self._target_control: TargetControl = RuntimeTargetControl(self._route)
         self._owns_route = route_client is None
         self._authorize = authorize

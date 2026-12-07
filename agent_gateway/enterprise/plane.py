@@ -9,12 +9,16 @@
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from agent_gateway.enterprise.edition import is_enterprise
 
 if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_mtls_config import LinkMTLSMode
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
+
     from agent_gateway.enterprise.config.facade import GatewayConfigFacade
 
 logger = logging.getLogger(__name__)
@@ -27,15 +31,60 @@ class EnterprisePlaneError(RuntimeError):
     """企业版平面必须可用但组装失败（禁止静默回退个人版）."""
 
 
+def _read_link_mtls_mode() -> LinkMTLSMode:
+    from openjiuwen_runtime.foundation.security.link_mtls_config import MODE_ENV, LinkMTLSMode
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfileError
+
+    try:
+        return LinkMTLSMode((os.getenv(MODE_ENV) or "").strip() or "off")
+    except ValueError as exc:
+        raise LinkProfileError(f"{MODE_ENV} must be off, observe or enforce") from exc
+
+
+def require_gateway_link_profile(link_profile: LinkProfile | None) -> None:
+    """Reject unbound HTTP clients when enterprise link mTLS is enforced."""
+    if link_profile is not None or not is_enterprise():
+        return
+
+    from openjiuwen_runtime.foundation.security.link_mtls_config import LinkMTLSMode
+
+    if _read_link_mtls_mode() is LinkMTLSMode.ENFORCE:
+        raise EnterprisePlaneError("enterprise link mTLS enforce requires a Gateway link profile")
+
+
+def load_gateway_link_profile() -> LinkProfile | None:
+    """Load the Runtime-managed identity at enterprise assembly entry points."""
+    if not is_enterprise():
+        return None
+
+    from openjiuwen_runtime.foundation.security.link_mtls_config import LinkMTLSMode
+    from openjiuwen_runtime.foundation.security.link_profile import load_service_identity
+
+    mode = _read_link_mtls_mode()
+    if mode is LinkMTLSMode.OFF:
+        return None
+    if mode is LinkMTLSMode.ENFORCE:
+        return load_service_identity("gateway")
+    try:
+        load_service_identity("gateway")
+    except (ValueError, OSError, RuntimeError) as exc:
+        logger.warning("link mTLS observe preflight failed: %s", exc)
+    else:
+        logger.info("link mTLS observe material preflight passed; business transport unchanged")
+    return None
+
+
 @dataclass
 class GatewayEnterprisePlane:
     """Gateway 进程企业能力门面."""
 
     config: GatewayConfigFacade
 
-    def register_routes(self, app: Any) -> None:
-        """挂载管理面等企业 HTTP 路由到统一 WEB_PORT."""
-        self.config.register_manager_routes(app)
+    def register_routes(self, app: Any) -> LinkProfile | None:
+        """Mount the enterprise routes and return their installed link identity."""
+        profile = load_gateway_link_profile()
+        self.config.register_manager_routes(app, link_profile=profile)
+        return profile
 
     def install_web_channel(self, app: Any, channel: Any) -> None:
         """WebChannel 上的企业增量挂载（管理面 + 企业 HTTP/SSE/文件）.
@@ -44,7 +93,31 @@ class GatewayEnterprisePlane:
         """
         # Keep a live channel reference: the transport may be replaced after mounting.
         app.state.manager_agent_channel = channel
-        self.register_routes(app)
+        profile = self.register_routes(app)
+        if profile is not None:
+            from openjiuwen_runtime.foundation.security.link_profile import LinkProfileError
+            from openjiuwen_runtime.foundation.security.link_transport import PeerCertificateH11Protocol
+
+            from agent_gateway.channel_manager.web.transport_stall_guard import TransportStallGuardMixin
+            from agent_gateway.common.security.link_tls import ServerTLS
+
+            class GuardedLinkHTTPProtocol(TransportStallGuardMixin, PeerCertificateH11Protocol):
+                """Attach the TLS peer to ASGI while keeping the transport stall guard."""
+
+            context = ServerTLS(
+                link="web",
+                cert_file=profile.cert_file,
+                key_file=profile.key_file,
+                ca_file=profile.ca_file,
+                client_auth="required",
+            ).ssl_context(host=channel.config.host)
+            if context is None:
+                raise LinkProfileError("enforce requires Gateway TLS material")
+            # This context belongs to 19000, never to dynamic browser proxy ports.
+            app.state.web_listener_ssl_context = context
+            app.state.web_listener_http_protocol = GuardedLinkHTTPProtocol
+            app.state.web_listener_ws_enabled = False
+
         from agent_gateway.channel_manager.web.web_http_routes import (
             register_web_http_api_routes,
         )

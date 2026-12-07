@@ -19,6 +19,8 @@ from agent_gateway.southbound.data.push_hub import sourced_push_handler
 from agent_gateway.southbound.data.websocket import DuplicateRequestIdError, RequestNotSentError, WebSocketConnection
 
 if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
+
     from agent_gateway.southbound.data.http_sse import HttpSseConnection
 
     Connection = WebSocketConnection | HttpSseConnection
@@ -27,8 +29,14 @@ if TYPE_CHECKING:
 class AgentDataTransport:
     """No platform lookup, request replay or business retry decisions."""
 
-    def __init__(self, *, websocket_factory: Callable[[], WebSocketConnection] = WebSocketConnection) -> None:
+    def __init__(
+        self,
+        *,
+        websocket_factory: Callable[[], WebSocketConnection] = WebSocketConnection,
+        link_profile: LinkProfile | None = None,
+    ) -> None:
         self._websocket_factory = websocket_factory
+        self._link_profile = link_profile
         self._pool = ConnectionPool(self._open, self._disconnect)
 
     async def start(self) -> None:
@@ -40,13 +48,18 @@ class AgentDataTransport:
                 raise ValueError("WebSocket binding is not supported by this connection engine")
             client = self._websocket_factory()
         elif target.transport is TransportKind.HTTP_SSE:
-            from agent_gateway.common.security.link_mtls import LinkMTLSConfig
             from agent_gateway.southbound.data.http_sse import HttpSseConnection
 
-            config = LinkMTLSConfig.from_env()
-            if target.binding is not None and target.binding != config.identity:
+            profile = self._link_profile
+            binding = target.binding
+            if binding is not None and (
+                profile is None
+                or binding.mtls_deployment_id != profile.mtls_deployment_id
+                or binding.mtls_binding_id != profile.mtls_binding_id
+                or binding.mtls_binding_epoch != profile.mtls_binding_epoch
+            ):
                 raise ValueError("target binding does not match configured identity")
-            client = HttpSseConnection(link_mtls_config=config, extra_headers=dict(target.headers))
+            client = HttpSseConnection(link_profile=profile, extra_headers=dict(target.headers))
         else:
             raise ValueError("unsupported agent transport")
         try:

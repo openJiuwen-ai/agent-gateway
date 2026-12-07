@@ -171,7 +171,9 @@ A2A 出站 Agent 的领域记录只存凭据引用 `a2a/outbound/<agent_id>.api_
 
 ### 管理面 link mTLS 与密钥体系
 
-企业版管理面路由（`/api/v1/*` 模板、配置同步等）由 link mTLS 守卫（`common/security/link_mtls.py`）：模式 off / observe / enforce 由环境变量决定，**默认 off 即无应用层鉴权**，enforce 模式要求 TLS 对端证书 scope 与 binding 头匹配，失败 403。`enterprise/config/manager_config/security/` 另备有一套签密原语（X25519 信封加密 + Ed25519 签名，Gateway / Manager 两端逐字节一致），为配置下发的签名加密预留；当前同步路径按"无签密"处理，传输安全依赖 link mTLS。
+企业版管理面路由（`/api/v1/*` 模板、配置同步等）可以启用企业 mTLS 绑定校验。企业平面（`enterprise/plane.py`）按 off、observe 或 enforce 模式装配，默认 off。enforce 模式通过共用 TLS 监听验证客户端证书，并由 Foundation 校验对端证书角色、指纹及请求绑定头。绑定校验失败返回 403。`enterprise/config/manager_config/security/` 另备有一套签密原语（X25519 信封加密 + Ed25519 签名，Gateway / Manager 两端逐字节一致），为配置下发的签名加密预留；当前同步路径按"无签密"处理，传输安全依赖 link mTLS。
+
+排查绑定校验失败时，可在 Gateway 日志中搜索 `mTLS link rejected`。诊断包含原因、异常类型、可识别的证书文件名和符合格式的 `X-Request-ID`。无法识别或缺失的文件名、请求 ID 用 `-` 表示。
 
 ---
 
