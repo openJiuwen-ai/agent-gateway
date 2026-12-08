@@ -2520,11 +2520,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         enterprise = await load_effective_enterprise_config(
             request, {TemplateRefSlot.DEFAULT_MODEL},
         )
-        entities = (
-            enterprise.models.get(TemplateRefSlot.DEFAULT_MODEL.value, [])
-            if enterprise is not None
-            else []
-        )
+        # 未就绪（loader 返回 None）或默认模板为空都不允许静默空目录：
+        # 前端选择器会空白且无提示（假成功），比显式报错更难排查。
+        if enterprise is None:
+            raise RuntimeError("enterprise effective config unavailable")
+        entities = enterprise.models.get(TemplateRefSlot.DEFAULT_MODEL.value, [])
+        if not entities:
+            raise RuntimeError("enterprise default model catalog is empty")
         result = []
         for idx, entity in enumerate(entities):
             if not isinstance(entity, dict):
@@ -2568,9 +2570,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             try:
                 payload = await _enterprise_models_list_payload(merged)
             except Exception as exc:  # noqa: BLE001
+                # 原始异常只进日志；对外通用文案，避免泄露数据库与内部实现细节。
                 logger.warning("[models.list] enterprise %s", exc)
                 await channel.send_response(
-                    ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR",
+                    ws, req_id,
+                    ok=False,
+                    error="enterprise model catalog unavailable",
+                    code="INTERNAL_ERROR",
                 )
                 return
             await channel.send_response(ws, req_id, ok=True, payload=payload)
@@ -5901,17 +5907,28 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     def _register_config_proxy(
         method_name, req_method, local_handler=None, *,
         preserve_error_payload=False,
+        enterprise_local=False,
     ):
         # A4g：个人版配置读写统一经目标 AgentServer 执行（与 develop 一致，
         # 不因 client 缺失回落 Gateway 本地）。企业版才走 local_handler：
         # RuntimeRouted / 无 client / legacy 共享目录（runtime HTTP 无
-        # config.get REST；企业 models.list 读 Gateway Manager 库）。
+        # config.get REST）。models.list 例外（enterprise_local=True）：
+        # 企业版目录统一读 Gateway Manager 库，与部署 client 形态解耦，
+        # 否则 E2A 形态下发 AgentServer config.yaml 目录，含前端无法解析
+        # 的占位条目（见 D-20261208-1232-enterprise-models-catalog）。
         # legacy 共享目录的外部 CLI 依赖安装门控仍保留在 gateway。
 
         async def _handler(ws, req_id, params, session_id, user_id=None):
             resolved_client = _resolve(agent_client)
             # 仅企业版允许 Gateway 本地 config/models；个人版始终 E2A。
-            use_local_handler = _config_use_local_handler(resolved_client)
+            # enterprise_local 注册的方法（models.list）不看 gateway_owns_config：
+            # 企业目录必须与企业运行时模板体系（Manager 库）同源。
+            if enterprise_local and local_handler is not None:
+                from agent_gateway.enterprise import is_enterprise
+
+                use_local_handler = is_enterprise()
+            else:
+                use_local_handler = _config_use_local_handler(resolved_client)
             if local_handler is not None and use_local_handler:
                 await local_handler(ws, req_id, params, session_id)
                 return
@@ -5965,7 +5982,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     _register_config_proxy("config.save_all", _ConfigReq.CONFIG_SAVE_ALL)
     _register_config_proxy("config.validate_model", _ConfigReq.CONFIG_VALIDATE_MODEL, _config_validate_model)
     _register_config_proxy("models.refresh_status", _ConfigReq.MODELS_REFRESH_STATUS)
-    _register_config_proxy("models.list", _ConfigReq.MODELS_LIST, _models_list)
+    _register_config_proxy(
+        "models.list", _ConfigReq.MODELS_LIST, _models_list, enterprise_local=True,
+    )
     _register_config_proxy("models.get", _ConfigReq.MODELS_GET,
                            lambda ws, rid, p, sid: _model_resource_rpc(ws, rid, p, sid, "models.get"))
     _register_config_proxy("models.replace_all", _ConfigReq.MODELS_REPLACE_ALL, _models_replace_all)
