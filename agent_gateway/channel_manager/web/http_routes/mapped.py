@@ -799,16 +799,8 @@ _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True,
         bind_session_param=True,
     ),
-    WebHttpMappedRoute(
-        "GET", "/topic-starters/status", "topic_starters.status",
-        "sessions", "读话题推荐模型状态",
-        query_keys=("include_api_key",),
-    ),
-    WebHttpMappedRoute(
-        "POST", "/topic-starters/actions/select-model", "topic_starters.select_model",
-        "sessions", "保存或清空话题推荐模型配置",
-        accept_body=True,
-    ),
+    # 不挂 status / select_model：那是个人版「话题专用模型」设置（含 api_key 回显），
+    # 企业版模型走 Manager 模板 template_id；个人版仍走 WebSocket 同名 RPC。
     WebHttpMappedRoute(
         "POST", "/sessions/actions/archive", "session.archive",
         "sessions", "归档会话（body.session_ids）",

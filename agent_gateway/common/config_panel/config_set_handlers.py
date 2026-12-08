@@ -205,31 +205,31 @@ def get_nested_config_value(source: dict[str, Any], path: tuple[str, ...], defau
     return default if current is None else current
 
 
-async def _resolve_enterprise_slot_template_row(
-    ws: Any,
-    *,
-    slot: str,
-    table: str,
-) -> dict[str, Any] | None | bool:
-    """按当前机器人的 Agent 模板解析某个单值槽位的启用模板行。
-
-    Returns:
-        ``False``：非企业或未选机器人（调用方应保留 yaml 默认）。
-        ``None``：企业已选机器人但无可用模板（调用方应 fail-closed）。
-        ``dict``：启用中的模板行。
-    """
+def _selected_enterprise_bot_id(ws: Any) -> str | None:
+    """企业版且已选机器人时返回 bot_id；否则 ``None``（调用方保留 yaml 默认）。"""
     try:
         from agent_gateway.enterprise import is_enterprise
     except Exception:  # noqa: BLE001
-        return False
+        return None
     if not is_enterprise():
-        return False
-
+        return None
     routing = getattr(ws, "_web_routing", None) or {}
     bot_id = str(routing.get("bot_id") or "").strip()
-    if not bot_id:
-        return False
+    return bot_id or None
 
+
+async def _resolve_enterprise_slot_template_row(
+    bot_id: str,
+    *,
+    slot: str,
+    table: str,
+) -> dict[str, Any] | None:
+    """按机器人 Agent 模板解析某个单值槽位的启用模板行。
+
+    Returns:
+        ``None``：无可用模板（调用方应 fail-closed）。
+        ``dict``：启用中的模板行。
+    """
     from agent_gateway.enterprise.config.effective import db_queries
     from agent_gateway.enterprise.config.effective.schemas import (
         normalize_template_ref,
@@ -281,12 +281,13 @@ async def _overlay_enterprise_a2ui_panel(panel: dict[str, Any], ws: Any) -> None
     是否把 ``<a2ui-json>`` 渲成表单；权威源是 Manager → Gateway 的
     ``a2ui_template.a2ui_enabled``（经 agent 资源 → agent_template.template_ref.a2ui）。
     """
+    bot_id = _selected_enterprise_bot_id(ws)
+    if bot_id is None:
+        return
     try:
         row = await _resolve_enterprise_slot_template_row(
-            ws, slot="a2ui", table="a2ui_template",
+            bot_id, slot="a2ui", table="a2ui_template",
         )
-        if row is False:
-            return
         if row is None:
             panel["a2ui_enabled"] = "false"
             return
@@ -308,12 +309,13 @@ async def _overlay_enterprise_recommendation_panel(
     ``agent_template.template_ref.recommendation``）。有机器人但无启用模板时
     fail-closed 为 false，与 AgentServer ``apply_recommendation_config`` 对齐。
     """
+    bot_id = _selected_enterprise_bot_id(ws)
+    if bot_id is None:
+        return
     try:
         row = await _resolve_enterprise_slot_template_row(
-            ws, slot="recommendation", table="recommendation_template",
+            bot_id, slot="recommendation", table="recommendation_template",
         )
-        if row is False:
-            return
         if row is None:
             panel["topic_recommendation_enabled"] = "false"
             panel["prompt_suggestion_enabled"] = "false"

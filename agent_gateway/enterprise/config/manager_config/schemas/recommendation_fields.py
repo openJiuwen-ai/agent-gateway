@@ -29,7 +29,11 @@ def validate_recommendation_data(data: Any) -> dict[str, Any] | None:
 
 def normalize_recommendation_model(raw: Any) -> str:
     """仅 model_id 字符串，不含 api_key / model_config。"""
-    value = str(raw if raw is not None else "").strip()
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        raise ValueError("recommendation_template.model must be a string")
+    value = raw.strip()
     if len(value) > RECOMMENDATION_MODEL_MAX_LENGTH:
         raise ValueError(
             f"recommendation_template.model must be at most "

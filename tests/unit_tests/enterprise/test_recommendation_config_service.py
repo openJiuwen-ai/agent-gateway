@@ -48,7 +48,11 @@ def test_normalize_switches_partial_update_only_validates_provided() -> None:
 def test_normalize_recommendation_model() -> None:
     assert normalize_recommendation_model(None) == ""
     assert normalize_recommendation_model("  model-a ") == "model-a"
-    with pytest.raises(ValueError, match="model must be"):
+    with pytest.raises(ValueError, match="model must be a string"):
+        normalize_recommendation_model({"model_id": "gpt", "api_key": "sk-secret"})
+    with pytest.raises(ValueError, match="model must be a string"):
+        normalize_recommendation_model(1)
+    with pytest.raises(ValueError, match="model must be at most"):
         normalize_recommendation_model("x" * 129)
 
 

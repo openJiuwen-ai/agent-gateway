@@ -303,9 +303,6 @@ ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     ],
 )
 
-# A2UI 模板：经 agent_template.template_ref.a2ui 引用。
-# enabled 表示这份配方是否启用；a2ui_enabled 才对应 config.yaml 的 a2ui.enabled。
-# 两者分开，避免「关掉界面开关」把整行从槽位查询里滤掉。
 # 推荐模板：经 agent_template.template_ref.recommendation 引用。
 # enabled 表示这份配方是否启用；topic_enabled / prompt_enabled 对应运行时推荐开关。
 RECOMMENDATION_TEMPLATE_TABLE_DEF = TableDefinition(
@@ -340,6 +337,9 @@ RECOMMENDATION_TEMPLATE_TABLE_DEF = TableDefinition(
     ],
 )
 
+# A2UI 模板：经 agent_template.template_ref.a2ui 引用。
+# enabled 表示这份配方是否启用；a2ui_enabled 才对应 config.yaml 的 a2ui.enabled。
+# 两者分开，避免「关掉界面开关」把整行从槽位查询里滤掉。
 A2UI_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2ui_template",
     columns=[
