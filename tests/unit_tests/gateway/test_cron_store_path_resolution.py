@@ -23,7 +23,7 @@ def test_cron_uses_dedicated_directory(workspace):
     gateway_dir = workspace / "gateway"
     gateway_dir.mkdir(parents=True)
     (gateway_dir / "cron_jobs.json").write_text("{}", encoding="utf-8")
-    assert get_cron_jobs_path() == gateway_dir / "cron" / "cron_jobs.json"
+    assert get_cron_jobs_path() == workspace / "profile" / "gateway" / "cron" / "cron_jobs.json"
 
 
 _JOB = {
@@ -140,3 +140,20 @@ async def test_a_store_vanishing_under_us_warns_by_name(workspace):
 
     warnings = [r.getMessage() for r in records if r.levelname == "WARNING"]
     assert any("disappeared while holding 1 job(s)" in m for m in warnings), warnings
+
+@pytest.mark.asyncio
+async def test_profile_store_migrates_from_previous_gateway_store(workspace):
+    from agent_gateway.runtime.cron.factory import create_gateway_cron_store
+
+    stale = get_legacy_cron_jobs_path()
+    stale.parent.mkdir(parents=True)
+    stale.write_text('{"jobs":[]}', encoding="utf-8")
+    previous = _write_job(workspace / "gateway" / "cron" / "cron_jobs.json")
+    previous.with_name("cron_lifecycle_owners.json").write_text('{"owners":["owner"]}', encoding="utf-8")
+
+    store = await create_gateway_cron_store({})
+    assert [job.id for job in await store.list_jobs()] == [_JOB["id"]]
+    assert json.loads(store.path.with_name("cron_lifecycle_owners.json").read_bytes()) == {
+        "owners": ["owner"],
+    }
+    assert previous.exists()

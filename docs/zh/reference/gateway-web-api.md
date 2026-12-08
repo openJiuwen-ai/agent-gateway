@@ -202,7 +202,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | `ASR_API_BASE` / `ASR_API_KEY` / `ASR_MODEL_NAME`（env） | 未配置 | `task.asr.transcribe` 未配置/非法 → `ASR_NOT_CONFIGURED` / `ASR_BAD_CONFIG`（§10.2） |
 | `HEALTH_CHECK_INTERVAL` / `HEARTBEAT_INTERVAL`（env）→ config `health_check.every` | 60s | 探活周期；`target` / `active_hours` 见 §8.4 |
 | `HEARTBEAT_JOBS_*`（env）→ config `heartbeat.jobs.*` | 每 session ≤5、全局 ≤100、interval ≥60s | heartbeat.job 资源限制（§8.2） |
-| `gateway.cron.store_backend`（config） | `file`（`~/.jiuwenswarm/agent/home/cron_jobs.json`） | `etcd` 时 cron 任务改存 etcd（HA） |
+| `gateway.cron.store_backend`（config） | `file`（`~/.jiuwenswarm/profile/gateway/cron/cron_jobs.json`） | `etcd` 时 cron 任务改存 etcd（HA） |
 | `proactive_recommendation.enabled`（config） | — | 主动推荐；开关变化自动创建/删除内置 `proactive-tick-auto` cron 任务（§8.1.6 拒绝面板删除） |
 | `JIUWENSWARM_TASK_TEXT_LIMIT`（env） | 4096 字符 | `team.snapshot` 与 `team.task` 事件的 title/content 截断上限 |
 | `GIT_PUSH_TIMEOUT_SEC`（env） | 60s | `project.git.push` 的命令超时 |
@@ -1600,7 +1600,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 - **执行模型**：每次触发**预建独立执行会话**（`session.create` 带 `cron_id`、`create_token="cron:<run_id>"`），随后以 `chat.send`（强制流式）发送 job.description；单 agent 模式执行渠道固定 `__cron__`，team 模式走 team 流并把结果按 `targets` 渠道回传。中断类事件（ask_user_question 等）无人可答，立即失败收场。
 - **结果推送**：执行完成以带 `cron` 块的 `chat.final` 事件推送（按 `payload.user_id` 限定接收者，支持关 tab/换设备后重连收取；企业版恒按连接 user_id 过滤）；**web 渠道不再推占位"正在执行中"**（占位仅 IM 渠道，`cron/scheduler.py:3393-3399`）。
 - **崩溃恢复**：boot 后 60s 宽限期内已过期的 wake 跳过重排（宁丢结果不重复执行）。
-- **持久化**：`~/.jiuwenswarm/agent/home/cron_jobs.json`（文件锁）；HA 可选 etcd 后端。
+- **持久化**：个人版文件后端默认使用 `~/.jiuwenswarm/profile/gateway/cron/cron_jobs.json`（文件锁），也可配置 etcd；企业版使用数据库。
 
 ### 8.2 heartbeat.job.*（AgentServer Rail 运行时，Gateway 代理）
 
