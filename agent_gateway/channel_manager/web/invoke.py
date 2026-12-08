@@ -19,6 +19,7 @@ from agent_gateway.common.request_identity import (
     merge_routing_into_params,
     web_routing_identity,
 )
+from agent_gateway.common.request_method import is_asset_publish_method
 from agent_gateway.enterprise import is_enterprise
 
 logger = logging.getLogger(__name__)
@@ -212,7 +213,7 @@ async def dispatch_web_request(
     routing = web_routing_identity(
         user_message.metadata if isinstance(user_message.metadata, dict) else None
     )
-    if is_enterprise() and not routing.get("bot_id") and not method.startswith("assets.publish."):
+    if is_enterprise() and not routing.get("bot_id") and not is_asset_publish_method(method):
         logger.warning(
             "[WebChannel] missing bot_id in metadata.routing method=%s request_id=%s routing=%s",
             method,

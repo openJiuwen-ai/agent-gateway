@@ -79,6 +79,35 @@ class PushFramesWebSocket:
         pass
 
 
+@pytest.mark.asyncio
+async def test_connect_logs_wire_diagnostics_without_raw_contents(monkeypatch, caplog):
+    connection = PushFramesWebSocket()
+    await connection.frames.put(json.dumps({
+        "type": "event", "event": "connection.ack", "params": {"example": "test-ack-content"},
+    }))
+
+    async def connect(_uri, *, logger, **_kwargs):
+        logger.debug("= connection is OPEN")
+        logger.debug("= connection is %s", "CONNECTING")
+        logger.debug("> %s: %s", "Authorization", "test-header-content")
+        logger.debug("< %s", "test-frame-content")
+        return connection
+
+    monkeypatch.setattr("websockets.legacy.client.connect", connect)
+    client = WebSocketAgentServerClient()
+    with caplog.at_level(logging.DEBUG, logger="agent_gateway.southbound.data.websocket"):
+        try:
+            await client.connect("ws://localhost:12345")
+        finally:
+            await client.disconnect()
+
+    assert "= connection is OPEN" in caplog.messages
+    assert "= connection is CONNECTING" in caplog.messages
+    assert "test-header-content" not in caplog.text
+    assert "test-frame-content" not in caplog.text
+    assert "test-ack-content" not in caplog.text
+
+
 class AgentClientHarness(WebSocketAgentServerClient):
     def set_ws_for_test(self, ws) -> None:
         self._ws = ws

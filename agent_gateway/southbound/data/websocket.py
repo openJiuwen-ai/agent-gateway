@@ -27,6 +27,7 @@ from e2a.wire_codec import (
 from websockets.exceptions import ConnectionClosed, PayloadTooBig
 
 from agent_gateway.common.moa_config import redact_moa_credentials
+from agent_gateway.common.request_method import is_asset_publish_method
 from agent_gateway.common.ws_diagnostics import (
     describe_ws_exception,
     describe_ws_peer,
@@ -45,10 +46,33 @@ from agent_gateway.telemetry import (
 )
 
 logger = logging.getLogger(__name__)
-_wire_logger = logging.getLogger(f"{__name__}.wire")
-_wire_logger.setLevel(logging.INFO)
 _STREAM_TRAILING_MESSAGE_GRACE_SECONDS = 0.7
 _UNARY_REQUEST_TIMEOUT_SECONDS = AGENT_REQUEST_TIMEOUT_SECONDS
+_SAFE_WIRE_DEBUG_MESSAGES = frozenset({
+    "= connection is CONNECTING",
+    "= connection is OPEN",
+    "= connection is CLOSING",
+    "= connection is CLOSED",
+    "% sending keepalive ping",
+    "% received keepalive pong",
+    "- timed out waiting for keepalive pong",
+    "- timed out waiting for TCP close",
+})
+
+
+class _WireLogFilter(logging.Filter):
+    """Keep transport diagnostics without logging raw frames or handshake data."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.INFO:
+            return True
+        if record.msg == "= connection is %s":
+            return record.getMessage() in _SAFE_WIRE_DEBUG_MESSAGES
+        return not record.args and isinstance(record.msg, str) and record.msg in _SAFE_WIRE_DEBUG_MESSAGES
+
+
+_wire_logger = logging.getLogger(f"{__name__}.wire")
+_wire_logger.addFilter(_WireLogFilter())
 
 
 def _is_inactive_trace(trace: object | None) -> bool:
@@ -117,7 +141,7 @@ def _wire_request_id_key(request_id: Any) -> str:
 
 
 def _request_log(envelope: E2AEnvelope, data: dict) -> str:
-    if str(envelope.method or "").startswith("assets.publish."):
+    if is_asset_publish_method(envelope.method):
         return "asset publish request details suppressed"
     return _to_json(data)
 
@@ -374,10 +398,7 @@ class WebSocketConnection:
             # 读取 AgentServer 的 connection.ack 事件
             try:
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=5.0)
-                logger.debug("[WebSocketAgentServerClient] connect 首帧(raw): %s", raw)
                 data = json.loads(raw)
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug("[WebSocketAgentServerClient] connect 首帧(parsed): %s", _to_json(data))
                 if data.get("type") == "event" and data.get("event") == "connection.ack":
                     self._apply_connection_ack(data)
                 else:

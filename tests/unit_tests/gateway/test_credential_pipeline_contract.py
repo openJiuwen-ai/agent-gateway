@@ -44,6 +44,29 @@ async def test_credential_failure_keeps_dispatch_but_never_client_credentials():
     assert '_model_auth' not in manager.deliver_to_message_handler.await_args.args[0].params
 
 
+@pytest.mark.parametrize("use_credential_access", [False, True], ids=["legacy", "explicit"])
+async def test_asset_publish_skips_model_credentials(use_credential_access):
+    from agent_gateway.application import inbound
+
+    access = SimpleNamespace(request_model_auth=AsyncMock())
+    refresh = AsyncMock()
+    processor = inbound.MessagePreprocessor(refresh, inbound._normalize_gateway_message, lambda msg: None)
+    if use_credential_access:
+        processor = processor.with_credential_access(access)
+    manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
+    message = _message(method="assets.publish.commit")
+    publish_auth = {"oauth_provider": "keycloak", "access_token": "test-portal-token"}
+    message.params["auth"] = publish_auth
+
+    await processor.forward(message, manager)
+
+    sent = manager.deliver_to_message_handler.await_args.args[0]
+    assert sent.params["auth"] == publish_auth
+    assert "_model_auth" not in sent.params
+    refresh.assert_not_awaited()
+    access.request_model_auth.assert_not_awaited()
+
+
 async def test_client_credential_removal_is_audited(caplog):
     from agent_gateway.application import inbound
     from agent_gateway.auth.credential_access import ModelCredential
