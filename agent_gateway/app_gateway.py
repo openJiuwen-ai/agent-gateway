@@ -124,12 +124,6 @@ _XIAOYI_DEFAULT_PUSH_URL = "https://hag.cloud.huawei.com/open-ability-agent/v1/a
 
 
 
-async def _normalize_and_forward_message(msg, channel_manager) -> bool:
-    return await MessagePreprocessor(
-        _refresh_expired_login_credential, _normalize_gateway_message, _inject_session_work_mode,
-    ).forward(msg, channel_manager)
-
-
 def _running_under_supervisor() -> bool:
     """Whether our jiuwenswarm.app supervisor is alive right now and really is our parent.
 
