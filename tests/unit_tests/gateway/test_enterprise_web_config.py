@@ -55,6 +55,7 @@ async def test_enterprise_config_disables_setup_guide_and_keeps_web_flags(monkey
 @pytest.mark.asyncio
 async def test_enterprise_recommendation_overlay_follows_template(monkeypatch):
     """有 bot 时推荐开关跟 recommendation_template，不跟 yaml。"""
+    pytest.importorskip("e2a")
 
     monkeypatch.setattr(
         "agent_gateway.enterprise.is_enterprise",
@@ -111,6 +112,8 @@ async def test_enterprise_recommendation_overlay_follows_template(monkeypatch):
 async def test_enterprise_recommendation_overlay_fail_closed_without_template(
     monkeypatch,
 ):
+    pytest.importorskip("e2a")
+
     monkeypatch.setattr(
         "agent_gateway.enterprise.is_enterprise",
         lambda: True,
