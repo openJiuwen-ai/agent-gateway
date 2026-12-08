@@ -14,12 +14,21 @@ generated: true
 
 | 模块 |
 |---|
+| [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [cron](#module-cron) |
 | [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
+
+<a id="module-channel_manager"></a>
+
+## channel_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261208_2134_enterprise-models-catalog](channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 
