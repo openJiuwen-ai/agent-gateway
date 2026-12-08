@@ -6635,3 +6635,89 @@ async def test_warmup_discard_reports_failed_duration(caplog) -> None:
     message = events[0].getMessage()
     assert "path=warmup_discard" in message, message
     assert "seconds=4" in message, message
+
+
+@pytest.mark.asyncio
+async def test_orphan_detected_event_carries_detect_latency(caplog) -> None:
+    """孤儿产生时必须记录检出时延。
+
+    retired_started_at 用 loop.time()，不能跨进程比较，也不能直接报给运维，
+    因此检出时延需要单独计算。
+    """
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        name="sandbox-u1-jiuwenswarm",
+        retired_instance="sbx-orphan",
+        retired_started_at=asyncio.get_running_loop().time() - 120.0,
+        retired_delete_attempts=20,
+        retired_exhausted=False,
+        retired_last_error="platform rejected",
+        delete_retry_at=None,
+        orphan_detected_at=0.0,
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            client._mark_retired_exhausted(lifecycle)
+    finally:
+        await client.shutdown()
+
+    events = _events(caplog, "sandbox.orphan.detected")
+    assert events, "no orphan detected event"
+    message = events[0].getMessage()
+    assert "detect_latency_s=12" in message, message
+    assert "attempts=20" in message, message
+    assert lifecycle.orphan_detected_at > 0, "wall-clock stamp not recorded"
+
+
+@pytest.mark.asyncio
+async def test_orphan_inventory_reports_leak_age() -> None:
+    """孤儿清单必须带泄漏时长，且只统计真正放弃的沙箱。"""
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    now = time.time()
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-leak", retired_exhausted=True,
+        orphan_detected_at=now - 300.0, retired_delete_attempts=20,
+    )
+    client._sandbox_lifecycles["b"] = SimpleNamespace(
+        retired_instance="sbx-normal", retired_exhausted=False,
+        orphan_detected_at=0.0, retired_delete_attempts=3,
+    )
+    try:
+        orphans = client._orphan_sandboxes()
+    finally:
+        await client.shutdown()
+
+    assert len(orphans) == 1, orphans
+    assert orphans[0]["sandbox_id"] == "sbx-leak"
+    assert 299.0 <= orphans[0]["leak_age_s"] <= 301.0, orphans
+
+
+@pytest.mark.asyncio
+async def test_orphan_inventory_empty_without_orphans() -> None:
+    """无孤儿时清单为空。"""
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    try:
+        orphans = client._orphan_sandboxes()
+    finally:
+        await client.shutdown()
+
+    assert orphans == []
+
+
+@pytest.mark.asyncio
+async def test_clear_retired_instance_resets_orphan_stamp() -> None:
+    """清理退役信息时必须重置孤儿时间戳，否则泄漏时长会虚高。"""
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        retired_instance="sbx-old", retired_started_at=1.0,
+        retired_cleanup_rounds=5, retired_delete_attempts=20,
+        retired_exhausted=True, orphan_detected_at=time.time(),
+        retired_last_error="x", delete_retry_at=1.0,
+    )
+    try:
+        client._clear_retired_instance(lifecycle)
+    finally:
+        await client.shutdown()
+
+    assert lifecycle.orphan_detected_at == 0.0
+    assert lifecycle.retired_exhausted is False

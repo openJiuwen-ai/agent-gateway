@@ -228,6 +228,10 @@ class _SandboxLifecycle:
     retired_cleanup_rounds: int = 0
     retired_delete_attempts: int = 0
     retired_exhausted: bool = False
+    # Wall-clock time (time.time) at which this sandbox became an orphan.
+    # retired_started_at uses loop.time() and cannot be compared across
+    # processes or reported to operators, so the leak age needs its own stamp.
+    orphan_detected_at: float = 0.0
     retired_last_error: str = ""
     delete_retry_at: float | None = None
     retirement_task: asyncio.Task[None] | None = None
@@ -3256,6 +3260,26 @@ class ManagedRouter(SouthboundAgentClient):
                 counts["failed"] += 1
         return counts
 
+    def _orphan_sandboxes(self) -> list[dict[str, Any]]:
+        """Describe sandboxes Gateway gave up deleting but that may still exist.
+
+        An orphan is a retired sandbox whose delete retries were exhausted. It
+        may still hold platform resources, so the leak age must stay observable
+        for as long as it exists, not only at the moment it was detected.
+        """
+        now = time.time()
+        orphans: list[dict[str, Any]] = []
+        for lifecycle in self._sandbox_lifecycles.values():
+            if not lifecycle.retired_exhausted or not lifecycle.retired_instance:
+                continue
+            detected_at = float(lifecycle.orphan_detected_at or 0.0)
+            orphans.append({
+                "sandbox_id": lifecycle.retired_instance,
+                "attempts": lifecycle.retired_delete_attempts,
+                "leak_age_s": round(max(0.0, now - detected_at), 3) if detected_at > 0 else 0.0,
+            })
+        return orphans
+
     async def _sandbox_inventory_loop(self) -> None:
         """Report sandbox inventory when it changes, plus one baseline at start.
 
@@ -3264,9 +3288,11 @@ class ManagedRouter(SouthboundAgentClient):
         change happens long after startup.
         """
         previous: dict[str, int] | None = None
+        previous_orphans: int | None = None
         while not self._closed:
             try:
                 counts = await self._sandbox_inventory_counts()
+                orphans = self._orphan_sandboxes()
             except Exception:  # noqa: BLE001 - one bad pass must not kill the loop
                 logger.exception("[AgentOS] sandbox inventory pass failed")
                 await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
@@ -3282,6 +3308,19 @@ class ManagedRouter(SouthboundAgentClient):
                     total=counts["total"],
                 )
                 previous = counts
+            # Orphans are reported separately: they do not appear in the
+            # inventory counts (the runtime is already gone), yet they may
+            # still occupy platform resources.
+            if len(orphans) != previous_orphans:
+                log_agentos(
+                    logger,
+                    logging.WARNING if orphans else logging.INFO,
+                    "sandbox.orphan.inventory",
+                    count=len(orphans),
+                    sandbox_ids=",".join(sorted(o["sandbox_id"] for o in orphans)),
+                    max_leak_age_s=max((o["leak_age_s"] for o in orphans), default=0.0),
+                )
+                previous_orphans = len(orphans)
             await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
 
     async def _sandbox_probe_loop(self) -> None:
@@ -3656,6 +3695,7 @@ class ManagedRouter(SouthboundAgentClient):
         lifecycle.retired_cleanup_rounds = 0
         lifecycle.retired_delete_attempts = 0
         lifecycle.retired_exhausted = False
+        lifecycle.orphan_detected_at = 0.0
         lifecycle.retired_last_error = ""
         lifecycle.delete_retry_at = None
 
@@ -3678,6 +3718,7 @@ class ManagedRouter(SouthboundAgentClient):
         now = asyncio.get_running_loop().time()
         lifecycle.retired_exhausted = True
         lifecycle.delete_retry_at = None
+        lifecycle.orphan_detected_at = time.time()
         log_agentos(
             logger,
             logging.ERROR,
@@ -3686,6 +3727,17 @@ class ManagedRouter(SouthboundAgentClient):
             instance=lifecycle.retired_instance,
             attempts=lifecycle.retired_delete_attempts,
             age_s=f"{max(0.0, now - lifecycle.retired_started_at):.0f}",
+            error=lifecycle.retired_last_error or "sandbox still exists",
+        )
+        log_agentos(
+            logger,
+            logging.WARNING,
+            "sandbox.orphan.detected",
+            name=lifecycle.name,
+            sandbox_id=str(lifecycle.retired_instance or ""),
+            instance=str(lifecycle.retired_instance or ""),
+            attempts=lifecycle.retired_delete_attempts,
+            detect_latency_s=round(max(0.0, now - lifecycle.retired_started_at), 3),
             error=lifecycle.retired_last_error or "sandbox still exists",
         )
 
