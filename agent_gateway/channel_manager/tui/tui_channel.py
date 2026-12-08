@@ -19,12 +19,12 @@ import logging
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from e2a.message import EventType
 from agent_gateway.common.session_message import (
     SESSION_MESSAGE_ANONYMOUS_OWNER_METADATA_KEY,
     SESSION_MESSAGE_OWNER_SCOPE_METADATA_KEY,
 )
 from agent_gateway.channel_manager.base import RobotMessageRouter
+from agent_gateway.routing import outbound_policy
 from agent_gateway.routing.base_ws_channel import BaseWsChannel
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -107,11 +107,7 @@ class TuiChannel(BaseWsChannel):
         # _push_to_targets 的 routing_sid 注释），按 session_id 路由会被丢弃。
         # cron 推送（占位 + 结果）带 payload.cron 标记，普通对话 chat.final 不带，
         # 以此为识别条件广播给所有 tui 客户端，与 WebChannel.send 对称。
-        if (
-            getattr(msg, "event_type", None) == EventType.CHAT_FINAL
-            and isinstance(getattr(msg, "payload", None), dict)
-            and isinstance(msg.payload.get("cron"), dict)
-        ):
+        if outbound_policy.is_cron_broadcast(msg):
             frame = self._serialize_frame(msg, None)
             clients: set[Any] = set()
             for ws_list in self._clients_by_key.values():
@@ -127,8 +123,7 @@ class TuiChannel(BaseWsChannel):
             )
             return
 
-        payload = getattr(msg, "payload", None)
-        if isinstance(payload, dict) and payload.get("event_type") == "session.message.updated":
+        if outbound_policy.is_session_message_updated(msg):
             metadata = getattr(msg, "metadata", None)
             metadata = metadata if isinstance(metadata, dict) else {}
             owner_scope_id = str(metadata.get(SESSION_MESSAGE_OWNER_SCOPE_METADATA_KEY) or "").strip()

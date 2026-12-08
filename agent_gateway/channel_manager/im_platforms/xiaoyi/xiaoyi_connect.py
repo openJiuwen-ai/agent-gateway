@@ -8,7 +8,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import inspect
 import ipaddress
 import json
 import logging
@@ -30,6 +29,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_utils.formatter import (
     get_status_state_for_event,
     get_status_text_for_event,
@@ -391,7 +391,7 @@ class XiaoyiChannel(BaseChannel):
         # V2: team ws 流式合并缓冲（task_id → 累积 delta 文本 + 延迟 flush 任务）
         self._ws_flush_buffers: dict[str, str] = {}
         self._ws_flush_tasks: dict[str, asyncio.Task] = {}
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
         # Task timeout management
         self._session_active: set[str] = set()  # Active sessions (concurrent request detection)
         self._task_timeout_tasks: dict[str, asyncio.Task] = {}  # 1-hour task timeout tasks
@@ -459,7 +459,7 @@ class XiaoyiChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if self._running:
@@ -1690,15 +1690,11 @@ class XiaoyiChannel(BaseChannel):
         self._session_timeout_tasks[session_id] = asyncio.create_task(periodic_timeout_handler())
         # =================================================================
 
-        handled = False
-        if self._on_message_cb is not None:
-            result = self._on_message_cb(user_message)
-            if inspect.isawaitable(result):
-                result = await result
-            handled = bool(result)
-
-        if not handled:
-            await self.bus.route_user_message(user_message)
+        await dispatch_inbound_message(
+            user_message,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
         # Start session heartbeat to prevent xiaoyi client timeout
         if not self.config.enable_streaming and session_id:

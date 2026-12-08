@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 import time
@@ -17,6 +16,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.routing.keys import SlackDeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -62,7 +62,7 @@ class SlackChannel(BaseChannel):
         self._app: Any = None
         self._handler: Any = None
         self._client: Any = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
         self._seen_event_ids: set[str] = set()
         self._seen_event_order: deque[str] = deque()
 
@@ -75,7 +75,7 @@ class SlackChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if not SLACK_AVAILABLE:
@@ -222,7 +222,7 @@ class SlackChannel(BaseChannel):
         else:
             session_id = f"slack_{team_id or 'default'}_{channel_id}_{root_thread_ts}"
 
-        req = Message(
+        msg = Message(
             id=event_id or f"slack-{int(time.time() * 1000)}",
             type="req",
             channel_id=self.channel_id,
@@ -248,12 +248,11 @@ class SlackChannel(BaseChannel):
             },
         )
 
-        if self._on_message_cb is not None:
-            result = self._on_message_cb(req)
-            if asyncio.iscoroutine(result):
-                await result
-        else:
-            await self.bus.route_user_message(req)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     def _remember_event(self, event_id: str) -> bool:
         if event_id in self._seen_event_ids:
