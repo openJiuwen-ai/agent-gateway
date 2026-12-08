@@ -43,6 +43,10 @@ from agent_gateway.channel_manager.im_platforms.feishu.feishu_file_service impor
     is_image_file,
     is_video_file,
 )
+from agent_gateway.channel_manager.im_platforms.feishu.feishu_steer_ack import (
+    build_steer_ack_card,
+    is_steer_ack,
+)
 from agent_gateway.channel_manager.im_platforms.feishu.feishu_streaming_card import (
     CardKitError,
     FeishuCardKitClient,
@@ -2473,6 +2477,18 @@ class FeishuChannel(BaseChannel):
                 and payload.get("health_check")
             ):
                 content_str = str(payload.get("health_check"))
+
+            # steer（中途输入）的回执只有事件、没有正文：渠道若按空内容丢弃，
+            # 发送方无法确认消息是否送达。这里补一条明确回执。
+            if is_steer_ack(event_name, payload):
+                await self._send_feishu_message(
+                    receive_id,
+                    id_type,
+                    build_steer_ack_card(),
+                    msg.id,
+                )
+                logger.info("[Feishu] steer 回执已发送: id=%s", msg.id)
+                return
 
             if not content_str.strip():
                 logger.warning("飞书发送：消息内容为空，跳过发送")
