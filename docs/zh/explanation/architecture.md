@@ -60,6 +60,43 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 5. 启动 cron 调度器、心跳与健康检查、WebChannel 与 TUI 路由。
 6. 按 `channels` 中的条目惰性加载 IM 频道及其依赖。
 
+## 出站目标模型
+
+交互式通道（Web / TUI / ACP）的出站目标按三类解析，优先级固定为
+**请求级 > 连接级 > 会话级 > 显式广播策略**，任一级命中开放连接即短路：
+
+| 目标类型 | 权威来源 |
+| --- | --- |
+| 请求级 | Web 的 `metadata.ws_id`、TUI 的请求级关联条目、ACP 的请求上下文 |
+| 连接级 | `routing_target.delivery.ws_id` 等物理连接标识 |
+| 会话级 | 会话 id / routing key 对应的开放连接 |
+
+解析结论是只读的四种结果，仅用于诊断日志与测试断言，不改变 `channel.send` /
+`dispatch_to_session` 的返回契约：
+
+- `delivered`：唯一命中并已投递。
+- `no_target`：解析不到任何候选。
+- `ambiguous`：同一级解析出多个互不兼容候选，**一律不投递**，不任取其一。
+- `disconnected`：候选存在但已关闭；请求级目标命中但已关闭时**不降级**到会话级。
+
+不变式：
+
+- 请求级目标失效时只允许两种续投：A4P 改绑，或同一主体、同一会话的重连后继连接；
+  其他窗口、其他主体、超出宽限期的连接一律不继承。
+- 任何一级都不得跨用户、跨会话兜底。
+- 无 `session_id` 的广播只允许显式策略（cron 推送、cron 状态、健康检查 relay、主动通知），
+  不作为解析失败的兜底。
+
+## 场景基线
+
+`channel_manager/catalog.py` 是唯一通道事实清单（纯数据），仓库工具
+`scripts/northbound_support_matrix.py` 在其之上形成只读场景视图：由
+`JIUWENSWARM_RUNTIME_PROFILE` / `JIUWENSWARM_EDITION` 判定当前场景（AgentOS 优先，
+其次企业版，否则个人版），再给出每个通道族的支持状态与第一轮重构的归一进度。
+该工具不随包发布，不 import 通道实现，不触发装配或启停；目录登记不等于场景完整支持，
+受限组合（如 AgentOS 下的 IM、个人/企业下的代理通道、企业下的普通 A2A）保持明确状态。
+完整矩阵见[北向通道支持矩阵](../reference/northbound-support-matrix.md)。
+
 ## 关键设计决策
 
 - **单条下游连接 + request id 多路复用**：所有客户端共享一条到 AgentServer 的 WebSocket，避免每个客户端建立独立下游连接；响应与流式分片按 request id 解复用。
@@ -82,4 +119,5 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 
 - [返回文档首页](../../README.md)
 - [E2A 协议参考](../reference/e2a-protocol.md)
+- [北向通道支持矩阵](../reference/northbound-support-matrix.md)
 - [命令行与环境变量](../reference/cli-and-environment.md)
