@@ -347,3 +347,33 @@ async def test_list_runs_read_failure_propagates(fake_store: _FakeStore, monkeyp
     monkeypatch.setattr(fake_store, "list", _boom)
     with pytest.raises(RuntimeError):
         await run_store.list_runs(job_id="job-1")
+
+
+@pytest.mark.asyncio
+async def test_delete_runs_for_job_breaks_on_no_progress(fake_store: _FakeStore, monkeypatch: pytest.MonkeyPatch):
+    """删除恒失败（返回 False 不抛异常）且行数达到批次上限时必须退出，不能死循环。"""
+    monkeypatch.setattr(run_store, "_MAX_LIST_ROWS", 3)
+    for i in range(1, 4):
+        fake_store.rows.append(_run_row(i, job_id="job-a"))
+
+    async def _failing_delete(name: str, key: dict[str, Any]) -> bool:
+        return False
+
+    monkeypatch.setattr(fake_store, "delete", _failing_delete)
+    deleted = await run_store.delete_runs_for_job("job-a")
+    assert deleted == 0
+    assert len(fake_store.rows) == 3  # 未删掉任何行，但调用正常返回
+
+
+@pytest.mark.asyncio
+async def test_total_cache_key_no_collision_on_separator_values(fake_store: _FakeStore, monkeypatch: pytest.MonkeyPatch):
+    """过滤值含分隔符片段（&/=）时缓存键不得碰撞：两个不同任务的计数不串。"""
+    monkeypatch.setattr(run_store, "_TOTAL_CACHE_TTL_SECONDS", 3600.0)
+    # job-1&job_id=job-2 与 job-2 在旧拼接键下可拼出同键
+    fake_store.rows.append(_run_row(1, job_id="job-1&job_id=job-2"))
+    fake_store.rows.append(_run_row(2, job_id="job-1&job_id=job-2"))
+    fake_store.rows.append(_run_row(3, job_id="job-2"))
+    first = await run_store.list_runs(job_id="job-1&job_id=job-2")
+    second = await run_store.list_runs(job_id="job-2")
+    assert first["total"] == 2
+    assert second["total"] == 1

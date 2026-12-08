@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import datetime, timezone as dt_timezone
@@ -38,8 +39,9 @@ async def _count_runs_cached(filters: dict[str, Any]) -> int:
 
     持久化协议无 count 接口，计数只能读行数（受 ``_MAX_LIST_ROWS`` 上限）。
     多副本网关下其它副本的写入至多延迟一个 TTL 反映到计数，可接受。
+    缓存键用 JSON 序列化（分隔符拼接会被值内特殊字符拼出碰撞键）。
     """
-    key = "&".join(f"{k}={v}" for k, v in sorted(filters.items()))
+    key = json.dumps(filters, sort_keys=True, ensure_ascii=True, default=str)
     now = time.monotonic()
     hit = _total_cache.get(key)
     if hit is not None and now - hit[0] < _TOTAL_CACHE_TTL_SECONDS:
@@ -430,11 +432,22 @@ async def delete_runs_for_job(job_id: str) -> int:
             )
             if not rows:
                 break
+            batch_deleted = 0
             for row in rows:
                 run_id = str(row.get("run_id") or "").strip()
                 if run_id and await store.delete(_TABLE, {"run_id": run_id}):
                     deleted += 1
+                    batch_deleted += 1
             if len(rows) < _MAX_LIST_ROWS:
+                break
+            if batch_deleted == 0:
+                # 本批一条都没删掉（删除恒失败但不抛异常的存储故障）：
+                # 同一批行会反复读出，再循环就是死循环——放弃本轮清理。
+                logger.warning(
+                    "[CronRun] delete rows for job made no progress job=%s rows=%d",
+                    jid,
+                    len(rows),
+                )
                 break
     except Exception:  # noqa: BLE001
         logger.warning("[CronRun] delete rows for job failed job=%s", jid, exc_info=True)
