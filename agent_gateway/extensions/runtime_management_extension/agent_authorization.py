@@ -62,7 +62,7 @@ SESSION_CLEANUP_METHODS = frozenset({
 # 需要经过资源准入的方法全集。
 _ADMITTED_METHODS = CHAT_METHODS | READ_ONLY_METHODS | SESSION_CLEANUP_METHODS
 # 同一业务族的新方法默认按写操作准入，避免新增写入口绕过过期检查。
-_RESOURCE_METHOD_PREFIXES = ("session.", "chat.", "history.", "command.", "team.")
+_RESOURCE_METHOD_PREFIXES = ("session.", "chat.", "history.", "command.", "team.", "assets.publish.")
 
 AGENT_RESOURCE = "agent"
 _DENIED = ("Agent access denied", "FORBIDDEN")

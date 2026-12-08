@@ -156,11 +156,12 @@ def test_expired_resource_allows_read_only(enterprise_env):
     assert result == ("g", "b", "u")
 
 
-def test_expired_resource_rejects_chat(enterprise_env):
+@pytest.mark.parametrize("method", ["chat.send", "assets.publish.commit"])
+def test_expired_resource_rejects_writes(enterprise_env, method):
     _set_row(expires_at=datetime.now(timezone.utc) - timedelta(days=1))
     with pytest.raises(agent_authorization.FatalRouteError) as caught:
         asyncio.run(
-            agent_authorization.authorize_agent(_envelope("chat.send"))
+            agent_authorization.authorize_agent(_envelope(method))
         )
     assert caught.value.code == "FORBIDDEN"
 
