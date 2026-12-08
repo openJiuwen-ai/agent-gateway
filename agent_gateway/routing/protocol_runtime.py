@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Mapping
 from copy import copy
 import inspect
 import json
@@ -33,12 +32,6 @@ from agent_gateway.common.ws_diagnostics import (
     describe_ws_exception,
     describe_ws_peer,
     format_ws_diagnostics,
-)
-from agent_gateway.extensions.agentos.workspace_affinity import workspace_affinity_enabled
-from agent_gateway.extensions.agentos.workspace_handshake import verify_workspace_handshake
-from agent_gateway.extensions.auth.common import (
-    store_handshake_auth,
-    take_handshake_auth,
 )
 from agent_gateway.routing.agent_request_timeout import (
     AGENT_SERVER_TIMEOUT_CODE,
@@ -283,7 +276,7 @@ class ProtocolRuntime(BaseWebChannel):
 
     @staticmethod
     def _connection_user_id(ws: Any) -> str | None:
-        """返回连接建立时缓存的 user_id（来自握手 Header）。"""
+        """返回握手时确定的连接 user_id。"""
         uid = getattr(ws, "_gateway_user_id", None)
         if uid is None:
             return None
@@ -937,8 +930,8 @@ class ProtocolRuntime(BaseWebChannel):
             route.outbound_interceptor = route.outbound_interceptor or self._acp_bridge.outbound_intercept
             route.cleanup_handler = route.cleanup_handler or self._acp_bridge.cleanup
 
-    async def _process_request(self, *args: Any) -> Any:
-        """Reject hooked upgrades (TUI) before 101 when IAM fails."""
+    async def _process_request(self, *args: Any, connection: Any = None) -> Any:
+        """Reject failed IAM upgrades or bind the verified username to the TUI connection."""
         path, request_headers = extract_handshake_request(args)
         request_path = urlparse(path or "").path or (path or "")
         route, _matched = self._resolve_route(request_path)
@@ -947,40 +940,27 @@ class ProtocolRuntime(BaseWebChannel):
         ws_channel = getattr(route, "ws_channel", None) if route is not None else None
         channel_name = str(getattr(route, "channel_id", "") or "")
         if ws_channel is None:
-            if channel_name in {"web", "tui"} and workspace_affinity_enabled():
-                return BaseWebChannel.unauthorized_handshake_response(args)
             return None
-        auth_result = await ws_channel.authenticate_handshake(
-            path=path, headers=request_headers, channel=channel_name,
+        result = await ws_channel.authenticate_handshake(
+            path=path, headers=request_headers, channel=channel_name
         )
-        if auth_result is not None and not bool(getattr(auth_result, "success", True)):
-            logger.warning(
-                "GatewayServer 握手拒绝 path=%s channel=%s reason=unauthorized",
-                request_path,
-                channel_name,
-            )
-            return ws_channel.unauthorized_handshake_response(args)
-        if channel_name in {"web", "tui"}:
-            decision = await verify_workspace_handshake(
-                headers=request_headers, auth_result=auth_result, channel=channel_name,
-            )
-            if not decision.allowed:
-                logger.warning(
-                    "GatewayServer 握手拒绝 path=%s channel=%s reason=workspace_ticket detail=%s",
-                    request_path,
-                    channel_name,
-                    decision.reason,
-                )
-                return ws_channel.unauthorized_handshake_response(args)
-            if decision.username and auth_result is not None:
-                scoped_extensions = {
-                    **(getattr(auth_result, "extensions", None) or {}),
-                    "workspace_verified_username": decision.username,
-                }
-                scoped_result = copy(auth_result)
-                scoped_result.extensions = scoped_extensions
-                store_handshake_auth(path, request_headers, scoped_result)
-        return None
+        if result is None:
+            return None
+        if bool(getattr(result, "success", True)):
+            if connection is None and args and not isinstance(args[0], str):
+                connection = args[0]
+            if channel_name == "tui" and connection is not None:
+                extensions = getattr(result, "extensions", None)
+                username = extensions.get("username") if isinstance(extensions, dict) else None
+                if isinstance(username, str) and username.strip():
+                    connection._gateway_iam_username = username.strip()
+            return None
+        logger.warning(
+            "GatewayServer 握手拒绝 path=%s channel=%s reason=unauthorized",
+            request_path,
+            channel_name,
+        )
+        return ws_channel.unauthorized_handshake_response(args)
 
     def _resolve_route(self, request_path: str) -> tuple[RouteConfig | None, str]:
         """按精确路径匹配路由；支持常见变体（如尾部斜杠）以避免客户端握手失败。"""
@@ -1063,6 +1043,7 @@ class ProtocolRuntime(BaseWebChannel):
             host=self.config.host,
             port=self.config.port,
             process_request=self._process_request,
+            legacy_pass_connection=True,
         )
         self._listener = listener
         await listener.start()
@@ -1396,24 +1377,9 @@ class ProtocolRuntime(BaseWebChannel):
             await ws.close(code=1008, reason=f"unsupported path: {request_path}")
             return
 
-        cached_identity: str | None = None
-        if route.channel_id in {"web", "tui"}:
-            headers = (
-                getattr(getattr(ws, "request", None), "headers", None)
-                or getattr(ws, "request_headers", None)
-            )
-            cached_auth = take_handshake_auth(raw_path, headers)
-            extensions = getattr(cached_auth, "extensions", None)
-            if isinstance(extensions, Mapping):
-                cached_identity = str(
-                    extensions.get("workspace_verified_username") or ""
-                ).strip() or None
-            if not cached_identity and workspace_affinity_enabled():
-                await ws.close(code=1008, reason="workspace handshake required")
-                return
-
         self._clients.add(ws)
-        ws_user_id = cached_identity or self._extract_ws_user_id(ws)
+        iam_username = getattr(ws, "_gateway_iam_username", None)
+        ws_user_id = iam_username if isinstance(iam_username, str) else self._extract_ws_user_id(ws)
         setattr(ws, "_gateway_user_id", ws_user_id)
         setattr(ws, "_gateway_agent_type", "jiuwenswarm")
         uid_marker = "" if ws_user_id else " uid_empty=yes"
@@ -1423,7 +1389,7 @@ class ProtocolRuntime(BaseWebChannel):
         except Exception:
             handshake_sid = ""
         logger.info(
-            "[Gateway] WS handshake X-User-Id: user_id=%r%s channel=%s path=%s session_id=%s",
+            "[Gateway] WS handshake: user_id=%r%s channel=%s path=%s session_id=%s",
             ws_user_id,
             uid_marker,
             route.channel_id,
