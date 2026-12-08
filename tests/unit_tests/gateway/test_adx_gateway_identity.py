@@ -3,42 +3,22 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
-
-from agent_gateway.extensions.adx.config import load_router_config
-from agent_gateway.extensions.adx.router_client import AdxRouterClient
-
-
-def _client(monkeypatch):
-    monkeypatch.setenv("ADX_TEST_PLATFORM", "platform-key")
-    return AdxRouterClient(load_router_config({"gateway": {"adx": {
-        "ingress_url": "https://adx.example", "tenant": "appliance",
-        "token_env": "ADX_TEST_PLATFORM",
-    }}}))
 
 
 @pytest.mark.asyncio
 async def test_extension_registers_only_when_adx_backend_is_selected(monkeypatch):
     from agent_gateway.extensions.agentos.agentos_router import extension
 
-    settings = {"gateway": {"agent_client": {"type": "agentos_router"}}}
-    monkeypatch.setenv("ADX_TEST_PLATFORM", "platform-key")
-    settings["gateway"]["adx"] = {
-        "ingress_url": "https://adx.example", "tenant": "appliance", "token_env": "ADX_TEST_PLATFORM",
-    }
-    monkeypatch.setattr(extension, "get_config", lambda: settings)
+    # The selected case runs through the real loader in
+    # tests/unit_tests/extensions/test_adx_router.py::test_loader_registers_one_canonical_router_for_adx_backend.
     registered = []
     third_agents = []
     registry = SimpleNamespace(register_agent_server_client=registered.append,register_third_agent=third_agents.append)
-    extensions = await extension.register_extensions(registry)
-    assert len(extensions) == 1 and extensions == registered == third_agents
-    from pathlib import Path
-    extensions[0].set_extension_dir(Path(extension.__file__).parents[1])
-    assert extensions[0].metadata.id == "agentos_router"
-    assert isinstance(extensions[0].get_client(), AdxRouterClient)
-    await extensions[0].shutdown()
+    monkeypatch.setattr(extension, "get_config", lambda: {"gateway": {"agent_client": {"type": "websocket"}}})
+    assert await extension.register_extensions(registry) == []
+    assert registered == [] and third_agents == []
 
 
 
