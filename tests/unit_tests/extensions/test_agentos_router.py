@@ -6237,3 +6237,397 @@ async def test_startup_guard_normalizes_instance_id():
         frontend.delete_sandbox.assert_awaited_once_with("sandbox")
     finally:
         await router.shutdown()
+
+
+# --------------------------------------------------------------------------
+# 可靠性可观测：结构化日志埋点（重连/清理/删除重试/FAILED 时长/沙箱存量）
+# --------------------------------------------------------------------------
+
+def _events(caplog, name: str) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if name in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_sandbox_inventory_is_read_only_and_keeps_idle_clock() -> None:
+    """统计存量不得影响空闲回收判定。
+
+    空闲回收看 READY + task_count==0 + last_active_at，统计只读快照，
+    因此不得 touch 空闲时钟，否则沙箱会被永久判定为不空闲。
+    """
+    manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
+
+    async def creator(info: AgentInfo) -> AgentInfo:
+        info.sandbox_id = "sbx-idle"
+        info.status = AgentStatus.READY
+        return info
+
+    runtime = await manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+    live = manager._runtimes[runtime.key]
+    live.last_active_at = 1000.0
+    before_count = live.task_count
+    before_active = live.last_active_at
+    try:
+        await client._sandbox_inventory_counts()
+        await client._sandbox_inventory_counts()
+    finally:
+        await client.shutdown()
+
+    assert live.task_count == before_count
+    assert live.last_active_at == before_active
+
+
+@pytest.mark.asyncio
+async def test_delayed_cleanup_emits_trigger_event(caplog) -> None:
+    """延迟清理只有在真正删除沙箱后才计数。
+
+    排定时就计数会把「页面刷新取消的清理」也算进去，使 delayed 与
+    network_failure 的口径不可比。
+    """
+    agent_manager = AgentManager()
+    client = _router_client(
+        FakeAdxControlClient(), FakeRegistryClient(), agent_manager,
+        disconnect_cleanup_timeout_seconds=0.01,
+    )
+    await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=_ready_creator)
+    await asyncio.sleep(0.05)
+    try:
+        with caplog.at_level(logging.INFO):
+            await client._delayed_cleanup("u1")
+    finally:
+        await client.shutdown()
+
+    events = _events(caplog, "sandbox.cleanup.triggered")
+    assert events, "delayed cleanup did not emit a trigger event on actual delete"
+    assert "cleanup_level=delayed" in events[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_delayed_cleanup_not_counted_when_user_reconnects(caplog) -> None:
+    """用户重连后取消的清理不得计入触发次数。"""
+    agent_manager = AgentManager()
+    client = _router_client(
+        FakeAdxControlClient(), FakeRegistryClient(), agent_manager,
+        disconnect_cleanup_timeout_seconds=0.01,
+    )
+    await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=_ready_creator)
+    # 用户在延迟窗口内重连：清理任务应放弃，不删除、不计数。
+    agent_manager.increment_user_connections("u1")
+    try:
+        with caplog.at_level(logging.INFO):
+            await client._delayed_cleanup("u1")
+    finally:
+        await client.shutdown()
+
+    assert not _events(caplog, "sandbox.cleanup.triggered"), (
+        "cleanup cancelled by reconnect must not be counted"
+    )
+
+
+@pytest.mark.asyncio
+async def test_network_failure_cleanup_emits_trigger_event(caplog) -> None:
+    """网络失败清理触发时必须留下可统计的事件。"""
+    manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
+
+    async def creator(info: AgentInfo) -> AgentInfo:
+        info.sandbox_id = "sbx-net"
+        info.status = AgentStatus.READY
+        return info
+
+    runtime = await manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+    try:
+        with caplog.at_level(logging.INFO):
+            await client._cleanup_agent_on_network_failure(runtime, reason="test")
+    finally:
+        await client.shutdown()
+
+    events = _events(caplog, "sandbox.cleanup.triggered")
+    assert events, "network failure cleanup did not emit a trigger event"
+    assert "cleanup_level=network_failure" in events[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_retired_sandbox_delete_logs_sparsely_and_keeps_count(caplog) -> None:
+    """中间重试降为 DEBUG（不刷屏），但计数仍逐次递增。
+
+    重试循环无上限，若每轮都打 INFO，卡住的旧沙箱会持续刷屏。
+    """
+    from agent_gateway.southbound.orchestration import managed_router as mr
+
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        retired_instance="sbx-old",
+        retired_delete_attempts=0,
+        retired_last_error="",
+    )
+    try:
+        with caplog.at_level(logging.DEBUG):
+            for _ in range(mr._RETIRED_SANDBOX_LOG_EVERY + 1):
+                await client._delete_retired_sandbox(lifecycle)
+    finally:
+        await client.shutdown()
+
+    assert lifecycle.retired_delete_attempts == mr._RETIRED_SANDBOX_LOG_EVERY + 1
+    info_events = [
+        r for r in caplog.records
+        if "sandbox.delete.retry" in r.getMessage() and r.levelno == logging.INFO
+    ]
+    debug_events = [
+        r for r in caplog.records
+        if "sandbox.delete.retry" in r.getMessage() and r.levelno == logging.DEBUG
+    ]
+    # attempt 1 与每第 10 次为 INFO，其余降 DEBUG。
+    assert len(info_events) == 2, [r.getMessage() for r in info_events]
+    assert len(debug_events) == mr._RETIRED_SANDBOX_LOG_EVERY - 1
+
+
+@pytest.mark.asyncio
+async def test_retired_sandbox_delete_done_event_carries_total_attempts(caplog) -> None:
+    """删除成功的终态事件必须带累计次数，弥补稀疏化丢失的中间计数。"""
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        retired_instance="sbx-old",
+        retired_delete_attempts=4,
+        retired_last_error="",
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            await client._delete_retired_sandbox(lifecycle)
+    finally:
+        await client.shutdown()
+
+    done = _events(caplog, "sandbox.delete.done")
+    assert done, "no terminal done event on successful delete"
+    assert "attempts=5" in done[0].getMessage(), done[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_sandbox_inventory_loop_reports_baseline_then_only_changes(caplog) -> None:
+    """周期报告必须先出基线，之后仅在存量变化时输出。
+
+    直接驱动 ``_sandbox_inventory_loop``（而非只测 ``_counts``），否则
+    "变化才输出" 的判定被改坏时测试仍会全绿。
+    """
+    manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
+    # 缩短周期，避免测试等待 5 分钟。
+    from agent_gateway.southbound.orchestration import managed_router as managed_router_module
+    try:
+        with caplog.at_level(logging.INFO):
+            with patch.object(
+                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+            ):
+                task = asyncio.create_task(client._sandbox_inventory_loop())
+                await asyncio.sleep(0.12)
+                # 存量未变：只应有启动基线这一行。
+                stable = len(_events(caplog, "sandbox.inventory"))
+
+                async def creator(info: AgentInfo) -> AgentInfo:
+                    info.sandbox_id = "sbx-new"
+                    info.status = AgentStatus.READY
+                    return info
+
+                await manager.get_or_create_agent("u2", "jiuwenswarm", creator=creator)
+                await asyncio.sleep(0.12)
+                after_change = len(_events(caplog, "sandbox.inventory"))
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await client.shutdown()
+
+    # 稳定期只允许一行基线：无条件输出会随周期累加，这里必然失败。
+    assert stable == 1, f"expected exactly one baseline line while stable, got {stable}"
+    assert after_change == 2, f"expected one extra line on change, got {after_change}"
+
+
+@pytest.mark.asyncio
+async def test_sandbox_inventory_counts_cover_creating_and_failed() -> None:
+    """分桶必须覆盖 creating / failed，且各状态之和不超过 total。"""
+    manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
+
+    async def ready_creator(info: AgentInfo) -> AgentInfo:
+        info.sandbox_id = "sbx-ready"
+        info.status = AgentStatus.READY
+        return info
+
+    await manager.get_or_create_agent("u1", "jiuwenswarm", creator=ready_creator)
+
+    # creating：creator 一直挂起，runtime 停在 CREATING。
+    creating_gate = asyncio.Event()
+
+    async def creating_creator(info: AgentInfo) -> AgentInfo:
+        await creating_gate.wait()
+        return info
+
+    create_task = asyncio.create_task(
+        manager.get_or_create_agent("u2", "jiuwenswarm", creator=creating_creator)
+    )
+    await asyncio.sleep(0.02)
+
+    # failed：creator 抛错，runtime 落到 FAILED（异常由 manager 内部消化）。
+    async def failing_creator(info: AgentInfo) -> AgentInfo:
+        raise RuntimeError("boom")
+
+    with pytest.raises(Exception):
+        await manager.get_or_create_agent("u3", "jiuwenswarm", creator=failing_creator)
+
+    try:
+        counts = await client._sandbox_inventory_counts()
+    finally:
+        creating_gate.set()
+        await asyncio.gather(create_task, return_exceptions=True)
+        await client.shutdown()
+
+    assert counts["ready"] == 1, counts
+    assert counts["creating"] == 1, counts
+    assert counts["failed"] == 1, counts
+    assert counts["total"] == 3, counts
+
+
+@pytest.mark.asyncio
+async def test_idle_reclaim_emits_trigger_event(caplog) -> None:
+    """真正的空闲回收（第二级清理）必须发出触发事件。
+
+    早期版本只在 FAILED 超龄回收后发事件，导致最常见的空闲回收路径完全
+    不产生事件，「三级清理各自的触发次数」中第二级恒为 0。
+    """
+    agent_manager = AgentManager()
+    client = _router_client(
+        FakeAdxControlClient(), FakeRegistryClient(), agent_manager,
+        sandbox_idle_timeout_seconds=0.01,
+    )
+    await client.send_request(_envelope(agent_type="opencode"))
+    await asyncio.sleep(0.05)
+    try:
+        with caplog.at_level(logging.INFO):
+            reaped = await client._reap_idle_once()
+    finally:
+        await client.shutdown()
+
+    assert reaped == 1
+    events = _events(caplog, "sandbox.cleanup.triggered")
+    assert events, "idle reclaim did not emit a trigger event"
+    message = events[0].getMessage()
+    assert "cleanup_level=idle_reaper" in message
+    assert "reaped_idle=1" in message, message
+    assert "reaped_failed=0" in message, message
+
+
+@pytest.mark.asyncio
+async def test_idle_reaper_event_not_emitted_without_any_reclaim(caplog) -> None:
+    """本轮无任何回收时不得发出事件。"""
+    agent_manager = AgentManager()
+    client = _router_client(
+        FakeAdxControlClient(), FakeRegistryClient(), agent_manager,
+        sandbox_idle_timeout_seconds=60.0,
+    )
+    await client.send_request(_envelope(agent_type="opencode"))
+    try:
+        with caplog.at_level(logging.INFO):
+            reaped = await client._reap_idle_once()
+    finally:
+        await client.shutdown()
+
+    assert reaped == 0
+    assert not _events(caplog, "sandbox.cleanup.triggered"), (
+        "no reclaim happened, no trigger event expected"
+    )
+
+
+@pytest.mark.asyncio
+async def test_network_failure_not_counted_when_sandbox_retained(caplog) -> None:
+    """retain_after_disconnect 保留的沙箱不得计入清理次数。
+
+    network_failure 与 delayed 现在都按「实际删除」计数，否则三级清理数字
+    不可比。
+    """
+    agent_manager = AgentManager()
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    async def creator(info: AgentInfo) -> AgentInfo:
+        info.sandbox_id = "sbx-retain"
+        info.status = AgentStatus.READY
+        return info
+
+    runtime = await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+    # 平台侧保留沙箱：清理路径提前返回，不删除。router 内部包装了 backend，
+    # 因此必须打桩在 _managed_control 上，打在 backend 上不生效。
+    client._managed_control.retain_after_disconnect = AsyncMock(return_value=True)
+    try:
+        with caplog.at_level(logging.INFO):
+            await client._cleanup_agent_on_network_failure(runtime, reason="test")
+    finally:
+        await client.shutdown()
+
+    assert not _events(caplog, "sandbox.cleanup.triggered"), (
+        "retained sandbox must not be counted as a cleanup"
+    )
+
+
+@pytest.mark.asyncio
+async def test_network_failure_not_counted_when_delete_rejected(caplog) -> None:
+    """delete_agent 返回 False（未真正删除）时不得计入清理次数。
+
+    这条覆盖「走到删除逻辑但未删成」的路径：retain 分支会提前 return，
+    永远到不了发事件的位置，因此必须单独验证。
+    """
+    agent_manager = AgentManager()
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    async def creator(info: AgentInfo) -> AgentInfo:
+        info.sandbox_id = "sbx-busy"
+        info.status = AgentStatus.READY
+        return info
+
+    runtime = await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+    # 平台不保留，但 delete_agent 判定不可删（仍在用 / 非 READY）→ False。
+    client._managed_control.retain_after_disconnect = AsyncMock(return_value=False)
+    client.delete_agent = AsyncMock(return_value=False)
+    try:
+        with caplog.at_level(logging.INFO):
+            await client._cleanup_agent_on_network_failure(runtime, reason="test")
+    finally:
+        await client.shutdown()
+
+    assert not _events(caplog, "sandbox.cleanup.triggered"), (
+        "a delete that did not happen must not be counted"
+    )
+
+
+@pytest.mark.asyncio
+async def test_warmup_discard_reports_failed_duration(caplog) -> None:
+    """预热丢弃 FAILED runtime 时必须记录存续时长。
+
+    这是 FAILED 的第二条出口（另一条是空闲回收的 pop_failed_if_expired）。
+    缺少此处埋点会让「FAILED 存续时长」对预热丢弃的沙箱完全不可观测。
+    """
+    agent_manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), agent_manager)
+
+    # 直接构造一个 FAILED runtime，并让它"失败了一会儿"。
+    async def failing_creator(info: AgentInfo) -> AgentInfo:
+        raise RuntimeError("create failed")
+
+    with pytest.raises(AgentCreateFailed):
+        await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=failing_creator)
+    failed = await agent_manager.get_agent("u1", "jiuwenswarm")
+    assert failed is not None and failed.is_failed(), "FAILED runtime was not created"
+    agent_manager._runtimes[failed.key].info.updated_at = time.time() - 42.0
+
+    try:
+        with caplog.at_level(logging.INFO):
+            # 预热重新 create 时遇到已有 FAILED runtime → 抛错 → 走 discard_failed 分支。
+            client._create_agent = AsyncMock(side_effect=RuntimeError("warmup create failed"))
+            await client._warmup_user_agent_impl("u1")
+    finally:
+        await client.shutdown()
+
+    events = _events(caplog, "agent.state.failed_duration")
+    assert events, "warmup discard did not report the FAILED duration"
+    message = events[0].getMessage()
+    assert "path=warmup_discard" in message, message
+    assert "seconds=4" in message, message
