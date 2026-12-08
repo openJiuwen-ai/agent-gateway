@@ -6541,7 +6541,8 @@ async def test_network_failure_not_counted_when_sandbox_retained(caplog) -> None
     """retain_after_disconnect 保留的沙箱不得计入清理次数。
 
     network_failure 与 delayed 现在都按「实际删除」计数，否则三级清理数字
-    不可比。
+    不可比。保留路径仍须留痕：它是「抖动发生但沙箱被保留」的那一半信号，
+    缺少它消费方会把 network_failure 误读为网络故障总数。
     """
     agent_manager = AgentManager()
     backend = FakeAdxControlClient()
@@ -6565,6 +6566,9 @@ async def test_network_failure_not_counted_when_sandbox_retained(caplog) -> None
     assert not _events(caplog, "sandbox.cleanup.triggered"), (
         "retained sandbox must not be counted as a cleanup"
     )
+    retained = _events(caplog, "sandbox.cleanup.retained")
+    assert retained, "retained path must stay visible in structured logs"
+    assert "sandbox_id=sbx-retain" in retained[0].getMessage()
 
 
 @pytest.mark.asyncio

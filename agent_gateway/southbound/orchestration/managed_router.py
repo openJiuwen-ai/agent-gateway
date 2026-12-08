@@ -4564,6 +4564,19 @@ class ManagedRouter(SouthboundAgentClient):
         if await self._managed_control.retain_after_disconnect(
             info.sandbox_id, info.metadata.get("runtime_spec") or {}, builtin=info.agent_type == BUILTIN_AGENT_TYPE,
         ):
+            # Not counted as a cleanup, but must stay visible: this is the half of
+            # the network-jitter signal where the platform kept the sandbox, and
+            # without it consumers would read network_failure as "all failures".
+            log_agentos(
+                logger,
+                logging.INFO,
+                "sandbox.cleanup.retained",
+                user_id=info.user_id,
+                sandbox_id=str(info.sandbox_id or ""),
+                agent_type=info.agent_type,
+                instance=str(info.sandbox_id or ""),
+                reason=reason,
+            )
             if await self._agent_manager.is_current(runtime):
                 await self._close_ws_client(info.sandbox_id)
             return

@@ -373,16 +373,12 @@ async def test_startup_cleanup_emits_unified_trigger_event(caplog) -> None:
     # depend on the per-record delete/unregister machinery, otherwise a
     # regression in the event itself could be masked by an unrelated failure.
     registry = _CleanupRegistry([])
-    client = _router_client(backend, registry, AgentManager())  # type: ignore[arg-type]
-    try:
-        with caplog.at_level(logging.INFO):
-            processed = await cleanup_stale_sandboxes(
-                control=backend,  # type: ignore[arg-type]
-                registry=registry,  # type: ignore[arg-type]
-                agent_manager=AgentManager(),
-            )
-    finally:
-        await client.shutdown()
+    with caplog.at_level(logging.INFO):
+        processed = await cleanup_stale_sandboxes(
+            control=ManagedSandboxControl(backend),
+            registry=registry,  # type: ignore[arg-type]
+            agent_manager=AgentManager(),
+        )
 
     assert processed == 0
     triggered = [
@@ -406,16 +402,12 @@ async def test_startup_cleanup_reports_trigger_when_registry_unreachable(caplog)
     backend = FakeAdxControlClient()
     registry = _CleanupRegistry([])
     registry.list_error = RuntimeError("registry unreachable")
-    client = _router_client(backend, registry, AgentManager())  # type: ignore[arg-type]
-    try:
-        with caplog.at_level(logging.INFO):
-            processed = await cleanup_stale_sandboxes(
-                control=backend,  # type: ignore[arg-type]
-                registry=registry,  # type: ignore[arg-type]
-                agent_manager=AgentManager(),
-            )
-    finally:
-        await client.shutdown()
+    with caplog.at_level(logging.INFO):
+        processed = await cleanup_stale_sandboxes(
+            control=ManagedSandboxControl(backend),
+            registry=registry,  # type: ignore[arg-type]
+            agent_manager=AgentManager(),
+        )
 
     assert processed == 0
     triggered = [
