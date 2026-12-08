@@ -23,11 +23,13 @@ class WebSocketListener:
         host: str,
         port: int,
         process_request: Callable[..., Awaitable[Any]],
+        legacy_pass_connection: bool = False,
     ) -> None:
         self._handler = handler
         self._host = host
         self._port = port
         self._process_request = process_request
+        self._legacy_pass_connection = legacy_pass_connection
         self._ready = asyncio.Event()
         self._start_done = asyncio.Event()
         self._closed = asyncio.Event()
@@ -112,10 +114,20 @@ class WebSocketListener:
 
     async def _run(self) -> None:
         try:
+            serve_options: dict[str, Any] = {}
             try:
-                from websockets.legacy.server import serve
+                from websockets.legacy.server import WebSocketServerProtocol, serve
             except Exception:
                 from websockets import serve
+            else:
+                if self._legacy_pass_connection:
+                    process_request = self._process_request
+
+                    class _HandshakeProtocol(WebSocketServerProtocol):
+                        async def process_request(self, path: str, request_headers: Any) -> Any:
+                            return await process_request(path, request_headers, connection=self)
+
+                    serve_options["create_protocol"] = _HandshakeProtocol
 
             server = await serve(
                 self._handler,
@@ -125,6 +137,7 @@ class WebSocketListener:
                 ping_interval=20,
                 ping_timeout=600,
                 max_size=8 * 2**20,
+                **serve_options,
             )
             self._server = server
             self._bound_addresses = tuple(
