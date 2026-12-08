@@ -170,7 +170,7 @@ def register(ref: str, api_base: str, token: str) -> None:
             api_base=api_base,
             token=token,
             updated_at=now,
-            expires_at=token_expiry(token),
+            expires_at=_token_expiry(token),
             last_used_at=now,
         )
         stale = [key for key, value in _registry.items() if now - value.updated_at > REGISTRATION_TTL_S]
@@ -192,7 +192,7 @@ def update_token(ref: str, token: str) -> bool:
             current,
             token=token,
             updated_at=now,
-            expires_at=token_expiry(token),
+            expires_at=_token_expiry(token),
             refresh_requested_at=0.0,
         )
     return True
@@ -277,8 +277,8 @@ def build_refresh_request(ref: str) -> dict[str, Any]:
     }
 
 
-def token_expiry(token: str) -> float | None:
-    """读JWT的 ``exp``，只用来决定什么时候续期，**不验签**——验签是APIG认证器做的"""
+def _token_expiry(token: str) -> float | None:
+    """读取 JWT 的 ``exp`` 供过期判断使用，不验证签名。"""
     parts = token.split(".")
     if len(parts) != 3:
         return None
@@ -289,6 +289,10 @@ def token_expiry(token: str) -> float | None:
         return float(exp) if isinstance(exp, (int, float)) else None
     except (ValueError, TypeError, OverflowError, RecursionError):
         return None
+
+
+# 供发布鉴权复用，保留 JiuwenSwarm 兼容模块使用的原名称。
+token_expiry = _token_expiry
 
 
 def _lookup(ref: str) -> _Registration | None:
