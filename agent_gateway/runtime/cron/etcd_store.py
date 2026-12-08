@@ -12,6 +12,7 @@ from agent_gateway.common.etcd.client import (
     EtcdCasError,
     EtcdError,
     EtcdJsonClient,
+    EtcdWatchReconciled,
     etcd_ssl_context,
     prefix_range_end,
 )
@@ -79,17 +80,22 @@ class EtcdCronJobStore:
     async def get_revision(self) -> int:
         return int(self._revision or 0)
 
-    async def list_jobs(self, *, strict: bool = False) -> list[CronJob]:
-        try:
-            result = await self._client.range(
-                self._prefix_bytes(),
-                range_end=prefix_range_end(self._prefix_bytes()),
-            )
-        except EtcdError as exc:
-            if strict:
-                raise
-            logger.warning("[Cron] etcd list_jobs failed: %s", exc)
-            return []
+    async def _read_jobs_raw(self, *, strict: bool) -> list[Any]:
+        """Range the prefix and return the raw job dicts.
+
+        Shared by :meth:`list_jobs` and :meth:`list_jobs_read_failure_safe` so
+        the read / parse / work_mode-migration rules live in one place; only the
+        error policy differs between the two callers.
+
+        ``strict`` controls per-entry tolerance: when True a corrupt value or a
+        non-object entry raises, otherwise such entries are skipped. An
+        unreachable etcd always raises here -- callers decide whether to
+        swallow it.
+        """
+        result = await self._client.range(
+            self._prefix_bytes(),
+            range_end=prefix_range_end(self._prefix_bytes()),
+        )
         self._revision = result.revision or self._revision
         jobs_raw: list[Any] = []
         for kv in result.kvs:
@@ -118,8 +124,31 @@ class EtcdCronJobStore:
                     )
                 except EtcdError as exc:
                     logger.warning("[Cron] etcd work_mode migrate put failed job=%s: %s", job_id, exc)
+        return jobs_raw
+
+    async def list_jobs(self, *, strict: bool = False) -> list[CronJob]:
+        try:
+            jobs_raw = await self._read_jobs_raw(strict=strict)
+        except EtcdError as exc:
+            if strict:
+                raise
+            logger.warning("[Cron] etcd list_jobs failed: %s", exc)
+            return []
         if strict:
             return [CronJob.from_dict(item) for item in jobs_raw]
+        return parse_cron_jobs(jobs_raw)
+
+    async def list_jobs_read_failure_safe(self) -> list[CronJob]:
+        """Read all jobs, raising when etcd itself is unreachable.
+
+        ``list_jobs(strict=True)`` would also raise on a single corrupt entry,
+        which would stop the scheduler from picking up every other job. This
+        variant only turns an *unreachable etcd* into an error, so callers can
+        tell "read failed" from "store is genuinely empty" while keeping the
+        per-entry tolerance of :func:`parse_cron_jobs`.
+        """
+        # A failed read must not look like "all jobs deleted".
+        jobs_raw = await self._read_jobs_raw(strict=False)
         return parse_cron_jobs(jobs_raw)
 
     async def get_job(self, job_id: str) -> CronJob | None:
@@ -267,14 +296,34 @@ class EtcdCronJobStore:
 
     async def watch(self, callback: Callable[[], Awaitable[None]]) -> None:
         delay = _CONNECT_INITIAL_DELAY
+
+        async def _reload_unless_unreachable() -> None:
+            """Probe etcd first; skip the reload when the read itself failed.
+
+            A watch-driven reload must not turn an unreachable etcd into an
+            empty job table: the scheduler would treat that as "every job was
+            deleted" and cancel all in-flight runs. Probing here keeps the
+            scheduler's memory state intact when etcd cannot be read.
+            """
+            try:
+                await self.list_jobs_read_failure_safe()
+            except EtcdError as exc:
+                logger.warning("[Cron] etcd watch reload skipped, read failed: %s", exc)
+                return
+            await callback()
+
         while True:
             try:
                 if not self._client.endpoints:
                     raise self._unavailable("watch")
-                await callback()
+                await _reload_unless_unreachable()
                 delay = _CONNECT_INITIAL_DELAY
                 async for _events in self._client.watch_prefix(self._prefix_bytes()):
-                    await callback()
+                    await _reload_unless_unreachable()
+            except EtcdWatchReconciled:
+                # Periodic full re-read, not a failure: loop back immediately
+                # without backoff or an error log.
+                delay = _CONNECT_INITIAL_DELAY
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[Cron] etcd watch/connect retry in %.1fs: %s", delay, exc)
                 await asyncio.sleep(delay)

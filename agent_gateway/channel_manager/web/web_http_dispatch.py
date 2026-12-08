@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -14,11 +15,13 @@ from e2a.message import Message
 from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
 from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
 from agent_gateway.enterprise import is_enterprise
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.channel_manager.web.trusted_header_authenticator import (
     TrustedHeaderAuthenticator,
     routing_identity_from_headers,
 )
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
+from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
 from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
 from agent_gateway.channel_manager.web.outbound import (
     HttpJsonOutbound,
@@ -27,6 +30,102 @@ from agent_gateway.channel_manager.web.outbound import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def decide_user_plane_http(
+    *,
+    path: str = "",
+    headers: Any = None,
+    query: Any = None,
+    body: dict[str, Any] | None = None,
+) -> Any:
+    """企业版用户面的门禁：未启用时返回 ``None``，启用时返回 ``UserPlaneVerdict``。
+
+    依赖（身份中心、Manager 库）不可用时返回 503 的结论，调用方按状态码返回；
+    这既不是拒绝也不是放行。
+    """
+    if not user_plane_enabled():
+        return None
+    from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
+        RequestFacts,
+        UserPlaneUnavailable,
+        UserPlaneVerdict,
+        get_user_plane_gate,
+    )
+
+    try:
+        return await get_user_plane_gate().decide(
+            RequestFacts(path=path, headers=headers, query=query, body=body)
+        )
+    except UserPlaneUnavailable as exc:
+        logger.warning("[WebHTTP] user plane dependencies unavailable reason=%s", exc)
+        return UserPlaneVerdict.unavailable()
+
+
+async def guard_user_plane_request(request: Any) -> Any:
+    """不经过 ``dispatch_http_request`` 的 HTTP 入口使用的门禁入口（文件接口、轨迹接口）。
+
+    未启用用户面认证时返回 ``None``，否则返回 ``UserPlaneVerdict``。放行时把身份挂到
+    ``request.state.user_plane_identity``：这类入口原本直接采信请求头里声明的用户，
+    启用后改用认证出的用户。
+
+    JSON 正文里的身份字段与 ``dispatch_http_request`` 一样参与对账。只读取声明大小不超过
+    ``_BODY_LIMIT_BYTES`` 的 JSON 正文：文件上传的正文由处理函数按大小上限分块读取，这里
+    不能先把它完整读进内存。超过上限的请求不读取正文，其中声明的身份字段不参与对账；
+    这类入口只使用认证出的用户，不采用正文里的身份字段。
+    """
+    verdict = await decide_user_plane_http(
+        path=request.url.path,
+        headers=request.headers,
+        query=request.query_params,
+        body=await _small_json_body(request),
+    )
+    if verdict is not None and verdict.allowed and verdict.identity is not None:
+        request.state.user_plane_identity = verdict.identity
+    return verdict
+
+
+# 门禁阶段读取正文的大小上限；更大的正文留给处理函数按它自己的上限分块读取。
+_BODY_LIMIT_BYTES = 64 * 1024
+
+
+async def _small_json_body(request: Any) -> dict[str, Any] | None:
+    """读取较小的 JSON 对象正文；不是 JSON、没有声明大小或超出上限时返回 ``None``。"""
+    content_type = str(request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return None
+    declared = str(request.headers.get("content-length") or "").strip()
+    if not declared.isdigit() or int(declared) > _BODY_LIMIT_BYTES:
+        return None
+    try:
+        body = json.loads(await request.body())
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return body if isinstance(body, dict) else None
+
+
+async def _reject_http(
+    channel: Any,
+    verdict: Any,
+    *,
+    req_id: str,
+    session_id: str,
+    headers: dict[str, str],
+    use_sse: bool,
+) -> tuple[Any, str, str]:
+    """把拒绝结论作为合成的 ``res`` 帧交给出站对象，调用方按错误码映射出状态码。"""
+    outbound: HttpJsonOutbound | HttpSseOutbound
+    if use_sse:
+        outbound = HttpSseOutbound(headers=headers, session_id=session_id)
+    else:
+        outbound = HttpJsonOutbound(headers=headers, session_id=session_id)
+    channel.register_request_outbound(outbound)
+    outbound.accept_frame(verdict.frame(req_id))
+    if use_sse:
+        close = getattr(outbound, "close", None)
+        if callable(close):
+            await close()
+    return outbound, req_id, session_id
 
 
 def _header_map(headers: Any) -> dict[str, str]:
@@ -53,10 +152,12 @@ def _cookie_value(headers: dict[str, str], name: str) -> str:
     raw = _get_header(headers, "cookie")
     if not raw:
         return ""
+    from agent_gateway.common.request_identity import strip_optional_quotes
+
     for chunk in raw.split(";"):
         key, _, value = chunk.strip().partition("=")
         if key == name and value:
-            return value.strip().strip('"')
+            return strip_optional_quotes(value.strip())
     return ""
 
 
@@ -134,6 +235,9 @@ async def dispatch_http_request(
     use_sse: bool = False,
     bind_session_param: bool = True,
     client_host: str | None = None,
+    path: str = "",
+    query: Any = None,
+    user_plane_identity: IdentityContract | None = None,
 ) -> tuple[Any, str, str]:
     """HTTP adapter: bind request Outbound, then run shared ``invoke.dispatch_web_request``.
 
@@ -144,9 +248,18 @@ async def dispatch_http_request(
     ``use_sse=True`` selects ``HttpSseOutbound`` (SSE / history collectors);
     otherwise ``HttpJsonOutbound`` (unary ``wait_response``). ``is_stream`` only
     sets Message.is_stream for downstream handlers.
+
+    ``path`` and ``query`` (multi-value) are the request's own; the enterprise
+    user-plane gate needs them to reconcile declared identity. A caller that has
+    already run the gate passes its result as ``user_plane_identity``.
     """
     hdrs = _header_map(headers)
     params = dict(params or {})
+    from agent_gateway.common.request_identity import resolve_auth_session
+
+    # 登录会话只用于凭据检索（见 application/inbound.py）。取值口径与 WS 握手一致，
+    # 采信与否在门禁给出主体身份之后决定，见下方 ``if not user_id`` 分支。
+    auth_session = resolve_auth_session(hdrs)
     req_id = (request_id or _get_header(hdrs, "X-Request-Id") or uuid.uuid4().hex).strip()
     session_id, params = bind_http_session(
         method,
@@ -154,17 +267,33 @@ async def dispatch_http_request(
         header_session_id=_get_header(hdrs, "X-Session-Id"),
         bind_param=bind_session_param,
     )
-    # 身份取值收在 TrustedHeaderAuthenticator 里。这个入口每个业务请求都会经过，
-    # 放行决策只记 DEBUG；is_enterprise 取本模块的名字，既有用例会替换它。
-    identity = (
-        await UnifiedGate(
-            TrustedHeaderAuthenticator(is_enterprise=is_enterprise), allow_level=logging.DEBUG
-        ).decide(
-            GateRequest(
-                entry=GateEntry.HTTP_REQUEST, channel="web", headers=hdrs, remote=client_host
+    identity = user_plane_identity
+    if identity is None and user_plane_gates_method(method):
+        # 企业版用户面：先过平台会话认证、声明身份对账和实例准入。
+        verdict = await decide_user_plane_http(path=path, headers=headers, query=query, body=params)
+        if verdict is not None:
+            if not verdict.allowed:
+                return await _reject_http(
+                    channel,
+                    verdict,
+                    req_id=req_id,
+                    session_id=session_id,
+                    headers=hdrs,
+                    use_sse=use_sse,
+                )
+            identity = verdict.identity
+    if identity is None:
+        # 身份取值收在 TrustedHeaderAuthenticator 里。这个入口每个业务请求都会经过，
+        # 放行决策只记 DEBUG；is_enterprise 取本模块的名字，既有用例会替换它。
+        identity = (
+            await UnifiedGate(
+                TrustedHeaderAuthenticator(is_enterprise=is_enterprise), allow_level=logging.DEBUG
+            ).decide(
+                GateRequest(
+                    entry=GateEntry.HTTP_REQUEST, channel="web", headers=hdrs, remote=client_host
+                )
             )
-        )
-    ).identity
+        ).identity
     trust_tenant_headers = bool(identity.extensions["trusted"])
     user_id = identity.user_id
     channel_id_hdr = _get_header(hdrs, "X-Channel-Id") or "web"
@@ -213,8 +342,15 @@ async def dispatch_http_request(
         _routing = dict(_routing)
         _routing["user_id"] = verified_user_id
 
+    # 客户端携带的登录会话只在门禁给出主体身份时才采信：主体为空（含信任开关关闭、
+    # 头缺失）时按缺失处理。否则任何能访问该端点的客户端只要提供一个已知/泄露的
+    # 会话 id，就能让 Gateway 用该会话所属用户的模型凭据发起请求。
+    if not user_id:
+        auth_session = ""
+
     setattr(outbound, _WEB_CONNECTION_USER_ID_ATTR, user_id)
     setattr(outbound, "_jiuwen_app_id", app_id)
+    setattr(outbound, "_jiuwen_auth_session", auth_session)
 
     # 仅新建会话且解析到 user_id 时打 http_resolve_identity UA。
     if method == "session.create" and user_id:
@@ -242,6 +378,9 @@ async def dispatch_http_request(
             ("bot_id", _get_header(hdrs, "X-Bot-Id")),
             ("gateway_id", _get_header(hdrs, "X-Gateway-Id")),
         ):
+            # 用户面的身份没有 gateway_id：它没有经过核对，不从请求头补进来。
+            if hk == "gateway_id" and identity.auth_method == AuthMethod.PLATFORM_SESSION:
+                continue
             if hv:
                 query[hk] = [hv]
 
@@ -251,23 +390,29 @@ async def dispatch_http_request(
     agent_id = str(params.get("agent_id") or "default")
 
     from agent_gateway.common.request_identity import (
-        apply_agent_identity_metadata,
-        apply_routing_metadata,
+        USER_GROUPS_METADATA_KEY,
+        build_message_metadata,
     )
 
     setattr(outbound, "_web_routing", _routing)
     _agent_identity = dict(identity.extensions["agent_identity"])
-    _meta = apply_agent_identity_metadata(
-        apply_routing_metadata(
-            {
-                "query": query,
-                "method": method,
-                "ws_id": getattr(outbound, "_jiuwen_ws_id", ""),
-                "transport": "web-http",
-            },
-            _routing,
-        ),
-        _agent_identity,
+    # 四个交互式入口共用同一身份投影出口；这里只提供入口专属键。
+    # 企业版用户面：把认证得出的组织列表随请求带给 Agent 准入，用于核对组织归属。
+    _groups = identity.extensions.get("groups")
+    _extra: dict[str, Any] = {
+        "query": query,
+        "method": method,
+        "ws_id": getattr(outbound, "_jiuwen_ws_id", ""),
+        "transport": "web-http",
+    }
+    if isinstance(_groups, dict) and _groups:
+        _extra[USER_GROUPS_METADATA_KEY] = dict(_groups)
+    _meta = build_message_metadata(
+        user_id=user_id,
+        routing=_routing,
+        agent_identity=_agent_identity,
+        auth_session=auth_session,
+        extra=_extra,
     )
 
     from agent_gateway.channel_manager.web.web_connect import WebChannel

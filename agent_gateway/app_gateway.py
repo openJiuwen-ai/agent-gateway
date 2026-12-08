@@ -24,7 +24,7 @@ import sys
 import time
 import uuid as uuid_module
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 # Include entry-module import/configuration work in later startup phase logs.
 # PyInstaller boot time is intentionally outside this boundary.
@@ -115,7 +115,6 @@ from agent_gateway.application.connection import (  # noqa: F401
     _stop_web_runtime,
     _wait_for_web_channel_listening,
 )
-from agent_gateway.application.services import _reject_removed_agent_client_type  # noqa: F401
 
 # IM 平台官方 API 域名（仅作为 config.yaml 缺字段时的加载兜底，不在 Config 类里硬编码）
 _FEISHU_DEFAULT_API_BASE = "https://open.feishu.cn"
@@ -123,12 +122,6 @@ _DINGTALK_DEFAULT_API_BASE = "https://api.dingtalk.com"    # 新版 v1.0 接口�
 _DINGTALK_DEFAULT_OAPI_BASE = "https://oapi.dingtalk.com"  # 旧版 media 接口域名
 _XIAOYI_DEFAULT_PUSH_URL = "https://hag.cloud.huawei.com/open-ability-agent/v1/agent-webhook"
 
-
-
-async def _normalize_and_forward_message(msg, channel_manager) -> bool:
-    return await MessagePreprocessor(
-        _refresh_expired_login_credential, _normalize_gateway_message, _inject_session_work_mode,
-    ).forward(msg, channel_manager)
 
 
 def _running_under_supervisor() -> bool:
@@ -242,6 +235,8 @@ async def _run(
         shutdown_event: asyncio.Event,
         web_ws_deflate: bool = False,
         required_client_type: str | tuple[str, ...] | None = None,
+        *,
+        restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
 ) -> None:
     """Retain the public entrypoint while delegating to the single host."""
     from agent_gateway.application.single import run_single
@@ -250,6 +245,7 @@ async def _run(
         agent_server_url=agent_server_url, web_host=web_host, web_port=web_port,
         web_path=web_path, shutdown_event=shutdown_event, web_ws_deflate=web_ws_deflate,
         required_client_type=required_client_type,
+        restart_agentserver=restart_agentserver,
         config_saved_factory=_build_config_saved_callback,
         restart_gateway=_exec_gateway_restart,
         process_start_t0=_PROCESS_START_T0,

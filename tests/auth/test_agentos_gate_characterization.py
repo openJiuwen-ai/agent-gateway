@@ -14,7 +14,7 @@ import pytest
 
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 from tests.auth import unification_cases as cases
-from tests.unit_tests.extensions.test_agentos_router import FakeYuanRongClient, _router_client
+from tests.unit_tests.extensions.test_agentos_router import FakeAdxControlClient, _router_client
 
 REMOTE = "client.example:1000"
 
@@ -44,7 +44,7 @@ class _FakeIam:
 
 
 async def _authenticate(case: cases.AgentOsCase, iam, *, path=None, headers=None):
-    client = _router_client(FakeYuanRongClient(), auth_client=iam)
+    client = _router_client(FakeAdxControlClient(), auth_client=iam)
     try:
         return await client.authenticate_http(
             path=case.path if path is None else path,

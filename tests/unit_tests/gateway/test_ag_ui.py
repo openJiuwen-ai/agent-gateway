@@ -130,7 +130,7 @@ def make_app(tmp_path, host=None, timeout=600):
     store = ThreadStore(tmp_path / "mapping.sqlite3")
     app = FastAPI()
     attach_ag_ui_routes(app, Channel(), backend=host, store=store, config=AGUIConfig(
-        enabled=True, allowed_origins=("https://app.example",), execution_timeout=timeout,
+        execution_timeout=timeout,
     ))
     return app, host, store
 
@@ -233,36 +233,72 @@ async def test_invalid_first_inputs_do_not_create_session(tmp_path, messages):
     assert not host.creates
 
 
-async def test_auth_cors_preflight_and_disabled_route(tmp_path, monkeypatch):
-    monkeypatch.setenv("AG_UI_ENABLED", "1")
-    monkeypatch.setenv("AG_UI_ALLOWED_ORIGINS", "https://app.example, https://other.example")
+async def test_default_route_accepts_cross_origin_with_auth(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_GATEWAY_ENABLE_ORIGIN_CHECK", raising=False)
+    monkeypatch.delenv("JIUWENSWARM_ENABLE_ORIGIN_CHECK", raising=False)
     app = FastAPI()
     host = Host()
     attach_ag_ui_routes(app, Channel(), backend=host, store=ThreadStore(tmp_path / "mapping.sqlite3"))
     async with client(app) as http:
         origin = {"Origin": "https://app.example:444"}
-        denied = await http.post(RUN_PATH, json=body(), headers=origin)
-        assert denied.status_code == 403
-        assert denied.json()["code"] == "ORIGIN_NOT_ALLOWED"
-        assert (await http.post(RUN_PATH, json=body(), headers={"Authorization": ""})).status_code == 401
+        unauthorized = await http.post(RUN_PATH, json=body(), headers={**origin, "Authorization": ""})
+        assert unauthorized.status_code == 401
+        assert unauthorized.headers["access-control-allow-origin"] == "*"
         preflight = {"Access-Control-Request-Method": "POST",
                      "Access-Control-Request-Headers": "authorization,content-type"}
-        for allowed_origin in ("https://app.example", "https://other.example"):
-            allowed = await http.options(RUN_PATH, headers={**preflight, "Origin": allowed_origin})
+        for source in (origin["Origin"], "null"):
+            allowed = await http.options(RUN_PATH, headers={**preflight, "Origin": source})
             assert allowed.status_code == 204
-            assert allowed.headers["access-control-allow-origin"] == allowed_origin
-        denied = await http.options(RUN_PATH, headers={**preflight, **origin})
-        assert denied.status_code == 403
-        assert denied.json()["code"] == "ORIGIN_NOT_ALLOWED"
+            assert allowed.headers["access-control-allow-origin"] == "*"
+            assert allowed.headers["access-control-allow-methods"] == "POST"
+            assert "Authorization" in allowed.headers["access-control-allow-headers"]
         bad = await http.options(RUN_PATH, headers={"Origin": "https://app.example",
             "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "x-user-id"})
         assert bad.status_code == 403
-    assert not host.creates
-    monkeypatch.delenv("AG_UI_ENABLED")
-    disabled = FastAPI()
-    attach_ag_ui_routes(disabled, Channel())
-    async with client(disabled) as http:
-        assert (await http.post(RUN_PATH, json=body())).status_code == 404
+        assert not host.creates
+        response = await http.post(RUN_PATH, json=body(), headers=origin)
+        assert response.headers["access-control-allow-origin"] == "*"
+        assert "access-control-allow-credentials" not in response.headers
+        assert decode(response)[-1]["type"] == "RUN_FINISHED"
+
+
+@pytest.mark.parametrize(
+    ("origin", "allowed_hosts", "allowed"),
+    [
+        ("https://app.example:444", "APP.EXAMPLE", True),
+        ("https://other.example", "app.example", False),
+        ("null", "app.example,none", False),
+        (None, "app.example", False),
+        (None, "app.example,none", True),
+    ],
+)
+async def test_shared_origin_check_applies_to_preflight_and_run(
+    tmp_path, monkeypatch, origin, allowed_hosts, allowed,
+):
+    monkeypatch.setenv("AGENT_GATEWAY_ENABLE_ORIGIN_CHECK", "1")
+    monkeypatch.setenv("AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS", allowed_hosts)
+    app, host, _ = make_app(tmp_path)
+    headers = {"Origin": origin} if origin is not None else {}
+    async with client(app) as http:
+        preflight = await http.options(RUN_PATH, headers={
+            **headers, "Access-Control-Request-Method": "POST",
+        })
+        assert not host.creates
+        response = await http.post(RUN_PATH, json=body(), headers=headers)
+
+    if allowed:
+        assert preflight.status_code == 204
+        assert decode(response)[-1]["type"] == "RUN_FINISHED"
+        for result in (preflight, response):
+            assert result.headers.get("access-control-allow-origin") == origin
+            assert result.headers["vary"] == "Origin"
+    else:
+        for result in (preflight, response):
+            assert result.status_code == 403
+            assert result.json()["code"] == "ORIGIN_NOT_ALLOWED"
+            assert "access-control-allow-origin" not in result.headers
+        assert not host.creates
+        assert not host.inputs
 
 
 @pytest.mark.parametrize("behavior", ["truncated", "interaction", "approval", "hang"])
@@ -475,7 +511,7 @@ async def test_no_auth_configuration_allows_tokenless_runs(tmp_path):
         return None
     app = FastAPI()
     attach_ag_ui_routes(app, SimpleNamespace(authenticate_handshake=authenticate), backend=host,
-                       store=ThreadStore(tmp_path / "no-auth.sqlite3"), config=AGUIConfig(enabled=True))
+                       store=ThreadStore(tmp_path / "no-auth.sqlite3"))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as http:
         first = decode(await http.post(RUN_PATH, json=body(forwardedProps={"user_id": "mallory"})))
         assert first[-1]["type"] == "RUN_FINISHED"
@@ -653,3 +689,22 @@ async def test_output_without_acceptance_fact_fails_closed(tmp_path, payload):
     assert events[-1]["code"] == "HOST_PROTOCOL_ERROR"
     assert not any(event["type"] == "RUN_FINISHED" for event in events)
     assert host.cancelled[0][2] == host.inputs[0][2]
+
+
+async def test_keepalive_before_acceptance_is_ignored(tmp_path):
+    app, host, _ = make_app(tmp_path)
+
+    async def stream(principal, sid, request_id, params):
+        host.inputs.append((principal, sid, request_id, params))
+        yield {"event_type": "keepalive"}
+        yield {"event_type": "execution.status", "request_id": request_id, "state": "accepted"}
+        yield {"event_type": "chat.final", "content": "hello world"}
+        yield {"event_type": "execution.status", "request_id": request_id,
+               "state": "completed", "pending_client_tools": []}
+
+    host.stream = stream
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert not host.cancelled

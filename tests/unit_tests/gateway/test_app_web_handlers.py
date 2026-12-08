@@ -902,6 +902,26 @@ async def test_vendors_fetch_models_falls_back_when_all_alibaba_models_are_names
 
 
 @pytest.mark.asyncio
+async def test_personal_recovery_keeps_web_ack_and_exposes_status() -> None:
+    snapshot = {"agentserver_connected": False, "runtime_ready": False,
+                "runtime_state": None, "instance_state": None, "recovery_state": "restarting"}
+    client = SimpleNamespace(server_ready=False, agent_ready=False, lifecycle_status=lambda: snapshot)
+    channel = FakeWebChannel()
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    channel.send = send
+    _bind(channel, agent_client=client)
+    ws = SimpleNamespace(_jiuwen_initial_sid="sess-web")
+    await channel.connect_handler(ws)
+    assert len(sent) == 1 and sent[0].event_type.value == "connection.ack"
+    await channel.methods["connection.status"](ws, "status", {}, "sess-web")
+    assert channel.responses[-1]["payload"] == {**snapshot, "agent_ready": False, "protocol_version": "1.0"}
+
+
+@pytest.mark.asyncio
 async def test_web_disconnect_unregisters_physical_subscriptions() -> None:
     message_handler = FakeMessageHandler()
     channel = _bind(message_handler=message_handler)

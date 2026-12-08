@@ -257,7 +257,7 @@ async def test_push_loop_connect_failures_exceeded_path_invokes_emit_push_termin
     client._on_server_push = handler
 
     # Stub _ensure_http to return a client whose .stream raises ConnectError
-    # every call. We bypass _request_headers' _link_mtls dependency by stubbing
+    # every call. We bypass _request_headers by stubbing
     # it too, since the failing path returns before the request is built.
     def _boom_transport(request: httpx.Request) -> httpx.Response:
         raise httpx.ConnectError("boom", request=request)

@@ -267,14 +267,17 @@ class MessagePreprocessor:
             normalized.params[MODEL_AUTH_PARAM_KEY] = auth.to_params()
         return normalized
 
-    async def forward(self, msg: Any, channel_manager: Any) -> bool:
+    async def _deliver(self, msg: Any, channel_manager: Any) -> None:
+        """分类之后的固定管道：credentials → normalize → work_mode → deliver。"""
         normalized = await self._prepare(msg)
         method = request_method_name(getattr(msg, "req_method", None))
         if method == "session.create":
             self.inject_work_mode(normalized)
         await channel_manager.deliver_to_message_handler(normalized)
+
+    async def forward(self, msg: Any, channel_manager: Any) -> None:
+        await self._deliver(msg, channel_manager)
         logger.info("[App] Gateway inbound -> MessageHandler: id=%s channel_id=%s", msg.id, msg.channel_id)
-        return False
 
     def for_channel(
         self,
@@ -284,6 +287,12 @@ class MessagePreprocessor:
         source_label: str,
         local_methods: AbstractSet[str] | None = None,
     ) -> Callable[[Any], Awaitable[bool]]:
+        """Web 入站：在本入口完成方法分类，再进入统一的分类后管道。
+
+        TUI/ACP 的分类由 ``routing.protocol_runtime._forward_route_decision``
+        完成，二者共用同一 ``route_req_method`` 实现。
+        """
+
         async def handle(msg: Any) -> bool:
             req_method = getattr(msg, "req_method", None)
             if req_method is None:
@@ -296,10 +305,7 @@ class MessagePreprocessor:
             )
             if route in (ROUTE_LOCAL, ROUTE_DENIED):
                 return False
-            normalized = await self._prepare(msg)
-            if method == "session.create":
-                self.inject_work_mode(normalized)
-            await channel_manager.deliver_to_message_handler(normalized)
+            await self._deliver(msg, channel_manager)
             logger.debug("[App] %s 入站 -> MessageHandler: id=%s channel_id=%s", source_label, msg.id, msg.channel_id)
             return route == ROUTE_FORWARD_UNKNOWN or method in no_local_methods
 

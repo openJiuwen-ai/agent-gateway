@@ -1,6 +1,5 @@
 """Discord channel implementation based on discord.py."""
 
-import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
@@ -14,6 +13,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -48,7 +48,7 @@ class DiscordChannel(BaseChannel):
         super().__init__(config, router)
         self.config: DiscordChannelConfig = config
         self._client: Any = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
 
     @property
     def channel_id(self) -> str:
@@ -59,7 +59,7 @@ class DiscordChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if not DISCORD_AVAILABLE:
@@ -199,7 +199,7 @@ class DiscordChannel(BaseChannel):
         del add_emoji_exception
 
         session_id = f"discord_{channel_id}_{author_id}"
-        req = Message(
+        msg = Message(
             id=str(getattr(message, "id", f"discord-{int(time.time() * 1000)}")),
             type="req",
             channel_id=self.channel_id,
@@ -220,12 +220,11 @@ class DiscordChannel(BaseChannel):
             },
         )
 
-        if self._on_message_cb is not None:
-            result = self._on_message_cb(req)
-            if asyncio.iscoroutine(result):
-                await result
-        else:
-            await self.bus.route_user_message(req)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     def _extract_target_channel_id(self, msg: Message) -> int | None:
         meta = msg.metadata or {}

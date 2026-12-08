@@ -4399,6 +4399,74 @@
         ]
       }
     },
+    "/api/v1/sessions/{session_id}/prompt-suggestions": {
+      "get": {
+        "description": "读当前会话输入框推荐词",
+        "operationId": "webhttp_prompt_suggestion_get_GET__sessions__session_id__prompt_suggestions_api_v1_sessions__session_id__prompt_suggestions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读当前会话输入框推荐词",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/prompt-suggestions/events": {
+      "post": {
+        "description": "上报推荐词展示/采纳/忽略",
+        "operationId": "webhttp_prompt_suggestion_event_POST__sessions__session_id__prompt_suggestions_events_api_v1_sessions__session_id__prompt_suggestions_events_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "上报推荐词展示/采纳/忽略",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/api/v1/sessions/{session_id}/team/history": {
       "get": {
         "description": "读取团队面板历史",
@@ -4436,6 +4504,74 @@
         "summary": "读取团队快照",
         "tags": [
           "team"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/topic-starters": {
+      "get": {
+        "description": "读当前会话话题推荐卡片",
+        "operationId": "webhttp_topic_starters_get_GET__sessions__session_id__topic_starters_api_v1_sessions__session_id__topic_starters_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读当前会话话题推荐卡片",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/topic-starters/events": {
+      "post": {
+        "description": "上报话题推荐展示/点击/忽略等事件",
+        "operationId": "webhttp_topic_starters_event_POST__sessions__session_id__topic_starters_events_api_v1_sessions__session_id__topic_starters_events_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "上报话题推荐展示/点击/忽略等事件",
+        "tags": [
+          "sessions"
         ]
       }
     },

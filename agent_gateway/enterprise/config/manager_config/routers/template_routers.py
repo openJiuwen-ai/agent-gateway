@@ -25,6 +25,7 @@ from ..core.template.source_config_template import SourceConfigTemplateService
 from ..core.template.model_template import ModelTemplateService
 from ..core.template.permissions_template import PermissionsTemplateService
 from ..core.template.react_template import ReactTemplateService
+from ..core.template.recommendation_template import RecommendationTemplateService
 from ..core.template.skill_prebuilt_template import SkillPrebuiltTemplateService
 from ..schemas.common_schemas import ResponseModel
 from ..schemas.sync_schemas import SyncEnvelopeOnlyBody, make_sync_body
@@ -53,6 +54,8 @@ from ..schemas.template_schemas import (
     ModelTemplateUpdateRequest,
     PermissionsTemplateCreateRequest,
     PermissionsTemplateUpdateRequest,
+    RecommendationTemplateCreateRequest,
+    RecommendationTemplateUpdateRequest,
     ReactTemplateCreateRequest,
     ReactTemplateUpdateRequest,
     SkillPrebuiltTemplateCreateRequest,
@@ -263,6 +266,13 @@ _add_template_crud(
     "a2ui",
     A2UITemplateCreateRequest,
     A2UITemplateUpdateRequest,
+)
+_add_template_crud(
+    "/recommendation-templates",
+    RecommendationTemplateService,
+    "recommendation",
+    RecommendationTemplateCreateRequest,
+    RecommendationTemplateUpdateRequest,
 )
 _add_template_crud(
     "/react-templates",

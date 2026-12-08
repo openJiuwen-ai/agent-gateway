@@ -24,18 +24,6 @@ from agent_gateway.telemetry import configure_gateway_telemetry
 
 logger = logging.getLogger("gateway")
 
-_REMOVED_AGENT_CLIENT_TYPES = frozenset({"yuanrong"})
-
-
-def _reject_removed_agent_client_type(agent_client_config: dict[str, Any]) -> None:
-    """已移除的 ``gateway.agent_client.type`` 直接拒绝，不静默回落 WebSocket."""
-    client_type = str(agent_client_config.get("type") or "").strip().lower()
-    if client_type in _REMOVED_AGENT_CLIENT_TYPES:
-        raise RuntimeError(
-            f"gateway.agent_client.type={client_type} 已移除（FaaS invoke 链路已删除），"
-            "请改用 agentos_router（ADX 部署）或 websocket（本地 AgentServer）"
-        )
-
 
 class MessageHandlerCredentialUpdateSink:
     """Publish through the exact handler owned by this service graph."""
@@ -103,6 +91,16 @@ class GatewayServices:
         await self.message_handler.stop_forwarding()
         await self.extension_manager.shutdown_all_extensions()
         await self.extension_registry.aclose()
+        # 用户面门禁持有身份中心的连接池和 Manager 库的连接；关闭失败不影响其余的停止步骤。
+        from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
+
+        if user_plane_enabled():
+            from agent_gateway.enterprise.user_plane_auth.user_plane_gate import close_user_plane_gate
+
+            try:
+                await close_user_plane_gate()
+            except Exception:  # noqa: BLE001
+                logger.exception("[App] user plane gate close failed")
         from agent_gateway.extensions.registry import ExtensionRegistry
         if ExtensionRegistry._instance is self.extension_registry:
             ExtensionRegistry.reset_instance()
@@ -140,6 +138,7 @@ async def assemble_services(
     startup_t0: float,
     connect_with_retry: Callable[..., Awaitable[None]] = _connect_with_retry,
     required_client_type: str | tuple[str, ...] | None = None,
+    restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
 ) -> GatewayServices:
     from agent_gateway.channel_manager.channel_manager import ChannelManager
     from agent_gateway.cleanup import start_background_cleanup
@@ -173,6 +172,13 @@ async def assemble_services(
     # so a retry does not see a half-initialized singleton.
     agent_client_mode = read_agent_client_mode()
     validate_agent_client_configuration(startup_config, mode=agent_client_mode)
+
+    # 企业版用户面认证依赖身份中心和 Manager 库，配置不完整时在启动期报错。
+    from agent_gateway.enterprise.user_plane_auth.enabled import (
+        validate_user_plane_configuration,
+    )
+
+    validate_user_plane_configuration()
 
     from agent_gateway.application.preparation import callback_framework, preload_callback_modules
     extension_registry = ExtensionRegistry.create_instance(
@@ -251,12 +257,10 @@ async def assemble_services(
         full_cfg or {},
         user_id_formatter=lambda value: mask_sensitive(f"user_id={value}").removeprefix("user_id="),
     )
-    gateway_config = full_cfg.get("gateway") or {}
-    agent_client_config = gateway_config.get("agent_client") or {}
-    _reject_removed_agent_client_type(agent_client_config)
     client = assemble_client(
         agent_server_ext, mode=agent_client_mode, enterprise=is_enterprise(), uri=agent_server_url,
         ssl_context=agent_server_ssl_context,
+        restart_agentserver=restart_agentserver,
     )
     if agent_server_ext is not None:
         logger.info("[App] using extension AgentServerClient: %s", agent_server_ext.metadata.name)

@@ -4,12 +4,7 @@
 
 ## 启动
 
-先启动 Gateway 及支持 App 工具装配、单轮上下文和执行状态的 AgentServer，接入方案见 [AG-UI 接入指南](../../docs/zh/AG-UI.md)。在 **Gateway 进程**设置：
-
-```bash
-export AG_UI_ENABLED=1
-export AG_UI_ALLOWED_ORIGINS=http://127.0.0.1:19801
-```
+先启动 Gateway 及支持 App 工具装配、单轮上下文和执行状态的 AgentServer，接入方案见 [AG-UI 接入指南](../../docs/zh/AG-UI.md)。
 
 仅更新 Gateway 不会自动为宿主提供 App 工具能力。宿主需要配置可用模型，并支持客户端工具装配、run_context 和 execution.status；本示例不使用本地随机数伪装 AI 对手。
 
@@ -21,16 +16,15 @@ python3 -m http.server 19801 --bind 127.0.0.1 --directory examples/ag-ui-rps
 
 浏览器打开 **http://127.0.0.1:19801**，点击手势开始。页面默认连接 `http://127.0.0.1:19000/api/ag-ui/run`。如果 Gateway 使用其他地址，可在页面修改。默认无需 token；若部署要求 Bearer 认证，在页面填写。凭据仅保留在当前页面内存中，不写入本地存储。
 
-请通过 HTTP 访问，不要直接打开 `index.html`：Gateway 拒绝 `Origin: null`。如果改用 `http://localhost:19801` 或其他端口，也须把该完整 Origin 加入 `AG_UI_ALLOWED_ORIGINS`（多个 Origin 用逗号分隔）。HTTPS 页面应连接 HTTPS Gateway，避免浏览器阻止混合内容。
+请通过 HTTP 访问。AG-UI 默认接受任意 Origin。HTTPS 页面应连接 HTTPS Gateway，避免浏览器阻止混合内容。
 
 ### 出现 Failed to fetch
 
 静态服务器只提供页面，仍需要单独运行 Gateway 和真实 AgentServer。页面的 Gateway 地址须使用 **WebChannel 的 HTTP 端口**，不是静态服务端口，也不是 `/tui` 所在的 WebSocket 端口。
 
-环境变量必须在启动 Gateway 的终端设置；修改后需要重启 Gateway。若 AgentServer 已监听 19501，可在停止旧 Gateway 后运行：
+若 AgentServer 已监听 19501，可运行：
 
 ```bash
-AG_UI_ENABLED=1 AG_UI_ALLOWED_ORIGINS=http://127.0.0.1:19801 \
 uv run agent-gateway --agent-server-url ws://127.0.0.1:19501 --host 127.0.0.1 --port 19000
 ```
 
@@ -43,7 +37,7 @@ curl -i -X OPTIONS http://127.0.0.1:19000/api/ag-ui/run \
   -H 'Access-Control-Request-Headers: content-type'
 ```
 
-预期返回 `204` 和 `Access-Control-Allow-Origin: http://127.0.0.1:19801`。连接失败表示地址或监听有问题；`403 ORIGIN_NOT_ALLOWED` 表示白名单不匹配；`404` 表示该端口未提供 AG-UI 入口，需检查 `AG_UI_ENABLED=1` 和端口。修正后刷新页面或点“新开一局”。
+默认返回 `204` 和 `Access-Control-Allow-Origin: *`。启用共享 Origin 校验后，允许的来源会收到与请求 Origin 一致的响应头。连接失败时请检查地址和监听端口。修正后刷新页面或点“新开一局”。
 
 ## 对局流程
 

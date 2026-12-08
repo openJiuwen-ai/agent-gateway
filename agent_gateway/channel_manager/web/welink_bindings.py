@@ -2,7 +2,6 @@
 import asyncio
 import logging
 
-from agent_gateway.enterprise import is_enterprise
 from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.web.persistent_bindings import BindingError
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
@@ -22,6 +21,10 @@ def register_welink_bindings(
 
     def owner_handler(handler):
         async def owner(ws, req_id, params, session_id):
+            # 本模块到注册处理函数时才被导入，导入时取到的函数会一直留在模块里；
+            # 用例会临时替换 agent_gateway.enterprise.is_enterprise，所以在调用时再取。
+            from agent_gateway.enterprise import is_enterprise
+
             if is_enterprise():
                 await channel.send_response(ws, req_id, ok=False, error="企业版配置由管理面统一下发", code="FORBIDDEN")
                 return

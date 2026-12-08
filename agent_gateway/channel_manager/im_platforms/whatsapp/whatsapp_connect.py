@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import os
@@ -20,6 +19,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -50,7 +50,7 @@ class WhatsAppChannel(BaseChannel):
         self._ws: Any = None
         self._connect_task: asyncio.Task | None = None
         self._bridge_process: asyncio.subprocess.Process | None = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
         self._send_lock = asyncio.Lock()
         self._bridge_ws_connected = False
         self._whatsapp_connected = False
@@ -68,7 +68,7 @@ class WhatsAppChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if self._running:
@@ -327,15 +327,11 @@ class WhatsAppChannel(BaseChannel):
         except Exception:
             pass
 
-        handled = False
-        if self._on_message_cb is not None:
-            result = self._on_message_cb(msg)
-            if inspect.isawaitable(result):
-                result = await result
-            handled = bool(result)
-
-        if not handled:
-            await self.bus.route_user_message(msg)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     def _handle_status_message(self, data: dict[str, Any]) -> None:
         state = str(data.get("state") or data.get("status") or "").strip().lower()

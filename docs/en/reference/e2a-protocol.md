@@ -47,6 +47,26 @@ Business requests already sent are never replayed automatically, avoiding side
 effects such as duplicate session creation. This is Gateway transport behavior;
 it changes neither the E2A wire protocol nor Agent Runtime readiness semantics.
 
+For a fixed personal deployment with an injected recovery adapter, Gateway
+consumes `runtime.state` with `payload.instance_state=terminal_failed` and requests
+recovery in the background. Gateway sends its own Web `connection.ack` during
+recovery. `connection.status` retains `agent_ready` and adds
+`agentserver_connected`, `runtime_ready`, `runtime_state`, `instance_state`, and
+`recovery_state` (`restarting`, `recovery_failed`, `ready`, or `null`). Gateway
+neither queues nor replays chat requests during recovery. A disconnect without
+a terminal signal follows the existing connection logic without restarting the process.
+
+End-to-end recovery also requires Swarm integration. The launcher must inject
+the recovery callback, and AgentServer Front must publish
+`payload.agentserver_instance_id` in `connection.ack` and
+`payload.instance_state=terminal_failed` in `runtime.state`. At the same address,
+the replacement must report a new instance ID and execution readiness using
+`payload.readiness` in the ACK or `payload.runtime_state` in a state event. A
+connected WebSocket alone does not establish execution readiness. This change
+implements only the Gateway consumer; it does not include the Swarm producer
+or end-to-end validation. After a recovery failure, Gateway reconnects with
+backoff without calling process recovery again.
+
 ---
 
 ## 1.1 TUI session interface contract

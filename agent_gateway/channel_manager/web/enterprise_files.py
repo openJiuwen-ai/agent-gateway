@@ -7,9 +7,10 @@ import asyncio
 import base64
 import json
 import mimetypes
+from typing import Any
 from urllib.parse import quote
 
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from agent_gateway.channel_manager.web.container_file_http import _DOCUMENT_INLINE_CSP
@@ -25,11 +26,32 @@ from agent_gateway.common.request_identity import normalize_routing_identity
 
 
 def file_routing_identity(request: Request) -> dict:
+    # 企业版用户面：用户取认证出的用户，组织和 Agent 取已经核对过的声明值。
+    bound = getattr(request.state, "user_plane_identity", None)
+    if bound is not None:
+        return normalize_routing_identity(bound.scope)
     return normalize_routing_identity(
         {key: request.headers.get(f"x-{key.replace('_', '-')}")
          for key in ("group_id", "bot_id", "user_id")},
         request.query_params,
     )
+
+
+class UserPlaneRejected(Exception):
+    """用户面门禁拒绝；由文件接口注册的异常处理器按结论里的状态码返回。"""
+
+    def __init__(self, verdict: Any) -> None:
+        super().__init__(verdict.message)
+        self.verdict = verdict
+
+
+async def require_user_plane(request: Request) -> None:
+    """文件接口的用户面门禁。作为路由依赖统一接入，处理函数不再各自判定。"""
+    from agent_gateway.channel_manager.web.web_http_dispatch import guard_user_plane_request
+
+    verdict = await guard_user_plane_request(request)
+    if verdict is not None and not verdict.allowed:
+        raise UserPlaneRejected(verdict)
 
 
 async def serve_presigned_download(request: Request, url: str, identity: dict) -> Response:
@@ -135,7 +157,16 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
 
 
 def register_enterprise_file_routes(app: FastAPI, channel) -> None:
-    @app.api_route("/file-api/raw-file", methods=["GET", "HEAD"])
+    async def user_plane_rejected(_request: Request, exc: UserPlaneRejected) -> JSONResponse:
+        return JSONResponse(
+            {"ok": False, "error": exc.verdict.message, "code": exc.verdict.code},
+            status_code=exc.verdict.status,
+        )
+
+    app.add_exception_handler(UserPlaneRejected, user_plane_rejected)
+    router = APIRouter(dependencies=[Depends(require_user_plane)])
+
+    @router.api_route("/file-api/raw-file", methods=["GET", "HEAD"])
     async def raw_file(request: Request) -> Response:
         from agent_gateway.common.request_identity import apply_routing_metadata
         from agent_gateway.common.protocol_methods import ReqMethod
@@ -176,7 +207,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
 
         return await serve_file_chunks(request, read_chunk, inline_media_by_default=True)
 
-    @app.post("/file-api/upload-obs")
+    @router.post("/file-api/upload-obs")
     async def upload(request: Request) -> JSONResponse:
         identity = file_routing_identity(request)
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")):
@@ -222,7 +253,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             )
         return JSONResponse({"ok": True, **result})
 
-    @app.delete("/file-api/upload-obs")
+    @router.delete("/file-api/upload-obs")
     async def remove_upload(request: Request) -> JSONResponse:
         identity = file_routing_identity(request)
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")):
@@ -255,9 +286,11 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             )
         return JSONResponse({"ok": True})
 
-    @app.api_route("/file-api/download", methods=["GET", "HEAD"])
+    @router.api_route("/file-api/download", methods=["GET", "HEAD"])
     async def download(request: Request) -> Response:
         url = request.query_params.get("url", "")
         if not url or len(url) > 16384:
             return JSONResponse({"error": "invalid_download_url"}, status_code=400)
         return await serve_presigned_download(request, url, file_routing_identity(request))
+
+    app.include_router(router)

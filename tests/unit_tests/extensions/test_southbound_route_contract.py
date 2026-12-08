@@ -32,6 +32,10 @@ _GATEWAY_ONLY: dict[str, str] = {
         "/sessions/{session_id}/actions/selection；AgentServer ConfigAdapter "
         "已处理 SESSION_SELECTION_SET；协议包尚未登记该 REST 成员"
     ),
+    "recommendation.job": (
+        "话题/输入框推荐：Gateway 把 prompt_suggestion.* 合成 recommendation.job "
+        "南向 POST /sessions/{session_id}/recommendation；协议包尚未登记该 REST 成员"
+    ),
     "chat.swarmflow_reply": (
         "SwarmFlow 人工轮回复：AgentServer 侧（jiuwenswarm pod_rest_map + "
         "http_chat）已落地 /chat/{session_id}/actions/swarmflow-reply 并经 "

@@ -450,6 +450,35 @@ async def test_enterprise_owner_web_cannot_change_centrally_managed_config(owner
 
 
 @pytest.mark.asyncio
+async def test_import_under_a_stubbed_edition_check_does_not_lock_welink_owner_methods(owner):
+    # welink_bindings 到注册处理函数时才被导入。导入那一刻别的用例可能正替换着
+    # agent_gateway.enterprise.is_enterprise，替换结束后 WeLink 接口必须恢复按环境判断。
+    # 在同一个模块对象上重新执行模块代码，相当于在这个时刻导入它。
+    import importlib
+    from agent_gateway.channel_manager.web import welink_bindings
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
+            importlib.reload(welink_bindings)
+        methods = {}
+        channel = SimpleNamespace(
+            register_method=lambda name, handler, **_: methods.setdefault(name, handler),
+            send_response=AsyncMock(),
+        )
+        welink_bindings.register_welink_bindings(
+            channel, lambda: owner.cm, owner.service.send_request, asyncio.Lock(), asyncio.Lock(), None,
+        )
+
+        await methods["channel.welink.get_bindings"](None, "req", {}, None)
+
+        assert channel.send_response.await_args.kwargs["ok"] is True
+    finally:
+        # 再执行一次，不把替换期间的执行结果留给后面的用例。
+        importlib.reload(welink_bindings)
+
+
+@pytest.mark.asyncio
 async def test_welink_status_revoke_and_colleague_delete_keep_shared_reader(owner):
     section = {
         "account": "reader", "reader_credential_dir": "/reader", "cli_authorized": True,

@@ -113,7 +113,7 @@ IM / cron 渠道的请求没有登录会话，但对话可能在用免费模型�
 
 WebChannel 的 WebSocket 升级经过两道可选闸门（`channel_manager/web/web_channel_app.py`）：
 
-- **Origin 校验**（`common/security/ws_origin.py`）：`AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 启用（默认关）。允许的 hostname 列表由 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS`（逗号分隔）给出，列表含 `none` 时才放行无 Origin 请求；不匹配返回 403。轨迹 HTTP 旁路同规则，且 `Sec-Fetch-Site: cross-site` 直接 403。
+- **Origin 校验**（`common/security/ws_origin.py`）。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 启用，默认关闭。允许的 hostname 由 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 指定，以逗号分隔。列表含 `none` 时放行无 Origin 请求。来源被拒绝时返回 403。WebChannel 的 WebSocket 握手、AG-UI 预检和运行请求复用此规则。轨迹 HTTP 旁路还检查 `Sec-Fetch-Site`，跨站时直接返回 403。
 - **IAM 握手鉴权**：南向为 AgentOS 路由时，握手请求的 token 交 agent-os IAM 校验（见下），失败返回 401。
 
 ### AgentOS IAM 鉴权
@@ -171,7 +171,9 @@ A2A 出站 Agent 的领域记录只存凭据引用 `a2a/outbound/<agent_id>.api_
 
 ### 管理面 link mTLS 与密钥体系
 
-企业版管理面路由（`/api/v1/*` 模板、配置同步等）由 link mTLS 守卫（`common/security/link_mtls.py`）：模式 off / observe / enforce 由环境变量决定，**默认 off 即无应用层鉴权**，enforce 模式要求 TLS 对端证书 scope 与 binding 头匹配，失败 403。`enterprise/config/manager_config/security/` 另备有一套签密原语（X25519 信封加密 + Ed25519 签名，Gateway / Manager 两端逐字节一致），为配置下发的签名加密预留；当前同步路径按"无签密"处理，传输安全依赖 link mTLS。
+企业版管理面路由（`/api/v1/*` 模板、配置同步等）可以启用企业 mTLS 绑定校验。企业平面（`enterprise/plane.py`）按 off、observe 或 enforce 模式装配，默认 off。enforce 模式通过共用 TLS 监听验证客户端证书，并由 Foundation 校验对端证书角色、指纹及请求绑定头。绑定校验失败返回 403。`enterprise/config/manager_config/security/` 另备有一套签密原语（X25519 信封加密 + Ed25519 签名，Gateway / Manager 两端逐字节一致），为配置下发的签名加密预留；当前同步路径按"无签密"处理，传输安全依赖 link mTLS。
+
+排查绑定校验失败时，可在 Gateway 日志中搜索 `mTLS link rejected`。诊断包含原因、异常类型、可识别的证书文件名和符合格式的 `X-Request-ID`。无法识别或缺失的文件名、请求 ID 用 `-` 表示。
 
 ---
 

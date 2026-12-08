@@ -131,6 +131,7 @@ async def run_single(
         preprocessor: MessagePreprocessor,
         connect_with_retry: Callable[..., Awaitable[None]],
         required_client_type: str | tuple[str, ...] | None = None,
+        restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
 ) -> None:
     from agent_gateway.common.config import get_config
 
@@ -169,6 +170,7 @@ async def run_single(
         agent_server_url, log_stage=log_startup_stage, startup_t0=startup_t0,
         connect_with_retry=connect_with_retry,
         required_client_type=required_client_type,
+        restart_agentserver=restart_agentserver,
     )
     web_channel = web_task = tui_assembly = optional_channels = None
     protocol_runtime_task = prewarm_sync_task = prewarm_sync_debounce_task = None

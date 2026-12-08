@@ -48,8 +48,9 @@ parse_dotenv_early("agent-gateway-acp")
 
 # --- Now safe to import jiuwenswarm modules ---
 from agent_gateway.channel_manager.base import BaseChannel, RobotMessageRouter
-from agent_gateway.common.version import get_runtime_version
+from agent_gateway.common.request_identity import build_message_metadata
 from agent_gateway.common.request_method import parse_request_method, request_method_name
+from agent_gateway.common.version import get_runtime_version
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -270,19 +271,30 @@ class AcpGatewayBridge:
         return False
 
     def cleanup(self, ws: Any) -> None:
-        """Clean up pending client RPC entries associated with a disconnected ws."""
+        """Clean up request contexts, idle timers and reverse RPC entries of ``ws``."""
         known = self._known_sessions_by_ws.get(id(ws))
         if known is not None and known[0] is ws:
             self._known_sessions_by_ws.pop(id(ws), None)
-        stale = [
-            jsonrpc_id
-            for jsonrpc_id, entry in self._pending_client_rpc_session_by_id.items()
-            if len(entry) >= 2 and entry[1] is ws
-        ]
-        for jsonrpc_id in stale:
-            entry = self._pending_client_rpc_session_by_id.pop(jsonrpc_id, None)
-            if isinstance(entry, tuple) and len(entry) >= 1:
-                self._decrease_pending_client_rpc_count(str(entry[0] or "").strip())
+        # 两个表都要边遍历边删键，必须先取快照，否则 dict 会在迭代中改变大小。
+        # 循环体只动 ctx 字段、_active_prompt_request_by_session 与计数表，不回写被遍历的表。
+        cleaned = 0
+        for request_id, ctx in list(self._request_ctx_by_request_id.items()):
+            if ctx.client_ws is not ws:
+                continue
+            del self._request_ctx_by_request_id[request_id]
+            _cancel_idle_finalize_task(ctx)
+            if self._active_prompt_request_by_session.get(ctx.session_id) == request_id:
+                self._active_prompt_request_by_session.pop(ctx.session_id, None)
+            cleaned += 1
+        for jsonrpc_id, entry in list(self._pending_client_rpc_session_by_id.items()):
+            if len(entry) < 2 or entry[1] is not ws:
+                continue
+            del self._pending_client_rpc_session_by_id[jsonrpc_id]
+            self._decrease_pending_client_rpc_count(str(entry[0] or "").strip())
+        if cleaned:
+            logger.info(
+                "[ACP] cleaned request contexts on disconnect: count=%d", cleaned,
+            )
 
     async def handle_jsonrpc_request(self, ws: Any, data: dict[str, Any]) -> bool:
         if not self.is_jsonrpc_request(data):
@@ -334,7 +346,11 @@ class AcpGatewayBridge:
                         ok=True,
                         req_method=ReqMethod.CHAT_SEND,
                         mode=Mode.AGENT,
-                        metadata={"acp": {"jsonrpc_id": rpc_id, "method": method}},
+                        # 进程内 AcpGatewayBridge 与其它交互入口共用投影出口；
+                        # ACP 无主体身份时不得补空 user_id / routing / agent_identity。
+                        metadata=build_message_metadata(
+                            extra={"acp": {"jsonrpc_id": rpc_id, "method": method}}
+                        ),
                     )
                 )
                 return True

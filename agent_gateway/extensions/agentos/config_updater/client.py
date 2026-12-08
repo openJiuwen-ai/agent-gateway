@@ -15,7 +15,11 @@ from typing import Any, Awaitable, Callable
 
 import yaml
 
-from agent_gateway.common.etcd.client import EtcdJsonClient, EtcdKv
+from agent_gateway.common.etcd.client import (
+    EtcdJsonClient,
+    EtcdKv,
+    EtcdWatchReconciled,
+)
 from agent_gateway.extensions.agentos.config_updater import CONFIG_SYNC_KEY
 from agent_gateway.extensions.agentos.config_updater.merge import extract_section
 
@@ -123,6 +127,10 @@ class ConfigUpdaterClient:
                         delay = _CONNECT_INITIAL_DELAY
                         await on_event(self._decode(kv))
                 raise RuntimeError("etcd watch stream ended")
+            except EtcdWatchReconciled:
+                # Periodic full re-read, not a failure: reconnect immediately
+                # without backoff or an error log.
+                delay = _CONNECT_INITIAL_DELAY
             except Exception as exc:  # noqa: BLE001 - keep the watcher alive
                 logger.warning(
                     "[ConfigUpdater] watch/connect retry in %.1fs: %s", delay, exc

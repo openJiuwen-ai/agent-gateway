@@ -60,6 +60,13 @@ class ModeSubcommand(str, Enum):
     TEAM_WORK_PLAN = "team.work.plan"
     TEAM_CODE_NORMAL = "team.code.normal"
     TEAM_CODE_PLAN = "team.code.plan"
+    PTC = "ptc"
+    PTC_WORK = "ptc.work"
+    PTC_CODE = "ptc.code"
+    PTC_WORK_NORMAL = "ptc.work.normal"
+    PTC_WORK_PLAN = "ptc.work.plan"
+    PTC_CODE_NORMAL = "ptc.code.normal"
+    PTC_CODE_PLAN = "ptc.code.plan"
 
 
 _VALID_MODE_LINES: frozenset[str] = frozenset(

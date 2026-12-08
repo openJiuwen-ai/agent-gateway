@@ -11,6 +11,7 @@ from .source_config_template import SourceConfigTemplateService
 from .model_template import ModelTemplateService
 from .permissions_template import PermissionsTemplateService
 from .react_template import ReactTemplateService
+from .recommendation_template import RecommendationTemplateService
 from .skill_prebuilt_template import SkillPrebuiltTemplateService
 
 __all__ = (
@@ -27,5 +28,6 @@ __all__ = (
     "SourceConfigTemplateService",
     "PermissionsTemplateService",
     "ReactTemplateService",
+    "RecommendationTemplateService",
     "SkillPrebuiltTemplateService",
 )

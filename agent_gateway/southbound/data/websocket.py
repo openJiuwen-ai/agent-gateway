@@ -185,6 +185,9 @@ class WebSocketConnection:
         # receiver 致命错误（连接断开 / ping 超时 / 发送失败）后的断连通知回调
         self._on_disconnect: Callable[[BaseException], Awaitable[None]] | None = None
 
+    runtime_state_handler: Callable[[dict[str, Any], bool], None] | None = None
+    admit_request: Callable[[], bool] | None = None
+
     def set_server_push_handler(
         self, handler: Callable[[dict[str, Any]], Awaitable[None]] | None
     ) -> None:
@@ -231,6 +234,10 @@ class WebSocketConnection:
         return None
 
     @property
+    def socket_connected(self) -> bool:
+        return self._ws is not None
+
+    @property
     def server_ready(self) -> bool:
         """Front transport is connected. Does not mean Agent Runtime can execute."""
         return self._server_ready
@@ -258,7 +265,7 @@ class WebSocketConnection:
         # Any ack means Front transport is up. FAILED/DRAINING describe Runtime,
         # not the socket; e2a_proxy must still reach Front control RPCs.
         self._server_ready = True
-        self._agent_ready = self._readiness_state in {"AGENT_READY", "DEGRADED"}
+        self._agent_ready = self._is_runtime_ready(self._readiness_state)
         logger.info(
             "[WebSocketAgentServerClient] 收到 connection.ack status=%s readiness=%s "
             "server_ready=%s agent_ready=%s",
@@ -267,6 +274,24 @@ class WebSocketConnection:
             self._server_ready,
             self._agent_ready,
         )
+
+        if self.runtime_state_handler is not None:
+            self._apply_runtime_state(payload, snapshot=True)
+
+    def _is_runtime_ready(self, state: str | None) -> bool:
+        return state in {"AGENT_READY", "DEGRADED"} or (
+            self.runtime_state_handler is not None and state == "ready"
+        )
+
+    def _apply_runtime_state(self, payload: dict[str, Any], *, snapshot: bool = False) -> None:
+        runtime_state = payload.get("runtime_state")
+        if isinstance(runtime_state, str):
+            self._readiness_state = runtime_state
+            self._agent_ready = self._is_runtime_ready(runtime_state)
+        if payload.get("instance_state") == "terminal_failed":
+            self._agent_ready = False
+        if self.runtime_state_handler is not None:
+            self.runtime_state_handler(payload, snapshot)
 
     async def connect(
         self,
@@ -374,7 +399,10 @@ class WebSocketConnection:
         try:
             while self._running and self._ws is not None:
                 try:
+                    generation = self._connection_generation
                     raw = await self._ws.recv()
+                    if generation != self._connection_generation:
+                        break
                     data = json.loads(raw)
                     # 迟到的 connection.ack（connect 等待首帧 5s 超时后才到达）：
                     # 补置就绪状态。connect 只 recv 一次首帧，超时后该 ack 只能由
@@ -383,6 +411,12 @@ class WebSocketConnection:
                     # 永久返回 SERVICE_UNAVAILABLE，即使连接实际已建立。
                     if data.get("type") == "event" and data.get("event") == "connection.ack":
                         self._apply_connection_ack(data)
+                        continue
+                    if (self.runtime_state_handler is not None and data.get("type") in (None, "event")
+                            and data.get("event") == "runtime.state"):
+                        payload = data.get("payload")
+                        if isinstance(payload, dict):
+                            self._apply_runtime_state(payload)
                         continue
                     meta = data.get("metadata")
                     if isinstance(meta, dict) and meta.get(E2A_WIRE_SERVER_PUSH_KEY):
@@ -613,6 +647,8 @@ class WebSocketConnection:
             raise RuntimeError("未连接 AgentServer，请先调用 connect(uri)")
 
     def _check_request_connection(self, generation: int) -> None:
+        if self.admit_request is not None and not self.admit_request():
+            raise RequestNotSentError("AgentServer unavailable during lifecycle recovery")
         if self._ws is None or generation != self._connection_generation:
             raise RequestNotSentError("AgentServer WebSocket connection closed before send")
 
@@ -622,6 +658,8 @@ class WebSocketConnection:
         if self._ws is not None and not self._reconnect_lock.locked():
             return
         async with self._reconnect_lock:
+            if self.admit_request is not None and not self.admit_request():
+                raise RequestNotSentError("AgentServer unavailable during lifecycle recovery")
             if self._ws is not None:
                 return
             uri = self._uri

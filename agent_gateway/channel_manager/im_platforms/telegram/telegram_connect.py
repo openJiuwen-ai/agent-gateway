@@ -18,6 +18,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -70,7 +71,7 @@ class TelegramChannel(BaseChannel):
         self._application: Any = None
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
 
     @property
     def channel_id(self) -> str:
@@ -84,7 +85,7 @@ class TelegramChannel(BaseChannel):
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
         """ChannelManager 注册: 收到消息时调用 callback."""
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         """启动 Telegram Bot."""
@@ -388,12 +389,11 @@ class TelegramChannel(BaseChannel):
             )
 
             # 发送到 Gateway 或 Router
-            if self._on_message_cb:
-                result = self._on_message_cb(user_message)
-                if asyncio.iscoroutine(result):
-                    await result
-            else:
-                await self.bus.route_user_message(user_message)
+            await dispatch_inbound_message(
+                user_message,
+                router=self.bus,
+                callback=self._message_callback,
+            )
 
             logger.info(
                 f"Telegram message received: "

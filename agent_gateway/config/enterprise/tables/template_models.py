@@ -3,7 +3,8 @@
 
 """模板表：model_template、embedding_template、extension_config_template、
 skill_prebuilt_template、expert_package_template、mcp_template、permissions_template、
-execution_guard_template（与企业级数据模型对齐）。
+execution_guard_template、advanced_config_template、a2ui_template、
+recommendation_template（与企业级数据模型对齐）。
 """
 
 from __future__ import annotations
@@ -297,6 +298,40 @@ ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
     ]),
+    indexes=[
+        IndexDefinition(["template_id"], unique=True),
+    ],
+)
+
+# 推荐模板：经 agent_template.template_ref.recommendation 引用。
+# enabled 表示这份配方是否启用；topic_enabled / prompt_enabled 对应运行时推荐开关。
+RECOMMENDATION_TEMPLATE_TABLE_DEF = TableDefinition(
+    table_name="recommendation_template",
+    columns=[
+        ColumnDefinition(
+            "id",
+            "integer",
+            primary_key=True,
+            autoincrement=True,
+            nullable=False,
+        ),
+        ColumnDefinition("template_id", "string", length=100, nullable=False),
+        ColumnDefinition("template_name", "string", length=128, nullable=False),
+        ColumnDefinition("description", "string", length=512, nullable=True),
+        ColumnDefinition("enabled", "boolean", nullable=False, default=True),
+        ColumnDefinition("topic_enabled", "boolean", nullable=False, default=False),
+        ColumnDefinition("prompt_enabled", "boolean", nullable=False, default=True),
+        ColumnDefinition(
+            "model",
+            "string",
+            length=128,
+            nullable=False,
+            default="",
+        ),
+        ColumnDefinition("data", "json", nullable=True),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+    ],
     indexes=[
         IndexDefinition(["template_id"], unique=True),
     ],

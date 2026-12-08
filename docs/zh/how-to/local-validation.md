@@ -144,7 +144,7 @@ EOF
 
 ### 7.1 独立契约（不依赖 workswarm）
 
-仓库 `st_test/testcases_gateway/` 是 gateway 独立契约 ST：用内置 `StubAgentServer` 顶替真实 AgentServer，不依赖 workswarm、沙箱、元戎，可用于 PR 门禁。
+仓库 `st_test/testcases_gateway/` 是 gateway 独立契约 ST：用内置 `StubAgentServer` 顶替真实 AgentServer，不依赖 workswarm、沙箱，可用于 PR 门禁。
 
 ```bash
 uv sync --group dev          # 需要 pytest / pytest-cov

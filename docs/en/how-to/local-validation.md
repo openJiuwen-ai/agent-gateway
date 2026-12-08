@@ -144,7 +144,7 @@ Expected: `{"type":"res","id":"req-list","ok":true,"payload":{"sessions":[],"cur
 
 ### 7.1 Standalone contracts (no workswarm)
 
-`st_test/testcases_gateway/` is the gateway's standalone contract ST: it replaces the real AgentServer with the built-in `StubAgentServer` and does not depend on workswarm, sandboxes, or YuanRong, so it can gate pull requests.
+`st_test/testcases_gateway/` is the gateway's standalone contract ST: it replaces the real AgentServer with the built-in `StubAgentServer` and does not depend on workswarm or sandboxes, so it can gate pull requests.
 
 ```bash
 uv sync --group dev          # needs pytest / pytest-cov

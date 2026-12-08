@@ -772,6 +772,36 @@ _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True,
     ),
     WebHttpMappedRoute(
+        "GET", "/sessions/{session_id}/prompt-suggestions", "prompt_suggestion.get",
+        "sessions", "读当前会话输入框推荐词",
+        path_to_param={"session_id": "session_id"},
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/prompt-suggestions/events", "prompt_suggestion.event",
+        "sessions", "上报推荐词展示/采纳/忽略",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    # 企业 HTTP：缺这些行时 ChatPanel / 设置页会在客户端直接 METHOD_NOT_FOUND。
+    WebHttpMappedRoute(
+        "GET", "/sessions/{session_id}/topic-starters", "topic_starters.get",
+        "sessions", "读当前会话话题推荐卡片",
+        path_to_param={"session_id": "session_id"},
+        bind_session_param=True,
+        query_keys=("visit_id", "slate_id", "context_scope", "work_mode"),
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/topic-starters/events", "topic_starters.event",
+        "sessions", "上报话题推荐展示/点击/忽略等事件",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    # 不挂 status / select_model：那是个人版「话题专用模型」设置（含 api_key 回显），
+    # 企业版模型走 Manager 模板 template_id；个人版仍走 WebSocket 同名 RPC。
+    WebHttpMappedRoute(
         "POST", "/sessions/actions/archive", "session.archive",
         "sessions", "归档会话（body.session_ids）",
         accept_body=True,

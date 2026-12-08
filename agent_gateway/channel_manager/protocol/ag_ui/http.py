@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from contextlib import aclosing
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,6 +17,10 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
 from agent_gateway.common.paths import get_user_workspace_dir
+from agent_gateway.common.security.ws_origin import (
+    is_allowed_browser_origin,
+    is_origin_check_enabled,
+)
 from .adapter import prepare_input, validate_run
 from .backend import E2ABackend
 from .events import EXECUTION_STATUS, EventMapper, execution_state
@@ -31,27 +34,22 @@ ANONYMOUS_PRINCIPAL = "anonymous"
 
 @dataclass(frozen=True)
 class AGUIConfig:
-    enabled: bool = False
-    allowed_origins: tuple[str, ...] = ()
     store_path: Path | None = None
     execution_timeout: float = 600
     cancel_timeout: float = 20
 
-    @classmethod
-    def from_environment(cls) -> AGUIConfig:
-        return cls(
-            enabled=os.getenv("AG_UI_ENABLED", "").strip() == "1",
-            allowed_origins=tuple(value.strip() for value in os.getenv("AG_UI_ALLOWED_ORIGINS", "").split(",") if value.strip()),
-        )
 
+def _cors_headers(request: Request) -> dict[str, str]:
+    if not is_origin_check_enabled():
+        return {"Access-Control-Allow-Origin": "*"}
 
-def _cors(request: Request, config: AGUIConfig) -> dict[str, str]:
     origin = request.headers.get("origin")
-    if origin is None:
-        return {}
-    if origin == "null" or origin not in config.allowed_origins:
+    if not is_allowed_browser_origin(origin):
         raise AGUIError("Origin is not allowed", "ORIGIN_NOT_ALLOWED", 403)
-    return {"Access-Control-Allow-Origin": origin, "Vary": "Origin"}
+    headers = {"Vary": "Origin"}
+    if origin is not None:
+        headers["Access-Control-Allow-Origin"] = origin
+    return headers
 
 
 async def _principal(channel: Any, request: Request) -> str:
@@ -101,9 +99,7 @@ def attach_ag_ui_routes(
     app: FastAPI, channel: Any, *, config: AGUIConfig | None = None,
     backend: Any = None, store: ThreadStore | None = None,
 ) -> None:
-    config = config or AGUIConfig.from_environment()
-    if not config.enabled:
-        return
+    config = config or AGUIConfig()
     backend = backend or E2ABackend(channel)
 
     def get_store() -> ThreadStore:
@@ -115,23 +111,39 @@ def attach_ag_ui_routes(
     @app.options(RUN_PATH)
     async def preflight(request: Request) -> Response:
         try:
-            headers = _cors(request, config)
-            requested = {value.strip().lower() for value in request.headers.get("access-control-request-headers", "").split(",") if value.strip()}
-            if request.headers.get("access-control-request-method") != "POST" or not requested <= {"content-type", "authorization", "accept"}:
-                raise AGUIError("preflight method or headers are not allowed", "CORS_NOT_ALLOWED", 403)
-            return Response(status_code=204, headers={**headers, "Access-Control-Allow-Methods": "POST",
-                "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept"})
+            headers = _cors_headers(request)
         except AGUIError as exc:
             return JSONResponse({"error": str(exc), "code": exc.code}, status_code=exc.status)
 
+        requested = {
+            value.strip().lower()
+            for value in request.headers.get("access-control-request-headers", "").split(",")
+            if value.strip()
+        }
+        if request.headers.get("access-control-request-method") != "POST" or not requested <= {
+            "content-type", "authorization", "accept",
+        }:
+            return JSONResponse(
+                {"error": "preflight method or headers are not allowed", "code": "CORS_NOT_ALLOWED"},
+                status_code=403,
+            )
+        headers.update({
+            "Access-Control-Allow-Methods": "POST",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept",
+        })
+        return Response(status_code=204, headers=headers)
+
     @app.post(RUN_PATH)
     async def run_agent(request: Request) -> Response:
-        headers = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
+        headers = {
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        }
         thread = None
         run = None
         principal = ""
         try:
-            headers.update(_cors(request, config))
+            headers.update(_cors_headers(request))
             principal = await _principal(channel, request)
             run = await _read_run(request)
             validate_run(run)
@@ -184,6 +196,8 @@ def attach_ag_ui_routes(
                                     thread["pending"] = []
                                     db.save(principal, run.thread_id, thread)
                                     continue
+                            if payload.get("event_type") == "keepalive":
+                                continue
                             if not payload or set(payload) <= {"is_complete"}:
                                 continue
                             if not accepted:

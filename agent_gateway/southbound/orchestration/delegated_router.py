@@ -12,8 +12,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any
-from urllib.parse import urlsplit
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -21,14 +20,19 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
+from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
     RetryableRouteError,
     RuntimeSessionRouteClient,
+    RuntimeTargetControl,
 )
 from agent_gateway.southbound.data.http_sse import HttpSseConnection
 from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
 from agent_gateway.southbound.data.push_hub import EndpointPushPool
+
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
 
 logger = logging.getLogger(__name__)
 
@@ -61,17 +65,6 @@ _ROUTELESS_METHODS = frozenset(
         "initialize",
     }
 )
-
-
-def http_base_from_pod_sse_url(pod_sse_url: str) -> str:
-    """``http://ip:8080/sse`` → ``http://ip:8080``，交给协议层再拼 ``/api/v1``。"""
-    parsed = urlsplit((pod_sse_url or "").strip())
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise FatalRouteError(
-            f"invalid pod_sse_url: {pod_sse_url!r}",
-            code="VALIDATION",
-        )
-    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def _first_text(*values: Any) -> str:
@@ -354,6 +347,7 @@ class DelegatedRouter(SouthboundAgentClient):
         self,
         *,
         route_client: RuntimeSessionRouteClient | None = None,
+        link_profile: LinkProfile | None = None,
         authorize: Callable[[E2AEnvelope], Awaitable[tuple[str, str, str] | None]],
         prepare_envelope: Callable[[E2AEnvelope], Any],
         http_factory: Callable[..., HttpSseConnection],
@@ -361,7 +355,8 @@ class DelegatedRouter(SouthboundAgentClient):
         touch_interval_seconds: float = _TOUCH_INTERVAL_SECONDS,
         route_attempts: int = _ROUTE_ATTEMPTS,
     ) -> None:
-        self._route = route_client or RuntimeSessionRouteClient()
+        self._route = route_client or RuntimeSessionRouteClient(link_profile=link_profile)
+        self._target_control: TargetControl = RuntimeTargetControl(self._route)
         self._owns_route = route_client is None
         self._authorize = authorize
         self._prepare_envelope = prepare_envelope
@@ -1126,13 +1121,13 @@ class DelegatedRouter(SouthboundAgentClient):
             async with budget:
                 for attempt in range(1, self._route_attempts + 1):
                     try:
-                        result = await self._route.route(
+                        result = await self._target_control.resolve_target(TargetRequest(
                             session_id=session_id,
                             group_id=group_id,
                             bot_id=bot_id,
                             request_id=request_id,
                             user_id=user_id,
-                        )
+                        ))
                     except RetryableRouteError as exc:
                         last_error = exc
                         delay = exc.retry_after
@@ -1152,7 +1147,7 @@ class DelegatedRouter(SouthboundAgentClient):
                         )
                         await asyncio.sleep(delay)
                     else:
-                        return http_base_from_pod_sse_url(result.pod_sse_url), result.request_id
+                        return result.target.endpoint, result.route_request_id or request_id
         except TimeoutError as exc:
             if not budget.expired():
                 raise

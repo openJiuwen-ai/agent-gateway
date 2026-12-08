@@ -13,9 +13,11 @@ from agent_gateway.agent_client_mode import resolve_agent_server_client
 from agent_gateway.common.client.agent_client import AgentServerClient
 from agent_gateway.southbound.contracts import ConnectionTarget, PushEvent, TransportError, TransportKind
 from agent_gateway.southbound.control.interfaces import StaticControl
-from agent_gateway.southbound.control.local import FixedTargetControl
+from agent_gateway.southbound.control.local import FixedTargetControl, PersonalRecoveryControl, RestartAgentServer
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 from agent_gateway.southbound.orchestration.interfaces import RoutePolicy, RouteRequest
+from agent_gateway.southbound.data.websocket import RequestNotSentError
+from agent_gateway.southbound.orchestration.personal_lifecycle import PersonalLifecycle
 from agent_gateway.southbound.orchestration.static_router import StaticRouter
 
 
@@ -48,23 +50,35 @@ class StaticAgentClient(SouthboundAgentClient):
     requires_initial_connection = True
 
     def __init__(self, control: StaticControl, router: RoutePolicy, transport: StaticWebSocketTransport,
-                 *, shared_directory_layout: bool = False) -> None:
+                 *, shared_directory_layout: bool = False,
+                 restart_agentserver: RestartAgentServer | None = None) -> None:
         self._control = control
         self._router = router
         self._transport = transport
         self.shared_directory_layout = shared_directory_layout
+        self._lifecycle = (
+            PersonalLifecycle(transport, control.get_target(), PersonalRecoveryControl(restart_agentserver))
+            if restart_agentserver is not None else None
+        )
+
+    def lifecycle_status(self) -> dict[str, Any] | None:
+        return self._lifecycle.status() if self._lifecycle else None
+
+    def _check_recovery(self) -> None:
+        if self._lifecycle is not None and not self._lifecycle.available:
+            raise RequestNotSentError("AgentServer unavailable during lifecycle recovery")
 
     @property
     def server_ready(self) -> bool:
-        return self._transport.server_ready
+        return (self._lifecycle is None or self._lifecycle.available) and self._transport.server_ready
 
     @property
     def agent_ready(self) -> bool:
-        return self._transport.agent_ready
+        return (self._lifecycle is None or self._lifecycle.available) and self._transport.agent_ready
 
     @property
     def can_reconnect(self) -> bool:
-        return self._transport.can_reconnect
+        return (self._lifecycle is None or self._lifecycle.available) and self._transport.can_reconnect
 
     async def connect(self, uri: str) -> None:
         target = self._control.get_target()
@@ -78,6 +92,8 @@ class StaticAgentClient(SouthboundAgentClient):
             raise
 
     async def disconnect(self) -> None:
+        if self._lifecycle is not None:
+            await self._lifecycle.close()
         await self._transport.close()
 
     def set_or_update_server_config(self, *, config: dict[str, Any],
@@ -95,6 +111,7 @@ class StaticAgentClient(SouthboundAgentClient):
         self._transport.set_push_handler(receive)
 
     async def send_request(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
+        self._check_recovery()
         async with self._router.resolve(RouteRequest(envelope, allow_create=False)) as route:
             try:
                 result = await self._transport.send_request(route.targets[0], envelope, timeout=timeout)
@@ -105,6 +122,7 @@ class StaticAgentClient(SouthboundAgentClient):
             return result.payload
 
     async def send_request_stream(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
+        self._check_recovery()
         async with self._router.resolve(RouteRequest(envelope, allow_create=False)) as route:
             try:
                 async with aclosing(self._transport.send_request_stream(route.targets[0], envelope)) as stream:
@@ -119,18 +137,20 @@ class StaticAgentClient(SouthboundAgentClient):
 def build_static_client(
     uri: str, *, shared_directory_layout: bool = False,
     ssl_context: ssl.SSLContext | None = None,
+    restart_agentserver: RestartAgentServer | None = None,
 ) -> SouthboundAgentClient:
     target = ConnectionTarget(TransportKind.WEBSOCKET, uri)
     control = FixedTargetControl(target)
     return StaticAgentClient(
         control, StaticRouter(control), StaticWebSocketTransport(target, ssl_context=ssl_context),
-        shared_directory_layout=shared_directory_layout,
+        shared_directory_layout=shared_directory_layout, restart_agentserver=restart_agentserver,
     )
 
 
 def assemble_client(
     extension: Any, *, mode: str, enterprise: bool, uri: str,
     ssl_context: ssl.SSLContext | None = None,
+    restart_agentserver: RestartAgentServer | None = None,
 ) -> AgentServerClient:
     """Reuse extension-owned clients and select the default fixed deployment.
 
@@ -141,7 +161,10 @@ def assemble_client(
 
     def websocket_factory() -> AgentServerClient:
         if not enterprise:
-            return build_static_client(uri, shared_directory_layout=True, ssl_context=ssl_context)
+            return build_static_client(
+                uri, shared_directory_layout=True, ssl_context=ssl_context,
+                restart_agentserver=restart_agentserver,
+            )
         client = WebSocketAgentServerClient(
             ping_interval=20.0, ping_timeout=600.0, ssl_context=ssl_context,
         )

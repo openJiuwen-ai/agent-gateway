@@ -60,6 +60,47 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 5. Start the cron scheduler, heartbeat and health checks, WebChannel, and the TUI route.
 6. Lazily load IM channels and their dependencies for entries present under `channels`.
 
+## Outbound target model
+
+Interactive channels (Web / TUI / ACP) resolve outbound targets in three classes with a
+fixed precedence: **request level > connection level > session level > explicit broadcast
+policy**. The first level that hits an open connection short-circuits.
+
+| Target class | Authoritative source |
+| --- | --- |
+| Request | Web `metadata.ws_id`, TUI request-correlation entries, ACP request contexts |
+| Connection | physical connection ids such as `routing_target.delivery.ws_id` |
+| Session | open connections of the session id / routing key |
+
+The resolution outcome is read-only and used only for diagnostic logs and test
+assertions; it does not change the return contract of `channel.send` /
+`dispatch_to_session`:
+
+- `delivered`: a single target was hit and delivered.
+- `no_target`: no candidate could be resolved.
+- `ambiguous`: several incompatible candidates at one level; **never delivered**, none is picked arbitrarily.
+- `disconnected`: a candidate exists but is closed; a closed request-level target is **not** degraded to session level.
+
+Invariants:
+
+- When a request-level target is gone, only two continuations are allowed: an A4P rebind, or the reconnect successor of the same subject and session. Other windows, other subjects, and connections past the grace period never inherit.
+- No level may fall back across users or across sessions.
+- Session-less broadcast is allowed only for explicit policies (cron push, cron status, health-check relay, proactive notification) and is never the fallback of a failed resolution.
+
+## Scenario baseline
+
+`channel_manager/catalog.py` is the single source of channel facts (pure data), and the
+repo tool `scripts/northbound_support_matrix.py` builds a read-only scenario view on top
+of it: the current scenario is derived from `JIUWENSWARM_RUNTIME_PROFILE` /
+`JIUWENSWARM_EDITION` (AgentOS first, then enterprise, otherwise personal), and each
+family gets a support state plus the normalization progress of the first refactor round.
+
+The tool is not shipped with the package, imports no channel implementation and triggers
+no assembly or start/stop; being listed in the catalog does not mean a scenario is fully
+supported, and restricted combinations (IM under AgentOS, proxy channels under
+personal/enterprise, plain A2A under enterprise) keep an explicit state. See the
+[northbound channel support matrix](../reference/northbound-support-matrix.md).
+
 ## Key design decisions
 
 - **One downstream connection + request-id multiplexing**: all clients share one AgentServer WebSocket instead of opening a downstream connection per client; responses and stream chunks are demultiplexed by request id.
@@ -82,4 +123,5 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 
 - [Documentation home](../../README.md)
 - [E2A protocol reference](../reference/e2a-protocol.md)
+- [Northbound channel support matrix](../reference/northbound-support-matrix.md)
 - [CLI and environment](../reference/cli-and-environment.md)

@@ -66,9 +66,8 @@ async def test_forward_delivers_unknown_method_string() -> None:
     )
     manager = _ChannelManager()
 
-    handled = await preprocessor.forward(_message("team.brand.new"), manager)
+    await preprocessor.forward(_message("team.brand.new"), manager)
 
-    assert handled is False
     assert len(manager.delivered) == 1
     assert manager.delivered[0].req_method == "team.brand.new"
 
@@ -94,3 +93,100 @@ async def test_for_channel_routes_unknown_method_string_as_passthrough() -> None
     assert forwarded is True
     assert len(manager.delivered) == 1
     assert manager.delivered[0].req_method == "team.brand.new"
+
+
+@pytest.mark.asyncio
+async def test_for_channel_skips_local_and_denied_methods() -> None:
+    preprocessor = MessagePreprocessor(
+        refresh_credentials=_noop,
+        normalize=_normalize_gateway_message,
+        inject_work_mode=lambda _msg: None,
+    )
+    manager = _ChannelManager()
+    handle = preprocessor.for_channel(
+        manager,
+        forward_methods=frozenset({"chat.send"}),
+        no_local_methods=frozenset(),
+        source_label="Web",
+        local_methods=frozenset({"session.list"}),
+    )
+
+    assert await handle(_message("session.list")) is False
+    assert await handle(_message("gateway.internal.ping")) is False
+    assert manager.delivered == []
+
+
+@pytest.mark.asyncio
+async def test_for_channel_injects_work_mode_for_session_create() -> None:
+    injected: list[Message] = []
+
+    def _inject(msg: Message) -> None:
+        injected.append(msg)
+        msg.params["work_mode"] = "code"
+
+    preprocessor = MessagePreprocessor(
+        refresh_credentials=_noop,
+        normalize=_normalize_gateway_message,
+        inject_work_mode=_inject,
+    )
+    manager = _ChannelManager()
+    handle = preprocessor.for_channel(
+        manager,
+        forward_methods=frozenset({"session.create"}),
+        no_local_methods=frozenset(),
+        source_label="Web",
+        local_methods=frozenset(),
+    )
+
+    await handle(_message(ReqMethod.SESSION_CREATE))
+
+    assert len(injected) == 1
+    assert manager.delivered[0].params["work_mode"] == "code"
+
+
+@pytest.mark.asyncio
+async def test_tui_inbound_never_invokes_registered_channel_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """守卫：真实 /tui 入站（含 register_ws 委托与转发）不得触发 TuiChannel 的入站回调。
+
+    TUI 入站只走 protocol_runtime -> InboundQueue -> preprocessor.forward；
+    TuiChannel 上的回调若被接线，本地方法与内部前缀方法会被直接投递给 AgentServer。
+    """
+    import dataclasses
+    import json
+
+    from agent_gateway.channel_manager.tui.tui_channel import TuiChannel, TuiChannelConfig
+    from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
+    from tests.unit_tests.gateway.test_app_gateway_acp import FakeWebSocket, build_server
+
+    monkeypatch.delenv("AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS", raising=False)
+    server = build_server()
+    channel = TuiChannel(TuiChannelConfig(enabled=True), _DummyBus())
+    calls: list[object] = []
+    channel.on_message(calls.append)
+    server.config.routes["/tui"] = dataclasses.replace(
+        server.config.routes["/tui"], ws_channel=channel,
+    )
+    forwarded: list[Message] = []
+
+    async def _on_message(msg: Message) -> None:
+        forwarded.append(msg)
+
+    server.on_message(_on_message)
+    await server.handle_raw_message_public(
+        FakeWebSocket(),
+        json.dumps(
+            {
+                "type": "req",
+                "id": "req-tui",
+                "method": "chat.send",
+                "params": {"session_id": "sess-tui", "content": "hi"},
+            }
+        ),
+        path="/tui",
+    )
+
+    assert len(forwarded) == 1
+    assert calls == []
+

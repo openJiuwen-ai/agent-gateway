@@ -19,7 +19,7 @@ from agent_gateway.extensions.agentos.agentos_router.stale_cleanup import (
 from agent_gateway.southbound.control.managed import ManagedSandboxControl
 from tests.unit_tests.extensions.test_agentos_router import (
     FakeRegistryClient,
-    FakeYuanRongClient,
+    FakeAdxControlClient,
     _router_client,
 )
 
@@ -32,10 +32,13 @@ class _CleanupRegistry:
         self.records = list(records)
         self.unregistered: list[str] = []
         self.list_calls = 0
+        self.list_error: Exception | None = None
 
     async def list_instances(self, **kwargs: Any) -> list[InstanceRecord]:
         self.list_calls += 1
         assert kwargs.get("include_unhealthy") is True
+        if self.list_error is not None:
+            raise self.list_error
         return list(self.records)
 
     async def unregister_instance(
@@ -80,25 +83,25 @@ def _record(*, user: str, framework: str, instance_id: str) -> InstanceRecord:
 
 @pytest.mark.asyncio
 async def test_cleanup_deletes_all_listed_sandboxes_and_unregisters() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     records = [
         _record(user="u1", framework="jiuwenswarm", instance_id="sbx-old-1"),
         _record(user="u2", framework="opencode", instance_id="sbx-old-2"),
     ]
     registry = _CleanupRegistry(records)
     processed = await cleanup_stale_sandboxes(
-        control=ManagedSandboxControl(yuanrong),
+        control=ManagedSandboxControl(backend),
         registry=registry,  # type: ignore[arg-type]
         agent_manager=AgentManager(),
     )
     assert processed == 2
-    assert yuanrong.delete_calls == ["sbx-old-1", "sbx-old-2"]
+    assert backend.delete_calls == ["sbx-old-1", "sbx-old-2"]
     assert registry.unregistered == [row.service_id for row in records]
 
 
 @pytest.mark.asyncio
 async def test_cleanup_continues_after_one_record_fails() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     records = [
         _record(user="u1", framework="jiuwenswarm", instance_id="sbx-boom"),
         _record(user="u2", framework="opencode", instance_id="sbx-ok"),
@@ -117,12 +120,12 @@ async def test_cleanup_continues_after_one_record_fails() -> None:
             return await super().list_all_agents()
 
     processed = await cleanup_stale_sandboxes(
-        control=ManagedSandboxControl(yuanrong),
+        control=ManagedSandboxControl(backend),
         registry=registry,  # type: ignore[arg-type]
         agent_manager=_FlakyManager(),
     )
     assert processed == 2
-    assert yuanrong.delete_calls == ["sbx-ok"]
+    assert backend.delete_calls == ["sbx-ok"]
     assert registry.unregistered == [instance_service_id("u2", "opencode")]
 
 
@@ -138,7 +141,7 @@ async def test_cleanup_does_not_unregister_service_upserted_during_delete() -> N
     stale = _record(user="u1", framework="jiuwenswarm", instance_id="sbx-old")
     other = _record(user="u2", framework="opencode", instance_id="sbx-stale")
 
-    class _EnvironmentCreatesLiveOnDelete(FakeYuanRongClient):
+    class _EnvironmentCreatesLiveOnDelete(FakeAdxControlClient):
         async def delete_sandbox(self, sandbox_id: str) -> None:
             await super().delete_sandbox(sandbox_id)
             if sandbox_id != stale.instance_id:
@@ -156,15 +159,15 @@ async def test_cleanup_does_not_unregister_service_upserted_during_delete() -> N
                 metadata={},
             )
 
-    yuanrong = _EnvironmentCreatesLiveOnDelete()
+    backend = _EnvironmentCreatesLiveOnDelete()
     registry = _CleanupRegistry([stale, other])
     await cleanup_stale_sandboxes(
-        control=ManagedSandboxControl(yuanrong),
+        control=ManagedSandboxControl(backend),
         registry=registry,  # type: ignore[arg-type]
         agent_manager=manager,
     )
-    assert yuanrong.delete_calls == ["sbx-old", "sbx-stale"]
-    assert "sbx-new" not in yuanrong.delete_calls
+    assert backend.delete_calls == ["sbx-old", "sbx-stale"]
+    assert "sbx-new" not in backend.delete_calls
     assert registry.unregistered == [other.service_id]
 
 
@@ -176,7 +179,7 @@ async def test_cleanup_cas_skips_unregister_when_row_retargeted() -> None:
     other = _record(user="u2", framework="opencode", instance_id="sbx-stale")
     registry = _CleanupRegistry([stale, other])
 
-    class _EnvironmentUpsertsRowOnDelete(FakeYuanRongClient):
+    class _EnvironmentUpsertsRowOnDelete(FakeAdxControlClient):
         async def delete_sandbox(self, sandbox_id: str) -> None:
             await super().delete_sandbox(sandbox_id)
             if sandbox_id != stale.instance_id:
@@ -186,13 +189,13 @@ async def test_cleanup_cas_skips_unregister_when_row_retargeted() -> None:
                 other,
             ]
 
-    yuanrong = _EnvironmentUpsertsRowOnDelete()
+    backend = _EnvironmentUpsertsRowOnDelete()
     await cleanup_stale_sandboxes(
-        control=ManagedSandboxControl(yuanrong),
+        control=ManagedSandboxControl(backend),
         registry=registry,  # type: ignore[arg-type]
         agent_manager=manager,
     )
-    assert yuanrong.delete_calls == ["sbx-old", "sbx-stale"]
+    assert backend.delete_calls == ["sbx-old", "sbx-stale"]
     assert registry.unregistered == [other.service_id]
 
 
@@ -224,13 +227,13 @@ async def test_cleanup_cas_skips_sibling_upsert_during_unregister() -> None:
             )
 
     registry = _RegistrySiblingUpsert([stale, other])
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     await cleanup_stale_sandboxes(
-        control=ManagedSandboxControl(yuanrong),
+        control=ManagedSandboxControl(backend),
         registry=registry,  # type: ignore[arg-type]
         agent_manager=AgentManager(),
     )
-    assert yuanrong.delete_calls == ["sbx-old", "sbx-stale"]
+    assert backend.delete_calls == ["sbx-old", "sbx-stale"]
     assert registry.unregistered == [other.service_id]
     assert [
         row.instance_id
@@ -253,21 +256,21 @@ class _FailAfterFirstSnapshot(AgentManager):
 
 @pytest.mark.asyncio
 async def test_cleanup_unregisters_when_live_service_refresh_fails_after_delete() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     stale = _record(user="u1", framework="jiuwenswarm", instance_id="sbx-stale")
     registry = _CleanupRegistry([stale])
     await cleanup_stale_sandboxes(
-        control=ManagedSandboxControl(yuanrong),
+        control=ManagedSandboxControl(backend),
         registry=registry,  # type: ignore[arg-type]
         agent_manager=_FailAfterFirstSnapshot(),
     )
-    assert yuanrong.delete_calls == ["sbx-stale"]
+    assert backend.delete_calls == ["sbx-stale"]
     assert registry.unregistered == [stale.service_id]
 
 
 @pytest.mark.asyncio
 async def test_cleanup_keeps_registry_row_when_live_sandbox_refresh_fails() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = _FailAfterFirstSnapshot()
 
     async def creator(info: AgentInfo) -> AgentInfo:
@@ -284,17 +287,17 @@ async def test_cleanup_keeps_registry_row_when_live_sandbox_refresh_fails() -> N
     live = _record(user="u1", framework="jiuwenswarm", instance_id="sbx-live")
     registry = _CleanupRegistry([live])
     await cleanup_stale_sandboxes(
-        control=ManagedSandboxControl(yuanrong),
+        control=ManagedSandboxControl(backend),
         registry=registry,  # type: ignore[arg-type]
         agent_manager=manager,
     )
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
     assert registry.unregistered == []
 
 
 @pytest.mark.asyncio
 async def test_cleanup_skips_live_sandbox_and_service() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     manager = AgentManager()
     live = AgentInfo(
         user_id="u1",
@@ -321,25 +324,25 @@ async def test_cleanup_skips_live_sandbox_and_service() -> None:
     ]
     registry = _CleanupRegistry(records)
     await cleanup_stale_sandboxes(
-        control=ManagedSandboxControl(yuanrong),
+        control=ManagedSandboxControl(backend),
         registry=registry,  # type: ignore[arg-type]
         agent_manager=manager,
     )
-    assert yuanrong.delete_calls == ["sbx-stale"]
+    assert backend.delete_calls == ["sbx-stale"]
     assert registry.unregistered == [instance_service_id("u2", "opencode")]
 
 
 @pytest.mark.asyncio
 async def test_connect_lists_and_clears_sandboxes_in_background() -> None:
-    yuanrong = FakeYuanRongClient()
+    backend = FakeAdxControlClient()
     records = [_record(user="u1", framework="opencode", instance_id="sbx-left")]
     registry = _CleanupRegistry(records)
-    client = _router_client(yuanrong, registry, AgentManager())  # type: ignore[arg-type]
-    await client.connect("http://yuanrong.test")
+    client = _router_client(backend, registry, AgentManager())  # type: ignore[arg-type]
+    await client.connect("http://adx.test")
     task = client._stale_cleanup_task
     assert task is not None
     await task
-    assert yuanrong.delete_calls == ["sbx-left"]
+    assert backend.delete_calls == ["sbx-left"]
     assert registry.unregistered == [records[0].service_id]
     await client.disconnect()
     assert client._stale_cleanup_task is None
@@ -347,9 +350,71 @@ async def test_connect_lists_and_clears_sandboxes_in_background() -> None:
 
 @pytest.mark.asyncio
 async def test_connect_skips_cleanup_when_registry_disabled() -> None:
-    yuanrong = FakeYuanRongClient()
-    client = _router_client(yuanrong, FakeRegistryClient(), AgentManager())
-    await client.connect("http://yuanrong.test")
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+    await client.connect("http://adx.test")
     assert client._stale_cleanup_task is None
-    assert yuanrong.delete_calls == []
+    assert backend.delete_calls == []
     await client.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_startup_cleanup_emits_unified_trigger_event(caplog) -> None:
+    """启动清扫必须纳入统一 cleanup_level 体系。
+
+    三级清理（延迟 / 空闲回收 / 启动清扫）需要能用一条命令对比，因此启动
+    清扫也要发出 ``sandbox.cleanup.triggered``，而不仅是既有的
+    ``sandbox.cleanup.startup``。
+    """
+    import logging
+
+    backend = FakeAdxControlClient()
+    # An empty registry keeps this test on the event path only: it must not
+    # depend on the per-record delete/unregister machinery, otherwise a
+    # regression in the event itself could be masked by an unrelated failure.
+    registry = _CleanupRegistry([])
+    with caplog.at_level(logging.INFO):
+        processed = await cleanup_stale_sandboxes(
+            control=ManagedSandboxControl(backend),
+            registry=registry,  # type: ignore[arg-type]
+            agent_manager=AgentManager(),
+        )
+
+    assert processed == 0
+    triggered = [
+        r for r in caplog.records
+        if "sandbox.cleanup.triggered" in r.getMessage()
+    ]
+    assert triggered, "startup cleanup did not emit the unified trigger event"
+    message = triggered[0].getMessage()
+    assert "cleanup_level=startup" in message
+    assert "processed=0" in message
+
+
+@pytest.mark.asyncio
+async def test_startup_cleanup_reports_trigger_when_registry_unreachable(caplog) -> None:
+    """注册中心启动瞬间不可达时也必须上报，否则 startup 计数恒为 0。
+
+    这是启动清扫最主要的故障源；早退路径保持静默会破坏三级清理的可比口径。
+    """
+    import logging
+
+    backend = FakeAdxControlClient()
+    registry = _CleanupRegistry([])
+    registry.list_error = RuntimeError("registry unreachable")
+    with caplog.at_level(logging.INFO):
+        processed = await cleanup_stale_sandboxes(
+            control=ManagedSandboxControl(backend),
+            registry=registry,  # type: ignore[arg-type]
+            agent_manager=AgentManager(),
+        )
+
+    assert processed == 0
+    triggered = [
+        r for r in caplog.records
+        if "sandbox.cleanup.triggered" in r.getMessage()
+    ]
+    assert triggered, "registry failure path must still report the startup pass"
+    message = triggered[0].getMessage()
+    assert "cleanup_level=startup" in message
+    assert "error=list_instances_failed" in message

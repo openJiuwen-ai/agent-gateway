@@ -64,7 +64,10 @@ async def test_delete_records_swallowed_failure_and_preserves_parent(monkeypatch
     parent = telemetry.start_gateway_trace("request", root=True)
     info = SimpleNamespace(user_id="user", agent_type="test", sandbox_id="sandbox", agent_id="agent", metadata={})
     agent = SimpleNamespace(info=info, is_creating=lambda: False)
-    manager = SimpleNamespace(get_agent=AsyncMock(return_value=agent), pop_agent=AsyncMock(return_value=agent))
+    manager = AgentManager()
+    pop_agent = AsyncMock(return_value=agent)
+    monkeypatch.setattr(manager, "get_agent", AsyncMock(return_value=agent))
+    monkeypatch.setattr(manager, "pop_agent", pop_agent)
     frontend = SimpleNamespace(delete_sandbox=AsyncMock(side_effect=TimeoutError()))
     registry = SimpleNamespace(unregister_agent=AsyncMock())
     client = AgentOSRouterClient(frontend, registry, manager)
@@ -86,7 +89,7 @@ async def test_delete_records_swallowed_failure_and_preserves_parent(monkeypatch
         assert deletion.attributes["cleanup.registry.unregister.outcome"] == "incomplete"
         assert deletion.attributes["cleanup.result"] == "partial"
         assert parent.outcome == "success"
-        client._agent_manager.pop_agent.assert_awaited_once()
+        pop_agent.assert_awaited_once()
         client._registry.unregister_agent.assert_awaited_once()
     finally:
         await client._drain_background_tasks()

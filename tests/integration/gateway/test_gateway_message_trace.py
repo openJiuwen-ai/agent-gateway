@@ -22,6 +22,7 @@ from e2a.wire_codec import encode_agent_response_for_wire, encode_agent_chunk_fo
 from e2a.message import ReqMethod
 
 from agent_gateway import app_gateway, telemetry
+from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
@@ -47,6 +48,14 @@ async def wait_for(predicate):
         while not predicate():
             await asyncio.sleep(0.001)
     await asyncio.wait_for(poll(), 5)
+
+
+def _build_test_preprocessor():
+    return MessagePreprocessor(
+        app_gateway._refresh_expired_login_credential,
+        app_gateway._normalize_gateway_message,
+        app_gateway._inject_session_work_mode,
+    )
 
 
 @pytest.fixture
@@ -327,8 +336,10 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
         agent_ref=AgentRef(mode='agent', id='default'), session_id='session',
     ))
 
+    preprocessor = _build_test_preprocessor()
+
     async def forward(msg):
-        await app_gateway._normalize_and_forward_message(msg, manager)
+        await preprocessor.forward(msg, manager)
         return True
 
     async def ack(ws, req_id, params, session_id, *, user_id=None):
@@ -451,8 +462,10 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, monke
         agent_ref=AgentRef(mode='agent', id='default'), session_id='session',
     ))
 
+    preprocessor = _build_test_preprocessor()
+
     async def forward(msg):
-        await app_gateway._normalize_and_forward_message(msg, manager)
+        await preprocessor.forward(msg, manager)
         return True
 
     manager.register_channel_with_inbound(channel, forward)
@@ -557,8 +570,10 @@ async def test_stream_business_delivery_without_tracing(collector, monkeypatch, 
         agent_ref=AgentRef(mode='agent', id='default'), session_id='session',
     ))
 
+    preprocessor = _build_test_preprocessor()
+
     async def forward(msg):
-        await app_gateway._normalize_and_forward_message(msg, manager)
+        await preprocessor.forward(msg, manager)
         return True
 
     async def ack(ws, req_id, params, session_id, *, user_id=None):

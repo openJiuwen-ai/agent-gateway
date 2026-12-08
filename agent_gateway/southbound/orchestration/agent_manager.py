@@ -131,6 +131,10 @@ class AgentPreCreateError(ValueError):
     """Creator failed before any sandbox creation; safe to retry."""
 
 
+class AgentInstanceLimitExceeded(AgentPreCreateError):
+    """A new Agent key was rejected because the process instance limit is full."""
+
+
 class AgentRebuildPending(ValueError):
     """Rebuild is still being reconciled by the router."""
 
@@ -493,11 +497,16 @@ class AgentManager:
         key_fields: Sequence[str] | str | None = None,
     ) -> None:
         self._key_fields = normalize_agent_key_fields(key_fields)
+        self._instance_limit_provider: Callable[[], int] | None = None
         self._runtimes: dict[AgentKey, AgentRuntime] = {}
         self._runtimes_lock = asyncio.Lock()
         self._creating_timeout_seconds = max(0.1, float(creating_timeout_seconds))
         # 用户连接计数：user_id → 当前活跃连接数
         self._user_connection_counts: dict[str, int] = {}
+
+    def bind_instance_limit(self, provider: Callable[[], int]) -> None:
+        """Bind the owning router's effective limit before serving requests."""
+        self._instance_limit_provider = provider
 
     @property
     def key_fields(self) -> tuple[str, ...]:
@@ -612,6 +621,15 @@ class AgentManager:
                     return existing.snapshot()
 
                 if existing is None:
+                    limit_provider = self._instance_limit_provider
+                    if limit_provider is not None:
+                        limit = limit_provider()
+                        count = len(self._runtimes)
+                        if limit > 0 and count >= limit:
+                            raise AgentInstanceLimitExceeded(
+                                "AGENT_INSTANCE_LIMIT_REACHED: "
+                                f"count={count}, limit={limit}"
+                            )
                     create_metadata = dict(metadata or {})
                     if resolved_trace_id:
                         create_metadata["trace_id"] = resolved_trace_id

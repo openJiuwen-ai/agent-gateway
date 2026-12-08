@@ -205,6 +205,74 @@ def get_nested_config_value(source: dict[str, Any], path: tuple[str, ...], defau
     return default if current is None else current
 
 
+def _selected_enterprise_bot_id(ws: Any) -> str | None:
+    """企业版且已选机器人时返回 bot_id；否则 ``None``（调用方保留 yaml 默认）。"""
+    try:
+        from agent_gateway.enterprise import is_enterprise
+    except Exception:  # noqa: BLE001
+        return None
+    if not is_enterprise():
+        return None
+    routing = getattr(ws, "_web_routing", None) or {}
+    bot_id = str(routing.get("bot_id") or "").strip()
+    return bot_id or None
+
+
+async def _resolve_enterprise_slot_template_row(
+    bot_id: str,
+    *,
+    slot: str,
+    table: str,
+) -> dict[str, Any] | None:
+    """按机器人 Agent 模板解析某个单值槽位的启用模板行。
+
+    Returns:
+        ``None``：无可用模板（调用方应 fail-closed）。
+        ``dict``：启用中的模板行。
+    """
+    from agent_gateway.enterprise.config.effective import db_queries
+    from agent_gateway.enterprise.config.effective.schemas import (
+        normalize_template_ref,
+    )
+
+    resources = await db_queries.list_records(
+        "instance_agent_resource",
+        filters={"enabled": True, "resource_id": bot_id},
+    )
+    if not resources:
+        return None
+    ref_template_id = str(resources[0].get("ref_template_id") or "").strip()
+    if not ref_template_id:
+        return None
+
+    templates = await db_queries.list_records(
+        "agent_template",
+        filters={"enabled": True, "template_id": ref_template_id},
+    )
+    if not templates:
+        return None
+
+    refs = normalize_template_ref(templates[0].get("template_ref"))
+    template_ids = [
+        str(tid).strip()
+        for tid in (refs.get(slot) or [])
+        if str(tid or "").strip()
+    ]
+    if not template_ids:
+        return None
+
+    rows = await db_queries.list_records(
+        table,
+        filters={"enabled": True, "template_id": template_ids},
+    )
+    by_id = {
+        str(row.get("template_id") or "").strip(): row
+        for row in rows
+        if str(row.get("template_id") or "").strip()
+    }
+    return next((by_id[tid] for tid in template_ids if tid in by_id), None)
+
+
 async def _overlay_enterprise_a2ui_panel(panel: dict[str, Any], ws: Any) -> None:
     """企业版 ``config.get``：用当前机器人 Agent 模板上的 A2UI 开关覆盖面板。
 
@@ -213,65 +281,13 @@ async def _overlay_enterprise_a2ui_panel(panel: dict[str, Any], ws: Any) -> None
     是否把 ``<a2ui-json>`` 渲成表单；权威源是 Manager → Gateway 的
     ``a2ui_template.a2ui_enabled``（经 agent 资源 → agent_template.template_ref.a2ui）。
     """
+    bot_id = _selected_enterprise_bot_id(ws)
+    if bot_id is None:
+        return
     try:
-        from agent_gateway.enterprise import is_enterprise
-    except Exception:  # noqa: BLE001
-        return
-    if not is_enterprise():
-        return
-
-    routing = getattr(ws, "_web_routing", None) or {}
-    bot_id = str(routing.get("bot_id") or "").strip()
-    if not bot_id:
-        # 未选机器人：保持 yaml 默认（fail-closed 为 false）
-        return
-
-    try:
-        from agent_gateway.enterprise.config.effective import db_queries
-        from agent_gateway.enterprise.config.effective.schemas import (
-            normalize_template_ref,
+        row = await _resolve_enterprise_slot_template_row(
+            bot_id, slot="a2ui", table="a2ui_template",
         )
-
-        resources = await db_queries.list_records(
-            "instance_agent_resource",
-            filters={"enabled": True, "resource_id": bot_id},
-        )
-        if not resources:
-            panel["a2ui_enabled"] = "false"
-            return
-        ref_template_id = str(resources[0].get("ref_template_id") or "").strip()
-        if not ref_template_id:
-            panel["a2ui_enabled"] = "false"
-            return
-
-        templates = await db_queries.list_records(
-            "agent_template",
-            filters={"enabled": True, "template_id": ref_template_id},
-        )
-        if not templates:
-            panel["a2ui_enabled"] = "false"
-            return
-
-        refs = normalize_template_ref(templates[0].get("template_ref"))
-        a2ui_ids = [
-            str(tid).strip()
-            for tid in (refs.get("a2ui") or [])
-            if str(tid or "").strip()
-        ]
-        if not a2ui_ids:
-            panel["a2ui_enabled"] = "false"
-            return
-
-        rows = await db_queries.list_records(
-            "a2ui_template",
-            filters={"enabled": True, "template_id": a2ui_ids},
-        )
-        by_id = {
-            str(row.get("template_id") or "").strip(): row
-            for row in rows
-            if str(row.get("template_id") or "").strip()
-        }
-        row = next((by_id[tid] for tid in a2ui_ids if tid in by_id), None)
         if row is None:
             panel["a2ui_enabled"] = "false"
             return
@@ -282,6 +298,42 @@ async def _overlay_enterprise_a2ui_panel(panel: dict[str, Any], ws: Any) -> None
             exc_info=True,
         )
         panel["a2ui_enabled"] = "false"
+
+
+async def _overlay_enterprise_recommendation_panel(
+    panel: dict[str, Any], ws: Any,
+) -> None:
+    """企业版 ``config.get``：用推荐模板覆盖话题/提示开关。
+
+    权威源是 ``recommendation_template``（经
+    ``agent_template.template_ref.recommendation``）。有机器人但无启用模板时
+    fail-closed 为 false，与 AgentServer ``apply_recommendation_config`` 对齐。
+    """
+    bot_id = _selected_enterprise_bot_id(ws)
+    if bot_id is None:
+        return
+    try:
+        row = await _resolve_enterprise_slot_template_row(
+            bot_id, slot="recommendation", table="recommendation_template",
+        )
+        if row is None:
+            panel["topic_recommendation_enabled"] = "false"
+            panel["prompt_suggestion_enabled"] = "false"
+            return
+        panel["topic_recommendation_enabled"] = (
+            "true" if bool(row.get("topic_enabled")) else "false"
+        )
+        panel["prompt_suggestion_enabled"] = (
+            "true" if bool(row.get("prompt_enabled")) else "false"
+        )
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "[config.get] enterprise recommendation panel overlay failed; "
+            "fail-closed",
+            exc_info=True,
+        )
+        panel["topic_recommendation_enabled"] = "false"
+        panel["prompt_suggestion_enabled"] = "false"
 
 
 async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
@@ -303,6 +355,8 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
         "task_full_duplex_enabled": (("experimental", "task_full_duplex_enabled"), False),
         "task_asr_enabled": (("experimental", "task_asr_enabled"), False),
         "permissions_enabled": (("permissions", "enabled"), False),
+        # yaml 缺省对齐个人版代码默认；企业有 bot 时由 recommendation overlay 覆盖。
+        "topic_recommendation_enabled": (("recommendation", "topic_enabled"), False),
         "prompt_suggestion_enabled": (("recommendation", "prompt_enabled"), True),
         "symphony_enabled": (("symphony", "enabled"), False),
     }
@@ -324,7 +378,49 @@ async def config_get_handler(channel: Any, ws: Any, req_id: str) -> None:
     panel["app_version"] = get_runtime_version()
     panel["runtime_platform"] = (os.getenv("JIUWENSWARM_RUNTIME_PLATFORM") or "").strip().lower() or "default"
     panel["setup_guide_enabled"] = "false"
+    # Authoritative swarmflow gate for the web landing page: the welcome
+    # session has no metadata snapshot, so the web client derives toggle
+    # visibility from this key. resolve_swarmflow is a synchronous process-store
+    # lookup, so it runs via to_thread off the event loop with an empty
+    # OwnerIdentity (unconditional policies only, same semantics as the
+    # recovery path). The enterprise import degrades like the a2ui overlay
+    # above: a missing bundle means the keys are simply not emitted. Community
+    # editions never emit the key — clients treat a missing key as allowed.
+    try:
+        from agent_gateway.enterprise.edition import is_enterprise
+    except Exception:  # noqa: BLE001 - enterprise bundle absent: degrade, keep the panel alive
+        is_enterprise = None
+    if is_enterprise is not None and is_enterprise():
+        try:
+            import asyncio as _asyncio
+
+            from agent_gateway.enterprise.team.quota_policy import OwnerIdentity
+            from agent_gateway.enterprise.team.swarmflow_policy import resolve_swarmflow
+
+            policy = await _asyncio.to_thread(resolve_swarmflow, OwnerIdentity())
+            if not isinstance(policy, dict):
+                logger.warning(
+                    "[config_panel] swarmflow policy resolve returned %s; failing closed",
+                    type(policy).__name__,
+                )
+                policy = None
+            allowed = isinstance(policy, dict) and policy.get("allowed") is True
+            panel["swarmflow_allowed"] = "true" if allowed else "false"
+            # Landing-page default for the toggle: only an explicitly delivered
+            # default_enabled mirrors as "on"; an undelivered key (management
+            # plane left it unset) keeps the toggle at its off default.
+            if isinstance(policy, dict) and "default_enabled" in policy:
+                panel["swarmflow_default_enabled"] = (
+                    "true" if policy.get("default_enabled") is True else "false"
+                )
+        except Exception:
+            logger.warning(
+                "[config_panel] swarmflow policy resolve failed; failing closed",
+                exc_info=True,
+            )
+            panel["swarmflow_allowed"] = "false"
     await _overlay_enterprise_a2ui_panel(panel, ws)
+    await _overlay_enterprise_recommendation_panel(panel, ws)
     await channel.send_response(ws, req_id, ok=True, payload=panel)
 
 

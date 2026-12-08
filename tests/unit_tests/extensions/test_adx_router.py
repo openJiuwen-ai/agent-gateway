@@ -151,6 +151,27 @@ async def test_adx_ws_retry_keeps_jitter_with_strict_headers(monkeypatch):
         await router.shutdown()
 
 
+@pytest.mark.parametrize('limit', [0, 1])
+async def test_instance_limit_applies_before_adx_create(monkeypatch, limit):
+    config = _config(monkeypatch)
+    config = replace(config, router=replace(config.router, max_instances_per_node=limit))
+    router, _ = _router(config)
+    await router.connect('')
+    try:
+        assert (await router.send_request(_request('alice', 'first'))).ok
+        second = await router.send_request(_request('bob', 'second'))
+        if limit:
+            assert not second.ok
+            assert 'AGENT_INSTANCE_LIMIT_REACHED' in second.payload['error']
+            assert len(router.test_api.creates) == 1
+        else:
+            assert second.ok
+            assert len(router.test_api.creates) == 2
+        assert (await router.send_request(_request('alice', 'reuse'))).ok
+    finally:
+        await router.shutdown()
+
+
 @pytest.mark.parametrize('failure', ['migration', 'uninitialized'])
 async def test_workspace_failure_blocks_only_its_user_and_is_retryable(monkeypatch, failure):
     from agent_gateway.extensions.adx.workspace import MIGRATION_ERROR_FILE

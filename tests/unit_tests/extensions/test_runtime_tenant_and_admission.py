@@ -261,6 +261,103 @@ def test_methodless_envelope_skips_resource_admission(enterprise_env, method):
     assert asyncio.run(agent_authorization.authorize_agent(_envelope(method))) is None
 
 
+# --------------------------------------------------------------------------- #
+# 企业版用户面：组织归属、规则里的 bot_id、主体来源
+# --------------------------------------------------------------------------- #
+
+
+def _envelope_with_groups(method, groups):
+    """入口随信封带上认证得出的组织列表；路由里的组织是 ``g``。"""
+    envelope = _envelope(method)
+    envelope.channel_context["user_groups"] = groups
+    return envelope
+
+
+def test_organization_outside_the_authenticated_list_is_denied(enterprise_env):
+    """规则与 user-backend 相同：group_id 必须属于认证得出的组织列表。"""
+    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+    enterprise_env.setattr(
+        agent_authorization, "_enterprise_checkers",
+        lambda: pytest.fail("membership is checked before the Agent resource"),
+    )
+    with pytest.raises(agent_authorization.FatalRouteError) as caught:
+        asyncio.run(
+            agent_authorization.authorize_agent(_envelope_with_groups("chat.send", {"org-a": "A"}))
+        )
+    assert caught.value.code == "FORBIDDEN"
+
+
+def test_organization_in_the_authenticated_list_is_allowed(enterprise_env):
+    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope_with_groups("chat.send", {"org-a": "A", "g": "G"}))
+    ) == ("g", "b", "u")
+
+
+@pytest.mark.parametrize("method", ["history.get", "session.delete", "session.rename"])
+def test_membership_is_required_for_every_admitted_method(enterprise_env, method):
+    """组织归属对范围内的方法一律核对，不随资源状态放宽。"""
+    _set_row(expires_at=datetime.now(timezone.utc) - timedelta(days=1))
+    with pytest.raises(agent_authorization.FatalRouteError) as caught:
+        asyncio.run(agent_authorization.authorize_agent(_envelope_with_groups(method, {"org-a": "A"})))
+    assert caught.value.code == "FORBIDDEN"
+
+
+def test_a_request_without_a_list_is_not_checked_for_membership(enterprise_env):
+    """不经过用户面入口的请求没有组织列表，判定与之前相同。"""
+    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+    assert asyncio.run(agent_authorization.authorize_agent(_envelope("chat.send"))) == ("g", "b", "u")
+
+
+def test_a_malformed_list_is_not_treated_as_a_list(enterprise_env):
+    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope_with_groups("chat.send", ["g"]))
+    ) == ("g", "b", "u")
+
+
+def test_methods_outside_admission_are_not_checked_for_membership(enterprise_env):
+    """带了 bot_id 但方法不在范围内：不做 Agent 准入，也不核对组织归属。"""
+    envelope = _envelope_with_groups("skills.list", {"org-a": "A"})
+    enterprise_env.setattr(
+        agent_authorization, "_enterprise_checkers",
+        lambda: pytest.fail("methods outside admission skip every Agent resource check"),
+    )
+    assert asyncio.run(agent_authorization.authorize_agent(envelope)) is None
+
+
+def test_business_parameters_cannot_supply_the_organization_list(enterprise_env):
+    """组织列表只认信封的 channel_context，不认客户端能填写的业务参数。"""
+    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+    envelope = _envelope("chat.send")
+    envelope.params = {"user_groups": {"org-a": "A"}}
+    assert asyncio.run(agent_authorization.authorize_agent(envelope)) == ("g", "b", "u")
+
+
+def test_the_rule_is_matched_with_the_real_bot_id_and_the_envelope_user(enterprise_env):
+    """规则匹配用到真实的 bot_id，用户取信封里的路由身份（用户面入口已用认证结果得出）。"""
+    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+    seen = []
+
+    def _record(expr, identity):
+        seen.append(dict(identity))
+        return True
+
+    enterprise_env.setattr(agent_authorization, "_enterprise_checkers", lambda: (_repo_getter, _record))
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope_with_groups("chat.send", {"g": "G"}))
+    ) == ("g", "b", "u")
+    assert seen == [{"group_id": "g", "bot_id": "b", "user_id": "u"}]
+
+
+def test_the_request_principal_carries_the_authenticated_user_and_organizations():
+    from agent_gateway.enterprise.user_plane_auth.platform_session_authenticator import GROUPS_KEY
+
+    request = agent_authorization._request_from_envelope(_envelope_with_groups("chat.send", {"g": "G"}))
+    assert request.principal.user_id == "u"
+    assert request.principal.extensions[GROUPS_KEY] == {"g": "G"}
+
+
 def test_new_resource_write_method_does_not_bypass_expiry(enterprise_env):
     _set_row(expires_at=datetime.now(timezone.utc) - timedelta(days=1))
     with pytest.raises(agent_authorization.FatalRouteError, match="denied"):

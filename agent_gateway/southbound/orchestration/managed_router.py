@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 from dataclasses import dataclass, field
 import logging
+import random
 import re
 import shlex
 import stat
@@ -331,6 +332,11 @@ _DISCONNECT_CLEANUP_IDLE_GRACE_SECONDS = 1.0
 # （_sandbox_idle_check_interval_seconds，默认 30 秒）。
 _FAILED_RUNTIME_RECLAIM_SECONDS = 300.0
 
+# 断连后的后台预重连：先随机错开首次尝试，再限制全局并发，避免平台恢复瞬间
+# 被大量在线沙箱同时重连打满。真实请求不经过这个并发上限。
+_PRE_RECONNECT_MAX_DELAY_SECONDS = 5.0
+_PRE_RECONNECT_MAX_CONCURRENCY = 4
+
 # 在线用户 READY 沙箱的低频探针：只查询平台状态，确认 failed/deleted/missing
 # 后才清理；网络错误、5xx、超时一律跳过，避免瞬时抖动误删。
 _SANDBOX_PROBE_INTERVAL_SECONDS = 300.0
@@ -352,6 +358,11 @@ _MAX_UNCERTAIN_CREATE_ATTEMPTS = 4
 _AUTO_RESUME_MAX_RETRIES = 3
 _AUTO_RESUME_INITIAL_BACKOFF_SECONDS = 0.5
 _AUTO_RESUME_MAX_BACKOFF_SECONDS = 2.0
+
+# 沙箱存量的低频可观测报告：每 5 分钟比对一次，只在存量变化时输出一行，
+# 避免稳定运行时持续刷日志。统计是纯只读快照，不 touch 空闲时钟，
+# 因此不影响空闲回收判定（READY + task_count==0 + 空闲超时）。
+_SANDBOX_INVENTORY_INTERVAL_SECONDS = 300.0
 
 # 注册中心写操作的指数退避重试：初始 1s、倍率 2、上限 30s。
 # 连接类错误（RegistryConnectionError / 5xx）按此退避重试直至成功、agent 被
@@ -740,9 +751,11 @@ class ManagedRouter(SouthboundAgentClient):
         # 单节点 agent 实例上限；0 = 不限制。配置项侧只提供取值，
         # 计数与准入由生命周期逻辑决定。
         self._max_instances_per_node = int(max_instances_per_node)
+        self._agent_manager.bind_instance_limit(lambda: self.max_instances_per_node)
         self._connect_warmup_enabled = bool(connect_warmup_enabled)
         self._probe_settings = probe_settings or DEFAULT_RUNTIME_PROBE_SETTINGS
         self._idle_reaper_task: asyncio.Task[None] | None = None
+        self._sandbox_inventory_task: asyncio.Task[None] | None = None
         self._stale_cleanup_task: asyncio.Task[None] | None = None
         self._sandbox_probe_task: asyncio.Task[None] | None = None
         self._server_ready = False
@@ -757,6 +770,11 @@ class ManagedRouter(SouthboundAgentClient):
         self._pending_cleanups: dict[str, asyncio.Task[None]] = {}
         # Web/TUI 连接预热：user_id → in-flight warmup task（同用户合并）
         self._warmup_tasks: dict[str, asyncio.Task[None]] = {}
+        # 断连后台预重连：instance_id → in-flight task（同一沙箱合并）
+        self._pre_reconnect_tasks: dict[str, asyncio.Task[None]] = {}
+        self._pre_reconnect_semaphore = asyncio.Semaphore(
+            _PRE_RECONNECT_MAX_CONCURRENCY
+        )
         # create 后走 Environment frontend 的 WS 代理直连 instance（不走 invoke 链路）：
         # instance_id(sandbox_id) → 已连接的 WebSocketAgentServerClient
         self._ws_pool = ManagedWebSocketPool(ws_client_factory or WebSocketAgentServerClient)
@@ -997,6 +1015,20 @@ class ManagedRouter(SouthboundAgentClient):
                     pending = True
                     continue
                 if deleted:
+                    # Count only actual deletions: emitting at scheduling time
+                    # would also count cleanups cancelled by a page refresh, and
+                    # make this level incomparable with network_failure.
+                    log_agentos(
+                        logger,
+                        logging.INFO,
+                        "sandbox.cleanup.triggered",
+                        user_id=user_id,
+                        session_id=session_id,
+                        sandbox_id=sandbox_id,
+                        agent_type=runtime.info.agent_type,
+                        instance=sandbox_id,
+                        cleanup_level="delayed",
+                    )
                     logger.info(
                         "[AgentOSRouter] delayed cleanup deleted agent: "
                         "user=%s session_id=%s sandbox_id=%s agent_type=%s",
@@ -1153,6 +1185,25 @@ class ManagedRouter(SouthboundAgentClient):
             try:
                 existing = await self._agent_manager.get_agent(user_id, agent_type)
                 if existing is not None and existing.is_failed():
+                    # This is the second way out of FAILED besides the idle
+                    # reaper's pop_failed_if_expired. Without a duration here
+                    # the "FAILED 存续时长" metric is unobservable for any
+                    # sandbox dropped by warmup. Report before discarding so the
+                    # value is never lost when the runtime goes away.
+                    failed_for = max(
+                        0.0, time.time() - float(existing.info.updated_at or 0.0),
+                    )
+                    log_agentos(
+                        logger,
+                        logging.INFO,
+                        "agent.state.failed_duration",
+                        user_id=user_id,
+                        agent_type=agent_type,
+                        sandbox_id=str(existing.info.sandbox_id or ""),
+                        instance=str(existing.info.sandbox_id or ""),
+                        seconds=round(failed_for, 3),
+                        path="warmup_discard",
+                    )
                     await self._agent_manager.discard_failed(
                         user_id, agent_type, expected_agent_id=existing.info.agent_id,
                     )
@@ -1467,6 +1518,7 @@ class ManagedRouter(SouthboundAgentClient):
         self._ensure_idle_reaper_task()
         self._ensure_stale_cleanup_task()
         self._ensure_sandbox_probe_task()
+        self._ensure_sandbox_inventory_task()
         for name, lifecycle in self._sandbox_lifecycles.items():
             self._schedule_retired_sandbox_cleanup(name, lifecycle)
 
@@ -1478,12 +1530,17 @@ class ManagedRouter(SouthboundAgentClient):
         await self._stop_idle_reaper_task()
         await self._stop_stale_cleanup_task()
         await self._stop_sandbox_probe_task()
+        await self._stop_sandbox_inventory_task()
         # 取消所有挂起的延迟清理任务
         for task in self._pending_cleanups.values():
             if not task.done():
                 task.cancel()
         self._pending_cleanups.clear()
         self._warmup_tasks.clear()
+        for task in self._pre_reconnect_tasks.values():
+            if not task.done():
+                task.cancel()
+        self._pre_reconnect_tasks.clear()
         for task in list(self._inflight_switches):
             if not task.done():
                 task.cancel()
@@ -1846,7 +1903,7 @@ class ManagedRouter(SouthboundAgentClient):
         instance_id: str,
         reason: str,
     ) -> None:
-        """南向实例 WS 断开：摘除死 client 缓存，并把既有延迟清理提前排上。
+        """南向实例 WS 断开：摘除死 client，在线时后台预重连，离线时排延迟清理。
 
         清理复用北向断连的 :meth:`_delayed_cleanup`（连接数复核 → task_count 复核 → pop_if_idle
         in-flight 请求持有 task_count 时会拒绝删除），不走 ``_cleanup_agent_on_network_failure``
@@ -1861,14 +1918,20 @@ class ManagedRouter(SouthboundAgentClient):
         await self._ws_pool.discard(instance_id, client)
         log_agentos(logger, logging.WARNING, "agent.ws.closed", user_id=user_id, session_id=session_id,
                     sandbox_id=instance_id, agent_type=agent_type, instance=instance_id, reason=reason)
-        if self._disconnect_cleanup_timeout_seconds <= 0:
-            # 与北向断连同一开关：<=0 关闭延迟清理路径
-            return
         if self._agent_manager.get_user_connection_count(user_id) > 0:
-            # 用户在线：实例真死由请求路径很快发现并走其网络失败清理
-            # （基于数据面真实异常，比这里更准）；控制面抖动时不抢跑。
+            # 用户在线：后台提前重连，避免下一条消息承担冷启动延迟。必须放在
+            # “延迟清理总开关”之前，关闭延迟清理的部署也要享受预重连。
+            await self._schedule_pre_reconnect(
+                user_id=user_id,
+                session_id=session_id,
+                agent_type=agent_type,
+                instance_id=instance_id,
+            )
             log_agentos(logger, logging.INFO, "agent.ws.cleanup.skip_online", user_id=user_id,
                         session_id=session_id, sandbox_id=instance_id, agent_type=agent_type, instance=instance_id)
+            return
+        if self._disconnect_cleanup_timeout_seconds <= 0:
+            # 与北向断连同一开关：<=0 关闭延迟清理路径
             return
         existing = self._pending_cleanups.get(user_id)
         if existing is not None and not existing.done():
@@ -1884,6 +1947,163 @@ class ManagedRouter(SouthboundAgentClient):
         self._pending_cleanups[user_id] = task
         self._background_tasks.add(task)
         task.add_done_callback(self._background_tasks.discard)
+
+    def _agent_key_values(self, session_id: str) -> dict[str, str] | None:
+        if "session_id" in self._agent_manager.key_fields and session_id:
+            return {"session_id": session_id}
+        return None
+
+    async def _schedule_pre_reconnect(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        agent_type: str,
+        instance_id: str,
+    ) -> None:
+        """Schedule one best-effort background reconnect for an online sandbox."""
+        if self._closed or not instance_id or not self._uses_websocket(agent_type):
+            return
+        existing = self._pre_reconnect_tasks.get(instance_id)
+        if existing is not None and not existing.done():
+            return
+        try:
+            runtime = await self._agent_manager.get_agent(
+                user_id, agent_type,
+                key_values=self._agent_key_values(session_id),
+            )
+        except Exception as exc:  # noqa: BLE001 - scheduling must not affect disconnect handling
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "agent.ws.pre_reconnect.schedule_fail",
+                user_id=user_id,
+                session_id=session_id,
+                sandbox_id=instance_id,
+                agent_type=agent_type,
+                instance=instance_id,
+                error=type(exc).__name__,
+            )
+            return
+        if (
+            runtime is None
+            or not runtime.is_ready()
+            or runtime.info.sandbox_id != instance_id
+        ):
+            return
+        with bind_request_trace(None):
+            task = asyncio.create_task(
+                self._pre_reconnect_impl(
+                    user_id=user_id,
+                    session_id=session_id,
+                    agent_type=agent_type,
+                    instance_id=instance_id,
+                    expected_agent_id=runtime.info.agent_id,
+                ),
+                name=f"agentos-pre-reconnect-{instance_id[:24]}",
+            )
+        self._pre_reconnect_tasks[instance_id] = task
+        self._background_tasks.add(task)
+
+        def _on_done(done: asyncio.Task[None]) -> None:
+            self._background_tasks.discard(done)
+            if self._pre_reconnect_tasks.get(instance_id) is done:
+                self._pre_reconnect_tasks.pop(instance_id, None)
+
+        task.add_done_callback(_on_done)
+        log_agentos(
+            logger,
+            logging.INFO,
+            "agent.ws.pre_reconnect.scheduled",
+            user_id=user_id,
+            session_id=session_id,
+            sandbox_id=instance_id,
+            agent_type=agent_type,
+            instance=instance_id,
+        )
+
+    async def _pre_reconnect_impl(
+        self,
+        *,
+        user_id: str,
+        session_id: str,
+        agent_type: str,
+        instance_id: str,
+        expected_agent_id: str,
+    ) -> None:
+        """Reconnect once after rechecking shutdown, online state and generation."""
+        try:
+            await asyncio.sleep(random.uniform(0.0, _PRE_RECONNECT_MAX_DELAY_SECONDS))
+            async with self._pre_reconnect_semaphore:
+                if self._closed:
+                    return
+                if self._agent_manager.get_user_connection_count(user_id) <= 0:
+                    self._log_pre_reconnect_skip(
+                        user_id, session_id, agent_type, instance_id, "user_offline",
+                    )
+                    return
+                runtime = await self._agent_manager.get_agent(
+                    user_id, agent_type,
+                    key_values=self._agent_key_values(session_id),
+                )
+                if runtime is None or not runtime.is_ready():
+                    self._log_pre_reconnect_skip(
+                        user_id, session_id, agent_type, instance_id, "no_runtime",
+                    )
+                    return
+                if (
+                    runtime.info.agent_id != expected_agent_id
+                    or runtime.info.sandbox_id != instance_id
+                ):
+                    self._log_pre_reconnect_skip(
+                        user_id, session_id, agent_type, instance_id, "generation_changed",
+                    )
+                    return
+                await self._get_ws_client(runtime)
+            log_agentos(
+                logger,
+                logging.INFO,
+                "agent.ws.pre_reconnect.ok",
+                user_id=user_id,
+                session_id=session_id,
+                sandbox_id=instance_id,
+                agent_type=agent_type,
+                instance=instance_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - background recovery is best-effort only
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "agent.ws.pre_reconnect.fail",
+                user_id=user_id,
+                session_id=session_id,
+                sandbox_id=instance_id,
+                agent_type=agent_type,
+                instance=instance_id,
+                error=type(exc).__name__,
+            )
+
+    @staticmethod
+    def _log_pre_reconnect_skip(
+        user_id: str,
+        session_id: str,
+        agent_type: str,
+        instance_id: str,
+        reason: str,
+    ) -> None:
+        log_agentos(
+            logger,
+            logging.INFO,
+            "agent.ws.pre_reconnect.skip",
+            user_id=user_id,
+            session_id=session_id,
+            sandbox_id=instance_id,
+            agent_type=agent_type,
+            instance=instance_id,
+            reason=reason,
+        )
 
     async def send_request(
         self,
@@ -2997,6 +3217,73 @@ class ManagedRouter(SouthboundAgentClient):
         except asyncio.CancelledError:
             pass
 
+    def _ensure_sandbox_inventory_task(self) -> None:
+        if self._closed:
+            return
+        if self._sandbox_inventory_task is not None and not self._sandbox_inventory_task.done():
+            return
+        with bind_request_trace(None):
+            self._sandbox_inventory_task = asyncio.create_task(
+                self._sandbox_inventory_loop(),
+                name="agentos-sandbox-inventory",
+            )
+
+    async def _stop_sandbox_inventory_task(self) -> None:
+        task = self._sandbox_inventory_task
+        self._sandbox_inventory_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def _sandbox_inventory_counts(self) -> dict[str, int]:
+        """Count live sandboxes by state. Read-only: never touches the idle clock.
+
+        ``list_all_agents`` returns detached snapshots, so this cannot influence
+        idle reclamation (which keys off READY + task_count==0 + staleness).
+        """
+        counts = {"ready": 0, "creating": 0, "failed": 0, "total": 0}
+        for runtime in await self._agent_manager.list_all_agents():
+            counts["total"] += 1
+            if runtime.is_ready():
+                counts["ready"] += 1
+            elif runtime.is_creating():
+                counts["creating"] += 1
+            elif runtime.is_failed():
+                counts["failed"] += 1
+        return counts
+
+    async def _sandbox_inventory_loop(self) -> None:
+        """Report sandbox inventory when it changes, plus one baseline at start.
+
+        Stable runs stay silent so the report does not become log noise; the
+        baseline line makes the timeline reconstructible even when the first
+        change happens long after startup.
+        """
+        previous: dict[str, int] | None = None
+        while not self._closed:
+            try:
+                counts = await self._sandbox_inventory_counts()
+            except Exception:  # noqa: BLE001 - one bad pass must not kill the loop
+                logger.exception("[AgentOS] sandbox inventory pass failed")
+                await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
+                continue
+            if counts != previous:
+                log_agentos(
+                    logger,
+                    logging.INFO,
+                    "sandbox.inventory",
+                    ready=counts["ready"],
+                    creating=counts["creating"],
+                    failed=counts["failed"],
+                    total=counts["total"],
+                )
+                previous = counts
+            await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
+
     async def _sandbox_probe_loop(self) -> None:
         while not self._closed:
             await asyncio.sleep(_SANDBOX_PROBE_INTERVAL_SECONDS)
@@ -3168,9 +3455,12 @@ class ManagedRouter(SouthboundAgentClient):
         re-checks READY / ``task_count == 0`` / staleness under the manager
         lock, so a concurrent acquire can never lose its sandbox.
         """
-        reaped = await self._reap_stale_failed_once()
+        reaped_failed = await self._reap_stale_failed_once()
+        reaped = reaped_failed
         if not self._idle_reaper_enabled():
+            self._report_idle_reaper(reaped_failed, 0)
             return reaped
+        reaped_idle = 0
         for key in await self._agent_manager.list_keys():
             values = dict(zip(self._agent_manager.key_fields, key, strict=False))
             user_id = str(values.pop("user_id", "") or "").strip()
@@ -3198,7 +3488,28 @@ class ManagedRouter(SouthboundAgentClient):
                 continue
             if deleted:
                 reaped += 1
+                reaped_idle += 1
+        self._report_idle_reaper(reaped_failed, reaped_idle)
         return reaped
+
+    def _report_idle_reaper(self, reaped_failed: int, reaped_idle: int) -> None:
+        """Emit the cleanup trigger event once, after both reclaim passes ran.
+
+        FAILED 超龄回收与空闲回收是两个不同的触发源，必须分别计数：早期版本
+        只在 FAILED 回收后发事件，导致真正的空闲回收（最常见路径）完全不产生
+        事件，且 ``reaped`` 与 ``cleanup_level`` 语义不符。
+        """
+        if reaped_failed <= 0 and reaped_idle <= 0:
+            return
+        log_agentos(
+            logger,
+            logging.INFO,
+            "sandbox.cleanup.triggered",
+            cleanup_level="idle_reaper",
+            reaped_failed=reaped_failed,
+            reaped_idle=reaped_idle,
+            reaped=reaped_failed + reaped_idle,
+        )
 
     async def _reap_stale_failed_once(self) -> int:
         """Remove FAILED runtimes older than the reclaim threshold.
@@ -4254,6 +4565,19 @@ class ManagedRouter(SouthboundAgentClient):
         if await self._managed_control.retain_after_disconnect(
             info.sandbox_id, info.metadata.get("runtime_spec") or {}, builtin=info.agent_type == BUILTIN_AGENT_TYPE,
         ):
+            # Not counted as a cleanup, but must stay visible: this is the half of
+            # the network-jitter signal where the platform kept the sandbox, and
+            # without it consumers would read network_failure as "all failures".
+            log_agentos(
+                logger,
+                logging.INFO,
+                "sandbox.cleanup.retained",
+                user_id=info.user_id,
+                sandbox_id=str(info.sandbox_id or ""),
+                agent_type=info.agent_type,
+                instance=str(info.sandbox_id or ""),
+                reason=reason,
+            )
             if await self._agent_manager.is_current(runtime):
                 await self._close_ws_client(info.sandbox_id)
             return
@@ -4286,6 +4610,23 @@ class ManagedRouter(SouthboundAgentClient):
                 info.user_id,
                 info.agent_type,
                 str(info.sandbox_id or ""),
+            )
+
+        if deleted:
+            # Count only actual deletions, matching the delayed level: a sandbox
+            # kept by retain_after_disconnect, or a delete_agent that returned
+            # False, must not inflate the cleanup count.
+            log_agentos(
+                logger,
+                logging.INFO,
+                "sandbox.cleanup.triggered",
+                user_id=info.user_id,
+                session_id=session_id,
+                sandbox_id=str(info.sandbox_id or ""),
+                agent_type=info.agent_type,
+                instance=str(info.sandbox_id or ""),
+                cleanup_level="network_failure",
+                reason=reason,
             )
 
         # 故障强删成功后，在线用户直接后台预热，避免下一条消息再等冷启动。
@@ -4430,11 +4771,45 @@ class ManagedRouter(SouthboundAgentClient):
         # response after accepting the request. In both cases give that kill
         # time to complete before a positive observation can trigger a retry.
         lifecycle.retired_delete_attempts += 1
+        # This runs inside an unbounded retry loop, so log sparsely like the
+        # neighbouring cleanup paths do (see _RETIRED_SANDBOX_LOG_EVERY usage);
+        # an unconditional INFO here floods logs for a stuck sandbox.
+        if (
+            lifecycle.retired_delete_attempts == 1
+            or lifecycle.retired_delete_attempts % _RETIRED_SANDBOX_LOG_EVERY == 0
+        ):
+            log_agentos(
+                logger,
+                logging.INFO,
+                "sandbox.delete.retry",
+                sandbox_id=str(lifecycle.retired_instance or ""),
+                instance=str(lifecycle.retired_instance or ""),
+                attempt=lifecycle.retired_delete_attempts,
+            )
+        else:
+            log_agentos(
+                logger,
+                logging.DEBUG,
+                "sandbox.delete.retry",
+                sandbox_id=str(lifecycle.retired_instance or ""),
+                instance=str(lifecycle.retired_instance or ""),
+                attempt=lifecycle.retired_delete_attempts,
+            )
         retry_delay = max(1.0, self._probe_settings.wait_running_interval_seconds)
         try:
             async with asyncio.timeout(self._probe_settings.wait_running_timeout_seconds):
                 await self._managed_control.delete(lifecycle.retired_instance)
             lifecycle.retired_last_error = ""
+            # Terminal success summary: the per-attempt logs are sparse, so the
+            # total retry count would otherwise be unrecoverable at INFO level.
+            log_agentos(
+                logger,
+                logging.INFO,
+                "sandbox.delete.done",
+                sandbox_id=str(lifecycle.retired_instance or ""),
+                instance=str(lifecycle.retired_instance or ""),
+                attempts=lifecycle.retired_delete_attempts,
+            )
         except (AgentRequestNotSentError, AgentDeleteRejectedError) as exc:
             lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
             retry_delay = max(0.01, self._probe_settings.wait_running_interval_seconds)

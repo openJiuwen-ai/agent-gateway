@@ -30,6 +30,8 @@
 
 ### 上游入口
 
+AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 后，预检和运行请求均使用 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 校验来源。[AG-UI 接入指南](../AG-UI.md)
+
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel 绑定地址 |
@@ -102,7 +104,7 @@ health_check:
 | `<root>/profile/agent/sessions/` | 会话数据（由 AgentServer 写入） |
 | `<root>/logs/agent/` | Gateway、AgentServer 与汇总日志 |
 | `<root>/.gateway.lock` | 工作区单例锁 |
-| `<root>/profile/agent/home/cron_jobs.json` | 定时任务存储（Gateway 维护） |
+| `<root>/profile/gateway/cron/cron_jobs.json` | 定时任务存储（Gateway 维护） |
 
 其中 `<root>` = `AGENT_GATEWAY_DATA_DIR`（若设置），否则为 `AGENT_GATEWAY_HOME/.jiuwenswarm`。
 

@@ -799,6 +799,9 @@ class ChannelManager(ABC):
                     msg.channel_id,
                 )
             channel = self._get_channel_by_id(msg.channel_id)
+            # 可选能力适配：``reject_inbound`` 只有交互式通道（当前为 Web）实现，
+            # 且这些通道都是单实例，按 channel_id 取首个实例即可精确回执；
+            # 多实例族（IM）不实现该能力，继续在队列上背压而不丢消息。
             reject = getattr(channel, "reject_inbound", None)
             if callable(reject) and await self._reject_inbound_busy(msg, reject):
                 return
@@ -1078,16 +1081,9 @@ class ChannelManager(ABC):
                 # ── 企业飞书（feishu_enterprise:<app_id>）不进此分支：一 channel_id 一 bot 无需 fan-out，
                 # 且其 cron 推送的 feishu_chat_id 是创建任务时绑定的特定群（来自 routing_sid 的
                 # feishu::chat_id::bot_id::...，见 scheduler._push_to_targets），清掉会误投到 last_* 的群。
-                from e2a.message import EventType as _EventType
-                _is_feishu_fanout = (
-                    isinstance(msg.channel_id, str)
-                    and msg.channel_id == ChannelType.FEISHU.value
-                    and (
-                        (getattr(msg, "id", "") or "").startswith("cron-push-")
-                        or getattr(msg, "event_type", None) == _EventType.HEALTH_CHECK_RELAY
-                    )
-                )
-                if _is_feishu_fanout:
+                from agent_gateway.routing.outbound_policy import is_feishu_family_fanout
+
+                if is_feishu_family_fanout(msg):
                     targets = self._personal_feishu_channels()
                     if not targets:
                         delivery_reason = "no_channel"
