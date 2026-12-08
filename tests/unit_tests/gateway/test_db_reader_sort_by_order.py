@@ -78,3 +78,25 @@ def test_aware_datetimes_ordered_chronologically():
     # 北京 10:00 = 02:00 UTC，早于 UTC 10:00 → 时刻序 [1, 2]
     assert _ids(sort_by_order(rows, "ts")) == [1, 2]
     assert _ids(sort_by_order(rows, "ts DESC")) == [2, 1]
+
+
+def test_large_integers_ordered_exactly():
+    """超过 2^53 的整数（雪花 ID / 纳秒时间戳）不得经 float() 丢精度。
+
+    float 分支会把这些相邻整数映射到同一个 key，稳定排序退回输入顺序、
+    静默错序（检视意见）；纯 int 短路保留原值后排序精确。
+    """
+    base = 2 ** 62
+    rows = [
+        {"id": 1, "v": base + 1},
+        {"id": 2, "v": base},
+        {"id": 3, "v": base + 2},
+    ]
+    assert _ids(sort_by_order(rows, "v")) == [2, 1, 3]
+    assert _ids(sort_by_order(rows, "v DESC")) == [3, 1, 2]
+
+
+def test_bool_still_numeric_group_with_float_semantics():
+    """bool（int 子类但不走纯 int 短路）与 int/float 同数值组比较正常。"""
+    rows = [{"id": 1, "v": True}, {"id": 2, "v": 3}, {"id": 3, "v": 0.5}]
+    assert _ids(sort_by_order(rows, "v")) == [3, 1, 2]

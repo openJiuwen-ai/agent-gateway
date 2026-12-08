@@ -95,6 +95,13 @@ def sort_by_order(rows: list[dict[str, Any]], order_by: str) -> list[dict[str, A
         value = row.get(field)
         if value is None:
             return (-1, 0)
+        if type(value) is int:
+            # 纯 int 短路保留原值：float() 对超过 2^53 的整数（64 位雪花 ID、
+            # 纳秒级时间戳）会丢失精度，相邻整数映射到同一个 key，稳定排序
+            # 退回输入顺序、静默错序（检视意见）。bool 是 int 子类但不属于
+            # 此分支（type 精确匹配），走 float 得 0.0/1.0，与 int/float 的
+            # 数值组互比精确且不引入 TypeError。
+            return (0, value)
         try:
             # float 而非 int：int("50")/int(Decimal("1.2")) 会截断失序，
             # int(float("inf")) 抛 OverflowError；float 对三者都保序且不抛
