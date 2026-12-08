@@ -65,8 +65,16 @@ from agent_gateway.common.ws_diagnostics import (
     format_ws_diagnostics,
 )
 from agent_gateway.trace_context import trace_context_from_headers
+from agent_gateway.routing import outbound_policy
 from agent_gateway.routing.base_ws_channel import BaseWsChannel
 from agent_gateway.routing.keys import AgentRef, RoutingKey
+from agent_gateway.routing.outbound_resolution import (
+    REATTACH_GRACE_SECONDS,
+    OutboundOutcome,
+    OutboundResolution,
+    TargetLevel,
+    log_outbound_resolution,
+)
 from agent_gateway.routing.session_sharing import RoutingTarget
 
 if TYPE_CHECKING:
@@ -77,6 +85,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _WEB_CONNECTION_USER_ID_ATTR = "_web_connection_user_id"
+# 连接注册时刻：断连清理晚于新连接注册时，用它区分「重连后继」与「早已在的其他窗口」。
+_WEB_REGISTERED_AT_ATTR = "_web_registered_at"
+# 断连窗口的重连宽限期：原连接的在途输出只允许沿同一主体、同一会话的
+# 后继连接续投，宽限之外或其他窗口一律不再继承。与 TUI 共用同一取值。
+_WEB_REATTACH_GRACE_SECONDS = REATTACH_GRACE_SECONDS
+_WEB_DETACHED_ORIGINS_KEPT = 64
+
+
+@dataclass
+class _DetachedWebOrigin:
+    """一个已断开 Web 连接为哪些会话保留在途输出续投资格."""
+
+    user_id: str | None
+    session_ids: frozenset[str]
+    expires_at: float
+    successor_ws_id: str = ""
+    registered_at: float | None = None  # 被断开连接自身的建立时刻，用于「后注册」判定。
 
 
 def _trace_context_from_ws(ws: Any) -> dict[str, str]:
@@ -352,9 +377,11 @@ class WebChannel(BaseWsChannel):
         self._expert_processing_requests: dict[str, set[tuple[str, str]]] = {}
         # session_id -> 重新绑定的 ws_id: 刷新后经新连接完成 A4P 授权
         # (complete/reject) 时登记，把该恢复 turn 的迟到事件只投给这个 ws。
-        # 未登记时，原连接已断开的事件落到 session 桶，投给重连后的新连接。
+        # 未登记时，请求级目标失效且无同主体重连谱系的事件明确丢弃。
         # turn 的终态事件送达后解除绑定。
         self._a4p_rebound_ws: dict[str, str] = {}
+        # 已断连连接为在途输出保留的续投资格，仅同一主体、同一会话的后继连接可接管。
+        self._detached_origins: dict[str, _DetachedWebOrigin] = {}
         # Bounded, connection-independent hints; Host remains authorization authority.
         self._a4p_request_routes: OrderedDict[tuple[str, str, str, str], RoutingKey] = OrderedDict()
         # Git diff 监控注册表(设计文档阶段10):由 app_gateway 在启动期注入,
@@ -655,6 +682,148 @@ class WebChannel(BaseWsChannel):
 
     async def unregister_request_outbound(self, outbound: Any) -> None:
         await self.delivery.unregister(outbound)
+
+    # ── 请求级关联与重连谱系 ──────────────────────────────
+
+    async def register_ws(
+        self,
+        ws: Any,
+        routing_key: RoutingKey | None,
+        *,
+        evict_previous: bool = False,
+    ) -> None:
+        if getattr(ws, _WEB_REGISTERED_AT_ATTR, None) is None:
+            # 只记连接建立时刻：带显式 session_id 的每条请求都会重新 register_ws，
+            # 若每次刷新，早已在的窗口会被误判成「后注册」的重连后继。
+            setattr(ws, _WEB_REGISTERED_AT_ATTR, time.monotonic())
+        await super().register_ws(ws, routing_key, evict_previous=evict_previous)
+        if routing_key is not None and routing_key.session_id:
+            self._claim_detached_origin(ws, routing_key.session_id)
+
+    async def unregister_ws(self, ws: Any) -> list[RoutingKey]:
+        # The socket's sessions must be read before the shared index drops them.
+        sessions = {rk.session_id for rk in self.routing_keys_for(ws) if rk.session_id}
+        sessions.update(self._ws_sessions.get(id(ws), ()))
+        affected = await super().unregister_ws(ws)
+        self._remember_detached_origin(ws, sessions)
+        return affected
+
+    def _remember_detached_origin(self, ws: Any, session_ids: set[str]) -> None:
+        ws_id = str(getattr(ws, "_jiuwen_ws_id", "") or "")
+        if not ws_id or not session_ids:
+            return
+        now = time.monotonic()
+        for stale in [key for key, record in self._detached_origins.items() if record.expires_at <= now]:
+            self._detached_origins.pop(stale, None)
+        while len(self._detached_origins) >= _WEB_DETACHED_ORIGINS_KEPT:
+            self._detached_origins.pop(next(iter(self._detached_origins)), None)
+        record = _DetachedWebOrigin(
+            user_id=self.connection_user_id(ws),
+            session_ids=frozenset(session_ids),
+            expires_at=now + _WEB_REATTACH_GRACE_SECONDS,
+            registered_at=getattr(ws, _WEB_REGISTERED_AT_ATTR, None),
+        )
+        self._detached_origins[ws_id] = record
+        self._claim_registered_successor(ws, record)
+
+    def _claim_registered_successor(self, ws: Any, record: _DetachedWebOrigin) -> None:
+        """断连清理可能晚于新连接注册，此时在已注册连接里补认领一次.
+
+        只认领比被断开的连接注册更晚、同一主体、同一会话的唯一连接；更早就在的
+        其他窗口不算重连后继，不继承在途输出。
+        """
+        dropped_at = getattr(ws, _WEB_REGISTERED_AT_ATTR, None)
+        if dropped_at is None:
+            return
+        candidates: dict[int, Any] = {}
+        for rk, ws_list in self._clients_by_key.items():
+            if rk.session_id not in record.session_ids:
+                continue
+            for peer in ws_list:
+                registered_at = getattr(peer, _WEB_REGISTERED_AT_ATTR, None)
+                if (
+                    peer is ws
+                    or getattr(peer, "closed", False)
+                    or registered_at is None
+                    or registered_at <= dropped_at
+                    or self.connection_user_id(peer) != record.user_id
+                ):
+                    continue
+                candidates[id(peer)] = peer
+        if len(candidates) != 1:
+            return
+        record.successor_ws_id = str(
+            getattr(next(iter(candidates.values())), "_jiuwen_ws_id", "") or ""
+        )
+        logger.debug(
+            "[WebChannel] outbound lineage adopted on disconnect: successor=%s",
+            record.successor_ws_id,
+        )
+
+    def _claim_detached_origin(self, ws: Any, session_id: str) -> None:
+        """Link a socket registered after the drop to the dropped socket of the same session.
+
+        主体两侧都为空（个人版或未解析出身份的连接）时按同会话认领，无法区分匿名
+        连接之间的主体；已知主体不一致时一律不认领。
+        """
+        if not self._detached_origins:
+            return
+        now = time.monotonic()
+        user_id = self.connection_user_id(ws)
+        registered_at = getattr(ws, _WEB_REGISTERED_AT_ATTR, None)
+        matches = [
+            record for record in self._detached_origins.values()
+            if not record.successor_ws_id
+            and record.expires_at > now
+            and session_id in record.session_ids
+            and record.user_id == user_id
+            and registered_at is not None
+            and record.registered_at is not None
+            and registered_at > record.registered_at
+        ]
+        if len(matches) != 1:
+            return
+        record = matches[0]
+        record.successor_ws_id = str(getattr(ws, "_jiuwen_ws_id", "") or "")
+        logger.debug(
+            "[WebChannel] outbound lineage adopted: session_id=%s successor=%s",
+            session_id, record.successor_ws_id,
+        )
+
+    def _lineage_peer(self, origin_ws_id: str, session_id: str) -> Any | None:
+        """Follow the successor chain of a dropped request connection.
+
+        后继只由同一主体的连接认领（匿名连接按同会话认领），链条不跨已知主体；
+        其他窗口与无会话归属的消息都不继承。
+        """
+        if not session_id:
+            return None
+        current = str(origin_ws_id or "")
+        seen: set[str] = set()
+        while current and current not in seen:
+            seen.add(current)
+            record = self._detached_origins.get(current)
+            if record is None or record.expires_at <= time.monotonic() or not record.successor_ws_id:
+                return None
+            current = record.successor_ws_id
+            peer = self._lookup_peer(current)
+            if peer is None:
+                continue
+            if peer not in self._peers_for_session(session_id):
+                return None
+            return peer
+        return None
+
+    def _inherit_request_target(self, msg: Message, request_ws_id: str) -> Any | None:
+        """请求级目标失效时的唯一续投口：A4P 改绑优先，其次同主体重连谱系."""
+        rebound_ws = self._rebound_ws_for(msg)
+        if rebound_ws is not None:
+            return rebound_ws
+        return self._lineage_peer(request_ws_id, str(msg.session_id or ""))
+
+    @staticmethod
+    def _log_outbound_resolution(msg: Message, resolution: OutboundResolution) -> None:
+        log_outbound_resolution(logger, "[WebChannel]", msg, resolution)
 
     def _lookup_peer(self, peer_id: str) -> Any | None:
         """Resolve WS peer or HTTP outbound by id (metadata.ws_id / delivery.ws_id)."""
@@ -1379,6 +1548,7 @@ class WebChannel(BaseWsChannel):
             await asyncio.gather(*close_tasks, return_exceptions=True)
         self._clients_by_key.clear()
         self._expert_processing_requests.clear()
+        self._detached_origins.clear()
         await self.delivery.clear()
 
         watcher = getattr(self, "web_registry_watcher", None)
@@ -1717,8 +1887,7 @@ class WebChannel(BaseWsChannel):
 
         # 企业版团队直播只交给登记了这个 session 的浏览器订阅。
         # 没有订阅的网关丢掉，避免多台网关各画一遍。
-        live_metadata = msg.metadata if isinstance(getattr(msg, "metadata", None), dict) else {}
-        if str(live_metadata.get("delivery_scope") or "") == "session_live":
+        if outbound_policy.is_session_live(msg):
             peers = {
                 peer
                 for peer in self._peers_for_session(str(getattr(msg, "session_id", "") or ""))
@@ -1741,7 +1910,7 @@ class WebChannel(BaseWsChannel):
         # 按常规 session_id 路由会被当作"无连接"丢弃。探活状态是全局的（非会话级），
         # 前端 setHeartbeatStatus 也是全局 store，因此直接广播给所有 web 客户端。
         # 与 wechat 等 IM 渠道在 send() 中对 HEALTH_CHECK_RELAY 的专属分支对齐。
-        if msg.event_type == EventType.HEALTH_CHECK_RELAY:
+        if outbound_policy.is_health_check_relay(msg):
             # gateway.heartbeat 仅观察，不参与广播决策；超时/异常内部吞掉。
             from agent_gateway.extensions_v2 import observe_gateway_heartbeat
 
@@ -1763,7 +1932,7 @@ class WebChannel(BaseWsChannel):
             )
             return
 
-        if self._resolve_event_name(msg) == "cron.run.updated":
+        if outbound_policy.is_cron_run_updated(msg):
             frame = self._serialize_frame(msg, None)
             for client in self.clients:
                 if not self._matches_cron_recipient(client, msg):
@@ -1774,10 +1943,7 @@ class WebChannel(BaseWsChannel):
         # ── 定时任务推 web：不绑定旧 session_id，以支持关闭 tab/换设备；但在
         # AgentOS 下必须按 job.user_id 限定接收者。空 user_id 是历史单用户任务，
         # 仍保持原有广播行为。
-        payload = msg.payload
-        cron_payload = payload.get("cron") if isinstance(payload, dict) else None
-        is_cron_push = isinstance(cron_payload, dict) and not payload.get("cron_session_stream")
-        if msg.event_type == EventType.CHAT_FINAL and is_cron_push:
+        if msg.event_type == EventType.CHAT_FINAL and outbound_policy.is_cron_push(msg):
             frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
             cron_user_id = str(msg.payload.get("user_id") or "").strip()
             # 个人版没填用户是空串；历史误写成 ``default`` 的也当无主。
@@ -1811,11 +1977,7 @@ class WebChannel(BaseWsChannel):
         # proactive notification（"今日已达上限"等系统提醒）带 payload.source ==
         # "proactive_notification" 标记，据此广播给所有 web 客户端。前端 shouldHandleSessionEvent
         # 对无 session_id 的 payload 放行，作为普通 assistant 消息渲染。
-        if (
-            msg.event_type == EventType.CHAT_FINAL
-            and isinstance(msg.payload, dict)
-            and msg.payload.get("source") == "proactive_notification"
-        ):
+        if outbound_policy.is_proactive_notification(msg):
             frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
             clients = self.clients
             for w in clients:
@@ -1826,7 +1988,7 @@ class WebChannel(BaseWsChannel):
             )
             return
 
-        if _et == "session.message.updated":
+        if outbound_policy.is_session_message_updated(msg):
             metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
             owner_scope_id = str(metadata.get(SESSION_MESSAGE_OWNER_SCOPE_METADATA_KEY) or "").strip()
             if not owner_scope_id or not msg.session_id:
@@ -1877,11 +2039,11 @@ class WebChannel(BaseWsChannel):
             ws_set: set[Any] = set()
             metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
             request_ws_id = str(metadata.get("ws_id") or "").strip()
+            level = TargetLevel.REQUEST if request_ws_id else TargetLevel.SESSION
             if request_ws_id:
                 ws = self._lookup_peer(request_ws_id)
                 if ws is not None:
                     ws_set.add(ws)
-                # 发起连接已断开时不在这里丢弃，交给下方 session 桶投给重连后的新连接。
 
             if not ws_set and routing_target is not None:
                 delivery = routing_target.delivery
@@ -1897,18 +2059,33 @@ class WebChannel(BaseWsChannel):
                         for w in ws_list:
                             if not getattr(w, "closed", False):
                                 ws_set.add(w)
+                if ws_set:
+                    level = TargetLevel.CONNECTION
 
-            if not ws_set and msg.session_id:
+            if not ws_set and request_ws_id and routing_target is None:
+                peer = self._inherit_request_target(msg, request_ws_id)
+                if peer is None:
+                    # 请求级目标失效且没有同主体重连谱系：明确丢弃，不再落到会话桶。
+                    self._log_outbound_resolution(msg, OutboundResolution(
+                        OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
+                    ))
+                    return
+                ws_set.add(peer)
+
+            if not ws_set and msg.session_id and (not request_ws_id or routing_target is not None):
+                # 无请求级目标时按会话投；team fan_out（routing_target）是显式多目标
+                # 策略，V2 未命中后同样回退会话桶，与 event 路径一致，不受请求级丢弃影响。
                 ws_set |= self._peers_for_session(msg.session_id)
+                level = TargetLevel.SESSION
 
             if not ws_set:
-                logger.debug(
-                    "[WebChannel] response route miss: ws_id=%s session_id=%s id=%s",
-                    request_ws_id,
-                    msg.session_id,
-                    getattr(msg, "id", ""),
-                )
+                self._log_outbound_resolution(msg, OutboundResolution(
+                    OutboundOutcome.NO_TARGET, TargetLevel.REQUEST, "web", "no-request-target",
+                ))
                 return
+            self._log_outbound_resolution(msg, OutboundResolution(
+                OutboundOutcome.DELIVERED, level, "web", "resolved",
+            ))
             await self._broadcast_to(frame, ws_set)
             return
 
@@ -1940,6 +2117,9 @@ class WebChannel(BaseWsChannel):
                 # usage frames here as well for child agents/team members.
                 if frame_data.get("event") == "context.usage":
                     await self._persist_frontend_context_usage(frame_data)
+                self._log_outbound_resolution(msg, OutboundResolution(
+                    OutboundOutcome.DELIVERED, TargetLevel.CONNECTION, "web", "routing-target",
+                ))
                 for w in ws_set:
                     self._enqueue_send(w, frame_data)
                 return
@@ -1954,22 +2134,27 @@ class WebChannel(BaseWsChannel):
         # ── 旧路径：优先按请求 metadata.ws_id 物理寻址，再按 session_id 精确路由 ──
         # 普通 stream event（chat.delta/final/usage_summary 等）由 ChannelManager
         # 调 channel.send(msg)，不会携带 RoutingTarget；但原始 Web 请求注入的
-        # metadata.ws_id 会经 _chunk_to_message 保留下来。发起连接仍在时只投给它，
-        # 避免同一个 session 桶里的其他连接一起收到。发起连接已断开（刷新换了新
-        # ws_id）时，落到下方 session 桶，把在途思考、正文和工具进度投给新连接。
+        # metadata.ws_id 会经 _chunk_to_message 保留下来。发起连接已断开时，
+        # 只有同一主体、同一会话的重连后继连接可以继承在途输出；主体一致性
+        # 在重连接管时按连接身份校验，不再依赖响应 metadata.user_id。
         ws_set: set[Any] = set()
         metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
         request_ws_id = str(metadata.get("ws_id") or "").strip()
+        level = TargetLevel.REQUEST if request_ws_id else TargetLevel.SESSION
         if request_ws_id:
             ws = self._lookup_peer(request_ws_id)
             if ws is not None:
                 ws_set.add(ws)
             elif routing_target is None:
-                # A4P 在新连接上完成授权后登记了改绑：只投给该连接。
-                # 没有改绑则 ws_set 保持为空，交给 session 桶。
-                rebound_ws = self._rebound_ws_for(msg)
-                if rebound_ws is not None:
-                    ws_set.add(rebound_ws)
+                # routing_target 非 None 时保留 team fan_out 的既有回退：team 是显式
+                # 多目标策略，V2 未命中后仍投会话桶，不受请求级孤儿丢弃影响。
+                peer = self._inherit_request_target(msg, request_ws_id)
+                if peer is None:
+                    self._log_outbound_resolution(msg, OutboundResolution(
+                        OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
+                    ))
+                    return
+                ws_set.add(peer)
 
         if not ws_set and not msg.session_id:
             logger.warning(
@@ -1979,6 +2164,7 @@ class WebChannel(BaseWsChannel):
             )
             return
         if not ws_set:
+            level = TargetLevel.SESSION
             cron_stream = bool(metadata.get("cron_session_stream") or (
                 isinstance(msg.payload, dict) and msg.payload.get("cron_session_stream")
             ))
@@ -1995,11 +2181,15 @@ class WebChannel(BaseWsChannel):
                     continue
                 ws_set.add(peer)
         if not ws_set:
+            # 只保留一条诊断日志：会话级无目标，携带 session_id 与请求级 ws_id 便于反查。
             logger.info(
                 "[WebChannel] session_id=%s has no connected ws, dropping msg id=%s ws_id=%s",
                 msg.session_id, getattr(msg, "id", ""), request_ws_id,
             )
             return
+        self._log_outbound_resolution(msg, OutboundResolution(
+            OutboundOutcome.DELIVERED, level, "web", "resolved",
+        ))
         all_clients = ws_set
 
         # 确定事件名称
@@ -2208,19 +2398,9 @@ class WebChannel(BaseWsChannel):
         ``_chunk_to_message`` 仅在 payload 的事件名能解析为已知 ``EventType`` 时
         才填充 ``event_type``，否则保持 None；本函数沿用 send() 与
         ``_serialize_frame`` 既有的回退逻辑，避免同一条终态事件在不同分支被识别
-        成不同类型。
+        成不同类型。判据与出站策略共用同一实现。
         """
-        event_type = getattr(msg, "event_type", None)
-        if event_type is not None:
-            value = getattr(event_type, "value", "")
-            if isinstance(value, str) and value:
-                return value
-        payload = getattr(msg, "payload", None)
-        if isinstance(payload, dict):
-            payload_event_type = payload.get("event_type")
-            if isinstance(payload_event_type, str) and payload_event_type.strip():
-                return payload_event_type.strip()
-        return ""
+        return outbound_policy.event_name(msg)
 
     def _rebound_ws_for(self, msg: Message) -> Any | None:
         """孤儿事件若属于刚重新授权的恢复 turn，返回应改投的活动 ws，否则 None。"""

@@ -559,7 +559,12 @@ async def test_gateway_server_send_event_targets_session_client():
 
 
 @pytest.mark.asyncio
-async def test_gateway_server_falls_back_to_session_client_when_request_ws_closed():
+async def test_gateway_server_drops_when_request_ws_closed():
+    """请求级目标已关闭时不再降级到会话级：失效请求不得投给同 session 的另一窗口。
+
+    重连后的在途续投由请求级关联的收养路径（``_adopt_detached_tui_session`` /
+    ``_tui_request_outbound``）承担，不依赖这里的会话级兜底。
+    """
     server = build_server()
     old_ws = ClosedSendWebSocket()
     new_ws = FakeWebSocket()
@@ -580,16 +585,7 @@ async def test_gateway_server_falls_back_to_session_client_when_request_ws_close
         )
     )
 
-    assert new_ws.sent_frames == [
-        {
-            "type": "event",
-            "event": "chat.delta",
-            "payload": {
-                "content": "still running",
-                "session_id": "sess-reconnected",
-            },
-        }
-    ]
+    assert new_ws.sent_frames == []
 
 
 @pytest.mark.asyncio
