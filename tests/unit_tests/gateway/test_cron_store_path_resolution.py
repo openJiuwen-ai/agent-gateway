@@ -13,6 +13,8 @@ from agent_gateway.common.paths import get_cron_jobs_path, get_legacy_cron_jobs_
 
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
+    monkeypatch.delenv("AGENT_GATEWAY_DATA_LAYOUT", raising=False)
+    monkeypatch.delenv("JIUWENSWARM_DATA_LAYOUT", raising=False)
     monkeypatch.setattr(
         "agent_gateway.common.paths.get_user_workspace_dir", lambda: tmp_path
     )
@@ -24,6 +26,12 @@ def test_cron_uses_dedicated_directory(workspace):
     gateway_dir.mkdir(parents=True)
     (gateway_dir / "cron_jobs.json").write_text("{}", encoding="utf-8")
     assert get_cron_jobs_path() == workspace / "profile" / "gateway" / "cron" / "cron_jobs.json"
+
+
+@pytest.mark.parametrize("layout_env", ["AGENT_GATEWAY_DATA_LAYOUT", "JIUWENSWARM_DATA_LAYOUT"])
+def test_legacy_layout_keeps_cron_at_workspace_root(workspace, monkeypatch, layout_env):
+    monkeypatch.setenv(layout_env, "legacy")
+    assert get_cron_jobs_path() == workspace / "gateway" / "cron" / "cron_jobs.json"
 
 
 _JOB = {
