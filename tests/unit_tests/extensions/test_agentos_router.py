@@ -6739,14 +6739,29 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
         retired_instance="sbx-A", retired_exhausted=True,
         orphan_detected_at=now - 600.0, retired_delete_attempts=20,
     )
+
+    async def _wait_for_lines(expected: int, timeout: float = 2.0) -> list:
+        """Poll until the loop emitted ``expected`` lines, instead of sleeping.
+
+        A fixed sleep races the loop's first pass under load.
+        """
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            lines = _events(caplog, "sandbox.orphan.inventory")
+            if len(lines) >= expected:
+                return lines
+            await asyncio.sleep(0.01)
+        return _events(caplog, "sandbox.orphan.inventory")
+
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
                 managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+            ), patch.object(
+                managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 1000
             ):
                 task = asyncio.create_task(client._sandbox_inventory_loop())
-                await asyncio.sleep(0.06)
-                first = _events(caplog, "sandbox.orphan.inventory")
+                first = await _wait_for_lines(1)
 
                 # A 消失，B 出现：数量仍是 1。
                 client._sandbox_lifecycles.pop("a")
@@ -6754,8 +6769,7 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
                     retired_instance="sbx-B", retired_exhausted=True,
                     orphan_detected_at=now, retired_delete_attempts=20,
                 )
-                await asyncio.sleep(0.06)
-                second = _events(caplog, "sandbox.orphan.inventory")
+                second = await _wait_for_lines(2)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     finally:
@@ -6767,3 +6781,48 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
     assert "sandbox_ids=sbx-B" in message, message
     assert "added=sbx-B" in message, message
     assert "removed=sbx-A" in message, message
+
+
+@pytest.mark.asyncio
+async def test_steady_orphan_is_reported_periodically(caplog) -> None:
+    """稳态孤儿必须定期重报，否则泄漏时长停在首次上报的数值。
+
+    只在集合变化时输出会让时长永远是产生瞬间的 ≈0，与「暴露泄漏时长」目标
+    相悖。周期重报用 INFO，不按 5 分钟节奏告警。
+    """
+    from agent_gateway.southbound.orchestration import managed_router as managed_router_module
+
+    manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-steady", retired_exhausted=True,
+        orphan_detected_at=time.time() - 3600.0, retired_delete_attempts=20,
+    )
+
+    async def _wait_for_lines(expected: int, timeout: float = 2.0) -> list:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            lines = _events(caplog, "sandbox.orphan.inventory")
+            if len(lines) >= expected:
+                return lines
+            await asyncio.sleep(0.01)
+        return _events(caplog, "sandbox.orphan.inventory")
+
+    try:
+        with caplog.at_level(logging.INFO):
+            with patch.object(
+                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+            ), patch.object(
+                managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 3
+            ):
+                task = asyncio.create_task(client._sandbox_inventory_loop())
+                lines = await _wait_for_lines(2)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await client.shutdown()
+
+    assert len(lines) >= 2, "steady orphan was not re-reported"
+    # 首次出现用 WARNING 告警，后续周期重报降为 INFO。
+    assert lines[0].levelno == logging.WARNING, lines[0].getMessage()
+    assert lines[1].levelno == logging.INFO, lines[1].getMessage()

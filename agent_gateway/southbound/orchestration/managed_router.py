@@ -367,6 +367,9 @@ _AUTO_RESUME_MAX_BACKOFF_SECONDS = 2.0
 # 避免稳定运行时持续刷日志。统计是纯只读快照，不 touch 空闲时钟，
 # 因此不影响空闲回收判定（READY + task_count==0 + 空闲超时）。
 _SANDBOX_INVENTORY_INTERVAL_SECONDS = 300.0
+# 稳态孤儿每 N 轮重报一次（300s × 12 = 1 小时）。只在孤儿存在时生效，避免
+# 泄漏时长停在首次上报的数值，同时不让告警按 5 分钟节奏轰炸。
+_ORPHAN_REPORT_EVERY_PASSES = 12
 
 # 注册中心写操作的指数退避重试：初始 1s、倍率 2、上限 30s。
 # 连接类错误（RegistryConnectionError / 5xx）按此退避重试直至成功、agent 被
@@ -3275,7 +3278,6 @@ class ManagedRouter(SouthboundAgentClient):
             detected_at = float(lifecycle.orphan_detected_at or 0.0)
             orphans.append({
                 "sandbox_id": lifecycle.retired_instance,
-                "attempts": lifecycle.retired_delete_attempts,
                 # Time since this sandbox was detected as an orphan, not since
                 # it started leaking: the real leak age additionally includes
                 # the detect latency (up to the 10 minute delete budget).
@@ -3294,6 +3296,7 @@ class ManagedRouter(SouthboundAgentClient):
         """
         previous: dict[str, int] | None = None
         previous_orphans: set[str] | None = None
+        orphan_pass_count = 0
         while not self._closed:
             try:
                 counts = await self._sandbox_inventory_counts()
@@ -3316,15 +3319,21 @@ class ManagedRouter(SouthboundAgentClient):
             # Orphans are reported separately: they do not appear in the
             # inventory counts (the runtime is already gone), yet they may
             # still occupy platform resources.
-            orphan_ids = {o["sandbox_id"] for o in orphans}
+            orphan_ids = {str(o["sandbox_id"]) for o in orphans}
             # Compare identities, not counts: one orphan disappearing while
             # another appears leaves the count unchanged, and a count-only
             # check would silently drop the new orphan from the logs.
-            if orphan_ids != previous_orphans:
+            changed = orphan_ids != previous_orphans
+            # A steady orphan set would otherwise never be reported again and
+            # its age would stay frozen at the value from when it appeared, so
+            # re-report at a low rate while orphans exist.
+            periodic = bool(orphan_ids) and orphan_pass_count % _ORPHAN_REPORT_EVERY_PASSES == 0
+            orphan_pass_count += 1
+            if changed or periodic:
                 known = previous_orphans or set()
                 log_agentos(
                     logger,
-                    logging.WARNING if orphans else logging.INFO,
+                    logging.WARNING if changed and orphans else logging.INFO,
                     "sandbox.orphan.inventory",
                     count=len(orphans),
                     sandbox_ids=",".join(sorted(orphan_ids)),
