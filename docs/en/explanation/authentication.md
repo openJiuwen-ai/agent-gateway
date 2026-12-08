@@ -118,6 +118,8 @@ The WebChannel WebSocket upgrade passes two optional gates (`channel_manager/web
 
 For enterprise HTTP and WebSocket `chat.send` requests, Gateway looks up the Trace display name using the `Authorization` header first, then the `openjiuwen_user_access_token` cookie, then the legacy `openjiuwen_access_token` cookie. With complete credentials and routing information, Gateway prefetches the name when a WebSocket connects or HTTP creates a session. A chat request reuses the lookup for the same credentials and route on that Gateway process, or starts one on a cache miss. Chat waits up to 100 ms before forwarding with the fallback name. The background lookup has a one-second timeout, so later turns can use a result that arrived after the first turn stopped waiting.
 
+For the same credentials and route, a verified name can be reused for 30 seconds from the start of the lookup. If the lookup fails or returns no unique name, the next request can retry after 3 seconds.
+
 ### AgentOS IAM auth
 
 `extensions/agentos/agentos_router/agentos_authenticator.py` submits the token to IAM `POST /api/v1/auth/verify`. Token priority: query `?token=` → `Authorization: Bearer` → `X-Token` header. Gateway **consumes only `valid` in the response (identity validity)**, not `authorized` (resource-level). When IAM auth is disabled it falls back to trusting the `X-User-Id` handshake header. The authenticator implements the `CredentialAuthenticator` interface from `extensions/auth/credential_authenticator.py`, is attached to Web / TUI channels via `set_handshake_auth()`, and the same interface reserves room for future API-key and SSH-certificate methods.

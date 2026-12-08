@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 _CHAT_WAIT_S = 0.1
 _MANAGER_TIMEOUT_S = 1.0
 _CACHE_TTL_S = 30.0
+_FAILED_LOOKUP_TTL_S = 3.0
 _CACHE_MAX_ENTRIES = 256
 _ROUTING_FIELDS = ("user_id", "group_id", "bot_id")
 USER_ACCESS_TOKEN_COOKIE = "openjiuwen_user_access_token"
@@ -139,12 +140,21 @@ class TraceAgentNameLookup:
             logger.debug("[WebChannel] Agent display name lookup failed: %s", type(exc).__name__)
             return None
 
+    @staticmethod
+    def _expired(task: asyncio.Task[str | None], age: float) -> bool:
+        if not task.done():
+            return False
+        if task.cancelled():
+            return True
+        ttl = _FAILED_LOOKUP_TTL_S if task.result() is None else _CACHE_TTL_S
+        return age >= ttl
+
     def _get_or_start(self, scope: AgentContextScope, authorization: str) -> asyncio.Task[str | None] | None:
         # An authorization result can only be reused by the same credential and routing scope.
         key = (scope, hashlib.sha256(authorization.encode()).digest())
         now = monotonic()
-        expires_at, task = self._lookups.get(key, (0.0, None))
-        if task is None or (task.done() and expires_at <= now):
+        started_at, task = self._lookups.get(key, (0.0, None))
+        if task is None or self._expired(task, now - started_at):
             if task is None and len(self._lookups) >= _CACHE_MAX_ENTRIES:
                 # Keep in-flight tasks discoverable and cap speculative requests.
                 oldest_done = next((k for k, (_, t) in self._lookups.items() if t.done()), None)
@@ -152,6 +162,6 @@ class TraceAgentNameLookup:
                     return None
                 del self._lookups[oldest_done]
             task = asyncio.create_task(self._resolve(scope, authorization))
-            self._lookups[key] = (now + _CACHE_TTL_S, task)
+            self._lookups[key] = (now, task)
         self._lookups.move_to_end(key)
         return task

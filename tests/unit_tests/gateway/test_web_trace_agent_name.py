@@ -138,6 +138,39 @@ async def test_lookup_failures_keep_existing_metadata(monkeypatch, failure):
 
 
 @pytest.mark.asyncio
+async def test_failed_name_lookup_retries_after_three_seconds_and_caches_recovery(monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    now = 0.0
+    monkeypatch.setattr(trace_agent_name, "monotonic", lambda: now)
+    manager = AsyncMock(side_effect=[TimeoutError(), _NAME, "Renamed Agent"])
+    monkeypatch.setattr(trace_agent_name, "_query_agent_name", manager)
+    lookup = trace_agent_name.TraceAgentNameLookup()
+
+    async def send():
+        return await lookup.attach(
+            params={}, metadata={}, routing=dict(_ROUTING), cluster_id="cluster",
+            authorization="Bearer token", access_token="",
+        )
+
+    assert await send() == {}
+    now = 2.9
+    assert await send() == {}
+    assert manager.await_count == 1
+
+    now = 3.0
+    for result in await asyncio.gather(send(), send()):
+        assert result[METADATA_KEY][TRACE_AGENT_NAME_KEY]["name"] == _NAME
+    assert manager.await_count == 2
+
+    now = 32.9
+    assert (await send())[METADATA_KEY][TRACE_AGENT_NAME_KEY]["name"] == _NAME
+    assert manager.await_count == 2
+    now = 33.0
+    assert (await send())[METADATA_KEY][TRACE_AGENT_NAME_KEY]["name"] == "Renamed Agent"
+    assert manager.await_count == 3
+
+
+@pytest.mark.asyncio
 async def test_slow_manager_does_not_hold_up_chat(monkeypatch):
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     release = asyncio.Event()
