@@ -596,3 +596,73 @@ def test_bind_southbound_trace_id_is_task_local():
     assert current_southbound_trace_id() == "t-ws-2"
     clear_southbound_trace_id()
     assert current_southbound_trace_id() == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_view,expected", [
+    ({"status": "failed", "restart_pending": False,
+      "failure": {"reason": "WorkspaceQuotaExceeded"}}, "WorkspaceQuotaExceeded"),
+    ({"status": "failed", "restart_pending": False,
+      "failure": {"reason": "OomKilled"}}, "OomKilled"),
+    ({"status": "failed", "restart_pending": False, "failure": "OomKilled"}, "failed"),
+    ({"status": "failed", "restart_pending": False, "failure": ["OomKilled"]}, "failed"),
+    ({"status": "failed", "restart_pending": False, "failure": None}, "failed"),
+    ({"status": "failed", "restart_pending": False, "failure": {}}, "failed"),
+    ({"status": "deleted"}, "deleted"),
+])
+async def test_terminal_failure_reports_reason_and_falls_back_to_status(
+    monkeypatch, tmp_path, status_view, expected,
+):
+    cfg = config(monkeypatch, tmp_path)
+    view = {"id": "test-alice", "tenant_id": cfg.tenant, **status_view}
+
+    client = AdxControlClient(cfg, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=[view])))
+    try:
+        with pytest.raises(AdxControlError) as error:
+            await client.wait_until_running("test-alice")
+        assert str(error.value).endswith(f"is not available: {expected}")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["OomKilled", ["OomKilled"], 42])
+async def test_non_dict_failure_stays_inside_the_wait_loop(monkeypatch, tmp_path, failure):
+    """A shape mismatch must surface as AdxControlError, never as AttributeError."""
+    cfg = config(monkeypatch, tmp_path)
+    view = {"id": "test-alice", "tenant_id": cfg.tenant,
+            "status": "failed", "restart_pending": False, "failure": failure}
+
+    client = AdxControlClient(cfg, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=[view])))
+    try:
+        with pytest.raises(AdxControlError):
+            await client.wait_until_running("test-alice")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runtime_id,expected_error", [
+    ("runtime-matches", "AgentFailedError"),
+    ("runtime-other", "AdxCreateUncertain"),
+])
+async def test_replacement_terminal_failure_carries_reason(
+    monkeypatch, tmp_path, runtime_id, expected_error,
+):
+    from agent_gateway.extensions.agentos.agentos_router.backend import AgentFailedError
+
+    cfg = config(monkeypatch, tmp_path)
+    view = {"id": "test-alice", "tenant_id": cfg.tenant, "status": "failed",
+            "restart_pending": False, "runtime_id": runtime_id,
+            "failure": {"reason": "WorkspaceQuotaExceeded"}}
+    expected = AgentFailedError if expected_error == "AgentFailedError" else AdxCreateUncertain
+
+    client = AdxControlClient(cfg, transport=httpx.MockTransport(lambda request: httpx.Response(200, json=[view])))
+    try:
+        with pytest.raises(expected) as error:
+            await client.wait_until_running(
+                "test-alice", expected_generation="ours", confirmed_runtime_id="runtime-matches",
+            )
+        assert str(error.value).endswith(": WorkspaceQuotaExceeded")
+    finally:
+        await client.close()
