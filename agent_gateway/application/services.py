@@ -91,6 +91,16 @@ class GatewayServices:
         await self.message_handler.stop_forwarding()
         await self.extension_manager.shutdown_all_extensions()
         await self.extension_registry.aclose()
+        # 用户面门禁持有身份中心的连接池和 Manager 库的连接；关闭失败不影响其余的停止步骤。
+        from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
+
+        if user_plane_enabled():
+            from agent_gateway.enterprise.user_plane_auth.user_plane_gate import close_user_plane_gate
+
+            try:
+                await close_user_plane_gate()
+            except Exception:  # noqa: BLE001
+                logger.exception("[App] user plane gate close failed")
         from agent_gateway.extensions.registry import ExtensionRegistry
         if ExtensionRegistry._instance is self.extension_registry:
             ExtensionRegistry.reset_instance()

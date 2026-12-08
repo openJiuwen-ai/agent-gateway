@@ -83,6 +83,9 @@ class IdentityCenterClient:
 
     ``timeout`` 约束读、写和连接池三个阶段，``connect_timeout`` 单独约束建立连接：
     一次调用的最坏耗时是两者之和，配置校验要求后者不大于前者。
+
+    连接池随实例复用：首次调用时才建立 ``AsyncClient``，之后的调用复用已有连接，
+    不必每次重新建立 TCP 或 TLS 连接。拥有这个实例的组件在停止时调用 ``aclose``。
     """
 
     def __init__(
@@ -96,17 +99,28 @@ class IdentityCenterClient:
         self._base_url = str(base_url or "").strip().rstrip("/")
         self._timeout = httpx.Timeout(timeout, connect=connect_timeout)
         self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+
+    def _http(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient(
+                timeout=self._timeout, trust_env=False, transport=self._transport
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        """关闭连接池；之后的调用会重新建立。"""
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
 
     async def user_session(self, authorization: str) -> IdentityCenterUser:
         """校验一份凭据。``authorization`` 是请求头 ``Authorization`` 的原值。"""
         try:
-            async with httpx.AsyncClient(
-                timeout=self._timeout, trust_env=False, transport=self._transport
-            ) as client:
-                response = await client.get(
-                    f"{self._base_url}{_SESSION_PATH}",
-                    headers={"Authorization": authorization, _USER_SURFACE_HEADER: "user"},
-                )
+            response = await self._http().get(
+                f"{self._base_url}{_SESSION_PATH}",
+                headers={"Authorization": authorization, _USER_SURFACE_HEADER: "user"},
+            )
         except httpx.HTTPError as exc:
             # 类名足以定位问题；异常文本里可能带有 URL，不写入日志。
             raise IdentityCenterUnavailable(type(exc).__name__) from exc

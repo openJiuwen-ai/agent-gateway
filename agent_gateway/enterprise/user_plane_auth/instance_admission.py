@@ -113,6 +113,12 @@ class InstanceAdmissionAuthorizer:
             return AuthorizationDecision.deny("not_admitted", _NOT_ADMITTED)
         return AuthorizationDecision.allow("admitted")
 
+    async def aclose(self) -> None:
+        """释放数据来源持有的连接；数据来源没有提供关闭方法时不做任何事。"""
+        close = getattr(self._source, "aclose", None)
+        if callable(close):
+            await close()
+
 
 __all__ = [
     "InstanceAdmissionAuthorizer",

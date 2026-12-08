@@ -67,6 +67,10 @@ class PlatformSessionAuthenticator:
             return GateDecision.deny("user session denied", SESSION_DENIED, {STATUS_KEY: exc.status})
         return GateDecision.allow(_identity(user))
 
+    async def aclose(self) -> None:
+        """关闭身份中心客户端的连接池。"""
+        await self._client.aclose()
+
 
 def _identity(user: Any) -> IdentityContract:
     return IdentityContract(

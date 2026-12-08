@@ -172,6 +172,15 @@ class UserPlaneGate:
         self._authenticator = authenticator
         self._authorizer = authorizer
 
+    async def aclose(self) -> None:
+        """释放判定时持有的连接：身份中心的连接池和 Manager 库的连接。"""
+        for closer in (
+            getattr(self._authenticator, "aclose", None),
+            getattr(self._authorizer, "aclose", None),
+        ):
+            if callable(closer):
+                await closer()
+
     async def decide(self, facts: RequestFacts, *, websocket: bool = False) -> UserPlaneVerdict:
         """处理一次 HTTP 请求或一次 WS 握手。"""
         credential = platform_credential(facts.headers)
@@ -337,6 +346,14 @@ def reset_user_plane_gate() -> None:
     _gate = None
 
 
+async def close_user_plane_gate() -> None:
+    """关闭共用门禁持有的连接并丢弃实例；进程停止时调用。"""
+    global _gate
+    gate, _gate = _gate, None
+    if gate is not None:
+        await gate.aclose()
+
+
 __all__ = [
     "CREDENTIAL_KEY",
     "TRUSTED_KEY",
@@ -345,6 +362,7 @@ __all__ = [
     "UserPlaneGate",
     "UserPlaneUnavailable",
     "UserPlaneVerdict",
+    "close_user_plane_gate",
     "get_user_plane_gate",
     "multi_values",
     "reset_user_plane_gate",

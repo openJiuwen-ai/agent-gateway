@@ -586,6 +586,43 @@ async def test_service_shutdown_retains_original_order_and_tolerates_storage_tea
     assert events == ['cron-preparation', 'cron', 'dispatch', 'health', 'forwarding', 'extensions', 'callbacks', 'client', 'storage', 'hold', 'cleanup']
 
 
+async def test_service_shutdown_closes_the_user_plane_gate_only_when_it_is_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_gateway.application.services import GatewayServices
+    from agent_gateway.enterprise.user_plane_auth import enabled as enabled_module
+    from agent_gateway.enterprise.user_plane_auth import user_plane_gate as gate_module
+    from dataclasses import fields
+
+    async def noop(*_args):
+        return None
+
+    async def wait():
+        await asyncio.Event().wait()
+
+    def services() -> GatewayServices:
+        value = GatewayServices(*[None for _ in fields(GatewayServices)])
+        value.cron_startup = SimpleNamespace(stop=noop)
+        value.cron_scheduler = SimpleNamespace(stop=noop)
+        value.channel_manager = SimpleNamespace(stop_dispatch=noop)
+        value.heartbeat_service = SimpleNamespace(stop=noop)
+        value.message_handler = SimpleNamespace(stop_forwarding=noop)
+        value.extension_manager = SimpleNamespace(shutdown_all_extensions=noop)
+        value.extension_registry = SimpleNamespace(aclose=noop)
+        value.client = SimpleNamespace(disconnect=noop)
+        value._hold_release_task = asyncio.create_task(wait())
+        value._cleanup_task = asyncio.create_task(wait())
+        return value
+
+    close = AsyncMock()
+    monkeypatch.setattr(gate_module, 'close_user_plane_gate', close)
+
+    await services().stop()
+    close.assert_not_awaited()
+
+    monkeypatch.setattr(enabled_module, 'user_plane_enabled', lambda: True)
+    await services().stop()
+    close.assert_awaited_once()
+
+
 async def test_web_assembly_keeps_original_instances_and_first_request_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway.application.web import assemble_web
     from agent_gateway.application.inbound import MessagePreprocessor

@@ -430,6 +430,49 @@ class TestRoutes:
             cron_notification_scope(user_id="u-alice", group_id="org-a", bot_id="bot-1", app_id="default")
         ]
 
+
+class TestWorkspaceDownload:
+    """工作区下载路由不在路由层判定，由分发入口按请求自身的路径和 query 判定。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "verdict, failure, status, code",
+        [
+            (_UNAUTHENTICATED, None, 401, "UNAUTHORIZED"),
+            (_DENIED, None, 403, "INSTANCE_NOT_ADMITTED"),
+            (None, UserPlaneUnavailable("ConnectTimeout"), 503, "SERVICE_UNAVAILABLE"),
+        ],
+    )
+    async def test_a_rejected_download_is_answered_before_forwarding(
+        self,
+        gate: _FakeGate,
+        monkeypatch: pytest.MonkeyPatch,
+        verdict: UserPlaneVerdict | None,
+        failure: Exception | None,
+        status: int,
+        code: str,
+    ) -> None:
+        if verdict is not None:
+            gate.verdict = verdict
+        gate.error = failure
+        forward = AsyncMock()
+        monkeypatch.setattr(dispatch_mod, "invoke_web_request", forward)
+
+        response = await _request(
+            _app(),
+            "GET",
+            "/api/v1/workspace/download",
+            params={"relative_path": "notes/a.txt", "session_id": "s-1"},
+            headers=_HEADERS,
+        )
+
+        assert response.status_code == status
+        assert response.json()["error"]["code"] == code
+        forward.assert_not_awaited()
+        # 分发入口把这个路由自己的路径和 query 交给门禁；缺少任何一个，对账都会失去依据。
+        assert gate.facts[0].path == "/api/v1/workspace/download"
+        assert gate_mod.multi_values(gate.facts[0].query, "session_id") == ["s-1"]
+
     @pytest.mark.asyncio
     async def test_nothing_changes_when_the_user_plane_is_disabled(self, disabled: None, monkeypatch: pytest.MonkeyPatch) -> None:
         consult = AsyncMock()

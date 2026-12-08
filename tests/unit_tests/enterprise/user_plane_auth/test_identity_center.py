@@ -110,6 +110,45 @@ class TestUserSession:
             await _client(handler).user_session("Bearer abc")
 
 
+class TestConnectionPool:
+    """连接池随实例复用：每次调用仍然发起一次请求，但不重新建立连接。"""
+
+    @pytest.mark.asyncio
+    async def test_calls_share_one_client(self):
+        client = _client(_ok)
+
+        await client.user_session("Bearer abc")
+        pool = client._client
+        await client.user_session("Bearer abc")
+
+        assert pool is not None
+        assert client._client is pool
+        assert pool.is_closed is False
+
+    @pytest.mark.asyncio
+    async def test_the_client_is_created_on_first_use(self):
+        assert _client(_ok)._client is None
+
+    @pytest.mark.asyncio
+    async def test_aclose_closes_the_pool_and_the_next_call_opens_a_new_one(self):
+        client = _client(_ok)
+        await client.user_session("Bearer abc")
+        pool = client._client
+
+        await client.aclose()
+
+        assert client._client is None
+        assert pool.is_closed is True
+        await client.user_session("Bearer abc")
+        assert client._client is not pool
+
+    @pytest.mark.asyncio
+    async def test_aclose_without_a_call_does_nothing(self):
+        await _client(_ok).aclose()
+
+        assert _client(_ok)._client is None
+
+
 class TestPlatformCredential:
 
     def test_authorization_header_wins(self):

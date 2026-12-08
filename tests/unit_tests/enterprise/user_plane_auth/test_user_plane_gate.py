@@ -20,6 +20,7 @@ from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
     CREDENTIAL_KEY,
     RecheckVerdict,
     RequestFacts,
+    close_user_plane_gate,
     UserPlaneGate,
     UserPlaneUnavailable,
     UserPlaneVerdict,
@@ -331,6 +332,53 @@ class TestSharedInstance:
             assert get_user_plane_gate() is not first
         finally:
             reset_user_plane_gate()
+
+    @pytest.mark.asyncio
+    async def test_closing_the_shared_gate_discards_it_and_the_next_use_builds_a_new_one(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_URL", "https://identity.example")
+        monkeypatch.setenv("GATEWAY_MANAGER_DB_TYPE", "sqlite")
+        monkeypatch.setenv("GATEWAY_MANAGER_DB_SQLITE_PATH", ":memory:")
+        reset_user_plane_gate()
+        try:
+            first = get_user_plane_gate()
+
+            await close_user_plane_gate()
+
+            assert gate_module._gate is None
+            assert get_user_plane_gate() is not first
+        finally:
+            reset_user_plane_gate()
+
+
+class TestClosing:
+    @pytest.mark.asyncio
+    async def test_closing_the_gate_closes_the_session_client_and_the_grant_source(self) -> None:
+        gate, _, grants = _gate()
+        closed: list[str] = []
+        client = gate._authenticator._client
+        close_client = client.aclose
+
+        async def close_session():
+            closed.append("client")
+            await close_client()
+
+        async def close_grants():
+            closed.append("grants")
+
+        client.aclose = close_session
+        grants.aclose = close_grants
+
+        await gate.aclose()
+
+        assert closed == ["client", "grants"]
+
+    @pytest.mark.asyncio
+    async def test_a_grant_source_without_a_close_method_is_accepted(self) -> None:
+        gate, _, _ = _gate()
+
+        await gate.aclose()
 
 
 class TestRecheck:
