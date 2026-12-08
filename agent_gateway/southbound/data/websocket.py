@@ -45,6 +45,8 @@ from agent_gateway.telemetry import (
 )
 
 logger = logging.getLogger(__name__)
+_wire_logger = logging.getLogger(f"{__name__}.wire")
+_wire_logger.setLevel(logging.INFO)
 _STREAM_TRAILING_MESSAGE_GRACE_SECONDS = 0.7
 _UNARY_REQUEST_TIMEOUT_SECONDS = AGENT_REQUEST_TIMEOUT_SECONDS
 
@@ -112,6 +114,12 @@ def _wire_request_id_key(request_id: Any) -> str:
     if request_id is None:
         return ""
     return str(request_id)
+
+
+def _request_log(envelope: E2AEnvelope, data: dict) -> str:
+    if str(envelope.method or "").startswith("assets.publish."):
+        return "asset publish request details suppressed"
+    return _to_json(data)
 
 
 def _to_json(data: Any) -> str:
@@ -317,6 +325,7 @@ class WebSocketConnection:
                 "ping_timeout": self._ping_timeout,
                 "close_timeout": 5.0,
                 "max_size": AGENT_WS_MAX_MESSAGE_BYTES,
+                "logger": _wire_logger,
             }
             if self._ssl_context is not None:
                 if urlsplit(uri).scheme != "wss":
@@ -743,7 +752,7 @@ class WebSocketConnection:
             extra={"session_id": sid} if sid else {},
         )
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) E2A: %s", _to_json(envelope.to_dict()))
+            logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) E2A: %s", _request_log(envelope, envelope.to_dict()))
 
         if rid in self._message_queues:
             raise DuplicateRequestIdError(rid)
@@ -772,7 +781,7 @@ class WebSocketConnection:
                     lock_wait_ms = (monotonic() - lock_started) * 1000
                     payload = _e2a_to_wire(wire_envelope)
                     if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) payload: %s", _to_json(payload))
+                        logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) payload: %s", _request_log(envelope, payload))
                     send_started = monotonic()
                     await self._send_wire_payload(payload)
                     send_outcome = "written"
@@ -897,7 +906,7 @@ class WebSocketConnection:
             extra={"session_id": sid} if sid else {},
         )
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[WebSocketAgentServerClient] 发送请求(流式) E2A: %s", _to_json(envelope.to_dict()))
+            logger.debug("[WebSocketAgentServerClient] 发送请求(流式) E2A: %s", _request_log(envelope, envelope.to_dict()))
 
         if rid in self._message_queues:
             raise DuplicateRequestIdError(rid)
@@ -924,7 +933,7 @@ class WebSocketConnection:
                     lock_wait_ms = (monotonic() - lock_started) * 1000
                     payload = _e2a_to_wire(wire_envelope)
                     if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug("[WebSocketAgentServerClient] 发送请求(流式) payload: %s", _to_json(payload))
+                        logger.debug("[WebSocketAgentServerClient] 发送请求(流式) payload: %s", _request_log(envelope, payload))
                     send_started = monotonic()
                     await self._send_wire_payload(payload)
                     send_outcome = "written"

@@ -97,7 +97,7 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
     )
 
     # 登录模型的凭据在这里挂上，随请求带给AgentServer
-    if apply_model_auth:
+    if apply_model_auth and not method_val.startswith("assets.publish."):
         _normalize_model_auth(params, msg)
 
     normalized = Message(
