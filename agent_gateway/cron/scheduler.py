@@ -2686,9 +2686,14 @@ class CronSchedulerService:
                     # 开跑落行时会话可能尚未建立；此处会话已定，回填执行会话
                     # ID，让进行中的运行行也能从历史页跳转（best-effort）。
                     if self._use_db_schedule():
-                        from agent_gateway.cron import run_store as _rs
+                        try:
+                            from agent_gateway.cron import run_store as _rs
 
-                        await _rs.update_run_session(run_id, state.exec_session_id or "")
+                            await _rs.update_run_session(run_id, state.exec_session_id or "")
+                        except Exception:  # noqa: BLE001 — 与 _record_* 同款兜底，历史写入不冒泡
+                            logger.warning(
+                                "[CronRun] backfill exec session failed run_id=%s", run_id, exc_info=True,
+                            )
                 channel_id = state.exec_channel_id or channel_id
                 await self._notify_web_run(job, state, phase="started")
                 cron_meta = {
@@ -4051,8 +4056,12 @@ class CronSchedulerService:
             if isinstance(files, list) and files:
                 from agent_gateway.cron.run_store import MAX_ACCUMULATED_FILE_ITEMS
 
-                if len(state.file_items) < MAX_ACCUMULATED_FILE_ITEMS:
-                    state.file_items.extend(f for f in files if isinstance(f, dict))
+                remaining = MAX_ACCUMULATED_FILE_ITEMS - len(state.file_items)
+                if remaining > 0:
+                    # 按剩余额度切片：单帧批量（如工具一次回传大量附件）也不越过上限。
+                    state.file_items.extend(
+                        f for f in files[:remaining] if isinstance(f, dict)
+                    )
         self._publish_cron_execution_live(state, event_name, payload)
 
     @staticmethod

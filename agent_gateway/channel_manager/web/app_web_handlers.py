@@ -5728,9 +5728,17 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         if not job_id:
             await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
-        # 与其它 cron handler 一致：先做任务归属校验，防止跨用户按 job_id
-        # 读取他人运行历史（含产物下载 token）。
-        job = await _get_owned_cron_job(cc, job_id, user_id, params, ws=ws)
+        try:
+            # 与其它 cron handler 一致：先做任务归属校验，防止跨用户按 job_id
+            # 读取他人运行历史（含产物下载 token）。企业版三元身份缺一时
+            # 控制层按 Cron023 抛 ValueError，须回 400 而不是让异常冒出去。
+            job = await _get_owned_cron_job(cc, job_id, user_id, params, ws=ws)
+        except ValueError as e:
+            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
+            return
+        except Exception as e:  # noqa: BLE001
+            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
+            return
         if job is None:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
             return
