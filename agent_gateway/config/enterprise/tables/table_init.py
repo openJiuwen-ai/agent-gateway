@@ -31,6 +31,7 @@ from .application_config_models import (
     USER_PREFERENCE_TABLE_DEF,
 )
 from .cron_job_models import CRON_JOB_TABLE_DEF
+from .cron_run_models import CRON_RUN_TABLE_DEF
 from .instance_resource_models import INSTANCE_AGENT_RESOURCE_TABLE_DEF
 from .key_models import (
     GATEWAY_ENC_KEYPAIR_TABLE_DEF,
@@ -94,6 +95,7 @@ ALL_TABLE_DEFINITIONS: tuple[TableDefinition, ...] = (
     CRON_POLICY_TABLE_DEF,
     *QUOTA_TABLE_DEFINITIONS,
     CRON_JOB_TABLE_DEF,
+    CRON_RUN_TABLE_DEF,
     SESSION_MAP_TABLE_DEF,
 )
 

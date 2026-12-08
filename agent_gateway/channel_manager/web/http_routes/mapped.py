@@ -162,6 +162,12 @@ _CRON_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         query_keys=_TENANT_QUERY,
         accept_body=True,
     ),
+    WebHttpMappedRoute(
+        "GET", "/cron/jobs/{id}/runs", "cron.job.runs",
+        "cron", "列任务运行历史（含产物快照）",
+        path_to_param={"id": "id"},
+        query_keys=_CRON_QUERY + ("page", "page_size"),
+    ),
 )
 
 _IM_HOSTING_ROUTES: tuple[WebHttpMappedRoute, ...] = (
