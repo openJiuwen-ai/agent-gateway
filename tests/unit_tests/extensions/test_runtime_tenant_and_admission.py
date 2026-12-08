@@ -156,11 +156,12 @@ def test_expired_resource_allows_read_only(enterprise_env):
     assert result == ("g", "b", "u")
 
 
-def test_expired_resource_rejects_chat(enterprise_env):
+@pytest.mark.parametrize("method", ["chat.send", "assets.publish.commit"])
+def test_expired_resource_rejects_writes(enterprise_env, method):
     _set_row(expires_at=datetime.now(timezone.utc) - timedelta(days=1))
     with pytest.raises(agent_authorization.FatalRouteError) as caught:
         asyncio.run(
-            agent_authorization.authorize_agent(_envelope("chat.send"))
+            agent_authorization.authorize_agent(_envelope(method))
         )
     assert caught.value.code == "FORBIDDEN"
 
@@ -209,20 +210,26 @@ def test_disabled_resource_still_requires_matching_identity(enterprise_env):
         asyncio.run(agent_authorization.authorize_agent(_envelope("session.delete")))
 
 
-def test_active_resource_allows_both(enterprise_env):
-    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+@pytest.mark.parametrize("prefix", agent_authorization._RESOURCE_METHOD_PREFIXES)
+def test_new_method_in_resource_prefix_requires_active_resource(enterprise_env, prefix):
+    method = f"{prefix}new_method"
+    now = datetime.now(timezone.utc)
+    _set_row(expires_at=now + timedelta(days=1))
     assert asyncio.run(
-        agent_authorization.authorize_agent(_envelope("history.get"))
-    ) == ("g", "b", "u")
-    assert asyncio.run(
-        agent_authorization.authorize_agent(_envelope("chat.send"))
+        agent_authorization.authorize_agent(_envelope(method))
     ) == ("g", "b", "u")
 
+    _set_row(expires_at=now - timedelta(days=1))
+    with pytest.raises(agent_authorization.FatalRouteError) as caught:
+        asyncio.run(agent_authorization.authorize_agent(_envelope(method)))
+    assert caught.value.code == "FORBIDDEN"
 
-def test_unrelated_method_skips_admission(enterprise_env):
+
+@pytest.mark.parametrize("method", ["skills.list", "assets.publisher.commit"])
+def test_unrelated_method_skips_admission(enterprise_env, method):
     _set_row(expires_at=datetime.now(timezone.utc) - timedelta(days=1))
     assert asyncio.run(
-        agent_authorization.authorize_agent(_envelope("skills.list"))
+        agent_authorization.authorize_agent(_envelope(method))
     ) is None
 
 
