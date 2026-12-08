@@ -4507,6 +4507,74 @@
         ]
       }
     },
+    "/api/v1/sessions/{session_id}/topic-starters": {
+      "get": {
+        "description": "读当前会话话题推荐卡片",
+        "operationId": "webhttp_topic_starters_get_GET__sessions__session_id__topic_starters_api_v1_sessions__session_id__topic_starters_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读当前会话话题推荐卡片",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/topic-starters/events": {
+      "post": {
+        "description": "上报话题推荐展示/点击/忽略等事件",
+        "operationId": "webhttp_topic_starters_event_POST__sessions__session_id__topic_starters_events_api_v1_sessions__session_id__topic_starters_events_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "上报话题推荐展示/点击/忽略等事件",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/api/v1/skills": {
       "get": {
         "description": "技能列表（个人/本机目录）",
@@ -6916,6 +6984,74 @@
         "summary": "删除团队",
         "tags": [
           "team"
+        ]
+      }
+    },
+    "/api/v1/topic-starters/actions/select-model": {
+      "post": {
+        "description": "保存或清空话题推荐模型配置",
+        "operationId": "webhttp_topic_starters_select_model_POST__topic_starters_actions_select_model_api_v1_topic_starters_actions_select_model_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "保存或清空话题推荐模型配置",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/topic-starters/status": {
+      "get": {
+        "description": "读话题推荐模型状态",
+        "operationId": "webhttp_topic_starters_status_GET__topic_starters_status_api_v1_topic_starters_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读话题推荐模型状态",
+        "tags": [
+          "sessions"
         ]
       }
     },

@@ -784,6 +784,31 @@ _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True,
         bind_session_param=True,
     ),
+    # 企业 HTTP：缺这些行时 ChatPanel / 设置页会在客户端直接 METHOD_NOT_FOUND。
+    WebHttpMappedRoute(
+        "GET", "/sessions/{session_id}/topic-starters", "topic_starters.get",
+        "sessions", "读当前会话话题推荐卡片",
+        path_to_param={"session_id": "session_id"},
+        bind_session_param=True,
+        query_keys=("visit_id", "slate_id", "context_scope", "work_mode"),
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/topic-starters/events", "topic_starters.event",
+        "sessions", "上报话题推荐展示/点击/忽略等事件",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "GET", "/topic-starters/status", "topic_starters.status",
+        "sessions", "读话题推荐模型状态",
+        query_keys=("include_api_key",),
+    ),
+    WebHttpMappedRoute(
+        "POST", "/topic-starters/actions/select-model", "topic_starters.select_model",
+        "sessions", "保存或清空话题推荐模型配置",
+        accept_body=True,
+    ),
     WebHttpMappedRoute(
         "POST", "/sessions/actions/archive", "session.archive",
         "sessions", "归档会话（body.session_ids）",
