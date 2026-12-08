@@ -212,7 +212,11 @@ def _with_scope(
     headers: Any,
     credential: str,
 ) -> IdentityContract:
-    """把核对过的声明值和握手凭据并入认证得出的身份。"""
+    """把核对过的声明值和握手凭据并入认证得出的身份。
+
+    作用域只含 ``group_id`` 和 ``bot_id``：两者都经过核对。请求里的 ``gateway_id``
+    没有可供核对的依据，下游也不按它路由，不写入身份。
+    """
     extensions = dict(identity.extensions)
     extensions[TRUSTED_KEY] = True
     # 两个入口读取身份时沿用的键：声明值已核对，Agent 展示身份可以采信。
@@ -226,7 +230,6 @@ def _with_scope(
             "user_id": identity.user_id or "",
             "group_id": declared.get("group_id", ""),
             "bot_id": declared.get("bot_id", ""),
-            "gateway_id": next(iter(header_values(headers, "x-gateway-id")), ""),
         }
     )
     return IdentityContract(
@@ -242,7 +245,11 @@ _gate: UserPlaneGate | None = None
 
 
 def get_user_plane_gate() -> UserPlaneGate:
-    """进程内共用的门禁实例；依赖按当前配置构造。"""
+    """进程内共用的门禁实例；依赖按首次构造时的配置建立。
+
+    配置在首次构造后固定。之后环境变量的变化（身份中心地址、Manager 库连接、超时）
+    不会反映到这个实例上，需要重新读取配置时先调用 ``reset_user_plane_gate``。
+    """
     global _gate
     if _gate is None:
         settings = get_user_plane_settings()

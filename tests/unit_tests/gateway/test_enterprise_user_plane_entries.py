@@ -55,9 +55,13 @@ def _file_app(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, list[tuple]]:
         captured.append(args)
         return {"url": "http://obs/signed", "name": args[1], "size": len(args[0])}
 
-    monkeypatch.setattr(AttachmentStore, "from_env", lambda: SimpleNamespace(upload=upload))
+    monkeypatch.setattr(AttachmentStore, "from_env", lambda: SimpleNamespace(upload=upload, remove_upload=remove))
     register_enterprise_file_routes(app, SimpleNamespace())
     return app, captured
+
+
+def remove(*_args) -> None:
+    return None
 
 
 class TestEnterpriseFiles:
@@ -101,6 +105,41 @@ class TestEnterpriseFiles:
 
         assert response.status_code == 403
         assert response.json()["code"] == "INSTANCE_NOT_ADMITTED"
+
+    @pytest.mark.asyncio
+    async def test_a_small_json_body_is_handed_to_the_gate_for_reconciliation(
+        self, gate: _FakeGate, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _captured = _file_app(monkeypatch)
+        upload = {**_UPLOAD, "user_id": "u-bob"}
+
+        response = await _request(app, "POST", "/file-api/upload-obs", headers={"Authorization": "Bearer t"}, json=upload)
+
+        assert response.json()["ok"] is True
+        # 正文里的身份字段与请求头、query 一样交给门禁对账。
+        assert gate.facts[-1].body == upload
+
+        removed = await _request(
+            app, "DELETE", "/file-api/upload-obs",
+            headers={"Authorization": "Bearer t"}, json={"url": "http://obs/signed"},
+        )
+
+        # 门禁读过正文之后，处理函数仍然读得到它。
+        assert removed.json()["ok"] is True
+
+    @pytest.mark.asyncio
+    async def test_a_large_body_is_left_to_the_handler(
+        self, gate: _FakeGate, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, captured = _file_app(monkeypatch)
+        upload = {**_UPLOAD, "content_base64": base64.b64encode(b"x" * (100 * 1024)).decode()}
+
+        response = await _request(app, "POST", "/file-api/upload-obs", headers={"Authorization": "Bearer t"}, json=upload)
+
+        assert response.json()["ok"] is True
+        # 超过上限的正文由处理函数按大小限制读取，门禁不先把它读进内存。
+        assert gate.facts[-1].body is None
+        assert len(captured) == 1
 
     @pytest.mark.asyncio
     async def test_the_declared_identity_is_still_used_when_the_user_plane_is_disabled(self, monkeypatch: pytest.MonkeyPatch) -> None:

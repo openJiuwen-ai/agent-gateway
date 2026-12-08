@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import uuid
@@ -14,13 +15,13 @@ from e2a.message import Message
 from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
 from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
 from agent_gateway.enterprise import is_enterprise
-from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.channel_manager.web.trusted_header_authenticator import (
     TrustedHeaderAuthenticator,
     routing_identity_from_headers,
 )
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
-from agent_gateway.extensions.auth.identity import IdentityContract
+from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
 from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
 from agent_gateway.channel_manager.web.outbound import (
     HttpJsonOutbound,
@@ -67,13 +68,40 @@ async def guard_user_plane_request(request: Any) -> Any:
     未启用用户面认证时返回 ``None``，否则返回 ``UserPlaneVerdict``。放行时把身份挂到
     ``request.state.user_plane_identity``：这类入口原本直接采信请求头里声明的用户，
     启用后改用认证出的用户。
+
+    JSON 正文里的身份字段与 ``dispatch_http_request`` 一样参与对账。只读取声明大小不超过
+    ``_BODY_LIMIT_BYTES`` 的 JSON 正文：文件上传的正文由处理函数按大小上限分块读取，这里
+    不能先把它完整读进内存。超过上限的请求不读取正文，其中声明的身份字段不参与对账；
+    这类入口只使用认证出的用户，不采用正文里的身份字段。
     """
     verdict = await decide_user_plane_http(
-        path=request.url.path, headers=request.headers, query=request.query_params
+        path=request.url.path,
+        headers=request.headers,
+        query=request.query_params,
+        body=await _small_json_body(request),
     )
     if verdict is not None and verdict.allowed and verdict.identity is not None:
         request.state.user_plane_identity = verdict.identity
     return verdict
+
+
+# 门禁阶段读取正文的大小上限；更大的正文留给处理函数按它自己的上限分块读取。
+_BODY_LIMIT_BYTES = 64 * 1024
+
+
+async def _small_json_body(request: Any) -> dict[str, Any] | None:
+    """读取较小的 JSON 对象正文；不是 JSON、没有声明大小或超出上限时返回 ``None``。"""
+    content_type = str(request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type != "application/json":
+        return None
+    declared = str(request.headers.get("content-length") or "").strip()
+    if not declared.isdigit() or int(declared) > _BODY_LIMIT_BYTES:
+        return None
+    try:
+        body = json.loads(await request.body())
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return body if isinstance(body, dict) else None
 
 
 async def _reject_http(
@@ -233,7 +261,7 @@ async def dispatch_http_request(
         bind_param=bind_session_param,
     )
     identity = user_plane_identity
-    if identity is None:
+    if identity is None and user_plane_gates_method(method):
         # 企业版用户面：先过平台会话认证、声明身份对账和实例准入。
         verdict = await decide_user_plane_http(path=path, headers=headers, query=query, body=params)
         if verdict is not None:
@@ -336,6 +364,9 @@ async def dispatch_http_request(
             ("bot_id", _get_header(hdrs, "X-Bot-Id")),
             ("gateway_id", _get_header(hdrs, "X-Gateway-Id")),
         ):
+            # 用户面的身份没有 gateway_id：它没有经过核对，不从请求头补进来。
+            if hk == "gateway_id" and identity.auth_method == AuthMethod.PLATFORM_SESSION:
+                continue
             if hv:
                 query[hk] = [hv]
 

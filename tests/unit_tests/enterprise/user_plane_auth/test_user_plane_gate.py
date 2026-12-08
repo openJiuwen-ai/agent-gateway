@@ -284,7 +284,8 @@ class TestAllowedIdentity:
 
         identity = verdict.identity
         assert identity.user_id == "u-alice"
-        assert identity.scope == {"user_id": "u-alice", "group_id": "org-b", "bot_id": "bot-1", "gateway_id": "gw-1"}
+        # 请求头里的 gateway_id 没有可供核对的依据，不进入身份。
+        assert identity.scope == {"user_id": "u-alice", "group_id": "org-b", "bot_id": "bot-1"}
         assert identity.auth_method is AuthMethod.PLATFORM_SESSION
         assert identity.identity_source is IdentitySource.VERIFIED
         assert identity.extensions["trusted"] is True

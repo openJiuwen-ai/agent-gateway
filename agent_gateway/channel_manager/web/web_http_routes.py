@@ -19,7 +19,10 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from agent_gateway.enterprise import is_enterprise
-from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
+from agent_gateway.enterprise.user_plane_auth.enabled import (
+    user_plane_enabled,
+    user_plane_gates_method,
+)
 from agent_gateway.channel_manager.web.http_routes.mapped import (
     WebHttpMappedRoute,
     catalog_entries,
@@ -295,7 +298,16 @@ def register_web_http_api_routes(
         access = await _unary(request, channel, "cron.job.list", {}, bind_session_param=False)
         if access.status_code >= 400 or not json.loads(access.body).get("ok"):
             return access
-        identity = resolve_http_routing_identity(request.headers, _request_client_host(request))
+        # 用户面：上面的调用已经认证出身份，订阅范围取认证出的身份，不再读取原始请求头。
+        plane_identity = getattr(getattr(request, "state", None), "user_plane_identity", None)
+        if plane_identity is not None:
+            identity = {
+                "user_id": plane_identity.user_id or "",
+                "group_id": plane_identity.scope.get("group_id", ""),
+                "bot_id": plane_identity.scope.get("bot_id", ""),
+            }
+        else:
+            identity = resolve_http_routing_identity(request.headers, _request_client_host(request))
         scope = cron_notification_scope(
             user_id=identity.get("user_id", ""), group_id=identity.get("group_id", ""),
             bot_id=identity.get("bot_id", ""), app_id=request.headers.get("x-app-id") or "default",
@@ -756,9 +768,12 @@ async def _user_plane_guard(
     返回 ``(拒绝响应, 身份)``：被拒绝时响应带有状态码，身份为 None；放行时响应为
     None，身份交给 ``dispatch_http_request`` 使用；未启用用户面认证时两者都是 None。
     在路由层判定，流式接口才能在开始输出之前返回 401、403 或 503。
+
+    同一请求只判定一次：结论挂在 ``request.state`` 上，放行时的身份也供不经过
+    ``dispatch_http_request`` 的处理函数复用（例如会话的实时订阅）。
     """
-    verdict = None
-    if user_plane_enabled():
+    verdict = getattr(request.state, "user_plane_verdict", None)
+    if verdict is None and user_plane_enabled() and user_plane_gates_method(method):
         from agent_gateway.channel_manager.web.web_http_dispatch import decide_user_plane_http
 
         verdict = await decide_user_plane_http(
@@ -767,6 +782,9 @@ async def _user_plane_guard(
             query=request.query_params,
             body=params,
         )
+        request.state.user_plane_verdict = verdict
+        if verdict is not None and verdict.allowed and verdict.identity is not None:
+            request.state.user_plane_identity = verdict.identity
     if verdict is None:
         return None, None
     if verdict.allowed:

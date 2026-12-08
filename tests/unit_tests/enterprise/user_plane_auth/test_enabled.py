@@ -10,6 +10,7 @@ from agent_gateway.enterprise.user_plane_auth.enabled import (
     UserPlaneConfigurationError,
     bot_id_required,
     user_plane_enabled,
+    user_plane_gates_method,
     validate_user_plane_configuration,
 )
 from agent_gateway.enterprise.user_plane_auth.settings import UserPlaneSettings
@@ -49,6 +50,17 @@ class TestUserPlaneEnabled:
     def test_personal_edition_never_enables_it(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _environment(monkeypatch, edition="", mode="runtime")
         assert user_plane_enabled() is False
+
+
+class TestGatedMethods:
+    """就绪探针不读取用户身份，与 health 一样不经过门禁。"""
+
+    def test_the_connection_status_method_is_open(self) -> None:
+        assert user_plane_gates_method("connection.status") is False
+
+    @pytest.mark.parametrize("method", ["session.list", "chat.send", "cron.job.list"])
+    def test_other_methods_are_gated(self, method: str) -> None:
+        assert user_plane_gates_method(method) is True
 
 
 class TestBotIdRequired:

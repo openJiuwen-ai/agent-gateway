@@ -196,7 +196,8 @@ class TestConnection:
 
         assert captured["key"].user_id == "u-alice"
         assert ws._web_connection_user_id == "u-alice"
-        assert ws._web_routing == {"user_id": "u-alice", "group_id": "org-a", "bot_id": "bot-1", "gateway_id": "gw-1"}
+        # query 里声明的是 bot-9；连接的路由身份取认证出的值，不含未核对的 gateway_id。
+        assert ws._web_routing == {"user_id": "u-alice", "group_id": "org-a", "bot_id": "bot-1"}
         decide.assert_not_awaited()
 
     @pytest.mark.asyncio

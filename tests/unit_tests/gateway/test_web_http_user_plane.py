@@ -11,11 +11,14 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from fastapi import FastAPI
+from starlette.requests import Request
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web import web_http_dispatch as dispatch_mod
 from agent_gateway.channel_manager.web import web_http_routes as routes_mod
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+from agent_gateway.common.cron_events import cron_notification_scope
+from agent_gateway.cron.live_bus import cron_live_bus
 from agent_gateway.enterprise.user_plane_auth import user_plane_gate as gate_mod
 from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
     RequestFacts,
@@ -45,7 +48,7 @@ class _FakeGate:
 def _identity(user: str = "u-alice", bot: str = "bot-1") -> IdentityContract:
     return IdentityContract(
         user_id=user,
-        scope={"user_id": user, "group_id": "org-a", "bot_id": bot, "gateway_id": "gw-1"},
+        scope={"user_id": user, "group_id": "org-a", "bot_id": bot},
         auth_method=AuthMethod.PLATFORM_SESSION,
         identity_source=IdentitySource.VERIFIED,
         extensions={"trusted": True, "display_trusted": True, "agent_identity": {}},
@@ -54,6 +57,10 @@ def _identity(user: str = "u-alice", bot: str = "bot-1") -> IdentityContract:
 
 _DENIED = UserPlaneVerdict(allowed=False, status=403, code="INSTANCE_NOT_ADMITTED", message="Agent or instance not admitted")
 _UNAUTHENTICATED = UserPlaneVerdict(allowed=False, status=401, code="UNAUTHORIZED", message="not authenticated")
+
+
+class _StopRequest(Exception):
+    """让订阅式路由在订阅之后立即结束，测试不必消费事件流。"""
 
 
 @pytest.fixture
@@ -160,7 +167,42 @@ class TestDispatch:
         # 请求头声明的是 u-bob，转发时用的是认证出的 u-alice。
         assert captured["user_id"] == "u-alice"
         assert captured["metadata"]["user_id"] == "u-alice"
-        assert captured["metadata"]["routing"] == {"group_id": "org-a", "bot_id": "bot-1", "gateway_id": "gw-1"}
+        assert captured["metadata"]["routing"] == {"group_id": "org-a", "bot_id": "bot-1"}
+
+    @pytest.mark.asyncio
+    async def test_a_declared_gateway_id_is_not_copied_into_the_request(
+        self, gate: _FakeGate, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured = _capture_dispatch(monkeypatch)
+        channel = _channel()
+
+        outbound, _rid, _sid = await _dispatch(
+            channel, headers={"X-Request-Id": "req-1", "Authorization": "Bearer t", "X-Gateway-Id": "gw-forged"}
+        )
+        await channel.unregister_request_outbound(outbound)
+
+        # gateway_id 没有经过核对：身份里没有它，分发层也不从请求头补进来。
+        assert "gateway_id" not in captured["metadata"]["routing"]
+        assert "gateway_id" not in captured["metadata"]["query"]
+
+    @pytest.mark.asyncio
+    async def test_the_connection_status_method_bypasses_the_gate(
+        self, gate: _FakeGate, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        captured = _capture_dispatch(monkeypatch)
+        channel = _channel()
+
+        outbound, _rid, _sid = await _dispatch(
+            channel,
+            method="connection.status",
+            path="/api/v1/connection/status",
+            headers={"X-Request-Id": "req-1", "X-User-Id": "u-bob"},
+        )
+        await channel.unregister_request_outbound(outbound)
+
+        # 就绪探针不带会话凭据：这个方法与 health 一样开放，沿用原来的身份入口。
+        assert gate.facts == []
+        assert captured["user_id"] == "u-bob"
 
     @pytest.mark.asyncio
     async def test_a_bound_identity_is_used_without_consulting_the_gate(
@@ -224,6 +266,13 @@ def _stub_ok_dispatch(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
 
 
 _HEADERS = {"X-Request-Id": "req-1", "Authorization": "Bearer t", "X-Bot-Id": "bot-1"}
+_SCOPE = {
+    "type": "http",
+    "method": "GET",
+    "path": "/api/v1/sessions/s-1/live",
+    "query_string": b"",
+    "headers": [(name.lower().encode(), value.encode()) for name, value in _HEADERS.items()],
+}
 
 
 class TestRoutes:
@@ -322,6 +371,64 @@ class TestRoutes:
 
         assert response.status_code == 200
         assert gate.facts == []
+
+    @pytest.mark.asyncio
+    async def test_the_connection_status_route_stays_open_without_a_session(
+        self, gate: _FakeGate, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = _app()
+        dispatch = _stub_ok_dispatch(monkeypatch)
+
+        response = await _request(app, "GET", "/api/v1/connection/status", headers={"X-Request-Id": "req-1"})
+
+        assert response.status_code == 200
+        assert gate.facts == []
+        assert dispatch.await_args.kwargs["user_plane_identity"] is None
+
+    @pytest.mark.asyncio
+    async def test_session_live_decides_the_request_once(
+        self, gate: _FakeGate, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        app = _app()
+        _stub_ok_dispatch(monkeypatch)
+        endpoint = next(route.endpoint for route in app.routes if route.path == "/api/v1/sessions/{session_id}/live")
+        request = Request(_SCOPE)
+        monkeypatch.setattr(request, "is_disconnected", AsyncMock(return_value=False))
+
+        # 直接调用处理函数；事件流不在这里消费。
+        response = await endpoint("s-1", request)
+
+        assert response.status_code == 200
+        # 元信息查询和实时订阅属于同一请求：门禁只判定一次。
+        assert len(gate.facts) == 1
+
+    @pytest.mark.asyncio
+    async def test_cron_live_subscribes_as_the_authenticated_user(
+        self, gate: _FakeGate, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app = _app()
+        _stub_ok_dispatch(monkeypatch)
+        scopes: list[str] = []
+
+        def subscribe(scope: str, *, replay: bool) -> None:
+            scopes.append(scope)
+            raise _StopRequest
+
+        monkeypatch.setattr(cron_live_bus, "subscribe", subscribe)
+
+        with pytest.raises(_StopRequest):
+            await _request(
+                app,
+                "GET",
+                "/api/v1/cron/runs/live",
+                # 请求头声明的是另一个用户和组织；订阅范围只取认证出的身份。
+                headers={**_HEADERS, "X-User-Id": "u-bob", "X-Group-Id": "org-other"},
+            )
+
+        assert scopes == [
+            cron_notification_scope(user_id="u-alice", group_id="org-a", bot_id="bot-1", app_id="default")
+        ]
 
     @pytest.mark.asyncio
     async def test_nothing_changes_when_the_user_plane_is_disabled(self, disabled: None, monkeypatch: pytest.MonkeyPatch) -> None:
