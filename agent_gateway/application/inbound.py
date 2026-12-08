@@ -109,9 +109,9 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
         or method_val in (ReqMethod.CHAT_SEND.value, ReqMethod.HISTORY_GET.value)
     )
 
-    _normalize_model_auth(
-        params, msg, apply_model_auth=apply_model_auth and not is_asset_publish_method(method_val),
-    )
+    if is_asset_publish_method(method_val):
+        apply_model_auth = False
+    _normalize_model_auth(params, msg, apply_model_auth=apply_model_auth)
 
     normalized = Message(
         id=msg.id,
