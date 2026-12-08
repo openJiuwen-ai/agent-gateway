@@ -3276,7 +3276,12 @@ class ManagedRouter(SouthboundAgentClient):
             orphans.append({
                 "sandbox_id": lifecycle.retired_instance,
                 "attempts": lifecycle.retired_delete_attempts,
-                "leak_age_s": round(max(0.0, now - detected_at), 3) if detected_at > 0 else 0.0,
+                # Time since this sandbox was detected as an orphan, not since
+                # it started leaking: the real leak age additionally includes
+                # the detect latency (up to the 10 minute delete budget).
+                "age_since_detected_s": (
+                    round(max(0.0, now - detected_at), 3) if detected_at > 0 else 0.0
+                ),
             })
         return orphans
 
@@ -3288,7 +3293,7 @@ class ManagedRouter(SouthboundAgentClient):
         change happens long after startup.
         """
         previous: dict[str, int] | None = None
-        previous_orphans: int | None = None
+        previous_orphans: set[str] | None = None
         while not self._closed:
             try:
                 counts = await self._sandbox_inventory_counts()
@@ -3311,16 +3316,25 @@ class ManagedRouter(SouthboundAgentClient):
             # Orphans are reported separately: they do not appear in the
             # inventory counts (the runtime is already gone), yet they may
             # still occupy platform resources.
-            if len(orphans) != previous_orphans:
+            orphan_ids = {o["sandbox_id"] for o in orphans}
+            # Compare identities, not counts: one orphan disappearing while
+            # another appears leaves the count unchanged, and a count-only
+            # check would silently drop the new orphan from the logs.
+            if orphan_ids != previous_orphans:
+                known = previous_orphans or set()
                 log_agentos(
                     logger,
                     logging.WARNING if orphans else logging.INFO,
                     "sandbox.orphan.inventory",
                     count=len(orphans),
-                    sandbox_ids=",".join(sorted(o["sandbox_id"] for o in orphans)),
-                    max_leak_age_s=max((o["leak_age_s"] for o in orphans), default=0.0),
+                    sandbox_ids=",".join(sorted(orphan_ids)),
+                    max_age_since_detected_s=max(
+                        (o["age_since_detected_s"] for o in orphans), default=0.0,
+                    ),
+                    added=",".join(sorted(orphan_ids - known)),
+                    removed=",".join(sorted(known - orphan_ids)),
                 )
-                previous_orphans = len(orphans)
+                previous_orphans = orphan_ids
             await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
 
     async def _sandbox_probe_loop(self) -> None:

@@ -6664,7 +6664,7 @@ async def test_orphan_detected_event_carries_detect_latency(caplog) -> None:
     events = _events(caplog, "sandbox.orphan.detected")
     assert events, "no orphan detected event"
     message = events[0].getMessage()
-    assert "detect_latency_s=12" in message, message
+    assert "detect_latency_s=120." in message, message
     assert "attempts=20" in message, message
     assert lifecycle.orphan_detected_at > 0, "wall-clock stamp not recorded"
 
@@ -6689,7 +6689,7 @@ async def test_orphan_inventory_reports_leak_age() -> None:
 
     assert len(orphans) == 1, orphans
     assert orphans[0]["sandbox_id"] == "sbx-leak"
-    assert 299.0 <= orphans[0]["leak_age_s"] <= 301.0, orphans
+    assert 299.0 <= orphans[0]["age_since_detected_s"] <= 301.0, orphans
 
 
 @pytest.mark.asyncio
@@ -6721,3 +6721,49 @@ async def test_clear_retired_instance_resets_orphan_stamp() -> None:
 
     assert lifecycle.orphan_detected_at == 0.0
     assert lifecycle.retired_exhausted is False
+
+
+@pytest.mark.asyncio
+async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> None:
+    """孤儿「同数量换人」时必须输出，否则新孤儿会静默漏报。
+
+    一个孤儿消失同时另一个出现，数量不变；只比较数量会让新孤儿及其
+    时长从未进入日志，上一行仍在描述已消失的那个。
+    """
+    from agent_gateway.southbound.orchestration import managed_router as managed_router_module
+
+    manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
+    now = time.time()
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-A", retired_exhausted=True,
+        orphan_detected_at=now - 600.0, retired_delete_attempts=20,
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            with patch.object(
+                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+            ):
+                task = asyncio.create_task(client._sandbox_inventory_loop())
+                await asyncio.sleep(0.06)
+                first = _events(caplog, "sandbox.orphan.inventory")
+
+                # A 消失，B 出现：数量仍是 1。
+                client._sandbox_lifecycles.pop("a")
+                client._sandbox_lifecycles["b"] = SimpleNamespace(
+                    retired_instance="sbx-B", retired_exhausted=True,
+                    orphan_detected_at=now, retired_delete_attempts=20,
+                )
+                await asyncio.sleep(0.06)
+                second = _events(caplog, "sandbox.orphan.inventory")
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await client.shutdown()
+
+    assert len(first) == 1, "baseline orphan line missing"
+    assert len(second) == 2, "replacement with equal count was silently dropped"
+    message = second[1].getMessage()
+    assert "sandbox_ids=sbx-B" in message, message
+    assert "added=sbx-B" in message, message
+    assert "removed=sbx-A" in message, message
