@@ -228,13 +228,14 @@ class AdxControlClient:
                         await self._wait_before_next_status_poll(expires)
                         continue
                     observed = True
-                    terminal = value.get('status') in ('deleted', 'deleting') or (
-                        value.get('status') == 'failed' and not value.get('restart_pending')
+                    status = value.get('status')
+                    terminal = status in ('deleted', 'deleting') or (
+                        status == 'failed' and not value.get('restart_pending')
                     )
                     # Computed once so every terminal raise below reports the same reason.
                     # An ADX version may return a non-dict failure; never let a shape
                     # mismatch escape as AttributeError from this wait loop.
-                    reason = value.get('status') or 'unknown'
+                    reason = status or 'unknown'
                     failure = value.get('failure')
                     if isinstance(failure, dict) and failure.get('reason'):
                         reason = str(failure['reason'])
@@ -257,7 +258,7 @@ class AdxControlClient:
                         if actual is None:
                             await self._wait_before_next_status_poll(expires)
                             continue
-                    if value.get('status') in ('running', 'paused', 'pausing', 'resuming'):
+                    if status in ('running', 'paused', 'pausing', 'resuming'):
                         return value
                     if terminal:
                         if expected_generation is not None:
