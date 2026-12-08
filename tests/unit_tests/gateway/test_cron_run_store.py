@@ -316,3 +316,34 @@ async def test_delete_run_removes_row(fake_store: _FakeStore):
 async def test_delete_run_missing_returns_false(fake_store: _FakeStore):
     assert await run_store.delete_run("nope") is False
     assert await run_store.delete_run("") is False
+
+
+@pytest.mark.asyncio
+async def test_delete_runs_for_job_removes_all_rows(fake_store: _FakeStore):
+    """按任务清理：删掉该任务全部运行行，其它任务不受影响。"""
+    for i in range(1, 4):
+        fake_store.rows.append(_run_row(i, job_id="job-a"))
+    fake_store.rows.append(_run_row(9, job_id="job-b"))
+    deleted = await run_store.delete_runs_for_job("job-a")
+    assert deleted == 3
+    assert [r["job_id"] for r in fake_store.rows] == ["job-b"]
+
+
+@pytest.mark.asyncio
+async def test_delete_runs_for_job_empty_and_missing(fake_store: _FakeStore):
+    assert await run_store.delete_runs_for_job("") == 0
+    assert await run_store.delete_runs_for_job("job-none") == 0
+    assert fake_store.rows == []
+
+
+@pytest.mark.asyncio
+async def test_list_runs_read_failure_propagates(fake_store: _FakeStore, monkeypatch: pytest.MonkeyPatch):
+    """读取失败必须向调用方传播：查询面如实反映存储故障，不伪装成空历史。"""
+    run_store._total_cache.clear()
+
+    async def _boom(*_args, **_kwargs):
+        raise RuntimeError("db unavailable")
+
+    monkeypatch.setattr(fake_store, "list", _boom)
+    with pytest.raises(RuntimeError):
+        await run_store.list_runs(job_id="job-1")

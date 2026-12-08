@@ -408,6 +408,39 @@ async def delete_run(run_id: str) -> bool:
         return False
 
 
+async def delete_runs_for_job(job_id: str) -> int:
+    """按任务删除全部运行历史（任务删除流程调用，best-effort）。
+
+    持久化协议只支持按主键单行删除，这里分批取该任务的历史行后逐条删。
+    返回删除条数（含 0：无历史或读取失败——失败只记日志不抛出，删除
+    任务本身不因历史清理失败而回滚）。
+    """
+    jid = str(job_id or "").strip()
+    if not jid:
+        return 0
+    deleted = 0
+    try:
+        store = await _require_store()
+        while True:
+            rows = await store.list(
+                _TABLE,
+                filters={"job_id": jid},
+                order_by="id DESC",
+                limit=_MAX_LIST_ROWS,
+            )
+            if not rows:
+                break
+            for row in rows:
+                run_id = str(row.get("run_id") or "").strip()
+                if run_id and await store.delete(_TABLE, {"run_id": run_id}):
+                    deleted += 1
+            if len(rows) < _MAX_LIST_ROWS:
+                break
+    except Exception:  # noqa: BLE001
+        logger.warning("[CronRun] delete rows for job failed job=%s", jid, exc_info=True)
+    return deleted
+
+
 async def list_runs(
     *,
     job_id: str,
@@ -425,6 +458,9 @@ async def list_runs(
 
     - 本页行走协议 ``limit/offset`` 下沉读取，不再每次整读该任务全部
       历史行（含产物 JSON 快照）；
+    - 本页读取失败**向调用方抛出**（查询面如实反映存储故障，不伪装成
+      空历史）；总量计数为尽力而为：失败返回 0 且不缓存，展示值短暂
+      失真可接受，行页真实性不受影响；
     - 持久化协议无独立 count 接口：总量单独读一次并做短 TTL 进程内
       缓存（写入侧终态回写会改变计数，缓存过期自动刷新），读取设
       ``_MAX_LIST_ROWS`` 上限防无界扫描；计数达上限时 ``truncated=true``，
@@ -438,18 +474,14 @@ async def list_runs(
         if isinstance(value, str) and value.strip():
             filters[key] = value.strip()
 
-    try:
-        store = await _require_store()
-        rows = await store.list(
-            _TABLE,
-            filters=filters,
-            order_by="id DESC",
-            limit=page_size,
-            offset=(page - 1) * page_size,
-        )
-    except Exception:  # noqa: BLE001
-        logger.warning("[CronRun] list rows failed job=%s", job_id, exc_info=True)
-        rows = []
+    store = await _require_store()
+    rows = await store.list(
+        _TABLE,
+        filters=filters,
+        order_by="id DESC",
+        limit=page_size,
+        offset=(page - 1) * page_size,
+    )
     total = await _count_runs_cached(filters)
     items = [_row_to_run(row) for row in rows]
     truncated = total >= _MAX_LIST_ROWS

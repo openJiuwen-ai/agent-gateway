@@ -5753,14 +5753,18 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         from agent_gateway.cron import run_store
 
         raw = params if isinstance(params, dict) else {}
-        payload = await run_store.list_runs(
-            job_id=job_id,
-            group_id=str(raw.get("group_id") or "").strip() or None,
-            bot_id=str(raw.get("bot_id") or "").strip() or None,
-            user_id=str(user_id or raw.get("user_id") or "").strip() or None,
-            page=page,
-            page_size=page_size,
-        )
+        try:
+            payload = await run_store.list_runs(
+                job_id=job_id,
+                group_id=str(raw.get("group_id") or "").strip() or None,
+                bot_id=str(raw.get("bot_id") or "").strip() or None,
+                user_id=str(user_id or raw.get("user_id") or "").strip() or None,
+                page=page,
+                page_size=page_size,
+            )
+        except Exception as e:  # noqa: BLE001 — 读取失败如实回错，不伪装空历史
+            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
+            return
         await channel.send_response(ws, req_id, ok=True, payload=payload)
 
     async def _forward_recommendation(ws, req_id, params, session_id, user_id=None, *, action: str):

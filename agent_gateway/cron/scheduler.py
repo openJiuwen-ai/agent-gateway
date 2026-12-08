@@ -163,6 +163,12 @@ def _now_utc_ts() -> float:
     return time.time()
 
 
+# 运行历史写入的短超时：写入是 best-effort 附属功能，数据库连接抖动或慢
+# 查询最多拖住调度这个秒数，超时后放弃本次写入（降级为空操作），不阻塞
+# 调度主链路；写入顺序保持同步先后，终态行不会被迟到的开跑行覆盖。
+_RUN_HISTORY_WRITE_TIMEOUT_SECONDS = 2.0
+
+
 def _login_model_auth_for_job(job: CronJob) -> dict[str, Any] | None:
     """登录免费模型的请求级凭据（``_model_auth`` 参数体）；未绑定或拿不到凭据返回 ``None``。
 
@@ -917,20 +923,23 @@ class CronSchedulerService:
         try:
             from agent_gateway.cron import run_store
 
-            await run_store.upsert_running_run(
-                run_id=state.run_id,
-                job_id=job.id,
-                job_name=job.name,
-                group_id=str(getattr(job, "group_id", None) or "").strip() or None,
-                bot_id=str(getattr(job, "bot_id", None) or "").strip() or None,
-                user_id=str(getattr(job, "user_id", None) or "").strip() or None,
-                project_id=str(job.project_id or "").strip() or None,
-                mode=str(state.exec_mode or job.mode or CRON_JOB_DEFAULT_MODE).strip() or None,
-                fire_at=run_store.iso_to_db(state.push_at_iso),
-                started_at=state.started_at,
-                exec_session_id=state.exec_session_id or "",
+            await asyncio.wait_for(
+                run_store.upsert_running_run(
+                    run_id=state.run_id,
+                    job_id=job.id,
+                    job_name=job.name,
+                    group_id=str(getattr(job, "group_id", None) or "").strip() or None,
+                    bot_id=str(getattr(job, "bot_id", None) or "").strip() or None,
+                    user_id=str(getattr(job, "user_id", None) or "").strip() or None,
+                    project_id=str(job.project_id or "").strip() or None,
+                    mode=str(state.exec_mode or job.mode or CRON_JOB_DEFAULT_MODE).strip() or None,
+                    fire_at=run_store.iso_to_db(state.push_at_iso),
+                    started_at=state.started_at,
+                    exec_session_id=state.exec_session_id or "",
+                ),
+                timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
             )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — 含超时降级：写入失败/超时只记日志
             logger.warning(
                 "[CronRun] record start failed job=%s run_id=%s",
                 job.id,
@@ -955,27 +964,33 @@ class CronSchedulerService:
             # 任务已被删除时的取消（幽灵）：开跑落下的 running 行无归属
             # 也无消费者，删除该行——否则会留下永不结束的 running 孤儿行。
             if cancelled_ghost:
-                await run_store.delete_run(state.run_id)
+                await asyncio.wait_for(
+                    run_store.delete_run(state.run_id),
+                    timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
+                )
                 return
-            await run_store.finish_run(
-                run_id=state.run_id,
-                job_id=job.id,
-                job_name=job.name,
-                group_id=str(getattr(job, "group_id", None) or "").strip() or None,
-                bot_id=str(getattr(job, "bot_id", None) or "").strip() or None,
-                user_id=str(getattr(job, "user_id", None) or "").strip() or None,
-                project_id=str(job.project_id or "").strip() or None,
-                mode=str(state.exec_mode or job.mode or CRON_JOB_DEFAULT_MODE).strip() or None,
-                fire_at=run_store.iso_to_db(state.push_at_iso),
-                started_at=state.started_at,
-                finished_at=state.finished_at,
-                exec_session_id=state.exec_session_id or "",
-                status=status,
-                result_summary=state.result_text,
-                file_items=state.file_items,
-                error_text=state.error,
+            await asyncio.wait_for(
+                run_store.finish_run(
+                    run_id=state.run_id,
+                    job_id=job.id,
+                    job_name=job.name,
+                    group_id=str(getattr(job, "group_id", None) or "").strip() or None,
+                    bot_id=str(getattr(job, "bot_id", None) or "").strip() or None,
+                    user_id=str(getattr(job, "user_id", None) or "").strip() or None,
+                    project_id=str(job.project_id or "").strip() or None,
+                    mode=str(state.exec_mode or job.mode or CRON_JOB_DEFAULT_MODE).strip() or None,
+                    fire_at=run_store.iso_to_db(state.push_at_iso),
+                    started_at=state.started_at,
+                    finished_at=state.finished_at,
+                    exec_session_id=state.exec_session_id or "",
+                    status=status,
+                    result_summary=state.result_text,
+                    file_items=state.file_items,
+                    error_text=state.error,
+                ),
+                timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
             )
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 — 含超时降级：写入失败/超时只记日志
             logger.warning(
                 "[CronRun] record finish failed job=%s run_id=%s",
                 job.id,
@@ -2689,8 +2704,11 @@ class CronSchedulerService:
                         try:
                             from agent_gateway.cron import run_store as _rs
 
-                            await _rs.update_run_session(run_id, state.exec_session_id or "")
-                        except Exception:  # noqa: BLE001 — 与 _record_* 同款兜底，历史写入不冒泡
+                            await asyncio.wait_for(
+                                _rs.update_run_session(run_id, state.exec_session_id or ""),
+                                timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
+                            )
+                        except Exception:  # noqa: BLE001 — 与 _record_* 同款兜底（含超时降级），历史写入不冒泡
                             logger.warning(
                                 "[CronRun] backfill exec session failed run_id=%s", run_id, exc_info=True,
                             )
