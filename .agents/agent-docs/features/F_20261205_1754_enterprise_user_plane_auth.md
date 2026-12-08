@@ -78,7 +78,7 @@ design_note: null
 | 2026-12-05；HTTP、WS 入口和 Agent 准入 | 同上 | `.venv/bin/python -m pytest tests/unit_tests/channel tests/unit_tests/gateway tests/unit_tests/extensions tests/unit_tests/enterprise tests/unit_tests/test_web_http.py tests/auth -q` | 7465 通过，14 跳过 | — |
 | 2026-12-05；全量 `tests/unit_tests` | 同上 | `.venv/bin/python -m pytest tests/unit_tests -q` | 见下方“全量结果” | — |
 
-全量结果（变基到 develop `2fb958b47` 之后，含 2026-12-07 按 !581、!580 检视意见补充的用例、修复 ST 启动失败的用例，以及 2026-12-08 按 !582、!583 检视意见补充的用例）：7357 通过，19 跳过，0 失败。
+全量结果（变基到 develop `7a0194b4a` 之后，含 2026-12-07 按 !581、!580 检视意见补充的用例、修复 ST 启动失败的用例，以及 2026-12-08 按 !582、!583 检视意见补充的用例）：7402 通过，19 跳过，0 失败。
 
 ### 可见行为、副作用与证据有效范围
 
@@ -160,3 +160,13 @@ design_note: null
 - 旧结论的效力：上述两处已被替代。会话校验结果不缓存、每条上行消息复核一次的结论不变。检视意见里“对复核结果增加秒级短 TTL 缓存”的建议没有采用：设计要求撤销的授权最迟在下一条消息生效，缓存会改变这一语义，属于设计层面的取舍。
 - 影响与同步：调用次数不变，连接建立次数减少。已同步 spec 第 2 节和第 5 节。
 - 验证：`tests/unit_tests/enterprise/user_plane_auth` 新增连接池的 4 个用例和门禁关闭的 3 个用例；全量 `tests/unit_tests` 在 G5 的提交 `163a8698f` 上 7344 通过，19 跳过；在整条分支栈的末端（G6 的文档提交之前）7357 通过，19 跳过。
+
+### 2026-12-08 变基到 develop `7a0194b4a`，组织列表改经 `extra` 交给 `build_message_metadata`
+
+- 原结论与适用范围：WS 入口和 HTTP 入口分别调用 `apply_routing_metadata` 和 `apply_agent_identity_metadata` 写请求元数据，组织列表与其他入口键一起放在传给它们的字典里。
+- 新证据与原因：!582 合入之后，develop 合入了 !589。!589 把交互式入口写入请求元数据的代码统一为 `build_message_metadata`，与 G6 写入组织列表的三处代码（`common/request_identity.py`、`web_connect.py`、`web_http_dispatch.py`）重叠，!583 和 !584 因此显示冲突。
+- 最终变化：G6 在这三处的改动按 !589 之后的写法重新应用。入口照 !589 调用 `build_message_metadata`，组织列表放在它的 `extra` 参数里；`USER_GROUPS_METADATA_KEY` 的定义和导出与 !589 新增的两个常量并列。G6 其余文件的内容没有变化。
+- 旧结论的效力：判定规则和“组织列表的传递方式”一项的结论不变，`user_groups` 仍是请求元数据的顶层键，客户端给出的同名键仍不生效。被替代的只有写入的写法。
+- 影响与同步：没有行为变化，spec 和用户文档不需要修改。
+- 提交号的对应：本记录此前的修订记录引用的是变基前的提交号。G4 的 `c107cba12` 已随 !582 合入 develop，内容为 `434718a5f`（合并提交 `9d86da161`）；G5 的 `163a8698f` 现为 `6ffce19a3`；G6 的 `49f4d7eda`、`33ca5c8ec`、`947c29970` 现为 `cb32faf9d`、`79bf81d1e`、`68ee1f5a0`。
+- 验证：G5 的末端 `6ffce19a3` 上，MR !583 的测试选择（`tests/unit_tests/enterprise/user_plane_auth`、`test_web_handshake_user_plane.py`、`test_web_http_user_plane.py`）274 个通过，全量 `tests/unit_tests` 7389 通过，19 跳过；G6 的末端 `68ee1f5a0` 上，MR !584 的测试选择（`test_runtime_tenant_and_admission.py` 与上面两个入口用例文件）115 个通过，全量 7402 通过，19 跳过。全量在本地串行执行。
