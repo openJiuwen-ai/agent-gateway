@@ -359,6 +359,11 @@ _AUTO_RESUME_MAX_RETRIES = 3
 _AUTO_RESUME_INITIAL_BACKOFF_SECONDS = 0.5
 _AUTO_RESUME_MAX_BACKOFF_SECONDS = 2.0
 
+# 沙箱存量的低频可观测报告：每 5 分钟比对一次，只在存量变化时输出一行，
+# 避免稳定运行时持续刷日志。统计是纯只读快照，不 touch 空闲时钟，
+# 因此不影响空闲回收判定（READY + task_count==0 + 空闲超时）。
+_SANDBOX_INVENTORY_INTERVAL_SECONDS = 300.0
+
 # 注册中心写操作的指数退避重试：初始 1s、倍率 2、上限 30s。
 # 连接类错误（RegistryConnectionError / 5xx）按此退避重试直至成功、agent 被
 # 删除、或退避达到封顶 30s（此时记 error 视为本轮注册中心不可恢复）；409 冲突
@@ -749,6 +754,7 @@ class ManagedRouter(SouthboundAgentClient):
         self._connect_warmup_enabled = bool(connect_warmup_enabled)
         self._probe_settings = probe_settings or DEFAULT_RUNTIME_PROBE_SETTINGS
         self._idle_reaper_task: asyncio.Task[None] | None = None
+        self._sandbox_inventory_task: asyncio.Task[None] | None = None
         self._stale_cleanup_task: asyncio.Task[None] | None = None
         self._sandbox_probe_task: asyncio.Task[None] | None = None
         self._server_ready = False
@@ -1008,6 +1014,20 @@ class ManagedRouter(SouthboundAgentClient):
                     pending = True
                     continue
                 if deleted:
+                    # Count only actual deletions: emitting at scheduling time
+                    # would also count cleanups cancelled by a page refresh, and
+                    # make this level incomparable with network_failure.
+                    log_agentos(
+                        logger,
+                        logging.INFO,
+                        "sandbox.cleanup.triggered",
+                        user_id=user_id,
+                        session_id=session_id,
+                        sandbox_id=sandbox_id,
+                        agent_type=runtime.info.agent_type,
+                        instance=sandbox_id,
+                        cleanup_level="delayed",
+                    )
                     logger.info(
                         "[AgentOSRouter] delayed cleanup deleted agent: "
                         "user=%s session_id=%s sandbox_id=%s agent_type=%s",
@@ -1164,6 +1184,25 @@ class ManagedRouter(SouthboundAgentClient):
             try:
                 existing = await self._agent_manager.get_agent(user_id, agent_type)
                 if existing is not None and existing.is_failed():
+                    # This is the second way out of FAILED besides the idle
+                    # reaper's pop_failed_if_expired. Without a duration here
+                    # the "FAILED 存续时长" metric is unobservable for any
+                    # sandbox dropped by warmup. Report before discarding so the
+                    # value is never lost when the runtime goes away.
+                    failed_for = max(
+                        0.0, time.time() - float(existing.info.updated_at or 0.0),
+                    )
+                    log_agentos(
+                        logger,
+                        logging.INFO,
+                        "agent.state.failed_duration",
+                        user_id=user_id,
+                        agent_type=agent_type,
+                        sandbox_id=str(existing.info.sandbox_id or ""),
+                        instance=str(existing.info.sandbox_id or ""),
+                        seconds=round(failed_for, 3),
+                        path="warmup_discard",
+                    )
                     await self._agent_manager.discard_failed(
                         user_id, agent_type, expected_agent_id=existing.info.agent_id,
                     )
@@ -1478,6 +1517,7 @@ class ManagedRouter(SouthboundAgentClient):
         self._ensure_idle_reaper_task()
         self._ensure_stale_cleanup_task()
         self._ensure_sandbox_probe_task()
+        self._ensure_sandbox_inventory_task()
         for name, lifecycle in self._sandbox_lifecycles.items():
             self._schedule_retired_sandbox_cleanup(name, lifecycle)
 
@@ -1489,6 +1529,7 @@ class ManagedRouter(SouthboundAgentClient):
         await self._stop_idle_reaper_task()
         await self._stop_stale_cleanup_task()
         await self._stop_sandbox_probe_task()
+        await self._stop_sandbox_inventory_task()
         # 取消所有挂起的延迟清理任务
         for task in self._pending_cleanups.values():
             if not task.done():
@@ -3175,6 +3216,73 @@ class ManagedRouter(SouthboundAgentClient):
         except asyncio.CancelledError:
             pass
 
+    def _ensure_sandbox_inventory_task(self) -> None:
+        if self._closed:
+            return
+        if self._sandbox_inventory_task is not None and not self._sandbox_inventory_task.done():
+            return
+        with bind_request_trace(None):
+            self._sandbox_inventory_task = asyncio.create_task(
+                self._sandbox_inventory_loop(),
+                name="agentos-sandbox-inventory",
+            )
+
+    async def _stop_sandbox_inventory_task(self) -> None:
+        task = self._sandbox_inventory_task
+        self._sandbox_inventory_task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    async def _sandbox_inventory_counts(self) -> dict[str, int]:
+        """Count live sandboxes by state. Read-only: never touches the idle clock.
+
+        ``list_all_agents`` returns detached snapshots, so this cannot influence
+        idle reclamation (which keys off READY + task_count==0 + staleness).
+        """
+        counts = {"ready": 0, "creating": 0, "failed": 0, "total": 0}
+        for runtime in await self._agent_manager.list_all_agents():
+            counts["total"] += 1
+            if runtime.is_ready():
+                counts["ready"] += 1
+            elif runtime.is_creating():
+                counts["creating"] += 1
+            elif runtime.is_failed():
+                counts["failed"] += 1
+        return counts
+
+    async def _sandbox_inventory_loop(self) -> None:
+        """Report sandbox inventory when it changes, plus one baseline at start.
+
+        Stable runs stay silent so the report does not become log noise; the
+        baseline line makes the timeline reconstructible even when the first
+        change happens long after startup.
+        """
+        previous: dict[str, int] | None = None
+        while not self._closed:
+            try:
+                counts = await self._sandbox_inventory_counts()
+            except Exception:  # noqa: BLE001 - one bad pass must not kill the loop
+                logger.exception("[AgentOS] sandbox inventory pass failed")
+                await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
+                continue
+            if counts != previous:
+                log_agentos(
+                    logger,
+                    logging.INFO,
+                    "sandbox.inventory",
+                    ready=counts["ready"],
+                    creating=counts["creating"],
+                    failed=counts["failed"],
+                    total=counts["total"],
+                )
+                previous = counts
+            await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
+
     async def _sandbox_probe_loop(self) -> None:
         while not self._closed:
             await asyncio.sleep(_SANDBOX_PROBE_INTERVAL_SECONDS)
@@ -3346,9 +3454,12 @@ class ManagedRouter(SouthboundAgentClient):
         re-checks READY / ``task_count == 0`` / staleness under the manager
         lock, so a concurrent acquire can never lose its sandbox.
         """
-        reaped = await self._reap_stale_failed_once()
+        reaped_failed = await self._reap_stale_failed_once()
+        reaped = reaped_failed
         if not self._idle_reaper_enabled():
+            self._report_idle_reaper(reaped_failed, 0)
             return reaped
+        reaped_idle = 0
         for key in await self._agent_manager.list_keys():
             values = dict(zip(self._agent_manager.key_fields, key, strict=False))
             user_id = str(values.pop("user_id", "") or "").strip()
@@ -3376,7 +3487,28 @@ class ManagedRouter(SouthboundAgentClient):
                 continue
             if deleted:
                 reaped += 1
+                reaped_idle += 1
+        self._report_idle_reaper(reaped_failed, reaped_idle)
         return reaped
+
+    def _report_idle_reaper(self, reaped_failed: int, reaped_idle: int) -> None:
+        """Emit the cleanup trigger event once, after both reclaim passes ran.
+
+        FAILED 超龄回收与空闲回收是两个不同的触发源，必须分别计数：早期版本
+        只在 FAILED 回收后发事件，导致真正的空闲回收（最常见路径）完全不产生
+        事件，且 ``reaped`` 与 ``cleanup_level`` 语义不符。
+        """
+        if reaped_failed <= 0 and reaped_idle <= 0:
+            return
+        log_agentos(
+            logger,
+            logging.INFO,
+            "sandbox.cleanup.triggered",
+            cleanup_level="idle_reaper",
+            reaped_failed=reaped_failed,
+            reaped_idle=reaped_idle,
+            reaped=reaped_failed + reaped_idle,
+        )
 
     async def _reap_stale_failed_once(self) -> int:
         """Remove FAILED runtimes older than the reclaim threshold.
@@ -4466,6 +4598,23 @@ class ManagedRouter(SouthboundAgentClient):
                 str(info.sandbox_id or ""),
             )
 
+        if deleted:
+            # Count only actual deletions, matching the delayed level: a sandbox
+            # kept by retain_after_disconnect, or a delete_agent that returned
+            # False, must not inflate the cleanup count.
+            log_agentos(
+                logger,
+                logging.INFO,
+                "sandbox.cleanup.triggered",
+                user_id=info.user_id,
+                session_id=session_id,
+                sandbox_id=str(info.sandbox_id or ""),
+                agent_type=info.agent_type,
+                instance=str(info.sandbox_id or ""),
+                cleanup_level="network_failure",
+                reason=reason,
+            )
+
         # 故障强删成功后，在线用户直接后台预热，避免下一条消息再等冷启动。
         if (
             deleted
@@ -4608,11 +4757,45 @@ class ManagedRouter(SouthboundAgentClient):
         # response after accepting the request. In both cases give that kill
         # time to complete before a positive observation can trigger a retry.
         lifecycle.retired_delete_attempts += 1
+        # This runs inside an unbounded retry loop, so log sparsely like the
+        # neighbouring cleanup paths do (see _RETIRED_SANDBOX_LOG_EVERY usage);
+        # an unconditional INFO here floods logs for a stuck sandbox.
+        if (
+            lifecycle.retired_delete_attempts == 1
+            or lifecycle.retired_delete_attempts % _RETIRED_SANDBOX_LOG_EVERY == 0
+        ):
+            log_agentos(
+                logger,
+                logging.INFO,
+                "sandbox.delete.retry",
+                sandbox_id=str(lifecycle.retired_instance or ""),
+                instance=str(lifecycle.retired_instance or ""),
+                attempt=lifecycle.retired_delete_attempts,
+            )
+        else:
+            log_agentos(
+                logger,
+                logging.DEBUG,
+                "sandbox.delete.retry",
+                sandbox_id=str(lifecycle.retired_instance or ""),
+                instance=str(lifecycle.retired_instance or ""),
+                attempt=lifecycle.retired_delete_attempts,
+            )
         retry_delay = max(1.0, self._probe_settings.wait_running_interval_seconds)
         try:
             async with asyncio.timeout(self._probe_settings.wait_running_timeout_seconds):
                 await self._managed_control.delete(lifecycle.retired_instance)
             lifecycle.retired_last_error = ""
+            # Terminal success summary: the per-attempt logs are sparse, so the
+            # total retry count would otherwise be unrecoverable at INFO level.
+            log_agentos(
+                logger,
+                logging.INFO,
+                "sandbox.delete.done",
+                sandbox_id=str(lifecycle.retired_instance or ""),
+                instance=str(lifecycle.retired_instance or ""),
+                attempts=lifecycle.retired_delete_attempts,
+            )
         except (AgentRequestNotSentError, AgentDeleteRejectedError) as exc:
             lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
             retry_delay = max(0.01, self._probe_settings.wait_running_interval_seconds)
