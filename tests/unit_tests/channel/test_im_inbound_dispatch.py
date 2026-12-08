@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import types
 
 import pytest
@@ -163,6 +164,28 @@ async def test_dispatch_none_mode_does_not_await_callback_result() -> None:
     callback_result.close()
 
 
+async def test_dispatch_none_mode_warns_when_callback_returns_awaitable(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    router = RobotMessageRouter()
+
+    callback_result = asyncio.sleep(0)
+
+    with caplog.at_level(logging.WARNING):
+        handled = await dispatch_inbound_message(
+            _message(),
+            router=router,
+            callback=lambda _: callback_result,
+            await_mode=CallbackAwaitMode.NONE,
+        )
+
+    assert handled is True
+    warnings = [record for record in caplog.records if record.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "inbound-1" in warnings[0].getMessage()
+    callback_result.close()
+
+
 async def test_dispatch_coroutine_mode_awaits_coroutine() -> None:
     router = RobotMessageRouter()
     callback_completed = False
@@ -181,9 +204,7 @@ async def test_dispatch_coroutine_mode_awaits_coroutine() -> None:
     assert callback_completed is True
 
 
-async def test_dispatch_coroutine_mode_keeps_legacy_generator_coroutine_behavior() -> (
-    None
-):
+async def test_dispatch_coroutine_mode_awaits_generator_coroutine() -> None:
     router = RobotMessageRouter()
     callback_completed = []
 
@@ -201,24 +222,25 @@ async def test_dispatch_coroutine_mode_keeps_legacy_generator_coroutine_behavior
         await_mode=CallbackAwaitMode.COROUTINE,
     )
 
-    assert callback_completed == []
-    result.close()
+    assert callback_completed == [True]
 
 
-async def test_dispatch_coroutine_mode_does_not_await_future() -> None:
+async def test_dispatch_coroutine_mode_awaits_future() -> None:
     router = RobotMessageRouter()
     loop = asyncio.get_running_loop()
     future = loop.create_future()
+    future.set_result(True)
 
-    await dispatch_inbound_message(
+    handled = await dispatch_inbound_message(
         _message(),
         router=router,
         callback=lambda _: future,
         await_mode=CallbackAwaitMode.COROUTINE,
+        fallback_on_false=True,
     )
 
-    assert future.done() is False
-    future.cancel()
+    assert future.done() is True
+    assert handled is True
 
 
 async def test_dispatch_awaitable_mode_awaits_future() -> None:

@@ -390,7 +390,7 @@ class DingTalkChannel(BaseChannel):
         self._token_expiry: float = 0
         self._background_tasks: set[asyncio.Task] = set()
 
-        self._gateway_callback: Callable[[Message], None] | None = None
+        self._message_callback: Callable[[Message], None] | None = None
         self._persistent_inbound_callback = None
         self._token_retry_at = 0.0
         self._stream_task: asyncio.Task | None = None  # 用于跟踪 SDK start() 任务
@@ -644,7 +644,7 @@ class DingTalkChannel(BaseChannel):
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
         """注册钉钉通道的回调函数"""
-        self._gateway_callback = callback
+        self._message_callback = callback
 
     def set_file_persist_hook(self, hook: Any) -> None:
         """注入 IM 附件落盘钩子（Phase 3）；文件服务未创建时缓存，创建后生效。"""
@@ -706,7 +706,7 @@ class DingTalkChannel(BaseChannel):
         await dispatch_inbound_message(
             msg,
             router=self.bus,
-            callback=self._gateway_callback,
+            callback=self._message_callback,
             await_mode=CallbackAwaitMode.NONE,
         )
 
