@@ -80,17 +80,22 @@ class EtcdCronJobStore:
     async def get_revision(self) -> int:
         return int(self._revision or 0)
 
-    async def list_jobs(self, *, strict: bool = False) -> list[CronJob]:
-        try:
-            result = await self._client.range(
-                self._prefix_bytes(),
-                range_end=prefix_range_end(self._prefix_bytes()),
-            )
-        except EtcdError as exc:
-            if strict:
-                raise
-            logger.warning("[Cron] etcd list_jobs failed: %s", exc)
-            return []
+    async def _read_jobs_raw(self, *, strict: bool) -> list[Any]:
+        """Range the prefix and return the raw job dicts.
+
+        Shared by :meth:`list_jobs` and :meth:`list_jobs_read_failure_safe` so
+        the read / parse / work_mode-migration rules live in one place; only the
+        error policy differs between the two callers.
+
+        ``strict`` controls per-entry tolerance: when True a corrupt value or a
+        non-object entry raises, otherwise such entries are skipped. An
+        unreachable etcd always raises here -- callers decide whether to
+        swallow it.
+        """
+        result = await self._client.range(
+            self._prefix_bytes(),
+            range_end=prefix_range_end(self._prefix_bytes()),
+        )
         self._revision = result.revision or self._revision
         jobs_raw: list[Any] = []
         for kv in result.kvs:
@@ -119,6 +124,16 @@ class EtcdCronJobStore:
                     )
                 except EtcdError as exc:
                     logger.warning("[Cron] etcd work_mode migrate put failed job=%s: %s", job_id, exc)
+        return jobs_raw
+
+    async def list_jobs(self, *, strict: bool = False) -> list[CronJob]:
+        try:
+            jobs_raw = await self._read_jobs_raw(strict=strict)
+        except EtcdError as exc:
+            if strict:
+                raise
+            logger.warning("[Cron] etcd list_jobs failed: %s", exc)
+            return []
         if strict:
             return [CronJob.from_dict(item) for item in jobs_raw]
         return parse_cron_jobs(jobs_raw)
@@ -132,38 +147,8 @@ class EtcdCronJobStore:
         tell "read failed" from "store is genuinely empty" while keeping the
         per-entry tolerance of :func:`parse_cron_jobs`.
         """
-        try:
-            result = await self._client.range(
-                self._prefix_bytes(),
-                range_end=prefix_range_end(self._prefix_bytes()),
-            )
-        except EtcdError:
-            # Do not swallow: a failed read must not look like "all jobs deleted".
-            raise
-        self._revision = result.revision or self._revision
-        jobs_raw: list[Any] = []
-        for kv in result.kvs:
-            try:
-                item = json.loads(kv.value.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                continue
-            if isinstance(item, dict):
-                jobs_raw.append(item)
-        jobs_raw, changed = migrate_work_mode_on_items(jobs_raw)
-        if changed:
-            for item in jobs_raw:
-                if not isinstance(item, dict):
-                    continue
-                job_id = str(item.get("id") or "").strip()
-                if not job_id:
-                    continue
-                try:
-                    await self._client.put(
-                        self._job_key(job_id),
-                        json.dumps(item, ensure_ascii=False).encode("utf-8"),
-                    )
-                except EtcdError as exc:
-                    logger.warning("[Cron] etcd work_mode migrate put failed job=%s: %s", job_id, exc)
+        # A failed read must not look like "all jobs deleted".
+        jobs_raw = await self._read_jobs_raw(strict=False)
         return parse_cron_jobs(jobs_raw)
 
     async def get_job(self, job_id: str) -> CronJob | None:
