@@ -30,10 +30,7 @@ from agent_gateway.channel_manager.base import (
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
 )
-from agent_gateway.channel_manager.im_platforms.inbound_dispatch import (
-    CallbackAwaitMode,
-    dispatch_inbound_message,
-)
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.group_ack import (
     DEFAULT_GROUP_ACK,
     generate_group_ack_text,
@@ -552,7 +549,7 @@ class FeishuChannel(BaseChannel):
                     _meta["principal_user_id"] = principal_id
                     _meta["dm_pending_interaction_id"] = pi.interaction_id
 
-                    resume_msg = Message(
+                    msg = Message(
                         id=f"{self.channel_id}:resume:{inbound.message_id}",
                         type="req",
                         channel_id=self.channel_id,
@@ -572,10 +569,9 @@ class FeishuChannel(BaseChannel):
                         enable_streaming=False,
                     )
                     await dispatch_inbound_message(
-                        resume_msg,
+                        msg,
                         router=self.bus,
                         callback=self._message_callback,
-                        await_mode=CallbackAwaitMode.NONE,
                     )
                     return
 
@@ -603,7 +599,6 @@ class FeishuChannel(BaseChannel):
             msg,
             router=self.bus,
             callback=self._message_callback,
-            await_mode=CallbackAwaitMode.NONE,
         )
 
     async def start(self) -> None:
@@ -4001,7 +3996,6 @@ class FeishuChannel(BaseChannel):
                     msg,
                     router=self.bus,
                     callback=self._message_callback,
-                    await_mode=CallbackAwaitMode.NONE,
                 )
             except Exception as exc:  # noqa: BLE001 - 投递失败要告知用户
                 logger.error(

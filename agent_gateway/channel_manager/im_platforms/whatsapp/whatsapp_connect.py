@@ -19,10 +19,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
-from agent_gateway.channel_manager.im_platforms.inbound_dispatch import (
-    CallbackAwaitMode,
-    dispatch_inbound_message,
-)
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -335,7 +332,6 @@ class WhatsAppChannel(BaseChannel):
             router=self.bus,
             callback=self._on_message_cb,
             fallback_on_false=True,
-            await_mode=CallbackAwaitMode.AWAITABLE,
         )
 
     def _handle_status_message(self, data: dict[str, Any]) -> None:

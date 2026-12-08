@@ -27,10 +27,7 @@ from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_file_service i
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
 )
-from agent_gateway.channel_manager.im_platforms.inbound_dispatch import (
-    CallbackAwaitMode,
-    dispatch_inbound_message,
-)
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.common.paths import get_agent_workspace_dir
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -707,7 +704,6 @@ class DingTalkChannel(BaseChannel):
             msg,
             router=self.bus,
             callback=self._message_callback,
-            await_mode=CallbackAwaitMode.NONE,
         )
 
     def _validate_config(self) -> bool:

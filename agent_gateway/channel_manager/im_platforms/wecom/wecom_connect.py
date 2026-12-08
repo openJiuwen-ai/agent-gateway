@@ -26,10 +26,7 @@ from agent_gateway.channel_manager.base import (
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
 )
-from agent_gateway.channel_manager.im_platforms.inbound_dispatch import (
-    CallbackAwaitMode,
-    dispatch_inbound_message,
-)
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.group_ack import (
     DEFAULT_GROUP_ACK,
     generate_group_ack_text,
@@ -757,7 +754,7 @@ class WecomChannel(BaseChannel):
                     metadata["principal_user_id"] = principal_id
                     metadata["dm_pending_interaction_id"] = pi.interaction_id
 
-                    resume_msg = Message(
+                    msg = Message(
                         id=f"{self.name}:resume:{int(time.time() * 1000)}",
                         type="req",
                         channel_id=self.name,
@@ -773,10 +770,9 @@ class WecomChannel(BaseChannel):
                         enable_streaming=False,
                     )
                     await dispatch_inbound_message(
-                        resume_msg,
+                        msg,
                         router=self.bus,
                         callback=self._message_callback,
-                        await_mode=CallbackAwaitMode.NONE,
                     )
                     return
 
@@ -802,7 +798,6 @@ class WecomChannel(BaseChannel):
             msg,
             router=self.bus,
             callback=self._message_callback,
-            await_mode=CallbackAwaitMode.NONE,
         )
 
     async def _handle_incoming_message(self, frame: dict) -> None:
@@ -1749,7 +1744,6 @@ class WecomChannel(BaseChannel):
             msg,
             router=self.bus,
             callback=self._message_callback,
-            await_mode=CallbackAwaitMode.NONE,
         )
 
     # ==================== 文件发送方法 ====================

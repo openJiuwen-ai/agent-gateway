@@ -16,10 +16,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
-from agent_gateway.channel_manager.im_platforms.inbound_dispatch import (
-    CallbackAwaitMode,
-    dispatch_inbound_message,
-)
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.routing.keys import SlackDeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -225,7 +222,7 @@ class SlackChannel(BaseChannel):
         else:
             session_id = f"slack_{team_id or 'default'}_{channel_id}_{root_thread_ts}"
 
-        req = Message(
+        msg = Message(
             id=event_id or f"slack-{int(time.time() * 1000)}",
             type="req",
             channel_id=self.channel_id,
@@ -252,10 +249,9 @@ class SlackChannel(BaseChannel):
         )
 
         await dispatch_inbound_message(
-            req,
+            msg,
             router=self.bus,
             callback=self._on_message_cb,
-            await_mode=CallbackAwaitMode.COROUTINE,
         )
 
     def _remember_event(self, event_id: str) -> bool:

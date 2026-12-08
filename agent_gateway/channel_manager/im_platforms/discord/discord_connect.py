@@ -13,10 +13,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
-from agent_gateway.channel_manager.im_platforms.inbound_dispatch import (
-    CallbackAwaitMode,
-    dispatch_inbound_message,
-)
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -202,7 +199,7 @@ class DiscordChannel(BaseChannel):
         del add_emoji_exception
 
         session_id = f"discord_{channel_id}_{author_id}"
-        req = Message(
+        msg = Message(
             id=str(getattr(message, "id", f"discord-{int(time.time() * 1000)}")),
             type="req",
             channel_id=self.channel_id,
@@ -224,10 +221,9 @@ class DiscordChannel(BaseChannel):
         )
 
         await dispatch_inbound_message(
-            req,
+            msg,
             router=self.bus,
             callback=self._on_message_cb,
-            await_mode=CallbackAwaitMode.COROUTINE,
         )
 
     def _extract_target_channel_id(self, msg: Message) -> int | None:

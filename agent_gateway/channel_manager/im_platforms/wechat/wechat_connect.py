@@ -23,10 +23,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
-from agent_gateway.channel_manager.im_platforms.inbound_dispatch import (
-    CallbackAwaitMode,
-    dispatch_inbound_message,
-)
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.thinking_content import (
     is_thinking_only_content,
     strip_think_tags,
@@ -1301,7 +1298,6 @@ class WechatChannel(BaseChannel):
             msg,
             router=self.bus,
             callback=self._message_callback,
-            await_mode=CallbackAwaitMode.COROUTINE,
         )
 
     def _headers(self) -> dict[str, str]:
