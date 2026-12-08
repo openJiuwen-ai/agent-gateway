@@ -146,7 +146,7 @@ def test_load_ssh_settings_defaults() -> None:
     custom = load_ssh_settings(
         {
             "port": 2223,
-            "user_template": "yr:{instance}",
+            "user_template": "user-{instance}",
             "client_keys_dir": "/data/{user_id}/keys",
         }
     )

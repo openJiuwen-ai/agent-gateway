@@ -5427,7 +5427,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 params["session_id"] = session_id
             # 企业版 HTTP 创建要 group/bot/user；前端常只放在请求头。
             # HTTP 入口写到 outbound._web_routing，这里回填进 params。
-            # 连接侧 user_id 仍优先；执行时透传给 faas 的 X-Session-Context，
+            # 连接侧 user_id 仍优先；执行时透传给 AgentOS 的 X-Session-Context，
             # 否则 CreateSandbox 拉不起 → 60s 超时（见 plan-cron-user-id）。
             params.update(_fill_cron_tenant_ids(ws, params, user_id))
             # 登录会话 id：服务端专有键，无条件覆盖客户端传值。controller 用它给

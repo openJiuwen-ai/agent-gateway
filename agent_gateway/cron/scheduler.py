@@ -2654,7 +2654,7 @@ class CronSchedulerService:
                     registered_stream = True
                 if not str(job.user_id or "").strip():
                     logger.warning(
-                        "[Cron] job has no user_id, faas X-Session-Context will be omitted: "
+                        "[Cron] job has no user_id, AgentOS X-Session-Context will be omitted: "
                         "job_id=%s",
                         job.id,
                     )

@@ -32,7 +32,7 @@ async def test_apply_merges_full_snapshot_and_refreshes():
     harness = Harness(
         {
             "gateway": {"cron": {"store_backend": "etcd"}},
-            "sandbox": {"type": "yuanrong", "cpu": 1000},
+            "sandbox": {"type": "adx-environment", "cpu": 1000},
         }
     )
 
@@ -54,7 +54,7 @@ async def test_apply_merges_full_snapshot_and_refreshes():
         {
             "gateway": {"cron": {"store_backend": "etcd"}},
             "sandbox": {
-                "type": "yuanrong",
+                "type": "adx-environment",
                 "cpu": 1000,
             },
             "agent_sandbox": {"idle_timeout": 120},
@@ -80,7 +80,7 @@ async def test_apply_ignores_unmanaged_fields():
                 "agentos": {"workspace_root": "/safe"},
                 "cron": {"store_backend": "etcd"},
             },
-            "sandbox": {"type": "yuanrong", "image": "trusted", "cpu": 1000},
+            "sandbox": {"type": "adx-environment", "image": "trusted", "cpu": 1000},
         }
     )
 
@@ -105,14 +105,14 @@ async def test_apply_ignores_unmanaged_fields():
     assert merged["gateway"]["agentos"] == {"workspace_root": "/safe"}
     assert merged["gateway"]["cron"] == {"store_backend": "etcd"}
     assert merged["sandbox"] == {
-        "type": "yuanrong",
+        "type": "adx-environment",
         "image": "trusted",
         "cpu": 1000,
     }
 
 
 async def test_only_unmanaged_fields_are_skipped():
-    harness = Harness({"sandbox": {"type": "yuanrong"}})
+    harness = Harness({"sandbox": {"type": "adx-environment"}})
     applier = harness.applier()
 
     result = await applier.apply(

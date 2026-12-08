@@ -322,13 +322,13 @@ async def test_http_launch_spec_register_update_roundtrip() -> None:
         framework_version="v0.2.0",
         node="192.168.0.12",
         address="10.244.1.7:4096",
-        instance_id="yr-instance-1",
+        instance_id="instance-1",
         user="user-01",
     )
-    assert record.instance_id == "yr-instance-1"
+    assert record.instance_id == "instance-1"
 
     listed = await client.list_instances(include_unhealthy=True)
-    assert [row.instance_id for row in listed] == ["yr-instance-1"]
+    assert [row.instance_id for row in listed] == ["instance-1"]
 
     updated = await client.update_instance(
         sid, node="192.168.0.20", address="10.244.3.9:4096"

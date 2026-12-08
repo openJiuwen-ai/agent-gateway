@@ -129,11 +129,11 @@ def test_merge_remote_overrides_same_scalar():
 
 
 def test_merge_local_only_keys_preserved():
-    local = {"type": "yuanrong", "image": "img:1", "cpu": 1000}
+    local = {"type": "adx-environment", "image": "img:1", "cpu": 1000}
     remote = {"cpu": 2000}
     merged = merge_section(local, remote)
 
-    assert merged == {"type": "yuanrong", "image": "img:1", "cpu": 2000}
+    assert merged == {"type": "adx-environment", "image": "img:1", "cpu": 2000}
 
 
 def test_merge_recurses_into_nested_dicts():

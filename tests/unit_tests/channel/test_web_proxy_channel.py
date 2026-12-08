@@ -99,18 +99,18 @@ def test_web_proxy_config_from_dict_defaults() -> None:
 
 
 def test_append_tail_keeps_query_string() -> None:
-    url = "http://yr:8888/serverless/v1/http?instance=x&port=18789&tenant_id=default"
+    url = "http://frontend:8888/proxy/http?instance=x&port=18789&tenant_id=default"
     assert _append_tail(url, "api/foo") == (
-        "http://yr:8888/serverless/v1/http/api/foo"
+        "http://frontend:8888/proxy/http/api/foo"
         "?instance=x&port=18789&tenant_id=default"
     )
     assert _append_tail(url, "assets/app.js") == (
-        "http://yr:8888/serverless/v1/http/assets/app.js"
+        "http://frontend:8888/proxy/http/assets/app.js"
         "?instance=x&port=18789&tenant_id=default"
     )
-    ws = "ws://yr:8888/serverless/v1/ws?instance=x&port=18789&tenant_id=default"
+    ws = "ws://frontend:8888/proxy/ws?instance=x&port=18789&tenant_id=default"
     assert _append_tail(ws, "socket") == (
-        "ws://yr:8888/serverless/v1/ws/socket"
+        "ws://frontend:8888/proxy/ws/socket"
         "?instance=x&port=18789&tenant_id=default"
     )
 
@@ -130,17 +130,17 @@ def test_append_tail_plain_url_joins_path() -> None:
 
 def test_merge_request_query_keeps_route_and_business_params() -> None:
     url = (
-        "http://yr:8888/serverless/v1/http/api/upload"
+        "http://frontend:8888/proxy/http/api/upload"
         "?instance=x&tenant_id=default&port=3080"
     )
     assert _merge_request_query(url, "sessionId=s1&name=problem.md") == (
-        "http://yr:8888/serverless/v1/http/api/upload"
+        "http://frontend:8888/proxy/http/api/upload"
         "?instance=x&tenant_id=default&port=3080&sessionId=s1&name=problem.md"
     )
 
 
 def test_merge_request_query_drops_route_and_iam_keys() -> None:
-    url = "http://yr:8888/serverless/v1/http?instance=x&tenant_id=default&port=3080"
+    url = "http://frontend:8888/proxy/http?instance=x&tenant_id=default&port=3080"
     merged = _merge_request_query(
         url,
         "sessionId=s1&port=9999&instance=evil&tenant_id=evil"
@@ -149,13 +149,13 @@ def test_merge_request_query_drops_route_and_iam_keys() -> None:
     )
     # Only the business param survives; route/IAM keys never reach upstream.
     assert merged == (
-        "http://yr:8888/serverless/v1/http"
+        "http://frontend:8888/proxy/http"
         "?instance=x&tenant_id=default&port=3080&sessionId=s1"
     )
 
 
 def test_merge_request_query_preserves_blank_duplicates_and_utf8() -> None:
-    url = "http://yr:8888/serverless/v1/http?instance=x&port=3080"
+    url = "http://frontend:8888/proxy/http?instance=x&port=3080"
     merged = _merge_request_query(
         url, "tag=a&tag=b&empty=&name=%E9%97%AE%E9%A2%98.md"
     )
@@ -165,7 +165,7 @@ def test_merge_request_query_preserves_blank_duplicates_and_utf8() -> None:
 
 
 def test_merge_request_query_noop_without_business_query() -> None:
-    url = "http://yr:8888/serverless/v1/http?instance=x&port=3080"
+    url = "http://frontend:8888/proxy/http?instance=x&port=3080"
     assert _merge_request_query(url, "") == url
     assert _merge_request_query(url, "token=secret&port=1") == url
 
@@ -173,7 +173,7 @@ def test_merge_request_query_noop_without_business_query() -> None:
 def test_request_target_summary_keeps_bundle_payload_out_of_logs() -> None:
     tail = "__agentbox_plugins_/" + "A" * 4000
     upstream = (
-        f"http://yr:8888/serverless/v1/http/{tail}"
+        f"http://frontend:8888/proxy/http/{tail}"
         "?instance=x&port=3080&sessionId=s1"
     )
     kind, path_length, query_length, digest = _request_target_summary(
@@ -188,7 +188,7 @@ def test_request_target_summary_keeps_bundle_payload_out_of_logs() -> None:
 
 def test_request_target_summary_regular_path() -> None:
     kind, path_length, query_length, digest = _request_target_summary(
-        "api/foo", "http://yr:8888/serverless/v1/http/api/foo?instance=x"
+        "api/foo", "http://frontend:8888/proxy/http/api/foo?instance=x"
     )
     assert kind == "regular"
     assert path_length == len("api/foo")
@@ -882,7 +882,7 @@ async def test_port_http_forwards_business_query_and_streams_body() -> None:
     async def resolver(user_id: str, agent_type: str, protocol: str, upstream_port: int) -> str | None:
         return (
             f"http://127.0.0.1:{upstream_port}"
-            "/serverless/v1/http?instance=x&tenant_id=default&port=3080"
+            "/proxy/http?instance=x&tenant_id=default&port=3080"
         )
 
     async with (
@@ -899,7 +899,7 @@ async def test_port_http_forwards_business_query_and_streams_body() -> None:
         )
         assert resp.status_code == 200
         assert resp.text == "ok"
-        assert captured["path"] == "/serverless/v1/http/api/session/uploadFileBinary"
+        assert captured["path"] == "/proxy/http/api/session/uploadFileBinary"
         # business query forwarded
         assert captured["query"]["sessionId"] == "sess-1"
         assert captured["query"]["name"] == "问题.md"
