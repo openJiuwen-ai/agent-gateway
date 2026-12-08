@@ -67,6 +67,28 @@ async def test_asset_publish_skips_model_credentials(use_credential_access):
     access.request_model_auth.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("method", "apply_model_auth"),
+    [(ReqMethod.CHAT_SEND, False), ("assets.publish.commit", True)],
+    ids=["model-auth-disabled", "asset-publish"],
+)
+def test_normalize_message_discards_client_auth_without_model_credential_lookup(
+    monkeypatch, method, apply_model_auth,
+):
+    from agent_gateway.application import inbound
+
+    monkeypatch.setattr(
+        "agent_gateway.auth.passthrough.normalize_model_auth",
+        lambda *_: pytest.fail("model credentials must not be loaded"),
+    )
+    message = _message(method=method)
+
+    sent = inbound._normalize_gateway_message(message, apply_model_auth=apply_model_auth)
+
+    assert "_model_auth" not in sent.params
+    assert sent.params["query"] == "hello"
+
+
 async def test_client_credential_removal_is_audited(caplog):
     from agent_gateway.application import inbound
     from agent_gateway.auth.credential_access import ModelCredential

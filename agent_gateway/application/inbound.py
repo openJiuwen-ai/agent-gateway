@@ -44,8 +44,11 @@ def _auth_session_id(msg) -> str | None:
     return value or None
 
 
-def _normalize_model_auth(params: dict[str, Any], msg) -> None:
-    """给登录模型挂上本次调用方的凭据。失败不阻断转发。"""
+def _normalize_model_auth(params: dict[str, Any], msg, *, apply_model_auth: bool) -> None:
+    """清理客户端模型凭据，并按需注入服务端凭据。"""
+    if not apply_model_auth:
+        _discard_client_model_auth(params)
+        return
     try:
         from agent_gateway.auth.passthrough import normalize_model_auth
 
@@ -106,10 +109,9 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
         or method_val in (ReqMethod.CHAT_SEND.value, ReqMethod.HISTORY_GET.value)
     )
 
-    if is_asset_publish_method(method_val):
-        _discard_client_model_auth(params)
-    elif apply_model_auth:
-        _normalize_model_auth(params, msg)
+    _normalize_model_auth(
+        params, msg, apply_model_auth=apply_model_auth and not is_asset_publish_method(method_val),
+    )
 
     normalized = Message(
         id=msg.id,
