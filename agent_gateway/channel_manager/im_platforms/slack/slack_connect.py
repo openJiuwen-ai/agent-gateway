@@ -62,7 +62,7 @@ class SlackChannel(BaseChannel):
         self._app: Any = None
         self._handler: Any = None
         self._client: Any = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
         self._seen_event_ids: set[str] = set()
         self._seen_event_order: deque[str] = deque()
 
@@ -75,7 +75,7 @@ class SlackChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if not SLACK_AVAILABLE:
@@ -251,7 +251,7 @@ class SlackChannel(BaseChannel):
         await dispatch_inbound_message(
             msg,
             router=self.bus,
-            callback=self._on_message_cb,
+            callback=self._message_callback,
         )
 
     def _remember_event(self, event_id: str) -> bool:

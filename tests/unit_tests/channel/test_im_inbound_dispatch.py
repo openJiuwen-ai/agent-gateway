@@ -33,13 +33,12 @@ async def test_dispatch_uses_sync_callback_without_bus_fallback() -> None:
     message = _message()
     received: list[Message] = []
 
-    handled = await dispatch_inbound_message(
+    await dispatch_inbound_message(
         message,
         router=router,
         callback=received.append,
     )
 
-    assert handled is True
     assert received == [message]
     assert router.pending_incoming_count == 0
 
@@ -52,13 +51,12 @@ async def test_dispatch_awaits_async_callback_without_bus_fallback() -> None:
     async def callback(value: Message) -> None:
         received.append(value)
 
-    handled = await dispatch_inbound_message(
+    await dispatch_inbound_message(
         message,
         router=router,
         callback=callback,
     )
 
-    assert handled is True
     assert received == [message]
     assert router.pending_incoming_count == 0
 
@@ -67,64 +65,29 @@ async def test_dispatch_routes_to_bus_without_callback() -> None:
     router = RobotMessageRouter()
     message = _message()
 
-    handled = await dispatch_inbound_message(
+    await dispatch_inbound_message(
         message,
         router=router,
         callback=None,
     )
 
-    assert handled is False
     assert router.pending_incoming_count == 1
     assert await router.wait_for_user_message() is message
 
 
-async def test_dispatch_can_fall_back_when_callback_declines_message() -> None:
-    router = RobotMessageRouter()
-    message = _message()
-
-    handled = await dispatch_inbound_message(
-        message,
-        router=router,
-        callback=lambda _: False,
-        fallback_on_false=True,
-    )
-
-    assert handled is False
-    assert router.pending_incoming_count == 1
-    assert await router.wait_for_user_message() is message
-
-
-async def test_dispatch_can_fall_back_when_async_callback_declines_message() -> None:
+async def test_dispatch_callback_result_does_not_trigger_bus_fallback() -> None:
     router = RobotMessageRouter()
     message = _message()
 
     async def callback(_: Message) -> bool:
         return False
 
-    handled = await dispatch_inbound_message(
+    await dispatch_inbound_message(
         message,
         router=router,
         callback=callback,
-        fallback_on_false=True,
     )
 
-    assert handled is False
-    assert router.pending_incoming_count == 1
-    assert await router.wait_for_user_message() is message
-
-
-async def test_dispatch_keeps_message_when_callback_accepts_it() -> None:
-    router = RobotMessageRouter()
-    message = _message()
-
-    handled = await dispatch_inbound_message(
-        message,
-        router=router,
-        callback=lambda _: True,
-        fallback_on_false=True,
-    )
-
-    assert handled is True
     assert router.pending_incoming_count == 0
 
 
@@ -154,12 +117,10 @@ async def test_dispatch_awaits_future() -> None:
     future = loop.create_future()
     future.set_result(True)
 
-    handled = await dispatch_inbound_message(
+    await dispatch_inbound_message(
         _message(),
         router=router,
         callback=lambda _: future,
-        fallback_on_false=True,
     )
 
     assert future.done() is True
-    assert handled is True

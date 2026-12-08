@@ -391,7 +391,7 @@ class XiaoyiChannel(BaseChannel):
         # V2: team ws 流式合并缓冲（task_id → 累积 delta 文本 + 延迟 flush 任务）
         self._ws_flush_buffers: dict[str, str] = {}
         self._ws_flush_tasks: dict[str, asyncio.Task] = {}
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
         # Task timeout management
         self._session_active: set[str] = set()  # Active sessions (concurrent request detection)
         self._task_timeout_tasks: dict[str, asyncio.Task] = {}  # 1-hour task timeout tasks
@@ -459,7 +459,7 @@ class XiaoyiChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if self._running:
@@ -1693,8 +1693,7 @@ class XiaoyiChannel(BaseChannel):
         await dispatch_inbound_message(
             user_message,
             router=self.bus,
-            callback=self._on_message_cb,
-            fallback_on_false=True,
+            callback=self._message_callback,
         )
 
         # Start session heartbeat to prevent xiaoyi client timeout

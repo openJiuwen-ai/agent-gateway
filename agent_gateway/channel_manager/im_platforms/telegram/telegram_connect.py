@@ -71,7 +71,7 @@ class TelegramChannel(BaseChannel):
         self._application: Any = None
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
 
     @property
     def channel_id(self) -> str:
@@ -85,7 +85,7 @@ class TelegramChannel(BaseChannel):
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
         """ChannelManager 注册: 收到消息时调用 callback."""
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         """启动 Telegram Bot."""
@@ -392,7 +392,7 @@ class TelegramChannel(BaseChannel):
             await dispatch_inbound_message(
                 user_message,
                 router=self.bus,
-                callback=self._on_message_cb,
+                callback=self._message_callback,
             )
 
             logger.info(

@@ -48,7 +48,7 @@ class DiscordChannel(BaseChannel):
         super().__init__(config, router)
         self.config: DiscordChannelConfig = config
         self._client: Any = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
 
     @property
     def channel_id(self) -> str:
@@ -59,7 +59,7 @@ class DiscordChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if not DISCORD_AVAILABLE:
@@ -223,7 +223,7 @@ class DiscordChannel(BaseChannel):
         await dispatch_inbound_message(
             msg,
             router=self.bus,
-            callback=self._on_message_cb,
+            callback=self._message_callback,
         )
 
     def _extract_target_channel_id(self, msg: Message) -> int | None:

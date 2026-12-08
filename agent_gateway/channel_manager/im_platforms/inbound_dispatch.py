@@ -18,22 +18,20 @@ async def dispatch_inbound_message(
     *,
     router: RobotMessageRouter,
     callback: Callable[[Message], Any] | None,
-    fallback_on_false: bool = False,
-) -> bool:
-    """Dispatch a message, optionally falling back when a callback declines it.
+) -> None:
+    """Dispatch a message through the channel callback, falling back to the bus.
 
-    Any awaitable callback result (coroutine, generator-coroutine, future)
-    is awaited; other results are used as-is for the fallback check.
+    A registered callback owns the message: any awaitable result (coroutine,
+    generator-coroutine, future) is awaited and its return value is ignored.
+    Without a registered callback the message is routed to the bus.
     """
     if callback is not None:
         result = callback(message)
         if inspect.isawaitable(result):
             result = await result
-        if not fallback_on_false or bool(result):
-            return True
+        return
 
     await router.route_user_message(message)
-    return False
 
 
 __all__ = ["dispatch_inbound_message"]

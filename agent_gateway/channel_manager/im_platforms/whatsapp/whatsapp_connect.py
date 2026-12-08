@@ -50,7 +50,7 @@ class WhatsAppChannel(BaseChannel):
         self._ws: Any = None
         self._connect_task: asyncio.Task | None = None
         self._bridge_process: asyncio.subprocess.Process | None = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
         self._send_lock = asyncio.Lock()
         self._bridge_ws_connected = False
         self._whatsapp_connected = False
@@ -68,7 +68,7 @@ class WhatsAppChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if self._running:
@@ -330,8 +330,7 @@ class WhatsAppChannel(BaseChannel):
         await dispatch_inbound_message(
             msg,
             router=self.bus,
-            callback=self._on_message_cb,
-            fallback_on_false=True,
+            callback=self._message_callback,
         )
 
     def _handle_status_message(self, data: dict[str, Any]) -> None:
