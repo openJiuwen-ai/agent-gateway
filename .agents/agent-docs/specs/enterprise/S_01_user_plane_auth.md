@@ -17,7 +17,7 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 | 类型 | spec |
 | 编号 / slug | S_01 / user_plane_auth |
 | 关联模块 | `agent_gateway/enterprise/user_plane_auth`（判定）；`agent_gateway/channel_manager/web`（HTTP 与 WS 入口）；`agent_gateway/extensions/runtime_management_extension`（Agent 准入） |
-| 最近一次修订日期 | 2026-12-07 |
+| 最近一次修订日期 | 2026-12-08 |
 | 关联 feature | [F_20261205_1754_enterprise_user_plane_auth](../../features/F_20261205_1754_enterprise_user_plane_auth.md) |
 | 设计依据 | [D-20261205-1646-enterprise-user-plane-auth](../../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
@@ -35,7 +35,7 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 - **用户面**：企业版用户经 user-backend 访问 Gateway 的请求路径。user-backend 转发首段为 `api`、`gateway-api`、`file-api`、`share-api` 的路径，其中 `gateway-api/x` 改写为 `api/x`。
 - **启用条件**：`JIUWENSWARM_EDITION=enterprise` 且 `GATEWAY_AGENT_CLIENT_MODE=runtime`（`user_plane_enabled`）。其余部署不经过本规约的任何判定，沿用原有认证。企业版部署模式为 `off` 时 Gateway 不在 runtime 模式，同样不启用。
 - **凭据**：`Authorization` 请求头的值；没有时取 cookie `openjiuwen_user_access_token`，组成 `Bearer <值>`。两处都没有即视为没有凭据。
-- **声明值**：客户端在请求头 `X-User-Id` / `X-Group-Id` / `X-Bot-Id`、query 的 `user_id` / `group_id` / `bot_id`、JSON 正文的同名字符串字段里给出的身份。声明值只用于核对，不作为身份来源。
+- **声明值**：客户端在请求头 `X-User-Id` / `X-Group-Id` / `X-Bot-Id`、query 的 `user_id` / `group_id` / `bot_id`、JSON 正文的同名字符串字段里给出的身份。声明值只用于核对，不作为身份来源。文件接口和轨迹接口只在 JSON 正文声明的大小不超过 64 KiB 时读取正文；更大的正文（例如文件上传）由处理函数按它自己的大小上限读取，其中的身份字段不参与核对。
 
 ## 2. 不变量
 
@@ -45,6 +45,9 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 4. 身份中心或 Manager 库没有给出可用结果时，既不放行也不按拒绝处理：HTTP 返回 503，WS 握手拒绝，已建立的连接关闭。
 5. 启用用户面认证而配置不完整，或连接超时大于 `GATEWAY_IDENTITY_CENTER_TIMEOUT` 时，进程不启动。
 6. 未启用时，本规约涉及的入口、错误码和关闭码都不出现。
+7. 同一请求只判定一次。一次请求里需要多步处理的入口（例如会话实时订阅先查元信息、再建立订阅）共用第一次的结论。
+8. 通过判定后，身份的作用域只含认证出的 `user_id` 和经过核对的 `group_id`、`bot_id`。请求里的 `gateway_id` 没有可供核对的依据，不写入身份，也不补进请求元数据。
+9. 身份中心的会话校验结果不缓存，每次判定和每条上行消息的复核都发起一次请求；连接池随门禁实例复用，不要求每次调用重新建立连接。
 
 ## 3. 接口契约
 
@@ -52,13 +55,13 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 
 | 入口 | 判定位置 | 说明 |
 | --- | --- | --- |
-| `/api/v1` 下的 Web 路由（核心、映射、工作区下载） | 路由处理函数的开头；未带判定结果到达 `dispatch_http_request` 的调用在那里再判定一次 | 流式接口在开始输出之前返回状态码 |
-| `/file-api/raw-file`、`/file-api/upload-obs`、`/file-api/download` | 各处理函数的开头 | 通过后按认证出的用户处理 |
+| `/api/v1` 下的 Web 路由（核心、映射、工作区下载） | 路由处理函数的开头；未带判定结果到达 `dispatch_http_request` 的调用在那里再判定一次 | 同一请求只判定一次；流式接口在开始输出之前返回状态码 |
+| `/file-api/raw-file`、`/file-api/upload-obs`、`/file-api/download` | 这组路由共用的路由级依赖 `require_user_plane` | 通过后按认证出的用户处理 |
 | `/api/trajectory/*` | 轨迹路由的 HTTP 中间件 | 通过后按认证出的用户读取 |
 | `/ws`、`/ws/git` 握手 | 握手被接受之前 | 通过后认证出的身份作为连接身份 |
 | `/ws` 连接上的每条上行消息 | `_handle_raw_message` 的开头 | 见 3.5 |
 
-不经过判定的路径：`/api/v1/health`、`/api/v1/connection/status`、静态资源、账号登录与 MCP OAuth 路由、MCP 应用沙箱页、AG-UI 的 `/api/ag-ui/run`，以及 Manager Server 调用的管理面路由（它们有自己的鉴权）。
+不经过判定的路径：`/api/v1/health`、`/api/v1/connection/status`（就绪探针，可以不带会话凭据）、静态资源、账号登录与 MCP OAuth 路由、MCP 应用沙箱页、AG-UI 的 `/api/ag-ui/run`，以及 Manager Server 调用的管理面路由（它们有自己的鉴权）。`connection.status` 方法列入 `user_plane_gates_method` 的例外，路由层和分发层都按它跳过。
 
 ### 3.2 判定顺序
 
@@ -66,7 +69,7 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 
 1. 取凭据。没有凭据：401 `UNAUTHORIZED`。
 2. 用凭据调用身份中心 `GET /v1/auth/user-session`。401 或 403：按同样的状态码拒绝。其他故障：按 503 处理。
-3. 收集三个身份字段的声明值。同一个字段出现不同的值：403 `AMBIGUOUS_USER_ID`。
+3. 收集三个身份字段的声明值（请求头、query，以及入口读取到的 JSON 正文）。同一个字段出现不同的值：403 `AMBIGUOUS_USER_ID`。
 4. 核对声明值。声明的用户不是认证出的用户：403 `USER_MISMATCH`。声明的组织不在用户的组织列表里：403 `GROUP_NOT_MEMBER`。
 5. 判断入口是否必须带 `bot_id`。HTTP 路径等于 `api/v1/sessions`，或以 `api/v1/chat/`、`api/v1/sessions/` 开头；WS 握手的路径不是 `/ws/git`。必须带而没有带：403 `AGENT_SCOPE_REQUIRED`。
 6. 实例准入：读取授权给该用户或其组织所在实例的行，只看启用且未过期的；`login_policy=deny` 的行进入拒绝集合，其余进入允许集合；允许集合非空且拒绝集合为空才通过。不通过：403 `INSTANCE_NOT_ADMITTED`。读取失败或超时：503。
@@ -94,7 +97,14 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 
 `bot_id` 不复核。复核不通过：这条消息不转发，连接以 1008 关闭，原因取错误码。身份中心或 Manager 库不可用：连接以 1011 关闭。同一连接上同时到达的多条消息共用一次进行中的复核；复核结果不在时间上缓存。下行消息不受影响。
 
-### 3.6 Agent 准入的组织归属
+### 3.6 通过判定后的身份
+
+- 用户取身份中心返回的 `user_id`；作用域里的 `group_id`、`bot_id` 取客户端声明并已核对的值。
+- 作用域不含 `gateway_id`：请求头 `X-Gateway-Id` 里的值没有可供核对的依据，下游（AgentServer 的透传、Gateway 的事件分组）也不按它做路由或鉴权。
+- 认证得出的组织列表写入请求元数据的 `user_groups` 键，供 Agent 准入使用（见 3.7）。
+- 需要在一次请求里再次使用身份的入口（例如 `/api/v1/cron/runs/live` 的订阅范围）取 `request.state.user_plane_identity`，不重新读取请求头。
+
+### 3.7 Agent 准入的组织归属
 
 用户面的入口把认证得出的组织列表放在请求元数据的 `user_groups` 键里，随消息进入信封的 `channel_context`。这个值由 Gateway 按认证结果写入，客户端在消息里给出的同名键不生效。Agent 准入读到这个列表时，路由里的 `group_id` 必须是其中之一，否则拒绝（`FORBIDDEN`），对准入范围内的所有方法一致。没有这个列表的请求不做这项核对。
 
@@ -115,7 +125,7 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 
 ## 5. 适用限制与兼容性
 
-- 调用身份中心和读取 Manager 库都是每个请求一次、每条上行消息一次，不缓存。身份中心和 Manager 库的时延直接计入请求时延。
+- 调用身份中心和读取 Manager 库都是每个请求一次、每条上行消息一次，不缓存。身份中心和 Manager 库的时延直接计入请求时延。身份中心的连接池随门禁实例复用，Gateway 停止时随门禁一起关闭。
 - 启用后，直接访问 Gateway 且只带 `X-User-Id` 这类身份头的请求会被拒绝（401），因为它们没有平台会话。
 - 企业版 `off` 部署模式下本规约不生效，Gateway 沿用原有的认证方式。这类环境不能部署停止校验的 user-backend。
 - 启用后配置不完整或两项超时取值矛盾时启动失败，错误信息列出有问题的变量。

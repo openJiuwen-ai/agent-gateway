@@ -211,7 +211,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | `GIT_PUSH_TIMEOUT_SEC`（env） | 60s | `project.git.push` 的命令超时 |
 | 登录开关（部署侧） | 未开启 | `/api/v1/auth/authorize` 等 → 404 `login_disabled`；登录模型凭据链路不可用 |
 | 部署形态：单用户 vs AgentOS | 单用户 | 握手鉴权启用与否、`/file-api` 挂载与否、接口数据隔离方式（§3.5） |
-| `JIUWENSWARM_EDITION=enterprise` + `GATEWAY_AGENT_CLIENT_MODE=runtime` | 未启用 | 企业版用户面认证（§2.1、§3.5）：`/api/v1`、`/file-api`、`/api/trajectory` 的请求和 `/ws` 握手都要求平台会话。企业版部署模式为 `off` 时不启用。启用时下面三项为必填，缺失则启动报错 |
+| `JIUWENSWARM_EDITION=enterprise` + `GATEWAY_AGENT_CLIENT_MODE=runtime` | 未启用 | 企业版用户面认证（§2.1、§3.5）：`/api/v1`、`/file-api`、`/api/trajectory` 的请求和 `/ws` 握手都要求平台会话，`/api/v1/health` 和 `/api/v1/connection/status` 除外，这两个探活接口可以不带凭据。企业版部署模式为 `off` 时不启用。启用时下面三项为必填，缺失则启动报错 |
 | `GATEWAY_IDENTITY_CENTER_URL` | 无 | 身份中心地址；可选 `GATEWAY_IDENTITY_CENTER_TIMEOUT`（15 秒，等待应答的超时）、`GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT`（5 秒，建立连接的超时，不得大于前者，否则启动报错） |
 | `GATEWAY_MANAGER_DB_TYPE` | 无 | Manager 库类型：`postgresql`、`mysql` 或 `sqlite`。网络库还需 `GATEWAY_MANAGER_DB_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_NAME`，PostgreSQL 可选 `GATEWAY_MANAGER_PG_SCHEMA`（默认 `public`）；`sqlite` 需 `GATEWAY_MANAGER_DB_SQLITE_PATH`。账号只需读取视图 `user_access_instance_grant`；可选 `GATEWAY_MANAGER_DB_QUERY_TIMEOUT`（5 秒） |
 
@@ -292,7 +292,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 - **AgentOS 多用户部署**：`AgentOSRouterClient` 按连接 user_id（username）把 E2A 请求路由到每用户独立的 AgentServer 运行时（工作区 `/home/agentos/users/<username>`，`extensions/agentos/agentos_router/router_client.py:450-462`）。**数据隔离靠"每用户一个注入目录的 AgentServer"实现**，session/project/team 数据天然只落在该用户目录。
 - **越权表现**：跨用户访问通常表现为 `NOT_FOUND`（查不到）；明确拒绝的：cron/heartbeat 归属校验 `FORBIDDEN`/`NOT_FOUND`、`/file-api` 的 `USER_MISMATCH`(403)、group 的 ownership 校验（以 `NOT_FOUND` 隐藏存在性）。
 - **声明身份与 token 绑定**：Web/TUI 连接、`/file-api` 与 web proxy 的身份都是客户端声明的 user_id（用户名）。IAM 启用时三者都要求声明值属于 token，否则拒绝：WebSocket 握手 401，`/file-api` 与 web proxy 403 `USER_MISMATCH`。Web/TUI 连接只接受 token 的 username（IAM 未返回 username 时不接受任何声明）；`/file-api` 与 web proxy 接受 IAM user_id 或 username。会话归属校验（如 `mode.set`）比较的就是这个已绑定的名字；单用户部署无 token，可声明任意名字。
-- **企业版用户面**（企业版且 `GATEWAY_AGENT_CLIENT_MODE=runtime`）：Gateway 自己认证请求，不信任请求头里的身份。每个 HTTP 请求（`/api/v1`、`/file-api`、`/api/trajectory`）和每次 `/ws` 握手都要有平台会话凭据（`Authorization` 请求头或 cookie `openjiuwen_user_access_token`），用户取身份中心返回的结果；请求里声明的 `user_id`、`group_id`、`bot_id` 只用于核对，不再作为身份来源。未获准使用本实例的用户被拒绝。Agent 准入另要求 `group_id` 属于用户的组织列表。
+- **企业版用户面**（企业版且 `GATEWAY_AGENT_CLIENT_MODE=runtime`）：Gateway 自己认证请求，不信任请求头里的身份。每个 HTTP 请求（`/api/v1`、`/file-api`、`/api/trajectory`，`/api/v1/health` 和 `/api/v1/connection/status` 除外）和每次 `/ws` 握手都要有平台会话凭据（`Authorization` 请求头或 cookie `openjiuwen_user_access_token`），用户取身份中心返回的结果；请求里声明的 `user_id`、`group_id`、`bot_id` 只用于核对，不再作为身份来源。未获准使用本实例的用户被拒绝。Agent 准入另要求 `group_id` 属于用户的组织列表。
 - **登录模型凭据**：`credential_ref` 与路由 user_id 是两套体系；凭据只能来自服务端登录会话（`_auth_session` 无条件覆盖客户端传值，`app_web_handlers.py:4883`）。登出时经 `auth.credentials.update` 撤销 AgentServer 侧凭据（`web_http_auth.py:140-152`）。
 
 ### 3.6 连接生命周期

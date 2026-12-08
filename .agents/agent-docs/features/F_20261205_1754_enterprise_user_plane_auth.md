@@ -40,13 +40,13 @@ design_note: null
 
 1. **用客户端模式区分场景。** 设计针对“企业版里同时启用 AgentOS 路由模式”的部署，写了“IAM 绑定的连接沿用一期路径”的处理。实现用更简单的条件：企业版且 `GATEWAY_AGENT_CLIENT_MODE=runtime` 即用户面场景（`enabled.user_plane_enabled`）。启动校验已经保证 runtime 模式不与路由器类型同时配置，所以用户面与 AgentOS 场景不会出现在同一个进程里。
 2. **握手判定放在接受握手之前。** 判定放在 `web_channel_app._serve_channel_websocket` 里，握手被接受之前，这样拒绝时能返回带状态码的 HTTP 响应。握手已经被渠道注册的握手认证或扩展绑定身份时，不做用户面判定。
-3. **HTTP 判定分两层。** `/api/v1` 的路由在处理函数开头判定（`web_http_routes._user_plane_guard`），流式接口才能在开始输出之前返回状态码；`dispatch_http_request` 里保留一次判定，覆盖没有带判定结果的调用。
+3. **HTTP 判定分两层，同一请求只判定一次。** `/api/v1` 的路由在处理函数开头判定（`web_http_routes._user_plane_guard`），流式接口才能在开始输出之前返回状态码；`dispatch_http_request` 里保留一次判定，覆盖没有带判定结果的调用。结论挂在请求对象上，一次请求里的后续步骤（例如会话实时订阅）直接复用。`connection.status` 不读取用户身份，不经过判定（`enabled.user_plane_gates_method`）。
 4. **入口清单。** 设计要求动手前列出完整清单。核实结果见下表，企业文件路由和轨迹路由是设计阶段没有列出的入口，已一并接入。
 
    | 入口 | 身份来源（接入前） | 处理 |
    | --- | --- | --- |
    | `/api/v1` 的 Web 路由（核心、映射、工作区下载） | 请求头、query | 已接入 |
-   | `/file-api/raw-file`、`/file-api/upload-obs`、`/file-api/download`（`enterprise_files.py`） | 请求头和 query，不校验 | 已接入，通过后按认证出的用户处理 |
+   | `/file-api/raw-file`、`/file-api/upload-obs`、`/file-api/download`（`enterprise_files.py`） | 请求头和 query，不校验 | 已接入，由路由级依赖 `require_user_plane` 统一判定，通过后按认证出的用户处理 |
    | `/api/trajectory/*`（`trajectory_http.py`） | `x-user-id` 或 query `user_id`，不校验 | 已接入，通过后按认证出的用户读取 |
    | `/ws`、`/ws/git` 握手 | 握手里的请求头和 query | 已接入；`/ws/git` 不要求 `bot_id`，连接身份取认证出的用户 |
    | 管理面路由（`/api/v1` 下由 Manager Server 调用） | Manager Server 自己的鉴权 | 不接入 |
@@ -57,6 +57,9 @@ design_note: null
 6. **上行复核的并发。** 同一连接上的消息是并发处理的。同时到达的消息共用一次进行中的复核（`WebChannel._recheck_user_plane`），复核结果不在时间上缓存。
 7. **组织列表的传递方式。** 认证得出的组织列表写入请求元数据的 `user_groups` 键，HTTP 入口和 WS 入口各写一次；Agent 准入从信封的 `channel_context` 读取（`agent_authorization._authenticated_groups`）。没有这个键的请求不做组织归属核对，行为不变。
 8. **启动时校验配置。** 启用了用户面认证而身份中心地址或 Manager 库配置不完整时，`assemble_services` 抛出 `UserPlaneConfigurationError`，错误信息列出缺少的变量。既有用例 `test_app_runtime_load_failure_never_constructs_websocket` 以企业版 runtime 模式启动，因此补上了这三项配置。
+9. **身份的作用域不含 `gateway_id`。** 用户取自会话，作用域里的 `group_id`、`bot_id` 取已核对的声明值。请求里的 `gateway_id` 没有可供核对的依据，下游也不按它路由或鉴权（AgentServer 只把它透传，Gateway 只用它参与同一连接的事件分组），所以不写入身份，分发层也不从请求头补进请求元数据。未启用用户面认证时行为不变。
+10. **正文参与对账的范围。** 文件接口和轨迹接口只在 JSON 正文声明的大小不超过 64 KiB 时读取正文并交给判定核对。文件上传的正文由处理函数按大小上限分块读取，判定阶段不能先把它完整读进内存；超过上限的请求不读取正文，这类入口只使用认证出的用户。
+11. **身份中心客户端复用连接池。** `IdentityCenterClient` 在首次调用时建立 `AsyncClient`，之后的调用复用连接，不要求每次重新建立 TCP 或 TLS 连接。会话校验的结果仍然不缓存，每次判定和每条上行消息的复核都发起一次请求。Gateway 停止时，`Services.stop()` 关闭共用门禁持有的连接池和 Manager 库的连接。
 
 ## 与设计的偏差
 
@@ -71,11 +74,11 @@ design_note: null
 
 | 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 / 记录链接 | 实际结果 | 未覆盖项 / 失败原因 |
 | --- | --- | --- | --- | --- |
-| 2026-12-05；判定规则（配置、身份中心客户端、认证器、对账、实例准入、Manager 库查询、门禁、上行复核） | 分支 `feature/auth-unification-p2-g6-agent-admission`（MR !584），基于 develop `b7399f4ea`，本地隔离环境，Python 3.11，SQLite 临时库代替 Manager 库 | `.venv/bin/python -m pytest tests/unit_tests/enterprise/user_plane_auth -q` | 通过 | Manager 库只用 SQLite 实际执行；PostgreSQL、MySQL 的查询分支没有在真实数据库上运行 |
+| 2026-12-05；判定规则（配置、身份中心客户端、认证器、对账、实例准入、Manager 库查询、门禁、上行复核） | 分支 `feature/auth-unification-p2-g6-agent-admission`（MR !584），基于 develop `2fb958b47`，本地隔离环境，Python 3.11，SQLite 临时库代替 Manager 库 | `.venv/bin/python -m pytest tests/unit_tests/enterprise/user_plane_auth -q` | 通过 | Manager 库只用 SQLite 实际执行；PostgreSQL、MySQL 的查询分支没有在真实数据库上运行 |
 | 2026-12-05；HTTP、WS 入口和 Agent 准入 | 同上 | `.venv/bin/python -m pytest tests/unit_tests/channel tests/unit_tests/gateway tests/unit_tests/extensions tests/unit_tests/enterprise tests/unit_tests/test_web_http.py tests/auth -q` | 7465 通过，14 跳过 | — |
 | 2026-12-05；全量 `tests/unit_tests` | 同上 | `.venv/bin/python -m pytest tests/unit_tests -q` | 见下方“全量结果” | — |
 
-全量结果（变基到 develop `b7399f4ea` 之后，含 2026-12-07 按 !581、!580 检视意见补充的用例和修复 ST 启动失败的用例）：7334 通过，19 跳过，0 失败。
+全量结果（变基到 develop `2fb958b47` 之后，含 2026-12-07 按 !581、!580 检视意见补充的用例、修复 ST 启动失败的用例，以及 2026-12-08 按 !582、!583 检视意见补充的用例）：7357 通过，19 跳过，0 失败。
 
 ### 可见行为、副作用与证据有效范围
 
@@ -104,7 +107,7 @@ design_note: null
 | “已绑定身份的握手沿用原有路径”一项细化待确认（启用条件已于 2026-12-07 确认保持不变） | 开发阶段新作出的选择 | 确认前代码按本记录的方式运行 | 确认后如需调整，修改 `web_channel_app._serve_channel_websocket` |
 | 企业版 `off` 部署模式下不启用本判定 | 启用条件保持“企业版且 runtime 模式”的结果，2026-12-07 用户确认 | `off` 模式的 Gateway 不在 runtime 模式，沿用原有认证；这类环境不能部署停止校验的 user-backend | 上线 W1 之前，确认目标环境的部署模式是 `routing` 或 `full` |
 | W1：user-backend 改为原样转发 | 在另一个仓库，且必须等包含 G4 的 Gateway 上线后才能合并 | 目前两侧都校验，行为一致 | jiuwenswarm 仓库；P3 稳定后合并 |
-| 每个请求、每条上行消息各调用一次身份中心并查询一次 Manager 库 | 设计上的取舍，与 user-backend 现在的调用次数相同 | 时延从 user-backend 转移到 Gateway | 上线前实测时延和依赖不可用时的表现 |
+| 每个请求、每条上行消息各调用一次身份中心并查询一次 Manager 库 | 设计上的取舍，与 user-backend 现在的调用次数相同 | 时延从 user-backend 转移到 Gateway。2026-12-08 起身份中心的连接池随门禁实例复用，不再每次建立连接，调用次数不变 | 上线前实测时延和依赖不可用时的表现 |
 | 企业版里是否有不经过 user-backend、只带身份头直接调用 Gateway 的调用方 | 没有核实 | 这类调用在启用后会收到 401 | 上线前确认；存在时需要先给它们提供平台会话凭据 |
 | Gateway 升级后 Manager 是否会重新写入实例标识 | 没有在环境里验证 | 读不到实例标识时实例准入返回 503 | P3 前逐个副本确认已读到自己所属的实例 |
 | Manager 库只读账号的来源 | 部署方式待定 | 账号需要视图 `user_access_instance_grant` 的读取权限 | 结合部署方式确定是沿用 `WEB_SERVER_DB_USER` 指定的账号还是另建 |
@@ -138,3 +141,22 @@ design_note: null
 - 旧结论的效力：启用条件的“待确认”标记已被替代；其余结论不变。
 - 影响与同步：未启用用户面认证的部署不再要求安装 `openjiuwen_runtime`；启用它的部署行为不变。部署模式为 `off` 的企业版环境不启用本判定，不能部署停止校验的 user-backend；这一点已写入 spec 第 1.2、5 节和用户文档。
 - 验证：新增用例“没有 `openjiuwen_runtime` 时包仍可导入”。本地屏蔽这个包后启动 Gateway：修复前的提交以退出码 70 退出；修复后 `st_test/testcases_gateway/test_gateway_forward_passthrough.py` 的 278 个用例通过，`test_gateway_ws_handshake.py` 的 2 个用例通过。`tests/unit_tests` 全量在变基到 develop `b7399f4ea` 之后于本地串行运行，7334 通过，19 跳过。CI 上 !581 到 !584 的 ST 测试已通过（2026-12-07 17:37 的结果）。
+
+### 2026-12-08 按 !582 的检视意见调整用户面入口
+
+- 原结论与适用范围：文件接口的四个处理函数各自调用判定；会话实时订阅的两个步骤各判定一次；`/api/v1/connection/status` 经由 `_unary` 进入判定；身份的作用域带有请求头里的 `gateway_id`；文件接口和轨迹接口不读取正文；cron live 的订阅范围取自原始请求头。
+- 新证据与原因：维护者 mingo007 对 !582 的检视指出这些问题。`connection/status` 是就绪探针，与 health 同组，不读取用户身份；此前的实现让它返回 401，与本记录入口清单里“不接入”的结论不一致，属于实现遗漏。`gateway_id` 在下游只被透传或用于同一连接的事件分组，不是路由或鉴权的依据，而身份带有已核对的标记。
+- 最终变化：文件接口改由路由级依赖 `require_user_plane` 统一判定，拒绝时抛出 `UserPlaneRejected`，由应用上的异常处理器按状态码返回；`_user_plane_guard` 把结论挂在请求对象上，同一请求只判定一次；`enabled.user_plane_gates_method` 列出不经过判定的方法，目前只有 `connection.status`；身份的作用域不再包含 `gateway_id`，分发层也不再从请求头把它补进请求元数据；文件接口和轨迹接口把声明大小不超过 64 KiB 的 JSON 正文交给判定；`/api/v1/cron/runs/live` 的订阅范围取认证出的身份；`get_user_plane_gate` 的文档字符串写明配置在首次构造后固定。
+- 旧结论的效力：入口清单里 `connection/status` 不接入的结论不变，实现现在与它一致。其余上述结论已被替代。
+- 影响与同步：未启用用户面认证时行为不变。`/api/v1/connection/status` 在启用后保持开放。请求里的 `gateway_id` 不再随用户面身份传给下游。已同步 spec `S_01_user_plane_auth`（不变量、经过判定的入口、通过判定后的身份）和 `docs/zh/reference/gateway-web-api.md` 中列出经过判定的路径的两处。
+- 没有采用的检视建议：对 `gateway_id` “填入自身实例身份”或“与当前实例核对”。请求里的 `X-Gateway-Id` 与 Gateway 的集群标识是否同一含义没有依据，而下游也不按它路由。维护者对 `bot_id` 归属的提问以说明回复：user-backend 在入口按 Manager 库 Agent 视图的规则核对 `bot_id`，二期按设计把 Agent 归属的核对放在 Agent 准入处（见“组织列表的传递方式”一项和 MR !584 的说明），入口只做声明值核对、是否携带 `bot_id` 的检查和实例准入。
+- 验证：新增 11 个用例。MR !582 的测试选择 525 个通过；全量 `tests/unit_tests` 在 G4 的提交 `c107cba12` 上 7317 通过，19 跳过。
+
+### 2026-12-08 按 !583 的检视意见复用身份中心的连接
+
+- 原结论与适用范围：`IdentityCenterClient` 每次调用都新建 `AsyncClient`；工作区下载路由只有分发层的判定用例，没有从路由到状态码的用例。
+- 新证据与原因：维护者指出，每批上行消息的复核都要调用身份中心，每次新建连接意味着每批消息都多一次 TCP 或 TLS 往返，并放大身份中心的负载。工作区下载路由是唯一只靠分发入口判定的路由，缺少用例固定它把自己的路径和 query 交给判定。
+- 最终变化：`IdentityCenterClient` 在首次调用时建立 `AsyncClient` 并复用，新增 `aclose`。`UserPlaneGate.aclose` 关闭身份中心的连接池和 Manager 库的连接，`close_user_plane_gate` 丢弃共用实例，`Services.stop()` 在用户面认证启用时调用它。新增工作区下载路由的用例，覆盖 401、403、503 三种结论。
+- 旧结论的效力：上述两处已被替代。会话校验结果不缓存、每条上行消息复核一次的结论不变。检视意见里“对复核结果增加秒级短 TTL 缓存”的建议没有采用：设计要求撤销的授权最迟在下一条消息生效，缓存会改变这一语义，属于设计层面的取舍。
+- 影响与同步：调用次数不变，连接建立次数减少。已同步 spec 第 2 节和第 5 节。
+- 验证：`tests/unit_tests/enterprise/user_plane_auth` 新增连接池的 4 个用例和门禁关闭的 3 个用例；全量 `tests/unit_tests` 在 G5 的提交 `163a8698f` 上 7344 通过，19 跳过；在整条分支栈的末端（G6 的文档提交之前）7357 通过，19 跳过。
