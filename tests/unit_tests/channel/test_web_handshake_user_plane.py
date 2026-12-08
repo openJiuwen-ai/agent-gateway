@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -162,6 +161,57 @@ class TestHandshake:
         consult.assert_not_called()
         websocket.accept.assert_awaited_once()
         assert channel.handle_connection.await_args.args[0].user_plane_identity is None
+
+
+class TestMessageMetadata:
+    """认证得出的组织列表随每条消息带给 Agent 准入，客户端给出的同名键不生效。"""
+
+    @pytest.mark.asyncio
+    async def test_the_organization_list_travels_with_the_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import json
+        from e2a.gateway_normalize import message_to_e2a
+
+        TestUplinkRecheck._install(monkeypatch, RecheckVerdict())
+        channel = _channel()
+        channel.routing_keys_for_ws = AsyncMock()
+        routed = AsyncMock()
+        channel.on_message(routed)
+        identity = _identity()
+        ws = Socket()
+        ws.user_plane_identity = identity
+        ws._web_routing = dict(identity.scope)
+        ws._web_connection_user_id = identity.user_id
+        ws._jiuwen_app_id = "default"
+
+        await channel._handle_raw_message(
+            ws,
+            json.dumps({
+                "type": "req", "id": "rpc", "method": "config.get", "params": {},
+                # 客户端在消息里给出的同名键不能代替认证结果。
+                "metadata": {"user_groups": {"forged": "Forged"}},
+            }),
+            {},
+        )
+
+        message = routed.await_args.args[0]
+        context = message_to_e2a(message).channel_context
+        assert context["user_id"] == "u-alice"
+        assert context["user_groups"] == {"org-a": "Organization A"}
+
+    @pytest.mark.asyncio
+    async def test_connections_without_a_bound_identity_carry_no_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        import json
+
+        channel = _channel()
+        channel.routing_keys_for_ws = AsyncMock()
+        routed = AsyncMock()
+        channel.on_message(routed)
+        ws = Socket()
+        ws._jiuwen_app_id = "default"
+
+        await channel._handle_raw_message(ws, json.dumps({"type": "req", "id": "rpc", "method": "config.get", "params": {}}), {})
+
+        assert "user_groups" not in routed.await_args.args[0].metadata
 
 
 def _hook_result(user: str) -> Any:
@@ -338,51 +388,3 @@ class TestUplinkRecheck:
         # 复核结果不缓存：之后到达的消息重新复核。
         await channel._handle_raw_message(ws, "not json", {})
         assert len(calls) == 2
-
-
-class TestMessageMetadata:
-    """认证得出的组织列表随每条消息带给 Agent 准入，客户端给出的同名键不生效。"""
-
-    @pytest.mark.asyncio
-    async def test_the_organization_list_travels_with_the_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from e2a.gateway_normalize import message_to_e2a
-
-        TestUplinkRecheck._install(monkeypatch, RecheckVerdict())
-        channel = _channel()
-        channel.routing_keys_for_ws = AsyncMock()
-        routed = AsyncMock()
-        channel.on_message(routed)
-        identity = _identity()
-        ws = Socket()
-        ws.user_plane_identity = identity
-        ws._web_routing = dict(identity.scope)
-        ws._web_connection_user_id = identity.user_id
-        ws._jiuwen_app_id = "default"
-
-        await channel._handle_raw_message(
-            ws,
-            json.dumps({
-                "type": "req", "id": "rpc", "method": "config.get", "params": {},
-                # 客户端在消息里给出的同名键不能代替认证结果。
-                "metadata": {"user_groups": {"forged": "Forged"}},
-            }),
-            {},
-        )
-
-        message = routed.await_args.args[0]
-        context = message_to_e2a(message).channel_context
-        assert context["user_id"] == "u-alice"
-        assert context["user_groups"] == {"org-a": "Organization A"}
-
-    @pytest.mark.asyncio
-    async def test_connections_without_a_bound_identity_carry_no_list(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        channel = _channel()
-        channel.routing_keys_for_ws = AsyncMock()
-        routed = AsyncMock()
-        channel.on_message(routed)
-        ws = Socket()
-        ws._jiuwen_app_id = "default"
-
-        await channel._handle_raw_message(ws, json.dumps({"type": "req", "id": "rpc", "method": "config.get", "params": {}}), {})
-
-        assert "user_groups" not in routed.await_args.args[0].metadata

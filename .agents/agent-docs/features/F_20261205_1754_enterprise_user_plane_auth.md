@@ -170,3 +170,12 @@ design_note: null
 - 影响与同步：没有行为变化，spec 和用户文档不需要修改。
 - 提交号的对应：本记录此前的修订记录引用的是变基前的提交号。G4 的 `c107cba12` 已随 !582 合入 develop，内容为 `434718a5f`（合并提交 `9d86da161`）；G5 的 `163a8698f` 现为 `6ffce19a3`；G6 的 `49f4d7eda`、`33ca5c8ec`、`947c29970` 现为 `cb32faf9d`、`79bf81d1e`、`68ee1f5a0`。
 - 验证：G5 的末端 `6ffce19a3` 上，MR !583 的测试选择（`tests/unit_tests/enterprise/user_plane_auth`、`test_web_handshake_user_plane.py`、`test_web_http_user_plane.py`）274 个通过，全量 `tests/unit_tests` 7389 通过，19 跳过；G6 的末端 `68ee1f5a0` 上，MR !584 的测试选择（`test_runtime_tenant_and_admission.py` 与上面两个入口用例文件）115 个通过，全量 7402 通过，19 跳过。全量在本地串行执行。
+
+### 2026-12-08 把组织列表的两个 WS 入口用例移到文件中段
+
+- 原结论与适用范围：`TestMessageMetadata` 的两个用例放在 `tests/unit_tests/channel/test_web_handshake_user_plane.py` 的末尾，`json` 在模块级导入。
+- 新证据与原因：!583 合入 develop 时会压缩成一个提交（!580 到 !582 都是这样合入的）。此后合并 !584 时以 develop 为基准做三方合并，这两个用例所在的文件末尾和 `import json` 所在的导入区，正是 !583 在同一文件里新增内容的位置，两边新增的内容不同，合并会冲突。在本地按这个顺序模拟合并，复现了该文件的冲突。
+- 最终变化：两个用例移到握手用例之后、连接用例之前；`json` 改为在两个用例内导入。用例的内容和断言没有变化，产品代码没有变化。
+- 旧结论的效力：验证结论不变。
+- 影响与同步：!583 合入之后，本分支不需要再变基就可以合并。本地按“develop 加上压缩后的 !583，再合并本分支”的顺序模拟，合并没有冲突，合并结果与本分支的内容一致。
+- 验证：MR !584 的测试选择 115 个通过；全量 `tests/unit_tests` 7402 通过，19 跳过。
