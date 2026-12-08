@@ -231,6 +231,13 @@ class AdxControlClient:
                     terminal = value.get('status') in ('deleted', 'deleting') or (
                         value.get('status') == 'failed' and not value.get('restart_pending')
                     )
+                    # Computed once so every terminal raise below reports the same reason.
+                    # An ADX version may return a non-dict failure; never let a shape
+                    # mismatch escape as AttributeError from this wait loop.
+                    reason = value.get('status') or 'unknown'
+                    failure = value.get('failure')
+                    if isinstance(failure, dict) and failure.get('reason'):
+                        reason = str(failure['reason'])
                     if expected_generation is not None:
                         generation_pending = True
                         actual = await self._instance_generation(instance_id, value, trace_id=trace_id)
@@ -239,9 +246,14 @@ class AdxControlClient:
                             raise AgentGenerationMismatchError('ADX Environment generation mismatch')
                         if actual is None and terminal:
                             if confirmed_runtime_id and confirmed_runtime_id == value.get('runtime_id'):
-                                raise AgentFailedError('ADX replacement Environment is not available')
+                                raise AgentFailedError(
+                                    f'ADX replacement Environment is not available: {reason}'
+                                )
                             # This name alone cannot authorize deletion of another incarnation.
-                            raise AdxCreateUncertain('Terminal ADX Environment ownership is unknown', outcome='unknown')
+                            raise AdxCreateUncertain(
+                                f'Terminal ADX Environment ownership is unknown: {reason}',
+                                outcome='unknown',
+                            )
                         if actual is None:
                             await self._wait_before_next_status_poll(expires)
                             continue
@@ -249,8 +261,10 @@ class AdxControlClient:
                         return value
                     if terminal:
                         if expected_generation is not None:
-                            raise AgentFailedError('ADX replacement Environment is not available')
-                        raise AdxControlError('ADX Environment is not available')
+                            raise AgentFailedError(
+                                f'ADX replacement Environment is not available: {reason}'
+                            )
+                        raise AdxControlError(f'ADX Environment is not available: {reason}')
                     await self._wait_before_next_status_poll(expires)
         except TimeoutError as exc:
             if expected_generation is not None and not observed:
