@@ -17,7 +17,7 @@ def _bare_handler() -> MessageHandler:
     handler._active_chat_tasks = {}
     handler.published = []
 
-    async def _publish(msg) -> None:
+    async def _publish(msg, *, should_publish=None) -> None:
         handler.published.append(msg)
 
     async def _broadcast() -> None:
