@@ -3541,6 +3541,7 @@ async def test_project_gate_discards_response_crossing_hide(tmp_path, monkeypatc
 @pytest.mark.asyncio
 async def test_reopen_removed_project_releases_revision_and_hide_flag(tmp_path):
     svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    initial_revision = svc._project_admission_revision("p")
     svc.close_project_admission("p")
     assert "p" in svc._project_admission_revisions
 
@@ -3548,10 +3549,35 @@ async def test_reopen_removed_project_releases_revision_and_hide_flag(tmp_path):
 
     assert "p" not in svc._project_admission_revisions
     assert "p" not in svc._hiding_projects
-    # 缺席版本号随删除前进，删除前取到的值不会等于之后的状态。
-    stale_absence = svc._project_admission_absence_revision
+    assert svc._project_admission_revision("p") > initial_revision
+
+
+@pytest.mark.asyncio
+async def test_removed_project_tombstone_does_not_change_other_projects(tmp_path):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    other_revision = svc._project_admission_revision("other")
+
     svc.reopen_project_admission("other", removed=True)
-    assert svc._project_admission_absence_revision > stale_absence
+    removed_revision = svc._project_admission_revision("other")
+
+    assert removed_revision != other_revision
+    assert svc._project_admission_revision("unrelated") == other_revision
+
+
+def test_removed_project_tombstone_expires(tmp_path, monkeypatch):
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    now = [100.0]
+    monkeypatch.setattr(cron_scheduler_module.time, "monotonic", lambda: now[0])
+
+    svc.close_project_admission("p")
+    svc.reopen_project_admission("p", removed=True)
+    removed_revision = svc._project_admission_revision("p")
+    assert removed_revision > 0
+
+    now[0] += cron_scheduler_module._PROJECT_ADMISSION_TOMBSTONE_TTL_SECONDS
+
+    assert svc._project_admission_revision("p") == 0
+    assert "p" not in svc._project_admission_tombstones
 
 
 @pytest.mark.asyncio
@@ -3568,7 +3594,7 @@ async def test_project_gate_discards_response_crossing_removal(tmp_path, monkeyp
         return True, {"exists": True, "hidden": False, "execution_blocked": False}
 
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", stale_response)
-    # 项目从未隐藏过：在飞判定捕获的是缺席版本号，而不是某个条目。
+    # 项目从未隐藏过：在飞判定捕获的是删除前的默认版本号，而不是某个条目。
     pending = asyncio.create_task(svc.project_execution_allowed("p"))
     await entered.wait()
     svc.close_project_admission("p")

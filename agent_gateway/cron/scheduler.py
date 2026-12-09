@@ -42,6 +42,11 @@ from agent_gateway.common.request_identity import apply_routing_metadata
 
 logger = logging.getLogger(__name__)
 
+# An admission query captures its revision before an RPC that can run for at
+# most 60s. Keep a removed project's tombstone longer than that window while
+# still bounding how long deleted project IDs remain in memory.
+_PROJECT_ADMISSION_TOMBSTONE_TTL_SECONDS = 125.0
+
 
 def _cron_routing_metadata(
     job: CronJob,
@@ -410,8 +415,8 @@ class CronSchedulerService:
         self._project_admission_revisions: dict[str, int] = {}
         # 项目删除后也不复用已发出的版本号。
         self._project_admission_sequence = itertools.count(1)
-        # 没有条目的项目共用缺席版本号；删除项目时推进，让在途判定作废。
-        self._project_admission_absence_revision = 0
+        # 删除后的版本按项目短时保留，只作废该项目自己的在途判定。
+        self._project_admission_tombstones: dict[str, tuple[int, float]] = {}
         self._lifecycle_owners: set[str] = {""}
         from agent_gateway.cron.lifecycle_owners import LifecycleOwners
         # 登记谁跑过任务，方便网关重启后还能找到这个人。跟任务文件放在一起。
@@ -1317,6 +1322,8 @@ class CronSchedulerService:
         Bumping the revision invalidates the verdict of gate queries already in
         flight: they answer for the pre-hide state and must not let a job run.
         """
+        self._purge_expired_project_admission_tombstones()
+        self._project_admission_tombstones.pop(project_id, None)
         self._hiding_projects.add(project_id)
         self._project_admission_revisions[project_id] = next(
             self._project_admission_sequence
@@ -1326,22 +1333,38 @@ class CronSchedulerService:
         """Release the local fence and invalidate outstanding admission queries.
 
         Keep a revision for recoverable projects. After a committed removal,
-        drop the row and advance the shared revision so queries that saw no
-        row before removal cannot admit a job with a stale verdict.
+        keep a bounded per-project tombstone so only that project's in-flight
+        queries are invalidated.
         """
         self._hiding_projects.discard(project_id)
         revision = next(self._project_admission_sequence)
         if removed:
             self._project_admission_revisions.pop(project_id, None)
-            self._project_admission_absence_revision = revision
+            self._project_admission_tombstones[project_id] = (
+                revision,
+                time.monotonic() + _PROJECT_ADMISSION_TOMBSTONE_TTL_SECONDS,
+            )
         else:
             self._project_admission_revisions[project_id] = revision
 
+    def _purge_expired_project_admission_tombstones(self) -> None:
+        now = time.monotonic()
+        expired = [
+            project_id
+            for project_id, (_, expires_at) in self._project_admission_tombstones.items()
+            if expires_at <= now
+        ]
+        for project_id in expired:
+            self._project_admission_tombstones.pop(project_id, None)
+
     def _project_admission_revision(self, project_id: str) -> int:
-        """Current admission revision, or the epoch shared by absent rows."""
-        return self._project_admission_revisions.get(
-            project_id, self._project_admission_absence_revision
-        )
+        """Current revision, including the short-lived removal tombstone."""
+        revision = self._project_admission_revisions.get(project_id)
+        if revision is not None:
+            return revision
+        self._purge_expired_project_admission_tombstones()
+        tombstone = self._project_admission_tombstones.get(project_id)
+        return tombstone[0] if tombstone is not None else 0
 
     async def project_execution_allowed(
         self,
