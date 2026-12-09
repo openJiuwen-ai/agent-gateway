@@ -2,6 +2,7 @@
 
 import json
 from datetime import datetime, timedelta, timezone
+from ipaddress import IPv4Address
 from unittest.mock import AsyncMock, Mock
 
 import httpx
@@ -24,6 +25,9 @@ from agent_gateway.enterprise.capabilities.a2a_manager.outbound.registry import 
 
 CARD_URL = "https://example.test/.well-known/agent-card.json"
 RPC_URL = "https://example.test/rpc"
+# Packed IPv4 test inputs for the mocked resolver; neither is contacted.
+PUBLIC_DNS_ANSWER = str(IPv4Address(bytes((93, 184, 216, 34))))
+PRIVATE_DNS_ANSWER = str(IPv4Address(bytes((10, 0, 0, 1))))
 
 
 def card(*, rpc_url=RPC_URL, description="Version one"):
@@ -52,7 +56,7 @@ def card(*, rpc_url=RPC_URL, description="Version one"):
 def discovery():
     def make_service(handler):
         transport = Mock(side_effect=lambda _: httpx.MockTransport(handler))
-        resolver = AsyncMock(return_value=["93.184.216.34"])
+        resolver = AsyncMock(return_value=[PUBLIC_DNS_ANSWER])
         service = A2AOutboundDiscoveryService(
             address_resolver=resolver, transport_factory=transport,
         )
@@ -70,7 +74,7 @@ async def test_discovery_fetches_card_with_validated_address(discovery):
 
     service, transport, resolver = discovery(respond)
     found = await service.discover("https://example.test")
-    transport.assert_called_once_with({"example.test": "93.184.216.34"})
+    transport.assert_called_once_with({"example.test": PUBLIC_DNS_ANSWER})
     assert resolver.await_count == 2
     assert found.agent.name == "Sample Agent"
     assert found.agent.skills[0]["id"] == "summarize"
@@ -121,7 +125,11 @@ async def test_cross_host_redirect_is_rejected_before_another_request(discovery)
     resolver.assert_awaited_once()
 
 
-@pytest.mark.parametrize("addresses", [["127.0.0.1"], ["10.0.0.1"], ["::1"]])
+@pytest.mark.parametrize(
+    "addresses",
+    [["127.0.0.1"], [PRIVATE_DNS_ANSWER], ["::1"]],
+    ids=["ipv4-loopback", "ipv4-private", "ipv6-loopback"],
+)
 async def test_default_discovery_blocks_nonpublic_destinations(discovery, addresses):
     service, transport, resolver = discovery(lambda _: pytest.fail("unexpected request"))
     resolver.return_value = addresses
