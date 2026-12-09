@@ -27,7 +27,6 @@ from e2a.wire_codec import (
 from websockets.exceptions import ConnectionClosed, PayloadTooBig
 
 from agent_gateway.common.moa_config import redact_moa_credentials
-from agent_gateway.common.request_method import is_asset_publish_method
 from agent_gateway.common.ws_diagnostics import (
     describe_ws_exception,
     describe_ws_peer,
@@ -48,31 +47,6 @@ from agent_gateway.telemetry import (
 logger = logging.getLogger(__name__)
 _STREAM_TRAILING_MESSAGE_GRACE_SECONDS = 0.7
 _UNARY_REQUEST_TIMEOUT_SECONDS = AGENT_REQUEST_TIMEOUT_SECONDS
-_SAFE_WIRE_MESSAGES = frozenset({
-    "= connection is CONNECTING",
-    "= connection is OPEN",
-    "= connection is CLOSING",
-    "= connection is CLOSED",
-    "% sending keepalive ping",
-    "% received keepalive pong",
-    "- timed out waiting for keepalive pong",
-    "- timed out waiting for TCP close",
-})
-
-
-class _WireLogFilter(logging.Filter):
-    """Allow vetted transport diagnostics without frames, headers, or tracebacks."""
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        if record.exc_info or record.exc_text or record.stack_info:
-            return False
-        if record.msg == "= connection is %s":
-            return record.getMessage() in _SAFE_WIRE_MESSAGES
-        return not record.args and isinstance(record.msg, str) and record.msg in _SAFE_WIRE_MESSAGES
-
-
-_wire_logger = logging.getLogger(f"{__name__}.wire")
-_wire_logger.addFilter(_WireLogFilter())
 
 
 def _is_inactive_trace(trace: object | None) -> bool:
@@ -138,12 +112,6 @@ def _wire_request_id_key(request_id: Any) -> str:
     if request_id is None:
         return ""
     return str(request_id)
-
-
-def _request_log(envelope: E2AEnvelope, data: dict) -> str:
-    if is_asset_publish_method(envelope.method):
-        return "asset publish request details suppressed"
-    return _to_json(data)
 
 
 def _to_json(data: Any) -> str:
@@ -349,7 +317,6 @@ class WebSocketConnection:
                 "ping_timeout": self._ping_timeout,
                 "close_timeout": 5.0,
                 "max_size": AGENT_WS_MAX_MESSAGE_BYTES,
-                "logger": _wire_logger,
             }
             if self._ssl_context is not None:
                 if urlsplit(uri).scheme != "wss":
@@ -398,7 +365,10 @@ class WebSocketConnection:
             # 读取 AgentServer 的 connection.ack 事件
             try:
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=5.0)
+                logger.debug("[WebSocketAgentServerClient] connect 首帧(raw): %s", raw)
                 data = json.loads(raw)
+                if logger.isEnabledFor(logging.DEBUG):
+                    logger.debug("[WebSocketAgentServerClient] connect 首帧(parsed): %s", _to_json(data))
                 if data.get("type") == "event" and data.get("event") == "connection.ack":
                     self._apply_connection_ack(data)
                 else:
@@ -773,7 +743,7 @@ class WebSocketConnection:
             extra={"session_id": sid} if sid else {},
         )
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) E2A: %s", _request_log(envelope, envelope.to_dict()))
+            logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) E2A: %s", _to_json(envelope.to_dict()))
 
         if rid in self._message_queues:
             raise DuplicateRequestIdError(rid)
@@ -802,7 +772,7 @@ class WebSocketConnection:
                     lock_wait_ms = (monotonic() - lock_started) * 1000
                     payload = _e2a_to_wire(wire_envelope)
                     if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) payload: %s", _request_log(envelope, payload))
+                        logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) payload: %s", _to_json(payload))
                     send_started = monotonic()
                     await self._send_wire_payload(payload)
                     send_outcome = "written"
@@ -927,7 +897,7 @@ class WebSocketConnection:
             extra={"session_id": sid} if sid else {},
         )
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[WebSocketAgentServerClient] 发送请求(流式) E2A: %s", _request_log(envelope, envelope.to_dict()))
+            logger.debug("[WebSocketAgentServerClient] 发送请求(流式) E2A: %s", _to_json(envelope.to_dict()))
 
         if rid in self._message_queues:
             raise DuplicateRequestIdError(rid)
@@ -954,7 +924,7 @@ class WebSocketConnection:
                     lock_wait_ms = (monotonic() - lock_started) * 1000
                     payload = _e2a_to_wire(wire_envelope)
                     if logger.isEnabledFor(logging.DEBUG):
-                        logger.debug("[WebSocketAgentServerClient] 发送请求(流式) payload: %s", _request_log(envelope, payload))
+                        logger.debug("[WebSocketAgentServerClient] 发送请求(流式) payload: %s", _to_json(payload))
                     send_started = monotonic()
                     await self._send_wire_payload(payload)
                     send_outcome = "written"

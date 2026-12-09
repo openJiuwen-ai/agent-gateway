@@ -16,6 +16,7 @@ from e2a.message import Message
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess
 
+from agent_gateway.auth import passthrough
 from agent_gateway.auth.credential_access import LOGIN_REFRESH_WAIT_S
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
@@ -44,25 +45,12 @@ def _auth_session_id(msg) -> str | None:
     return value or None
 
 
-def _normalize_model_auth(params: dict[str, Any], msg, *, apply_model_auth: bool) -> None:
-    """清理客户端模型凭据，并按需注入服务端凭据。"""
-    if not apply_model_auth:
-        _discard_client_model_auth(params)
-        return
+def _normalize_model_auth(params: dict[str, Any], msg) -> None:
+    """给登录模型挂上本次调用方的凭据。失败不阻断转发。"""
     try:
-        from agent_gateway.auth.passthrough import normalize_model_auth
-
-        normalize_model_auth(params, _auth_session_id(msg))
+        passthrough.normalize_model_auth(params, _auth_session_id(msg))
     except Exception:  # noqa: BLE001 — 凭据注入失败不该让整条消息发不出去
         logger.debug("[App] 模型凭据注入失败", exc_info=True)
-
-
-def _discard_client_model_auth(params: dict[str, Any]) -> None:
-    if params.pop(E2A_MODEL_AUTH_PARAM_KEY, None) is not None:
-        logger.warning(
-            "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
-            E2A_MODEL_AUTH_PARAM_KEY,
-        )
 
 
 async def _refresh_expired_login_credential(msg) -> None:
@@ -95,7 +83,19 @@ async def _refresh_expired_login_credential(msg) -> None:
 def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
 
     req_method = getattr(msg, "req_method", None) or ReqMethod.CHAT_SEND
-    params = dict(msg.params or {})
+    is_asset_publish = is_asset_publish_method(req_method)
+    original_params = msg.params
+    params = original_params
+    # 显式凭据查询前清理原始参数，转发副本沿用清理结果。
+    if apply_model_auth or is_asset_publish or not isinstance(params, dict):
+        params = dict(params or {})
+    if apply_model_auth and not is_asset_publish:
+        _normalize_model_auth(params, msg)
+    else:
+        passthrough.normalize_model_auth(params)
+    if params is original_params:
+        params = dict(params)
+
     if "query" not in params and "content" in params:
         params["query"] = params["content"]
     if req_method == ReqMethod.CHAT_RESUME:
@@ -108,10 +108,6 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
         msg.is_stream
         or method_val in (ReqMethod.CHAT_SEND.value, ReqMethod.HISTORY_GET.value)
     )
-
-    if is_asset_publish_method(method_val):
-        apply_model_auth = False
-    _normalize_model_auth(params, msg, apply_model_auth=apply_model_auth)
 
     normalized = Message(
         id=msg.id,
@@ -255,18 +251,16 @@ class MessagePreprocessor:
         return MessagePreprocessor(self.refresh_credentials, self.normalize, self.inject_work_mode, access)
 
     async def _prepare(self, msg: Any) -> Any:
-        if is_asset_publish_method(getattr(msg, "req_method", None)):
-            return _normalize_gateway_message(msg, apply_model_auth=False)
-
-        if self.credential_access is None:
+        is_asset_publish = is_asset_publish_method(getattr(msg, "req_method", None))
+        if not is_asset_publish and self.credential_access is None:
             with trace_stage("preprocess.credentials"):
                 await self.refresh_credentials(msg)
             return self.normalize(msg)
 
-        # Never let caller-supplied credentials survive a failed lookup.
-        if isinstance(msg.params, dict):
-            _discard_client_model_auth(msg.params)
         normalized = _normalize_gateway_message(msg, apply_model_auth=False)
+        if is_asset_publish:
+            return normalized
+
         model_name = str(normalized.params.get('model_name') or '').strip()
         with trace_stage("preprocess.credentials"):
             try:

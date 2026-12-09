@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import logging
 import pytest
@@ -19,7 +19,11 @@ def _message(channel='web', method=ReqMethod.CHAT_SEND):
 @pytest.mark.parametrize('channel', ['web', 'tui', 'acp'])
 async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, channel):
     from agent_gateway.application import inbound
+    from agent_gateway.auth import passthrough
     from agent_gateway.auth.credential_access import ModelCredential
+
+    normalize_model_auth = Mock(wraps=passthrough.normalize_model_auth)
+    monkeypatch.setattr(passthrough, "normalize_model_auth", normalize_model_auth)
     access = SimpleNamespace(request_model_auth=AsyncMock(return_value=ModelCredential('https://test.invalid', 'server-token', 'ref')))
     processor = inbound.MessagePreprocessor(AsyncMock(), lambda msg: pytest.fail('legacy normalization used'), lambda msg: None)
     processor = processor.with_credential_access(access)
@@ -32,6 +36,7 @@ async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, c
     assert sent.params['_model_auth'] == {'api_base': 'https://test.invalid', 'api_key': 'server-token', 'credential_ref': 'ref'}
     assert sent.user_id == 'business-a' and sent.session_id == 'session-a'
     assert sent.metadata == {'auth_session': 'login-a'}
+    normalize_model_auth.assert_called_once_with(msg.params)
     access.request_model_auth.assert_awaited_once_with('login-a', 'login-model')
 
 
@@ -63,6 +68,7 @@ async def test_asset_publish_skips_model_credentials(use_credential_access):
     sent = manager.deliver_to_message_handler.await_args.args[0]
     assert sent.params["auth"] == publish_auth
     assert "_model_auth" not in sent.params
+    assert "_model_auth" in message.params
     refresh.assert_not_awaited()
     access.request_model_auth.assert_not_awaited()
 
@@ -78,7 +84,7 @@ def test_normalize_message_discards_client_auth_without_model_credential_lookup(
     from agent_gateway.application import inbound
 
     monkeypatch.setattr(
-        "agent_gateway.auth.passthrough.normalize_model_auth",
+        "agent_gateway.auth.passthrough._build_model_auth",
         lambda *_: pytest.fail("model credentials must not be loaded"),
     )
     message = _message(method=method)
@@ -89,6 +95,37 @@ def test_normalize_message_discards_client_auth_without_model_credential_lookup(
     assert sent.params["query"] == "hello"
 
 
+@pytest.mark.parametrize("has_server_auth", [False, True], ids=["discard", "replace"])
+def test_passthrough_normalizes_model_auth_protocol_key(monkeypatch, caplog, has_server_auth):
+    from agent_gateway.auth import passthrough
+
+    message = _message()
+    params = message.params
+    server_auth = {
+        "api_base": "https://test.invalid",
+        "api_key": "server-token",
+        "credential_ref": "ref",
+    }
+
+    def build_model_auth(model_name, session_id):
+        assert model_name == params["model_name"]
+        assert session_id == message.metadata["auth_session"]
+        assert "_model_auth" not in params
+        return server_auth if has_server_auth else None
+
+    monkeypatch.setattr(passthrough, "_build_model_auth", build_model_auth)
+
+    passthrough.normalize_model_auth(params, message.metadata["auth_session"])
+
+    if has_server_auth:
+        assert params["_model_auth"] == server_auth
+    else:
+        assert "_model_auth" not in params
+    assert "_model_auth" in caplog.text
+    assert "forged" not in caplog.text
+    assert "server-token" not in caplog.text
+
+
 async def test_client_credential_removal_is_audited(caplog):
     from agent_gateway.application import inbound
     from agent_gateway.auth.credential_access import ModelCredential
@@ -97,7 +134,7 @@ async def test_client_credential_removal_is_audited(caplog):
     processor = inbound.MessagePreprocessor(AsyncMock(), lambda msg: msg, lambda msg: None).with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
 
-    with caplog.at_level(logging.WARNING, logger='gateway'):
+    with caplog.at_level(logging.WARNING, logger='agent_gateway.auth.passthrough'):
         await processor.forward(_message(), manager)
 
     assert any(

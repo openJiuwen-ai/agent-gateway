@@ -291,10 +291,6 @@ def _token_expiry(token: str) -> float | None:
         return None
 
 
-# 供发布鉴权复用，保留 JiuwenSwarm 兼容模块使用的原名称。
-token_expiry = _token_expiry
-
-
 def _lookup(ref: str) -> _Registration | None:
     with _lock:
         registration = _registry.get(ref)
