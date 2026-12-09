@@ -14,6 +14,11 @@ from e2a.message import Message
 
 from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
 from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
+from agent_gateway.common.protocol_ids import (
+    InvalidProtocolId,
+    validate_swarmflow_control_params,
+)
+from agent_gateway.common.protocol_methods import SWARMFLOW_CONTROL_METHODS
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.channel_manager.web.trusted_header_authenticator import (
@@ -261,6 +266,11 @@ async def dispatch_http_request(
     # 采信与否在门禁给出主体身份之后决定，见下方 ``if not user_id`` 分支。
     auth_session = resolve_auth_session(hdrs)
     req_id = (request_id or _get_header(hdrs, "X-Request-Id") or uuid.uuid4().hex).strip()
+    # SwarmFlow 控制入口在转发前先过 run_id 入站契约：与 WS 入口共用同一份
+    # 校验（protocol_ids.validate_swarmflow_control_params），超长/错配的
+    # run_id 在这里被拒，不再透传给 AgentServer。
+    if method in SWARMFLOW_CONTROL_METHODS:
+        validate_swarmflow_control_params(params)
     session_id, params = bind_http_session(
         method,
         params,

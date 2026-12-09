@@ -1,23 +1,34 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""SwarmFlow 运行控制北向路由：挂载、参数映射，以及南向 REST 组装成对存在。
+"""SwarmFlow 运行控制北向路由：挂载、参数映射、南向 REST 组装成对存在，以及
+HTTP 入口与 WS 入口一致的 run_id 入站契约。
 
 详情面板任务进度的暂停/恢复/停止走 ``swarmflow.{pause,resume,stop}``：北向缺行时
 企业 HTTP 前端请求 404，南向 rest_map 缺行时 gateway→AgentServer 组装不出 REST。
-两处必须成对提供，本测试同时覆盖两条腿。
+两处必须成对提供，本测试同时覆盖两条腿；run_id 超长/错配在转发前被拒（与 WS
+入口共用 ``validate_swarmflow_control_params``）。
 """
 
 from __future__ import annotations
+
+import asyncio
 
 import pytest
 from e2a.models import E2AEnvelope
 from starlette.requests import Request
 
+from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.http_routes.mapped import (
     _SESSION_LIFECYCLE_ROUTES,
     mapped_routes_for_edition,
 )
+from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.channel_manager.web.web_http_routes import _params_from_mapped_route
+from agent_gateway.common.protocol_ids import (
+    WORKFLOW_RUN_ID_MAX_LEN,
+    InvalidProtocolId,
+    validate_swarmflow_control_params,
+)
 from agent_gateway.common.request_method import parse_request_method
 from agent_gateway.extensions.runtime_management_extension.pod_rest_map import (
     assemble_rest_request,
@@ -77,6 +88,58 @@ def test_swarmflow_control_methods_parse_to_req_method() -> None:
         if parse_request_method(method) is None
     ]
     assert missing == []
+
+
+@pytest.mark.parametrize(
+    ("params", "expected_error"),
+    [
+        ({"run_id": "wf_" + "x" * WORKFLOW_RUN_ID_MAX_LEN}, "run_id exceeds maximum length"),
+        ({"run_id": 123}, "run_id must be a string"),
+        ({"run_id": "wf_1", "workflow_run_id": "wf_2"}, "run_id and workflow_run_id must match"),
+        ({}, "run_id must be a string"),
+    ],
+)
+def test_swarmflow_control_params_contract_rejects_bad_ids(
+    params: dict, expected_error: str,
+) -> None:
+    """共用校验器：类型/长度/一致性，错误信息与 WS 入口一致。"""
+    with pytest.raises(InvalidProtocolId, match=expected_error):
+        validate_swarmflow_control_params(params)
+
+
+def test_swarmflow_control_params_contract_accepts_valid_ids() -> None:
+    assert validate_swarmflow_control_params({"run_id": "wf_1"}) is None
+    assert validate_swarmflow_control_params(
+        {"run_id": "wf_1", "workflow_run_id": "wf_1"}
+    ) is None
+
+
+def test_http_dispatch_rejects_oversized_run_id_before_forwarding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HTTP 入口与 WS 入口同一不变量：坏 run_id 在转发前被拒，不产生 outbound。"""
+    from agent_gateway.channel_manager.web import web_http_dispatch as disp
+
+    channel = WebChannel(WebChannelConfig(host="127.0.0.1", port=0), RobotMessageRouter())
+    registered: list[str] = []
+
+    async def _spy_register(*args, **kwargs):
+        registered.append(getattr(args[0], "outbound_id", "?"))
+
+    monkeypatch.setattr(channel, "register_ws", _spy_register)
+
+    async def _run():
+        with pytest.raises(InvalidProtocolId, match="run_id exceeds maximum length"):
+            await disp.dispatch_http_request(
+                channel,
+                method="swarmflow.pause",
+                params={"session_id": "sess-1", "run_id": "wf_" + "x" * WORKFLOW_RUN_ID_MAX_LEN},
+                headers={"X-Request-Id": "req-oversize"},
+                use_sse=False,
+            )
+
+    asyncio.run(_run())
+    assert registered == []
 
 
 @pytest.mark.asyncio

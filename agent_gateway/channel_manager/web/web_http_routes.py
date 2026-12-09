@@ -18,6 +18,7 @@ from fastapi import Body, FastAPI, File, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_gateway.common.protocol_ids import InvalidProtocolId
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.user_plane_auth.enabled import (
     user_plane_enabled,
@@ -861,6 +862,23 @@ async def _unary(
         )
     except RestAssemblyError as exc:
         # 缺路径占位符等入参错误：勿落成 500，与 _envelope_from_res(BAD_REQUEST) 一致。
+        return JSONResponse(
+            {
+                "request_id": req_id,
+                "ok": False,
+                "error": {
+                    "code": "BAD_REQUEST",
+                    "message": str(exc),
+                    "details": {},
+                },
+                "metadata": _web_http_metadata(method),
+            },
+            status_code=400,
+            headers=_response_headers(req_id, method),
+        )
+    except InvalidProtocolId as exc:
+        # swarmflow 控制入口的 run_id 入站契约（与 WS 入口同一份校验）：
+        # 超长/错配的 run_id 返回 400，不透传给 AgentServer。
         return JSONResponse(
             {
                 "request_id": req_id,

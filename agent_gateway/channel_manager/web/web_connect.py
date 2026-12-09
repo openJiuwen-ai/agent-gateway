@@ -50,9 +50,12 @@ from agent_gateway.common.protocol_compat import ensure_req_method
 from agent_gateway.common.protocol_ids import (
     InvalidProtocolId,
     validate_session_id,
-    validate_workflow_run_id,
+    validate_swarmflow_control_params,
 )
-from agent_gateway.common.protocol_methods import is_dynamic_req_method_denied
+from agent_gateway.common.protocol_methods import (
+    SWARMFLOW_CONTROL_METHODS,
+    is_dynamic_req_method_denied,
+)
 from agent_gateway.common.security.ws_origin import (
     get_header_value,
 )
@@ -179,13 +182,6 @@ def _ws_authorization(ws: Any) -> str | None:
 
 _HANDLER_BEFORE_CALLBACK_METHODS = frozenset({ReqMethod.CHAT_SEND.value})
 _LOCAL_ONLY_METHODS: frozenset[str] = frozenset()
-_SWARMFLOW_CONTROL_METHODS = frozenset(
-    {
-        ReqMethod.SWARMFLOW_PAUSE.value,
-        ReqMethod.SWARMFLOW_RESUME.value,
-        ReqMethod.SWARMFLOW_STOP.value,
-    }
-)
 
 _STREAM_COALESCE_EVENT_TYPES = frozenset({"chat.delta", "chat.reasoning"})
 _STREAM_COALESCE_MAX_FRAMES = 32
@@ -3248,18 +3244,8 @@ class WebChannel(BaseWsChannel):
                 if has_explicit_session
                 else make_session_id()
             )
-            if method in _SWARMFLOW_CONTROL_METHODS:
-                run_id = params.get("run_id")
-                workflow_run_id = params.get("workflow_run_id")
-                if (
-                    run_id not in (None, "")
-                    and workflow_run_id not in (None, "")
-                    and run_id != workflow_run_id
-                ):
-                    raise InvalidProtocolId(
-                        "run_id and workflow_run_id must match"
-                    )
-                validate_workflow_run_id(run_id or workflow_run_id)
+            if method in SWARMFLOW_CONTROL_METHODS:
+                validate_swarmflow_control_params(params)
         except InvalidProtocolId as exc:
             await self.send_response(
                 ws,
