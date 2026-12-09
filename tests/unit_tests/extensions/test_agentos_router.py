@@ -6248,7 +6248,7 @@ def _events(caplog, name: str) -> list[logging.LogRecord]:
 
 
 @pytest.mark.asyncio
-async def test_sandbox_inventory_is_read_only_and_keeps_idle_clock() -> None:
+async def test_live_sandbox_counts_are_read_only_and_keep_idle_clock() -> None:
     """统计存量不得影响空闲回收判定。
 
     空闲回收看 READY + task_count==0 + last_active_at，统计只读快照，
@@ -6268,8 +6268,8 @@ async def test_sandbox_inventory_is_read_only_and_keeps_idle_clock() -> None:
     before_count = live.task_count
     before_active = live.last_active_at
     try:
-        await client._sandbox_inventory_counts()
-        await client._sandbox_inventory_counts()
+        await client._live_sandbox_counts()
+        await client._live_sandbox_counts()
     finally:
         await client.shutdown()
 
@@ -6403,10 +6403,10 @@ async def test_retired_sandbox_delete_done_event_carries_total_attempts(caplog) 
 
 
 @pytest.mark.asyncio
-async def test_sandbox_inventory_loop_reports_baseline_then_only_changes(caplog) -> None:
+async def test_sandbox_observability_loop_reports_baseline_then_only_changes(caplog) -> None:
     """周期报告必须先出基线，之后仅在存量变化时输出。
 
-    直接驱动 ``_sandbox_inventory_loop``（而非只测 ``_counts``），否则
+    直接驱动 ``_sandbox_observability_loop``（而非只测 ``_live_sandbox_counts``），否则
     "变化才输出" 的判定被改坏时测试仍会全绿。
     """
     manager = AgentManager()
@@ -6418,7 +6418,7 @@ async def test_sandbox_inventory_loop_reports_baseline_then_only_changes(caplog)
             with patch.object(
                 managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
             ):
-                task = asyncio.create_task(client._sandbox_inventory_loop())
+                task = asyncio.create_task(client._sandbox_observability_loop())
                 await asyncio.sleep(0.12)
                 # 存量未变：只应有启动基线这一行。
                 stable = len(_events(caplog, "sandbox.inventory"))
@@ -6442,7 +6442,7 @@ async def test_sandbox_inventory_loop_reports_baseline_then_only_changes(caplog)
 
 
 @pytest.mark.asyncio
-async def test_sandbox_inventory_counts_cover_creating_and_failed() -> None:
+async def test_live_sandbox_counts_cover_creating_and_failed() -> None:
     """分桶必须覆盖 creating / failed，且各状态之和不超过 total。"""
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
@@ -6474,7 +6474,7 @@ async def test_sandbox_inventory_counts_cover_creating_and_failed() -> None:
         await manager.get_or_create_agent("u3", "jiuwenswarm", creator=failing_creator)
 
     try:
-        counts = await client._sandbox_inventory_counts()
+        counts = await client._live_sandbox_counts()
     finally:
         creating_gate.set()
         await asyncio.gather(create_task, return_exceptions=True)
@@ -6683,7 +6683,7 @@ async def test_orphan_inventory_reports_leak_age() -> None:
         orphan_detected_at=0.0, retired_delete_attempts=3,
     )
     try:
-        orphans = client._orphan_sandboxes()
+        orphans = client._orphan_sandbox_details()
     finally:
         await client.shutdown()
 
@@ -6697,7 +6697,7 @@ async def test_orphan_inventory_empty_without_orphans() -> None:
     """无孤儿时清单为空。"""
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
     try:
-        orphans = client._orphan_sandboxes()
+        orphans = client._orphan_sandbox_details()
     finally:
         await client.shutdown()
 
@@ -6760,7 +6760,7 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
             ), patch.object(
                 managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 1000
             ):
-                task = asyncio.create_task(client._sandbox_inventory_loop())
+                task = asyncio.create_task(client._sandbox_observability_loop())
                 first = await _wait_for_lines(1)
 
                 # A 消失，B 出现：数量仍是 1。
@@ -6815,7 +6815,7 @@ async def test_steady_orphan_is_reported_periodically(caplog) -> None:
             ), patch.object(
                 managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 3
             ):
-                task = asyncio.create_task(client._sandbox_inventory_loop())
+                task = asyncio.create_task(client._sandbox_observability_loop())
                 lines = await _wait_for_lines(2)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)

@@ -3231,7 +3231,7 @@ class ManagedRouter(SouthboundAgentClient):
             return
         with bind_request_trace(None):
             self._sandbox_inventory_task = asyncio.create_task(
-                self._sandbox_inventory_loop(),
+                self._sandbox_observability_loop(),
                 name="agentos-sandbox-inventory",
             )
 
@@ -3246,11 +3246,15 @@ class ManagedRouter(SouthboundAgentClient):
         except asyncio.CancelledError:
             pass
 
-    async def _sandbox_inventory_counts(self) -> dict[str, int]:
+    async def _live_sandbox_counts(self) -> dict[str, int]:
         """Count live sandboxes by state. Read-only: never touches the idle clock.
 
         ``list_all_agents`` returns detached snapshots, so this cannot influence
         idle reclamation (which keys off READY + task_count==0 + staleness).
+
+        Orphans are NOT counted here: their runtimes were popped before the
+        delete was attempted, so they are absent from ``_runtimes``. See
+        :meth:`_orphan_sandbox_details` for the leaked ones.
         """
         counts = {"ready": 0, "creating": 0, "failed": 0, "total": 0}
         for runtime in await self._agent_manager.list_all_agents():
@@ -3263,12 +3267,15 @@ class ManagedRouter(SouthboundAgentClient):
                 counts["failed"] += 1
         return counts
 
-    def _orphan_sandboxes(self) -> list[dict[str, Any]]:
+    def _orphan_sandbox_details(self) -> list[dict[str, Any]]:
         """Describe sandboxes Gateway gave up deleting but that may still exist.
 
         An orphan is a retired sandbox whose delete retries were exhausted. It
         may still hold platform resources, so the leak age must stay observable
         for as long as it exists, not only at the moment it was detected.
+
+        These are NOT counted by :meth:`_live_sandbox_counts`: an orphan has no
+        runtime left in ``_runtimes``, only a lifecycle still holding its ID.
         """
         now = time.time()
         orphans: list[dict[str, Any]] = []
@@ -3287,8 +3294,8 @@ class ManagedRouter(SouthboundAgentClient):
             })
         return orphans
 
-    async def _sandbox_inventory_loop(self) -> None:
-        """Report sandbox inventory when it changes, plus one baseline at start.
+    async def _sandbox_observability_loop(self) -> None:
+        """Report sandbox inventory and orphans when they change, plus one baseline.
 
         Stable runs stay silent so the report does not become log noise; the
         baseline line makes the timeline reconstructible even when the first
@@ -3299,8 +3306,8 @@ class ManagedRouter(SouthboundAgentClient):
         orphan_pass_count = 0
         while not self._closed:
             try:
-                counts = await self._sandbox_inventory_counts()
-                orphans = self._orphan_sandboxes()
+                counts = await self._live_sandbox_counts()
+                orphans = self._orphan_sandbox_details()
             except Exception:  # noqa: BLE001 - one bad pass must not kill the loop
                 logger.exception("[AgentOS] sandbox inventory pass failed")
                 await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
