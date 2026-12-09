@@ -40,12 +40,9 @@ def _filelock_version_tuple() -> tuple[int, int, int]:
 
 
 def _install_filelock_4_3_sqlite_compat() -> bool:
-    """Restore setlimit when filelock 4.3 runs on a sqlite build without it."""
-    if hasattr(sqlite3.Connection, "setlimit"):
-        return True
-
+    """Restore SQLite limits when filelock 4.3 runs on a limited build."""
     try:
-        from filelock._sqlite._connection import ForkSafeConnection
+        from filelock._sqlite import _connection as filelock_sqlite_connection
     except ImportError:
         _logger.debug(
             "[fs_rwlock_patch] filelock 4.3 sqlite connection unavailable",
@@ -53,16 +50,48 @@ def _install_filelock_4_3_sqlite_compat() -> bool:
         )
         return False
 
-    if hasattr(ForkSafeConnection, "setlimit"):
+    sqlite_module = getattr(filelock_sqlite_connection, "sqlite3", None)
+    connection_cls = getattr(filelock_sqlite_connection, "ForkSafeConnection", None)
+    if sqlite_module is None or connection_cls is None:
+        _logger.debug("[fs_rwlock_patch] filelock 4.3 sqlite internals unavailable")
+        return False
+
+    patched_constant = False
+    if not hasattr(sqlite_module, "SQLITE_LIMIT_LENGTH"):
+        try:
+            # SQLite's C enum defines SQLITE_LIMIT_LENGTH as zero.
+            sqlite_module.SQLITE_LIMIT_LENGTH = 0
+        except (AttributeError, TypeError):
+            _logger.warning(
+                "[fs_rwlock_patch] cannot add filelock 4.3 sqlite length-limit constant",
+                exc_info=True,
+            )
+            return False
+        patched_constant = True
+
+    if hasattr(connection_cls, "setlimit"):
+        if patched_constant:
+            _logger.info(
+                "[fs_rwlock_patch] added filelock 4.3 sqlite length-limit compatibility"
+            )
         return True
 
-    def setlimit(_connection: Any, _limit: int, _value: int) -> None:
+    base_setlimit = getattr(
+        getattr(sqlite_module, "Connection", None),
+        "setlimit",
+        None,
+    )
+    if base_setlimit is None:
         # filelock's progress handler still bounds schema loading when the
         # interpreter does not expose SQLite's connection limit API.
-        return None
+        def setlimit(_connection: Any, _limit: int, _value: int) -> None:
+            return None
+    else:
+        def setlimit(connection: Any, limit: int, value: int) -> int:
+            return base_setlimit(connection, limit, value)
 
     try:
-        ForkSafeConnection.setlimit = setlimit  # type: ignore[attr-defined]
+        connection_cls.setlimit = setlimit  # type: ignore[attr-defined]
     except (AttributeError, TypeError):
         _logger.warning(
             "[fs_rwlock_patch] cannot add filelock 4.3 sqlite setlimit compatibility",
