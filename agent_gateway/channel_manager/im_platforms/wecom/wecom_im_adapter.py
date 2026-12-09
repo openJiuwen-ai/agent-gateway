@@ -7,24 +7,20 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
+from agent_gateway.channel_manager.im_platforms.platform_adapter.base import (
+    IMPlatformAdapterBase,
+)
 from agent_gateway.common.paths import logger
 from agent_gateway.im_pipeline.im_inbound import IMHistoryMessage
 
 
-class WecomIMPlatformAdapter:
+class WecomIMPlatformAdapter(IMPlatformAdapterBase):
     channel_id = "wecom"
 
     def __init__(self, *, api_client: Any = None, my_user_id: str = "", bot_name: str = "") -> None:
+        super().__init__(api_client=api_client)
         self._my_user_id = my_user_id
         self._bot_name = bot_name
-        self._api_client = api_client
-        self._message_store = MessageStore()
-        self._target_user_name_cache: str | None = None 
-
-    def set_api_client(self, api_client: Any) -> None:
-        self._api_client = api_client
-        self._target_user_name_cache = None
 
     def get_principal_user_id(self) -> str:
         return (self._my_user_id or "").strip()
@@ -42,17 +38,6 @@ class WecomIMPlatformAdapter:
 
     def resolve_user_display_name(self, user_id: str) -> str:
         return self.get_user_name_by_user_id(user_id).strip()
-
-    def get_principal_display_name(self) -> str:
-        if self._target_user_name_cache is not None:
-            return self._target_user_name_cache
-        principal_user_id = self.get_principal_user_id()
-        self._target_user_name_cache = (
-            self.resolve_user_display_name(principal_user_id)
-            if principal_user_id
-            else ""
-        )
-        return self._target_user_name_cache
 
     def get_bot_mention_tokens(self) -> list[str]:
         bot_name = (self._bot_name or "").strip()

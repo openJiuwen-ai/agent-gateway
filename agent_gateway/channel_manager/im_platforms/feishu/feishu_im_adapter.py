@@ -7,7 +7,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
+from agent_gateway.channel_manager.im_platforms.platform_adapter.base import (
+    IMPlatformAdapterBase,
+)
 from agent_gateway.im_pipeline.im_inbound import IMHistoryMessage
 
 try:
@@ -24,19 +26,13 @@ except ImportError:
 from agent_gateway.common.paths import logger
 
 
-class FeishuIMPlatformAdapter:
+class FeishuIMPlatformAdapter(IMPlatformAdapterBase):
     channel_id = "feishu"
 
     def __init__(self, *, api_client: Any = None, my_open_id: str = "", bot_name: str = "") -> None:
+        super().__init__(api_client=api_client)
         self._my_open_id = my_open_id
         self._bot_name = bot_name
-        self._api_client = api_client
-        self._message_store = MessageStore()
-        self._target_user_name_cache: str | None = None
-
-    def set_api_client(self, api_client: Any) -> None:
-        self._api_client = api_client
-        self._target_user_name_cache = None
 
     def get_principal_user_id(self) -> str:
         return (self._my_open_id or "").strip()
@@ -90,17 +86,6 @@ class FeishuIMPlatformAdapter:
         if not open_id:
             return ""
         return f"Open ID 尾号是 {open_id[-4:]} 的用户"
-
-    def get_principal_display_name(self) -> str:
-        if self._target_user_name_cache is not None:
-            return self._target_user_name_cache
-        principal_user_id = self.get_principal_user_id()
-        self._target_user_name_cache = (
-            self.resolve_user_display_name(principal_user_id)
-            if principal_user_id
-            else ""
-        )
-        return self._target_user_name_cache
 
     def get_bot_name(self) -> str:
         """获取机器人名称。优先使用飞书 API 动态获取，配置的 bot_name 作为兜底。"""
