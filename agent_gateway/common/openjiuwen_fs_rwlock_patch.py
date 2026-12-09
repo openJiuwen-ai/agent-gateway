@@ -19,6 +19,7 @@ import asyncio
 import inspect
 import logging
 import re
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -38,14 +39,47 @@ def _filelock_version_tuple() -> tuple[int, int, int]:
     return (numbers + (0, 0, 0))[:3]
 
 
-def _install_filelock_sqlite_compat() -> bool:
-    """Allow filelock 4.2 to run on Python builds without sqlite setlimit."""
-    if _filelock_version_tuple() >= (4, 3, 0):
+def _install_filelock_4_3_sqlite_compat() -> bool:
+    """Restore setlimit when filelock 4.3 runs on a sqlite build without it."""
+    if hasattr(sqlite3.Connection, "setlimit"):
+        return True
+
+    try:
+        from filelock._sqlite._connection import ForkSafeConnection
+    except ImportError:
         _logger.debug(
-            "[fs_rwlock_patch] filelock %s no longer exposes the 4.2 sqlite backend",
-            filelock_version,
+            "[fs_rwlock_patch] filelock 4.3 sqlite connection unavailable",
+            exc_info=True,
         )
         return False
+
+    if hasattr(ForkSafeConnection, "setlimit"):
+        return True
+
+    def setlimit(_connection: Any, _limit: int, _value: int) -> None:
+        # filelock's progress handler still bounds schema loading when the
+        # interpreter does not expose SQLite's connection limit API.
+        return None
+
+    try:
+        ForkSafeConnection.setlimit = setlimit  # type: ignore[attr-defined]
+    except (AttributeError, TypeError):
+        _logger.warning(
+            "[fs_rwlock_patch] cannot add filelock 4.3 sqlite setlimit compatibility",
+            exc_info=True,
+        )
+        return False
+
+    _logger.info(
+        "[fs_rwlock_patch] added filelock 4.3 sqlite setlimit compatibility"
+    )
+    return True
+
+
+def _install_filelock_sqlite_compat() -> bool:
+    """Allow filelock 4.x to run on Python builds without sqlite setlimit."""
+    if _filelock_version_tuple() >= (4, 3, 0):
+        return _install_filelock_4_3_sqlite_compat()
 
     try:
         from filelock import _read_write as filelock_read_write

@@ -132,7 +132,36 @@ def test_filelock_4_3_does_not_import_removed_private_sqlite_backend(
 
     monkeypatch.setattr(builtins, "__import__", guarded_import)
 
-    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is False
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is True
+
+
+def test_filelock_4_3_adds_setlimit_compat_for_limited_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from filelock._sqlite import _connection as filelock_sqlite_connection
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    class LegacyConnection:
+        pass
+
+    class LegacyForkSafeConnection(LegacyConnection):
+        pass
+
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.3.0")
+    monkeypatch.setattr(
+        openjiuwen_fs_rwlock_patch.sqlite3,
+        "Connection",
+        LegacyConnection,
+    )
+    monkeypatch.setattr(
+        filelock_sqlite_connection,
+        "ForkSafeConnection",
+        LegacyForkSafeConnection,
+    )
+
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is True
+    assert LegacyForkSafeConnection().setlimit(1, 2) is None
 
 
 @pytest.mark.asyncio
