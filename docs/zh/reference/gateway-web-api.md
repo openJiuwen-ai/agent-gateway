@@ -236,7 +236,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | `SESSION_BUSY` | 会话/项目执行中，拒绝写操作 | `/ws/git` discard/redo；`project.remove` 存在运行中会话 |
 | `UNSUPPORTED` | 平台能力不支持 | 原生目录/文件选择器在当前平台不可用 |
 
-**企业版用户面认证的码**（仅在 `JIUWENSWARM_EDITION=enterprise` 且 `GATEWAY_AGENT_CLIENT_MODE=runtime` 时出现；HTTP 入口按表中状态码返回）：`UNAUTHORIZED`（401，没有凭据或平台会话无效）、`USER_MISMATCH`（403，声明的用户与认证出的用户不一致）、`AMBIGUOUS_USER_ID`（403，同一个身份字段声明了不同的值）、`GROUP_NOT_MEMBER`（403，声明的组织不属于用户）、`AGENT_SCOPE_REQUIRED`（403，必须带 `bot_id` 的请求没有带）、`INSTANCE_NOT_ADMITTED`（403，用户未获准使用本实例）；`SERVICE_UNAVAILABLE`（503，身份中心或 Manager 库不可用，不视为拒绝）。
+**企业版用户面认证的码**（仅在 `JIUWENSWARM_EDITION=enterprise` 且 `GATEWAY_AGENT_CLIENT_MODE=runtime` 时出现；HTTP 入口按表中状态码返回）：`UNAUTHORIZED`（401，没有凭据或平台会话无效）、`USER_MISMATCH`（403，声明的用户与认证出的用户不一致）、`AMBIGUOUS_USER_ID`（403，同一个身份字段声明了不同的值）、`GROUP_NOT_MEMBER`（403，声明的组织不属于用户；不属于任何组织的用户使用占位组织 `__none__`）、`AGENT_SCOPE_REQUIRED`（403，必须带 `bot_id` 的请求没有带）、`INSTANCE_NOT_ADMITTED`（403，用户未获准使用本实例）；`SERVICE_UNAVAILABLE`（503，身份中心或 Manager 库不可用，不视为拒绝）。
 
 **领域专用码**（详见各节）：流式错误（`AGENT_SERVER_ERROR` / `AGENT_SERVER_CONNECTION_CLOSED`，§4.9.4）、会话生命周期（`SESSION_ARCHIVED` / `OPERATION_IN_PROGRESS` / `ALREADY_EXISTS`，§6.4）、cron（`CRON_STOP_FAILED` 等，§8）、Git（`PROJECT_NOT_FOUND` / `NO_TURN_TO_DISCARD` / `DIFF_HISTORY_EXPIRED` 等，§7）、ASR（`ASR_*` 前缀族，§10）、HTTP auth（`auth_header_required` / `login_disabled` / `session_expired` 等，§9.1）、文件传输（`USER_MISMATCH` / `FILE_TOO_LARGE` 等，§9.2）、轨迹（`TRAJECTORY_DISABLED` 等，§9.3）。完整清单见附录 C。
 
