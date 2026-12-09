@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import ssl
-from functools import partial
 from typing import Awaitable, Callable
 
 from agent_gateway.common.etcd.client import (
@@ -19,6 +18,7 @@ from agent_gateway.common.etcd.client import (
     EtcdWatchReconciled,
     prefix_range_end,
 )
+from agent_gateway.extensions.agentos.client_lifecycle import EtcdClientLifecycle
 from agent_gateway.extensions.agentos.registry_watcher import registry_prefix
 from agent_gateway.extensions.agentos.registry_watcher.decode import decode_record
 
@@ -32,7 +32,7 @@ _DEFAULT_FETCH_TIMEOUT = 10.0
 DesiredHandler = Callable[[dict[str, int]], Awaitable[None]]
 
 
-class RegistryWatcherClient:
+class RegistryWatcherClient(EtcdClientLifecycle):
     """Range + watch the registry prefix; emit the desired port map."""
 
     def __init__(
@@ -44,27 +44,13 @@ class RegistryWatcherClient:
         etcd_client_factory: Callable[..., EtcdJsonClient] | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
-        self._endpoints = [str(e).strip() for e in etcd_endpoints if str(e).strip()]
+        super().__init__(
+            etcd_endpoints=etcd_endpoints,
+            fetch_timeout_seconds=fetch_timeout_seconds,
+            etcd_client_factory=etcd_client_factory,
+            ssl_context=ssl_context,
+        )
         self._prefix = registry_prefix(namespace).encode("utf-8")
-        self._timeout = float(fetch_timeout_seconds)
-        self._factory = etcd_client_factory or partial(EtcdJsonClient, ssl_context=ssl_context)
-        self._client: EtcdJsonClient | None = None
-
-    @property
-    def enabled(self) -> bool:
-        """False when no endpoint is configured; the caller then skips watching."""
-        return bool(self._endpoints)
-
-    def _ensure_client(self) -> EtcdJsonClient:
-        if self._client is None:
-            self._client = self._factory(self._endpoints, timeout=self._timeout)
-        return self._client
-
-    async def aclose(self) -> None:
-        client = self._client
-        self._client = None
-        if client is not None:
-            await client.aclose()
 
     async def fetch_once(self) -> dict[str, int]:
         """Read the whole prefix once into ``{agent_type: port}``."""
