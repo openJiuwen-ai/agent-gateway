@@ -12,12 +12,39 @@ AgentServer 实现侧各持一份副本（见协议包 ``__init__`` 的边界说
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from agent_gateway.extensions.types import ExtensionConfig, ExtensionMetadata
 
 MANIFEST_FILENAME = "extension.yaml"
+
+
+def _verification_result_to_dict(
+    *,
+    verified: bool,
+    content_sha256: str,
+    algorithm: str | None,
+    scope: str | None,
+    key_id: str | None,
+    verified_at: str | None,
+    metadata: Mapping[str, Any],
+) -> dict[str, Any]:
+    raw: dict[str, Any] = {
+        "verified": verified,
+        "content_sha256": content_sha256,
+        "algorithm": algorithm,
+        "scope": scope,
+        "key_id": key_id,
+        "verified_at": verified_at,
+        "metadata": dict(metadata),
+    }
+    return {
+        key: value
+        for key, value in raw.items()
+        if value is not None and value != {}
+    }
 
 
 def _manifest_path(root: Path) -> Path | None:

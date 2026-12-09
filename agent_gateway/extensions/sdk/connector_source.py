@@ -21,7 +21,10 @@ from urllib.parse import urlparse
 import httpx
 
 from agent_gateway.extensions.sdk._response_body import read_response_body_capped
-from agent_gateway.extensions.sdk.base import BaseExtension
+from agent_gateway.extensions.sdk.base import (
+    BaseExtension,
+    _verification_result_to_dict,
+)
 
 CONNECTOR_CAPABILITIES = frozenset(
     {"search", "get_artifact", "check_updates", "get_detail"}
@@ -111,21 +114,15 @@ class ConnectorVerificationResult:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        raw: dict[str, Any] = {
-            "verified": self.verified,
-            "content_sha256": self.content_sha256,
-            "algorithm": self.algorithm,
-            "scope": self.scope,
-            "key_id": self.key_id,
-            "verified_at": self.verified_at,
-            "metadata": dict(self.metadata),
-        }
-        result: dict[str, Any] = {}
-        for key, value in raw.items():
-            if value is None or value == {}:
-                continue
-            result[key] = value
-        return result
+        return _verification_result_to_dict(
+            verified=self.verified,
+            content_sha256=self.content_sha256,
+            algorithm=self.algorithm,
+            scope=self.scope,
+            key_id=self.key_id,
+            verified_at=self.verified_at,
+            metadata=self.metadata,
+        )
 
 
 @dataclass(frozen=True)
