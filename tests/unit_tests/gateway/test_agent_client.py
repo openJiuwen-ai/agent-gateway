@@ -146,6 +146,67 @@ class AgentClientHarness(WebSocketAgentServerClient):
         await self._stop_receiver_after_fatal_error(exc)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.parametrize("method", ["assets.publish.commit", "chat.send"])
+async def test_send_request_logs_hide_asset_publish_credentials(monkeypatch, caplog, stream, method):
+    client = AgentClientHarness()
+    ws = FakeWebSocket()
+    client.set_ws_for_test(ws)
+    monkeypatch.setattr(
+        "agent_gateway.southbound.data.websocket._STREAM_TRAILING_MESSAGE_GRACE_SECONDS", 0.01,
+    )
+    request_id = "rid-log-details"
+    token = "synthetic-skillhub-access-token"
+    content = "ordinary-chat-log-detail"
+    publishing = method == "assets.publish.commit"
+    params = (
+        {"auth": {"oauth_provider": "keycloak", "access_token": token}}
+        if publishing else {"content": content}
+    )
+    envelope = e2a_from_agent_fields(
+        request_id=request_id, channel_id="acp", session_id="s",
+        req_method=method, params=params, is_stream=stream,
+    )
+
+    if stream:
+        reply = encode_agent_chunk_for_wire(
+            AgentResponseChunk(request_id=request_id, channel_id="acp", is_complete=True),
+            response_id=request_id, sequence=0,
+        )
+    else:
+        reply = encode_agent_response_for_wire(
+            AgentResponse(request_id=request_id, channel_id="acp", ok=True),
+            response_id=request_id,
+        )
+
+    async def send_and_reply(data):
+        await FakeWebSocket.send(ws, data)
+        client.get_message_queue_for_test(request_id).put_nowait(reply)
+
+    monkeypatch.setattr(ws, "send", send_and_reply)
+    with caplog.at_level(logging.DEBUG, logger="agent_gateway.southbound.data.websocket"):
+        async with asyncio.timeout(_OUTER_WAIT_TIMEOUT):
+            if stream:
+                chunks = [chunk async for chunk in client.send_request_stream(envelope)]
+                assert len(chunks) == 1 and chunks[0].is_complete
+            else:
+                response = await client.send_request(envelope)
+                assert response.ok
+
+    [wire_request] = ws.sent_payloads
+    assert json.loads(wire_request)["params"] == params
+    mode = "流式" if stream else "非流式"
+    for detail_type in ("E2A", "payload"):
+        prefix = f"[WebSocketAgentServerClient] 发送请求({mode}) {detail_type}: "
+        [detail] = [message[len(prefix):] for message in caplog.messages if message.startswith(prefix)]
+        if publishing:
+            assert detail == "asset publish request details suppressed"
+        else:
+            assert json.loads(detail)["params"]["content"] == content
+    assert token not in caplog.text
+
+
 class ReconnectingAgentClientHarness(AgentClientHarness):
     def __init__(self) -> None:
         super().__init__()
