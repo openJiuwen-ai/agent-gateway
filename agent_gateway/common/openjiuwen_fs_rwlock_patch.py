@@ -40,6 +40,13 @@ def _filelock_version_tuple() -> tuple[int, int, int]:
 
 def _install_filelock_sqlite_compat() -> bool:
     """Allow filelock 4.2 to run on Python builds without sqlite setlimit."""
+    if _filelock_version_tuple() >= (4, 3, 0):
+        _logger.debug(
+            "[fs_rwlock_patch] filelock %s no longer exposes the 4.2 sqlite backend",
+            filelock_version,
+        )
+        return False
+
     try:
         from filelock import _read_write as filelock_read_write
     except ImportError:

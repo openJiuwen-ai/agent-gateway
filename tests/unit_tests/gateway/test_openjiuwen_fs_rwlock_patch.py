@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 from pathlib import Path
 
 import pytest
@@ -114,6 +115,24 @@ def test_filelock_sqlite_compatibility_for_limited_python(
     assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat()
     assert sqlite_module.SQLITE_LIMIT_LENGTH == 0
     assert LegacyConnection().setlimit(1, 2) is None
+
+
+def test_filelock_4_3_does_not_import_removed_private_sqlite_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.3.0")
+    real_import = builtins.__import__
+
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "filelock" and fromlist and "_read_write" in fromlist:
+            pytest.fail("filelock 4.3+ must not import the removed _read_write backend")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is False
 
 
 @pytest.mark.asyncio
