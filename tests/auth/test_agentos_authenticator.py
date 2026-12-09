@@ -54,11 +54,12 @@ class TestAgentOSAuthenticatorInit:
         assert isinstance(auth, CredentialAuthenticator)
 
 
-class TestAuthenticateToken:
+@pytest.fixture
+def auth() -> AgentOSAuthenticator:
+    return AgentOSAuthenticator(auth_service_url="http://test-auth:8000")
 
-    @pytest.fixture
-    def auth(self):
-        return AgentOSAuthenticator(auth_service_url="http://test-auth:8000")
+
+class TestAuthenticateToken:
 
     # ── 空 token 场景 ──
 
@@ -85,10 +86,6 @@ class TestAuthenticateToken:
         assert result.error == "缺少 token"
 
 class TestAuthenticate:
-
-    @pytest.fixture
-    def auth(self):
-        return AgentOSAuthenticator(auth_service_url="http://test-auth:8000")
 
     @pytest.mark.asyncio
     async def test_no_credentials(self, auth):
