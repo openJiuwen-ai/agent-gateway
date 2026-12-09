@@ -45,7 +45,7 @@ RUN sed -i -E '/^[[:space:]]*"openjiuwen([>=<!~=]| @ |")/d' pyproject.toml \
 # 协议包 PyPI 名已是 openjiuwen-e2a，import 名仍是 e2a（packages.find include e2a*）。
 RUN uv pip install --system \
     "openjiuwen @ git+${AGENT_CORE_REPOS}@${AGENT_CORE_COMMIT}" \
-    "openjiuwen-e2a @ git+${AGENT_PROTOCOL_REPOS}@${AGENT_PROTOCOL_COMMIT}#subdirectory=openjiuwen-e2a" \
+    "openjiuwen-e2a @ git+${AGENT_PROTOCOL_REPOS}@${AGENT_PROTOCOL_COMMIT}#subdirectory=e2a-python-sdk" \
     "openjiuwen-runtime-foundation @ git+${AGENT_RUNTIME_REPOS}@${AGENT_RUNTIME_BRANCH}#subdirectory=foundation" \
     -e ".[a2a,enterprise]" \
     ${PIP_EXTRA_ARGS}
