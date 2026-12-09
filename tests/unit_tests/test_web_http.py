@@ -345,6 +345,33 @@ def test_http_sse_outbound_iter_ends_on_history_done():
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize(
+    "outbound_type",
+    [outbound_mod.HttpJsonOutbound, outbound_mod.HttpSseOutbound],
+)
+def test_http_outbound_close_signals_queue_once(outbound_type):
+    async def _run():
+        peer = outbound_type()
+
+        await peer.close()
+        await peer.close()
+
+        assert peer.closed is True
+        assert await peer._frames.get() is None
+        assert peer._frames.empty()
+
+        full = outbound_type()
+        full._frames = asyncio.Queue(maxsize=1)
+        full._frames.put_nowait({"type": "event"})
+
+        await full.close()
+
+        assert full.closed is True
+        assert full._frames.qsize() == 1
+
+    asyncio.run(_run())
+
+
 def test_http_dispatch_registers_outbound_not_ws(monkeypatch: pytest.MonkeyPatch):
     """HTTP path must use request Outbound tables, not register_ws."""
     from agent_gateway.channel_manager.base import RobotMessageRouter
