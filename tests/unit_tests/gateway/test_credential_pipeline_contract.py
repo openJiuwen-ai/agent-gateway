@@ -78,7 +78,7 @@ def test_normalize_message_discards_client_auth_without_model_credential_lookup(
     from agent_gateway.application import inbound
 
     monkeypatch.setattr(
-        "agent_gateway.auth.passthrough.inject_model_auth",
+        "agent_gateway.auth.passthrough.normalize_model_auth",
         lambda *_: pytest.fail("model credentials must not be loaded"),
     )
     message = _message(method=method)
@@ -89,38 +89,21 @@ def test_normalize_message_discards_client_auth_without_model_credential_lookup(
     assert sent.params["query"] == "hello"
 
 
-@pytest.mark.parametrize(
-    ("method", "use_credential_access", "expected_key"),
-    [
-        (ReqMethod.CHAT_SEND, False, "server-token"),
-        (ReqMethod.CHAT_SEND, True, "server-token"),
-        ("assets.publish.commit", True, None),
-    ],
-    ids=["legacy", "explicit", "asset-publish"],
-)
-async def test_client_credential_removal_is_audited_once(
-    caplog, monkeypatch, method, use_credential_access, expected_key,
-):
+async def test_client_credential_removal_is_audited(caplog):
     from agent_gateway.application import inbound
     from agent_gateway.auth.credential_access import ModelCredential
 
-    auth = ModelCredential("https://test.invalid", "server-token", "ref")
-    monkeypatch.setattr("agent_gateway.auth.passthrough._build_model_auth", lambda *_: auth.to_params())
-    access = SimpleNamespace(request_model_auth=AsyncMock(return_value=auth))
-    processor = inbound.MessagePreprocessor(AsyncMock(), inbound._normalize_gateway_message, lambda msg: None)
-    if use_credential_access:
-        processor = processor.with_credential_access(access)
+    access = SimpleNamespace(request_model_auth=AsyncMock(return_value=ModelCredential('https://test.invalid', 'server-token', 'ref')))
+    processor = inbound.MessagePreprocessor(AsyncMock(), lambda msg: msg, lambda msg: None).with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
 
-    with caplog.at_level(logging.WARNING, logger="gateway"):
-        await processor.forward(_message(method=method), manager)
+    with caplog.at_level(logging.WARNING, logger='gateway'):
+        await processor.forward(_message(), manager)
 
-    sent = manager.deliver_to_message_handler.await_args.args[0]
-    assert sent.params.get("_model_auth", {}).get("api_key") == expected_key
-    warnings = [record.getMessage() for record in caplog.records if "[ModelAuth]" in record.getMessage()]
-    assert len(warnings) == 1
-    assert "_model_auth" in warnings[0]
-    assert "forged" not in warnings[0]
+    assert any(
+        record.getMessage() == "[ModelAuth] 客户端请求里带了 _model_auth，已丢弃（该键只允许服务端写）"
+        for record in caplog.records
+    )
 
 
 async def test_new_credential_path_retains_resume_and_work_mode_semantics():

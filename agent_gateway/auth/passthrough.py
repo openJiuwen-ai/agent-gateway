@@ -6,7 +6,8 @@
 （它只在"整台机器一个登录用户"时才成立）。所以由 Gateway 在转发前挂上该用户的 id_token；
 参数名以 ``_`` 开头，是两个进程之间的内部约定。
 
-入站消息归一化会先清理客户端传来的模型凭据，再按需调用本模块注入服务端凭据。
+硬规则：:func:`normalize_model_auth` **无条件先删掉客户端传来的这个键**，再决定要不要由
+服务端填——否则前端自己塞一个就能指定"用哪个地址、带哪个头"。
 """
 
 from __future__ import annotations
@@ -26,8 +27,8 @@ logger = logging.getLogger(__name__)
 MODEL_AUTH_PARAM_KEY = E2A_MODEL_AUTH_PARAM_KEY
 
 
-def inject_model_auth(params: dict[str, Any], session_id: str | None = None) -> None:
-    """在已清理的 ``params`` 中按需注入服务端模型凭据。
+def normalize_model_auth(params: dict[str, Any], session_id: str | None = None) -> None:
+    """就地处理 ``params``：先清客户端传来的凭据键，再按需由服务端填上。
 
     只在请求用的是登录送的模型时才填：用户自配模型、没登录时，凭据本来就在 config.yaml
     或进程内存里，AgentServer 自己有。
@@ -38,6 +39,13 @@ def inject_model_auth(params: dict[str, Any], session_id: str | None = None) -> 
             此时不填任何凭据（而不是回落到"当前唯一登录用户"——那等于取消
             会话校验，见 ``AuthService.resolve_session`` 的说明）。
     """
+    # 无条件先删。客户端传什么都不作数。
+    if params.pop(MODEL_AUTH_PARAM_KEY, None) is not None:
+        logger.warning(
+            "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
+            MODEL_AUTH_PARAM_KEY,
+        )
+
     model_name = str(params.get("model_name") or "").strip()
     if not model_name:
         return
