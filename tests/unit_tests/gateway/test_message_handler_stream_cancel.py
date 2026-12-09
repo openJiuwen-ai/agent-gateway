@@ -20,7 +20,14 @@ from agent_gateway.routing.session_sharing import SubRole
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
 
 
-class _FakeAgentClient:
+class _NoopStreamAgentClient:
+    @staticmethod
+    async def send_request_stream(env: object):
+        if False:
+            yield env
+
+
+class _FakeAgentClient(_NoopStreamAgentClient):
     sent_requests: list[object] = []
 
     @staticmethod
@@ -34,12 +41,6 @@ class _FakeAgentClient:
             metadata=None,
         )
 
-    @staticmethod
-    async def send_request_stream(env: object):
-        if False:
-            yield env
-
-
 class _DisconnectingStreamAgentClient:
     @staticmethod
     async def send_request(env: object) -> SimpleNamespace:
@@ -52,19 +53,13 @@ class _DisconnectingStreamAgentClient:
         raise RuntimeError("AgentServer WebSocket connection closed")
 
 
-class _HangingAgentClient:
+class _HangingAgentClient(_NoopStreamAgentClient):
     @staticmethod
     async def send_request(env: object) -> SimpleNamespace:
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
 
-    @staticmethod
-    async def send_request_stream(env: object):
-        if False:  # pragma: no cover - keeps this an async generator
-            yield env
-
-
-class _FailedCancelAgentClient:
+class _FailedCancelAgentClient(_NoopStreamAgentClient):
     @staticmethod
     async def send_request(env: object) -> SimpleNamespace:
         return SimpleNamespace(

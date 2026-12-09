@@ -121,12 +121,30 @@ def frozen_now():
         yield
 
 
+class _PersonalCronClampTest:
+    @pytest.fixture(autouse=True)
+    def personal_env(self, monkeypatch):
+        """显式锁定个人版 edition，防止 CI 环境变量污染。"""
+        monkeypatch.setattr("agent_gateway.cron.controller.is_enterprise", lambda: False)
+
+
+class _EnterpriseCronClampTest:
+    @pytest.fixture
+    def enterprise_env(self, monkeypatch):
+        """启用企业版 edition 并 mock 模型校验。"""
+        monkeypatch.setattr("agent_gateway.cron.controller.is_enterprise", lambda: True)
+        monkeypatch.setattr(
+            "agent_gateway.cron.enterprise_model.resolve_enterprise_cron_model",
+            AsyncMock(return_value="ent-model"),
+        )
+
+
 # ===========================================================================
 # create_job 截断锚定测试
 # ===========================================================================
 
 
-class TestCreateJobClamp:
+class TestCreateJobClamp(_PersonalCronClampTest):
     """真实调用 create_job，断言 wake_offset_seconds 被截断。"""
 
     @pytest.mark.asyncio
@@ -181,11 +199,6 @@ class TestCreateJobClamp:
         ))
         assert job["wake_offset_seconds"] == 0
 
-    @pytest.fixture(autouse=True)
-    def personal_env(self, monkeypatch):
-        """显式锁定个人版 edition，防止 CI 环境变量污染。"""
-        monkeypatch.setattr("agent_gateway.cron.controller.is_enterprise", lambda: False)
-
     @pytest.mark.asyncio
     async def test_clamp_logs_to_store_create_call(self, frozen_now) -> None:
         """截断后的值确实传给 store.create_job。"""
@@ -220,7 +233,7 @@ class TestCreateJobClamp:
 # ===========================================================================
 
 
-class TestUpdateJobClamp:
+class TestUpdateJobClamp(_PersonalCronClampTest):
     """真实调用 update_job，断言 wake_offset_seconds 被截断。"""
 
     @pytest.fixture
@@ -379,11 +392,6 @@ class TestUpdateJobClamp:
         # 冻结在 10:00:30，*/2 下次触发 10:02:00，delay=90s → floor=90
         assert stored_patch["wake_offset_seconds"] == 90
 
-    @pytest.fixture(autouse=True)
-    def personal_env(self, monkeypatch):
-        """显式锁定个人版 edition，防止 CI 环境变量污染。"""
-        monkeypatch.setattr("agent_gateway.cron.controller.is_enterprise", lambda: False)
-
     @pytest.mark.asyncio
     async def test_personal_update_keeps_mcp_alongside_clamp(
         self, existing_job_id, frozen_now
@@ -406,7 +414,7 @@ class TestUpdateJobClamp:
 # ===========================================================================
 
 
-class TestEnterpriseCreateJobClamp:
+class TestEnterpriseCreateJobClamp(_EnterpriseCronClampTest):
     """企业版 create_job 的 wake_offset 截断行为。
 
     企业版与个人版的 clamp 逻辑相同，但前置路径不同：
@@ -415,15 +423,6 @@ class TestEnterpriseCreateJobClamp:
     - 副作用：mcp=None、credential_ref=''、model_selection=None
     需验证这些差异不阻断 clamp 的正确执行。
     """
-
-    @pytest.fixture
-    def enterprise_env(self, monkeypatch):
-        """启用企业版 edition 并 mock 模型校验。"""
-        monkeypatch.setattr("agent_gateway.cron.controller.is_enterprise", lambda: True)
-        monkeypatch.setattr(
-            "agent_gateway.cron.enterprise_model.resolve_enterprise_cron_model",
-            AsyncMock(return_value="ent-model"),
-        )
 
     def _ent_params(self, **overrides) -> dict:
         """构造企业版 create_job 参数（含必需身份和模型）。"""
@@ -509,7 +508,7 @@ class TestEnterpriseCreateJobClamp:
 # ===========================================================================
 
 
-class TestEnterpriseUpdateJobClamp:
+class TestEnterpriseUpdateJobClamp(_EnterpriseCronClampTest):
     """企业版 update_job 的 wake_offset 截断行为。
 
     企业版 update 比个人版更严格：
@@ -517,15 +516,6 @@ class TestEnterpriseUpdateJobClamp:
     - patch 中 mcp/credential_ref/model_selection 被剥离
     需验证身份不匹配时 clamp 不执行，身份匹配时 clamp 正常执行。
     """
-
-    @pytest.fixture
-    def enterprise_env(self, monkeypatch):
-        """启用企业版 edition 并 mock 模型校验。"""
-        monkeypatch.setattr("agent_gateway.cron.controller.is_enterprise", lambda: True)
-        monkeypatch.setattr(
-            "agent_gateway.cron.enterprise_model.resolve_enterprise_cron_model",
-            AsyncMock(return_value="ent-model"),
-        )
 
     _ENT_ID = {"user_id": "alice", "group_id": "team-1", "bot_id": "bot-1"}
 
