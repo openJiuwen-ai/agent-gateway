@@ -13,7 +13,12 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
-from agent_gateway.channel_manager.web.container_file_http import _DOCUMENT_INLINE_CSP
+from agent_gateway.channel_manager.web.container_file_http import (
+    _DOCUMENT_INLINE_CSP,
+    _VERIFIED_ASSET_TOKEN_KIND,
+    _decode_download_token_payload,
+    serve_verified_download,
+)
 from agent_gateway.common.attachment_safety import safe_upload_filename
 from agent_gateway.common.obs_files import (
     AttachmentStore,
@@ -288,9 +293,41 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
 
     @router.api_route("/file-api/download", methods=["GET", "HEAD"])
     async def download(request: Request) -> Response:
+        # Runtime 企业平面不挂 container_file token 路由；导出等 verified
+        # 下载与 OBS 附件共用此入口，按 query 分流。
+        token = str(request.query_params.get("token") or "").strip()
+        if token:
+            token_payload = _decode_download_token_payload(token)
+            if (
+                token_payload is None
+                or token_payload.get("kind") != _VERIFIED_ASSET_TOKEN_KIND
+            ):
+                return JSONResponse(
+                    {"error": "invalid_download_token"}, status_code=400
+                )
+            identity = file_routing_identity(request)
+            # Runtime admission needs the full group/bot/user triple.
+            if not all(
+                str(identity.get(key) or "").strip()
+                for key in ("group_id", "bot_id", "user_id")
+            ):
+                return JSONResponse(
+                    {"error": "routing_identity_required"}, status_code=400
+                )
+            uid = str(identity["user_id"]).strip()
+            return await serve_verified_download(
+                request,
+                channel,
+                uid,
+                token,
+                token_payload,
+                routing_identity=identity,
+            )
         url = request.query_params.get("url", "")
         if not url or len(url) > 16384:
             return JSONResponse({"error": "invalid_download_url"}, status_code=400)
-        return await serve_presigned_download(request, url, file_routing_identity(request))
+        return await serve_presigned_download(
+            request, url, file_routing_identity(request)
+        )
 
     app.include_router(router)
