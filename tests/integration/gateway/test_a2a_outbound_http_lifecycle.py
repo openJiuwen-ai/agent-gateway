@@ -122,6 +122,8 @@ async def test_discover_register_dispatch_and_settle(loopback_agent, tmp_path, o
     record = await repository.get_dispatch(sent["dispatch_id"])
     assert record.is_terminal
     assert record.status.value == terminal
+    assert record.remote_task_id == "remote-task"
+    assert record.remote_context_id == "remote-context"
     assert [(verb, path) for verb, path, _ in calls] == [
         ("GET", "/.well-known/agent-card.json"), ("SendMessage", "/rpc"), (method, "/rpc"),
     ]
