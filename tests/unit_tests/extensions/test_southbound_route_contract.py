@@ -80,6 +80,15 @@ _GATEWAY_ONLY: dict[str, str] = {
         "A4P 重新准备授权：AgentServer 已提供 POST /a4p/authorization/actions/reprepare；"
         "协议包尚未登记，Gateway 先行对齐南向 path"
     ),
+    "assets.export": (
+        "统一资产导出：AgentServer（jiuwenswarm pod_rest_map + assets handler）"
+        "已提供 POST /assets/export；协议包 RUNTIME_HTTP_ROUTES 尚未登记，"
+        "Gateway 先行对齐南向 path，避免企业版 HTTP 默认传输 404"
+    ),
+    "assets.import": (
+        "统一资产导入：AgentServer 已提供 POST /assets/import；"
+        "协议包尚未登记，Gateway 先行对齐南向 path"
+    ),
 }
 
 

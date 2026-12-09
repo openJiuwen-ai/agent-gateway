@@ -1046,6 +1046,28 @@ _MCP_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     ),
 )
 
+# 统一资产导入导出（专家/专家团/技能等）：包体经 /file-api/assets/upload-temp
+# 上传、/file-api/download 短效链接下载；此处只挂控制面 RPC。
+# HTTP 北向仅企业版挂载（mapped_routes_for_edition + _ENTERPRISE_HTTP_ONLY_ASSET_METHODS）；
+# 与 ENTERPRISE_TEAM_CONTROL_METHODS 分离，个人版继续走 WS/TUI。
+# assets.stage_local 有意不挂：桌面本机路径暂存仅走 WS，HTTP 北向不暴露。
+_ENTERPRISE_HTTP_ONLY_ASSET_METHODS = frozenset({
+    "assets.export",
+    "assets.import",
+})
+_ASSET_TRANSFER_ROUTES: tuple[WebHttpMappedRoute, ...] = (
+    WebHttpMappedRoute(
+        "POST", "/assets/export", "assets.export",
+        "assets", "导出资产包（返回短效 download_url）",
+        accept_body=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/assets/import", "assets.import",
+        "assets", "从受控暂存导入资产包",
+        accept_body=True,
+    ),
+)
+
 WORKSPACE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *_PERMISSIONS_ROUTES,
     *_SESSION_LIFECYCLE_ROUTES,
@@ -1054,6 +1076,7 @@ WORKSPACE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *_MCP_ROUTES,
     *_HARNESS_ROUTES,
     *WORKSPACE_FILE_ROUTES,
+    *_ASSET_TRANSFER_ROUTES,
 )
 
 _TEAM_ROUTES: tuple[WebHttpMappedRoute, ...] = (
@@ -1157,10 +1180,11 @@ MAPPED_ROUTES: tuple[WebHttpMappedRoute, ...] = (
 def mapped_routes_for_edition(*, enterprise: bool) -> tuple[WebHttpMappedRoute, ...]:
     routes = MAPPED_ROUTES
     if not enterprise:
+        hidden = ENTERPRISE_TEAM_CONTROL_METHODS | _ENTERPRISE_HTTP_ONLY_ASSET_METHODS
         return tuple(
             route
             for route in routes
-            if route.rpc_method not in ENTERPRISE_TEAM_CONTROL_METHODS
+            if route.rpc_method not in hidden
         )
     from agent_gateway.enterprise.capabilities.experts.http_routes import northbound_routes
 
