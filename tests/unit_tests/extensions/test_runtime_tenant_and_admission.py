@@ -15,6 +15,7 @@ import hashlib
 import pytest
 from e2a.models import E2AEnvelope
 
+from agent_gateway.enterprise.user_plane_auth.identity_center import NO_ORGANIZATION
 from agent_gateway.extensions.runtime_management_extension import agent_authorization
 from agent_gateway.extensions.runtime_management_extension.invoke_ids import (
     _md5_invoke_id,
@@ -290,6 +291,34 @@ def test_organization_outside_the_authenticated_list_is_denied(enterprise_env):
     with pytest.raises(agent_authorization.FatalRouteError) as caught:
         asyncio.run(
             agent_authorization.authorize_agent(_envelope_with_groups("chat.send", {"org-a": "A"}))
+        )
+    assert caught.value.code == "FORBIDDEN"
+
+
+def _envelope_without_organizations(method):
+    """无组织用户的请求：组织列表只有占位组织，路由里的组织也是它。"""
+    envelope = _envelope_with_groups(method, {NO_ORGANIZATION: "无组织"})
+    envelope.channel_context["routing"]["group_id"] = NO_ORGANIZATION
+    return envelope
+
+
+def test_the_placeholder_organization_of_a_user_without_organizations_is_allowed(enterprise_env):
+    """与 user-backend 相同：无组织用户的 Agent 归在占位组织 ``__none__`` 下。"""
+    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+    assert asyncio.run(
+        agent_authorization.authorize_agent(_envelope_without_organizations("chat.send"))
+    ) == ("__none__", "b", "u")
+
+
+def test_a_user_without_organizations_cannot_use_another_organization(enterprise_env):
+    _set_row(expires_at=datetime.now(timezone.utc) + timedelta(days=1))
+    enterprise_env.setattr(
+        agent_authorization, "_enterprise_checkers",
+        lambda: pytest.fail("membership is checked before the Agent resource"),
+    )
+    with pytest.raises(agent_authorization.FatalRouteError) as caught:
+        asyncio.run(
+            agent_authorization.authorize_agent(_envelope_with_groups("chat.send", {NO_ORGANIZATION: "无组织"}))
         )
     assert caught.value.code == "FORBIDDEN"
 

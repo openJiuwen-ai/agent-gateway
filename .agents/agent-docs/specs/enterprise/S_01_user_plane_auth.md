@@ -40,7 +40,7 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 ## 2. 不变量
 
 1. 启用后，每个经过判定的请求都以身份中心返回的用户为身份；客户端声明的 `user_id` 永远不会被直接采用。
-2. 同一个身份字段的声明值不唯一时拒绝；声明的用户与认证出的用户不一致时拒绝；声明的组织不在用户的组织列表里时拒绝。
+2. 同一个身份字段的声明值不唯一时拒绝；声明的用户与认证出的用户不一致时拒绝；声明的组织不在用户的组织列表里时拒绝。组织列表是认证得出的用户所属的组织；用户不属于任何组织时，列表里只有占位组织 `__none__`，与 user-backend 相同。
 3. 实例准入每次判定都读取 Manager 库，不做缓存。撤销授权对下一次判定生效。
 4. 身份中心或 Manager 库没有给出可用结果时，既不放行也不按拒绝处理：HTTP 返回 503，WS 握手拒绝，已建立的连接关闭。
 5. 启用用户面认证而配置不完整，或连接超时大于 `GATEWAY_IDENTITY_CENTER_TIMEOUT` 时，进程不启动。
@@ -72,7 +72,7 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 3. 收集三个身份字段的声明值（请求头、query，以及入口读取到的 JSON 正文）。同一个字段出现不同的值：403 `AMBIGUOUS_USER_ID`。
 4. 核对声明值。声明的用户不是认证出的用户：403 `USER_MISMATCH`。声明的组织不在用户的组织列表里：403 `GROUP_NOT_MEMBER`。
 5. 判断入口是否必须带 `bot_id`。HTTP 路径等于 `api/v1/sessions`，或以 `api/v1/chat/`、`api/v1/sessions/` 开头；WS 握手的路径不是 `/ws/git`。必须带而没有带：403 `AGENT_SCOPE_REQUIRED`。
-6. 实例准入：读取授权给该用户或其组织所在实例的行，只看启用且未过期的；`login_policy=deny` 的行进入拒绝集合，其余进入允许集合；允许集合非空且拒绝集合为空才通过。不通过：403 `INSTANCE_NOT_ADMITTED`。读取失败或超时：503。
+6. 实例准入：读取授权给该用户或其所属组织所在实例的行（占位组织 `__none__` 不算组织，不参与查询），只看启用且未过期的；`login_policy=deny` 的行进入拒绝集合，其余进入允许集合；允许集合非空且拒绝集合为空才通过。不通过：403 `INSTANCE_NOT_ADMITTED`。读取失败或超时：503。
 
 ### 3.3 HTTP 结果
 
@@ -101,12 +101,12 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 
 - 用户取身份中心返回的 `user_id`；作用域里的 `group_id`、`bot_id` 取客户端声明并已核对的值。
 - 作用域不含 `gateway_id`：请求头 `X-Gateway-Id` 里的值没有可供核对的依据，下游（AgentServer 的透传、Gateway 的事件分组）也不按它做路由或鉴权。
-- 认证得出的组织列表写入请求元数据的 `user_groups` 键，供 Agent 准入使用（见 3.7）。
+- 认证得出的组织列表（见第 2 章不变量第 2 条）写入请求元数据的 `user_groups` 键，供 Agent 准入使用（见 3.7）。
 - 需要在一次请求里再次使用身份的入口（例如 `/api/v1/cron/runs/live` 的订阅范围）取 `request.state.user_plane_identity`，不重新读取请求头。
 
 ### 3.7 Agent 准入的组织归属
 
-用户面的入口把认证得出的组织列表放在请求元数据的 `user_groups` 键里，随消息进入信封的 `channel_context`。这个值由 Gateway 按认证结果写入，客户端在消息里给出的同名键不生效。Agent 准入读到这个列表时，路由里的 `group_id` 必须是其中之一，否则拒绝（`FORBIDDEN`），对准入范围内的所有方法一致。没有这个列表的请求不做这项核对。
+用户面的入口把认证得出的组织列表放在请求元数据的 `user_groups` 键里，随消息进入信封的 `channel_context`。这个值由 Gateway 按认证结果写入，客户端在消息里给出的同名键不生效。Agent 准入读到这个列表时，路由里的 `group_id` 必须是其中之一，否则拒绝（`FORBIDDEN`），对准入范围内的所有方法一致；无组织用户的列表只有占位组织 `__none__`。没有这个列表的请求不做这项核对。
 
 ## 4. 配置
 

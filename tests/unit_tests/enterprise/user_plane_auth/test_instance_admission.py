@@ -20,6 +20,7 @@ from agent_gateway.enterprise.user_plane_auth.instance_admission import (
     enabled_flag,
     grant_is_active,
 )
+from agent_gateway.enterprise.user_plane_auth.identity_center import NO_ORGANIZATION
 from agent_gateway.enterprise.user_plane_auth.platform_session_authenticator import GROUPS_KEY
 from agent_gateway.extensions.auth.authorization import AuthorizationRequest, Outcome
 from agent_gateway.extensions.auth.identity import IdentityContract, IdentitySource
@@ -173,6 +174,17 @@ class TestAuthorizer:
         decision = await InstanceAdmissionAuthorizer(source).evaluate(_request())
         assert decision.outcome is Outcome.ALLOW
         assert source.calls == [("u-alice", ["org-a"])]
+
+    @pytest.mark.asyncio
+    async def test_the_placeholder_organization_is_not_used_for_grants(self):
+        """无组织用户的组织列表只有占位组织；实例授权不按它查询。"""
+        source = _Source([_row()])
+        decision = await InstanceAdmissionAuthorizer(source).evaluate(
+            _request(groups={NO_ORGANIZATION: "无组织"})
+        )
+
+        assert decision.outcome is Outcome.ALLOW
+        assert source.calls == [("u-alice", [])]
 
     @pytest.mark.asyncio
     async def test_not_admitted_keeps_the_user_backend_message(self):
