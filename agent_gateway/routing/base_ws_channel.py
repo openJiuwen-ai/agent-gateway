@@ -407,7 +407,7 @@ class BaseWsChannel(BaseWebChannel):
 
         ``data`` 可为 dict（由 writer 统一序列化一次，省去入队前预 dumps
         与 ``_coalesce`` 解析回 dict 的往返）、str/bytes（原样发送）或 None
-        哨兵。ws 已关闭或队列缺失时静默丢弃（与旧 _safe_send 语义一致）。
+        哨兵。ws 已关闭或队列缺失时静默丢弃。
         """
         data, op = self._trace_outbound_frame(ws, data)
         ws_id = getattr(ws, "_jiuwen_ws_id", "")
@@ -598,16 +598,3 @@ class BaseWsChannel(BaseWebChannel):
         （避免入队前预 dumps 与 ``_coalesce`` 解析回 dict 的往返）；
         返回 str/bytes 时原样发送。
         """
-
-    # ── 内部工具 ──
-
-    @staticmethod
-    async def _safe_send(ws: Any, data: str | bytes) -> None:
-        """[已废弃] 旧同步 send 路径，保留供未迁移子类兜底。
-
-        新出站走 _enqueue_send + per-ws writer，不再阻塞 dispatch loop。
-        """
-        try:
-            await asyncio.wait_for(ws.send(data), timeout=5.0)
-        except Exception as e:
-            logger.debug("safe_send ignored ws.send error: %s", e)
