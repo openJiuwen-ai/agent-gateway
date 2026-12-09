@@ -83,9 +83,7 @@ _WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "*"})
 _HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
 # IAM cookies that must NOT reach the agent container.
-_IAM_COOKIE_NAMES = frozenset(
-    {WEB_PROXY_COOKIE_NAME, WEB_PROXY_USER_COOKIE, "refresh_token"}
-)
+_IAM_COOKIE_NAMES = frozenset({WEB_PROXY_USER_COOKIE, "refresh_token"})
 
 # Browser query keys never forwarded upstream: the resolver-owned route
 # selectors (``instance``/``tenant_id``/``port``) plus IAM/session params the
