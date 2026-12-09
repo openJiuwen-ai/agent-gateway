@@ -135,6 +135,14 @@ class _TestableScheduler(CronSchedulerService):
         """Expose _run_tasks for test assertions (G.CLS.11: access via subclass property)."""
         return self._run_tasks
 
+    @property
+    def finished_run_retention_seconds(self):
+        return self._FINISHED_RUN_RETENTION_SECONDS
+
+    def prune_finished_runs(self):
+        """Expose _prune_finished_runs for test assertions."""
+        return self._prune_finished_runs()
+
     def schedule_event(self, at_dt, kind, job_id, run_id):
         """Expose _schedule_event for test use (G.CLS.11: access via subclass wrapper)."""
         return self._schedule_event(at_dt, kind, job_id, run_id)
@@ -3755,6 +3763,129 @@ async def test_enterprise_manual_run_now_skips_claim(tmp_path, monkeypatch):
     assert await svc.claim_wake(job, run_id) is True
     assert called == []
     assert svc.push_allowed(run_id) is True
+
+
+async def _handle_queued_events(svc, run_id):
+    """像主循环一样，把这一趟已经排进事件堆的事件依次处理掉。"""
+    while svc.events and svc.events[0][2].run_id == run_id:
+        await svc.handle_event(heapq.heappop(svc.events)[2])
+
+
+@pytest.mark.asyncio
+async def test_run_records_do_not_accumulate_across_scheduled_runs(tmp_path):
+    """任务不断到点时，运行记录和任务句柄只留下保留期内的，不随运行次数增长。"""
+    clock = [1_800_000_000.0]
+    store = CronJobStore(path=tmp_path / "cron_jobs.json")
+    job = await _create_one_job(store)
+    svc = _make_scheduler(store, now_fn=lambda: clock[0])
+    svc.jobs[job.id] = job
+
+    for _ in range(30):
+        run_id = f"{job.id}:{int(clock[0])}"
+        seq = int(clock[0])
+        await svc.handle_event(
+            _Event(at_ts=clock[0], seq=seq, kind="wake", job_id=job.id, run_id=run_id)
+        )
+        await svc.run_tasks[run_id]
+        await svc.handle_event(
+            _Event(at_ts=clock[0], seq=seq + 1, kind="push", job_id=job.id, run_id=run_id)
+        )
+        await _handle_queued_events(svc, run_id)
+        clock[0] += 3600
+
+    last_run_id = f"{job.id}:{int(clock[0]) - 3600}"
+    assert list(svc.runs) == [last_run_id]
+    assert list(svc.run_tasks) == [last_run_id]
+    assert svc.runs[last_run_id].pushed_final is True
+
+
+@pytest.mark.asyncio
+async def test_stale_run_with_queued_push_update_is_delivered_before_pruning(tmp_path):
+    """过了保留期但结果还没送达（push_update 仍在事件堆里）的记录，留到送达为止。"""
+    clock = [1_800_000_000.0]
+    store = CronJobStore(path=tmp_path / "cron_jobs.json")
+    job = await _create_one_job(store)
+    handler = FakeMessageHandler()
+    svc = _make_scheduler(store, handler=handler, now_fn=lambda: clock[0])
+    svc.jobs[job.id] = job
+    run_id = f"{job.id}:{int(clock[0] - 2 * svc.finished_run_retention_seconds)}"
+    svc.runs[run_id] = CronRunState(
+        run_id=run_id,
+        job_id=job.id,
+        wake_at_iso="",
+        push_at_iso="",
+        job_name=job.name,
+        targets=job.targets,
+        status="succeeded",
+        result_text="result: 9am now",
+    )
+    svc.schedule_event(
+        datetime.fromtimestamp(clock[0], tz=ZoneInfo("UTC")),
+        "push_update",
+        job.id,
+        run_id,
+    )
+
+    assert svc.prune_finished_runs() == 0
+
+    await _handle_queued_events(svc, run_id)
+
+    assert [_cron_published_content(msg) for msg in handler.published] == ["result: 9am now"]
+    assert svc.prune_finished_runs() == 1
+    assert run_id not in svc.runs
+
+
+@pytest.mark.asyncio
+async def test_finished_run_still_blocks_a_repeated_wake_inside_retention(tmp_path):
+    """保留期内的记录还在：同一趟的 wake 再到一次仍被它挡住，不会重复执行。"""
+    clock = [1_800_000_000.0]
+    store = CronJobStore(path=tmp_path / "cron_jobs.json")
+    job = await _create_one_job(store)
+    agent = FakeAgentClient()
+    svc = _make_scheduler(store, agent_client=agent, now_fn=lambda: clock[0])
+    run_id = f"{job.id}:{int(clock[0])}"
+
+    await svc.on_wake(job, run_id)
+    await svc.run_tasks[run_id]
+    executed = len(agent.stream_requests)
+    clock[0] += 60
+    await svc.on_wake(job, run_id)
+
+    assert len(agent.stream_requests) == executed
+    await _handle_queued_events(svc, run_id)
+    clock[0] += svc.finished_run_retention_seconds + 1
+    assert svc.prune_finished_runs() == 1
+
+
+@pytest.mark.asyncio
+async def test_early_woken_run_keeps_its_record_until_the_push_time(tmp_path):
+    """提前唤醒的任务到点前就跑完了：记录留到到点，推的仍是真实结果，也不会重复执行。"""
+    clock = [1_800_000_000.0]
+    store = CronJobStore(path=tmp_path / "cron_jobs.json")
+    job = await _create_one_job(store)
+    job.wake_offset_seconds = 2 * 3600
+    agent = FakeAgentClient()
+    handler = FakeMessageHandler()
+    svc = _make_scheduler(store, handler=handler, agent_client=agent, now_fn=lambda: clock[0])
+    svc.jobs[job.id] = job
+    run_id = f"{job.id}:{int(clock[0]) + job.wake_offset_seconds}"
+
+    await svc.on_wake(job, run_id)
+    await svc.run_tasks[run_id]
+    executed = len(agent.stream_requests)
+    result_text = svc.runs[run_id].result_text
+
+    # 结束已久，但离到点还早：同一趟的 wake 再到一次仍被挡住
+    clock[0] += svc.finished_run_retention_seconds + 1
+    await svc.on_wake(job, run_id)
+    assert len(agent.stream_requests) == executed
+
+    clock[0] = float(run_id.rpartition(":")[2])
+    await svc.handle_event(
+        _Event(at_ts=clock[0], seq=1, kind="push", job_id=job.id, run_id=run_id)
+    )
+    assert [_cron_published_content(msg) for msg in handler.published] == [result_text]
+    assert svc.runs[run_id].pushed_final is True
 
 
 @pytest.mark.asyncio
