@@ -410,6 +410,66 @@ async def test_pending_delete_completes_after_last_client_disconnects(
     assert handler._acp_alias_by_internal == {}
 
 
+@pytest.mark.asyncio
+async def test_pending_delete_timeout_releases_alias_and_stops_watcher(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = _AliasOnlyHandler()
+    await handler._resolve_acp_internal_session_id("ide-pending")
+
+    ws = object()
+    channel = _FakeChannel()
+    channel.clients.append(ws)
+    polls = 0
+    original_sleep = asyncio.sleep
+
+    async def fake_call(**kwargs) -> tuple[bool, dict]:
+        nonlocal polls
+        if kwargs["req_method"].value == "project.lifecycle":
+            polls += 1
+            channel.clients.clear()
+            return True, {"events": []}
+        return True, {
+            "results": [
+                {
+                    "session_id": "internal-1",
+                    "project_id": "p1",
+                    "ok": True,
+                    "accepted": True,
+                    "finalizing": True,
+                }
+            ]
+        }
+
+    async def poll_immediately(_delay):
+        await original_sleep(0)
+
+    monkeypatch.setattr(lifecycle_handlers, "_PENDING_DELETE_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(lifecycle_handlers, "fetch_agent_unary", fake_call)
+    monkeypatch.setattr(lifecycle_handlers.asyncio, "sleep", poll_immediately)
+
+    register_lifecycle_handlers(
+        channel,
+        resolve_client=lambda: None,
+        resolve_cron=lambda: None,
+        on_session_deleted=release_session_alias_hook(lambda: handler),
+    )
+
+    await channel.methods["session.delete"](
+        ws,
+        "delete-pending",
+        {"session_id": "internal-1"},
+        "current",
+    )
+
+    watcher = next(task for task in asyncio.all_tasks() if task.get_name() == "web-lifecycle-events")
+    await asyncio.wait_for(watcher, 1)
+
+    assert polls == 1
+    assert handler._acp_session_aliases == {}
+    assert handler._acp_alias_by_internal == {}
+
+
 def test_forget_session_aliases_preserves_rebound_forward_entry() -> None:
     handler = _AliasOnlyHandler()
     handler._acp_session_aliases["ide-rebound"] = "internal-new"

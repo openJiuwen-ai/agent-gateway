@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import NamedTuple
 
 from e2a.message import ReqMethod
@@ -14,6 +15,7 @@ from agent_gateway.common.request_identity import apply_routing_metadata
 
 
 _SESSION_TARGET_METHODS = frozenset({"session.archive", "session.unarchive", "session.delete"})
+_PENDING_DELETE_TIMEOUT_SECONDS = 300.0
 
 
 def release_session_alias_hook(resolve_message_handler):
@@ -222,6 +224,36 @@ def register_lifecycle_handlers(
             if scope_key(channel.connection_user_id(ws), ws) == scope
         ]
 
+    async def expire_pending_deletes(scope):
+        pending = pending_deletes.get(scope)
+        if not pending:
+            return
+        now = time.monotonic()
+        expired = [
+            (session_id, project_id)
+            for session_id, (project_id, expires_at) in pending.items()
+            if expires_at <= now
+        ]
+        if not expired:
+            return
+        for session_id, _ in expired:
+            pending.pop(session_id, None)
+        if not pending:
+            pending_deletes.pop(scope, None)
+        mark_sessions_idle([session_id for session_id, _ in expired])
+        if on_session_deleted is not None:
+            for session_id, project_id in expired:
+                try:
+                    await on_session_deleted(project_id, session_id)
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "session deletion follow-up failed", exc_info=True
+                    )
+        logging.getLogger(__name__).warning(
+            "session deletion completion timed out; released %d alias set(s)",
+            len(expired),
+        )
+
     async def watch(user_id, scope, watch_ws):
         revisions = {}
         # Per-recipient replay state: (id(ws), event, resource) -> (ws, revision).
@@ -230,8 +262,9 @@ def register_lifecycle_handlers(
         polled = []  # Windows whose project membership the previous poll resolved.
         first = True
         while True:
+            await expire_pending_deletes(scope)
             clients = scoped_clients(user_id, scope)
-            pending = pending_deletes.get(scope, set())
+            pending = pending_deletes.get(scope, {})
             if not clients and not pending:
                 return
             poll_ws = clients[0] if clients else watcher_contexts.get(scope) or watch_ws
@@ -306,9 +339,11 @@ def register_lifecycle_handlers(
                                             "session deletion follow-up failed", exc_info=True
                                         )
                                 if kind == "delete":
-                                    pending_deletes.get(scope, set()).discard(resource_id)
-                                    if not pending_deletes.get(scope):
-                                        pending_deletes.pop(scope, None)
+                                    pending = pending_deletes.get(scope)
+                                    if pending is not None:
+                                        pending.pop(resource_id, None)
+                                        if not pending:
+                                            pending_deletes.pop(scope, None)
                         if first and not recipient_scoped:
                             continue
                         if scoped_project:
@@ -492,7 +527,10 @@ def register_lifecycle_handlers(
                     ):
                         continue
                     if _lifecycle_item_pending(item):
-                        pending_deletes.setdefault(scope, set()).add(str(item["session_id"]))
+                        pending_deletes.setdefault(scope, {})[str(item["session_id"])] = (
+                            str(item.get("project_id") or ""),
+                            time.monotonic() + _PENDING_DELETE_TIMEOUT_SECONDS,
+                        )
                     else:
                         try:
                             await on_session_deleted(str(item.get("project_id") or ""), item["session_id"])
