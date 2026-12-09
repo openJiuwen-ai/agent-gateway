@@ -9,15 +9,19 @@ from pathlib import Path
 from agent_gateway.common.paths import get_profile_data_dir
 
 
+_SAFE_PATH_SEGMENT_RE: re.Pattern[str] = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_SHA256_FILE_REF_RE: re.Pattern[str] = re.compile(r"sha256:[a-f0-9]{64}")
+
+
 def resolve_output_file(key: object, file_ref: object, size: object) -> Path | None:
     """Accept only the recorded bytes below a real employee/session output directory."""
     parts = key.split("/") if isinstance(key, str) else []
     if (
         len(parts) != 6 or parts[2] != "sessions" or parts[4] != "output"
-        or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", parts[i]) for i in (0, 1, 3))
+        or any(_SAFE_PATH_SEGMENT_RE.fullmatch(parts[i]) is None for i in (0, 1, 3))
         or parts[5] in ("", ".", "..") or any(c in parts[5] for c in ("\\", ":", "\0"))
         or type(size) is not int or size < 0
-        or not isinstance(file_ref, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", file_ref)
+        or not isinstance(file_ref, str) or _SHA256_FILE_REF_RE.fullmatch(file_ref) is None
     ):
         return None
     path = get_profile_data_dir()
