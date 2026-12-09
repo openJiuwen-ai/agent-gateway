@@ -901,8 +901,11 @@ class CronSchedulerService:
                 resumed = state
                 try:
                     task = asyncio.create_task(self._record_resumed_run_finished(resumed))
-                    self._notify_resumed_tasks.add(task)
-                    task.add_done_callback(self._notify_resumed_tasks.discard)
+                    # getattr 兜底：单测里裸构造的服务实例可能没跑过 __init__。
+                    resumed_tasks = getattr(self, "_notify_resumed_tasks", None)
+                    if resumed_tasks is not None:
+                        resumed_tasks.add(task)
+                        task.add_done_callback(resumed_tasks.discard)
                 except RuntimeError:  # noqa: BLE001
                     pass
                 job_id = str(getattr(state, "job_id", "") or "").strip()
