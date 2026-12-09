@@ -18,6 +18,10 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from agent_gateway.channel_manager.web.git_diff_status import (
+    extract_files_from_status,
+)
+
 logger = logging.getLogger(__name__)
 
 # 轮询间隔(秒):summary 层的默认刷新周期
@@ -602,7 +606,7 @@ class GitDiffWatcherRegistry:
         watch = self._watches.get(watch_id)
         if watch is None:
             return
-        files_dict = self._extract_files(status_dict, source)
+        files_dict = extract_files_from_status(status_dict, source)
         watch.last_files_fingerprint = _files_fingerprint(files_dict)
 
     def seed_detail_fingerprint(
@@ -613,7 +617,7 @@ class GitDiffWatcherRegistry:
         watch = self._watches.get(watch_id)
         if watch is None:
             return
-        files_dict = self._extract_files(status_dict, source)
+        files_dict = extract_files_from_status(status_dict, source)
         watch.last_detail_fingerprint = _detail_fingerprint(files_dict, set(detail_files))
 
     # ── 原子提交接口:封装 "seed fingerprint + mark_dirty" 两步操作 ──
@@ -1053,7 +1057,9 @@ class GitDiffWatcherRegistry:
                     )
 
                 if watch.files_source:
-                    files_dict = self._extract_files(status_dict, watch.files_source)
+                    files_dict = extract_files_from_status(
+                        status_dict, watch.files_source
+                    )
                     files_fp = _files_fingerprint(files_dict)
                     if files_fp != watch.last_files_fingerprint:
                         watch.last_files_fingerprint = files_fp
@@ -1062,28 +1068,15 @@ class GitDiffWatcherRegistry:
                         )
 
                 if watch.detail_source and watch.detail_files:
-                    files_dict = self._extract_files(status_dict, watch.detail_source)
+                    files_dict = extract_files_from_status(
+                        status_dict, watch.detail_source
+                    )
                     detail_fp = _detail_fingerprint(files_dict, watch.detail_files)
                     if detail_fp != watch.last_detail_fingerprint:
                         watch.last_detail_fingerprint = detail_fp
                         await self._push_detail_changed(
                             watch, status_dict, files_dict, detail_fp, revision,
                         )
-
-    @staticmethod
-    def _extract_files(
-        status_dict: dict[str, Any],
-        source: str,
-    ) -> dict[str, Any] | None:
-        """从 status_dict 中提取指定 source 的 files 映射。
-
-        委托给 ``git_diff_status.extract_files_from_status`` 统一实现,
-        与 handler 共用同一 schema 访问逻辑。
-        """
-        from agent_gateway.channel_manager.web.git_diff_status import (
-            extract_files_from_status,
-        )
-        return extract_files_from_status(status_dict, source)
 
     async def _push_diff_changed(
         self,

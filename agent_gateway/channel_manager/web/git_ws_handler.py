@@ -25,6 +25,11 @@ import logging
 import time
 from typing import Any
 
+from agent_gateway.channel_manager.web.git_diff_status import (
+    extract_files_from_status,
+    file_map_to_dict_no_hunks,
+)
+
 logger = logging.getLogger(__name__)
 
 #: /ws/git 支持的 source 取值
@@ -354,8 +359,8 @@ class GitDiffWebSocketHandler:
             )
             if not ok:
                 self._raise_diff_status_error(status_dict)
-            files_dict = self._extract_files(status_dict, source) or {}
-            files_no_hunks = self._strip_hunks(files_dict)
+            files_dict = extract_files_from_status(status_dict, source) or {}
+            files_no_hunks = file_map_to_dict_no_hunks(files_dict)
             payload = {
                 "watch_id": watch_id,
                 "files_scope": {"source": source},
@@ -439,7 +444,7 @@ class GitDiffWebSocketHandler:
             )
             if not ok:
                 self._raise_diff_status_error(status_dict)
-            files_dict = self._extract_files(status_dict, source) or {}
+            files_dict = extract_files_from_status(status_dict, source) or {}
             detail_files_map: dict[str, Any] = {}
             for path in detail_files:
                 entry = files_dict.get(path)
@@ -566,30 +571,3 @@ class GitDiffWebSocketHandler:
             req_method=ReqMethod.PROJECT_GIT_REDO_TURN_CHANGES,
             busy_error="session is busy; stop the current run before redoing changes",
         )
-
-    @staticmethod
-    def _extract_files(
-        status_dict: dict[str, Any], source: str,
-    ) -> dict[str, Any] | None:
-        """从 status_dict 中提取指定 source 的 files 映射。
-
-        委托给 ``git_diff_status.extract_files_from_status`` 统一实现,
-        与 watcher 共用同一 schema 访问逻辑。
-        """
-        from agent_gateway.channel_manager.web.git_diff_status import (
-            extract_files_from_status,
-        )
-        return extract_files_from_status(status_dict, source)
-
-    @staticmethod
-    def _strip_hunks(files_dict: dict[str, Any]) -> dict[str, Any]:
-        """去除文件条目中的 hunk(文件列表事件不推送 hunk)。
-
-        委托给 ``git_diff_status.file_map_to_dict_no_hunks`` 统一实现,
-        确保与 watcher 推送事件及 ``DiffFileEntry.to_dict(include_hunks=False)``
-        输出一致(设计文档 §3.6)。
-        """
-        from agent_gateway.channel_manager.web.git_diff_status import (
-            file_map_to_dict_no_hunks,
-        )
-        return file_map_to_dict_no_hunks(files_dict)
