@@ -16,7 +16,6 @@ from e2a.message import Message
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess
 
-from agent_gateway.auth import passthrough
 from agent_gateway.auth.credential_access import LOGIN_REFRESH_WAIT_S
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
@@ -48,7 +47,9 @@ def _auth_session_id(msg) -> str | None:
 def _normalize_model_auth(params: dict[str, Any], msg) -> None:
     """给登录模型挂上本次调用方的凭据。失败不阻断转发。"""
     try:
-        passthrough.normalize_model_auth(params, _auth_session_id(msg))
+        from agent_gateway.auth.passthrough import normalize_model_auth
+
+        normalize_model_auth(params, _auth_session_id(msg))
     except Exception:  # noqa: BLE001 — 凭据注入失败不该让整条消息发不出去
         logger.debug("[App] 模型凭据注入失败", exc_info=True)
 
@@ -92,7 +93,9 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
     if apply_model_auth and not is_asset_publish:
         _normalize_model_auth(params, msg)
     else:
-        passthrough.normalize_model_auth(params)
+        from agent_gateway.auth.passthrough import normalize_model_auth
+
+        normalize_model_auth(params)
     if params is original_params:
         params = dict(params)
 
