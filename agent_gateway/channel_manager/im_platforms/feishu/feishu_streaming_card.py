@@ -214,7 +214,8 @@ class FeishuStreamingSession:
 
     async def finalize(self, final_text: str = "") -> str:
         """Join one card's final write and close, even when delivery and stop overlap."""
-        snapshot = _merge_streamed_and_final(self._text, final_text) if final_text else self._text
+        # 空终帧也要过一遍合并：会话内部文本可能还挂着工具状态行（评审 #208224615）。
+        snapshot = _merge_streamed_and_final(self._text, final_text)
         if self._finalize_task is None:
             self._text = snapshot
             self._finalize_task = asyncio.create_task(self._finish(), name="feishu-card-finalize")
@@ -283,10 +284,13 @@ class FeishuStreamingSession:
 
 
 def _merge_streamed_and_final(streamed: str, final: str) -> str:
-    if not final.strip():
-        return streamed
-    if not streamed.strip() or final.startswith(streamed):
-        return final
-    if streamed.startswith(final):
-        return streamed
-    return final if len(final) >= len(streamed) else streamed
+    """合并会话内部文本与终帧；规则只有一份，在 ``merge_stream_and_final``。
+
+    会话侧与渠道侧曾经各写一份同样的合并规则（剥状态行、整段状态行按空正文、
+    互为前缀取更长、长度兜底），改边界得两处同步，评审 12-11 21:13 要求收敛。
+    """
+    from agent_gateway.channel_manager.im_platforms.feishu.feishu_tool_progress import (
+        merge_stream_and_final,
+    )
+
+    return merge_stream_and_final(streamed, final)
