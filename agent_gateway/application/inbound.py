@@ -84,13 +84,13 @@ async def _refresh_expired_login_credential(msg) -> None:
 def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
 
     req_method = getattr(msg, "req_method", None) or ReqMethod.CHAT_SEND
-    is_asset_publish = is_asset_publish_method(req_method)
+    apply_model_auth = apply_model_auth and not is_asset_publish_method(req_method)
     original_params = msg.params
     params = original_params
-    # 显式凭据查询前清理原始参数，转发副本沿用清理结果。
-    if apply_model_auth or is_asset_publish or not isinstance(params, dict):
+    # 仅清理凭据的路径先处理原始参数，再构造转发副本。
+    if apply_model_auth or not isinstance(params, dict):
         params = dict(params or {})
-    if apply_model_auth and not is_asset_publish:
+    if apply_model_auth:
         _normalize_model_auth(params, msg)
     else:
         from agent_gateway.auth.passthrough import normalize_model_auth
@@ -255,9 +255,10 @@ class MessagePreprocessor:
 
     async def _prepare(self, msg: Any) -> Any:
         is_asset_publish = is_asset_publish_method(getattr(msg, "req_method", None))
-        if not is_asset_publish and self.credential_access is None:
-            with trace_stage("preprocess.credentials"):
-                await self.refresh_credentials(msg)
+        if self.credential_access is None:
+            if not is_asset_publish:
+                with trace_stage("preprocess.credentials"):
+                    await self.refresh_credentials(msg)
             return self.normalize(msg)
 
         normalized = _normalize_gateway_message(msg, apply_model_auth=False)

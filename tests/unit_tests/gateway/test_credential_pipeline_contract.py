@@ -55,7 +55,8 @@ async def test_asset_publish_skips_model_credentials(use_credential_access):
 
     access = SimpleNamespace(request_model_auth=AsyncMock())
     refresh = AsyncMock()
-    processor = inbound.MessagePreprocessor(refresh, inbound._normalize_gateway_message, lambda msg: None)
+    normalize = Mock(wraps=inbound._normalize_gateway_message)
+    processor = inbound.MessagePreprocessor(refresh, normalize, lambda msg: None)
     if use_credential_access:
         processor = processor.with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
@@ -68,7 +69,14 @@ async def test_asset_publish_skips_model_credentials(use_credential_access):
     sent = manager.deliver_to_message_handler.await_args.args[0]
     assert sent.params["auth"] == publish_auth
     assert "_model_auth" not in sent.params
-    assert "_model_auth" in message.params
+    assert "_model_auth" not in message.params
+    assert message.params["auth"] == publish_auth
+    assert "query" not in message.params
+    assert sent.params["query"] == "hello"
+    if use_credential_access:
+        normalize.assert_not_called()
+    else:
+        normalize.assert_called_once_with(message)
     refresh.assert_not_awaited()
     access.request_model_auth.assert_not_awaited()
 
