@@ -4,12 +4,13 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from typing import Any
 
 from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
 
 
-class IMPlatformAdapterBase:
+class IMPlatformAdapterBase(ABC):
     """Own API client binding and the cached principal display name."""
 
     def __init__(self, *, api_client: Any = None) -> None:
@@ -21,12 +22,13 @@ class IMPlatformAdapterBase:
         self._api_client = api_client
         self._target_user_name_cache = None
 
+    @abstractmethod
     def get_principal_user_id(self) -> str:
-        raise NotImplementedError
+        """Return the configured principal user identifier."""
 
+    @abstractmethod
     def resolve_user_display_name(self, user_id: str) -> str:
-        del user_id
-        raise NotImplementedError
+        """Resolve a display name for the supplied user identifier."""
 
     def get_principal_display_name(self) -> str:
         if self._target_user_name_cache is not None:

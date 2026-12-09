@@ -9,6 +9,9 @@ import pytest
 from agent_gateway.channel_manager.im_platforms.feishu.feishu_im_adapter import (
     FeishuIMPlatformAdapter,
 )
+from agent_gateway.channel_manager.im_platforms.platform_adapter.base import (
+    IMPlatformAdapterBase,
+)
 from agent_gateway.channel_manager.im_platforms.platform_adapter.message import (
     MessageStore,
 )
@@ -21,6 +24,11 @@ ADAPTER_CASES = (
     (WecomIMPlatformAdapter, "_my_user_id"),
 )
 ADAPTER_TYPES = tuple(adapter_type for adapter_type, _ in ADAPTER_CASES)
+
+
+def test_adapter_base_requires_platform_contract() -> None:
+    with pytest.raises(TypeError, match="abstract"):
+        IMPlatformAdapterBase()
 
 
 @pytest.mark.parametrize("adapter_type", ADAPTER_TYPES)
