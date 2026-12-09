@@ -8,24 +8,13 @@ from agent_gateway.common.paths import get_agent_memory_dir, logger
 
 
 class MessageStore:
-    def __init__(self, api_client: Any = None, platform_adapter: Any = None):
+    def __init__(self, platform_adapter: Any = None):
         self._memory_dir = (
             get_agent_memory_dir() / "group_chat"
         )  # 群聊记忆目录
         self._memory_file = self._memory_dir / "feishu_memory.json"  # 飞书记忆文件路径（兼容旧逻辑）
         self._memory_lock = threading.Lock()  # 记忆文件读写锁
-        self._api_client = api_client  # 飞书API客户端
         self._platform_adapter = platform_adapter  # 平台适配器，用于获取用户信息等
-
-    def set_api_client(self, api_client: Any) -> None:
-        """
-        设置飞书API客户端。
-
-        Args:
-            api_client: 飞书API客户端实例
-        """
-        self._api_client = api_client
-        logger.info("飞书API客户端已设置")
     
     def set_platform_adapter(self, platform_adapter: Any) -> None:
         """
