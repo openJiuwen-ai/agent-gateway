@@ -17,6 +17,7 @@ generated: true
 | [application](#module-application) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
+| [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [extensions/agentos](#module-extensions-agentos) |
@@ -48,6 +49,15 @@ generated: true
 |---|---|---|---|---|
 | [F_20261204_0931_agentos_workspace_affinity](F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [F_20261209_1230_reuse-indexed-request-method-lookups](F_20261209_1230_reuse-indexed-request-method-lookups.md) | F | 复用 ReqMethod 值索引优化请求方法查找 | mingo007 | 无独立 D：本次仅把重复的请求方法线性扫描替换为 Python Enum 自带的值索引，不改变公开契约、错误语义或动态登记规则，无需独立设计。 |
+
+<a id="module-common"></a>
+
+## common
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261209_1230_reuse-indexed-request-method-lookups](F_20261209_1230_reuse-indexed-request-method-lookups.md) | F | 复用 ReqMethod 值索引优化请求方法查找 | mingo007 | 无独立 D：本次仅把重复的请求方法线性扫描替换为 Python Enum 自带的值索引，不改变公开契约、错误语义或动态登记规则，无需独立设计。 |
 
 <a id="module-cron"></a>
 

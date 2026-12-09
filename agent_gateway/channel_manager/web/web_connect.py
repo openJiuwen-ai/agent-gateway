@@ -46,11 +46,13 @@ from agent_gateway.enterprise.capabilities.skill_upload.guard import (
     schedule_pending_install_result,
 )
 from agent_gateway.common.paths import get_logs_dir
+from agent_gateway.common.protocol_compat import ensure_req_method
 from agent_gateway.common.protocol_ids import (
     InvalidProtocolId,
     validate_session_id,
     validate_workflow_run_id,
 )
+from agent_gateway.common.protocol_methods import is_dynamic_req_method_denied
 from agent_gateway.common.security.ws_origin import (
     get_header_value,
 )
@@ -3504,17 +3506,10 @@ class WebChannel(BaseWsChannel):
     def _parse_req_method(method: str) -> ReqMethod | None:
         # 个人版的团队控制面必须保持“未知方法”语义：这些方法不在转发白名单里，
         # 一旦允许动态登记就会被默认透传绕过 edition 门禁。
-        from agent_gateway.common.protocol_methods import is_dynamic_req_method_denied
-
         if is_dynamic_req_method_denied(method):
             return None
-        for item in ReqMethod:
-            if item.value == method:
-                return item
         # 协议包尚未发布的业务方法：运行时补齐枚举成员，避免在
         # _normalize_gateway_message 里被当成 CHAT_SEND 处理。
-        from agent_gateway.common.protocol_compat import ensure_req_method
-
         return ensure_req_method(method)
 
     # Public aliases for HTTP dispatch (G.CLS.11).

@@ -12,3 +12,12 @@ def test_parses_known_method():
 def test_returns_none_for_unknown_or_empty_method():
     assert parse_request_method("not.a.protocol.method") is None
     assert parse_request_method("") is None
+
+
+def test_parses_dynamically_registered_method():
+    from agent_gateway.common import protocol_compat
+
+    member = protocol_compat.ensure_req_method("sample.constructor.lookup")
+
+    assert member is not None
+    assert parse_request_method(member.value) is member

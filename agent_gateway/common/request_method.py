@@ -13,7 +13,10 @@ def parse_request_method(method: str) -> ReqMethod | None:
     """Parse a request method string into its protocol enum member."""
     if not method:
         return None
-    return next((item for item in ReqMethod if item.value == method), None)
+    try:
+        return ReqMethod(method)
+    except (TypeError, ValueError):
+        return None
 
 
 def request_method_name(req_method: Any) -> str:
