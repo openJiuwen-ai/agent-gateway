@@ -164,10 +164,6 @@ async def _runtime(tmp_path: Path) -> GatewayRuntime:
     return runtime
 
 
-async def _delegate(event, ops, next_handler):
-    return await next_handler(event)
-
-
 def _render_handler(record: dict):
     async def handler(event, ops, next_handler):
         record["output"] = await ops.ui.render(record["request"])

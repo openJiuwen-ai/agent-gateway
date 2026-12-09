@@ -50,22 +50,3 @@ async def test_safe_aclose_logs_failure_with_request_id(
 async def test_safe_aclose_none_and_missing_aclose_are_noop() -> None:
     await _safe_aclose(None, request_id="x")
     await _safe_aclose(object(), request_id="y")
-
-
-@pytest.mark.skip(
-    reason="skill resource lives in the jiuwenswarm repo; move with resource fixtures"
-)
-def test_run_report_imap_id_uses_specific_exceptions() -> None:
-    """advanced-daily-report must not use a bare ``except:`` around IMAP ID."""
-    from pathlib import Path
-
-    src = Path(
-        "jiuwenswarm/resources/agent/workspace/skills/"
-        "advanced-daily-report/run_report.py"
-    ).read_text(encoding="utf-8")
-    # The ID-command guard must catch IMAP/OS errors, not everything.
-    assert "mail._simple_command(\"ID\", args)" in src
-    assert "except (imaplib.IMAP4.error, OSError)" in src
-    # No bare except left in this skill entry script.
-    for line in src.splitlines():
-        assert line.strip() != "except:", line

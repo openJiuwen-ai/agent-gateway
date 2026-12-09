@@ -2824,20 +2824,21 @@ def test_detect_external_cli_agent_reports_windows_script_shim_without_executabl
 
 
 @pytest.mark.parametrize("method", [
-    "group.create", "group.delete", "group.get", "group.history.get", "group.list",
-    "group.member.add", "group.update", "session.assets.list", "session.assets.register",
-    "session.assets.rename",
+    pytest.param("group.create", id="group_create"),
+    pytest.param("group.delete", id="group_delete"),
+    pytest.param("group.get", id="group_get"),
+    pytest.param("group.history.get", id="group_history_get"),
+    pytest.param("group.list", id="group_list"),
+    pytest.param("group.member.add", id="group_member_add"),
+    pytest.param("group.update", id="group_update"),
+    pytest.param("session.assets.list", id="session_assets_list"),
+    pytest.param("session.assets.register", id="session_assets_register"),
+    pytest.param("session.assets.rename", id="session_assets_rename"),
+    pytest.param("mode.set", id="mode_set"),
+    pytest.param("mode.get", id="mode_get"),
 ])
-def test_web_retains_mainline_group_and_session_asset_forwarding(method):
-    channel = _bind()
-    assert method not in channel.methods
-    assert method in app_web_handlers._FORWARD_REQ_METHODS
-    assert method in app_web_handlers._FORWARD_NO_LOCAL_HANDLER_METHODS
-
-
-@pytest.mark.parametrize("method", ["mode.set", "mode.get"])
-def test_web_forwards_session_mode_requests_without_local_handler(method):
-    """AgentServer owns mode commits; the Gateway forwards them without a local reply."""
+def test_web_forwards_mainline_group_session_asset_and_mode_methods(method):
+    """Mainline group/session asset methods and AgentServer-owned mode methods have no local handler."""
     channel = _bind()
     assert method not in channel.methods
     assert method in app_web_handlers._FORWARD_REQ_METHODS
