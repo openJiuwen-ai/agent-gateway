@@ -278,7 +278,7 @@ def build_refresh_request(ref: str) -> dict[str, Any]:
 
 
 def _token_expiry(token: str) -> float | None:
-    """读取 JWT 的 ``exp`` 供过期判断使用，不验证签名。"""
+    """读JWT的 ``exp``，只用来决定什么时候续期，**不验签**——验签是APIG认证器做的"""
     parts = token.split(".")
     if len(parts) != 3:
         return None
@@ -287,7 +287,7 @@ def _token_expiry(token: str) -> float | None:
         payload = json.loads(base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4)))
         exp = payload.get("exp") if isinstance(payload, dict) else None
         return float(exp) if isinstance(exp, (int, float)) else None
-    except (ValueError, TypeError, OverflowError, RecursionError):
+    except (ValueError, TypeError):
         return None
 
 
