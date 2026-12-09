@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -212,6 +213,30 @@ async def test_xiaoyi_push_id_selects_same_app_in_yaml_and_repository(
             if isinstance(app, dict) and app.get("push_id") == "new"
         ]
         assert updated_indices == ([] if selected is None else [selected])
+
+
+def test_yaml_runtime_update_without_app_writer_warns(
+    tmp_path, monkeypatch, caplog,
+) -> None:
+    from agent_gateway.common import config
+
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(config, "CONFIG_YAML_PATH", path)
+    config.dump_yaml_round_trip(
+        path,
+        {"channels": {"xiaoyi": {"apps": [{"api_id": "api"}]}}},
+    )
+
+    with caplog.at_level(logging.WARNING, logger=config.logger.name):
+        config.update_xiaoyi_runtime_in_config(
+            {"push_id": "new"},
+            api_id="api",
+        )
+
+    section = config.load_yaml_round_trip(path)["channels"]["xiaoyi"]
+    assert section["push_id"] == "new"
+    assert "apps[].push_id was not synchronized" in caplog.text
+    assert "push_id" not in section["apps"][0]
 
 
 def test_storage_repositories_flag_default_true(monkeypatch: pytest.MonkeyPatch) -> None:

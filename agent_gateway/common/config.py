@@ -454,13 +454,15 @@ def update_xiaoyi_runtime_in_config(
     agent_id: str = "",
     app_writer: Callable[..., Any] | None = None,
 ) -> None:
-    """更新 ``channels.xiaoyi`` 运行时身份，并在存在 ``push_id`` 时同步写入 ``apps[]``。
+    """更新 ``channels.xiaoyi`` 运行时身份；传入 ``push_id`` 且提供回调时同步 ``apps[]``。
 
     顶层字段（``last_session_id`` / ``last_task_id`` / ``push_id`` 等）供 cron 等读；
-    ``apps[].push_id`` 供频道重启后 ``XiaoyiChannelConfig`` 加载。一次 IO 写完，避免不一致。
+    ``apps[].push_id`` 供频道重启后 ``XiaoyiChannelConfig`` 加载。正常调用应经
+    channel access 层，由该层注入 ``app_writer`` 后一次 IO 写完，避免两处不一致。
 
     ``apps`` 匹配优先级：``api_id`` → ``agent_id`` → ``is_default`` → 唯一 app。
-    ``app_writer`` 由 channel 层注入，避免 common 反向依赖 config 模块。
+    ``app_writer`` 由 channel 层注入，避免 common 反向依赖 config 模块；传入 ``push_id``
+    但未注入回调时，仅更新顶层字段并记录告警。
     """
     data = load_yaml_round_trip(CONFIG_YAML_PATH)
     if "channels" not in data:
@@ -473,13 +475,19 @@ def update_xiaoyi_runtime_in_config(
         section[k] = _as_plain_yaml_str(v)
 
     push_id = conf.get("push_id")
-    if push_id and app_writer is not None:
-        app_writer(
-            section.get("apps"),
-            api_id,
-            agent_id,
-            push_id=_as_plain_yaml_str(str(push_id)),
-        )
+    if push_id:
+        if app_writer is None:
+            logger.warning(
+                "Xiaoyi runtime push_id was written without app_writer; "
+                "apps[].push_id was not synchronized"
+            )
+        else:
+            app_writer(
+                section.get("apps"),
+                api_id,
+                agent_id,
+                push_id=_as_plain_yaml_str(str(push_id)),
+            )
 
     dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
