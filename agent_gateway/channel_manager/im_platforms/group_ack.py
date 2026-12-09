@@ -23,7 +23,7 @@ _FORBIDDEN_PHRASES = (
 
 def normalize_group_ack_text(target_name: str, text: str) -> str:
     """Keep a short first-person reply and reject bot-style narration."""
-    normalized = _GROUP_ACK_LINE_BREAK.split((text or "").strip(), maxsplit=1)[0]
+    normalized = _GROUP_ACK_LINE_BREAK.split((text or "").strip(), 1)[0]
     normalized = _GROUP_ACK_WHITESPACE.sub(" ", normalized).strip(' "\'\u201c\u201d\u2018\u2019「」')
     if not normalized or (target_name and target_name in normalized):
         return ""
