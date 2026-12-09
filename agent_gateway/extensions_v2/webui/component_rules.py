@@ -266,6 +266,7 @@ COMPONENT_RULES: dict[str, dict[str, Any]] = {
 #: One ``accept`` entry, for example ``.zip``.
 FILE_SUFFIX = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9._-]{0,15}$")
 UPLOAD_ID = re.compile(r"^[0-9a-f]{32}$")
+_DIMENSION_PATTERN = re.compile(r"(\d+(?:\.\d+)?)(px|%)")
 
 
 def finite_number(value: Any) -> bool:
@@ -481,7 +482,7 @@ def _dimension_allowed(value: Any, *, allow_auto: bool) -> bool:
         return 0 <= value <= 4096
     if value == "auto":
         return allow_auto
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)(px|%)", value) if isinstance(value, str) else None
+    match = _DIMENSION_PATTERN.fullmatch(value) if isinstance(value, str) else None
     return match is not None and float(match[1]) <= (100 if match[2] == "%" else 4096)
 
 
@@ -663,7 +664,7 @@ def validate_props(component: str, props: Mapping[str, Any]) -> str | None:
             value = props[key]
             if finite_number(value) and 0 <= value <= 4096:
                 continue
-            match = re.fullmatch(r"(\d+(?:\.\d+)?)(px|%)", value) if isinstance(value, str) else None
+            match = _DIMENSION_PATTERN.fullmatch(value) if isinstance(value, str) else None
             if match is None or float(match[1]) > (100 if match[2] == "%" else 4096):
                 return "invalid image dimension"
     if component == "Empty" and "image" in props and props["image"] not in ("default", "simple") and not valid_url(props["image"]):
