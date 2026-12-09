@@ -187,6 +187,15 @@ class TestAuthorizer:
         assert source.calls == [("u-alice", [])]
 
     @pytest.mark.asyncio
+    async def test_non_mapping_organizations_are_not_iterated(self):
+        """组织元数据不是映射时按空组织列表处理，不能逐字符查询。"""
+        source = _Source([_row()])
+        decision = await InstanceAdmissionAuthorizer(source).evaluate(_request(groups="org-a"))
+
+        assert decision.outcome is Outcome.ALLOW
+        assert source.calls == [("u-alice", [])]
+
+    @pytest.mark.asyncio
     async def test_not_admitted_keeps_the_user_backend_message(self):
         decision = await InstanceAdmissionAuthorizer(_Source([])).evaluate(_request())
         assert decision.outcome is Outcome.DENY

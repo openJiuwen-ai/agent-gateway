@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -106,9 +107,11 @@ class InstanceAdmissionAuthorizer:
         if principal is None or not principal.user_id:
             return AuthorizationDecision.deny("not_authenticated", _NOT_ADMITTED)
         # 实例授权只按真实组织查询：无组织用户的占位组织不是可以授权的组织。
+        raw_groups = principal.extensions.get(GROUPS_KEY)
+        groups = raw_groups if isinstance(raw_groups, Mapping) else {}
         groups = {
             group_id: name
-            for group_id, name in (principal.extensions.get(GROUPS_KEY) or {}).items()
+            for group_id, name in groups.items()
             if group_id != NO_ORGANIZATION
         }
         try:
