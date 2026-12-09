@@ -1011,6 +1011,11 @@ _MCP_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True, query_keys=_TENANT_QUERY,
     ),
     WebHttpMappedRoute(
+        "POST", "/mcp/actions/import-local", "mcp.import_local",
+        "mcp", "导入本地 MCP 包",
+        accept_body=True, query_keys=_TENANT_QUERY,
+    ),
+    WebHttpMappedRoute(
         "POST", "/mcp/actions/save-credentials", "mcp.save_credentials",
         "mcp", "保存 MCP 凭证",
         accept_body=True, query_keys=_TENANT_QUERY,

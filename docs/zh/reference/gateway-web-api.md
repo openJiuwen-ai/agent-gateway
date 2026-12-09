@@ -5533,6 +5533,7 @@ ws.addEventListener('open', async () => {
 | `mcp.delete_custom` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.disconnect` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.install` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
+| `mcp.import_local` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.list` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.oauth.start` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.register_custom` | **透传** | params 逐键原样（仅 F.2 通用归一化） |

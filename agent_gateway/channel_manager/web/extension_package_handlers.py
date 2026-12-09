@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -417,7 +419,7 @@ async def _forward_catalog_with_local_state(
     runtime = get_gateway_runtime()
     manager = None
     install_dir: Path | None = None
-    if runtime is not None and runtime.config.enabled and params.get("scope") == "mine":
+    if runtime is not None and runtime.config.enabled and _catalog_is_mine(params):
         try:
             manager = runtime.packages
         except Exception:  # noqa: BLE001 - the AgentServer response stays authoritative
@@ -444,7 +446,7 @@ async def _forward_catalog_with_local_state(
         timeout_seconds=_request_timeout(),
         drop_params=("session_id",),
         preserve_error_payload=True,
-        transform_payload=_merge_remote_catalog(snapshot) if snapshot is not None else None,
+        transform_payload=_merge_remote_catalog(snapshot, params) if snapshot is not None else None,
     )
 
 
@@ -453,7 +455,19 @@ _CatalogSnapshot = tuple[
     dict[str, ExtensionInstallRecord],
     dict[str, dict[str, str]],
     set[Path],
+    dict[str, dict[str, Any]],
 ]
+
+
+def _preferred_records(packages: list[ExtensionInstallRecord]) -> dict[str, ExtensionInstallRecord]:
+    """Aggregate one record per package, preferring the loaded version."""
+
+    records: dict[str, ExtensionInstallRecord] = {}
+    for record in packages:
+        chosen = records.get(record.package_id)
+        if chosen is None or (record.active and not chosen.active):
+            records[record.package_id] = record
+    return records
 
 
 def _read_local_catalog_snapshot(
@@ -468,13 +482,13 @@ def _read_local_catalog_snapshot(
         state = manager.query(None)
     except Exception:  # noqa: BLE001 - a local snapshot must not fail the catalog
         logger.warning("[GatewayExtensions] local package query failed", exc_info=True)
-        return {}, {}, {}, set()
+        return {}, {}, {}, set(), {}
     records: dict[str, ExtensionInstallRecord] = {}
     member_roots: set[Path] = set()
     if install_dir is not None:
         try:
             store = ExtensionInstallState.for_install_dir(install_dir)
-            records = {record.package_id: record for record in store.packages()}
+            records = _preferred_records(store.packages())
             # Bundle members are projected inside their container by the
             # AgentServer; never append them as standalone cards here.
             member_roots = {
@@ -486,20 +500,29 @@ def _read_local_catalog_snapshot(
         except Exception:  # noqa: BLE001 - records only refine the reported status
             logger.warning("[GatewayExtensions] install records unavailable", exc_info=True)
     displays: dict[str, dict[str, str]] = {}
-    for item in _mapping_rows(state.get("installed_packages")):
+    meta: dict[str, dict[str, Any]] = {}
+    paths: dict[str, Path] = {}
+    # Cards show the loaded version, so read its manifest first; installed rows
+    # are path-sorted and would otherwise pin meta to the oldest version copy.
+    for item in (*_mapping_rows(state.get("active")), *_mapping_rows(state.get("installed_packages"))):
         package_id = str(item.get("package_id") or "")
-        install_path = item.get("install_path")
-        if not package_id or not install_path:
-            continue
+        root = item.get("install_path") or item.get("root")
+        if package_id and root:
+            paths.setdefault(package_id, Path(str(root)))
+    for package_id, root in paths.items():
         try:
-            document = read_manifest_document(Path(str(install_path)))
+            document = read_manifest_document(root)
         except Exception:  # noqa: BLE001 - the package id remains a usable label
             logger.warning("[GatewayExtensions] manifest unreadable for %s", package_id, exc_info=True)
             continue
         display = document.get("display")
         name = display.get("name") if isinstance(display, Mapping) else None
         displays[package_id] = _localized_text(name, package_id)
-    return state, records, displays, member_roots
+        meta[package_id] = {
+            "category": _display_category(display),
+            "update_time": _manifest_update_time(document, root),
+        }
+    return state, records, displays, member_roots, meta
 
 
 def _localized_text(value: Any, fallback: str) -> dict[str, str]:
@@ -514,32 +537,154 @@ def _localized_text(value: Any, fallback: str) -> dict[str, str]:
     return {"zh": fallback, "en": fallback}
 
 
+def _card_source(origin: str) -> str:
+    """Map the shared install origin to the public catalogue source enum."""
+
+    if origin == "hub":
+        return "hub"
+    if origin == "preset":
+        return "builtin"
+    return "local"
+
+
+def _display_category(display: Any) -> str:
+    """Read the optional display category from a manifest display block."""
+
+    value = display.get("category") if isinstance(display, Mapping) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _manifest_update_time(document: Mapping[str, Any], root: Path) -> int:
+    """Manifest content time, else the manifest file mtime, in Unix milliseconds."""
+
+    parsed = _update_time_value(document.get("update_time"))
+    if parsed:
+        return parsed
+    try:
+        return (root / "manifest.json").stat().st_mtime_ns // 1_000_000
+    except OSError:
+        return 0
+
+
+def _update_time_value(value: Any) -> int:
+    """Normalize a manifest timestamp to Unix milliseconds, matching the AgentServer."""
+
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return _normalize_time_value(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        # Numeric strings follow the numeric magnitude rules; ISO strings do not.
+        try:
+            return _normalize_time_value(int(text))
+        except ValueError:
+            try:
+                return _normalize_time_value(float(text))
+            except ValueError:
+                pass
+        try:
+            return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
+        except ValueError:
+            return 0
+    return 0
+
+
+def _normalize_time_value(value: int | float) -> int:
+    """Normalize seconds, milliseconds or nanoseconds to Unix milliseconds."""
+
+    # json.load accepts NaN/Infinity; int() would raise and fail the whole catalogue.
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    number = int(value)
+    if number <= 0:
+        return 0
+    if number < 10**12:
+        return number * 1000
+    if number > 10**15:
+        return number // 1_000_000
+    return number
+
+
+_CATALOG_FILTER_KEYS = ("page", "page_size", "sort_by", "order", "installed")
+
+
+def _catalog_request_is_filtered(params: Mapping[str, Any]) -> bool:
+    """Whether the AgentServer's filtered or paged answer is authoritative."""
+
+    for key in _CATALOG_FILTER_KEYS:
+        if params.get(key) is not None:
+            return True
+    source = params.get("source")
+    if isinstance(source, (list, tuple, set)):
+        if any(str(item).strip() for item in source):
+            return True
+    elif isinstance(source, str) and source.strip():
+        return True
+    category = params.get("category")
+    if isinstance(category, str) and category.strip().lower() not in {"", "all"}:
+        return True
+    query = params.get("query")
+    return isinstance(query, str) and bool(query.strip())
+
+
+def _catalog_is_mine(params: Mapping[str, Any]) -> bool:
+    """Resolve ``scope`` and the 2.0 ``filter`` alias to the personal catalogue."""
+
+    for key in ("scope", "filter"):
+        value = str(params.get(key) or "").strip().lower()
+        if value:
+            return value in {"mine", "local"}
+    return False
+
+
 def _merge_remote_catalog(
     snapshot: _CatalogSnapshot,
+    params: Mapping[str, Any] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Build the successful-response projection that appends this host's cards."""
+    """Build the successful-response projection that appends this host's cards.
 
-    local_state, records, displays, member_roots = snapshot
+    Filtered or paged catalogues are answered by the AgentServer alone: it already
+    lists Gateway packages from the shared install records.
+    """
+
+    local_state, records, displays, member_roots, meta = snapshot
+    filtered = _catalog_request_is_filtered(params or {})
 
     def merge(payload: dict[str, Any]) -> dict[str, Any]:
+        if filtered:
+            return payload
         packages = payload.get("packages")
         if packages is None:
             packages = []
         if not isinstance(packages, list):
             return payload
+        items = payload.get("items")
+        aliases = [packages]
+        if isinstance(items, list):
+            aliases.append(items)
         existing = {
             str(item.get("id") or item.get("packageId") or "")
-            for item in packages
+            for alias in aliases
+            for item in alias
             if isinstance(item, Mapping)
         }
         added = [
             card
-            for card in _gateway_catalog_cards(local_state, records, displays, member_roots)
+            for card in _gateway_catalog_cards(local_state, records, displays, member_roots, meta)
             if card["id"] not in existing
         ]
         if not added:
             return payload
-        return {**payload, "packages": [*packages, *added]}
+        merged = {**payload, "packages": [*packages, *added]}
+        if isinstance(items, list):
+            merged["items"] = [*items, *added]
+        total = payload.get("total")
+        if isinstance(total, int) and not isinstance(total, bool):
+            merged["total"] = total + len(added)
+        return merged
 
     return merge
 
@@ -549,9 +694,11 @@ def _gateway_catalog_cards(
     records: Mapping[str, ExtensionInstallRecord],
     displays: Mapping[str, Mapping[str, str]],
     member_roots: set[Path] | None = None,
+    meta: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Project installed Gateway packages into the AgentServer card shape."""
 
+    meta = meta or {}
     active = {
         str(item.get("package_id")): item
         for item in _mapping_rows(state.get("active"))
@@ -577,19 +724,27 @@ def _gateway_catalog_cards(
         else:
             enabled = False
         name = displays.get(package_id) or _localized_text(None, package_id)
+        origin = record.origin if record is not None else "user"
+        detail = meta.get(package_id) or {}
+        update_time = int(getattr(record, "update_time", 0) or 0) if record is not None else 0
+        if update_time <= 0:
+            value = detail.get("update_time")
+            update_time = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
         cards.append({
             "id": package_id,
             "packageId": package_id,
-            "assetId": "",
+            "assetId": record.asset_id if record is not None else "",
             "version": version,
             "installedVersion": version,
             "versions": [version] if version else [],
             "displayName": dict(name),
             "displayDescription": {"zh": "", "en": ""},
             "tags": [],
+            "category": str(detail.get("category") or ""),
+            "update_time": update_time,
             "avatar": None,
-            "source": "local",
-            "origin": "user",
+            "source": _card_source(origin),
+            "origin": origin,
             "kind": "plugin",
             "membersCount": 1,
             "overallStatus": "enabled" if enabled else "disabled",
@@ -654,10 +809,9 @@ def _read_local_query_state(
     records: dict[str, ExtensionInstallRecord] = {}
     if install_dir is not None:
         try:
-            records = {
-                record.package_id: record
-                for record in ExtensionInstallState.for_install_dir(install_dir).packages()
-            }
+            records = _preferred_records(
+                ExtensionInstallState.for_install_dir(install_dir).packages()
+            )
         except Exception:  # noqa: BLE001 - records only refine the reported status
             logger.warning("[GatewayExtensions] install records unavailable", exc_info=True)
     return state, records

@@ -40,8 +40,13 @@ def _state(
     return {"installed_packages": installed, "active": active or []}
 
 
-def _snapshot(state: dict, records: dict | None = None, member_roots: set | None = None) -> tuple:
-    return state, records or {}, DISPLAYS, member_roots or set()
+def _snapshot(
+    state: dict,
+    records: dict | None = None,
+    member_roots: set | None = None,
+    meta: dict | None = None,
+) -> tuple:
+    return state, records or {}, DISPLAYS, member_roots or set(), meta or {}
 
 
 def test_localized_text_renders_every_manifest_shape() -> None:
@@ -49,6 +54,24 @@ def test_localized_text_renders_every_manifest_shape() -> None:
     assert handlers._localized_text({"zh": "中", "en": "EN"}, "fallback") == {"zh": "中", "en": "EN"}
     assert handlers._localized_text({"en": "EN"}, "fallback") == {"zh": "EN", "en": "EN"}
     assert handlers._localized_text(None, "fallback") == {"zh": "fallback", "en": "fallback"}
+
+
+def test_update_time_value_rejects_non_finite_floats() -> None:
+    # json.load accepts NaN/Infinity; one bad manifest must not fail the catalogue.
+    assert handlers._update_time_value(float("nan")) == 0
+    assert handlers._update_time_value(float("inf")) == 0
+    assert handlers._update_time_value(float("-inf")) == 0
+    assert handlers._update_time_value(1.7e18) == 1_700_000_000_000
+
+
+def test_update_time_value_parses_numeric_and_iso_strings() -> None:
+    # Numeric strings use the numeric magnitude rules, not the mtime fallback.
+    assert handlers._update_time_value("1734000000") == 1_734_000_000_000
+    assert handlers._update_time_value("1734000000000") == 1_734_000_000_000
+    assert handlers._update_time_value("1734000000000000000") == 1_734_000_000_000
+    assert handlers._update_time_value("2024-01-01T00:00:00Z") == 1_704_067_200_000
+    assert handlers._update_time_value("2024-01-01T08:00:00+08:00") == 1_704_067_200_000
+    assert handlers._update_time_value("not-a-time") == 0
 
 
 def test_catalog_cards_project_installed_rows_with_record_state() -> None:
@@ -217,11 +240,21 @@ def test_merge_returns_the_original_payload_when_nothing_is_added() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope, merges", [("mine", True), ("catalog", False), (None, False)])
+@pytest.mark.parametrize(
+    "params, merges",
+    [
+        ({"scope": "mine"}, True),
+        ({"filter": "mine"}, True),
+        ({"filter": "local"}, True),
+        ({"scope": "catalog"}, False),
+        ({"filter": "plaza"}, False),
+        ({}, False),
+    ],
+)
 async def test_catalog_forward_merges_only_for_the_mine_scope(
     monkeypatch,
     tmp_path,
-    scope: str | None,
+    params: dict,
     merges: bool,
 ) -> None:
     from agent_gateway.extensions_v2 import assembly
@@ -239,8 +272,6 @@ async def test_catalog_forward_merges_only_for_the_mine_scope(
     )
     monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
     monkeypatch.setattr(handlers, "proxy_unary_request", fake_proxy)
-
-    params = {} if scope is None else {"scope": scope}
 
     await handlers._forward_catalog_with_local_state(
         channel=object(),
@@ -322,3 +353,127 @@ async def test_catalog_forward_omits_bundle_member_cards(monkeypatch, tmp_path) 
     merged = captured["transform_payload"]({"packages": []})
 
     assert merged["packages"] == []
+
+
+def test_catalog_cards_map_the_shared_install_origin() -> None:
+    state = _state([
+        {"package_id": "demo.preset", "version": "1.0.0"},
+        {"package_id": "demo.hub", "version": "1.0.0"},
+        {"package_id": "demo.local", "version": "1.0.0"},
+    ])
+    records = {
+        "demo.preset": ExtensionInstallRecord(
+            package_id="demo.preset", version="1.0.0", origin="preset",
+            asset_id="asset-1", update_time=1234,
+        ),
+        "demo.hub": ExtensionInstallRecord(package_id="demo.hub", version="1.0.0", origin="hub"),
+        "demo.local": ExtensionInstallRecord(package_id="demo.local", version="1.0.0", origin="user"),
+    }
+
+    cards = handlers._gateway_catalog_cards(
+        state,
+        records,
+        {},
+        meta={"demo.preset": {"category": "Tools", "update_time": 99}},
+    )
+    by_id = {card["id"]: card for card in cards}
+
+    assert by_id["demo.preset"]["source"] == "builtin"
+    assert by_id["demo.preset"]["origin"] == "preset"
+    assert by_id["demo.preset"]["assetId"] == "asset-1"
+    assert by_id["demo.preset"]["update_time"] == 1234
+    assert by_id["demo.preset"]["category"] == "Tools"
+    assert by_id["demo.hub"]["source"] == "hub"
+    assert by_id["demo.local"]["source"] == "local"
+
+
+@pytest.mark.parametrize(
+    ("active_version", "expected_category", "expected_update_time"),
+    [("2.0.0", "New", 1_700_000_002_000), ("1.0.0", "Old", 1_700_000_001_000)],
+)
+def test_catalog_snapshot_reads_meta_and_records_for_the_active_version(
+    tmp_path, active_version, expected_category, expected_update_time,
+) -> None:
+    # An in-place upgrade or rollback leaves both version directories behind;
+    # category and the update_time fallback must come from the loaded version.
+    install_dir = tmp_path / "pkgs"
+    roots = {}
+    for version, category, update_time in (("1.0.0", "Old", 1_700_000_001_000), ("2.0.0", "New", 1_700_000_002_000)):
+        root = install_dir / "demo.pkg" / version
+        root.mkdir(parents=True)
+        (root / "manifest.json").write_text(json.dumps({
+            "package_type": "extension",
+            "schemaVersion": 1,
+            "package": {"id": "demo.pkg", "version": version, "domain": "gateway"},
+            "display": {"name": version, "category": category},
+            "update_time": update_time,
+            "extensions": [{"id": "demo", "runtime": "backend", "module": "extension.py"}],
+        }), encoding="utf-8")
+        (root / "extension.py").write_text("", encoding="utf-8")
+        roots[version] = str(root)
+    state_path = tmp_path / "extension" / "system_plugin_install_state.json"
+    state_path.parent.mkdir()
+    state_path.write_text(json.dumps({"packages": [
+        {
+            "package_id": "demo.pkg", "version": version, "origin": "hub",
+            "active": version == active_version,
+            "update_time": 0 if version == active_version else 999,
+        }
+        for version in ("1.0.0", "2.0.0")
+    ]}), encoding="utf-8")
+    state = {
+        "installed_packages": [
+            {"package_id": "demo.pkg", "version": version, "install_path": roots[version]}
+            for version in ("1.0.0", "2.0.0")
+        ],
+        "active": [{"package_id": "demo.pkg", "version": active_version, "root": roots[active_version]}],
+    }
+    manager = SimpleNamespace(query=lambda _package_id: state)
+
+    _, records, displays, member_roots, meta = handlers._read_local_catalog_snapshot(
+        manager, install_dir,
+    )
+
+    assert records["demo.pkg"].version == active_version
+    assert records["demo.pkg"].active is True
+    assert meta["demo.pkg"] == {"category": expected_category, "update_time": expected_update_time}
+    cards = handlers._gateway_catalog_cards(state, records, displays, member_roots, meta)
+    card = next(item for item in cards if item["id"] == "demo.pkg")
+    assert card["version"] == active_version
+    assert card["update_time"] == expected_update_time
+
+
+def test_merge_skips_filtered_or_paged_requests() -> None:
+    # The AgentServer answers filtered/paged catalogues from the shared install
+    # records; merging here could not preserve its global sort or page window.
+    state = _state([{"package_id": "demo.pkg", "version": "1.0.0"}])
+
+    for params in (
+        {"scope": "mine", "source": ["local"]},
+        {"scope": "mine", "page": 1, "page_size": 20},
+        {"scope": "mine", "sort_by": "update_time"},
+        {"scope": "mine", "installed": False},
+    ):
+        merge = handlers._merge_remote_catalog(_snapshot(state), params)
+        payload = {"packages": [], "items": [], "total": 0}
+        assert merge(payload) is payload
+
+
+def test_merge_updates_items_and_total() -> None:
+    state = _state([{"package_id": "demo.pkg", "version": "1.0.0"}])
+    merge = handlers._merge_remote_catalog(_snapshot(state), {"scope": "mine"})
+
+    merged = merge({"packages": [], "items": [], "total": 0})
+
+    assert [card["id"] for card in merged["items"]] == ["demo.pkg"]
+    assert [card["id"] for card in merged["packages"]] == ["demo.pkg"]
+    assert merged["total"] == 1
+
+
+def test_snapshot_stays_five_parts_when_the_local_query_fails() -> None:
+    def fail(_package_id: str) -> dict:
+        raise RuntimeError("boom")
+
+    snapshot = handlers._read_local_catalog_snapshot(SimpleNamespace(query=fail), None)
+
+    assert snapshot == ({}, {}, {}, set(), {})

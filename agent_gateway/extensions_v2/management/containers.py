@@ -526,6 +526,9 @@ def record_install_outcome(
             status="active" if success else "failed",
             error="" if success else error,
             digest=previous.digest if previous is not None else "",
+            # Hub content time is stamped into the shared record by AgentServer's
+            # install adapter (_stamp_market_update_time); keep it on this host's write.
+            update_time=previous.update_time if previous is not None else 0,
         )
         store.upsert(record)
         if success:

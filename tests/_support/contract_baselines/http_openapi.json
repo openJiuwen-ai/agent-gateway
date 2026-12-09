@@ -2322,6 +2322,54 @@
         ]
       }
     },
+    "/api/v1/mcp/actions/import-local": {
+      "post": {
+        "description": "导入本地 MCP 包",
+        "operationId": "webhttp_mcp_import_local_POST__mcp_actions_import_local_api_v1_mcp_actions_import_local_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "导入本地 MCP 包",
+        "tags": [
+          "mcp"
+        ]
+      }
+    },
     "/api/v1/mcp/actions/install": {
       "post": {
         "description": "安装 Hub 连接器",
