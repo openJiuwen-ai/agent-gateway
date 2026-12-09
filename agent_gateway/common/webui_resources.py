@@ -27,14 +27,19 @@ RESOURCE_MIME_TYPES = {
     ".webp": "image/webp",
     ".woff2": "font/woff2",
 }
+_RESOURCE_PATH_PATTERN = re.compile(r"[A-Za-z0-9._/-]+")
+_RESERVED_PATH_PART_PATTERN = re.compile(
+    r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", re.IGNORECASE
+)
+_RESOURCE_ROUTE_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def resource_path(value: str) -> str:
     """Validate one canonical relative resource path without filesystem guessing."""
     if (not isinstance(value, str) or not value or len(value) > 512
-            or re.fullmatch(r"[A-Za-z0-9._/-]+", value) is None
+            or _RESOURCE_PATH_PATTERN.fullmatch(value) is None
             or any(part in ("", ".", "..") or part.endswith(".")
-                   or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", part, re.I)
+                   or _RESERVED_PATH_PART_PATTERN.fullmatch(part)
                    for part in value.split("/"))
             or PurePosixPath(value).suffix.lower() not in RESOURCE_MIME_TYPES):
         raise ValueError("Invalid WebUI resource path")
@@ -57,7 +62,11 @@ def encode_resource_route(user_id: str, session_id: str, connection_id: str) -> 
 
 def decode_resource_route(value: str) -> tuple[str, str, str]:
     """Reject malformed and noncanonical routing information before E2A dispatch."""
-    if not isinstance(value, str) or len(value) > 4096 or re.fullmatch(r"[A-Za-z0-9_-]+", value) is None:
+    if (
+        not isinstance(value, str)
+        or len(value) > 4096
+        or _RESOURCE_ROUTE_PATTERN.fullmatch(value) is None
+    ):
         raise ValueError("Invalid WebUI resource route")
     try:
         parts = json.loads(base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True))
