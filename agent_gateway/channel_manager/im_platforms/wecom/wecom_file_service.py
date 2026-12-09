@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import time
 from pathlib import Path
 from typing import Any
@@ -22,6 +21,7 @@ from agent_gateway.channel_manager.im_platforms.errors import (
 from agent_gateway.channel_manager.im_platforms.file_types import (
     detect_file_extension,
     get_mime_type,
+    safe_local_filename,
 )
 
 
@@ -73,9 +73,7 @@ class WecomFileService:
     @staticmethod
     def _safe_filename(name: str) -> str:
         """生成安全的文件名。"""
-        # 移除或替换不安全字符
-        safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', name)
-        return safe[:100]  # 限制长度
+        return safe_local_filename(name)
 
     async def download_file(
         self,
