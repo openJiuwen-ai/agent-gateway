@@ -6134,16 +6134,6 @@ async def test_web_proxy_release_uses_request_callback_and_legacy_fallback():
     legacy.assert_awaited_once_with('u1', 'third-party')
 
 
-async def _create_shared_session(manager, session, sandbox="same"):
-    async def creator(info):
-        info.sandbox_id = sandbox
-        return info
-
-    return await manager.get_or_create_agent(
-        "user", "test", key_values={"session_id": session}, creator=creator,
-    )
-
-
 def _shared_manager():
     return AgentManager(key_fields=["user_id", "agent_type", "session_id"])
 
