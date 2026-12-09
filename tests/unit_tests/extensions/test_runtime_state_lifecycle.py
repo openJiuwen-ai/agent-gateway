@@ -19,8 +19,8 @@ from agent_gateway.extensions.runtime_management_extension import runtime_routed
 from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import (
     RuntimeRoutedAgentClient,
 )
-from agent_gateway.southbound.orchestration import delegated_router as routed_impl
-from agent_gateway.southbound.orchestration.delegated_router import _RpcOrigin
+from agent_gateway.southbound.orchestration.delegated import router as routed_impl
+from agent_gateway.southbound.orchestration.delegated.router import _RpcOrigin
 
 
 @pytest.mark.asyncio

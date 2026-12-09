@@ -103,7 +103,8 @@ sys.meta_path.insert(0, WithoutFoundation())
 
 from agent_gateway import app_gateway
 from agent_gateway.application.preparation import preload_web_modules
-from agent_gateway.southbound.orchestration.client import assemble_client, StaticAgentClient
+from agent_gateway.southbound.orchestration.client import assemble_client
+from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 from agent_gateway.extensions.runtime_management_extension.extension import register_extensions
 from agent_gateway.enterprise.team.abandoned_hold import (
     release_abandoned_holds, run_abandoned_hold_release_loop,
@@ -414,7 +415,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     from agent_gateway.extensions import redis
     from agent_gateway.storage_assembly import setup
     from agent_gateway.routing import agent_client, third_agent, session_metadata_remote, mcp_remote
-    from agent_gateway.southbound.orchestration import client as southbound_client
+    from agent_gateway.southbound.orchestration.static import client as static_client
     from agent_gateway.message_handler import message_handler
     from agent_gateway.channel_manager import channel_manager
     from agent_gateway.channel_manager.persistent_output import resolve_output_file
@@ -456,7 +457,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
             self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
             self.set_or_update_server_config = Mock()
             self.shared_directory_layout = shared_directory_layout
-    monkeypatch.setattr(southbound_client, 'build_static_client', StaticClient)
+    monkeypatch.setattr(static_client, 'build_static_client', StaticClient)
     selected = SimpleNamespace(connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')), set_or_update_server_config=Mock())
     extension = SimpleNamespace(metadata=SimpleNamespace(id='external', name='external'), get_client=lambda: selected) if extension_client else None
     if extension_client:

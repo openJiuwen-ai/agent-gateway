@@ -22,7 +22,7 @@ import aiohttp
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response, StreamingResponse
 
-from agent_gateway.southbound.orchestration.agent_manager import (
+from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentCreateFailed,
     AgentRuntime,
     AgentSandboxCleanupExhausted,

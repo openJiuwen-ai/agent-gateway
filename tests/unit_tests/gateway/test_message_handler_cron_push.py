@@ -594,7 +594,7 @@ async def test_enterprise_cron_create_routes_session_metadata(
         apply_invoke_ids_to_envelope,
     )
     from agent_gateway.routing import session_metadata_remote
-    from agent_gateway.southbound.orchestration.delegated_router import identity_from_envelope
+    from agent_gateway.southbound.orchestration.delegated.router import identity_from_envelope
 
     session_id = "web_session"
     session_route = ("group-1", "bot-1", "user-1")

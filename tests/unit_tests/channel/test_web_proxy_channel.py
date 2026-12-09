@@ -53,7 +53,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
 from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
-from agent_gateway.southbound.orchestration.agent_manager import (
+from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentCreateFailed,
     AgentFailure,
     AgentSandboxCleanupExhausted,
