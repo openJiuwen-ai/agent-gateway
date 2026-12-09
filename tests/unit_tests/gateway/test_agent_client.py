@@ -80,17 +80,26 @@ class PushFramesWebSocket:
 
 
 @pytest.mark.asyncio
-async def test_connect_logs_wire_diagnostics_without_raw_contents(monkeypatch, caplog):
+@pytest.mark.parametrize(
+    "level", [logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL],
+    ids=["debug", "info", "warning", "error", "critical"],
+)
+async def test_connect_logs_wire_diagnostics_without_raw_contents(monkeypatch, caplog, level):
     connection = PushFramesWebSocket()
     await connection.frames.put(json.dumps({
         "type": "event", "event": "connection.ack", "params": {"example": "test-ack-content"},
     }))
 
     async def connect(_uri, *, logger, **_kwargs):
-        logger.debug("= connection is OPEN")
-        logger.debug("= connection is %s", "CONNECTING")
-        logger.debug("> %s: %s", "Authorization", "test-header-content")
-        logger.debug("< %s", "test-frame-content")
+        logger.log(level, "= connection is OPEN")
+        logger.log(level, "= connection is %s", "CONNECTING")
+        logger.log(level, "> %s: %s", "Authorization", "test-header-content")
+        logger.log(level, "< %s", "test-frame-content")
+        try:
+            raise ValueError("test-exception-content")
+        except ValueError:
+            logger.log(level, "= connection is CLOSED", exc_info=True)
+        logger.log(level, "% received keepalive pong", stack_info=True)
         return connection
 
     monkeypatch.setattr("websockets.legacy.client.connect", connect)
@@ -105,6 +114,9 @@ async def test_connect_logs_wire_diagnostics_without_raw_contents(monkeypatch, c
     assert "= connection is CONNECTING" in caplog.messages
     assert "test-header-content" not in caplog.text
     assert "test-frame-content" not in caplog.text
+    assert "test-exception-content" not in caplog.text
+    assert "= connection is CLOSED" not in caplog.messages
+    assert "% received keepalive pong" not in caplog.messages
     assert "test-ack-content" not in caplog.text
 
 

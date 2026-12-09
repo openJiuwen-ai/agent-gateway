@@ -48,7 +48,7 @@ from agent_gateway.telemetry import (
 logger = logging.getLogger(__name__)
 _STREAM_TRAILING_MESSAGE_GRACE_SECONDS = 0.7
 _UNARY_REQUEST_TIMEOUT_SECONDS = AGENT_REQUEST_TIMEOUT_SECONDS
-_SAFE_WIRE_DEBUG_MESSAGES = frozenset({
+_SAFE_WIRE_MESSAGES = frozenset({
     "= connection is CONNECTING",
     "= connection is OPEN",
     "= connection is CLOSING",
@@ -61,14 +61,14 @@ _SAFE_WIRE_DEBUG_MESSAGES = frozenset({
 
 
 class _WireLogFilter(logging.Filter):
-    """Keep transport diagnostics without logging raw frames or handshake data."""
+    """Allow vetted transport diagnostics without frames, headers, or tracebacks."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if record.levelno >= logging.INFO:
-            return True
+        if record.exc_info or record.exc_text or record.stack_info:
+            return False
         if record.msg == "= connection is %s":
-            return record.getMessage() in _SAFE_WIRE_DEBUG_MESSAGES
-        return not record.args and isinstance(record.msg, str) and record.msg in _SAFE_WIRE_DEBUG_MESSAGES
+            return record.getMessage() in _SAFE_WIRE_MESSAGES
+        return not record.args and isinstance(record.msg, str) and record.msg in _SAFE_WIRE_MESSAGES
 
 
 _wire_logger = logging.getLogger(f"{__name__}.wire")
