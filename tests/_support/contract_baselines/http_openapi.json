@@ -4467,6 +4467,150 @@
         ]
       }
     },
+    "/api/v1/sessions/{session_id}/swarmflow/actions/pause": {
+      "post": {
+        "description": "暂停 swarmflow 运行（body.run_id）",
+        "operationId": "webhttp_swarmflow_pause_POST__sessions__session_id__swarmflow_actions_pause_api_v1_sessions__session_id__swarmflow_actions_pause_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "暂停 swarmflow 运行（body.run_id）",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/swarmflow/actions/resume": {
+      "post": {
+        "description": "恢复暂停的 swarmflow 运行（body.run_id）",
+        "operationId": "webhttp_swarmflow_resume_POST__sessions__session_id__swarmflow_actions_resume_api_v1_sessions__session_id__swarmflow_actions_resume_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "恢复暂停的 swarmflow 运行（body.run_id）",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/swarmflow/actions/stop": {
+      "post": {
+        "description": "停止 swarmflow 运行（body.run_id）",
+        "operationId": "webhttp_swarmflow_stop_POST__sessions__session_id__swarmflow_actions_stop_api_v1_sessions__session_id__swarmflow_actions_stop_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "停止 swarmflow 运行（body.run_id）",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/api/v1/sessions/{session_id}/team/history": {
       "get": {
         "description": "读取团队面板历史",
