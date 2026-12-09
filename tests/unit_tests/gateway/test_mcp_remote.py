@@ -157,15 +157,6 @@ def test_install_registers_only_the_registry_domain(reset_registry) -> None:
 
     assert isinstance(provider("mcp_registry"), McpRegistryRemoteProvider)
     after = external_providers.registered_domains()
-    assert "mcp_state" not in after
-    assert "mcp_credential" not in after
-
-
-
-    install()
-
-    assert isinstance(provider("mcp_registry"), McpRegistryRemoteProvider)
-    after = external_providers.registered_domains()
     # gateway 进程对这两域零消费：远端模式的 bridge 不加载、不注册它们
     assert "mcp_state" not in after
     assert "mcp_credential" not in after

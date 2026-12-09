@@ -82,23 +82,6 @@ def create_extension():
 """
 
 
-AUTH_ENTRY = """\
-from agent_gateway.extensions_v2.models import GatewayRequestOutput
-
-class Extension:
-    def register(self, registrar):
-        async def handler(event, ops, next_handler):
-            if event.event_input.headers.get("authorization") != "Bearer valid":
-                return GatewayRequestOutput(handled=True, route="deny", error={"code": "AUTH_REQUIRED"})
-            return await next_handler(event)
-
-        registrar.register_event_handler("gateway.request", handler)
-
-def create_extension():
-    return Extension()
-"""
-
-
 def _package_zip(
     tmp_path: Path,
     *,

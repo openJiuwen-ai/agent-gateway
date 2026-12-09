@@ -223,11 +223,6 @@ class _TestableScheduler(CronSchedulerService):
         return self._publish_team_idle_to_exec_channel(state)
 
     @property
-    def events(self):
-        """Expose _events for test assertions (G.CLS.11: access via subclass property)."""
-        return self._events
-
-    @property
     def boot_time(self):
         return self._boot_time
 

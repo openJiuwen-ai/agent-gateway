@@ -77,33 +77,14 @@ class IterableFakeWebSocket(FakeWebSocket):
 
 
 class GatewayServerProbe(GatewayServer):
-    def __init__(self, config: GatewayServerConfig, router) -> None:
-        super().__init__(config, router)
-        self._probe_on_message = None
-
-    def on_message(self, callback) -> None:
-        self._probe_on_message = callback
-        super().on_message(callback)
-
     def bind_request_client(self, request_id: str, ws, *, channel_id: str = "acp") -> None:
         self._request_to_client[(channel_id, request_id)] = ws
 
     def bind_session_client(self, session_id: str, ws, *, channel_id: str = "acp") -> None:
         self._session_to_client[(channel_id, session_id)] = ws
 
-    def bind_request_client_ws(self, request_id: str, ws, *, channel_id: str = "acp") -> None:
-        self._request_to_client[(channel_id, request_id)] = ws
-
     async def handle_raw_message_public(self, ws, raw: str, *, path: str = "/acp") -> None:
         await self._handle_raw_message(ws, raw, path, self.config.routes[path])
-
-    async def dispatch_public_message(self, msg: Any) -> bool:
-        if self._probe_on_message is None:
-            return False
-        result = self._probe_on_message(msg)
-        if hasattr(result, "__await__"):
-            result = await result
-        return bool(result)
 
     def get_acp_pending_request_contexts_for_test(self) -> list[Any]:
         return list(self._acp_bridge.request_contexts)
@@ -568,7 +549,7 @@ async def test_gateway_server_drops_when_request_ws_closed():
     server = build_server()
     old_ws = ClosedSendWebSocket()
     new_ws = FakeWebSocket()
-    server.bind_request_client_ws("req-closed", old_ws, channel_id="tui")
+    server.bind_request_client("req-closed", old_ws, channel_id="tui")
     server.bind_session_client("sess-reconnected", new_ws, channel_id="tui")
 
     await server.send(

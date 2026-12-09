@@ -133,10 +133,6 @@ class _TestMessageHandler(MessageHandler):
         coordinator = getattr(self, "_evolution_approval")
         return coordinator.queued_supplement(session_id)
 
-    def pop_user_message_nowait(self):
-        user_messages = getattr(self, "_user_messages")
-        return user_messages.get_nowait()
-
     def user_message_queue_empty(self) -> bool:
         user_messages = getattr(self, "_user_messages")
         return user_messages.empty()
@@ -179,9 +175,6 @@ class _TestMessageHandler(MessageHandler):
 
     async def _trigger_before_chat_request_hook(self, msg: Message) -> None:
         return None
-
-    async def prepare_agent_dispatch_message(self, msg: Message) -> Message:
-        return await self._prepare_agent_dispatch_message(msg)
 
 
 def _message(req_method: ReqMethod) -> Message:
