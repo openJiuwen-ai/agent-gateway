@@ -23,7 +23,7 @@ git -C ../agent-gateway-wt-rel01x branch --unset-upstream
 | `[project]` 的 `name` | `agent-gateway` | `openjiuwen-agent-gateway` |
 | `[project]` 的 `version` | `0.0.1` | 目标版本 |
 | `dependencies` | `openjiuwen>=…`，提交由 `[tool.uv.sources]` 固定 | `openjiuwen==<内核版本>` |
-| `dependencies` | `openjiuwen-e2a @ git+…#subdirectory=openjiuwen-e2a` | `openjiuwen-e2a==<协议包版本>` |
+| `dependencies` | `openjiuwen-e2a @ git+…#subdirectory=e2a-python-sdk` | `openjiuwen-e2a==<协议包版本>` |
 | `enterprise`、`test` 两个扩展 | `openjiuwen-runtime-foundation==…`，各一处 | `openjiuwen-runtime-foundation==<运行时版本>` |
 | `[tool.uv.sources]` | 含 `openjiuwen-e2a`、`openjiuwen` 的 git 源 | 整段删除 |
 

@@ -8,7 +8,7 @@ USER root
 ARG AGENT_CORE_REPOS=https://gitcode.com/openJiuwen/agent-core.git
 ARG AGENT_CORE_COMMIT=f3f8f576164cc405c046e43079c8ad00ee17f0c4
 ARG AGENT_PROTOCOL_REPOS=https://gitcode.com/openJiuwen/agent-protocol.git
-ARG AGENT_PROTOCOL_COMMIT=2bc6e46dedd0336e550a44be39303a2b7650959e
+ARG AGENT_PROTOCOL_COMMIT=908fe95eef6d43fcc702bb6ecada1845abfef01f
 ARG AGENT_RUNTIME_REPOS=https://gitcode.com/openJiuwen/agent-runtime.git
 ARG AGENT_RUNTIME_BRANCH=develop
 ARG PIP_EXTRA_ARGS="-i https://mirrors.aliyun.com/pypi/simple/"
@@ -45,7 +45,7 @@ RUN sed -i -E '/^[[:space:]]*"openjiuwen([>=<!~=]| @ |")/d' pyproject.toml \
 # 协议包 PyPI 名已是 openjiuwen-e2a，import 名仍是 e2a（packages.find include e2a*）。
 RUN uv pip install --system \
     "openjiuwen @ git+${AGENT_CORE_REPOS}@${AGENT_CORE_COMMIT}" \
-    "openjiuwen-e2a @ git+${AGENT_PROTOCOL_REPOS}@${AGENT_PROTOCOL_COMMIT}#subdirectory=openjiuwen-e2a" \
+    "openjiuwen-e2a @ git+${AGENT_PROTOCOL_REPOS}@${AGENT_PROTOCOL_COMMIT}#subdirectory=e2a-python-sdk" \
     "openjiuwen-runtime-foundation @ git+${AGENT_RUNTIME_REPOS}@${AGENT_RUNTIME_BRANCH}#subdirectory=foundation" \
     -e ".[a2a,enterprise]" \
     ${PIP_EXTRA_ARGS}
