@@ -232,6 +232,11 @@ class _SandboxLifecycle:
     # retired_started_at uses loop.time() and cannot be compared across
     # processes or reported to operators, so the leak age needs its own stamp.
     orphan_detected_at: float = 0.0
+    # Delete attempts made from the observability loop after the sandbox was
+    # already an orphan. Only reported, never used to stop retrying: an orphan
+    # wedged behind the retired-instance fence blocks every later create for
+    # that user, so giving up costs more than one more cheap delete request.
+    orphan_retry_rounds: int = 0
     retired_last_error: str = ""
     delete_retry_at: float | None = None
     retirement_task: asyncio.Task[None] | None = None
@@ -370,6 +375,13 @@ _SANDBOX_INVENTORY_INTERVAL_SECONDS = 300.0
 # 稳态孤儿每 N 轮重报一次（300s × 12 = 1 小时）。只在孤儿存在时生效，避免
 # 泄漏时长停在首次上报的数值，同时不让告警按 5 分钟节奏轰炸。
 _ORPHAN_REPORT_EVERY_PASSES = 12
+# 单轮孤儿删除重试的时间上限。正常情况（几十个孤儿 × 同步删除的数百毫秒）
+# 远低于此值；只有在平台侧堆积出成百上千个删不掉的沙箱时才会触顶，此时
+# 剩下的留给下一轮，而不是让本轮把巡检周期撑爆。
+_ORPHAN_DELETE_RETRY_BUDGET_SECONDS = 60.0
+# 孤儿数超过此值说明问题已不在 Gateway 的重试能力范围内：清理路径只在上游
+# 平台恢复后才会成功，应由平台侧排查，而不是让告警继续按常规级别上报。
+_ORPHAN_ESCALATION_THRESHOLD = 50
 
 # 注册中心写操作的指数退避重试：初始 1s、倍率 2、上限 30s。
 # 连接类错误（RegistryConnectionError / 5xx）按此退避重试直至成功、agent 被
@@ -3267,6 +3279,18 @@ class ManagedRouter(SouthboundAgentClient):
                 counts["failed"] += 1
         return counts
 
+    def _orphan_lifecycles(self) -> list[_SandboxLifecycle]:
+        """Lifecycles still holding an orphan: delete retries exhausted.
+
+        Single source of truth for "is this an orphan" -- reporting and retry
+        must agree, or the inventory would list sandboxes nothing retries.
+        """
+        return [
+            lifecycle
+            for lifecycle in self._sandbox_lifecycles.values()
+            if lifecycle.retired_exhausted and lifecycle.retired_instance
+        ]
+
     def _orphan_sandbox_details(self) -> list[dict[str, Any]]:
         """Describe sandboxes Gateway gave up deleting but that may still exist.
 
@@ -3279,9 +3303,7 @@ class ManagedRouter(SouthboundAgentClient):
         """
         now = time.time()
         orphans: list[dict[str, Any]] = []
-        for lifecycle in self._sandbox_lifecycles.values():
-            if not lifecycle.retired_exhausted or not lifecycle.retired_instance:
-                continue
+        for lifecycle in self._orphan_lifecycles():
             detected_at = float(lifecycle.orphan_detected_at or 0.0)
             orphans.append({
                 "sandbox_id": lifecycle.retired_instance,
@@ -3291,8 +3313,46 @@ class ManagedRouter(SouthboundAgentClient):
                 "age_since_detected_s": (
                     round(max(0.0, now - detected_at), 3) if detected_at > 0 else 0.0
                 ),
+                "retry_rounds": int(getattr(lifecycle, "orphan_retry_rounds", 0) or 0),
             })
         return orphans
+
+    async def _retry_orphan_deletes_once(self, deadline: float) -> int:
+        """Retry deleting orphans until ``deadline``; return how many were tried.
+
+        An orphan is only given up after the delete budget is exhausted, which
+        in practice means the platform was unreachable. The fence it leaves
+        behind blocks every later create for that user, so a cheap periodic
+        retry is what lets them recover once the platform does.
+
+        Never stops retrying an orphan: the cost of one more request is far
+        below the cost of a permanently wedged user. ``deadline`` only bounds
+        one pass so a platform-side pile-up cannot stretch the loop past its
+        interval; whatever is left is picked up by the next pass.
+        """
+        loop = asyncio.get_running_loop()
+        attempted = 0
+        for lifecycle in self._orphan_lifecycles():
+            if loop.time() >= deadline:
+                break
+            if self._closed or not lifecycle.retired_instance:
+                continue
+            rounds = int(getattr(lifecycle, "orphan_retry_rounds", 0) or 0) + 1
+            lifecycle.orphan_retry_rounds = rounds
+            attempted += 1
+            try:
+                # Ask before deleting: the platform may already have removed
+                # the sandbox, and an explicit absence is the one result that
+                # clears the fence without another delete request.
+                if await self._observe_retired_sandbox(lifecycle, allow_retry=False):
+                    continue
+                await self._request_sandbox_delete(lifecycle)
+            except Exception:  # noqa: BLE001 - one bad orphan must not stop the pass
+                logger.exception(
+                    "Orphan sandbox delete retry failed: instance_id=%s round=%s",
+                    lifecycle.retired_instance, rounds,
+                )
+        return attempted
 
     async def _sandbox_observability_loop(self) -> None:
         """Report sandbox inventory and orphans when they change, plus one baseline.
@@ -3308,6 +3368,15 @@ class ManagedRouter(SouthboundAgentClient):
             try:
                 counts = await self._live_sandbox_counts()
                 orphans = self._orphan_sandbox_details()
+                # Retrying before reporting means the inventory reflects the
+                # pass's outcome: an orphan this pass finally deleted no longer
+                # shows up as still leaking.
+                if orphans:
+                    loop = asyncio.get_running_loop()
+                    await self._retry_orphan_deletes_once(
+                        loop.time() + _ORPHAN_DELETE_RETRY_BUDGET_SECONDS
+                    )
+                    orphans = self._orphan_sandbox_details()
             except Exception:  # noqa: BLE001 - one bad pass must not kill the loop
                 logger.exception("[AgentOS] sandbox inventory pass failed")
                 await asyncio.sleep(_SANDBOX_INVENTORY_INTERVAL_SECONDS)
@@ -3338,15 +3407,29 @@ class ManagedRouter(SouthboundAgentClient):
             orphan_pass_count += 1
             if changed or periodic:
                 known = previous_orphans or set()
+                # Past the threshold the cleanup path is no longer the
+                # bottleneck: deletes only succeed once the platform itself
+                # recovers, so say so instead of implying Gateway can fix it.
+                escalated = len(orphans) > _ORPHAN_ESCALATION_THRESHOLD
+                if escalated:
+                    level = logging.ERROR
+                elif changed and orphans:
+                    level = logging.WARNING
+                else:
+                    level = logging.INFO
                 log_agentos(
                     logger,
-                    logging.WARNING if changed and orphans else logging.INFO,
+                    level,
                     "sandbox.orphan.inventory",
                     count=len(orphans),
                     sandbox_ids=",".join(sorted(orphan_ids)),
                     max_age_since_detected_s=max(
                         (o["age_since_detected_s"] for o in orphans), default=0.0,
                     ),
+                    max_retry_rounds=max(
+                        (o["retry_rounds"] for o in orphans), default=0,
+                    ),
+                    escalated=escalated,
                     added=",".join(sorted(orphan_ids - known)),
                     removed=",".join(sorted(known - orphan_ids)),
                 )

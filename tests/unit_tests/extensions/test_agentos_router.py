@@ -6693,6 +6693,117 @@ async def test_orphan_inventory_reports_leak_age() -> None:
 
 
 @pytest.mark.asyncio
+async def test_orphan_delete_retry_is_attempted_and_counted() -> None:
+    """巡检遇到孤儿必须再试一次删除，并累计重试轮数。
+
+    孤儿只在删除预算耗尽后产生，通常意味着平台当时不可达；它留下的
+    retired_instance 栅栏会挡住该用户后续所有创建，因此平台恢复后必须
+    还有机会重试，否则用户永久卡在“正在创建”。
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-leak", retired_exhausted=True,
+        orphan_detected_at=time.time() - 300.0, retired_delete_attempts=20,
+        orphan_retry_rounds=0, retired_last_error="", delete_retry_at=None,
+    )
+    # 平台仍持有该沙箱：observe 不会清栅栏，必须真的发删除请求。
+    client._managed_control.query = AsyncMock(return_value={"status": "running"})
+    try:
+        attempted = await client._retry_orphan_deletes_once(
+            asyncio.get_running_loop().time() + 60.0
+        )
+        rounds = client._sandbox_lifecycles["a"].orphan_retry_rounds
+    finally:
+        await client.shutdown()
+
+    assert attempted == 1, attempted
+    assert rounds == 1, rounds
+    assert "sbx-leak" in backend.delete_calls, backend.delete_calls
+
+
+@pytest.mark.asyncio
+async def test_orphan_retry_skips_delete_when_platform_reports_absence() -> None:
+    """平台已确认沙箱消失时不得再发删除请求。
+
+    明确的“不存在”是唯一能安全清栅栏的结果，此时多发一次删除只会给
+    正在恢复的平台增加无谓负载。
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        retired_instance="sbx-gone", retired_exhausted=True,
+        orphan_detected_at=time.time() - 60.0, retired_delete_attempts=20,
+        orphan_retry_rounds=0, retired_last_error="", delete_retry_at=None,
+    )
+    client._sandbox_lifecycles["a"] = lifecycle
+    client._managed_control.query = AsyncMock(side_effect=AgentNotFoundError("gone"))
+    try:
+        attempted = await client._retry_orphan_deletes_once(
+            asyncio.get_running_loop().time() + 60.0
+        )
+    finally:
+        await client.shutdown()
+
+    assert attempted == 1, attempted
+    assert backend.delete_calls == [], backend.delete_calls
+
+
+@pytest.mark.asyncio
+async def test_orphan_retry_never_gives_up_on_an_orphan() -> None:
+    """孤儿重试不得设总轮数上限。
+
+    放弃一个孤儿的代价是该用户永久不可用，远高于每 5 分钟一次删除请求；
+    因此上限只约束单轮耗时（deadline），不约束累计轮数。
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-stuck", retired_exhausted=True,
+        orphan_detected_at=time.time() - 3600.0, retired_delete_attempts=20,
+        orphan_retry_rounds=500, retired_last_error="", delete_retry_at=None,
+    )
+    client._managed_control.query = AsyncMock(return_value={"status": "running"})
+    try:
+        for _ in range(3):
+            await client._retry_orphan_deletes_once(
+                asyncio.get_running_loop().time() + 60.0
+            )
+        rounds = client._sandbox_lifecycles["a"].orphan_retry_rounds
+    finally:
+        await client.shutdown()
+
+    assert rounds == 503, rounds
+    assert backend.delete_calls.count("sbx-stuck") == 3, backend.delete_calls
+
+
+@pytest.mark.asyncio
+async def test_orphan_retry_stops_at_pass_deadline() -> None:
+    """单轮重试必须受 deadline 约束，不能把巡检周期撑爆。
+
+    平台侧堆积出大量删不掉的沙箱时，本轮只处理到时间上限为止，其余留给
+    下一轮 —— 这不是放弃，只是避免单轮耗时超过 5 分钟的巡检间隔。
+    """
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    for i in range(5):
+        client._sandbox_lifecycles[f"k{i}"] = SimpleNamespace(
+            retired_instance=f"sbx-{i}", retired_exhausted=True,
+            orphan_detected_at=time.time() - 60.0, retired_delete_attempts=20,
+            orphan_retry_rounds=0, retired_last_error="", delete_retry_at=None,
+        )
+    client._managed_control.query = AsyncMock(return_value={"status": "running"})
+    try:
+        # deadline 已过：本轮一个都不该处理。
+        attempted = await client._retry_orphan_deletes_once(
+            asyncio.get_running_loop().time() - 1.0
+        )
+    finally:
+        await client.shutdown()
+
+    assert attempted == 0, attempted
+
+
+@pytest.mark.asyncio
 async def test_orphan_inventory_empty_without_orphans() -> None:
     """无孤儿时清单为空。"""
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
