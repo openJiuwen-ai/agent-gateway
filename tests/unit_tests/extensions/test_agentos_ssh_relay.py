@@ -97,9 +97,6 @@ class StubSshRelay:
         self.backend_host = backend_host
         self.backend_port = backend_port
 
-    def backend_username(self, instance_id: str) -> str:
-        return "agentos"
-
     async def run(
         self,
         session: Any,
