@@ -799,6 +799,30 @@ _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True,
         bind_session_param=True,
     ),
+    # SwarmFlow 运行控制（详情面板任务进度的暂停/恢复/停止）：企业 HTTP 传输的
+    # 北向入口，缺行时前端请求 404，控制到不了 AgentServer。南向 rest_map 已有
+    # 同 method 三行（gateway→AgentServer 组装），北向必须成对提供。
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/pause", "swarmflow.pause",
+        "sessions", "暂停 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/resume", "swarmflow.resume",
+        "sessions", "恢复暂停的 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/stop", "swarmflow.stop",
+        "sessions", "停止 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
     # 不挂 status / select_model：那是个人版「话题专用模型」设置（含 api_key 回显），
     # 企业版模型走 Manager 模板 template_id；个人版仍走 WebSocket 同名 RPC。
     WebHttpMappedRoute(
