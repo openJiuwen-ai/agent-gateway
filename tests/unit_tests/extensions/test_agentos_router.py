@@ -6247,6 +6247,22 @@ def _events(caplog, name: str) -> list[logging.LogRecord]:
     return [r for r in caplog.records if name in r.getMessage()]
 
 
+async def _wait_for_events(
+    caplog, name: str, expected: int, timeout: float = 2.0,
+) -> list[logging.LogRecord]:
+    """Poll until ``expected`` events of ``name`` were emitted, instead of sleeping.
+
+    A fixed sleep races the loop's first pass under load.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        lines = _events(caplog, name)
+        if len(lines) >= expected:
+            return lines
+        await asyncio.sleep(0.01)
+    return _events(caplog, name)
+
+
 @pytest.mark.asyncio
 async def test_live_sandbox_counts_are_read_only_and_keep_idle_clock() -> None:
     """统计存量不得影响空闲回收判定。
@@ -6851,19 +6867,6 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
         orphan_detected_at=now - 600.0, retired_delete_attempts=20,
     )
 
-    async def _wait_for_lines(expected: int, timeout: float = 2.0) -> list:
-        """Poll until the loop emitted ``expected`` lines, instead of sleeping.
-
-        A fixed sleep races the loop's first pass under load.
-        """
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            lines = _events(caplog, "sandbox.orphan.inventory")
-            if len(lines) >= expected:
-                return lines
-            await asyncio.sleep(0.01)
-        return _events(caplog, "sandbox.orphan.inventory")
-
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
@@ -6872,7 +6875,7 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
                 managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 1000
             ):
                 task = asyncio.create_task(client._sandbox_observability_loop())
-                first = await _wait_for_lines(1)
+                first = await _wait_for_events(caplog, "sandbox.orphan.inventory", 1)
 
                 # A 消失，B 出现：数量仍是 1。
                 client._sandbox_lifecycles.pop("a")
@@ -6880,7 +6883,7 @@ async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> N
                     retired_instance="sbx-B", retired_exhausted=True,
                     orphan_detected_at=now, retired_delete_attempts=20,
                 )
-                second = await _wait_for_lines(2)
+                second = await _wait_for_events(caplog, "sandbox.orphan.inventory", 2)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     finally:
@@ -6910,15 +6913,6 @@ async def test_steady_orphan_is_reported_periodically(caplog) -> None:
         orphan_detected_at=time.time() - 3600.0, retired_delete_attempts=20,
     )
 
-    async def _wait_for_lines(expected: int, timeout: float = 2.0) -> list:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            lines = _events(caplog, "sandbox.orphan.inventory")
-            if len(lines) >= expected:
-                return lines
-            await asyncio.sleep(0.01)
-        return _events(caplog, "sandbox.orphan.inventory")
-
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(
@@ -6927,7 +6921,7 @@ async def test_steady_orphan_is_reported_periodically(caplog) -> None:
                 managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 3
             ):
                 task = asyncio.create_task(client._sandbox_observability_loop())
-                lines = await _wait_for_lines(2)
+                lines = await _wait_for_events(caplog, "sandbox.orphan.inventory", 2)
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
     finally:
