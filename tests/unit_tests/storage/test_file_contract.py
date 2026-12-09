@@ -1,0 +1,125 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+"""Contracts shared by file layouts and compatibility with on-disk data."""
+
+import asyncio
+import json
+
+import pytest
+from ruamel.yaml import YAML
+
+from agent_gateway.storage import (
+    DuplicateRecordError,
+    FileLayout,
+    FilePersistentBackend,
+    StoreLayout,
+    StoreRegistry,
+)
+
+
+def backend(layout):
+    registry = StoreRegistry()
+    registry.register("records", StoreLayout(file=layout))
+    return FilePersistentBackend(registry=registry)
+
+
+@pytest.fixture(params=["json-map", "json-list", "json-wrapped", "yaml-map"])
+def file_store(request, tmp_path):
+    kind = request.param
+    file_format = "yaml" if kind == "yaml-map" else "json"
+    layout = FileLayout(
+        path=str(tmp_path / f"records.{file_format}"),
+        format=file_format,
+        shape="map" if kind.endswith("map") else "list",
+        key_fields=("id",),
+        yaml_pointer="/records" if file_format == "yaml" else "",
+        json_document_key="records" if kind == "json-wrapped" else "",
+    )
+    return backend(layout), layout
+
+
+async def test_reopened_store_preserves_shallow_update(file_store):
+    store, layout = file_store
+    key = {"id": "alpha"}
+    await store.create("records", {
+        **key, "owner": "team", "options": {"old": True}, "note": "before",
+    })
+    patched = await store.update("records", key, {"options": {"new": True}, "note": None})
+    await store.close()
+
+    expected = {**key, "owner": "team", "options": {"new": True}, "note": None}
+    assert patched == expected
+    assert await backend(layout).get("records", key) == expected
+
+
+async def test_duplicate_and_missing_mutations_preserve_state(file_store):
+    store, layout = file_store
+    row = {"id": "alpha", "value": "original"}
+    await store.create("records", row)
+
+    with pytest.raises(DuplicateRecordError):
+        await store.create("records", {"id": "alpha", "value": "replacement"})
+    assert await store.update("records", {"id": "absent"}, {"value": "new"}) is None
+    assert await store.delete("records", {"id": "absent"}) is False
+    assert await backend(layout).list("records") == [row]
+
+    assert await store.delete("records", {"id": "alpha"}) is True
+    assert await backend(layout).get("records", {"id": "alpha"}) is None
+
+
+async def test_filter_sort_and_page_across_partitioned_files(tmp_path):
+    layout = FileLayout(
+        path=str(tmp_path / "{scope}" / "records.json"), key_fields=("id",), shape="list",
+    )
+    store = backend(layout)
+    rows = [
+        {"scope": "first", "id": "same", "enabled": True, "rank": 10},
+        {"scope": "second", "id": "same", "enabled": True, "rank": 30},
+        {"scope": "second", "id": "other", "enabled": False, "rank": 40},
+    ]
+    for row in rows:
+        await store.create("records", row)
+
+    assert await store.list(
+        "records", filters={"enabled": True}, order_by="rank DESC", offset=1, limit=1,
+    ) == [rows[0]]
+    assert await store.delete("records", {"scope": "second", "id": "same"}) is True
+    assert await store.get("records", {"scope": "first", "id": "same"}) == rows[0]
+
+
+async def test_reads_legacy_wrapped_rows_and_writes_versioned_document(tmp_path):
+    path = tmp_path / "jobs.json"
+    path.write_text(
+        json.dumps({"version": 1, "owner": "scheduler", "jobs": [{"id": "job", "enabled": True}]}),
+        encoding="utf-8",
+    )
+    store = backend(FileLayout(
+        path=str(path), shape="list", key_fields=("id",), json_document_key="jobs",
+    ))
+    assert await store.get("records", {"id": "job"}) == {"id": "job", "enabled": True}
+    await store.update("records", {"id": "job"}, {"enabled": False})
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "version": 1, "jobs": [{"id": "job", "enabled": False}],
+    }
+
+
+async def test_yaml_scalar_edit_leaves_sibling_sections_intact(tmp_path):
+    path = tmp_path / "settings.yaml"
+    path.write_text("profile:\n  language: zh\n  enabled: true\nsibling: retained\n", encoding="utf-8")
+    store = backend(FileLayout(
+        path=str(path), format="yaml", yaml_pointer="/profile/language", yaml_scalar_field="value",
+    ))
+    assert await store.get("records", {}) == {"value": "zh"}
+    await store.update("records", {}, {"value": "en"})
+    assert YAML(typ="safe").load(path.read_text(encoding="utf-8")) == {
+        "profile": {"language": "en", "enabled": True}, "sibling": "retained",
+    }
+
+
+async def test_concurrent_creates_from_separate_instances_keep_both_records(tmp_path):
+    layout = FileLayout(path=str(tmp_path / "records.json"), key_fields=("id",))
+    first, second = {"id": "first", "value": 1}, {"id": "second", "value": 2}
+    await asyncio.gather(
+        backend(layout).create("records", first),
+        backend(layout).create("records", second),
+    )
+    assert await backend(layout).list("records", order_by="id") == [first, second]
