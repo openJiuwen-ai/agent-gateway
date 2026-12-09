@@ -479,8 +479,13 @@ class MessageHandler(ABC):
         # 投递时按 session_id 取最近发起者兜底（并发时可能取到另一 human，仅投错人不泄漏）。
         self._session_last_originator: dict[str, tuple[str, str]] = {}
         self._acp_session_aliases: dict[str, str] = {}  # external_session_id -> internal_session_id
+        # 1:1 inverse index (internal_session_id -> external_session_id). Lets a
+        # Session deletion drop its alias without scanning the map above, and
+        # keeps the reverse lookup below constant time on the ACP event hot path.
+        self._acp_alias_by_internal: dict[str, str] = {}
         self._acp_session_alias_lock = asyncio.Lock()
         self._external_session_aliases: dict[tuple[str, str], str] = {}
+        self._external_alias_by_internal: dict[str, tuple[str, str]] = {}
         self._external_session_alias_lock = asyncio.Lock()
 
         # per-channel 控制状态：支持 \new_session / \mode 指令。
@@ -1118,6 +1123,23 @@ class MessageHandler(ABC):
             return None
         return self._session_last_originator.get(str(session_id))
 
+    def forget_session_aliases(self, session_id: str | None) -> None:
+        """Drop the external-id alias of a session that no longer exists.
+
+        Keep this method synchronous. The rebinding guard relies on event-loop
+        atomicity: no ``await`` may split its inverse-index removal from the
+        forward-alias check.
+        """
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        external = self._acp_alias_by_internal.pop(sid, None)
+        if external is not None and self._acp_session_aliases.get(external) == sid:
+            self._acp_session_aliases.pop(external, None)
+        key = self._external_alias_by_internal.pop(sid, None)
+        if key is not None and self._external_session_aliases.get(key) == sid:
+            self._external_session_aliases.pop(key, None)
+
     def forget_session_context(self, session_id: str | None) -> None:
         """Drop the cached query/originator for a session that no longer exists."""
         sid = str(session_id or "").strip()
@@ -1563,7 +1585,14 @@ class MessageHandler(ABC):
                     resolved = await self._allocate_channel_session(
                         msg, ChannelControlState(mode=mode)
                     )
+                    previous_key = self._external_alias_by_internal.get(resolved)
+                    if (
+                        previous_key is not None and previous_key != key
+                        and self._external_session_aliases.get(previous_key) == resolved
+                    ):
+                        self._external_session_aliases.pop(previous_key, None)
                     self._external_session_aliases[key] = resolved
+                    self._external_alias_by_internal[resolved] = key
         metadata = dict(msg.metadata or {})
         metadata.setdefault("external_session_id", external_id)
         msg.metadata = metadata
@@ -3638,7 +3667,14 @@ class MessageHandler(ABC):
                 return cached, cached != external
 
             ensured = await self._ensure_acp_agent_session()
+            previous_external = self._acp_alias_by_internal.get(ensured)
+            if (
+                previous_external is not None and previous_external != external
+                and self._acp_session_aliases.get(previous_external) == ensured
+            ):
+                self._acp_session_aliases.pop(previous_external, None)
             self._acp_session_aliases[external] = ensured
+            self._acp_alias_by_internal[ensured] = external
             return ensured, ensured != external
 
     async def _prepare_agent_dispatch_message(self, msg: "Message") -> "Message":
@@ -3687,10 +3723,7 @@ class MessageHandler(ABC):
         if original:
             return original
 
-        for external, internal in self._acp_session_aliases.items():
-            if internal == sid:
-                return external
-        return sid
+        return self._acp_alias_by_internal.get(sid, sid)
 
     @staticmethod
     def resolve_at_file_references(
@@ -7486,16 +7519,14 @@ class MessageHandler(ABC):
         self._disconnect_cancel_tasks.clear()
         self._evolution_approval.clear_all()
         self._session_last_user_query.clear()
-        # 同族会话级缓存一并清理：MessageHandler 是进程内单例，停机后重新
-        # start_forwarding 会复用同一实例，残留的发起者/会话别名会把请求
-        # 指回已经消失的会话，也是这些表在运行期唯一的回收点。
-        # 两张别名表在运行期由各自的锁保护，停机清空同样持锁，避免在飞协程
-        # 在清空之后回填一条残留别名。
+        # 转发重启会复用同一实例；在各自的锁内一起清空别名和反向索引。
         self._session_last_originator.clear()
         async with self._acp_session_alias_lock:
             self._acp_session_aliases.clear()
+            self._acp_alias_by_internal.clear()
         async with self._external_session_alias_lock:
             self._external_session_aliases.clear()
+            self._external_alias_by_internal.clear()
         # 在飞的 host 请求等不到 SESSION_REQUEST_COMPLETED_EVENT（:4078 是它唯一的
         # 弹出点），停机后这些 request_id 再也不会命中，留着只是残留。
         self._awaiting_host_completion.clear()

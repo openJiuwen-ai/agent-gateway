@@ -16,6 +16,23 @@ from agent_gateway.common.request_identity import apply_routing_metadata
 _SESSION_TARGET_METHODS = frozenset({"session.archive", "session.unarchive", "session.delete"})
 
 
+def release_session_alias_hook(resolve_message_handler):
+    """Build the ``on_session_deleted`` hook that frees external-id aliases.
+
+    ACP session ids and a2a context ids are translated onto internal product
+    Sessions and cached by the message handler. A deleted Session never comes
+    back, so those aliases are released as soon as the deletion is confirmed.
+    """
+
+    async def hook(_project_id, session_id):
+        handler = resolve_message_handler()
+        forget = getattr(handler, "forget_session_aliases", None)
+        if callable(forget):
+            forget(session_id)
+
+    return hook
+
+
 def release_session_context_hook(resolve_message_handler):
     """Build the ``on_session_deleted`` hook that frees per-session context.
 
@@ -32,6 +49,31 @@ def release_session_context_hook(resolve_message_handler):
             forget(session_id)
 
     return hook
+
+
+def compose_session_deleted_hooks(*hooks):
+    """Compose one or more ``(project_id, session_id)`` deletion hooks.
+
+    A hook may receive the same Session more than once: an immediate RPC
+    confirmation and a later lifecycle poll can both observe the deletion.
+    Implementations must therefore be idempotent.
+    """
+    active = [hook for hook in hooks if callable(hook)]
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+
+    async def combined(project_id, session_id):
+        for hook in active:
+            try:
+                await hook(project_id, session_id)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "session deletion follow-up failed", exc_info=True
+                )
+
+    return combined
 
 
 def _session_target_error(method: str, params: dict) -> str | None:
@@ -145,6 +187,8 @@ def register_lifecycle_handlers(
     watcher passes ``refresh=False`` when nothing forces a new lookup.
     """
     watchers = {}
+    watcher_contexts = {}
+    pending_deletes = {}
 
     async def call(method, params, session_id, user_id, ws=None):
         routing = getattr(ws, "_web_routing", None)
@@ -178,7 +222,7 @@ def register_lifecycle_handlers(
             if scope_key(channel.connection_user_id(ws), ws) == scope
         ]
 
-    async def watch(user_id, scope):
+    async def watch(user_id, scope, watch_ws):
         revisions = {}
         # Per-recipient replay state: (id(ws), event, resource) -> (ws, revision).
         # Holding ws keeps a new socket that reuses its id() from inheriting it.
@@ -187,13 +231,17 @@ def register_lifecycle_handlers(
         first = True
         while True:
             clients = scoped_clients(user_id, scope)
-            if not clients:
+            pending = pending_deletes.get(scope, set())
+            if not clients and not pending:
+                return
+            poll_ws = clients[0] if clients else watcher_contexts.get(scope) or watch_ws
+            if poll_ws is None:
                 return
             live = {id(ws) for ws in clients}
             delivered = {key: value for key, value in delivered.items() if key[0] in live}
             try:
                 ok, response = await call(
-                    "project.lifecycle", {"events": True}, None, user_id, clients[0]
+                    "project.lifecycle", {"events": True}, None, user_id, poll_ws
                 )
                 if ok:
                     # A connection may join or disconnect while the poll is in flight.
@@ -247,6 +295,20 @@ def register_lifecycle_handlers(
                         if completed and kind in {"archive", "delete"} and revision > previous:
                             if event.startswith("session."):
                                 mark_sessions_idle([resource_id])
+                                if kind == "delete" and on_session_deleted is not None:
+                                    try:
+                                        await on_session_deleted(
+                                            str(payload.get("project_id") or ""),
+                                            resource_id,
+                                        )
+                                    except Exception:
+                                        logging.getLogger(__name__).warning(
+                                            "session deletion follow-up failed", exc_info=True
+                                        )
+                                if kind == "delete":
+                                    pending_deletes.get(scope, set()).discard(resource_id)
+                                    if not pending_deletes.get(scope):
+                                        pending_deletes.pop(scope, None)
                         if first and not recipient_scoped:
                             continue
                         if scoped_project:
@@ -323,10 +385,20 @@ def register_lifecycle_handlers(
 
     def ensure_watch(user_id, ws=None):
         owner = scope_key(user_id, ws)
+        if ws is not None:
+            watcher_contexts[owner] = ws
         if owner not in watchers or watchers[owner].done():
             watchers[owner] = asyncio.create_task(
-                watch(user_id, owner), name="web-lifecycle-events"
+                watch(user_id, owner, watcher_contexts.get(owner)), name="web-lifecycle-events"
             )
+            task = watchers[owner]
+
+            def discard_context(done, owner=owner):
+                if watchers.get(owner) is done:
+                    watchers.pop(owner, None)
+                    watcher_contexts.pop(owner, None)
+
+            task.add_done_callback(discard_context)
 
     channel.ensure_lifecycle_watch = ensure_watch
 
@@ -361,6 +433,7 @@ def register_lifecycle_handlers(
     def handler(method):
         async def handle(ws, req_id, params, session_id, user_id=None):
             ensure_watch(user_id, ws)
+            scope = scope_key(user_id, ws)
             if not isinstance(params, dict):
                 await channel.send_response(
                     ws,
@@ -412,13 +485,23 @@ def register_lifecycle_handlers(
             }:
                 # (project_id, session_id) of each deleted conversation, before the caller hears back.
                 for item in payload.get("results", [payload]):
-                    if item.get("ok", True) and item.get("session_id"):
+                    if not (
+                        isinstance(item, dict)
+                        and item.get("ok", True)
+                        and item.get("session_id")
+                    ):
+                        continue
+                    if _lifecycle_item_pending(item):
+                        pending_deletes.setdefault(scope, set()).add(str(item["session_id"]))
+                    else:
                         try:
                             await on_session_deleted(str(item.get("project_id") or ""), item["session_id"])
                         except Exception:
                             logging.getLogger(__name__).warning(
                                 "session deletion follow-up failed", exc_info=True
                             )
+                if pending_deletes.get(scope):
+                    ensure_watch(user_id, ws)
             await channel.send_response(
                 ws,
                 req_id,

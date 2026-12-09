@@ -6061,15 +6061,18 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("project.remove", _project_remove)
     channel.register_method("project.restore", _project_restore)
     from agent_gateway.channel_manager.web.lifecycle_handlers import (
+        compose_session_deleted_hooks,
         register_lifecycle_handlers,
+        release_session_alias_hook,
         release_session_context_hook,
     )
     register_lifecycle_handlers(
         channel,
         lambda: _resolve(agent_client),
         lambda: _resolve(cron_controller),
-        on_session_deleted=release_session_context_hook(
-            lambda: _resolve(message_handler)
+        on_session_deleted=compose_session_deleted_hooks(
+            release_session_alias_hook(lambda: _resolve(message_handler)),
+            release_session_context_hook(lambda: _resolve(message_handler)),
         ),
     )
     channel.register_method("project.pinned_sessions", _project_pinned_sessions)
