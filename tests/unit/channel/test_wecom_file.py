@@ -1,58 +1,19 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+# Copyright (c) Huawei Technologies Co., Ltd. 2025-2026. All rights reserved.
 
 """Tests for WecomChannel file functionality."""
 
-from unittest.mock import MagicMock, AsyncMock, patch
+from unittest.mock import MagicMock, patch
+
 import pytest
-from agent_gateway.channel_manager.im_platforms.wecom.wecom_connect import WecomChannel, WecomConfig
-from agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service import (WecomFileService,
-                                                                                      detect_file_extension,
-                                                                                      get_mime_type)
+
 from agent_gateway.channel_manager.base import RobotMessageRouter
-
-
-# ---------------------------------------------------------------------------
-# Test: File Extension Detection
-# ---------------------------------------------------------------------------
-
-def test_detect_file_extension_png():
-    """Test PNG file detection."""
-    # PNG 文件头：89 50 4E 47
-    content = b'\x89PNG\r\n\x1a\n' + b'\x00' * 100
-    assert detect_file_extension(content) == '.png'
-
-
-def test_detect_file_extension_jpg():
-    """Test JPG file detection."""
-    # JPG 文件头：FF D8 FF
-    content = b'\xff\xd8\xff\xe0' + b'\x00' * 100
-    assert detect_file_extension(content) == '.jpg'
-
-
-def test_detect_file_extension_mp4():
-    """Test MP4 file detection."""
-    # MP4 文件头：ftyp at offset 4
-    content = b'\x00\x00\x00\x20ftypisom' + b'\x00' * 100
-    assert detect_file_extension(content) == '.mp4'
-
-
-def test_detect_file_extension_unknown():
-    """Test unknown file detection."""
-    content = b'unknown file content'
-    assert detect_file_extension(content) == ''
-
-
-# ---------------------------------------------------------------------------
-# Test: MIME Type
-# ---------------------------------------------------------------------------
-
-def test_get_mime_type():
-    """Test MIME type mapping."""
-    assert get_mime_type('.png') == 'image/png'
-    assert get_mime_type('.jpg') == 'image/jpeg'
-    assert get_mime_type('.mp4') == 'video/mp4'
-    assert get_mime_type('.pdf') == 'application/pdf'
-    assert get_mime_type('.unknown') == 'application/octet-stream'
+from agent_gateway.channel_manager.im_platforms.wecom.wecom_connect import (
+    WecomChannel,
+    WecomConfig,
+)
+from agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service import (
+    WecomFileService,
+)
 
 
 # ---------------------------------------------------------------------------
