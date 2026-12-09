@@ -6247,8 +6247,24 @@ def _events(caplog, name: str) -> list[logging.LogRecord]:
     return [r for r in caplog.records if name in r.getMessage()]
 
 
+async def _wait_for_events(
+    caplog, name: str, expected: int, timeout: float = 2.0,
+) -> list[logging.LogRecord]:
+    """Poll until ``expected`` events of ``name`` were emitted, instead of sleeping.
+
+    A fixed sleep races the loop's first pass under load.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        lines = _events(caplog, name)
+        if len(lines) >= expected:
+            return lines
+        await asyncio.sleep(0.01)
+    return _events(caplog, name)
+
+
 @pytest.mark.asyncio
-async def test_sandbox_inventory_is_read_only_and_keeps_idle_clock() -> None:
+async def test_live_sandbox_counts_are_read_only_and_keep_idle_clock() -> None:
     """统计存量不得影响空闲回收判定。
 
     空闲回收看 READY + task_count==0 + last_active_at，统计只读快照，
@@ -6268,8 +6284,8 @@ async def test_sandbox_inventory_is_read_only_and_keeps_idle_clock() -> None:
     before_count = live.task_count
     before_active = live.last_active_at
     try:
-        await client._sandbox_inventory_counts()
-        await client._sandbox_inventory_counts()
+        await client._live_sandbox_counts()
+        await client._live_sandbox_counts()
     finally:
         await client.shutdown()
 
@@ -6403,10 +6419,10 @@ async def test_retired_sandbox_delete_done_event_carries_total_attempts(caplog) 
 
 
 @pytest.mark.asyncio
-async def test_sandbox_inventory_loop_reports_baseline_then_only_changes(caplog) -> None:
+async def test_sandbox_observability_loop_reports_baseline_then_only_changes(caplog) -> None:
     """周期报告必须先出基线，之后仅在存量变化时输出。
 
-    直接驱动 ``_sandbox_inventory_loop``（而非只测 ``_counts``），否则
+    直接驱动 ``_sandbox_observability_loop``（而非只测 ``_live_sandbox_counts``），否则
     "变化才输出" 的判定被改坏时测试仍会全绿。
     """
     manager = AgentManager()
@@ -6418,7 +6434,7 @@ async def test_sandbox_inventory_loop_reports_baseline_then_only_changes(caplog)
             with patch.object(
                 managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
             ):
-                task = asyncio.create_task(client._sandbox_inventory_loop())
+                task = asyncio.create_task(client._sandbox_observability_loop())
                 await asyncio.sleep(0.12)
                 # 存量未变：只应有启动基线这一行。
                 stable = len(_events(caplog, "sandbox.inventory"))
@@ -6442,7 +6458,7 @@ async def test_sandbox_inventory_loop_reports_baseline_then_only_changes(caplog)
 
 
 @pytest.mark.asyncio
-async def test_sandbox_inventory_counts_cover_creating_and_failed() -> None:
+async def test_live_sandbox_counts_cover_creating_and_failed() -> None:
     """分桶必须覆盖 creating / failed，且各状态之和不超过 total。"""
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
@@ -6474,7 +6490,7 @@ async def test_sandbox_inventory_counts_cover_creating_and_failed() -> None:
         await manager.get_or_create_agent("u3", "jiuwenswarm", creator=failing_creator)
 
     try:
-        counts = await client._sandbox_inventory_counts()
+        counts = await client._live_sandbox_counts()
     finally:
         creating_gate.set()
         await asyncio.gather(create_task, return_exceptions=True)
@@ -6635,3 +6651,283 @@ async def test_warmup_discard_reports_failed_duration(caplog) -> None:
     message = events[0].getMessage()
     assert "path=warmup_discard" in message, message
     assert "seconds=4" in message, message
+
+
+@pytest.mark.asyncio
+async def test_orphan_detected_event_carries_detect_latency(caplog) -> None:
+    """孤儿产生时必须记录检出时延。
+
+    retired_started_at 用 loop.time()，不能跨进程比较，也不能直接报给运维，
+    因此检出时延需要单独计算。
+    """
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        name="sandbox-u1-jiuwenswarm",
+        retired_instance="sbx-orphan",
+        retired_started_at=asyncio.get_running_loop().time() - 120.0,
+        retired_delete_attempts=20,
+        retired_exhausted=False,
+        retired_last_error="platform rejected",
+        delete_retry_at=None,
+        orphan_detected_at=0.0,
+    )
+    try:
+        with caplog.at_level(logging.INFO):
+            client._mark_retired_exhausted(lifecycle)
+    finally:
+        await client.shutdown()
+
+    events = _events(caplog, "sandbox.orphan.detected")
+    assert events, "no orphan detected event"
+    message = events[0].getMessage()
+    assert "detect_latency_s=120." in message, message
+    assert "attempts=20" in message, message
+    assert lifecycle.orphan_detected_at > 0, "wall-clock stamp not recorded"
+
+
+@pytest.mark.asyncio
+async def test_orphan_inventory_reports_leak_age() -> None:
+    """孤儿清单必须带泄漏时长，且只统计真正放弃的沙箱。"""
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    now = time.time()
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-leak", retired_exhausted=True,
+        orphan_detected_at=now - 300.0, retired_delete_attempts=20,
+    )
+    client._sandbox_lifecycles["b"] = SimpleNamespace(
+        retired_instance="sbx-normal", retired_exhausted=False,
+        orphan_detected_at=0.0, retired_delete_attempts=3,
+    )
+    try:
+        orphans = client._orphan_sandbox_details()
+    finally:
+        await client.shutdown()
+
+    assert len(orphans) == 1, orphans
+    assert orphans[0]["sandbox_id"] == "sbx-leak"
+    assert 299.0 <= orphans[0]["age_since_detected_s"] <= 301.0, orphans
+
+
+@pytest.mark.asyncio
+async def test_orphan_delete_retry_is_attempted_and_counted() -> None:
+    """巡检遇到孤儿必须再试一次删除，并累计重试轮数。
+
+    孤儿只在删除预算耗尽后产生，通常意味着平台当时不可达；它留下的
+    retired_instance 栅栏会挡住该用户后续所有创建，因此平台恢复后必须
+    还有机会重试，否则用户永久卡在“正在创建”。
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-leak", retired_exhausted=True,
+        orphan_detected_at=time.time() - 300.0, retired_delete_attempts=20,
+        orphan_retry_rounds=0, retired_last_error="", delete_retry_at=None,
+    )
+    # 平台仍持有该沙箱：observe 不会清栅栏，必须真的发删除请求。
+    client._managed_control.query = AsyncMock(return_value={"status": "running"})
+    try:
+        attempted = await client._retry_orphan_deletes_once(
+            asyncio.get_running_loop().time() + 60.0
+        )
+        rounds = client._sandbox_lifecycles["a"].orphan_retry_rounds
+    finally:
+        await client.shutdown()
+
+    assert attempted == 1, attempted
+    assert rounds == 1, rounds
+    assert "sbx-leak" in backend.delete_calls, backend.delete_calls
+
+
+@pytest.mark.asyncio
+async def test_orphan_retry_skips_delete_when_platform_reports_absence() -> None:
+    """平台已确认沙箱消失时不得再发删除请求。
+
+    明确的“不存在”是唯一能安全清栅栏的结果，此时多发一次删除只会给
+    正在恢复的平台增加无谓负载。
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        retired_instance="sbx-gone", retired_exhausted=True,
+        orphan_detected_at=time.time() - 60.0, retired_delete_attempts=20,
+        orphan_retry_rounds=0, retired_last_error="", delete_retry_at=None,
+    )
+    client._sandbox_lifecycles["a"] = lifecycle
+    client._managed_control.query = AsyncMock(side_effect=AgentNotFoundError("gone"))
+    try:
+        attempted = await client._retry_orphan_deletes_once(
+            asyncio.get_running_loop().time() + 60.0
+        )
+    finally:
+        await client.shutdown()
+
+    assert attempted == 1, attempted
+    assert backend.delete_calls == [], backend.delete_calls
+
+
+@pytest.mark.asyncio
+async def test_orphan_retry_never_gives_up_on_an_orphan() -> None:
+    """孤儿重试不得设总轮数上限。
+
+    放弃一个孤儿的代价是该用户永久不可用，远高于每 5 分钟一次删除请求；
+    因此上限只约束单轮耗时（deadline），不约束累计轮数。
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-stuck", retired_exhausted=True,
+        orphan_detected_at=time.time() - 3600.0, retired_delete_attempts=20,
+        orphan_retry_rounds=500, retired_last_error="", delete_retry_at=None,
+    )
+    client._managed_control.query = AsyncMock(return_value={"status": "running"})
+    try:
+        for _ in range(3):
+            await client._retry_orphan_deletes_once(
+                asyncio.get_running_loop().time() + 60.0
+            )
+        rounds = client._sandbox_lifecycles["a"].orphan_retry_rounds
+    finally:
+        await client.shutdown()
+
+    assert rounds == 503, rounds
+    assert backend.delete_calls.count("sbx-stuck") == 3, backend.delete_calls
+
+
+@pytest.mark.asyncio
+async def test_orphan_retry_stops_at_pass_deadline() -> None:
+    """单轮重试必须受 deadline 约束，不能把巡检周期撑爆。
+
+    平台侧堆积出大量删不掉的沙箱时，本轮只处理到时间上限为止，其余留给
+    下一轮 —— 这不是放弃，只是避免单轮耗时超过 5 分钟的巡检间隔。
+    """
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    for i in range(5):
+        client._sandbox_lifecycles[f"k{i}"] = SimpleNamespace(
+            retired_instance=f"sbx-{i}", retired_exhausted=True,
+            orphan_detected_at=time.time() - 60.0, retired_delete_attempts=20,
+            orphan_retry_rounds=0, retired_last_error="", delete_retry_at=None,
+        )
+    client._managed_control.query = AsyncMock(return_value={"status": "running"})
+    try:
+        # deadline 已过：本轮一个都不该处理。
+        attempted = await client._retry_orphan_deletes_once(
+            asyncio.get_running_loop().time() - 1.0
+        )
+    finally:
+        await client.shutdown()
+
+    assert attempted == 0, attempted
+
+
+@pytest.mark.asyncio
+async def test_orphan_inventory_empty_without_orphans() -> None:
+    """无孤儿时清单为空。"""
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    try:
+        orphans = client._orphan_sandbox_details()
+    finally:
+        await client.shutdown()
+
+    assert orphans == []
+
+
+@pytest.mark.asyncio
+async def test_clear_retired_instance_resets_orphan_stamp() -> None:
+    """清理退役信息时必须重置孤儿时间戳，否则泄漏时长会虚高。"""
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        retired_instance="sbx-old", retired_started_at=1.0,
+        retired_cleanup_rounds=5, retired_delete_attempts=20,
+        retired_exhausted=True, orphan_detected_at=time.time(),
+        retired_last_error="x", delete_retry_at=1.0,
+    )
+    try:
+        client._clear_retired_instance(lifecycle)
+    finally:
+        await client.shutdown()
+
+    assert lifecycle.orphan_detected_at == 0.0
+    assert lifecycle.retired_exhausted is False
+
+
+@pytest.mark.asyncio
+async def test_orphan_inventory_reports_replacement_with_same_count(caplog) -> None:
+    """孤儿「同数量换人」时必须输出，否则新孤儿会静默漏报。
+
+    一个孤儿消失同时另一个出现，数量不变；只比较数量会让新孤儿及其
+    时长从未进入日志，上一行仍在描述已消失的那个。
+    """
+    from agent_gateway.southbound.orchestration import managed_router as managed_router_module
+
+    manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
+    now = time.time()
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-A", retired_exhausted=True,
+        orphan_detected_at=now - 600.0, retired_delete_attempts=20,
+    )
+
+    try:
+        with caplog.at_level(logging.INFO):
+            with patch.object(
+                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+            ), patch.object(
+                managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 1000
+            ):
+                task = asyncio.create_task(client._sandbox_observability_loop())
+                first = await _wait_for_events(caplog, "sandbox.orphan.inventory", 1)
+
+                # A 消失，B 出现：数量仍是 1。
+                client._sandbox_lifecycles.pop("a")
+                client._sandbox_lifecycles["b"] = SimpleNamespace(
+                    retired_instance="sbx-B", retired_exhausted=True,
+                    orphan_detected_at=now, retired_delete_attempts=20,
+                )
+                second = await _wait_for_events(caplog, "sandbox.orphan.inventory", 2)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await client.shutdown()
+
+    assert len(first) == 1, "baseline orphan line missing"
+    assert len(second) == 2, "replacement with equal count was silently dropped"
+    message = second[1].getMessage()
+    assert "sandbox_ids=sbx-B" in message, message
+    assert "added=sbx-B" in message, message
+    assert "removed=sbx-A" in message, message
+
+
+@pytest.mark.asyncio
+async def test_steady_orphan_is_reported_periodically(caplog) -> None:
+    """稳态孤儿必须定期重报，否则泄漏时长停在首次上报的数值。
+
+    只在集合变化时输出会让时长永远是产生瞬间的 ≈0，与「暴露泄漏时长」目标
+    相悖。周期重报用 INFO，不按 5 分钟节奏告警。
+    """
+    from agent_gateway.southbound.orchestration import managed_router as managed_router_module
+
+    manager = AgentManager()
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
+    client._sandbox_lifecycles["a"] = SimpleNamespace(
+        retired_instance="sbx-steady", retired_exhausted=True,
+        orphan_detected_at=time.time() - 3600.0, retired_delete_attempts=20,
+    )
+
+    try:
+        with caplog.at_level(logging.INFO):
+            with patch.object(
+                managed_router_module, "_SANDBOX_INVENTORY_INTERVAL_SECONDS", 0.02
+            ), patch.object(
+                managed_router_module, "_ORPHAN_REPORT_EVERY_PASSES", 3
+            ):
+                task = asyncio.create_task(client._sandbox_observability_loop())
+                lines = await _wait_for_events(caplog, "sandbox.orphan.inventory", 2)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await client.shutdown()
+
+    assert len(lines) >= 2, "steady orphan was not re-reported"
+    # 首次出现用 WARNING 告警，后续周期重报降为 INFO。
+    assert lines[0].levelno == logging.WARNING, lines[0].getMessage()
+    assert lines[1].levelno == logging.INFO, lines[1].getMessage()
