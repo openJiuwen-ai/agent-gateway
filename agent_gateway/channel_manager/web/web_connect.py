@@ -1875,7 +1875,8 @@ class WebChannel(BaseWsChannel):
         self._remember_a4p_route(msg)
         _pl = getattr(msg, "payload", None) or {}
         _et = _pl.get("event_type", "") if isinstance(_pl, dict) else ""
-        _has_fanout = bool((getattr(msg, "metadata", None) or {}).get("fan_out_targets"))
+        _metadata = getattr(msg, "metadata", None)
+        _has_fanout = isinstance(_metadata, dict) and bool(_metadata.get("fan_out_targets"))
         if logger.isEnabledFor(logging.DEBUG):
             # self.clients is a derived property that rebuilds the full set
             # (O(connections)); evaluate it only when DEBUG is enabled.
@@ -2488,7 +2489,8 @@ class WebChannel(BaseWsChannel):
                 self._session_busy[sid] = bool(payload.get("is_processing", False))
         elif event_name == "chat.interrupt_result":
             intent = payload.get("intent", "cancel") if payload is not None else "cancel"
-            if intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
+            metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+            if intent == "pause" and is_team_mode(metadata.get("mode")):
                 return
             if msg.session_id:
                 self._session_busy[msg.session_id] = intent in ("pause", "supplement", "resume")

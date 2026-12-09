@@ -181,6 +181,10 @@ async def _send_delta(client: HangingClient, rid: str) -> None:
     ))
 
 
+async def _wait_done(*tasks) -> None:
+    await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), 2)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("response", "message"),
@@ -281,6 +285,23 @@ async def test_targeted_team_pause_returns_the_agent_result(gateway):
 
 
 @pytest.mark.asyncio
+async def test_whitespace_target_still_releases_the_team_stream(gateway):
+    handler, client = gateway
+    handler._send_interrupt_to_agent = AsyncMock(return_value=_pause_response(work_stopped=True))
+    await _start_stream(handler, "old-round")
+    assert await asyncio.wait_for(client.started.get(), 2) == "old-round"
+    old_task = handler._stream_tasks["old-round"]
+
+    await handler.publish_user_messages(_team_pause_message(target_request_id="   "))
+
+    frames = await _drain_frontend(handler, 0.1)
+    assert old_task.done()
+    assert "old-round" not in handler._stream_tasks
+    results = [frame for frame in frames if frame["event_type"] == "chat.interrupt_result"]
+    assert len(results) == 1 and results[0]["success"] is True
+
+
+@pytest.mark.asyncio
 async def test_team_pause_releases_session_streams_from_other_windows(gateway):
     handler, client = gateway
     handler._send_interrupt_to_agent = AsyncMock(return_value=_pause_response(work_stopped=True))
@@ -294,7 +315,7 @@ async def test_team_pause_releases_session_streams_from_other_windows(gateway):
 
     await handler.publish_user_messages(_team_pause_message())
 
-    await asyncio.wait_for(asyncio.gather(*victim_tasks.values()), 2)
+    await _wait_done(*victim_tasks.values())
     assert all(task.done() for task in victim_tasks.values())
 
 
@@ -317,7 +338,7 @@ async def test_pause_reports_no_active_task_after_stream_finishes_before_reply(g
     await asyncio.wait_for(sent.wait(), 2)
     pause_task, = handler._fire_and_forget_tasks
     old_task.cancel()
-    await asyncio.wait_for(old_task, 2)
+    await _wait_done(old_task)
     early_frames = await _drain_frontend(handler, 0.05)
 
     reply.set_result(_pause_response(work_stopped=True))
@@ -353,7 +374,7 @@ async def test_pause_ack_only_closes_streams_registered_before_request(gateway, 
     new_rid = "old-round" if reuse_request_id else "new-round"
     if reuse_request_id:
         old_task.cancel()
-        await asyncio.wait_for(old_task, 2)
+        await _wait_done(old_task)
         await _drain_frontend(handler, 0.05)
     client.updates[new_rid] = asyncio.Queue()
     await _start_stream(handler, new_rid)

@@ -567,8 +567,8 @@ is treated as missing; non-null values must be `chat.interrupt_result` or `pause
 A targeted request does not confirm a Team pause; the targeted path returns the actual AgentServer
 result. A targeted stop result (marked by `target_request_id` or `stop_confirmed`) or a reply that
 only confirms cancellation of queued work (`queued=true`) does not confirm a Team pause. Rejected,
-timed-out, or unconfirmed pauses do not close streams. A late pause result does not mark the session
-idle while newer work is running.
+timed-out, or unconfirmed pauses do not close streams. If newer work is still running, the Gateway
+does not send the late `chat.interrupt_result` and does not mark the session idle.
 
 ## 13. Security notes
 

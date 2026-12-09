@@ -1850,7 +1850,7 @@ class MessageHandler(ABC):
         if not msg.session_id or not ChannelMode.is_team_mode(session_mode):
             return {}
         params = env.params if isinstance(env.params, dict) else {}
-        target_rid = params.get("target_request_id")
+        target_rid = str(params.get("target_request_id") or "").strip()
         return {
             rid: task for rid, task in self._stream_tasks.items()
             if self._stream_sessions.get(rid) == msg.session_id
@@ -1900,8 +1900,8 @@ class MessageHandler(ABC):
             and payload.get("intent") in (None, "pause")
             and payload.get("queued") is not True
             and "stop_confirmed" not in payload
-            and not payload.get("target_request_id")
-            and not params.get("target_request_id")
+            and not str(payload.get("target_request_id") or "").strip()
+            and not str(params.get("target_request_id") or "").strip()
         )
         success = (
             is_pause_result and payload.get("success") is True
@@ -7214,10 +7214,7 @@ class MessageHandler(ABC):
             event_type=EventType.CHAT_INTERRUPT_RESULT,
             metadata=notify_meta,
         )
-        if should_publish is None:
-            await self.publish_robot_messages(notify_msg)
-        else:
-            await self.publish_robot_messages(notify_msg, should_publish=should_publish)
+        await self.publish_robot_messages(notify_msg, should_publish=should_publish)
         logger.debug(
             "[MessageHandler] 已发送 interrupt_result 通知: intent=%s request_id=%s "
             "success=%s ws_id=%s",
@@ -7268,10 +7265,7 @@ class MessageHandler(ABC):
         )
         if trace_operation is not None:
             attach_message_trace(status_msg, trace_operation)
-        if should_publish is None:
-            await self.publish_robot_messages(status_msg)
-        else:
-            await self.publish_robot_messages(status_msg, should_publish=should_publish)
+        await self.publish_robot_messages(status_msg, should_publish=should_publish)
         # 广播全局运行态快照给所有 ws 客户端（不按 session 路由），用于多窗口配置保存锁。
         # running 取当前活跃任务集合快照（任务结束时该 dict 已 pop 对应 rid），
         # 而非本函数的 is_processing 参数，保证多任务并发时计数准确、幂等。

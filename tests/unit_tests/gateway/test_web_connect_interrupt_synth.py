@@ -115,6 +115,20 @@ async def test_team_pause_result_does_not_change_web_busy_state(success, busy) -
 
 
 @pytest.mark.asyncio
+async def test_non_mapping_metadata_is_tolerated() -> None:
+    channel = _make_channel()
+    channel._session_busy[SESSION_ID] = False
+    calls = await _capture_broadcast(channel)
+    message = _interrupt_result_msg("pause")
+    message.metadata = "invalid"
+
+    await channel.send(message)
+
+    assert channel._session_busy[SESSION_ID] is True
+    assert [frame["event"] for frame in calls] == ["chat.interrupt_result"]
+
+
+@pytest.mark.asyncio
 async def test_cancel_still_synthesizes_false() -> None:
     channel = _make_channel()
     calls = await _capture_broadcast(channel)

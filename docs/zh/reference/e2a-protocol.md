@@ -482,7 +482,7 @@ Gateway 在收到 AgentServer 回包后通过 `chat.interrupt_result` 通知。G
 带 `target_request_id` 的定向请求不确认团队暂停，由定向处理路径返回 AgentServer 的实际结果。
 定向停止结果（带有 `target_request_id` 或 `stop_confirmed`）及仅撤销排队请求的回包
 （`queued=true`）不确认团队暂停。拒绝、超时和无法确认的回包不触发撤流。后发任务仍在运行时，
-旧暂停结果不将会话标为空闲。
+Gateway 不发送迟到的 `chat.interrupt_result`，也不将会话标为空闲。
 
 ## 13. 安全建议
 
