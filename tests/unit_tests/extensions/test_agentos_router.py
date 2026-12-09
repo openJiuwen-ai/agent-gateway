@@ -5633,6 +5633,38 @@ async def test_retired_sandbox_exhausts_after_age_budget(recovery_router):
 
 
 @pytest.mark.asyncio
+async def test_retired_sandbox_exhausts_with_negative_start_stamp(
+    monkeypatch,
+) -> None:
+    """低 monotonic 环境构造出的负时间戳仍算已超龄，不能当成未初始化。
+
+    容器刚启动时 loop.time() 可能小于退役预算，按「当前时间减预算」构造的
+    用例会得到负值；只有 0.0 才是未初始化哨兵。预算压到 1 秒，判定与
+    单调时钟绝对值无关。
+    """
+    monkeypatch.setattr(
+        "agent_gateway.southbound.orchestration.managed_router"
+        "._RETIRED_SANDBOX_BUDGET_SECONDS",
+        1.0,
+    )
+    client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
+    lifecycle = SimpleNamespace(
+        retired_instance="sbx-old", retired_started_at=-1.0,
+        retired_cleanup_rounds=0, retired_delete_attempts=0,
+        retired_exhausted=False, retired_last_error="", delete_retry_at=None,
+        orphan_detected_at=0.0,
+    )
+    try:
+        assert client._retirement_exhausted(lifecycle) is True
+        assert lifecycle.retired_started_at == -1.0
+        lifecycle.retired_started_at = 0.0
+        assert client._retirement_exhausted(lifecycle) is False
+        assert lifecycle.retired_started_at > 0.0
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_exhausted_retirement_fails_fast(recovery_router):
     router, frontend, _ = recovery_router()
     frontend.get_agent_info = AsyncMock(return_value={"status": "running"})

@@ -3818,7 +3818,10 @@ class ManagedRouter(SouthboundAgentClient):
         if not lifecycle.retired_instance:
             return False
         now = asyncio.get_running_loop().time()
-        if lifecycle.retired_started_at <= 0:
+        # Only the 0.0 sentinel means "not initialized". A negative stamp is a
+        # valid (very old) start time, for example in tests built relative to a
+        # loop whose monotonic clock started below the retirement budget.
+        if lifecycle.retired_started_at == 0.0:
             lifecycle.retired_started_at = now
         return (
             lifecycle.retired_cleanup_rounds >= _RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS
