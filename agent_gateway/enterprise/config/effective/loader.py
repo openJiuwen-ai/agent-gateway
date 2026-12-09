@@ -190,7 +190,8 @@ class TemplateEntityCache:
     def __init__(self, ttl_seconds: float = 3600.0) -> None:
         self._ttl = ttl_seconds
         self._entries: dict[tuple[str, str], _CacheEntry] = {}
-        self._table_locks: dict[str, asyncio.Lock] = {}
+        # 每条登记一个 (锁, 使用者数)。失效时只清条目，锁由最后一个使用者回收。
+        self._table_locks: dict[str, tuple[asyncio.Lock, int]] = {}
         self._meta_lock: asyncio.Lock | None = None
         self._ops_since_purge = 0
         self._generation = 0
@@ -198,7 +199,7 @@ class TemplateEntityCache:
     def invalidate(self) -> None:
         self._generation += 1
         self._entries.clear()
-        self._table_locks.clear()
+        # 不能在这里摘锁: 已登记但尚未 acquire 的调用方仍应共享同一把锁。
         logger.info("[AgentPerf] template entity cache invalidated")
 
     def _purge_expired(self) -> None:
@@ -218,15 +219,31 @@ class TemplateEntityCache:
         self._ops_since_purge = 0
         self._purge_expired()
 
-    async def _lock_for(self, table: str) -> asyncio.Lock:
+    @asynccontextmanager
+    async def _lock_for(self, table: str):
+        """Hold the table lock while its registration is in use."""
         if self._meta_lock is None:
             self._meta_lock = asyncio.Lock()
-        async with self._meta_lock:
-            lock = self._table_locks.get(table)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._table_locks[table] = lock
-            return lock
+        meta = self._meta_lock
+        async with meta:
+            entry = self._table_locks.get(table)
+            if entry is None:
+                lock, users = asyncio.Lock(), 0
+            else:
+                lock, users = entry
+            self._table_locks[table] = (lock, users + 1)
+        try:
+            async with lock:
+                yield
+        finally:
+            async with meta:
+                entry = self._table_locks.get(table)
+                if entry is not None and entry[0] is lock:
+                    users = entry[1] - 1
+                    if users:
+                        self._table_locks[table] = (lock, users)
+                    else:
+                        self._table_locks.pop(table, None)
 
     def _fresh_row(self, table: str, template_id: str) -> dict[str, Any] | None:
         entry = self._entries.get((table, template_id))
@@ -276,8 +293,7 @@ class TemplateEntityCache:
                 missing.append(tid)
 
         if missing:
-            lock = await self._lock_for(table)
-            async with lock:
+            async with self._lock_for(table):
                 still_missing: list[str] = []
                 for tid in missing:
                     row = self._fresh_row(table, tid)

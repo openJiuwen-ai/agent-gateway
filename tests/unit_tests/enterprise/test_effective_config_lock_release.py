@@ -8,7 +8,12 @@ import pytest
 
 pytest.importorskip("openjiuwen_runtime")
 
-from agent_gateway.enterprise.config.effective.loader import _TtlSingleFlightCache
+from agent_gateway.enterprise.config.effective import loader
+from agent_gateway.enterprise.config.effective.loader import (
+    TemplateEntityCache,
+    _TtlSingleFlightCache,
+)
+from agent_gateway.enterprise.config.effective.schemas import TemplateRefSlot
 
 
 @pytest.mark.asyncio
@@ -61,3 +66,47 @@ async def test_invalidate_key_does_not_bypass_in_flight_fetch():
     assert await second == "value"
     assert calls == 1
     assert cache._locks == {}
+
+
+@pytest.mark.asyncio
+async def test_template_cache_invalidate_does_not_bypass_in_flight_fetch(
+    monkeypatch,
+):
+    cache = TemplateEntityCache(ttl_seconds=600.0)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+    active = 0
+    max_active = 0
+
+    async def fetcher(slot, template_ids):
+        nonlocal active, calls, max_active
+        calls += 1
+        active += 1
+        max_active = max(max_active, active)
+        entered.set()
+        try:
+            await release.wait()
+        finally:
+            active -= 1
+        return [{"template_id": "template-1"}]
+
+    monkeypatch.setattr(loader.db_queries, "fetch_templates_by_slot", fetcher)
+
+    first = asyncio.create_task(
+        cache.get_by_ids(TemplateRefSlot.PERMISSIONS, ["template-1"])
+    )
+    await entered.wait()
+    cache.invalidate()
+    second = asyncio.create_task(
+        cache.get_by_ids(TemplateRefSlot.PERMISSIONS, ["template-1"])
+    )
+    await asyncio.sleep(0)
+
+    assert max_active == 1
+    assert not second.done()
+
+    release.set()
+    assert await first == [{"template_id": "template-1"}]
+    assert await second == [{"template_id": "template-1"}]
+    assert calls == 2
+    assert cache._table_locks == {}
