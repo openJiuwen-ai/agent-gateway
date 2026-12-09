@@ -163,6 +163,17 @@ class TestDeclaredScope:
         assert (verdict.allowed, verdict.status, verdict.code) == (False, 403, "GROUP_NOT_MEMBER")
 
     @pytest.mark.asyncio
+    async def test_a_user_with_organizations_may_not_declare_the_placeholder_organization(self) -> None:
+        gate, _, grants = _gate()
+
+        verdict = await gate.decide(
+            _facts(headers={"Authorization": "Bearer t", "X-Group-Id": "__none__", **_BOT})
+        )
+
+        assert (verdict.allowed, verdict.status, verdict.code) == (False, 403, "GROUP_NOT_MEMBER")
+        assert grants.calls == []
+
+    @pytest.mark.asyncio
     async def test_a_user_without_organizations_may_declare_the_placeholder_organization(self) -> None:
         gate, _, grants = _gate(_SessionService(httpx.Response(200, json=_NO_ORGANIZATION)))
 
@@ -456,6 +467,23 @@ class TestRecheck:
         bound = await self._bound(gate, headers={"Authorization": "Bearer t", "X-Group-Id": "__none__", **_BOT})
 
         assert (await gate.recheck(bound)).allowed is True
+
+    @pytest.mark.asyncio
+    async def test_rechecking_the_placeholder_against_a_user_with_organizations_is_refused(self) -> None:
+        gate, _, grants = _gate()
+        decided = await self._bound(gate)
+        bound = IdentityContract(
+            user_id=decided.user_id,
+            scope={**decided.scope, "group_id": "__none__"},
+            auth_method=decided.auth_method,
+            identity_source=decided.identity_source,
+            extensions=decided.extensions,
+        )
+
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status, verdict.code) == (False, 403, "GROUP_NOT_MEMBER")
+        assert len(grants.calls) == 1
 
     @pytest.mark.asyncio
     async def test_the_placeholder_organization_is_refused_once_the_user_joins_one(self) -> None:
