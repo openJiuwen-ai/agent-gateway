@@ -51,11 +51,7 @@ async def wait_for(predicate):
 
 
 def _build_test_preprocessor():
-    return MessagePreprocessor(
-        app_gateway._refresh_expired_login_credential,
-        app_gateway._normalize_gateway_message,
-        app_gateway._inject_session_work_mode,
-    )
+    return MessagePreprocessor(refresh_credentials=app_gateway._refresh_expired_login_credential)
 
 
 @pytest.fixture

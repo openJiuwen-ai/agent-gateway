@@ -72,12 +72,11 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 
 ### 1.4 归一化规则（网关改写请求）
 
-转发前，`agent_gateway/application/inbound.py` 的 `normalize_gateway_message` 在请求副本上做协议改写：
+转发前，网关丢弃原请求中客户端提供的 `_model_auth`，再在请求副本上做协议改写：
 
 - `params.content` 复制为 `params.query`（无 `query` 时）；
 - **`chat.resume` 被改写为 `chat.interrupt`**，未提供 `params.intent` 时填入 `"resume"`；
-- `chat.send` / `history.get` **无条件视为流式**（`is_stream=True`），其余方法保留请求的流式标志；
-- 丢弃客户端携带的 `_model_auth`，不在协议归一化中读取登录凭据。
+- `chat.send` / `history.get` **无条件视为流式**（`is_stream=True`），其余方法保留请求的流式标志。
 
 `MessagePreprocessor` 通过已绑定的 `CredentialAccess` 获取本次请求的登录模型凭据；只有取得服务端凭据才写入 `_model_auth`，查询失败仍转发。单进程模式下，已过期的登录凭据会先尝试续期（最多等 20 秒）。对 `session.create`，预处理器还会在投递前归一化 `work_mode` 并在成功时写入 `_work_mode_explicit`。
 

@@ -15,7 +15,6 @@ from e2a.message import Message
 
 from agent_gateway.application.inbound import (
     MessagePreprocessor,
-    normalize_gateway_message,
     _normalize_gateway_message,
 )
 from agent_gateway.common.protocol_methods import ReqMethod
@@ -112,37 +111,20 @@ def test_pure_normalize_gateway_message_preserves_fields_and_strips_client_auth(
         user_id="alice",
     )
 
-    normalized = normalize_gateway_message(msg)
+    normalized = _normalize_gateway_message(msg, apply_model_auth=False)
 
     assert normalized.req_method is ReqMethod.CHAT_CANCEL
     assert normalized.params == {"content": "hello", "query": "hello", "intent": "resume"}
     assert normalized.app_id == "app-a"
     assert normalized.agent_ref == {"mode": "team", "id": "team-1"}
     assert normalized.user_id == "alice"
-    # Pure normalizer copies params instead of mutating caller input.
-    assert "_model_auth" in msg.params
-
-
-def test_with_credential_access_switches_normalize_to_pure_normalizer() -> None:
-    from types import SimpleNamespace
-
-    legacy = lambda m: m  # noqa: E731
-    preprocessor = MessagePreprocessor(
-        refresh_credentials=_noop,
-        normalize=legacy,
-        inject_work_mode=lambda _msg: None,
-    )
-    bound = preprocessor.with_credential_access(SimpleNamespace())
-
-    assert preprocessor.normalize is legacy
-    assert bound.normalize is normalize_gateway_message
+    assert msg.params == {"content": "hello", "_model_auth": {"api_key": "forged"}}
 
 
 @pytest.mark.asyncio
 async def test_forward_delivers_unknown_method_string() -> None:
     preprocessor = MessagePreprocessor(
         refresh_credentials=_noop,
-        normalize=_normalize_gateway_message,
         inject_work_mode=lambda _msg: None,
     )
     manager = _ChannelManager()
@@ -157,7 +139,6 @@ async def test_forward_delivers_unknown_method_string() -> None:
 async def test_for_channel_routes_unknown_method_string_as_passthrough() -> None:
     preprocessor = MessagePreprocessor(
         refresh_credentials=_noop,
-        normalize=_normalize_gateway_message,
         inject_work_mode=lambda _msg: None,
     )
     manager = _ChannelManager()
@@ -180,7 +161,6 @@ async def test_for_channel_routes_unknown_method_string_as_passthrough() -> None
 async def test_for_channel_skips_local_and_denied_methods() -> None:
     preprocessor = MessagePreprocessor(
         refresh_credentials=_noop,
-        normalize=_normalize_gateway_message,
         inject_work_mode=lambda _msg: None,
     )
     manager = _ChannelManager()
@@ -207,7 +187,6 @@ async def test_for_channel_injects_work_mode_for_session_create() -> None:
 
     preprocessor = MessagePreprocessor(
         refresh_credentials=_noop,
-        normalize=_normalize_gateway_message,
         inject_work_mode=_inject,
     )
     manager = _ChannelManager()

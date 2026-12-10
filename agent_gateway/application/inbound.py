@@ -82,11 +82,16 @@ async def _refresh_expired_login_credential(msg) -> None:
         logger.debug("[App] 转发前续期登录凭据失败", exc_info=True)
 
 
-def normalize_gateway_message(msg: Message) -> Message:
-    """对入站 ``Message`` 做纯协议归一化（不触碰凭据服务）。"""
+def _normalize_gateway_message(
+    msg: Message, *, apply_model_auth: bool = True, for_forwarding: bool = False,
+) -> Message:
+    """构建协议消息副本。实际转发（含默认本地凭据路径）还要清除原参数中的客户端凭据。"""
     req_method = getattr(msg, "req_method", None) or ReqMethod.CHAT_SEND
-    params = dict(msg.params or {})
+    scrub_original = (for_forwarding or apply_model_auth) and isinstance(msg.params, dict)
+    params = msg.params if scrub_original else dict(msg.params or {})
     _strip_client_model_auth(params)
+    if scrub_original:
+        params = dict(params)
     if "query" not in params and "content" in params:
         params["query"] = params["content"]
     if req_method == ReqMethod.CHAT_RESUME:
@@ -96,6 +101,14 @@ def normalize_gateway_message(msg: Message) -> Message:
     # 上游方法可能是枚举，也可能是 ACP 透传的未知方法字符串。
     method_val = request_method_name(req_method)
     is_stream = bool(msg.is_stream or method_val in _STREAM_METHODS)
+
+    if apply_model_auth:
+        try:
+            from agent_gateway.auth.passthrough import normalize_model_auth
+
+            normalize_model_auth(params, _auth_session_id(msg))
+        except Exception:  # 本地凭据不可用时，仍转发已归一化的消息。
+            logger.debug("[App] 模型凭据注入失败", exc_info=True)
 
     if isinstance(msg, Message):
         normalized = replace(
@@ -124,21 +137,6 @@ def normalize_gateway_message(msg: Message) -> Message:
             user_id=getattr(msg, "user_id", None),
         )
     attach_message_trace(normalized, get_message_trace(msg))
-    return normalized
-
-
-def _normalize_gateway_message(msg: Message, *, apply_model_auth: bool = True) -> Message:
-    """兼容直调入口：执行协议归一化，并按开关注入本地登录模型凭据。"""
-    if not apply_model_auth:
-        return normalize_gateway_message(msg)
-    _strip_client_model_auth(getattr(msg, "params", None))
-    normalized = normalize_gateway_message(msg)
-    try:
-        from agent_gateway.auth.passthrough import normalize_model_auth
-
-        normalize_model_auth(normalized.params, _auth_session_id(msg))
-    except Exception:  # 本地凭据不可用时，仍转发已归一化的消息。
-        logger.debug("[App] 模型凭据注入失败", exc_info=True)
     return normalized
 
 
@@ -243,20 +241,13 @@ class InboundQueue:
 
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, kw_only=True)
 class MessagePreprocessor:
     """Prepare Web, TUI and ACP messages with either legacy or explicit credentials."""
 
     refresh_credentials: Callable[[Any], Awaitable[None]] = _refresh_expired_login_credential
-    normalize: Callable[[Any], Any] = _normalize_gateway_message
     inject_work_mode: Callable[[Any], None] = _inject_session_work_mode
     credential_access: CredentialAccess | None = None
-
-    def __post_init__(self) -> None:
-        # Legacy normalizers may read local credentials. An explicit port must be
-        # the only credential source, including when passed to the constructor.
-        if self.credential_access is not None:
-            object.__setattr__(self, "normalize", normalize_gateway_message)
 
     def with_credential_access(self, access: CredentialAccess) -> MessagePreprocessor:
         return replace(self, credential_access=access)
@@ -265,11 +256,9 @@ class MessagePreprocessor:
         if self.credential_access is None:
             with trace_stage("preprocess.credentials"):
                 await self.refresh_credentials(msg)
-            return self.normalize(msg)
+            return _normalize_gateway_message(msg)
 
-        # Scrub the original as well: the protocol normalizer only edits a copy.
-        _strip_client_model_auth(getattr(msg, "params", None))
-        normalized = self.normalize(msg)
+        normalized = _normalize_gateway_message(msg, apply_model_auth=False, for_forwarding=True)
         params = normalized.params
         model_name = str(params.get("model_name") or "").strip()
         with trace_stage("preprocess.credentials"):

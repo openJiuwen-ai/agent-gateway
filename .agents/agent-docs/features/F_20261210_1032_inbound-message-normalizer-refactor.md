@@ -11,6 +11,9 @@ files:
   - agent_gateway/app_gateway.py
   - tests/unit_tests/gateway/test_inbound_request_method.py
   - tests/unit_tests/gateway/test_credential_pipeline_contract.py
+  - tests/unit_tests/gateway/test_application_assembly_contract.py
+  - tests/unit_tests/gateway/test_credential_network_contract.py
+  - tests/integration/gateway/test_gateway_message_trace.py
 designs: []
 design_note: 日常明确重构，收敛既有入站消息归一化职责与字段保留逻辑，不改变对外协议或新增独立设计。
 ---
@@ -22,7 +25,7 @@ design_note: 日常明确重构，收敛既有入站消息归一化职责与字�
 - 设计：无独立设计；本次为 `agent_gateway/application/inbound.py` 内部职责收敛与等价重构。
 - spec：当前无 `application/inbound` 独立 spec，依据现有代码、`docs/zh/reference/gateway-web-api.md` 归一化约定与单元契约测试。
 - 日期：2026-12-10。
-- 实际实施范围：拆分纯协议归一化 `normalize_gateway_message` 与兼容凭据注入包装 `_normalize_gateway_message`；统一 `MessagePreprocessor.normalize` 在绑定 `CredentialAccess` 前后的调用模型，并通过 `dataclasses.replace` 保留完整 `Message` 字段。
+- 当前实现：`_normalize_gateway_message` 是唯一的消息归一化入口，保留完整 `Message` 字段与 trace。最初的回调拆分与替代原因见下文修订。
 
 ## 决策归属与关系
 
@@ -88,3 +91,10 @@ design_note: 日常明确重构，收敛既有入站消息归一化职责与字�
 `_normalize_model_auth` 只被 `_normalize_gateway_message` 调用，不做协议改写。将其延迟导入、登录会话提取和异常处理并入这个调用方，保留 `auth.passthrough.normalize_model_auth` 作为本地凭据注入入口；显式端口不经过它。未把异常捕获移到公共鉴权函数，避免改变其直接调用语义。
 
 同一环境和 8 个测试文件重跑：**153 passed**。覆盖兼容开关、按登录会话而非对话会话查找凭据，以及本地查询异常时 `forward()` 仍投递且不携带客户端 `_model_auth`。未运行全量测试或黑盒 ST。
+
+## 2026-12-10 修订：处理 PR !687 的四条检视意见
+
+- 转发时，其他代码可能仍持有原消息。旧实现先清原参数，再对副本做相同清理。现由 `_normalize_gateway_message` 选择清理对象：转发时从原参数移除客户端凭据后再复制；仅做协议转换的直调（`apply_model_auth=False`）先复制再清理。协议改写与服务端凭据始终只写副本。
+- 删除 `MessagePreprocessor.normalize`、覆盖该字段的 `__post_init__` 和本 PR 引入的同名公开包装入口。构造器和 `with_credential_access` 绑定的端口行为一致，不触发本地查询；未绑定时保留原有刷新和本地凭据逻辑。独立的 `auth.passthrough.normalize_model_auth` 仍保留自身的输入防护。
+- 验证范围：PR `7e41c11ce` 合入 `develop` 的 `0dd120a6a` 后加本次工作区改动，Windows / Python 3.14.0。上表 8 个单测文件全部通过（157 项），覆盖单次审计、凭据查询失败继续投递、原消息与副本隔离和投递顺序。
+- 追加 `tests/integration/gateway/test_gateway_message_trace.py` 后合计 **192 passed, 2 failed**。失败为三方 trace 的 sampled / unsampled 标志位，未加本轮改动的合并基线同样返回 `01` / `00` 而非预期的 `03` / `02`。本地 OpenTelemetry API / SDK 为 1.41.1，仓库要求 `>=1.45.2,<1.46`；包镜像无法解析，未能在所需版本上复验。未运行全量测试或黑盒 ST。

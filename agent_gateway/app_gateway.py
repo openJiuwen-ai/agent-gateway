@@ -99,7 +99,6 @@ from agent_gateway.application.config_saved_effects import sync_saved_topic_reco
 from agent_gateway.application.connection import _connect_with_retry, _wait_for_web_channel_listening
 from agent_gateway.application.inbound import (
     MessagePreprocessor,
-    normalize_gateway_message,
     _refresh_expired_login_credential,
     _normalize_gateway_message,
     _inject_session_work_mode,
