@@ -50,7 +50,7 @@ def row_stamp(row: dict[str, Any]) -> str:
     id_part = "" if raw_id is None else str(raw_id).strip()
     try:
         revision = int(row.get("revision"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         revision = 0
     return f"{id_part}:{revision}"
 

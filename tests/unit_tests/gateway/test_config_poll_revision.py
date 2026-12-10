@@ -22,11 +22,24 @@ row_snapshot = _db.row_snapshot
 
 from agent_gateway.storage.backends.db.persistent_store import DbPersistentBackend
 from agent_gateway.storage.revision import RevisionConflictError
+from agent_gateway.config.section import DbBodySectionCodec
 from agent_gateway.storage.registry.store_registry import (
     DbLayout,
     StoreLayout,
     StoreRegistry,
 )
+
+
+@pytest.mark.parametrize("revision", [float("inf"), float("-inf")])
+def test_overflowing_revision_preserves_section_and_other_snapshot_rows(revision):
+    section = DbBodySectionCodec.from_record({"body": {"enabled": False}, "revision": revision})
+    assert section.body == {"enabled": False}
+    assert section.revision == 1
+    rows = [
+        {"id": 2, "channel_id": "first", "revision": revision},
+        {"id": 3, "channel_id": "second", "revision": 5},
+    ]
+    assert row_snapshot("channel_config", rows) == {"first": "2:0", "second": "3:5"}
 
 
 @pytest.fixture(autouse=True)

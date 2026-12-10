@@ -89,7 +89,7 @@ class DbBodySectionCodec:
         return SectionDocument(
             body=body,
             source=str(record.get("source") or "local"),
-            revision=int(record.get("revision") or 1),
+            revision=revision_of(record) or 1,
         )
 
     @staticmethod
