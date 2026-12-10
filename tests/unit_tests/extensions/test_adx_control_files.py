@@ -102,7 +102,7 @@ async def test_composed_adx_client_mounts_file_routes(monkeypatch):
     from fastapi import FastAPI
     from agent_gateway.channel_manager.web.container_file_http import attach_container_file_routes
     from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
-    from agent_gateway.southbound.orchestration.managed_router import ManagedRouter
+    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
 
     router, control = _files(monkeypatch, auth_client=_business_authenticator())
     assert not isinstance(router, AgentOSRouterClient)

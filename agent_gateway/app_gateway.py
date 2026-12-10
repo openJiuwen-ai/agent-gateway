@@ -250,9 +250,7 @@ async def _run(
         restart_gateway=_exec_gateway_restart,
         process_start_t0=_PROCESS_START_T0,
         startup_import_phases=_STARTUP_IMPORT_PHASES,
-        preprocessor=MessagePreprocessor(
-            _refresh_expired_login_credential, _normalize_gateway_message, _inject_session_work_mode,
-        ),
+        preprocessor=MessagePreprocessor(),
         connect_with_retry=_connect_with_retry,
     )
 

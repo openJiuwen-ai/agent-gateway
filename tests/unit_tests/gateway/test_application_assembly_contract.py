@@ -103,7 +103,8 @@ sys.meta_path.insert(0, WithoutFoundation())
 
 from agent_gateway import app_gateway
 from agent_gateway.application.preparation import preload_web_modules
-from agent_gateway.southbound.orchestration.client import assemble_client, StaticAgentClient
+from agent_gateway.southbound.orchestration.client import assemble_client
+from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 from agent_gateway.extensions.runtime_management_extension.extension import register_extensions
 from agent_gateway.enterprise.team.abandoned_hold import (
     release_abandoned_holds, run_abandoned_hold_release_loop,
@@ -312,7 +313,7 @@ async def test_tui_assembly_registers_channels_before_client_subscription(monkey
     client = SimpleNamespace(set_channel_manager=subscribe)
     from agent_gateway.channel_manager.tui import tui_connect
     monkeypatch.setattr(tui_connect, 'build_cli_route_binding', lambda params: tui_acp.GatewayRouteBinding(path='/tui', channel_id='tui', ws_channel=params.ws_channel))
-    processor = MessagePreprocessor(AsyncMock(), lambda msg: msg, Mock())
+    processor = MessagePreprocessor()
     assembly = await tui_acp.assemble_tui_acp(
         agent_client=client, message_handler=object(), channel_manager=manager, third_agent=object(),
         on_config_saved=AsyncMock(), cron_controller=object(), heartbeat_controller=object(),
@@ -329,7 +330,10 @@ async def test_tui_assembly_registers_channels_before_client_subscription(monkey
         await assembly.stop()
 
 
-async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch_order() -> None:
+async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.application import inbound
     from agent_gateway.application.inbound import MessagePreprocessor
     from agent_gateway.common.protocol_methods import ReqMethod
 
@@ -345,7 +349,10 @@ async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch
     async def deliver(value):
         assert value is msg
         events.append('deliver')
-    processor = MessagePreprocessor(refresh, normalize, lambda value: events.append('work_mode'))
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', refresh)
+    monkeypatch.setattr(inbound, '_normalize_gateway_message', normalize)
+    monkeypatch.setattr(inbound, '_inject_session_work_mode', lambda value: events.append('work_mode'))
+    processor = MessagePreprocessor()
     manager = SimpleNamespace(deliver_to_message_handler=deliver)
     handler = processor.for_channel(manager, frozenset({'session.create'}), frozenset(), 'Web')
     assert await handler(msg) is False
@@ -355,17 +362,18 @@ async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch
     assert events == []
 
 
-async def test_preprocessor_uses_web_local_method_routing() -> None:
+async def test_preprocessor_uses_web_local_method_routing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.application import inbound
     from agent_gateway.application.inbound import MessagePreprocessor
-    from agent_gateway.common.protocol_methods import ReqMethod
 
     events = []
     msg = SimpleNamespace(req_method=SimpleNamespace(value='session.list'), id='r', channel_id='web')
-    processor = MessagePreprocessor(
-        AsyncMock(side_effect=AssertionError('must not refresh')),
-        Mock(side_effect=AssertionError('must not normalize')),
-        Mock(side_effect=AssertionError('must not inject work mode')),
-    )
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', AsyncMock(side_effect=AssertionError('must not refresh')))
+    monkeypatch.setattr(inbound, '_normalize_gateway_message', Mock(side_effect=AssertionError('must not normalize')))
+    monkeypatch.setattr(inbound, '_inject_session_work_mode', Mock(side_effect=AssertionError('must not inject work mode')))
+    processor = MessagePreprocessor()
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
     handler = processor.for_channel(
         manager, frozenset({'session.create'}), frozenset(), 'Web',
@@ -414,7 +422,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     from agent_gateway.extensions import redis
     from agent_gateway.storage_assembly import setup
     from agent_gateway.routing import agent_client, third_agent, session_metadata_remote, mcp_remote
-    from agent_gateway.southbound.orchestration import client as southbound_client
+    from agent_gateway.southbound.orchestration.static import client as static_client
     from agent_gateway.message_handler import message_handler
     from agent_gateway.channel_manager import channel_manager
     from agent_gateway.channel_manager.persistent_output import resolve_output_file
@@ -456,7 +464,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
             self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
             self.set_or_update_server_config = Mock()
             self.shared_directory_layout = shared_directory_layout
-    monkeypatch.setattr(southbound_client, 'build_static_client', StaticClient)
+    monkeypatch.setattr(static_client, 'build_static_client', StaticClient)
     selected = SimpleNamespace(connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')), set_or_update_server_config=Mock())
     extension = SimpleNamespace(metadata=SimpleNamespace(id='external', name='external'), get_client=lambda: selected) if extension_client else None
     if extension_client:
@@ -650,7 +658,7 @@ async def test_web_assembly_keeps_original_instances_and_first_request_gate(monk
     plugins = SimpleNamespace(bind_application_plugins=Mock())
     manager = SimpleNamespace(register_channel_with_inbound=Mock(), deliver_to_message_handler=AsyncMock())
     save, health, cron, heartbeat, updater = AsyncMock(), object(), object(), object(), object()
-    processor = MessagePreprocessor(AsyncMock(), lambda msg: msg, Mock())
+    processor = MessagePreprocessor()
     actual, gate = assemble_web(agent_client=client, message_handler=handler, channel_manager=manager, extension_registry=plugins, on_config_saved=save, heartbeat_service=health, cron_controller=cron, heartbeat_controller=heartbeat, updater_service=updater, host='127.0.0.1', port=0, path='/ws', ws_permessage_deflate=True, preprocessor=processor, log_stage=Mock(), auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink)
     assert actual is channel and not gate.is_set()
     constructor.assert_called_once()

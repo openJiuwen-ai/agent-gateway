@@ -15,8 +15,10 @@ from functools import partial
 from pathlib import Path
 from typing import Protocol
 
-from openjiuwen.core.events import Event, EventHandlerOps, EventHandlerOpsBuilder, EventNext
+from openjiuwen.core.events import EventHandler, EventHandlerOps
 from openjiuwen.core.extension.data.files import run_file_operation
+
+from agent_gateway.extensions_v2.handler_ops import make_namespace_ops_build_handler
 
 
 class _Runtime(Protocol):
@@ -33,7 +35,7 @@ class _Runtime(Protocol):
     def package_data_dir(self, package_id: str) -> Path: ...
 
 
-def build_data_ops_build_handler(runtime: _Runtime):
+def build_data_ops_build_handler(runtime: _Runtime) -> EventHandler:
     """Return the ``ops.build`` BUILTIN that registers ``ops.data.root``."""
 
     async def data_root(ops: EventHandlerOps) -> Path:
@@ -52,17 +54,4 @@ def build_data_ops_build_handler(runtime: _Runtime):
             # Re-check after creation so a concurrent swap to a symlink is refused.
             return runtime.package_data_dir(package_id)
 
-    async def data_ops_build(
-        event: Event,
-        ops: EventHandlerOps | None,
-        next_handler: EventNext,
-    ) -> EventHandlerOpsBuilder:
-        del ops
-        builder = await next_handler(event)
-        if not isinstance(builder, EventHandlerOpsBuilder):
-            raise TypeError("ops.build must return EventHandlerOpsBuilder")
-        builder.add_namespace("data")
-        builder.add_method("data", "root", data_root)
-        return builder
-
-    return data_ops_build
+    return make_namespace_ops_build_handler("data", {"root": data_root})

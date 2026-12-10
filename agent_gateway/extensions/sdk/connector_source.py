@@ -9,18 +9,15 @@
 
 from __future__ import annotations
 
-import hashlib
-import io
-import zipfile
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
 
-import httpx
-
-from agent_gateway.extensions.sdk._response_body import read_response_body_capped
+from agent_gateway.extensions.sdk._response_body import (
+    download_source_artifact,
+    reject_unexpected_artifact_signature,
+)
 from agent_gateway.extensions.sdk.base import (
     BaseExtension,
     _verification_result_to_dict,
@@ -436,66 +433,13 @@ class ConnectorSourceProvider(ABC):
         ``ConnectorDownloadError(network_error)`` instead of raw ``httpx``
         exceptions.
         """
-        download_url = str(descriptor.download_url or "").strip()
-        parsed = urlparse(download_url)
-        allowed_schemes = {"https", "http"} if self.allow_insecure_http else {"https"}
-        if parsed.scheme not in allowed_schemes or not parsed.hostname:
-            raise ConnectorDownloadError(
-                "invalid_download_url",
-                (
-                    "连接器下载 URL 必须是 HTTPS 地址"
-                    if not self.allow_insecure_http
-                    else "连接器下载 URL 必须是 HTTP 或 HTTPS 地址"
-                ),
-            )
-        if parsed.username or parsed.password:
-            raise ConnectorDownloadError(
-                "invalid_download_url",
-                "连接器下载 URL 不能包含用户信息",
-            )
-        policy = download_policy or DownloadPolicy()
-        timeout = max(30.0, policy.timeout_seconds or DownloadPolicy.timeout_seconds)
-        try:
-            async with httpx.AsyncClient(
-                timeout=timeout, follow_redirects=False, verify=self.verify_ssl
-            ) as client, client.stream("GET", download_url) as resp:
-                if resp.is_redirect:
-                    raise ConnectorDownloadError(
-                        "redirect_forbidden",
-                        "连接器下载不支持自动跳转，请提供最终制品地址",
-                    )
-                resp.raise_for_status()
-                body = await read_response_body_capped(
-                    resp, policy.max_bytes, ConnectorDownloadError
-                )
-        except httpx.HTTPError as exc:
-            raise ConnectorDownloadError(
-                "network_error",
-                f"连接器下载网络失败: {exc}",
-            ) from exc
-
-        if not body:
-            raise ConnectorDownloadError("empty_content", "下载内容为空")
-        if len(body) < 4 or not body.startswith(b"PK"):
-            raise ConnectorDownloadError("not_zip", "下载内容不是 ZIP 文件")
-
-        expected_sha256 = str(descriptor.content_sha256 or "").strip().lower()
-        if expected_sha256 and hashlib.sha256(body).hexdigest().lower() != expected_sha256:
-            raise ConnectorDownloadError(
-                "checksum_mismatch",
-                "下载文件校验失败（SHA256 不匹配）",
-            )
-
-        try:
-            with zipfile.ZipFile(io.BytesIO(body), "r") as zf:
-                if zf.testzip() is not None:
-                    raise ConnectorDownloadError("zip_corrupt", "下载 ZIP 文件已损坏")
-        except zipfile.BadZipFile as exc:
-            raise ConnectorDownloadError(
-                "invalid_zip",
-                "下载内容不是有效 ZIP 文件",
-            ) from exc
-        return body
+        return await download_source_artifact(
+            descriptor=descriptor,
+            policy=download_policy or DownloadPolicy(),
+            allow_insecure_http=self.allow_insecure_http,
+            verify_ssl=self.verify_ssl,
+            error_type=ConnectorDownloadError,
+        )
 
     async def verify_artifact(
         self,
@@ -514,17 +458,11 @@ class ConnectorSourceProvider(ABC):
         Raises ``ConnectorArtifactVerificationError`` on failure.
         """
         _ = content  # Provider overrides may inspect bytes; default does not.
-        signature = str(descriptor.signature or "").strip()
-        if not signature:
-            return None
-
-        raise ConnectorArtifactVerificationError(
-            "artifact_signature_unsupported",
-            (
-                f"connector source {self.source_id} received a signed artifact but "
-                "the generic verify_artifact default has no signing contract; "
-                "override verify_artifact on the Provider"
-            ),
+        return reject_unexpected_artifact_signature(
+            descriptor=descriptor,
+            source_id=self.source_id,
+            source_kind="connector",
+            error_type=ConnectorArtifactVerificationError,
         )
 
 

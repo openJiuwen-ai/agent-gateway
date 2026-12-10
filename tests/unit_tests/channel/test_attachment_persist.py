@@ -17,6 +17,7 @@ import pytest
 
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
+    persist_downloaded_attachment,
 )
 
 
@@ -32,18 +33,68 @@ def _feishu_service(tmp_path) -> object:
     )
 
 
+def _dingtalk_service(tmp_path) -> object:
+    from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_file_service import (
+        DingTalkFileService,
+    )
+
+    return DingTalkFileService(
+        client_id="robot-1",
+        get_token_func=AsyncMock(return_value="token"),
+        http_client=MagicMock(),
+        api_base="https://api.dingtalk.com",
+        oapi_base="https://oapi.dingtalk.com",
+        workspace_dir=str(tmp_path),
+    )
+
+
+def _wecom_service(tmp_path) -> object:
+    from agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service import (
+        WecomFileService,
+    )
+
+    return WecomFileService(
+        ws_client=MagicMock(),
+        workspace_dir=str(tmp_path),
+    )
+
+
 async def _failing_hook(_content, _category, _filename):
     raise RuntimeError("AgentServer is unavailable")
 
 
 @pytest.mark.asyncio
-async def test_persist_hook_failure_raises_attachment_persist_error(tmp_path):
-    """三平台（feishu/dingtalk/wecom）统一：hook 失败抛 AttachmentPersistError，
-    不回落本地写盘、不返回 None（决策 D6）。以 feishu 为代表验证共享语义。"""
-    service = _feishu_service(tmp_path)
-    service.set_persist_hook(_failing_hook)
-    with pytest.raises(AttachmentPersistError):
+@pytest.mark.parametrize(
+    "factory",
+    [_feishu_service, _dingtalk_service, _wecom_service],
+)
+async def test_persist_hook_failure_raises_attachment_persist_error(tmp_path, factory):
+    """三平台（feishu/dingtalk/wecom）统一：未注入或 hook 失败抛 AttachmentPersistError。"""
+    service = factory(tmp_path)
+    with pytest.raises(AttachmentPersistError, match="未注入"):
         await service._persist_downloaded_file(b"content", "images", "a.png")
+
+    service.set_persist_hook(_failing_hook)
+    with pytest.raises(AttachmentPersistError, match="AgentServer is unavailable"):
+        await service._persist_downloaded_file(b"content", "images", "a.png")
+
+
+@pytest.mark.asyncio
+async def test_persist_downloaded_attachment_preserves_error_and_returns_payload():
+    async def _ok_hook(content: bytes, category: str, filename: str) -> dict[str, object]:
+        return {"path": f"/ws/{category}/{filename}", "size": len(content)}
+
+    saved = await persist_downloaded_attachment(_ok_hook, b"abc", "files", "doc.txt")
+    assert saved == {"path": "/ws/files/doc.txt", "size": 3}
+
+    sentinel = AttachmentPersistError("already wrapped")
+
+    async def _wrapped_hook(_content: bytes, _category: str, _filename: str) -> dict[str, object]:
+        raise sentinel
+
+    with pytest.raises(AttachmentPersistError) as exc_info:
+        await persist_downloaded_attachment(_wrapped_hook, b"abc", "files", "doc.txt")
+    assert exc_info.value is sentinel
 
 
 @pytest.mark.asyncio
@@ -102,6 +153,7 @@ async def test_persist_hook_large_attachment_uses_e2a_chunks(monkeypatch, persis
     import base64 as _b64
 
     from e2a.message import ReqMethod
+
     from agent_gateway.routing.agent_http_bridge import (
         _E2A_UPLOAD_CHUNK_BYTES,
         E2A_PAYLOAD_MAX_BYTES,

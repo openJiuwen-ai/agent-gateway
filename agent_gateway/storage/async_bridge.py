@@ -21,7 +21,7 @@ def run_awaitable(awaitable: Any) -> Any:
     def _runner() -> None:
         try:
             result["value"] = asyncio.run(awaitable)
-        except BaseException as exc:  # noqa: BLE001
+        except BaseException as exc:
             error["exc"] = exc
 
     thread = threading.Thread(target=_runner, daemon=True)
@@ -32,4 +32,14 @@ def run_awaitable(awaitable: Any) -> Any:
     return result.get("value")
 
 
-__all__ = ["run_awaitable"]
+def schedule_awaitable(awaitable: Any) -> None:
+    """同步调用方把持久化协程丢到当前 loop；无运行中 loop 时阻塞跑完。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        run_awaitable(awaitable)
+        return
+    loop.create_task(awaitable)
+
+
+__all__ = ["run_awaitable", "schedule_awaitable"]
