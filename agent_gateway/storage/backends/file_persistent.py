@@ -535,7 +535,11 @@ class FilePersistentBackend:
                 path = self._resolve_file(file_layout, values)
             except StorageUnavailableError:
                 packed = self._read_files(file_layout, dict(key))
-                path = packed[0][0] if packed else None
+                path = next(
+                    (candidate for candidate, rows in packed
+                     if any(_matches(row, key) for row in rows)),
+                    None,
+                )
                 if path is None:
                     return None
 
