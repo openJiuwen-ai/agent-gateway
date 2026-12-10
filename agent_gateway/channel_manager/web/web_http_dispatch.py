@@ -21,6 +21,14 @@ from agent_gateway.common.protocol_ids import (
 from agent_gateway.common.protocol_methods import SWARMFLOW_CONTROL_METHODS
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
+from agent_gateway.channel_manager.web.asset_publish_auth import (
+    AUTH_MODE_METHOD,
+    PublishAuthError,
+    authorize_publish,
+    publish_auth_mode,
+    verify_publish_identity,
+)
+from agent_gateway.common.request_method import ASSET_PUBLISH_CONTEXT_FIELDS, ASSET_PUBLISH_PATHS
 from agent_gateway.channel_manager.web.trusted_header_authenticator import (
     TrustedHeaderAuthenticator,
     routing_identity_from_headers,
@@ -321,14 +329,69 @@ async def dispatch_http_request(
 
     channel.register_request_outbound(outbound)
     _routing = dict(identity.scope)
+    keycloak_publish = False
+    if method == AUTH_MODE_METHOD:
+        try:
+            mode = publish_auth_mode()
+        except PublishAuthError as exc:
+            await channel.send_response(outbound, req_id, ok=False, code=str(exc), error=str(exc))
+        else:
+            await channel.send_response(outbound, req_id, ok=True, payload={"auth_mode": mode})
+        return outbound, req_id, session_id
+
+    if method in ASSET_PUBLISH_PATHS:
+        try:
+            auth_mode = publish_auth_mode()
+            keycloak_publish = auth_mode == "keycloak"
+            authorization = owner = username = None
+            if keycloak_publish:
+                if identity.auth_method == AuthMethod.PLATFORM_SESSION:
+                    from agent_gateway.enterprise.user_plane_auth.user_plane_gate import CREDENTIAL_KEY
+
+                    authorization = identity.extensions.get(CREDENTIAL_KEY)
+                    owner = identity.user_id
+                else:
+                    from agent_gateway.enterprise.user_plane_auth.identity_center import platform_credential
+
+                    authorization = platform_credential(hdrs)
+                    owner, username = await verify_publish_identity(channel, authorization, client_host or "")
+                raw_user_id = _get_header(hdrs, "X-User-Id")
+                if raw_user_id and raw_user_id not in {owner, username}:
+                    raise PublishAuthError("IDENTITY_MISMATCH")
+            params = await authorize_publish(
+                method=method,
+                params=params,
+                routed_username=user_id or owner,
+                iam_user_id=owner,
+                iam_username=username,
+                authorization=authorization,
+                request_id=req_id,
+                mode=auth_mode,
+            )
+            if keycloak_publish:
+                user_id = params["_publish_owner"]["iam_user_id"]
+                _routing["user_id"] = user_id
+        except PublishAuthError as exc:
+            code = str(exc)
+            await channel.send_response(outbound, req_id, ok=False, code=code, error=code)
+            return outbound, req_id, session_id
 
     # P4：会话绑定之后、租户头信任判断之前触发，既能拿到 session 又能回填身份。
     # deny/consume 由扩展向 outbound 注入合成 res 帧，调用方现有 wait_response
     # 会把它转成标准响应；一期任何异常都回落到原生逻辑。
-    handled, params, verified_user_id = await _intercept_http_dispatch(
+    extension_params = params
+    protected_fields: frozenset[str] = frozenset()
+    if keycloak_publish:
+        protected_fields = ASSET_PUBLISH_CONTEXT_FIELDS | {"auth"}
+        extension_params = {
+            key: value
+            for key, value in params.items()
+            if key not in protected_fields
+        }
+    handled, intercepted_params, verified_user_id = await _intercept_http_dispatch(
         channel=channel,
         method=method,
-        params=params,
+        params=extension_params,
         hdrs=hdrs,
         session_id=session_id,
         req_id=req_id,
@@ -344,6 +407,34 @@ async def dispatch_http_request(
             close = getattr(outbound, "close", None)
             if callable(close):
                 await close()
+        return outbound, req_id, session_id
+    if keycloak_publish:
+        extension_result = dict(intercepted_params)
+        shadowed = protected_fields.intersection(extension_result)
+        if shadowed:
+            logger.warning(
+                "[WebHTTP] publish extension returned protected fields; ignored: "
+                "method=%s fields=%s",
+                method,
+                ",".join(sorted(shadowed)),
+            )
+        # The extension may rewrite public publish fields, but the owner/auth
+        # context was authorized before interception and must not be replaced.
+        # Strip protected keys first, then restore the trusted originals.
+        extension_result = {
+            key: value
+            for key, value in extension_result.items()
+            if key not in protected_fields
+        }
+        params = {
+            **extension_result,
+            **{key: params[key] for key in protected_fields if key in params},
+        }
+    else:
+        params = intercepted_params
+    if keycloak_publish and verified_user_id and verified_user_id != user_id:
+        code = "IDENTITY_MISMATCH"
+        await channel.send_response(outbound, req_id, ok=False, code=code, error=code)
         return outbound, req_id, session_id
     if verified_user_id:
         # 扩展已校验的身份同时是 metadata/路由身份的权威来源，避免同一次请求里
@@ -394,7 +485,7 @@ async def dispatch_http_request(
             if hv:
                 query[hk] = [hv]
 
-    ext = _build_http_ext(hdrs, query if trust_tenant_headers else {})
+    ext = None if keycloak_publish else _build_http_ext(hdrs, query if trust_tenant_headers else {})
 
     mode = str(params.get("mode") or "agent")
     agent_id = str(params.get("agent_id") or "default")

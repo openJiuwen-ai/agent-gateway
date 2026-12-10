@@ -24,7 +24,12 @@ from agent_gateway.channel_manager.web.req_method_routing import (
     route_req_method,
 )
 from agent_gateway.common.protocol_methods import ReqMethod
-from agent_gateway.common.request_method import request_method_name
+from agent_gateway.common.request_method import (
+    ASSET_PUBLISH_CONTEXT_FIELDS,
+    ASSET_PUBLISH_PATHS,
+    SKILL_HUB_PUBLISH_METHODS,
+    request_method_name,
+)
 from agent_gateway.telemetry import trace_stage
 
 logger = logging.getLogger("gateway")
@@ -105,6 +110,10 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
 
     # 上游方法可能是枚举，也可能是 ACP 透传的未知方法字符串。
     method_val = request_method_name(req_method)
+    if method_val in ASSET_PUBLISH_PATHS and (getattr(msg, "metadata", None) or {}).get("transport") != "web-http":
+        # 只有 HTTP 发布入口可以写入可信发布上下文。
+        for key in ASSET_PUBLISH_CONTEXT_FIELDS:
+            params.pop(key, None)
     is_stream = bool(
         msg.is_stream
         or method_val in (ReqMethod.CHAT_SEND.value, ReqMethod.HISTORY_GET.value)
@@ -254,6 +263,9 @@ class MessagePreprocessor:
         return MessagePreprocessor(credential_access=access)
 
     async def _prepare(self, msg: Any) -> Any:
+        method = request_method_name(getattr(msg, "req_method", None))
+        if method in SKILL_HUB_PUBLISH_METHODS:
+            return _normalize_gateway_message(msg, apply_model_auth=False)
         if self.credential_access is None:
             with trace_stage("preprocess.credentials"):
                 await _refresh_expired_login_credential(msg)

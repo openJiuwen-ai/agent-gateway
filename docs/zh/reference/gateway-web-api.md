@@ -212,7 +212,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | 登录开关（部署侧） | 未开启 | `/api/v1/auth/authorize` 等 → 404 `login_disabled`；登录模型凭据链路不可用 |
 | 部署形态：单用户 vs AgentOS | 单用户 | 握手鉴权启用与否、`/file-api` 挂载与否、接口数据隔离方式（§3.5） |
 | `JIUWENSWARM_EDITION=enterprise` + `GATEWAY_AGENT_CLIENT_MODE=runtime` | 未启用 | 企业版用户面认证（§2.1、§3.5）：`/api/v1`、`/file-api`、`/api/trajectory` 的请求和 `/ws` 握手都要求平台会话，`/api/v1/health` 和 `/api/v1/connection/status` 除外，这两个探活接口可以不带凭据。企业版部署模式为 `off` 时不启用。启用时下面三项为必填，缺失则启动报错 |
-| `GATEWAY_IDENTITY_CENTER_URL` | 无 | 身份中心地址；可选 `GATEWAY_IDENTITY_CENTER_TIMEOUT`（15 秒，等待应答的超时）、`GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT`（5 秒，建立连接的超时，不得大于前者，否则启动报错） |
+| `GATEWAY_IDENTITY_CENTER_URL` | 无 | 身份中心地址；默认要求 HTTPS，回环地址可用 HTTP。非回环 HTTP 需显式设置 `GATEWAY_IDENTITY_CENTER_ALLOW_INSECURE_HTTP=1`，否则发布鉴权返回 `PUBLISH_AUTH_UNAVAILABLE`。可选 `GATEWAY_IDENTITY_CENTER_TIMEOUT`（15 秒，等待应答的超时）、`GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT`（5 秒，建立连接的超时，不得大于前者，否则启动报错） |
 | `GATEWAY_MANAGER_DB_TYPE` | 无 | Manager 库类型：`postgresql`、`mysql` 或 `sqlite`。网络库还需 `GATEWAY_MANAGER_DB_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_NAME`，PostgreSQL 可选 `GATEWAY_MANAGER_PG_SCHEMA`（默认 `public`）；`sqlite` 需 `GATEWAY_MANAGER_DB_SQLITE_PATH`。账号只需读取视图 `user_access_instance_grant`；可选 `GATEWAY_MANAGER_DB_QUERY_TIMEOUT`（5 秒） |
 
 ---

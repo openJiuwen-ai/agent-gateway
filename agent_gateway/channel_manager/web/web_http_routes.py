@@ -18,6 +18,7 @@ from fastapi import Body, FastAPI, File, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 from agent_gateway.common.protocol_ids import InvalidProtocolId
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.user_plane_auth.enabled import (
@@ -184,6 +185,29 @@ def _web_http_metadata(method: str) -> dict[str, Any]:
     return {"rpc_method": method, "transport": "web-http"}
 
 
+def _emit_http_internal_error_audit(
+    exc: Exception,
+    request_id: str,
+    method: str,
+    *,
+    message: str | None = None,
+) -> None:
+    """Emit the shared internal-error audit event without masking the response."""
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import emit_audit_evt
+
+        emit_audit_evt(
+            SUBMDL="gateway",
+            PROC="web_http_internal_error",
+            MSG=message if message is not None else str(exc),
+            EVT="web_http_internal_error",
+            request_id=str(request_id or ""),
+            method=str(method or ""),
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("[WebHTTP] web_http_internal_error audit skipped", exc_info=True)
+
+
 def _response_headers(request_id: str, method: str = "") -> dict[str, str]:
     headers = {"X-Request-Id": request_id}
     if method:
@@ -215,6 +239,14 @@ def _envelope_from_res(
         "BAD_REQUEST": 400,
         "UNAUTHORIZED": 401,
         "IDENTITY_CONFLICT": 400,
+        "AUTH_REQUIRED": 401,
+        "PUBLISH_CREDENTIAL_REQUIRED": 403,
+        "AUTH_MODE_UNSUPPORTED": 403,
+        "INVALID_PUBLISH_KIND": 400,
+        "IDENTITY_MISMATCH": 403,
+        "PUBLISH_FORBIDDEN": 403,
+        "PUBLISH_UNAVAILABLE": 503,
+        "PUBLISH_AUTH_UNAVAILABLE": 503,
         "FORBIDDEN": 403,
         "AMBIGUOUS_USER_ID": 403,
         "USER_MISMATCH": 403,
@@ -894,20 +926,18 @@ async def _unary(
             headers=_response_headers(req_id, method),
         )
     except Exception as exc:  # noqa: BLE001
-        logger.exception("[WebHTTP] unary %s failed: %s", method, exc)
-        try:
-            from agent_gateway.enterprise.capabilities.audit.audit_emit import emit_audit_evt
-
-            emit_audit_evt(
-                SUBMDL="gateway",
-                PROC="web_http_internal_error",
-                MSG=str(exc),
-                EVT="web_http_internal_error",
-                request_id=str(req_id or ""),
-                method=str(method or ""),
+        if method in ASSET_PUBLISH_PATHS:
+            logger.exception("[WebHTTP] asset publish failed method=%s", method)
+            _emit_http_internal_error_audit(
+                exc, req_id, method, message=type(exc).__name__,
             )
-        except Exception:  # noqa: BLE001
-            logger.debug("[WebHTTP] web_http_internal_error audit skipped", exc_info=True)
+            return JSONResponse(
+                {"request_id": req_id, "ok": False, "error": {"code": "PUBLISH_UNAVAILABLE"}},
+                status_code=503,
+                headers=_response_headers(req_id, method),
+            )
+        logger.exception("[WebHTTP] unary %s failed: %s", method, exc)
+        _emit_http_internal_error_audit(exc, req_id, method)
         return JSONResponse(
             {
                 "request_id": req_id,

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
+from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 
 
 @dataclass(frozen=True)
@@ -1169,11 +1170,30 @@ _TEAM_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     ),
 )
 
+_ASSET_PUBLISH_ROUTES: tuple[WebHttpMappedRoute, ...] = (
+    WebHttpMappedRoute("GET", "/marketplace/auth-mode", "marketplace.auth_mode", "marketplace", "发布鉴权模式"),
+    *(
+        WebHttpMappedRoute(
+            "POST", ASSET_PUBLISH_PATHS[method], method, "marketplace", summary, accept_body=True,
+        )
+        for method, summary in (
+            ("assets.publish.describe", "读取发布信息"),
+            ("assets.publish.prepare", "准备发布包"),
+            ("assets.publish.commit", "提交发布"),
+            ("assets.publish.status", "查询发布状态"),
+            ("assets.publish.records", "查询发布记录"),
+            ("assets.publish.local_status", "查询本地发布状态"),
+        )
+    ),
+)
+
+
 # All table-driven routes. Core chat/session routes stay hand-written in web_http_routes.py.
 MAPPED_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *SETTINGS_ROUTES,
     *WORKSPACE_ROUTES,
     *_TEAM_ROUTES,
+    *_ASSET_PUBLISH_ROUTES,
 )
 
 

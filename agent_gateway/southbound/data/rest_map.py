@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -12,6 +13,7 @@ from urllib.parse import quote, urljoin
 
 from e2a.models import E2AEnvelope
 
+from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 from agent_gateway.common.protocol_methods import TEAM_CONTROL_METHODS
 from agent_gateway.enterprise.edition import is_enterprise
 
@@ -31,6 +33,9 @@ _METHODS_WITHOUT_PARAM_SESSION_ID = frozenset({"session.create"})
 _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("media.persist", "POST", "/sessions/{session_id}/media"),
     ("media.discard", "DELETE", "/sessions/{session_id}/media"),
+    *(
+        (method, "POST", path) for method, path in ASSET_PUBLISH_PATHS.items()
+    ),
     ("session.assets.list", "GET", "/sessions/{session_id}/assets"),
     ("session.assets.register", "POST", "/sessions/{session_id}/assets"),
     ("session.assets.rename", "PATCH", "/sessions/{session_id}/assets/{asset_id}"),
@@ -633,6 +638,17 @@ def assemble_rest_request(envelope: E2AEnvelope, *, base_url: str) -> AssembledR
 
     accept = "text/event-stream" if envelope.is_stream else "application/json"
     headers = identity_headers(envelope, accept=accept)
+    if (
+        method in ASSET_PUBLISH_PATHS
+        and (envelope.channel_context or {}).get("transport") == "web-http"
+        and values.get("_auth_mode") == "keycloak"
+    ):
+        from agent_gateway.telemetry import inject_request_headers
+
+        headers = inject_request_headers(headers)
+        token = os.getenv("JIUWENSWARM_GATEWAY_INTERNAL_TOKEN", "").strip()
+        if token:
+            headers["X-Jiuwen-Gateway-Internal"] = token
     json_body: dict[str, Any] | None = None
     query: dict[str, str] | None = None
     if verb == "GET" or template.endswith("/history/stream"):
