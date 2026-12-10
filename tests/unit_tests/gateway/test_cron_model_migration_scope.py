@@ -41,7 +41,8 @@ async def test_migration_updates_only_unambiguous_unselected_jobs_of_requested_u
 async def test_catalog_failure_does_not_write_partial_model_selections():
     catalog = Mock()
     catalog.list_public_models.side_effect = RuntimeError("catalog unavailable")
-    store = SimpleNamespace(list_jobs=AsyncMock(), update_job=AsyncMock())
+    store = SimpleNamespace(list_jobs=AsyncMock(return_value=[job("legacy", "primary")]), update_job=AsyncMock())
     with pytest.raises(RuntimeError, match="catalog unavailable"):
         await migrate_legacy_cron_selections(store, catalog=catalog, user_id="alice")
+    catalog.list_public_models.assert_called_once_with()
     store.update_job.assert_not_awaited()
