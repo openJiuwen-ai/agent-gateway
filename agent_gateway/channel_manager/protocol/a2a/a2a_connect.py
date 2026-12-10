@@ -11,7 +11,6 @@ from e2a.acp.acp_tool_updates import is_reasoning_event
 from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.base import BaseChannel
-from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
 logger = logging.getLogger(__name__)
@@ -71,7 +70,18 @@ class _A2AAgentExecutor(_AgentExecutorBase):
         self._channel = channel
 
     @staticmethod
-    def _resolve_task(context: Any) -> Any:
+    def _fallback_task_and_context_ids(context: Any) -> tuple[str, str]:
+        message = getattr(context, "message", None)
+        task_id = str(context.task_id or getattr(message, "task_id", None) or f"a2a_{uuid.uuid4().hex[:12]}")
+        context_id = str(
+            context.context_id
+            or getattr(message, "context_id", None)
+            or f"a2a_ctx_{uuid.uuid4().hex[:8]}"
+        )
+        return task_id, context_id
+
+    @classmethod
+    def _resolve_task(cls, context: Any) -> Any:
         from a2a.helpers import new_task, new_task_from_user_message
         from a2a.types import TaskState
 
@@ -81,33 +91,99 @@ class _A2AAgentExecutor(_AgentExecutorBase):
             try:
                 return new_task_from_user_message(context.message)
             except ValueError:
-                task_id = str(
-                    context.task_id
-                    or getattr(context.message, "task_id", None)
-                    or f"a2a_{uuid.uuid4().hex[:12]}"
-                )
-                context_id = str(
-                    context.context_id
-                    or getattr(context.message, "context_id", None)
-                    or f"a2a_ctx_{uuid.uuid4().hex[:8]}"
-                )
-                return new_task(task_id, context_id, TaskState.TASK_STATE_SUBMITTED)
-        task_id = str(context.task_id or f"a2a_{uuid.uuid4().hex[:12]}")
-        context_id = str(context.context_id or f"a2a_ctx_{uuid.uuid4().hex[:8]}")
+                pass
+        task_id, context_id = cls._fallback_task_and_context_ids(context)
         return new_task(task_id, context_id, TaskState.TASK_STATE_SUBMITTED)
+
+    @staticmethod
+    async def _enqueue_status_state(
+        event_queue: Any,
+        *,
+        task_id: str,
+        context_id: str,
+        state: Any,
+        message: Any = None,
+    ) -> None:
+        from a2a.types import TaskStatus, TaskStatusUpdateEvent
+
+        status_kwargs: dict[str, Any] = {"state": state}
+        if message is not None:
+            status_kwargs["message"] = message
+        await event_queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=task_id,
+                context_id=context_id,
+                status=TaskStatus(**status_kwargs),
+            )
+        )
+
+    async def _enqueue_thought_update(
+        self,
+        event_queue: Any,
+        *,
+        task_id: str,
+        context_id: str,
+        response_msg: Message,
+    ) -> None:
+        if not self._channel.config.expose_reasoning:
+            return
+        thought_parts = self._channel.message_to_a2a_parts(response_msg, fallback_to_text=False)
+        if not thought_parts:
+            return
+        from a2a.types import Message as A2AMessage
+        from a2a.types import Role, TaskState
+
+        await self._enqueue_status_state(
+            event_queue,
+            task_id=task_id,
+            context_id=context_id,
+            state=TaskState.TASK_STATE_WORKING,
+            message=A2AMessage(
+                message_id=f"{task_id}_thought_{uuid.uuid4().hex[:8]}",
+                task_id=task_id,
+                context_id=context_id,
+                role=Role.ROLE_AGENT,
+                parts=thought_parts,
+            ),
+        )
+
+    def _collect_artifact_parts(self, response_msg: Message, *, is_terminal: bool, is_reasoning: bool) -> list[Any]:
+        # A terminal reasoning chunk still closes the task but must not leak
+        # thinking text into the response artifact.
+        response_parts = (
+            []
+            if is_reasoning
+            else self._channel.message_to_a2a_parts(
+                response_msg,
+                fallback_to_text=False,
+            )
+        )
+        if is_terminal and not response_parts and response_msg.event_type == EventType.CHAT_ERROR:
+            response_parts = self._channel.message_to_a2a_parts(response_msg, fallback_to_text=True)
+        return [
+            part
+            for part in response_parts
+            if not self._channel.is_completion_sentinel_text(
+                str(getattr(part, "text", "") or "").strip()
+            )
+        ]
+
+    @staticmethod
+    def _terminal_task_state(response_msg: Message) -> Any:
+        from a2a.types import TaskState
+
+        if response_msg.event_type == EventType.CHAT_ERROR:
+            return TaskState.TASK_STATE_FAILED
+        if response_msg.event_type == EventType.CHAT_INTERRUPT_RESULT:
+            return TaskState.TASK_STATE_CANCELED
+        return TaskState.TASK_STATE_COMPLETED
 
     async def execute(self, context: Any, event_queue: Any) -> None:
         from a2a.helpers import new_text_status_update_event
         from a2a.types import (
             Artifact,
-            Role,
             TaskArtifactUpdateEvent,
             TaskState,
-            TaskStatus,
-            TaskStatusUpdateEvent,
-        )
-        from a2a.types import (
-            Message as A2AMessage,
         )
 
         task = self._resolve_task(context)
@@ -159,56 +235,19 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                 # it is streamed as working-state status updates with thought
                 # metadata so callers can render or ignore it structurally.
                 if not is_terminal and is_reasoning:
-                    if self._channel.config.expose_reasoning:
-                        thought_parts = self._channel.message_to_a2a_parts(
-                            response_msg,
-                            fallback_to_text=False,
-                        )
-                        if thought_parts:
-                            await event_queue.enqueue_event(
-                                TaskStatusUpdateEvent(
-                                    task_id=task_id,
-                                    context_id=context_id,
-                                    status=TaskStatus(
-                                        state=TaskState.TASK_STATE_WORKING,
-                                        message=A2AMessage(
-                                            message_id=f"{task_id}_thought_{uuid.uuid4().hex[:8]}",
-                                            task_id=task_id,
-                                            context_id=context_id,
-                                            role=Role.ROLE_AGENT,
-                                            parts=thought_parts,
-                                        ),
-                                    ),
-                                )
-                            )
+                    await self._enqueue_thought_update(
+                        event_queue,
+                        task_id=task_id,
+                        context_id=context_id,
+                        response_msg=response_msg,
+                    )
                     continue
 
-                # A terminal reasoning chunk still closes the task but must
-                # not leak thinking text into the response artifact.
-                response_parts = (
-                    []
-                    if is_reasoning
-                    else self._channel.message_to_a2a_parts(
-                        response_msg,
-                        fallback_to_text=False,
-                    )
+                response_parts = self._collect_artifact_parts(
+                    response_msg,
+                    is_terminal=is_terminal,
+                    is_reasoning=is_reasoning,
                 )
-                if (
-                    is_terminal
-                    and not response_parts
-                    and response_msg.event_type == EventType.CHAT_ERROR
-                ):
-                    response_parts = self._channel.message_to_a2a_parts(
-                        response_msg,
-                        fallback_to_text=True,
-                    )
-                filtered_parts = []
-                for part in response_parts:
-                    part_text = str(getattr(part, "text", "") or "").strip()
-                    if self._channel.is_completion_sentinel_text(part_text):
-                        continue
-                    filtered_parts.append(part)
-                response_parts = filtered_parts
                 if response_parts:
                     await event_queue.enqueue_event(
                         TaskArtifactUpdateEvent(
@@ -226,46 +265,37 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                     )
                     artifact_started = True
                 if is_terminal:
-                    if response_msg.event_type == EventType.CHAT_ERROR:
-                        final_state = TaskState.TASK_STATE_FAILED
-                    elif response_msg.event_type == EventType.CHAT_INTERRUPT_RESULT:
-                        final_state = TaskState.TASK_STATE_CANCELED
-                    else:
-                        final_state = TaskState.TASK_STATE_COMPLETED
-                    await event_queue.enqueue_event(
-                        TaskStatusUpdateEvent(
-                            task_id=task_id,
-                            context_id=context_id,
-                            status=TaskStatus(state=final_state),
-                        )
+                    await self._enqueue_status_state(
+                        event_queue,
+                        task_id=task_id,
+                        context_id=context_id,
+                        state=self._terminal_task_state(response_msg),
                     )
                     break
         except Exception as exc:  # noqa: BLE001
             logger.exception("[A2AChannel] execution failed: request_id=%s err=%s", request_id, exc)
-            await event_queue.enqueue_event(
-                TaskStatusUpdateEvent(
-                    task_id=task_id,
-                    context_id=context_id,
-                    status=TaskStatus(state=TaskState.TASK_STATE_FAILED),
-                )
+            await self._enqueue_status_state(
+                event_queue,
+                task_id=task_id,
+                context_id=context_id,
+                state=TaskState.TASK_STATE_FAILED,
             )
         finally:
             self._channel.clear_pending_request(request_id)
             await event_queue.close()
 
     async def cancel(self, context: Any, event_queue: Any) -> None:
-        from a2a.types import TaskState, TaskStatus, TaskStatusUpdateEvent
+        from a2a.types import TaskState
 
         task = context.current_task or self._resolve_task(context)
         task_id = str(context.task_id or task.id)
         context_id = str(context.context_id or task.context_id)
         await event_queue.enqueue_event(task)
-        await event_queue.enqueue_event(
-            TaskStatusUpdateEvent(
-                task_id=task_id,
-                context_id=context_id,
-                status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
-            )
+        await self._enqueue_status_state(
+            event_queue,
+            task_id=task_id,
+            context_id=context_id,
+            state=TaskState.TASK_STATE_CANCELED,
         )
         await event_queue.close(immediate=True)
 
@@ -449,10 +479,39 @@ class A2AChannel(BaseChannel):
         self._pending.pop(str(request_id), None)
 
     @staticmethod
+    def _error_message_text(payload: dict[str, Any]) -> str:
+        return str(payload.get("error") or payload.get("content") or "agent request failed")
+
+    @staticmethod
+    def _file_item_to_a2a_parts(file_item: dict[str, Any], idx: int) -> list[Any]:
+        from a2a.types import Part
+
+        file_name = str(file_item.get("filename") or file_item.get("name") or f"file_{idx}").strip()
+        media_type = str(file_item.get("media_type") or file_item.get("type") or "").strip()
+        url = str(file_item.get("url") or file_item.get("uri") or "").strip()
+        data = str(file_item.get("data") or "").strip()
+        raw = str(file_item.get("raw") or "").strip()
+
+        common_fields: dict[str, str] = {}
+        if file_name:
+            common_fields["filename"] = file_name
+        if media_type:
+            common_fields["media_type"] = media_type
+
+        file_parts: list[Any] = []
+        if url:
+            file_parts.append(Part(url=url, **common_fields))
+        if data:
+            file_parts.append(Part(data=data, **common_fields))
+        if raw:
+            file_parts.append(Part(raw=raw, **common_fields))
+        return file_parts
+
+    @staticmethod
     def message_to_text(msg: Message) -> str:
         payload = msg.payload if isinstance(msg.payload, dict) else {}
         if msg.type == "event" and msg.event_type == EventType.CHAT_ERROR:
-            return str(payload.get("error") or payload.get("content") or "agent request failed")
+            return A2AChannel._error_message_text(payload)
         if "content" in payload:
             return str(payload.get("content") or "")
         if payload:
@@ -475,8 +534,7 @@ class A2AChannel(BaseChannel):
 
         # Keep error response readable for A2A callers.
         if msg.type == "event" and msg.event_type == EventType.CHAT_ERROR:
-            error_text = str(payload.get("error") or payload.get("content") or "agent request failed")
-            return [Part(text=error_text)]
+            return [Part(text=A2AChannel._error_message_text(payload))]
 
         thought_metadata = (
             {A2A_THOUGHT_METADATA_KEY: True} if A2AChannel.is_reasoning_message(msg) else None
@@ -511,23 +569,7 @@ class A2AChannel(BaseChannel):
         for idx, file_item in enumerate(files):
             if not isinstance(file_item, dict):
                 continue
-            file_name = str(file_item.get("filename") or file_item.get("name") or f"file_{idx}").strip()
-            media_type = str(file_item.get("media_type") or file_item.get("type") or "").strip()
-            url = str(file_item.get("url") or file_item.get("uri") or "").strip()
-            data = str(file_item.get("data") or "").strip()
-            raw = str(file_item.get("raw") or "").strip()
-
-            common_fields: dict[str, str] = {}
-            if file_name:
-                common_fields["filename"] = file_name
-            if media_type:
-                common_fields["media_type"] = media_type
-            if url:
-                parts.append(Part(url=url, **common_fields))
-            if data:
-                parts.append(Part(data=data, **common_fields))
-            if raw:
-                parts.append(Part(raw=raw, **common_fields))
+            parts.extend(A2AChannel._file_item_to_a2a_parts(file_item, idx))
 
         if parts:
             return parts

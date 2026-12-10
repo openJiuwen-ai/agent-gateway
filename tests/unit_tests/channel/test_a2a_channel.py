@@ -175,6 +175,50 @@ def test_is_terminal_message_rules():
     assert A2AChannel.is_terminal_message(non_terminal) is False
 
 
+def test_message_to_a2a_parts_maps_error_and_file_parts():
+    pytest.importorskip("a2a.types")
+
+    error_msg = Message(
+        id="err-1",
+        type="event",
+        channel_id="a2a",
+        session_id="s1",
+        params={},
+        timestamp=time.time(),
+        ok=False,
+        payload={"content": "fallback error"},
+        event_type=EventType.CHAT_ERROR,
+    )
+    assert A2AChannel.message_to_text(error_msg) == "fallback error"
+    err_parts = A2AChannel.message_to_a2a_parts(error_msg, fallback_to_text=False)
+    assert [p.text for p in err_parts] == ["fallback error"]
+
+    file_msg = Message(
+        id="file-1",
+        type="event",
+        channel_id="a2a",
+        session_id="s1",
+        params={},
+        timestamp=time.time(),
+        ok=True,
+        payload={
+            "files": [
+                {
+                    "name": "doc.txt",
+                    "type": "text/plain",
+                    "uri": "https://example.com/doc.txt",
+                }
+            ]
+        },
+        event_type=EventType.CHAT_FINAL,
+    )
+    file_parts = A2AChannel.message_to_a2a_parts(file_msg, fallback_to_text=False)
+    assert len(file_parts) == 1
+    assert file_parts[0].url == "https://example.com/doc.txt"
+    assert file_parts[0].filename == "doc.txt"
+    assert file_parts[0].media_type == "text/plain"
+
+
 @pytest.mark.asyncio
 async def test_dispatch_a2a_request_requires_on_message_callback():
     channel = build_channel()
@@ -522,3 +566,20 @@ async def test_executor_terminal_reasoning_chunk_does_not_leak_into_artifact():
         if not isinstance(e, TaskArtifactUpdateEvent)
     ]
     assert TaskState.TASK_STATE_COMPLETED in final_states
+
+
+@pytest.mark.asyncio
+async def test_executor_cancel_enqueues_canceled_status():
+    pytest.importorskip("a2a.types")
+    from a2a.types import Task, TaskState, TaskStatusUpdateEvent
+
+    channel = build_channel()
+    event_queue = _FakeEventQueue()
+    ctx = _FakeContext()
+    await _A2AAgentExecutor(channel).cancel(ctx, event_queue)
+
+    assert event_queue.closed is True
+    assert len(event_queue.events) == 2
+    assert isinstance(event_queue.events[0], Task)
+    assert isinstance(event_queue.events[1], TaskStatusUpdateEvent)
+    assert event_queue.events[1].status.state == TaskState.TASK_STATE_CANCELED
