@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 from typing import AbstractSet, Any, TYPE_CHECKING
 
@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess
 
 from agent_gateway.auth.credential_access import LOGIN_REFRESH_WAIT_S
+from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
 from e2a.message import Message
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
@@ -23,10 +24,12 @@ from agent_gateway.channel_manager.web.req_method_routing import (
 )
 from agent_gateway.common.protocol_methods import ReqMethod
 from agent_gateway.common.request_method import request_method_name
-from agent_gateway.telemetry import trace_stage
+from agent_gateway.telemetry import attach_message_trace, get_message_trace, trace_stage
 
 logger = logging.getLogger("gateway")
 _LOGIN_REFRESH_WAIT_S = LOGIN_REFRESH_WAIT_S
+_STREAM_METHODS = frozenset({ReqMethod.CHAT_SEND.value, ReqMethod.HISTORY_GET.value})
+
 
 def _auth_session_id(msg) -> str | None:
     """从入站消息里取调用方的**登录会话** id（不是对话 session_id）。
@@ -40,6 +43,15 @@ def _auth_session_id(msg) -> str | None:
         return None
     value = str(metadata.get("auth_session") or "").strip()
     return value or None
+
+
+def _strip_client_model_auth(params: dict[str, Any] | None) -> None:
+    """无条件清除客户端携带的模型鉴权键，防止伪造凭据穿越转发链路。"""
+    if isinstance(params, dict) and params.pop(E2A_MODEL_AUTH_PARAM_KEY, None) is not None:
+        logger.warning(
+            "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
+            E2A_MODEL_AUTH_PARAM_KEY,
+        )
 
 
 def _normalize_model_auth(params: dict[str, Any], msg) -> None:
@@ -79,10 +91,11 @@ async def _refresh_expired_login_credential(msg) -> None:
         logger.debug("[App] 转发前续期登录凭据失败", exc_info=True)
 
 
-def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
-
+def normalize_gateway_message(msg: Message) -> Message:
+    """对入站 ``Message`` 做纯协议归一化（不触碰凭据服务）。"""
     req_method = getattr(msg, "req_method", None) or ReqMethod.CHAT_SEND
     params = dict(msg.params or {})
+    _strip_client_model_auth(params)
     if "query" not in params and "content" in params:
         params["query"] = params["content"]
     if req_method == ReqMethod.CHAT_RESUME:
@@ -91,34 +104,45 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
 
     # 上游方法可能是枚举，也可能是 ACP 透传的未知方法字符串。
     method_val = request_method_name(req_method)
-    is_stream = bool(
-        msg.is_stream
-        or method_val in (ReqMethod.CHAT_SEND.value, ReqMethod.HISTORY_GET.value)
-    )
+    is_stream = bool(msg.is_stream or method_val in _STREAM_METHODS)
 
-    # 登录模型的凭据在这里挂上，随请求带给AgentServer
-    if apply_model_auth:
-        _normalize_model_auth(params, msg)
-
-    normalized = Message(
-        id=msg.id,
-        type=msg.type,
-        channel_id=msg.channel_id,
-        session_id=msg.session_id,
-        params=params,
-        timestamp=msg.timestamp,
-        ok=msg.ok,
-        req_method=req_method,
-        mode=msg.mode,
-        is_stream=is_stream,
-        stream_seq=msg.stream_seq,
-        stream_id=msg.stream_id,
-        metadata=msg.metadata,
-        app_id=getattr(msg, "app_id", None),
-        user_id=getattr(msg, "user_id", None),
-    )
-    from agent_gateway.telemetry import attach_message_trace, get_message_trace
+    if isinstance(msg, Message):
+        normalized = replace(
+            msg,
+            params=params,
+            req_method=req_method,
+            is_stream=is_stream,
+        )
+    else:
+        normalized = Message(
+            id=msg.id,
+            type=msg.type,
+            channel_id=msg.channel_id,
+            session_id=msg.session_id,
+            params=params,
+            timestamp=msg.timestamp,
+            ok=msg.ok,
+            req_method=req_method,
+            mode=msg.mode,
+            is_stream=is_stream,
+            stream_seq=msg.stream_seq,
+            stream_id=msg.stream_id,
+            metadata=msg.metadata,
+            app_id=getattr(msg, "app_id", None),
+            agent_ref=getattr(msg, "agent_ref", None),
+            user_id=getattr(msg, "user_id", None),
+        )
     attach_message_trace(normalized, get_message_trace(msg))
+    return normalized
+
+
+def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
+    """兼容直调入口：执行协议归一化，并按开关注入本地登录模型凭据。"""
+    if apply_model_auth and isinstance(getattr(msg, "params", None), dict):
+        _strip_client_model_auth(msg.params)
+    normalized = normalize_gateway_message(msg)
+    if apply_model_auth:
+        _normalize_model_auth(normalized.params, msg)
     return normalized
 
 
@@ -227,44 +251,46 @@ class InboundQueue:
 class MessagePreprocessor:
     """Explicit callbacks shared by the original Web, TUI and ACP paths."""
 
-    refresh_credentials: Callable[[Any], Awaitable[None]]
-    normalize: Callable[[Any], Any]
-    inject_work_mode: Callable[[Any], None]
+    refresh_credentials: Callable[[Any], Awaitable[None]] = _refresh_expired_login_credential
+    normalize: Callable[[Any], Any] = _normalize_gateway_message
+    inject_work_mode: Callable[[Any], None] = _inject_session_work_mode
     credential_access: CredentialAccess | None = None
 
     def with_credential_access(self, access: CredentialAccess) -> MessagePreprocessor:
-        """Bind explicit credential access and take over normalization and lookup.
+        """Bind explicit credential access with pure message normalization.
 
-        Legacy callbacks remain for instances without credential access. Once access is
-        bound, this instance intentionally uses the shared normalization and the explicit
-        access port instead of those callbacks.
+        Legacy callbacks remain for instances without credential access. Binding an
+        access port switches normalization to ``normalize_gateway_message`` so the two
+        paths share one protocol normalizer without implicit credential side effects.
         """
-        return MessagePreprocessor(self.refresh_credentials, self.normalize, self.inject_work_mode, access)
+        return replace(
+            self,
+            normalize=normalize_gateway_message,
+            credential_access=access,
+        )
 
     async def _prepare(self, msg: Any) -> Any:
         if self.credential_access is None:
             with trace_stage("preprocess.credentials"):
                 await self.refresh_credentials(msg)
             return self.normalize(msg)
-        from agent_gateway.auth.passthrough import MODEL_AUTH_PARAM_KEY
 
         # Never let caller-supplied credentials survive a failed lookup.
-        if isinstance(msg.params, dict):
-            if msg.params.pop(MODEL_AUTH_PARAM_KEY, None) is not None:
-                logger.warning(
-                    "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
-                    MODEL_AUTH_PARAM_KEY,
-                )
-        normalized = _normalize_gateway_message(msg, apply_model_auth=False)
-        model_name = str(normalized.params.get('model_name') or '').strip()
+        _strip_client_model_auth(getattr(msg, "params", None))
+        normalized = self.normalize(msg)
+        params = getattr(normalized, "params", None)
+        if not isinstance(params, dict):
+            return normalized
+        _strip_client_model_auth(params)
+        model_name = str(params.get("model_name") or "").strip()
         with trace_stage("preprocess.credentials"):
             try:
                 auth = await self.credential_access.request_model_auth(_auth_session_id(msg), model_name)
             except Exception:  # Login availability must not break request forwarding.
-                logger.debug('[App] Credential lookup failed; forwarding without login credentials', exc_info=True)
+                logger.debug("[App] Credential lookup failed; forwarding without login credentials", exc_info=True)
                 auth = None
         if auth is not None:
-            normalized.params[MODEL_AUTH_PARAM_KEY] = auth.to_params()
+            params[E2A_MODEL_AUTH_PARAM_KEY] = auth.to_params()
         return normalized
 
     async def _deliver(self, msg: Any, channel_manager: Any) -> None:

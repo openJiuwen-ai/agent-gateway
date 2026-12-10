@@ -37,6 +37,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261208_1020_remove_message_forward_wrapper](features/F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
+| [F_20261210_1032_inbound-message-normalizer-refactor](features/F_20261210_1032_inbound-message-normalizer-refactor.md) | F | MessagePreprocessor 入站消息归一化职责解耦与字段保留收敛 | mingo007 | 无独立 D：日常明确重构，收敛既有入站消息归一化职责与字段保留逻辑，不改变对外协议或新增独立设计。 |
 
 <a id="module-channel_manager"></a>
 

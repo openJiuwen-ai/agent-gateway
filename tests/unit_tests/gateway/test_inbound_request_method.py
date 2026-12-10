@@ -14,6 +14,7 @@ from e2a.message import Message
 
 from agent_gateway.application.inbound import (
     MessagePreprocessor,
+    normalize_gateway_message,
     _normalize_gateway_message,
 )
 from agent_gateway.common.protocol_methods import ReqMethod
@@ -55,6 +56,47 @@ def test_normalize_still_accepts_enum_method() -> None:
     normalized = _normalize_gateway_message(_message(ReqMethod.CHAT_SEND))
 
     assert normalized.req_method is ReqMethod.CHAT_SEND
+
+
+def test_pure_normalize_gateway_message_preserves_fields_and_strips_client_auth() -> None:
+    msg = Message(
+        id="req-pure",
+        type="req",
+        channel_id="web",
+        session_id="sess-1",
+        params={"content": "hello", "_model_auth": {"api_key": "forged"}},
+        timestamp=1.0,
+        ok=True,
+        req_method=ReqMethod.CHAT_RESUME,
+        app_id="app-a",
+        agent_ref={"mode": "team", "id": "team-1"},
+        user_id="alice",
+    )
+
+    normalized = normalize_gateway_message(msg)
+
+    assert normalized.req_method is ReqMethod.CHAT_CANCEL
+    assert normalized.params == {"content": "hello", "query": "hello", "intent": "resume"}
+    assert normalized.app_id == "app-a"
+    assert normalized.agent_ref == {"mode": "team", "id": "team-1"}
+    assert normalized.user_id == "alice"
+    # Pure normalizer copies params instead of mutating caller input.
+    assert "_model_auth" in msg.params
+
+
+def test_with_credential_access_switches_normalize_to_pure_normalizer() -> None:
+    from types import SimpleNamespace
+
+    legacy = lambda m: m  # noqa: E731
+    preprocessor = MessagePreprocessor(
+        refresh_credentials=_noop,
+        normalize=legacy,
+        inject_work_mode=lambda _msg: None,
+    )
+    bound = preprocessor.with_credential_access(SimpleNamespace())
+
+    assert preprocessor.normalize is legacy
+    assert bound.normalize is normalize_gateway_message
 
 
 @pytest.mark.asyncio
