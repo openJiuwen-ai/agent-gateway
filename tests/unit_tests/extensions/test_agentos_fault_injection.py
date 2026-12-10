@@ -27,7 +27,7 @@ from agent_gateway.extensions.agentos.agentos_router.stale_cleanup import (
     cleanup_stale_sandboxes,
 )
 from agent_gateway.southbound.control.managed import ManagedSandboxControl
-from agent_gateway.southbound.orchestration import managed_router as managed_router_module
+from agent_gateway.southbound.orchestration.managed import router as managed_router_module
 
 from .test_agentos_router import (  # noqa: F401 - shared fakes/helpers
     FakeAdxControlClient,
