@@ -580,17 +580,29 @@ class CronController:
                 raise
             # A rejected AgentServer commit must not leave visible-project jobs
             # disabled. Restore only jobs that were enabled before this attempt.
-            try:
+            async def restore_jobs():
                 for job_id in enabled_job_ids:
                     await self._store.update_job(job_id, {"enabled": True})
                 if enabled_job_ids:
                     await self._scheduler.reload()
+
+            restoration = asyncio.create_task(restore_jobs())
+            cancelled = None
+            try:
+                while not restoration.done():
+                    try:
+                        await asyncio.shield(restoration)
+                    except asyncio.CancelledError as interrupted:
+                        cancelled = interrupted
+                restoration.result()
             except Exception:
                 logging.getLogger(__name__).exception(
                     "failed to restore cron jobs after project remove failure: %s",
                     project_id,
                 )
                 raise
+            if cancelled is not None:
+                raise cancelled
             raise
         finally:
             self._scheduler.reopen_project_admission(project_id)
