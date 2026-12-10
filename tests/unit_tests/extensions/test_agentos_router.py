@@ -2230,7 +2230,7 @@ def _pre_reconnect_client(monkeypatch, manager=None, **kwargs):
     backend = FakeAdxControlClient()
     client = _router_client(backend, FakeRegistryClient(), resolved_manager, **kwargs)
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed_router.random.uniform",
+        "agent_gateway.southbound.orchestration.managed.router.random.uniform",
         lambda _low, _high: 0.0,
     )
     return client, backend, resolved_manager
@@ -5585,12 +5585,12 @@ async def test_background_cleanup_stops_after_round_budget(
     router, frontend, _ = recovery_router()
     frontend.get_agent_info = AsyncMock(return_value={"status": "running"})
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed_router"
+        "agent_gateway.southbound.orchestration.managed.router"
         "._RETIRED_SANDBOX_MAX_CLEANUP_ROUNDS",
         2,
     )
     monkeypatch.setattr(
-        "agent_gateway.southbound.orchestration.managed_router"
+        "agent_gateway.southbound.orchestration.managed.router"
         "._RETIRED_SANDBOX_BUDGET_SECONDS",
         3600.0,
     )
@@ -6359,7 +6359,7 @@ async def test_retired_sandbox_delete_logs_sparsely_and_keeps_count(caplog) -> N
 
     重试循环无上限，若每轮都打 INFO，卡住的旧沙箱会持续刷屏。
     """
-    from agent_gateway.southbound.orchestration import managed_router as mr
+    from agent_gateway.southbound.orchestration.managed import router as mr
 
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
     lifecycle = SimpleNamespace(
@@ -6418,7 +6418,7 @@ async def test_sandbox_observability_loop_reports_baseline_then_only_changes(cap
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
     # 缩短周期，避免测试等待 5 分钟。
-    from agent_gateway.southbound.orchestration import managed_router as managed_router_module
+    from agent_gateway.southbound.orchestration.managed import router as managed_router_module
     try:
         with caplog.at_level(logging.INFO):
             with patch.object(

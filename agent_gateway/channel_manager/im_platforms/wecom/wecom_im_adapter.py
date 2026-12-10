@@ -19,12 +19,11 @@ class WecomIMPlatformAdapter:
         self._my_user_id = my_user_id
         self._bot_name = bot_name
         self._api_client = api_client
-        self._message_store = MessageStore(api_client=api_client)
+        self._message_store = MessageStore()
         self._target_user_name_cache: str | None = None 
 
     def set_api_client(self, api_client: Any) -> None:
         self._api_client = api_client
-        self._message_store.set_api_client(api_client)
         self._target_user_name_cache = None
 
     def get_principal_user_id(self) -> str:

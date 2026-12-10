@@ -1,15 +1,17 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Internal routing strategy input and output, independent of transport."""
+"""Routing policy for one configured, fixed AgentServer."""
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import AsyncContextManager, Protocol
+from typing import AsyncContextManager, AsyncIterator, Protocol
 
 from e2a.models import E2AEnvelope
 
 from agent_gateway.southbound.contracts import ConnectionTarget, Source
+from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 
 
 @dataclass(frozen=True)
@@ -47,3 +49,16 @@ class RoutePolicy(Protocol):
         fall back to a different target. allow_create=False forbids cold start.
         """
         ...
+
+
+class StaticRouter:
+    def __init__(self, control: TargetControl) -> None:
+        self._control = control
+
+    @asynccontextmanager
+    async def resolve(self, request: RouteRequest) -> AsyncIterator[RouteSelection]:
+        resolved = await self._control.resolve_target(TargetRequest(session_id=request.envelope.session_id or ""))
+        target = resolved.target
+        if request.origin is not None and request.origin.target != target:
+            raise ValueError("request origin does not match the configured AgentServer")
+        yield RouteSelection((target,), session_id=request.envelope.session_id)

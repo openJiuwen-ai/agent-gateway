@@ -13,9 +13,10 @@ from typing import AbstractSet, Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess
 
-from agent_gateway.auth.credential_access import LOGIN_REFRESH_WAIT_S
 from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
 from e2a.message import Message
+
+from agent_gateway.auth.credential_access import LOGIN_REFRESH_WAIT_S
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
     ROUTE_FORWARD_UNKNOWN,

@@ -8,7 +8,7 @@ import pytest
 
 from agent_gateway.extensions.adx import control_client
 from agent_gateway.extensions.adx.control_client import AdxControlClient, AdxControlError
-from agent_gateway.southbound.orchestration.agent_manager import AgentCreateFailed
+from agent_gateway.southbound.orchestration.managed.agent_manager import AgentCreateFailed
 from tests.unit_tests.extensions.test_adx_router import _config, _request, _router
 
 

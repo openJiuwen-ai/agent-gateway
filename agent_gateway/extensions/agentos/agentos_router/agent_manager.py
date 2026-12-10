@@ -3,6 +3,6 @@
 """Compatibility import for the southbound AgentManager state machine."""
 
 import sys
-from agent_gateway.southbound.orchestration import agent_manager
+from agent_gateway.southbound.orchestration.managed import agent_manager
 
 sys.modules[__name__] = agent_manager
