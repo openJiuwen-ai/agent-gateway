@@ -88,16 +88,23 @@ class StoreRegistry:
         self._layouts: dict[str, StoreLayout] = {}
 
     def register(self, name: str, layout: StoreLayout) -> None:
+        self._layouts[self._validated_name(name, layout)] = layout
+
+    @staticmethod
+    def _validated_name(name: str, layout: StoreLayout) -> str:
         key = str(name or "").strip()
         if not key:
             raise ValueError("name is empty")
         if not isinstance(layout, StoreLayout):
             raise TypeError("layout must be StoreLayout")
-        self._layouts[key] = layout
+        return key
 
     def register_many(self, layouts: Mapping[str, StoreLayout]) -> None:
-        for name, layout in layouts.items():
-            self.register(name, layout)
+        """Validate the whole batch before replacing any registered layout."""
+        validated = {
+            self._validated_name(name, layout): layout for name, layout in layouts.items()
+        }
+        self._layouts.update(validated)
 
     def get(self, name: str) -> StoreLayout | None:
         key = str(name or "").strip()
