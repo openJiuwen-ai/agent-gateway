@@ -267,7 +267,8 @@ async def test_restart_leftover_is_found_by_startup_sweep() -> None:
         service_id="generic_deadbeef",
         kind="九问",
         framework="jiuwenswarm",
-        node="192.168.0.12",
+        # 使用 RFC 5737 测试文档保留地址（TEST-NET-2），避免硬编码真实网段 IP。
+        node="198.51.100.9",
         instance_id="sbx-leftover",
         user="u1",
         status="running",
