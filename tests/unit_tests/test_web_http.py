@@ -1850,3 +1850,15 @@ def test_user_answer_result_route_uses_real_dispatch_and_releases_outbound():
     assert len(seen) == 1
     assert seen[0].closed
     assert seen[0].outbound_id not in channel.delivery.request_outbounds
+
+
+@pytest.mark.asyncio
+async def test_sse_close_drains_full_queue_before_ending_stream():
+    peer = outbound_mod.HttpSseOutbound(maxsize=1)
+    frame = {"type": "event", "event": "chat.delta", "payload": {"content": "last"}}
+    assert peer.accept_frame(frame)
+    await peer.close()
+    frames = peer.iter_sse_frames("request")
+    assert await anext(frames) == frame
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(frames), timeout=0.5)
