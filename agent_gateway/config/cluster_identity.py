@@ -29,7 +29,7 @@ class ClusterIdentity:
 
 
 _current = ClusterIdentity()
-_cached_at = 0.0
+_cached_at: float | None = None
 
 
 def peek_cluster_identity() -> ClusterIdentity:
@@ -58,7 +58,7 @@ def remember_cluster_identity(
 
 
 def _cache_fresh(max_age: float) -> bool:
-    if not _current.loaded:
+    if _cached_at is None:
         return False
     return (time.monotonic() - _cached_at) < max_age
 

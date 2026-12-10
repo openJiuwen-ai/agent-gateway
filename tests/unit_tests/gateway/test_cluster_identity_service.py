@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -73,11 +75,11 @@ class _IdentityRepo:
 def _reset_process_cache():
     remember_cluster_identity(cluster_id="", cluster_name="", namespace="")
     cache_mod._current = cache_mod.ClusterIdentity()
-    cache_mod._cached_at = 0.0
+    cache_mod._cached_at = None
     yield
     remember_cluster_identity(cluster_id="", cluster_name="", namespace="")
     cache_mod._current = cache_mod.ClusterIdentity()
-    cache_mod._cached_at = 0.0
+    cache_mod._cached_at = None
 
 
 @pytest.mark.asyncio
@@ -238,3 +240,29 @@ async def test_reload_keeps_previous_when_db_unreachable(
     assert loaded == previous
     assert peek_cluster_identity() == previous
     assert cache_mod._cache_fresh(cache_mod._CACHE_TTL_SECONDS) is True
+
+
+@pytest.mark.parametrize("retry_after", [0, 30])
+async def test_cold_failure_throttles_reads_until_retry(monkeypatch, retry_after):
+    now = 0.0
+    monkeypatch.setattr(cache_mod, "time", SimpleNamespace(monotonic=lambda: now))
+    repo = SimpleNamespace(get=AsyncMock(side_effect=[
+        RuntimeError("unavailable"),
+        {"cluster_id": "recovered"},
+    ]))
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.config.manager_config.infrastructure"
+        ".repository_access.require_enterprise_repository",
+        lambda _table: repo,
+    )
+
+    assert not (await cache_mod.current_cluster_identity()).loaded
+    now = 1.0
+    assert not (await cache_mod.current_cluster_identity()).loaded
+    assert repo.get.await_count == 1
+
+    now = float(retry_after) if retry_after else now
+    recovered = await cache_mod.current_cluster_identity(max_age=retry_after)
+    assert recovered.loaded and recovered.cluster_id == "recovered"
+    assert await cache_mod.current_cluster_identity() == recovered
+    assert repo.get.await_count == 2
