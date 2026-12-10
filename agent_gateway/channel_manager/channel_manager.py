@@ -15,6 +15,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from agent_gateway.channel_manager.base import ChannelType
+from agent_gateway.channel_manager.catalog import (
+    Capability,
+    iter_descriptors,
+)
 from agent_gateway.telemetry import (
     attach_message_trace, bind_message_trace, bind_request_trace, get_message_trace,
     release_queued_message_traces, release_response_trace,
@@ -35,6 +39,22 @@ _OUTCOME_PENDING = "pending"
 _OUTCOME_UNKNOWN = "unknown"
 # fan_out 分发失败原因。
 _DELIVERY_FAILED = "delivery_failed"
+
+def _persistent_delivery_channels() -> frozenset[str]:
+    """持久结果回投直接接受的载荷 channel，由目录能力派生。
+
+    企业飞书通过 ``feishu`` 载荷通道投递到 ``feishu_enterprise:<app>`` 实例，
+    因此不作为独立载荷通道。
+    """
+    return frozenset(
+        descriptor.family
+        for descriptor in iter_descriptors()
+        if Capability.PERSISTENT_DELIVERY in descriptor.capabilities
+        and descriptor.family != ChannelType.FEISHU_ENTERPRISE.value
+    )
+
+
+_PERSISTENT_DELIVERY_CHANNELS = _persistent_delivery_channels()
 
 
 def _delivery_failed(error_code: str) -> dict[str, Any]:
@@ -189,9 +209,7 @@ class ChannelManager(ABC):
         Gateway resolves and verifies that file without receiving an absolute path.
         """
         channel_id = payload.get("channel", ChannelType.FEISHU.value)
-        if channel_id not in {
-            ChannelType.FEISHU.value, ChannelType.DINGTALK.value, ChannelType.WELINK.value,
-        }:
+        if channel_id not in _PERSISTENT_DELIVERY_CHANNELS:
             return _delivery_failed("INVALID_DELIVERY_CHANNEL")
         app_id = payload.get("app_id")
         chat_id = payload.get("chat_id")
