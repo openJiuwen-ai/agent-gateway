@@ -45,6 +45,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
 from agent_gateway.enterprise.capabilities.skill_upload.guard import (
     schedule_pending_install_result,
 )
+from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.common.paths import get_logs_dir
 from agent_gateway.common.protocol_compat import ensure_req_method
 from agent_gateway.common.protocol_ids import (
@@ -2427,8 +2428,8 @@ class WebChannel(BaseWsChannel):
         事件语义:
           - chat.processing_status: 直接取 payload.is_processing,
             session_id 缺失时回退 msg.session_id
-          - chat.interrupt_result: pause/supplement/resume 视为仍在处理,
-            其余 intent(cancel)视为已结束
+          - 团队 pause 结果不改变 busy，由 chat.processing_status 更新；
+            其他中断维持原有 intent 判定。
         """
         if isinstance(msg.payload, dict) and msg.payload.get("output_suppressed") is True:
             return
@@ -2483,6 +2484,8 @@ class WebChannel(BaseWsChannel):
                 self._session_busy[sid] = bool(payload.get("is_processing", False))
         elif event_name == "chat.interrupt_result":
             intent = payload.get("intent", "cancel") if payload is not None else "cancel"
+            if intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
+                return
             if msg.session_id:
                 self._session_busy[msg.session_id] = intent in ("pause", "supplement", "resume")
 

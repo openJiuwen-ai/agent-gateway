@@ -1,0 +1,41 @@
+---
+id: B_20261207_1444_team-pause-stream-scope
+title: 团队暂停被拒或回包迟到时误撤接收流
+type: B
+author: Yoggaboomin
+author_email: yutao131@huawei.com
+modules: [agent_gateway/message_handler, agent_gateway/channel_manager/web]
+files:
+  - agent_gateway/message_handler/message_handler.py
+  - agent_gateway/channel_manager/web/web_connect.py
+  - tests/unit_tests/gateway/test_issue_5448_zombie_stream_terminal_frame.py
+  - tests/unit_tests/gateway/test_message_trace_pipeline.py
+  - tests/unit_tests/gateway/test_web_connect_interrupt_synth.py
+  - docs/zh/reference/e2a-protocol.md
+  - docs/en/reference/e2a-protocol.md
+designs: []
+design_note: 按任务中已确认的修复方案落实，沿用现有暂停事件与协议。
+---
+
+# 团队暂停被拒或回包迟到时误撤接收流
+
+## 现象与根因
+
+[JiuwenSwarm #7869](https://gitcode.com/openJiuwen/jiuwenswarm/issues/7869) 的长稳记录中，AgentServer 因轮次不匹配拒绝暂停后，Gateway 仍撤掉接收流；另一次暂停等待期间进来的新请求也被一起撤掉。Gateway 将外层 `ok=true` 误作暂停成功，并在回包后按会话扫描流，而不是按发出暂停时的任务身份清理。前端还会提前收到默认成功的暂停事件。
+
+## 修复决策
+
+普通团队暂停只根据与暂停请求对应的业务结果撤流：外层 `ok` 与 `success` 必须为真，`work_stopped` 若存在也必须为真。`event_type` 和 `intent` 缺省或为 `null` 时兼容，非空值必须匹配；带 `queued=true`、`stop_confirmed` 或 `target_request_id` 的回包，以及本身指定 `target_request_id` 的请求，不确认团队暂停。发送前保存目标流的请求 ID 和任务对象，取消和回收时均核对对象身份。失败反馈不改运行态；新任务仍在运行时，抑制旧暂停的会话级成功与空闲事件。中断转发任务由 `_start_interrupt_task` 持有强引用直至完成，避免单 Agent 暂停/恢复的后台请求被回收。保留 #5448 的旧流收尾逻辑。
+
+## 验证
+
+- 基线：Gateway `develop` 的 `ca73ffdd14dd685cf3be5612c45f4f1c6526b510`，macOS / Python 3.12，使用本仓锁定依赖。新增首批用例修复前 9 项失败，复现拒绝后丢流、新流被撤和 Web busy 状态误写。
+- 修复后定向回归覆盖拒绝后仍转发输出、迟到回包、新任务复用请求 ID、出站处理期间新流进入、空闲幂等暂停及原有终态收尾。扩大到 AgentClient、Web 专家路由和真实本地 WebSocket 集成测试后，组合重跑 279 项通过；模型列表集成用例第一轮曾超时，基线和修复版单独重跑均通过。
+- `uv build --wheel` 成功；从 wheel 安装后重新运行暂停和 Web 状态回归，27 项通过。原长稳环境的完整回放和 Swarm wheel 依赖升级随 Gateway 发布验证。
+
+## PR 检视修订（2026-12-07）
+
+- 按 PR `!590` 的兼容性意见扩展旧版 `success=true` 回包覆盖，并验证显式不匹配、定向停止和仅排队结果不会撤团队流；按单 Agent 意见验证中断发送任务在 AgentServer 回包前保持强引用，同时保留既有前端回执行为。
+- 修复后暂停流定向测试 26 项通过；出站阻塞用例增加放行后新轮 `chat.delta` 到达前端队列的断言。覆盖暂停、取消、链路追踪、AgentClient 和本地 WebSocket 的 7 个测试文件组合运行，292 项通过。
+- 补充显式 `null` 类型标记的兼容用例后，暂停流和消息链路追踪组合重跑 63 项通过。
+- 本次修订未重新执行完整 Swarm wheel 长稳；此前停止的 226 场景结果属于 PR 原候选 `9fd86b252`，不作为本修订验证证据。
