@@ -3,8 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -12,6 +12,7 @@ import pytest
 from agent_gateway.config.channel.access import (
     clear_channel_config_repository,
     get_channel_config_repository,
+    schedule_channel_config,
     update_xiaoyi_runtime_in_config,
 )
 from agent_gateway.config.channel.repository import find_xiaoyi_app
@@ -19,16 +20,20 @@ from agent_gateway.config.enterprise.catalog import ENTERPRISE_RECORD_STORE_NAME
 from agent_gateway.config.logging.access import (
     clear_logging_config_repository,
     get_logging_config_repository,
+    schedule_logging_config,
 )
+from agent_gateway.config.memory.access import schedule_memory_config
 from agent_gateway.config.permissions.access import (
     clear_permissions_config_repository,
     get_permissions_config_repository,
+    schedule_permissions_config,
 )
 from agent_gateway.routing.session_map_access import (
     clear_session_map_repository,
     get_session_map_repository,
 )
 from agent_gateway.storage.access import clear_persistent_store, get_persistent_store
+from agent_gateway.storage.async_bridge import schedule_awaitable
 from agent_gateway.storage.backends.memory_ephemeral import MemoryEphemeralBackend
 from agent_gateway.storage.context import StorageContext
 from agent_gateway.storage_assembly.setup import (
@@ -323,7 +328,9 @@ def test_enterprise_schema_catalogue_covers_audit_and_tenant_cron() -> None:
 async def test_gateway_startup_does_not_load_execution_memory(monkeypatch):
     import builtins
 
-    from agent_gateway.storage_assembly.setup import wire_enterprise_persistent_repositories_async
+    from agent_gateway.storage_assembly.setup import (
+        wire_enterprise_persistent_repositories_async,
+    )
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.delenv("GATEWAY_STORAGE_REPOSITORIES", raising=False)
@@ -349,3 +356,49 @@ async def test_gateway_startup_does_not_load_execution_memory(monkeypatch):
         assert execution_imports == []
     finally:
         await teardown_gateway_storage_repositories(wired)
+
+
+@pytest.mark.parametrize(
+    "scheduler",
+    [
+        schedule_awaitable,
+        schedule_channel_config,
+        schedule_logging_config,
+        schedule_memory_config,
+        schedule_permissions_config,
+    ],
+)
+def test_config_schedulers_execute_synchronously_without_running_loop(
+    scheduler: Any,
+) -> None:
+    executed: list[str] = []
+
+    async def _persist() -> None:
+        executed.append("done")
+
+    scheduler(_persist())
+    assert executed == ["done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scheduler",
+    [
+        schedule_awaitable,
+        schedule_channel_config,
+        schedule_logging_config,
+        schedule_memory_config,
+        schedule_permissions_config,
+    ],
+)
+async def test_config_schedulers_enqueue_task_on_running_loop(
+    scheduler: Any,
+) -> None:
+    started = asyncio.Event()
+
+    async def _persist() -> None:
+        started.set()
+
+    scheduler(_persist())
+    assert not started.is_set()
+    await asyncio.wait_for(started.wait(), timeout=1.0)
