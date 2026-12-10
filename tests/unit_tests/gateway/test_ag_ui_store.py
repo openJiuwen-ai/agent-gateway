@@ -4,6 +4,7 @@
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from threading import Barrier
 
 import pytest
@@ -77,7 +78,7 @@ def test_claim_rolls_back_run_reservation_when_thread_write_fails(tmp_path):
     initial["session_id"] = "existing-session"
     store.save("alice", "thread", initial, release=True)
 
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path)) as db, db:
         db.execute("""
             CREATE TRIGGER reject_thread_write BEFORE INSERT ON ag_ui_threads
             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END
@@ -86,7 +87,7 @@ def test_claim_rolls_back_run_reservation_when_thread_write_fails(tmp_path):
         with pytest.raises(sqlite3.IntegrityError, match="fixture write failure"):
             store.claim("alice", "thread", "retryable")
     finally:
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("DROP TRIGGER reject_thread_write")
 
     recovered = ThreadStore(path).claim("alice", "thread", "retryable")
