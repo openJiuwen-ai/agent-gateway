@@ -1,8 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Registry results consumed by /exit when several windows occupy one seat."""
 
+import pytest
+
 from agent_gateway.routing.keys import AgentRef, RoutingKey, WebDeliveryTarget
 from agent_gateway.routing.session_sharing import SessionSharingRegistry
+
+pytestmark = pytest.mark.asyncio
 
 
 async def join(registry, socket, *, session="team", seat="reviewer", app="desk", user="alice"):
