@@ -623,6 +623,57 @@ class WebChannel(BaseWsChannel):
         # All unary, streamed and pushed frames converge here, after internal
         # callbacks and busy-state tracking have consumed the canonical values.
         data = self._project_frame(data)
+        # 内容脱敏只作用于网页展示副本；失败必须放行原帧，不能影响投递。
+        tail_frames, data = self._apply_content_masking_frame(ws, data)
+        for tail in tail_frames:
+            self._enqueue_projected(ws, self._project_frame(tail))
+        self._enqueue_projected(ws, data)
+
+    @staticmethod
+    def _mask_scope(ws: Any) -> str:
+        """同一帧会分发给多个连接，脱敏副本与流式缓冲都按连接隔离。"""
+        scope = getattr(ws, "_jiuwen_ws_id", "") or getattr(ws, "outbound_id", "")
+        return str(scope or id(ws))
+
+    def _apply_content_masking_frame(
+        self, ws: Any, data: Any,
+    ) -> tuple[list[dict[str, Any]], Any]:
+        """对网页出站事件帧做内容脱敏，返回（收尾补发帧, 脱敏后的帧副本）。
+
+        帧由多个连接共享，不能就地改写；每个连接拿独立 payload 副本，
+        流式缓冲也按连接隔离，避免多端重复推送同一段文本。
+        """
+        if not isinstance(data, dict) or data.get("type") != "event":
+            return [], data
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return [], data
+        event = str(data.get("event") or "")
+        request_id = str(payload.get("request_id") or "")
+        scope = self._mask_scope(ws)
+        masked_frame: dict[str, Any] = {**data, "payload": dict(payload)}
+        masked_payload = masked_frame["payload"]
+        try:
+            from agent_gateway.channel_manager.web.sensitive_mask import (
+                apply_web_event_mask,
+                pop_final_tail_frames,
+            )
+
+            tails = (
+                pop_final_tail_frames(masked_payload, request_id, scope)
+                if event == "chat.final"
+                else []
+            )
+            apply_web_event_mask(event, masked_payload, request_id, scope)
+        except Exception:  # noqa: BLE001 - 脱敏失败不能阻断消息投递
+            logger.warning(
+                "[WebChannel] content masking failed; sending original frame",
+                exc_info=True,
+            )
+            return [], data
+        return tails, masked_frame
+
+    def _enqueue_projected(self, ws: Any, data: Any) -> None:
         # HTTP/SSE Outbound：不入 WS writer 队列，直接投递到请求级队列。
         if getattr(ws, "is_http_outbound", False):
             from agent_gateway.channel_manager.web.outbound import _normalize_frame

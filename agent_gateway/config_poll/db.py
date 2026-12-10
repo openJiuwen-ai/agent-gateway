@@ -15,6 +15,7 @@ POLL_TABLES: tuple[str, ...] = (
     "log_masking_rule",
     "audit_log_config",
     "cluster_identity",
+    "content_masking_config",
 )
 if frozenset(POLL_TABLES) != POLL_REVISION_TABLES:
     raise RuntimeError(
