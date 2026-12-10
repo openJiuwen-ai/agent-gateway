@@ -13,8 +13,10 @@ from typing import AbstractSet, Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess
 
-from agent_gateway.auth.credential_access import LOGIN_REFRESH_WAIT_S
+from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
 from e2a.message import Message
+
+from agent_gateway.auth.credential_access import LOGIN_REFRESH_WAIT_S
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
     ROUTE_FORWARD_UNKNOWN,
@@ -246,14 +248,13 @@ class MessagePreprocessor:
             with trace_stage("preprocess.credentials"):
                 await self.refresh_credentials(msg)
             return self.normalize(msg)
-        from agent_gateway.auth.passthrough import MODEL_AUTH_PARAM_KEY
 
         # Never let caller-supplied credentials survive a failed lookup.
         if isinstance(msg.params, dict):
-            if msg.params.pop(MODEL_AUTH_PARAM_KEY, None) is not None:
+            if msg.params.pop(E2A_MODEL_AUTH_PARAM_KEY, None) is not None:
                 logger.warning(
                     "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
-                    MODEL_AUTH_PARAM_KEY,
+                    E2A_MODEL_AUTH_PARAM_KEY,
                 )
         normalized = _normalize_gateway_message(msg, apply_model_auth=False)
         model_name = str(normalized.params.get('model_name') or '').strip()
@@ -264,7 +265,7 @@ class MessagePreprocessor:
                 logger.debug('[App] Credential lookup failed; forwarding without login credentials', exc_info=True)
                 auth = None
         if auth is not None:
-            normalized.params[MODEL_AUTH_PARAM_KEY] = auth.to_params()
+            normalized.params[E2A_MODEL_AUTH_PARAM_KEY] = auth.to_params()
         return normalized
 
     async def _deliver(self, msg: Any, channel_manager: Any) -> None:
