@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import io
 import json
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,7 +10,7 @@ from time import monotonic_ns
 import httpx
 import pytest
 
-from scripts.gateway_perf import local
+from scripts.gateway_perf import local, mock
 from scripts.gateway_perf.cli import fixture_digest, worktree_dirty
 from scripts.gateway_perf.measure import Delivery, Sample, collect, compare, segment
 from scripts.gateway_perf.runner import run_load
@@ -322,3 +323,16 @@ async def test_local_run_gives_up_after_three_port_conflicts(monkeypatch):
     with pytest.raises(RuntimeError, match="Address already in use"):
         await local.local_run(None, None)
     assert len(attempts) == 3
+
+
+async def test_mock_chat_returns_400_when_request_id_or_session_id_missing():
+    app = mock.build_mock(1, 8, 0.0, 0.0, "http://127.0.0.1:1", 0, io.StringIO())
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://mock") as client:
+        missing_header = await client.post("/api/v1/chat/completions", json={"query": "gwperf:tag"})
+        assert missing_header.status_code == 400
+        assert missing_header.json() == {"error": "missing x-request-id header"}
+
+        missing_session = await client.post("/api/v1/chat/completions", json={"query": "gwperf:tag"},
+                                            headers={"x-request-id": "tag"})
+        assert missing_session.status_code == 400
+        assert missing_session.json() == {"error": "missing session_id"}

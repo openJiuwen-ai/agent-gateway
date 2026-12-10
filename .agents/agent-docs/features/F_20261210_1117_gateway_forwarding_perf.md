@@ -73,7 +73,8 @@ rebase 到 `origin/develop` `61b756017` 后按检视意见修订。索引冲突�
 - 夹具子进程放进独立进程组，收尾对整个进程组发 SIGTERM，直接子进程退出后仍对残留成员补 SIGKILL；非 POSIX 平台回退到 terminate/kill。集成用例超时先杀整棵进程树再失败。perf.py 自身被 SIGKILL 时仍会留下临时目录。
 - 端口在探测与绑定之间被抢占时重试，最多 3 次。Mock 和 Gateway 的监听套接字已带 `SO_REUSEADDR`，在探测套接字上设置它不起作用。
 - Mock 记录改写独立 `records.jsonl`，stdout 只留日志。
+- Mock 聊天端点改用 `.get()` 读取 `x-request-id` 请求头与请求体 `session_id`，任一缺失返回 400 JSON 错误体，不再抛 `KeyError` 变成 500 并向 `mock.err` 打完整 traceback。
 - `fixture_sha256` 覆盖入口 `scripts/perf.py`；`offered_req_s` 更名 `injected_req_s`。
 - 单测迁到 `tests/unit_tests/gateway_perf/`，并补 `wire`、完整性、比较与端口重试用例。
 
-本机复验（worktree `.venv`，Python 3.12.14，macOS arm64）：新工具 UT 51 项、三场景真实进程冒烟 3 项通过；`git merge-tree origin/develop HEAD` 无冲突。
+本机复验（worktree `.venv`，Python 3.12.14，macOS arm64）：新工具 UT 52 项、三场景真实进程冒烟 3 项通过；`git merge-tree origin/develop HEAD` 无冲突。

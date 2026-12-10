@@ -156,8 +156,12 @@ def build_mock(chunks: int, size: int, interval: float, first_delay: float, orig
         tag = bench_tag(params)
         if not tag:
             return JSONResponse({"error": "invalid benchmark query"}, status_code=400)
-        request_id = request.headers["x-request-id"]
-        session = request.headers.get("x-session-id") or params["session_id"]
+        request_id = request.headers.get("x-request-id")
+        if not request_id:
+            return JSONResponse({"error": "missing x-request-id header"}, status_code=400)
+        session = request.headers.get("x-session-id") or params.get("session_id")
+        if not session:
+            return JSONResponse({"error": "missing session_id"}, status_code=400)
         user = request.headers.get("x-user-id", "")
 
         async def stream():
