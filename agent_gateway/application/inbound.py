@@ -10,11 +10,13 @@ from dataclasses import dataclass
 import logging
 from typing import AbstractSet, Any, TYPE_CHECKING
 
+from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
+from e2a.message import Message
+
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess
 
 from agent_gateway.auth.credential_access import LOGIN_REFRESH_WAIT_S
-from e2a.message import Message
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
     ROUTE_FORWARD_UNKNOWN,
@@ -22,7 +24,7 @@ from agent_gateway.channel_manager.web.req_method_routing import (
     route_req_method,
 )
 from agent_gateway.common.protocol_methods import ReqMethod
-from agent_gateway.common.request_method import request_method_name
+from agent_gateway.common.request_method import is_asset_publish_method, request_method_name
 from agent_gateway.telemetry import trace_stage
 
 logger = logging.getLogger("gateway")
@@ -50,6 +52,15 @@ def _normalize_model_auth(params: dict[str, Any], msg) -> None:
         normalize_model_auth(params, _auth_session_id(msg))
     except Exception:  # noqa: BLE001 — 凭据注入失败不该让整条消息发不出去
         logger.debug("[App] 模型凭据注入失败", exc_info=True)
+
+
+def _discard_client_model_auth(params: Any) -> None:
+    """无条件从入站参数字典就地移除客户端传入的 ``_model_auth``。"""
+    if not isinstance(params, dict):
+        return
+    from agent_gateway.auth.passthrough import normalize_model_auth
+
+    normalize_model_auth(params)
 
 
 async def _refresh_expired_login_credential(msg) -> None:
@@ -82,6 +93,8 @@ async def _refresh_expired_login_credential(msg) -> None:
 def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
 
     req_method = getattr(msg, "req_method", None) or ReqMethod.CHAT_SEND
+    # 先就地清理原始入站参数，确保原消息和转发副本均不残留客户端伪造的模型凭据。
+    _discard_client_model_auth(getattr(msg, "params", None))
     params = dict(msg.params or {})
     if "query" not in params and "content" in params:
         params["query"] = params["content"]
@@ -97,7 +110,7 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
     )
 
     # 登录模型的凭据在这里挂上，随请求带给AgentServer
-    if apply_model_auth:
+    if apply_model_auth and not is_asset_publish_method(req_method):
         _normalize_model_auth(params, msg)
 
     normalized = Message(
@@ -242,20 +255,19 @@ class MessagePreprocessor:
         return MessagePreprocessor(self.refresh_credentials, self.normalize, self.inject_work_mode, access)
 
     async def _prepare(self, msg: Any) -> Any:
+        is_asset_publish = is_asset_publish_method(getattr(msg, "req_method", None))
         if self.credential_access is None:
-            with trace_stage("preprocess.credentials"):
-                await self.refresh_credentials(msg)
+            if not is_asset_publish:
+                with trace_stage("preprocess.credentials"):
+                    await self.refresh_credentials(msg)
+            else:
+                _discard_client_model_auth(getattr(msg, "params", None))
             return self.normalize(msg)
-        from agent_gateway.auth.passthrough import MODEL_AUTH_PARAM_KEY
 
-        # Never let caller-supplied credentials survive a failed lookup.
-        if isinstance(msg.params, dict):
-            if msg.params.pop(MODEL_AUTH_PARAM_KEY, None) is not None:
-                logger.warning(
-                    "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
-                    MODEL_AUTH_PARAM_KEY,
-                )
         normalized = _normalize_gateway_message(msg, apply_model_auth=False)
+        if is_asset_publish:
+            return normalized
+
         model_name = str(normalized.params.get('model_name') or '').strip()
         with trace_stage("preprocess.credentials"):
             try:
@@ -264,7 +276,7 @@ class MessagePreprocessor:
                 logger.debug('[App] Credential lookup failed; forwarding without login credentials', exc_info=True)
                 auth = None
         if auth is not None:
-            normalized.params[MODEL_AUTH_PARAM_KEY] = auth.to_params()
+            normalized.params[E2A_MODEL_AUTH_PARAM_KEY] = auth.to_params()
         return normalized
 
     async def _deliver(self, msg: Any, channel_manager: Any) -> None:

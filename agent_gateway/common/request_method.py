@@ -9,6 +9,9 @@ from typing import Any
 from agent_gateway.common.protocol_methods import ReqMethod
 
 
+ASSET_PUBLISH_METHOD_PREFIX = "assets.publish."
+
+
 def parse_request_method(method: str) -> ReqMethod | None:
     """Parse a request method string into its protocol enum member."""
     if not method:
@@ -30,3 +33,8 @@ def request_method_name(req_method: Any) -> str:
         return ""
     value = getattr(req_method, "value", req_method)
     return str(value or "")
+
+
+def is_asset_publish_method(req_method: ReqMethod | str | None) -> bool:
+    """Return whether the method belongs to the asset publishing protocol."""
+    return request_method_name(req_method).startswith(ASSET_PUBLISH_METHOD_PREFIX)
