@@ -14,6 +14,13 @@ from agent_gateway.common import local_env_config
 from agent_gateway.common.secrets import SecretStore
 
 
+@pytest.fixture(autouse=True)
+def reset_env_state():
+    local_env_config.reset_local_env_state_for_tests()
+    yield
+    local_env_config.reset_local_env_state_for_tests()
+
+
 @pytest.fixture
 def store_factory(tmp_path):
     config = tmp_path / "config"
@@ -62,16 +69,22 @@ def test_structured_update_and_delete_preserve_sibling_fields(
 
 
 @pytest.mark.parametrize("action", ["get", "set", "delete"])
-def test_invalid_structured_file_is_not_overwritten(store_factory, action):
+@pytest.mark.parametrize(
+    ("suffix", "original", "error"),
+    [("json", b'{"token":', json.JSONDecodeError), ("yaml", b"token: [", yaml.YAMLError)],
+)
+def test_invalid_structured_file_is_not_overwritten(
+    store_factory, action, suffix, original, error
+):
     build, config, _ = store_factory
+    filename = f"broken.{suffix}"
     store = build({
-        "sample-token": {"medium": "file", "path": "broken.json", "field": "token"}
+        "sample-token": {"medium": "file", "path": filename, "field": "token"}
     })
-    path = config / "broken.json"
-    original = b'{"token":'
+    path = config / filename
     path.write_bytes(original)
 
-    with pytest.raises(json.JSONDecodeError):
+    with pytest.raises(error):
         args = ("sample-token", "replacement") if action == "set" else ("sample-token",)
         getattr(store, action)(*args)
 
@@ -114,8 +127,6 @@ def test_env_round_trip_preserves_other_entries(store_factory, monkeypatch):
     build, config, _ = store_factory
     name = "GATEWAY_TEST_SAMPLE_VALUE"
     monkeypatch.setenv(name, "initial process value")
-    monkeypatch.setattr(local_env_config, "_active_bags", {})
-    monkeypatch.setattr(local_env_config, "_process_baseline", {})
     store = build({"sample-token": {"medium": "env", "path": name}})
     path = config / ".env"
     other_lines = '# fixture comment\nGATEWAY_TEST_SAMPLE_VALUE_OTHER="keep"\n'
