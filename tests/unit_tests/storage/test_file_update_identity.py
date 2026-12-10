@@ -1,0 +1,39 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
+import pytest
+
+from agent_gateway.storage import (
+    DuplicateRecordError,
+    FileLayout,
+    FilePersistentBackend,
+    StoreLayout,
+    StoreRegistry,
+)
+
+
+@pytest.mark.parametrize(("fmt", "shape"), [("json", "map"), ("json", "list"), ("yaml", "map")])
+async def test_renaming_to_existing_key_preserves_both_records(tmp_path, fmt, shape):
+    path = tmp_path / f"records.{fmt}"
+    registry = StoreRegistry()
+    registry.register("rows", StoreLayout(file=FileLayout(
+        path=str(path), format=fmt, shape=shape, key_fields=("id",),
+    )))
+    store = FilePersistentBackend(registry=registry)
+    first = {"id": "one", "value": "original"}
+    second = {"id": "two", "value": "occupied"}
+    await store.create("rows", first)
+    await store.create("rows", second)
+    before = path.read_bytes()
+
+    with pytest.raises(DuplicateRecordError):
+        await store.update("rows", {"id": "one"}, {"id": "two"})
+
+    assert path.read_bytes() == before
+    reopened = FilePersistentBackend(registry=registry)
+    assert await reopened.get("rows", {"id": "one"}) == first
+    assert await reopened.get("rows", {"id": "two"}) == second
+
+    renamed = await reopened.update("rows", {"id": "one"}, {"id": "free"})
+    assert renamed == {"id": "free", "value": "original"}
+    assert await store.get("rows", {"id": "one"}) is None
+    assert await store.get("rows", {"id": "free"}) == renamed

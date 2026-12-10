@@ -545,6 +545,12 @@ class FilePersistentBackend:
                     if _matches(row, key):
                         updated = dict(row)
                         updated.update(updates)
+                        if any(field in updates and updated[field] != row.get(field)
+                               for field in file_layout.key_fields):
+                            identity = _identity(file_layout, updated)
+                            if any(_matches(other, identity) for pos, other in enumerate(records)
+                                   if pos != idx):
+                                raise DuplicateRecordError(f"duplicate {name} key {identity}")
                         records[idx] = updated
                         self._save_records(path, file_layout, records)
                         return dict(updated)
