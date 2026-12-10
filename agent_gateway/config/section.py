@@ -241,6 +241,9 @@ class SectionDocumentRepository:
         企业扁平行按读到的 revision 更新，并把这次没提交的列写成空。
         """
 
+        return await retry_on_revision_conflict(lambda: self._replace_once(body))
+
+    async def _replace_once(self, body: dict[str, Any]) -> SectionDocument:
         existing_row = await self._load_row()
         existing = self._codec.from_record(existing_row) if existing_row else None
         document = self._document(dict(body), existing)

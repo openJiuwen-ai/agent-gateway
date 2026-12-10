@@ -152,3 +152,17 @@ async def test_merge_does_not_restore_fields_deleted_by_another_writer():
     assert merged.body == {"enabled": True}
     assert store.rows["audit_log_config"][0]["body"] == {"enabled": True}
     assert merged.revision == 1
+
+
+@pytest.mark.asyncio
+async def test_replace_retries_when_checked_row_disappears():
+    from unittest.mock import AsyncMock
+
+    stale = {"id": 1, "revision": 7, "body": {"old": True}}
+    store = _DictPersistentStore()
+    store.list = AsyncMock(side_effect=[[stale], [], []])
+    repo = SectionDocumentRepository(store, DbBodySectionCodec(), "audit_log_config")
+    result = await repo.replace({"enabled": False})
+    assert result.body == {"enabled": False}
+    assert result.revision == 1
+    assert len(store.rows["audit_log_config"]) == 1
