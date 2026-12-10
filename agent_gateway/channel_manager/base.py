@@ -161,6 +161,10 @@ class BaseChannel(ABC):
     """
 
     name: str = "base"
+    #: 是否把上游 ``keepalive`` 流控制帧当作「本轮仍存活」信号投递进来。
+    #: 默认 False（保持 IM 通道不投递保活帧的既有语义）；长静默期需要向用户
+    #: 展示可见心跳的通道（飞书，见 !623）置 True。
+    WANTS_STREAM_KEEPALIVE: bool = False
 
     def __init__(self, config: Any, router: RobotMessageRouter):
         """
