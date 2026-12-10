@@ -20,7 +20,8 @@ from agent_gateway.extensions.agentos.registry_watcher.decode import (
     decode_record,
     web_svc_port,
 )
-from agent_gateway.common.etcd.client import EtcdKv, EtcdRangeResult
+from agent_gateway.common.etcd.client import EtcdKv
+from tests.unit_tests.extensions._fake_etcd import FakeEtcd
 
 # Registry contract: ``{namespace}/images/image_<sid>`` (no leading slash,
 # ``access_mode`` nested under ``data``).
@@ -46,48 +47,6 @@ def _record(name: str, *, web_svc=None, web=None) -> str:
             "data": {"access_mode": rows},
         }
     )
-
-
-class FakeEtcd:
-    """Minimal stand-in for EtcdJsonClient (prefix range + watch)."""
-
-    def __init__(self) -> None:
-        self.kvs: dict[bytes, bytes] = {}
-        self.revision = 1
-        self.watch_queue: asyncio.Queue[list[EtcdKv] | None] = asyncio.Queue()
-        self.watch_started = asyncio.Event()
-        self.watch_start_revisions: list[int | None] = []
-        self.closed = False
-
-    def _matches(self, key: bytes, range_end: bytes | None) -> list[bytes]:
-        if range_end is None:
-            return [key] if key in self.kvs else []
-        return sorted(item for item in self.kvs if key <= item < range_end)
-
-    async def range(self, key: bytes, *, range_end: bytes | None = None) -> EtcdRangeResult:
-        found = [
-            EtcdKv(key=item, value=self.kvs[item], mod_revision=self.revision)
-            for item in self._matches(key, range_end)
-        ]
-        return EtcdRangeResult(kvs=found, revision=self.revision)
-
-    async def watch_prefix(self, prefix: bytes, *, start_revision: int | None = None):
-        self.watch_start_revisions.append(start_revision)
-        self.watch_started.set()
-        while True:
-            batch = await self.watch_queue.get()
-            if batch is None:
-                return
-            yield batch
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-    def set(self, key: str, value: str) -> None:
-        self.kvs[key.encode()] = value.encode()
-
-    def forget(self, key: str) -> None:
-        self.kvs.pop(key.encode(), None)
 
 
 def _client(fake: FakeEtcd, **kwargs) -> RegistryWatcherClient:
