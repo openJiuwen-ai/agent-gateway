@@ -270,3 +270,54 @@ async def test_download_url_still_uses_presigned_branch(monkeypatch):
             "identity": {"group_id": "g", "bot_id": "b", "user_id": "u"},
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_download_token_preferred_over_url(monkeypatch):
+    app = FastAPI()
+    channel = SimpleNamespace(channel_id="web", agent_client=None)
+    verified_calls = []
+    presigned_calls = []
+
+    async def fake_verified(
+        request, ch, uid, token, token_payload, *, routing_identity=None
+    ):
+        verified_calls.append(
+            {
+                "uid": uid,
+                "token": token,
+                "kind": token_payload.get("kind"),
+                "identity": routing_identity,
+            }
+        )
+        return JSONResponse({"ok": True, "via": "verified"})
+
+    async def fake_presigned(request, url, identity):
+        presigned_calls.append({"url": url, "identity": identity})
+        return JSONResponse({"ok": True, "via": "obs"})
+
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.enterprise_files.serve_verified_download",
+        fake_verified,
+    )
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.web.enterprise_files.serve_presigned_download",
+        fake_presigned,
+    )
+    register_enterprise_file_routes(app, channel)
+    token = _verified_download_token()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://gateway"
+    ) as client:
+        response = await client.get(
+            f"/file-api/download?token={token}"
+            "&url=http://obs/bucket/uploads/x/a&user_id=u1",
+            headers={"X-Group-Id": "g", "X-Bot-Id": "b", "X-User-Id": "u1"},
+        )
+    assert response.status_code == 200
+    assert response.json() == {"ok": True, "via": "verified"}
+    assert len(verified_calls) == 1
+    assert verified_calls[0]["token"] == token
+    assert verified_calls[0]["kind"] == "verified_asset_v1"
+    assert verified_calls[0]["identity"]["user_id"] == "u1"
+    assert presigned_calls == []

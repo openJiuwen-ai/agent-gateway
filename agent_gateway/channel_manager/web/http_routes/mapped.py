@@ -1049,8 +1049,8 @@ _MCP_ROUTES: tuple[WebHttpMappedRoute, ...] = (
 # 统一资产导入导出（专家/专家团/技能等）：包体经 /file-api/assets/upload-temp
 # 上传、/file-api/download 短效链接下载；此处只挂控制面 RPC。
 # HTTP 北向仅企业版挂载（mapped_routes_for_edition + _ENTERPRISE_HTTP_ONLY_ASSET_METHODS）；
-# 与 ENTERPRISE_TEAM_CONTROL_METHODS 分离，个人版继续走 WS/TUI。
-# assets.stage_local 有意不挂：桌面本机路径暂存仅走 WS，HTTP 北向不暴露。
+# 与 ENTERPRISE_TEAM_CONTROL_METHODS 分离（资产传输方法不进 team 控制面集合）。
+# assets.stage_local 有意不挂：HTTP 北向不暴露本机路径暂存。
 _ENTERPRISE_HTTP_ONLY_ASSET_METHODS = frozenset({
     "assets.export",
     "assets.import",
