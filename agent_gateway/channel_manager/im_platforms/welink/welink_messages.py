@@ -355,10 +355,10 @@ def select_new_messages(
         deliver.sort(key=lambda item: int(item.message_id))
         advanced = max(ahead, key=lambda item: int(item.message_id)).message_id if ahead else cursor
         return deliver, advanced
-    deliver = [item for item in messages if item.message_id != cursor and item.sender_id.strip() not in ignored]
-    advanced = messages[-1].message_id if messages and messages[-1].message_id != cursor else cursor
-    if deliver:
-        advanced = deliver[-1].message_id
+    # Opaque IDs only have an order within the returned history page.
+    start = next((i + 1 for i, item in enumerate(messages) if item.message_id == cursor), 0)
+    deliver = [item for item in messages[start:] if item.sender_id.strip() not in ignored]
+    advanced = messages[-1].message_id if messages else cursor
     return deliver, advanced
 
 
