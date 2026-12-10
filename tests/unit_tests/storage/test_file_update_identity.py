@@ -37,3 +37,24 @@ async def test_renaming_to_existing_key_preserves_both_records(tmp_path, fmt, sh
     assert renamed == {"id": "free", "value": "original"}
     assert await store.get("rows", {"id": "one"}) is None
     assert await store.get("rows", {"id": "free"}) == renamed
+
+
+async def test_composite_rename_checks_full_destination_identity(tmp_path):
+    registry = StoreRegistry()
+    registry.register("agents", StoreLayout(file=FileLayout(
+        path=str(tmp_path / "agents.json"), shape="list", key_fields=("service", "agent"),
+    )))
+    store = FilePersistentBackend(registry=registry)
+    source = {"service": "alpha", "agent": "one"}
+    occupied = {"service": "beta", "agent": "one"}
+    available = {"service": "alpha", "agent": "two"}
+    neighbour = {"service": "beta", "agent": "two"}
+    for key in (source, occupied, neighbour):
+        await store.create("agents", key)
+
+    with pytest.raises(DuplicateRecordError):
+        await store.update("agents", source, {"service": "beta"})
+    assert await store.update("agents", source, {"agent": "two"}) == available
+    assert await store.get("agents", source) is None
+    for key in (available, occupied, neighbour):
+        assert await store.get("agents", key) == key
