@@ -86,19 +86,32 @@ async def test_enable_uses_target_loader_outcome(enable, status):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("final", ["active", "failed", "disabled", "removed"])
-async def test_pending_enable_waits_for_same_standalone_instance(enable, final):
+async def test_pending_enable_waits_for_same_standalone_instance(enable, final, monkeypatch):
     store, runtime, request = enable
-    started = asyncio.Event()
+    polling = asyncio.Event()
+    release = asyncio.Event()
+
+    async def wait_for_transition(delay):
+        polling.set()
+        await release.wait()
+        await asyncio.sleep(delay)
+
+    class HandlerAsyncio:
+        sleep = staticmethod(wait_for_transition)
+
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+    monkeypatch.setattr(handlers, "asyncio", HandlerAsyncio())
+    runtime.config = replace(runtime.config, dependency_timeout=30)
 
     async def first_sync():
-        started.set()
         return [outcome(version="1.0.0"), outcome(container="demo.bundle"), outcome(package_id="another")]
 
     runtime.sync_container_members.side_effect = first_sync
     task = asyncio.create_task(request())
     try:
-        await started.wait()
-        await asyncio.sleep(0.015)
+        await asyncio.wait_for(polling.wait(), timeout=10)
         assert not task.done()
         if final == "removed":
             store.remove(PACKAGE, VERSION)
@@ -108,7 +121,8 @@ async def test_pending_enable_waits_for_same_standalone_instance(enable, final):
                 runtime.active_record = Mock(return_value=SimpleNamespace(version=VERSION, root=root))
             store.mark(PACKAGE, version=VERSION, active=final == "active", enabled=final == "active",
                        status=final, error="dependency rejected" if final == "failed" else "")
-        report = await asyncio.wait_for(task, timeout=1.0)
+        release.set()
+        report = await asyncio.wait_for(task, timeout=10)
     finally:
         if not task.done():
             task.cancel()
