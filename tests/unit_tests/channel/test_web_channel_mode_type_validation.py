@@ -10,7 +10,6 @@ dict key hash 处抛 ``TypeError: unhashable type``，异常被逐消息任务�
 from __future__ import annotations
 
 import asyncio
-import json
 from typing import Any
 
 import pytest
@@ -22,31 +21,11 @@ from agent_gateway.channel_manager.web.web_connect import (
     WebChannelConfig,
 )
 from agent_gateway.routing.keys import RoutingKey
-
-
-class _FakeWebSocket:
-    def __init__(self) -> None:
-        self.sent_frames: list[dict[str, Any]] = []
-        self.remote_address = ("127.0.0.1", 12345)
-
-    async def send(self, data: str) -> None:
-        self.sent_frames.append(json.loads(data))
-
-
-def _req(*, req_id: str, method: str, params: dict[str, Any] | None = None) -> str:
-    return json.dumps(
-        {
-            "type": "req",
-            "id": req_id,
-            "method": method,
-            "params": params or {},
-        },
-        ensure_ascii=False,
-    )
+from tests.unit_tests.channel._web_channel_stub import RecordingWebSocket, build_web_request
 
 
 async def _make_registered_channel(
-    ws: _FakeWebSocket,
+    ws: RecordingWebSocket,
 ) -> tuple[WebChannel, list[Any]]:
     """构建已走握手注册的 channel（出站队列可用），返回 (channel, seen_messages)."""
     channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
@@ -65,7 +44,7 @@ async def _make_registered_channel(
     return channel, seen
 
 
-async def _wait_for_frames(ws: _FakeWebSocket, count: int = 1) -> None:
+async def _wait_for_frames(ws: RecordingWebSocket, count: int = 1) -> None:
     for _ in range(40):
         if len(ws.sent_frames) >= count:
             return
@@ -75,12 +54,12 @@ async def _wait_for_frames(ws: _FakeWebSocket, count: int = 1) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_mode", [["team"], {"team": True}, 123, True, None])
 async def test_non_string_mode_rejected_with_bad_request(bad_mode):
-    ws = _FakeWebSocket()
+    ws = RecordingWebSocket()
     channel, seen = await _make_registered_channel(ws)
     try:
         await channel._handle_raw_message(
             ws,
-            _req(
+            build_web_request(
                 req_id="req-4876",
                 method="chat.interrupt",
                 params={
@@ -112,12 +91,12 @@ async def test_non_string_mode_rejected_with_bad_request(bad_mode):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bad_agent_id", [["default"], {"id": "x"}, 42])
 async def test_non_string_agent_id_rejected_with_bad_request(bad_agent_id):
-    ws = _FakeWebSocket()
+    ws = RecordingWebSocket()
     channel, seen = await _make_registered_channel(ws)
     try:
         await channel._handle_raw_message(
             ws,
-            _req(
+            build_web_request(
                 req_id="req-agent-id",
                 method="chat.send",
                 params={"session_id": "sess-a", "content": "hi", "agent_id": bad_agent_id},
@@ -140,12 +119,12 @@ async def test_non_string_agent_id_rejected_with_bad_request(bad_agent_id):
 
 @pytest.mark.asyncio
 async def test_string_mode_still_dispatches_normally():
-    ws = _FakeWebSocket()
+    ws = RecordingWebSocket()
     channel, seen = await _make_registered_channel(ws)
     try:
         await channel._handle_raw_message(
             ws,
-            _req(
+            build_web_request(
                 req_id="req-ok",
                 method="chat.send",
                 params={"session_id": "sess-ok", "content": "hi", "mode": "team"},
