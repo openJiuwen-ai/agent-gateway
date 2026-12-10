@@ -10,13 +10,13 @@ from __future__ import annotations
 import asyncio
 import os
 import time
-from pathlib import Path
 from typing import Any
 
 from loguru import logger
 
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
+    persist_downloaded_attachment,
 )
 from agent_gateway.channel_manager.im_platforms.file_types import (
     detect_file_extension,
@@ -59,15 +59,8 @@ class WecomFileService:
         self, content: bytes, category: str, filename: str,
     ) -> dict[str, Any]:
         """把下载字节落盘（经钩子到 AgentServer，或本地回落），返回 file_info 字段。"""
-        if self._persist_hook is not None:
-            try:
-                return await self._persist_hook(content, category, filename)
-            except AttachmentPersistError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                raise AttachmentPersistError(str(exc)) from exc
-        raise AttachmentPersistError(
-            "IM 附件落盘钩子未注入（AgentServer 上下文缺失）"
+        return await persist_downloaded_attachment(
+            self._persist_hook, content, category, filename
         )
 
     @staticmethod
