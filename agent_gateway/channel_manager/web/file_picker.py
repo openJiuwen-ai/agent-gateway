@@ -19,13 +19,17 @@ import logging
 import mimetypes
 import os
 import shutil
-import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_gateway.channel_manager.web.dialog_capture import run_dialog_capture
+from agent_gateway.channel_manager.web.dialog_capture import (
+    decode_dialog_stdout,
+    run_dialog_capture,
+    run_linux_dialog_backends,
+    run_osascript_dialog,
+    run_tk_dialog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -346,25 +350,7 @@ def describe_local_files(paths: list[str]) -> list[dict[str, Any]]:
 
 
 def _select_files_windows_tk(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"file picker unavailable: {exc}") from exc
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        try:
-            root.attributes("-topmost", True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            root.lift()
-            root.focus_force()
-        except Exception:  # noqa: BLE001
-            pass
-
+    def _ask(root: Any, filedialog: Any) -> Any:
         kwargs = {
             "parent": root,
             "initialdir": initial_dir,
@@ -372,15 +358,10 @@ def _select_files_windows_tk(*, initial_dir: str, allow_multiple: bool) -> list[
             "filetypes": _tk_filetypes(),
         }
         if allow_multiple:
-            selected = filedialog.askopenfilenames(**kwargs)
-        else:
-            selected = filedialog.askopenfilename(**kwargs)
-    finally:
-        try:
-            root.destroy()
-        except Exception:  # noqa: BLE001
-            pass
+            return filedialog.askopenfilenames(**kwargs)
+        return filedialog.askopenfilename(**kwargs)
 
+    selected = run_tk_dialog(picker_label="file picker", ask_fn=_ask)
     if not selected:
         return None
     paths = _normalize_selected_paths(selected)
@@ -413,25 +394,16 @@ def _select_files_macos(*, initial_dir: str, allow_multiple: bool) -> list[str] 
         f"{body}"
     )
 
-    for script in (script_with_default, script_plain):
-        try:
-            completed = run_dialog_capture(["osascript", "-e", script])
-        except FileNotFoundError as exc:
-            raise RuntimeError("file picker unavailable: osascript not found") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("file picker timed out") from exc
-
-        if completed.returncode == 0:
-            lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
-            paths = _normalize_selected_paths(lines)
-            return paths or None
-        stderr = (completed.stderr or "").strip()
-        if "User canceled" in stderr or "-128" in stderr:
-            return None
-        if script is script_with_default:
-            continue
-        raise RuntimeError(f"file picker unavailable: {stderr or 'osascript failed'}")
-    return None
+    stdout = run_osascript_dialog(
+        (script_with_default, script_plain),
+        picker_label="file picker",
+        capture_fn=run_dialog_capture,
+    )
+    if stdout is None:
+        return None
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    paths = _normalize_selected_paths(lines)
+    return paths or None
 
 
 def _zenity_file_filter() -> str:
@@ -451,12 +423,10 @@ def _try_zenity_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | 
         command.append("--multiple")
         command.append("--separator=\n")
     completed = run_dialog_capture(command)
-    if completed.returncode == 1:
+    stdout = decode_dialog_stdout(completed, failure_label="zenity failed")
+    if stdout is None:
         return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "zenity failed")
-    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    lines = [line for line in stdout.splitlines() if line.strip()]
     paths = _normalize_selected_paths(lines)
     return paths or None
 
@@ -469,13 +439,11 @@ def _try_kdialog_files(*, initial_dir: str, allow_multiple: bool) -> list[str] |
     patterns = " ".join(f"*{ext}" for ext in ATTACHMENT_DIALOG_EXTENSIONS)
     command.append(f"{patterns}|Allowed files")
     completed = run_dialog_capture(command)
-    if completed.returncode == 1:
+    stdout = decode_dialog_stdout(completed, failure_label="kdialog failed")
+    if stdout is None:
         return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "kdialog failed")
     # kdialog --multiple separates with spaces that may break paths; prefer newline if present.
-    raw = (completed.stdout or "").strip()
+    raw = stdout.strip()
     if "\n" in raw:
         candidates = raw.splitlines()
     else:
@@ -495,12 +463,10 @@ def _try_yad_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | Non
     if allow_multiple:
         command.append("--multiple")
     completed = run_dialog_capture(command)
-    if completed.returncode == 1:
+    stdout = decode_dialog_stdout(completed, failure_label="yad failed")
+    if stdout is None:
         return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "yad failed")
-    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    lines = [line for line in stdout.splitlines() if line.strip()]
     # yad may separate with |
     if len(lines) == 1 and "|" in lines[0]:
         lines = [part for part in lines[0].split("|") if part.strip()]
@@ -580,42 +546,55 @@ sys.exit(0)
         # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
         env=env,
     )
-    if completed.returncode == 1:
+    stdout = decode_dialog_stdout(completed, failure_label="tkinter subprocess failed")
+    if stdout is None:
         return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "tkinter subprocess failed")
-    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    lines = [line for line in stdout.splitlines() if line.strip()]
     paths = _normalize_selected_paths(lines)
     return paths or None
 
 
 def _select_files_linux(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
-    backends: list[tuple[str, Callable[..., list[str] | None]]] = []
-    if shutil.which("zenity"):
-        backends.append(("zenity", _try_zenity_files))
-    if shutil.which("kdialog"):
-        backends.append(("kdialog", _try_kdialog_files))
-    if shutil.which("yad"):
-        backends.append(("yad", _try_yad_files))
-    backends.append(("tkinter", _try_tkinter_subprocess_files))
-
-    errors: list[str] = []
-    for name, fn in backends:
-        try:
-            return fn(initial_dir=initial_dir, allow_multiple=allow_multiple)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("file picker timed out") from exc
-        except Exception as exc:  # noqa: BLE001
-            msg = f"{name}: {exc}"
-            logger.warning("[file_picker] linux backend failed: %s", msg)
-            errors.append(msg)
-            continue
-
-    detail = "; ".join(errors) if errors else "no backend available"
-    raise RuntimeError(
-        f"file picker unavailable on Linux: {detail}; "
-        "fallback to HTML file input"
+    return run_linux_dialog_backends(
+        candidates=(
+            (
+                "zenity",
+                "zenity",
+                lambda: _try_zenity_files(
+                    initial_dir=initial_dir,
+                    allow_multiple=allow_multiple,
+                ),
+            ),
+            (
+                "kdialog",
+                "kdialog",
+                lambda: _try_kdialog_files(
+                    initial_dir=initial_dir,
+                    allow_multiple=allow_multiple,
+                ),
+            ),
+            (
+                "yad",
+                "yad",
+                lambda: _try_yad_files(
+                    initial_dir=initial_dir,
+                    allow_multiple=allow_multiple,
+                ),
+            ),
+            (
+                "tkinter",
+                None,
+                lambda: _try_tkinter_subprocess_files(
+                    initial_dir=initial_dir,
+                    allow_multiple=allow_multiple,
+                ),
+            ),
+        ),
+        picker_label="file picker",
+        fallback_hint="fallback to HTML file input",
+        log=logger,
+        log_prefix="[file_picker] linux backend failed",
+        which_fn=shutil.which,
     )
 
 

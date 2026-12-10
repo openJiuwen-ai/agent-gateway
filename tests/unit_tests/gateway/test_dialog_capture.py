@@ -1,5 +1,9 @@
+import logging
 import subprocess
 import sys
+from unittest.mock import Mock
+
+import pytest
 
 from agent_gateway.channel_manager.web import dialog_capture
 
@@ -79,3 +83,120 @@ def test_picker_tkinter_wrappers_use_shared_capture(monkeypatch):
         assert kwargs["errors"] == "replace"
         assert kwargs["timeout"] == 600.0
         assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+
+
+def test_decode_dialog_stdout_handles_ok_cancel_and_error():
+    ok_proc = subprocess.CompletedProcess(["zenity"], 0, stdout="/tmp/demo\n")
+    assert dialog_capture.decode_dialog_stdout(ok_proc, failure_label="zenity failed") == "/tmp/demo\n"
+
+    cancel_proc = subprocess.CompletedProcess(["zenity"], 1, stdout="")
+    assert dialog_capture.decode_dialog_stdout(cancel_proc, failure_label="zenity failed") is None
+
+    err_proc = subprocess.CompletedProcess(["zenity"], 2, stderr="  boom  ")
+    with pytest.raises(RuntimeError, match="boom"):
+        dialog_capture.decode_dialog_stdout(err_proc, failure_label="zenity failed")
+
+    empty_err = subprocess.CompletedProcess(["zenity"], 2, stderr="   ")
+    with pytest.raises(RuntimeError, match="zenity failed"):
+        dialog_capture.decode_dialog_stdout(empty_err, failure_label="zenity failed")
+
+
+def test_run_tk_dialog_converts_root_creation_failures_and_destroys_root(monkeypatch):
+    tkinter = pytest.importorskip("tkinter")
+
+    def fail_root():
+        raise tkinter.TclError("no display")
+
+    monkeypatch.setattr(tkinter, "Tk", fail_root)
+    with pytest.raises(RuntimeError, match="file picker unavailable: no display") as exc_info:
+        dialog_capture.run_tk_dialog(picker_label="file picker", ask_fn=lambda root, dialog: root)
+    assert isinstance(exc_info.value.__cause__, tkinter.TclError)
+
+    root = Mock()
+    monkeypatch.setattr(tkinter, "Tk", lambda: root)
+    result = dialog_capture.run_tk_dialog(picker_label="file picker", ask_fn=lambda item, dialog: item is root)
+
+    assert result is True
+    root.withdraw.assert_called_once_with()
+    root.destroy.assert_called_once_with()
+
+
+def test_run_osascript_dialog_retries_plain_script_and_handles_cancel():
+    attempts: list[list[str]] = []
+    responses = iter(
+        [
+            subprocess.CompletedProcess(
+                ["osascript"],
+                1,
+                stderr="invalid default location",
+            ),
+            subprocess.CompletedProcess(
+                ["osascript"],
+                0,
+                stdout="/Users/test/docs\n",
+            ),
+        ]
+    )
+
+    def fake_capture(cmd):
+        attempts.append(cmd)
+        return next(responses)
+
+    out = dialog_capture.run_osascript_dialog(
+        ("script-default", "script-plain"),
+        picker_label="directory picker",
+        capture_fn=fake_capture,
+    )
+    assert out == "/Users/test/docs\n"
+    assert len(attempts) == 2
+
+    canceled = dialog_capture.run_osascript_dialog(
+        ("script-default", "script-plain"),
+        picker_label="file picker",
+        capture_fn=lambda cmd: subprocess.CompletedProcess(
+            cmd,
+            1,
+            stderr="User canceled (-128)",
+        ),
+    )
+    assert canceled is None
+
+
+def test_run_linux_dialog_backends_falls_back_and_aborts_on_timeout():
+    log = logging.getLogger("test.dialog_capture")
+    called: list[str] = []
+
+    def fail_zenity():
+        called.append("zenity")
+        raise RuntimeError("display missing")
+
+    def ok_tkinter():
+        called.append("tkinter")
+        return "/home/demo"
+
+    result = dialog_capture.run_linux_dialog_backends(
+        candidates=(
+            ("zenity", "zenity", fail_zenity),
+            ("kdialog", "kdialog", lambda: "/unused"),
+            ("tkinter", None, ok_tkinter),
+        ),
+        picker_label="directory picker",
+        fallback_hint="fallback hint",
+        log=log,
+        log_prefix="[picker] failed",
+        which_fn=lambda name: "/usr/bin/zenity" if name == "zenity" else None,
+    )
+    assert result == "/home/demo"
+    assert called == ["zenity", "tkinter"]
+
+    def timeout_backend():
+        raise subprocess.TimeoutExpired(["zenity"], 600.0)
+
+    with pytest.raises(RuntimeError, match="file picker timed out"):
+        dialog_capture.run_linux_dialog_backends(
+            candidates=(("zenity", None, timeout_backend),),
+            picker_label="file picker",
+            fallback_hint="fallback hint",
+            log=log,
+            log_prefix="[picker] failed",
+        )

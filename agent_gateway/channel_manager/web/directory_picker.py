@@ -14,12 +14,16 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 
-from agent_gateway.channel_manager.web.dialog_capture import run_dialog_capture
+from agent_gateway.channel_manager.web.dialog_capture import (
+    decode_dialog_stdout,
+    run_dialog_capture,
+    run_linux_dialog_backends,
+    run_osascript_dialog,
+    run_tk_dialog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,73 +56,29 @@ def _normalize_selected(selected: str | None) -> str | None:
 
 def _select_directory_windows_tk(initial_dir: str) -> str | None:
     """Windows：保留 tkinter 实现。"""
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"directory picker unavailable: {exc}") from exc
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        try:
-            root.attributes("-topmost", True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            root.lift()
-            root.focus_force()
-        except Exception:  # noqa: BLE001
-            pass
-
-        selected = filedialog.askdirectory(
+    selected = run_tk_dialog(
+        picker_label="directory picker",
+        ask_fn=lambda root, filedialog: filedialog.askdirectory(
             parent=root,
             initialdir=initial_dir,
             mustexist=True,
             title=_DIALOG_TITLE,
-        )
-    finally:
-        try:
-            root.destroy()
-        except Exception:  # noqa: BLE001
-            pass
-
+        ),
+    )
     return _normalize_selected(selected)
 
 
 def _select_file_windows_tk(initial_dir: str, title: str) -> str | None:
     """Open a native file picker on Windows."""
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"file picker unavailable: {exc}") from exc
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        try:
-            root.attributes("-topmost", True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            root.lift()
-            root.focus_force()
-        except Exception:  # noqa: BLE001
-            pass
-
-        selected = filedialog.askopenfilename(
+    selected = run_tk_dialog(
+        picker_label="file picker",
+        ask_fn=lambda root, filedialog: filedialog.askopenfilename(
             parent=root,
             initialdir=initial_dir,
             title=title,
             filetypes=[("Executable files", "*.exe"), ("All files", "*.*")],
-        )
-    finally:
-        try:
-            root.destroy()
-        except Exception:  # noqa: BLE001
-            pass
-
+        ),
+    )
     return _normalize_selected(selected)
 
 
@@ -126,60 +86,40 @@ def _select_directory_macos(initial_dir: str) -> str | None:
     """macOS：AppleScript choose folder（独立进程，可在工作线程调用）。"""
     script_with_default = (
         f'set defaultFolder to POSIX file "{initial_dir}"\n'
-        f'set chosenFolder to choose folder with prompt "{_DIALOG_TITLE}" default location defaultFolder\n'
+        f'set chosenFolder to choose folder with prompt "{_DIALOG_TITLE}" '
+        "default location defaultFolder\n"
         "POSIX path of chosenFolder"
     )
     script_plain = (
         f'set chosenFolder to choose folder with prompt "{_DIALOG_TITLE}"\n'
         "POSIX path of chosenFolder"
     )
-    for script in (script_with_default, script_plain):
-        try:
-            completed = run_dialog_capture(["osascript", "-e", script])
-        except FileNotFoundError as exc:
-            raise RuntimeError("directory picker unavailable: osascript not found") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("directory picker timed out") from exc
-
-        if completed.returncode == 0:
-            return _normalize_selected(completed.stdout)
-        stderr = (completed.stderr or "").strip()
-        if "User canceled" in stderr or "-128" in stderr:
-            return None
-        if script is script_with_default:
-            continue
-        raise RuntimeError(f"directory picker unavailable: {stderr or 'osascript failed'}")
-    return None
+    stdout = run_osascript_dialog(
+        (script_with_default, script_plain),
+        picker_label="directory picker",
+        capture_fn=run_dialog_capture,
+    )
+    return _normalize_selected(stdout)
 
 
 def _select_file_macos(initial_dir: str, title: str) -> str | None:
     """Open a native file picker on macOS."""
     script_with_default = (
         f'set defaultFolder to POSIX file "{initial_dir}"\n'
-        f'set chosenFile to choose file with prompt "{title}" default location defaultFolder\n'
+        f'set chosenFile to choose file with prompt "{title}" '
+        "default location defaultFolder\n"
         "POSIX path of chosenFile"
     )
     script_plain = (
         f'set chosenFile to choose file with prompt "{title}"\n'
         "POSIX path of chosenFile"
     )
-    for script in (script_with_default, script_plain):
-        try:
-            completed = run_dialog_capture(["osascript", "-e", script])
-        except FileNotFoundError as exc:
-            raise RuntimeError("file picker unavailable: osascript not found") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("file picker timed out") from exc
-
-        if completed.returncode == 0:
-            return _normalize_selected(completed.stdout)
-        stderr = (completed.stderr or "").strip()
-        if "User canceled" in stderr or "-128" in stderr:
-            return None
-        if script is script_with_default:
-            continue
-        raise RuntimeError(f"file picker unavailable: {stderr or 'osascript failed'}")
-    return None
+    stdout = run_osascript_dialog(
+        (script_with_default, script_plain),
+        picker_label="file picker",
+        capture_fn=run_dialog_capture,
+    )
+    return _normalize_selected(stdout)
 
 
 def _try_zenity(initial_dir: str) -> str | None:
@@ -192,26 +132,14 @@ def _try_zenity(initial_dir: str) -> str | None:
             f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         ],
     )
-    # zenity: 0=ok, 1=cancel, 其他=错误
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "zenity failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="zenity failed"))
 
 
 def _try_kdialog(initial_dir: str) -> str | None:
     completed = run_dialog_capture(
         ["kdialog", "--getexistingdirectory", initial_dir, "--title", _DIALOG_TITLE],
     )
-    # kdialog: 0=ok, 1=cancel
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "kdialog failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="kdialog failed"))
 
 
 def _try_yad(initial_dir: str) -> str | None:
@@ -224,13 +152,7 @@ def _try_yad(initial_dir: str) -> str | None:
             f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         ],
     )
-    # yad 与 zenity 类似：0=ok, 1=cancel
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "yad failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="yad failed"))
 
 
 def _try_zenity_file(initial_dir: str, title: str) -> str | None:
@@ -242,24 +164,14 @@ def _try_zenity_file(initial_dir: str, title: str) -> str | None:
             f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         ],
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "zenity failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="zenity failed"))
 
 
 def _try_kdialog_file(initial_dir: str, title: str) -> str | None:
     completed = run_dialog_capture(
         ["kdialog", "--getopenfilename", initial_dir, "--title", title],
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "kdialog failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="kdialog failed"))
 
 
 def _try_yad_file(initial_dir: str, title: str) -> str | None:
@@ -271,12 +183,7 @@ def _try_yad_file(initial_dir: str, title: str) -> str | None:
             f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         ],
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "yad failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="yad failed"))
 
 
 def _try_tkinter_subprocess(initial_dir: str) -> str | None:
@@ -336,12 +243,7 @@ sys.exit(1)
         # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
         env=env,
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "tkinter subprocess failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="tkinter subprocess failed"))
 
 
 def _try_tkinter_file_subprocess(initial_dir: str, title: str) -> str | None:
@@ -396,72 +298,45 @@ sys.exit(1)
         # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
         env=env,
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "tkinter subprocess failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="tkinter subprocess failed"))
 
 
 def _select_directory_linux(initial_dir: str) -> str | None:
     """Linux：依次尝试 zenity / kdialog / yad / tkinter 子进程。"""
-    backends: list[tuple[str, Callable[[str], str | None]]] = []
-    if shutil.which("zenity"):
-        backends.append(("zenity", _try_zenity))
-    if shutil.which("kdialog"):
-        backends.append(("kdialog", _try_kdialog))
-    if shutil.which("yad"):
-        backends.append(("yad", _try_yad))
-    # Ubuntu 桌面通常有 python3-tk；即使没有 zenity 也可弹窗
-    backends.append(("tkinter", _try_tkinter_subprocess))
-
-    errors: list[str] = []
-    for name, fn in backends:
-        try:
-            return fn(initial_dir)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("directory picker timed out") from exc
-        except Exception as exc:  # noqa: BLE001
-            msg = f"{name}: {exc}"
-            logger.warning("[directory_picker] linux backend failed: %s", msg)
-            errors.append(msg)
-            continue
-
-    detail = "; ".join(errors) if errors else "no backend available"
-    raise RuntimeError(
-        f"directory picker unavailable on Linux: {detail}; "
-        "fallback to typing an absolute path in the UI"
+    return run_linux_dialog_backends(
+        candidates=(
+            ("zenity", "zenity", lambda: _try_zenity(initial_dir)),
+            ("kdialog", "kdialog", lambda: _try_kdialog(initial_dir)),
+            ("yad", "yad", lambda: _try_yad(initial_dir)),
+            # Ubuntu 桌面通常有 python3-tk；即使没有 zenity 也可弹窗
+            ("tkinter", None, lambda: _try_tkinter_subprocess(initial_dir)),
+        ),
+        picker_label="directory picker",
+        fallback_hint="fallback to typing an absolute path in the UI",
+        log=logger,
+        log_prefix="[directory_picker] linux backend failed",
+        which_fn=shutil.which,
     )
 
 
 def _select_file_linux(initial_dir: str, title: str) -> str | None:
     """Try Linux native file picker backends in order."""
-    backends: list[tuple[str, Callable[[str, str], str | None]]] = []
-    if shutil.which("zenity"):
-        backends.append(("zenity", _try_zenity_file))
-    if shutil.which("kdialog"):
-        backends.append(("kdialog", _try_kdialog_file))
-    if shutil.which("yad"):
-        backends.append(("yad", _try_yad_file))
-    backends.append(("tkinter", _try_tkinter_file_subprocess))
-
-    errors: list[str] = []
-    for name, fn in backends:
-        try:
-            return fn(initial_dir, title)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("file picker timed out") from exc
-        except Exception as exc:  # noqa: BLE001
-            msg = f"{name}: {exc}"
-            logger.warning("[directory_picker] linux file backend failed: %s", msg)
-            errors.append(msg)
-            continue
-
-    detail = "; ".join(errors) if errors else "no backend available"
-    raise RuntimeError(
-        f"file picker unavailable on Linux: {detail}; "
-        "fallback to typing an absolute path in the UI"
+    return run_linux_dialog_backends(
+        candidates=(
+            ("zenity", "zenity", lambda: _try_zenity_file(initial_dir, title)),
+            ("kdialog", "kdialog", lambda: _try_kdialog_file(initial_dir, title)),
+            ("yad", "yad", lambda: _try_yad_file(initial_dir, title)),
+            (
+                "tkinter",
+                None,
+                lambda: _try_tkinter_file_subprocess(initial_dir, title),
+            ),
+        ),
+        picker_label="file picker",
+        fallback_hint="fallback to typing an absolute path in the UI",
+        log=logger,
+        log_prefix="[directory_picker] linux file backend failed",
+        which_fn=shutil.which,
     )
 
 
