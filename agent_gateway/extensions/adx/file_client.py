@@ -26,7 +26,8 @@ from agent_gateway.routing.container_files import (
     upload_size_error,
     validate_file_mode,
 )
-from agent_gateway.telemetry import inject_request_headers, trace_operation
+from agent_gateway.extensions.adx.control_client import trace_headers
+from agent_gateway.telemetry import trace_operation
 
 logger = logging.getLogger(__name__)
 
@@ -86,21 +87,23 @@ async def file_request(control, environment: str, method: str, path: str, *,
                        content=None, byte_range=None, pass_range_error: bool = False):
     """Keep the native response open until the caller finishes or cancels."""
     endpoint = 'upload' if method == 'POST' else 'download'
-    with trace_operation(
-        'adx.file.request',
-        attributes={'http.request.method': method, 'adx.endpoint': endpoint, 'adx.environment': environment},
-    ) as operation:
-        url = control.config.ingress_url.rstrip('/') + '/direct/' + quote(environment, safe='') + '/' + endpoint
-        headers = inject_request_headers({
-            'Authorization': 'Bearer ' + control.config.token,
-            'Accept-Encoding': 'identity',
-        })
-        headers.setdefault('X-Trace-Id', str(uuid.uuid4()))
-        if method == 'POST':
-            headers['Content-Type'] = 'application/octet-stream'
-        if byte_range:
-            headers['Range'] = byte_range
-        try:
+    url = control.config.ingress_url.rstrip('/') + '/direct/' + quote(environment, safe='') + '/' + endpoint
+    headers = trace_headers({
+        'Authorization': 'Bearer ' + control.config.token,
+        'Accept-Encoding': 'identity',
+    }, None)
+    headers.setdefault('X-Trace-Id', str(uuid.uuid4()))
+    if method == 'POST':
+        headers['Content-Type'] = 'application/octet-stream'
+    if byte_range:
+        headers['Range'] = byte_range
+    try:
+        # The span covers connection setup only; the streaming transfer itself
+        # is long-lived and is measured by other means.
+        with trace_operation(
+            'adx.file.request',
+            attributes={'http.request.method': method, 'adx.endpoint': endpoint, 'adx.environment': environment},
+        ) as operation:
             async with control.http.stream(method, url, params={'path': path, 'type': 'file'},
                                            headers=headers, content=content) as response:
                 if operation is not None:
@@ -109,8 +112,8 @@ async def file_request(control, environment: str, method: str, path: str, *,
                     await _check_response(response)
                 logger.info('[ADX] file.%s.native environment=%s status=%s', endpoint, environment, response.status_code)
                 yield response
-        except httpx.RequestError as exc:
-            raise AdxControlError('ADX file transfer interrupted; outcome is unknown') from exc
+    except httpx.RequestError as exc:
+        raise AdxControlError('ADX file transfer interrupted; outcome is unknown') from exc
 
 
 class AdxFileMixin:

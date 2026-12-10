@@ -3,7 +3,7 @@
 import pytest
 
 from agent_gateway import telemetry
-from agent_gateway.telemetry import CONVERSATION_TRACE_METHODS
+from agent_gateway.telemetry import CONTROL_PLANE_TRACE_METHODS
 
 CONVERSATION_METHODS = ("chat.send", "chat.resume", "chat.user_answer",
                         "chat.interrupt", "chat.swarmflow_reply")
@@ -83,13 +83,7 @@ def test_plane_sampler_ignores_non_request_spans(monkeypatch):
     operation.finish("success")
 
 
-def test_conversation_set_is_explicit_allowlist():
-    """A new method must default to control-plane until it is listed."""
-    assert CONVERSATION_TRACE_METHODS == frozenset(CONVERSATION_METHODS)
-    assert "command.goal" not in CONVERSATION_TRACE_METHODS
-
-
-@pytest.mark.parametrize("flags", ["00", "01"])
+@pytest.mark.parametrize("flags", ["01", "00"])
 def test_browser_parent_cannot_force_control_plane_sampling(monkeypatch, flags):
     """The server owns the plane decision, whatever the incoming flags say."""
     _enable_trace(monkeypatch)

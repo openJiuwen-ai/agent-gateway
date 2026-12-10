@@ -69,15 +69,21 @@ _TRACESTATE_MEMBER = re.compile(
 _REQUEST_SPAN_NAME = "gw.session.message"
 
 
-# Only these methods carry a user turn and may open a sampled trace. Everything
-# else is control-plane traffic (page bootstrap, polling, listing) that must
-# stay unsampled so it cannot flood the trace backend as fake sessions.
-CONVERSATION_TRACE_METHODS = frozenset({
-    "chat.send",
-    "chat.resume",
-    "chat.user_answer",
-    "chat.interrupt",
-    "chat.swarmflow_reply",
+# Control-plane RPCs that must never open a sampled trace: page bootstrap,
+# polling, listing, connection lifecycle. Everything else is user work and
+# stays sampled so real user turns are never silently dropped.
+CONTROL_PLANE_TRACE_METHODS = frozenset({
+    "command.goal",
+    "webui.connection.closed",
+    "models.list",
+    "session.get_metadata",
+    "session.switch",
+    "skills.list",
+    "mcp.list",
+    "agents.list",
+    "config.get",
+    "history.get",
+    "project.list",
 })
 
 
@@ -165,7 +171,7 @@ def _create_request_sampler() -> object:
             if name != _REQUEST_SPAN_NAME:
                 return False
             method = str((attributes or {}).get("method") or "")
-            return bool(method) and method not in CONVERSATION_TRACE_METHODS
+            return bool(method) and method in CONTROL_PLANE_TRACE_METHODS
 
         def get_description(self) -> str:
             return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
