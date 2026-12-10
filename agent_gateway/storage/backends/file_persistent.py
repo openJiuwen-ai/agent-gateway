@@ -215,8 +215,11 @@ class FilePersistentBackend:
             with tmp.open("w", encoding="utf-8") as handle:
                 yield handle
             tmp.replace(path)
-        except BaseException:
-            tmp.unlink(missing_ok=True)
+        except BaseException as write_error:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as cleanup_error:
+                write_error.add_note(f"Temporary file cleanup failed: {cleanup_error}")
             raise
 
     @staticmethod

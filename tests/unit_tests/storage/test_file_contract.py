@@ -123,3 +123,36 @@ async def test_concurrent_creates_from_separate_instances_keep_both_records(tmp_
         backend(layout).create("records", second),
     )
     assert await backend(layout).list("records", order_by="id") == [first, second]
+
+
+async def test_failed_cleanup_preserves_publication_error(file_store, monkeypatch):
+    from pathlib import Path
+
+    store, layout = file_store
+    await store.create("records", {"id": "alpha", "value": "original"})
+    destination = Path(layout.path)
+    original = destination.read_bytes()
+    publish_error = OSError("replacement failed")
+    cleanup_error = PermissionError("temporary file is busy")
+    original_replace = Path.replace
+    original_unlink = Path.unlink
+
+    def reject_publication(path, target):
+        if target == destination:
+            raise publish_error
+        return original_replace(path, target)
+
+    def reject_cleanup(path, *args, **kwargs):
+        if path.parent == destination.parent and path.suffix == ".tmp":
+            raise cleanup_error
+        return original_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", reject_publication)
+        patch.setattr(Path, "unlink", reject_cleanup)
+        with pytest.raises(OSError) as raised:
+            await store.update("records", {"id": "alpha"}, {"value": "changed"})
+
+    assert raised.value is publish_error
+    assert any("temporary file is busy" in note for note in raised.value.__notes__)
+    assert destination.read_bytes() == original
