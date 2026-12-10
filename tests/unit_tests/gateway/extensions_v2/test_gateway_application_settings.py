@@ -154,6 +154,35 @@ async def test_settings_contributions_follow_s18_and_only_declared_instances_are
         await runtime.shutdown()
 
 
+def test_appearance_and_splash_records_log_and_recover_on_corrupted_or_unwritable_disk(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(host_settings.logger, "warning", lambda message, *args: warnings.append(message % args))
+    appearance = host_settings.AppearanceOrder(tmp_path)
+    splash = host_settings.SplashPreferences(tmp_path)
+    appearance.path.parent.mkdir(parents=True, exist_ok=True)
+    appearance.path.write_text('{"version": 2, "installed": ["a"]}', encoding="utf-8")
+    splash.path.write_text('{"version": 2, "installed": ["a"]}', encoding="utf-8")
+
+    appearance.load()
+    splash.load()
+    assert appearance.installed == []
+    assert splash.installed == []
+    assert any("ignore appearance order" in item for item in warnings)
+    assert any("ignore splash preferences" in item for item in warnings)
+
+    def _raise_read_only(*_args, **_kwargs):
+        raise OSError("read only")
+
+    warnings.clear()
+    monkeypatch.setattr(host_settings.os, "replace", _raise_read_only)
+    appearance.note_installed("pkg.a")
+    splash.note_installed("pkg.a")
+    assert appearance.installed == ["pkg.a"]
+    assert splash.installed == ["pkg.a"]
+    assert any("cannot save appearance order" in item for item in warnings)
+    assert any("cannot save splash preferences" in item for item in warnings)
+
+
 @pytest.mark.parametrize("change,reason", [
     ({"scope": "session"}, "application scope"),
     ({"scope": None}, "application scope"),
