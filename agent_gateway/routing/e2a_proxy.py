@@ -380,11 +380,9 @@ async def fetch_agent_unary(
             "code": SERVICE_UNAVAILABLE_CODE,
         }
 
-    payload = (
-        dict(response.payload)
-        if isinstance(response.payload, dict)
-        else (response.payload if response.payload is not None else {})
-    )
+    # 协议约定 payload 为 JSON object。非 dict（list/str/int/None）一律归一为 {}，
+    # 成功与失败路径都能安全 .get()，避免调用方 AttributeError。
+    payload = dict(response.payload) if isinstance(response.payload, dict) else {}
     if not response.ok:
         forwarded: dict[str, Any] = {
             "error": str(payload.get("error") or f"{req_method.value} failed"),
