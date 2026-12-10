@@ -54,11 +54,6 @@ def _no_tls_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(f"AGENT_GATEWAY_{link}_TLS_{name}", raising=False)
 
 
-@pytest.fixture
-def pki(tmp_path: Path) -> TlsPki:
-    return TlsPki(tmp_path)
-
-
 def _use_gateway_certificate(monkeypatch: pytest.MonkeyPatch, pki: TlsPki, link: str) -> None:
     client = pki.issue(f"gateway-{link.lower()}", usages=(CLIENT_AUTH,))
     monkeypatch.setenv(f"AGENT_GATEWAY_{link}_TLS_CA_FILE", pki.ca)

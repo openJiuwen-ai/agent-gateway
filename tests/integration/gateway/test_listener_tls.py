@@ -27,11 +27,6 @@ _REFUSED = (OSError, InvalidHandshake, httpx.TransportError)
 _TEST_NET_IP = str(ipaddress.ip_address(0xC000020A))
 
 
-@pytest.fixture
-def pki(tmp_path: Path) -> TlsPki:
-    return TlsPki(tmp_path)
-
-
 def _trusting(pki: TlsPki, certificate: Issued | None = None) -> ssl.SSLContext:
     context = ssl.create_default_context(cafile=pki.ca)
     if certificate is not None:
