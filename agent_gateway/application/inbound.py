@@ -31,18 +31,13 @@ logger = logging.getLogger("gateway")
 _LOGIN_REFRESH_WAIT_S = LOGIN_REFRESH_WAIT_S
 
 
-def _strip_client_model_auth(params: dict[str, Any]) -> bool:
-    """Remove any caller-supplied ``_model_auth`` before server credential resolution.
-
-    Returns ``True`` when a client value was present and stripped.
-    """
-    removed = params.pop(E2A_MODEL_AUTH_PARAM_KEY, None) is not None
-    if removed:
+def _strip_client_model_auth(params: dict[str, Any]) -> None:
+    """Remove any caller-supplied ``_model_auth`` before server credential resolution."""
+    if params.pop(E2A_MODEL_AUTH_PARAM_KEY, None) is not None:
         logger.warning(
             "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
             E2A_MODEL_AUTH_PARAM_KEY,
         )
-    return removed
 
 
 def _auth_session_id(msg) -> str | None:
