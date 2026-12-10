@@ -27,12 +27,48 @@ async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, c
     msg = _message(channel)
     assert await processor.for_channel(manager, {'chat.send'}, {'chat.send'}, channel)(msg) is True
     sent = manager.deliver_to_message_handler.await_args.args[0]
-    assert '_model_auth' not in msg.params
+    assert msg.params['_model_auth'] == {'api_key': 'forged'}
     assert sent.params['query'] == 'hello'
     assert sent.params['_model_auth'] == {'api_base': 'https://test.invalid', 'api_key': 'server-token', 'credential_ref': 'ref'}
     assert sent.user_id == 'business-a' and sent.session_id == 'session-a'
     assert sent.metadata == {'auth_session': 'login-a'}
     access.request_model_auth.assert_awaited_once_with('login-a', 'login-model')
+
+
+def test_normalize_gateway_message_always_strips_client_model_auth_without_mutating_input(caplog):
+    from agent_gateway.application.inbound import _normalize_gateway_message
+
+    msg = _message()
+    with caplog.at_level(logging.WARNING, logger='gateway'):
+        normalized = _normalize_gateway_message(msg, apply_model_auth=False)
+
+    assert '_model_auth' not in normalized.params
+    assert msg.params['_model_auth'] == {'api_key': 'forged'}
+    assert sum(
+        1
+        for record in caplog.records
+        if record.getMessage() == "[ModelAuth] 客户端请求里带了 _model_auth，已丢弃（该键只允许服务端写）"
+    ) == 1
+
+
+async def test_default_preprocessor_binds_credential_access_cleanly():
+    from agent_gateway.application.inbound import MessagePreprocessor
+    from agent_gateway.auth.credential_access import ModelCredential
+
+    access = SimpleNamespace(
+        request_model_auth=AsyncMock(return_value=ModelCredential('https://test.invalid', 'server-token', 'ref'))
+    )
+    processor = MessagePreprocessor(credential_access=access)
+    manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
+
+    await processor.forward(_message(), manager)
+
+    sent = manager.deliver_to_message_handler.await_args.args[0]
+    assert sent.params['_model_auth'] == {
+        'api_base': 'https://test.invalid',
+        'api_key': 'server-token',
+        'credential_ref': 'ref',
+    }
 
 
 async def test_credential_failure_keeps_dispatch_but_never_client_credentials():
