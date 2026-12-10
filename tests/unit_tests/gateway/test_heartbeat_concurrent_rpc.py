@@ -38,6 +38,7 @@ async def test_concurrent_lookup_keeps_request_ids_and_outcomes_separate():
         with pytest.raises(PermissionError, match="denied"):
             await tasks["guest"]
         assert not tasks["owner"].done()
+        # get_job unwraps result.job; list_jobs returns the whole result object.
         pending[calls["owner"].request_id].set_result(
             SimpleNamespace(ok=True, payload={"result": {"job": {"id": "daily"}}})
         )
