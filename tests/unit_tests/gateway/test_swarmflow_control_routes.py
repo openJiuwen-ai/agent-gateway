@@ -142,6 +142,45 @@ def test_http_dispatch_rejects_oversized_run_id_before_forwarding(
     assert registered == []
 
 
+@pytest.mark.parametrize(
+    ("body", "expected_message"),
+    [
+        ({"run_id": "wf_" + "x" * WORKFLOW_RUN_ID_MAX_LEN}, "run_id exceeds maximum length"),
+        ({"run_id": "wf_1", "workflow_run_id": "wf_2"}, "run_id and workflow_run_id must match"),
+    ],
+)
+def test_pause_route_rejects_bad_run_id_with_400(
+    monkeypatch: pytest.MonkeyPatch, body: dict, expected_message: str,
+) -> None:
+    """路由级响应契约：坏 run_id 在网关被拒——400 / error.code=BAD_REQUEST /
+    request_id 透传 / 错误消息内容，且不产生任何出站转发（与 WS 入口的
+    oversized 用例对称）。"""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from agent_gateway.channel_manager.web.web_http_routes import _register_mapped_routes
+
+    channel = WebChannel(WebChannelConfig(host="127.0.0.1", port=0), RobotMessageRouter())
+    app = FastAPI()
+    _register_mapped_routes(app, channel, mapped_routes_for_edition(enterprise=True))
+    client = TestClient(app)
+
+    response = client.post(
+        "/api/v1/sessions/sess-1/swarmflow/actions/pause",
+        json=body,
+        headers={"X-Request-Id": "req-route-400"},
+    )
+
+    assert response.status_code == 400
+    payload = response.json()
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "BAD_REQUEST"
+    assert expected_message in payload["error"]["message"]
+    assert payload["request_id"] == "req-route-400"
+    # 网关拒绝即终局：没有任何出站转发挂到 channel 上（不透传 AgentServer）。
+    assert dict(channel.delivery.request_outbounds) == {}
+
+
 @pytest.mark.asyncio
 async def test_swarmflow_pause_params_keep_path_session_and_body_run_id() -> None:
     route = next(
