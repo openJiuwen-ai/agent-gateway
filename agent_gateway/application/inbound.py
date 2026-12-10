@@ -21,6 +21,8 @@ from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
     ROUTE_FORWARD_UNKNOWN,
     ROUTE_LOCAL,
+    UNKNOWN_METHOD_FORWARD,
+    UnknownMethodPolicy,
     route_req_method,
 )
 from agent_gateway.common.protocol_methods import ReqMethod
@@ -302,7 +304,8 @@ class MessagePreprocessor:
         forward_methods: set[str] | frozenset[str],
         no_local_methods: set[str] | frozenset[str],
         source_label: str,
-        local_methods: AbstractSet[str] | None = None,
+        local_methods: AbstractSet[str],
+        unknown_method: UnknownMethodPolicy = UNKNOWN_METHOD_FORWARD,
     ) -> Callable[[Any], Awaitable[bool]]:
         """Web 入站：在本入口完成方法分类，再进入统一的分类后管道。
 
@@ -319,6 +322,7 @@ class MessagePreprocessor:
                 method,
                 forward_methods=forward_methods,
                 local_methods=local_methods,
+                unknown_method=unknown_method,
             )
             if route in (ROUTE_LOCAL, ROUTE_DENIED):
                 return False
