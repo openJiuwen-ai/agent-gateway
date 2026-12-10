@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import logging
 import pytest
@@ -42,6 +42,41 @@ async def test_credential_failure_keeps_dispatch_but_never_client_credentials():
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
     await processor.forward(_message(), manager)
     assert '_model_auth' not in manager.deliver_to_message_handler.await_args.args[0].params
+
+
+@pytest.mark.parametrize("use_credential_access", [False, True], ids=["callback", "explicit"])
+@pytest.mark.parametrize(
+    ("method", "publish_auth"),
+    [("assets.publish.commit", "auth"), ("skills.teamskillshub.publish", "token")],
+)
+async def test_asset_publish_skips_model_credentials(use_credential_access, method, publish_auth):
+    from agent_gateway.application import inbound
+
+    access = SimpleNamespace(request_model_auth=AsyncMock())
+    refresh = AsyncMock()
+    normalize = Mock(wraps=inbound._normalize_gateway_message)
+    processor = inbound.MessagePreprocessor(refresh, normalize, lambda msg: None)
+    if use_credential_access:
+        processor = processor.with_credential_access(access)
+    manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
+    message = _message(method=method)
+    message.params[publish_auth] = "test-publish-credential"
+
+    await processor.forward(message, manager)
+
+    sent = manager.deliver_to_message_handler.await_args.args[0]
+    assert sent.params[publish_auth] == "test-publish-credential"
+    assert "_model_auth" not in sent.params
+    assert "_model_auth" not in message.params
+    assert message.params[publish_auth] == "test-publish-credential"
+    assert "query" not in message.params
+    assert sent.params["query"] == "hello"
+    if use_credential_access:
+        normalize.assert_not_called()
+    else:
+        normalize.assert_called_once_with(message)
+    refresh.assert_not_awaited()
+    access.request_model_auth.assert_not_awaited()
 
 
 async def test_client_credential_removal_is_audited(caplog):

@@ -22,7 +22,12 @@ from agent_gateway.channel_manager.web.req_method_routing import (
     route_req_method,
 )
 from agent_gateway.common.protocol_methods import ReqMethod
-from agent_gateway.common.request_method import request_method_name
+from agent_gateway.common.request_method import (
+    ASSET_PUBLISH_CONTEXT_FIELDS,
+    ASSET_PUBLISH_PATHS,
+    SKILL_HUB_PUBLISH_METHODS,
+    request_method_name,
+)
 from agent_gateway.telemetry import trace_stage
 
 logger = logging.getLogger("gateway")
@@ -82,22 +87,32 @@ async def _refresh_expired_login_credential(msg) -> None:
 def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
 
     req_method = getattr(msg, "req_method", None) or ReqMethod.CHAT_SEND
-    params = dict(msg.params or {})
+    params = msg.params
+    method_val = request_method_name(req_method)
+    is_publish = method_val in SKILL_HUB_PUBLISH_METHODS
+    if is_publish:
+        from agent_gateway.auth.passthrough import normalize_model_auth
+
+        params = params if isinstance(params, dict) else dict(params or {})
+        normalize_model_auth(params)
+    params = dict(params or {})
+    if method_val in ASSET_PUBLISH_PATHS and (getattr(msg, "metadata", None) or {}).get("transport") != "web-http":
+        # 只有 HTTP 发布入口可以写入可信发布上下文。
+        for key in ASSET_PUBLISH_CONTEXT_FIELDS:
+            params.pop(key, None)
     if "query" not in params and "content" in params:
         params["query"] = params["content"]
     if req_method == ReqMethod.CHAT_RESUME:
         req_method = ReqMethod.CHAT_CANCEL
         params.setdefault("intent", "resume")
-
-    # 上游方法可能是枚举，也可能是 ACP 透传的未知方法字符串。
-    method_val = request_method_name(req_method)
+        method_val = ReqMethod.CHAT_CANCEL.value
     is_stream = bool(
         msg.is_stream
         or method_val in (ReqMethod.CHAT_SEND.value, ReqMethod.HISTORY_GET.value)
     )
 
     # 登录模型的凭据在这里挂上，随请求带给AgentServer
-    if apply_model_auth:
+    if apply_model_auth and not is_publish:
         _normalize_model_auth(params, msg)
 
     normalized = Message(
@@ -242,10 +257,14 @@ class MessagePreprocessor:
         return MessagePreprocessor(self.refresh_credentials, self.normalize, self.inject_work_mode, access)
 
     async def _prepare(self, msg: Any) -> Any:
+        is_publish = request_method_name(getattr(msg, "req_method", None)) in SKILL_HUB_PUBLISH_METHODS
         if self.credential_access is None:
-            with trace_stage("preprocess.credentials"):
-                await self.refresh_credentials(msg)
+            if not is_publish:
+                with trace_stage("preprocess.credentials"):
+                    await self.refresh_credentials(msg)
             return self.normalize(msg)
+        if is_publish:
+            return _normalize_gateway_message(msg, apply_model_auth=False)
         from agent_gateway.auth.passthrough import MODEL_AUTH_PARAM_KEY
 
         # Never let caller-supplied credentials survive a failed lookup.

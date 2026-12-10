@@ -18,6 +18,7 @@ from fastapi import Body, FastAPI, File, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 from agent_gateway.common.protocol_ids import InvalidProtocolId
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.user_plane_auth.enabled import (
@@ -215,6 +216,13 @@ def _envelope_from_res(
         "BAD_REQUEST": 400,
         "UNAUTHORIZED": 401,
         "IDENTITY_CONFLICT": 400,
+        "AUTH_REQUIRED": 401,
+        "PUBLISH_CREDENTIAL_REQUIRED": 403,
+        "AUTH_MODE_UNSUPPORTED": 403,
+        "IDENTITY_MISMATCH": 403,
+        "PUBLISH_FORBIDDEN": 403,
+        "PUBLISH_UNAVAILABLE": 503,
+        "PUBLISH_AUTH_UNAVAILABLE": 503,
         "FORBIDDEN": 403,
         "AMBIGUOUS_USER_ID": 403,
         "USER_MISMATCH": 403,
@@ -894,6 +902,13 @@ async def _unary(
             headers=_response_headers(req_id, method),
         )
     except Exception as exc:  # noqa: BLE001
+        if method in ASSET_PUBLISH_PATHS:
+            logger.error("[WebHTTP] asset publish failed method=%s exception_type=%s", method, type(exc).__name__)
+            return JSONResponse(
+                {"request_id": req_id, "ok": False, "error": {"code": "PUBLISH_UNAVAILABLE"}},
+                status_code=503,
+                headers=_response_headers(req_id, method),
+            )
         logger.exception("[WebHTTP] unary %s failed: %s", method, exc)
         try:
             from agent_gateway.enterprise.capabilities.audit.audit_emit import emit_audit_evt

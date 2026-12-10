@@ -46,6 +46,8 @@ def normalize_model_auth(params: dict[str, Any], session_id: str | None = None) 
             MODEL_AUTH_PARAM_KEY,
         )
 
+    if not session_id:
+        return
     model_name = str(params.get("model_name") or "").strip()
     if not model_name:
         return
