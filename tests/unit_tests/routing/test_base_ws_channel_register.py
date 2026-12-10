@@ -84,3 +84,22 @@ async def test_register_after_ensure_ws_id_still_delivers_frames(routing_key: Ro
     assert ws.sent == ['{"type": "event"}']
     assert ws_id not in channel._send_queues
     assert ws_id not in channel._writers
+
+
+async def test_register_after_unregister_assigns_a_new_ws_id() -> None:
+    """``unregister_ws`` forgets the id index; re-registering does not revive the old id."""
+    channel = Channel(None, None)
+    ws = _RecordingWs()
+    key = _key("s1")
+    await channel.register_ws(ws, key)
+    first_id = channel._id_by_ws[id(ws)]
+    await channel.unregister_ws(ws)
+
+    await channel.register_ws(ws, key)
+
+    second_id = channel._id_by_ws[id(ws)]
+    assert second_id != first_id
+    assert getattr(ws, "_jiuwen_ws_id") == second_id
+    assert channel.ws_by_id(first_id) is None
+    assert channel.ws_by_id(second_id) is ws
+    await channel.unregister_ws(ws)

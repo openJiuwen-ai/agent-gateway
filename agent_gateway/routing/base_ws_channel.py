@@ -17,7 +17,7 @@ from abc import abstractmethod
 from typing import Any
 
 from agent_gateway.channel_manager.base import BaseWebChannel
-from agent_gateway.routing.keys import DeliveryTarget, RoutingKey
+from agent_gateway.routing.keys import RoutingKey
 from agent_gateway.routing.session_sharing import RoutingTarget
 from agent_gateway.trace_context import trace_context_from_headers
 
@@ -49,6 +49,30 @@ def _is_chat_content_frame(frame: dict, payload: object) -> bool:
     if not isinstance(payload, dict):
         return False
     return bool(payload.get("content"))
+
+
+def _release_frame_delivery(frame: Any, reason: str = "") -> None:
+    if not isinstance(frame, _TraceFrame):
+        return
+    frame.operation.release_delivery(reason=reason, count=frame.pending_count)
+
+
+def _record_traced_frame_sent(frame: Any, send_started: float) -> None:
+    if not isinstance(frame, _TraceFrame):
+        return
+    queue_wait_ms = (send_started - frame.enqueued_at) * 1000
+    send_ms = (time.monotonic() - send_started) * 1000
+    frame.operation.written_frames += 1
+    frame.operation.client_queue_wait_ms += queue_wait_ms
+    frame.operation.client_send_ms += send_ms
+    frame.operation.event("client.write.first", {"queue_wait_ms": queue_wait_ms, "send_ms": send_ms})
+    if _is_chat_content_frame(frame, frame.get("payload")):
+        frame.operation.event("client.first_content")
+    _release_frame_delivery(frame)
+
+
+def _safe_frame_error(frame: Any, exc: BaseException) -> object:
+    return "redacted" if isinstance(frame, _TraceFrame) else exc
 
 
 class BaseWsChannel(BaseWebChannel):
@@ -119,6 +143,29 @@ class BaseWsChannel(BaseWebChannel):
         """按物理连接 ID 反查 ws，供扩展运行时判断连接是否存活。"""
         return self._ws_by_id.get(ws_id)
 
+    def _get_or_assign_ws_id_locked(self, ws: Any) -> str:
+        """Return the ws id indexed for ``ws``, assigning a new one when the index has none."""
+        ws_key = id(ws)
+        ws_id = self._id_by_ws.get(ws_key)
+        if ws_id is None:
+            ws_id = uuid.uuid4().hex
+            setattr(ws, "_jiuwen_ws_id", ws_id)
+            self._ws_by_id[ws_id] = ws
+            self._id_by_ws[ws_key] = ws_id
+        return ws_id
+
+    def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> list[RoutingKey]:
+        removed: list[RoutingKey] = []
+        for rk, ws_list in list(self._clients_by_key.items()):
+            try:
+                ws_list.remove(ws)
+            except ValueError:
+                continue
+            removed.append(rk)
+            if not ws_list:
+                del self._clients_by_key[rk]
+        return removed
+
     async def ensure_ws_id(self, ws: Any) -> str:
         """返回 ws 的物理连接 ID；未注册时补一个稳定 ID。
 
@@ -133,14 +180,7 @@ class BaseWsChannel(BaseWebChannel):
             ws_id = getattr(ws, "_jiuwen_ws_id", "")
             if isinstance(ws_id, str) and ws_id:
                 return ws_id
-            ws_id = self._id_by_ws.get(id(ws))
-            if ws_id is not None:
-                return ws_id
-            ws_id = uuid.uuid4().hex
-            setattr(ws, "_jiuwen_ws_id", ws_id)
-            self._ws_by_id[ws_id] = ws
-            self._id_by_ws[id(ws)] = ws_id
-            return ws_id
+            return self._get_or_assign_ws_id_locked(ws)
 
     async def register_ws(
         self,
@@ -178,12 +218,7 @@ class BaseWsChannel(BaseWebChannel):
                 and ws in (self._clients_by_key.get(routing_key) or ())
             ):
                 return
-            ws_id = self._id_by_ws.get(ws_key)
-            if ws_id is None:
-                ws_id = uuid.uuid4().hex
-                setattr(ws, "_jiuwen_ws_id", ws_id)
-                self._ws_by_id[ws_id] = ws
-                self._id_by_ws[ws_key] = ws_id
+            ws_id = self._get_or_assign_ws_id_locked(ws)
             # 首次注册：建出站队列 + 起常驻 writer 协程。ensure_ws_id 可能已先
             # 分配 ws_id 但不建队列，因此按"缺队列"而非"新 ws_id"判断。
             if ws_id not in self._send_queues:
@@ -197,13 +232,7 @@ class BaseWsChannel(BaseWebChannel):
             # Web 普通请求（chat.send / history.get / session.create）不摘，
             # 让同一 ws 的多 session 在途流式输出互不干扰。
             if evict_previous:
-                for rk, ws_list in list(self._clients_by_key.items()):
-                    try:
-                        ws_list.remove(ws)
-                    except ValueError:
-                        continue
-                    if not ws_list:
-                        del self._clients_by_key[rk]
+                self._remove_ws_from_routing_buckets_locked(ws)
             bucket = self._clients_by_key.setdefault(routing_key, [])
             if ws not in bucket:
                 bucket.append(ws)
@@ -230,16 +259,8 @@ class BaseWsChannel(BaseWebChannel):
         若先取消 writer，队尾帧将永远送不出去（残留 bug）。ws 已断时 flush
         会快速失败退出，不会卡住。
         """
-        affected: list[RoutingKey] = []
         async with self._lock:
-            for rk, ws_list in list(self._clients_by_key.items()):
-                try:
-                    ws_list.remove(ws)
-                except ValueError:
-                    continue
-                affected.append(rk)
-                if not ws_list:
-                    del self._clients_by_key[rk]
+            affected = self._remove_ws_from_routing_buckets_locked(ws)
             # 清理 ws_id ↔ ws 映射
             ws_key = id(ws)
             ws_id = self._id_by_ws.pop(ws_key, None)
@@ -272,6 +293,33 @@ class BaseWsChannel(BaseWebChannel):
         """子类可覆写控制是否启用广播兜底."""
         return self.channel_id in _BROADCAST_FALLBACK_CHANNEL_IDS
 
+    def _resolve_target_sockets(self, routing_target: RoutingTarget) -> set[Any]:
+        ws_set: set[Any] = set()
+
+        # ── 优先：按 delivery.ws_id 物理寻址（V2 §3.1 职责分界）──
+        delivery = routing_target.delivery
+        if delivery is not None:
+            ws_id = getattr(delivery, "ws_id", "")
+            if ws_id:
+                ws = self._ws_by_id.get(ws_id)
+                if ws is not None and not getattr(ws, "closed", False):
+                    ws_set.add(ws)
+
+        # ── 兜底：按 routing_keys 5 维逻辑查 _clients_by_key ──
+        if not ws_set:
+            for rk in routing_target.routing_keys:
+                for ws in self._clients_by_key.get(rk) or ():
+                    if not getattr(ws, "closed", False):
+                        ws_set.add(ws)
+
+        if not ws_set and self._broadcast_fallback_enabled():
+            for ws_list in self._clients_by_key.values():
+                for ws in ws_list:
+                    if not getattr(ws, "closed", False):
+                        ws_set.add(ws)
+
+        return ws_set
+
     async def send(
         self,
         msg: Any,                                        # Message（跨协议兼容）
@@ -286,34 +334,8 @@ class BaseWsChannel(BaseWebChannel):
         if routing_target is None:
             return
 
-        routing_keys = routing_target.routing_keys
         member_names = list(routing_target.member_names)
-
-        ws_set: set[Any] = set()
-
-        # ── 优先：按 delivery.ws_id 物理寻址（V2 §3.1 职责分界）──
-        delivery = routing_target.delivery
-        if delivery is not None:
-            ws_id = getattr(delivery, "ws_id", "")
-            if ws_id:
-                ws = self._ws_by_id.get(ws_id)
-                if ws is not None and not getattr(ws, "closed", False):
-                    ws_set.add(ws)
-
-        # ── 兜底：按 routing_keys 5 维逻辑查 _clients_by_key ──
-        if not ws_set:
-            for rk in routing_keys:
-                ws_list = self._clients_by_key.get(rk) or []
-                for w in ws_list:
-                    if not getattr(w, "closed", False):
-                        ws_set.add(w)
-
-        if not ws_set and self._broadcast_fallback_enabled():
-            for ws_list in self._clients_by_key.values():
-                for w in ws_list:
-                    if not getattr(w, "closed", False):
-                        ws_set.add(w)
-
+        ws_set = self._resolve_target_sockets(routing_target)
         if not ws_set:
             return
 
@@ -462,11 +484,12 @@ class BaseWsChannel(BaseWebChannel):
                     try:
                         wire = json.dumps(frame, ensure_ascii=False)
                     except (TypeError, ValueError) as e:
-                        if isinstance(frame, _TraceFrame):
-                            frame.operation.release_delivery(reason="serialize_failed", count=frame.pending_count)
+                        _release_frame_delivery(frame, reason="serialize_failed")
                         logger.warning(
                             "[%s] frame serialize failed, dropping ws_id=%s err=%s",
-                            self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
+                            self.channel_id,
+                            ws_id,
+                            _safe_frame_error(frame, e),
                         )
                         continue
                 else:
@@ -474,21 +497,9 @@ class BaseWsChannel(BaseWebChannel):
                 try:
                     send_started = time.monotonic()
                     await asyncio.wait_for(ws.send(wire), timeout=10.0)
-                    if isinstance(frame, _TraceFrame):
-                        frame.operation.written_frames += 1
-                        frame.operation.client_queue_wait_ms += (send_started - frame.enqueued_at) * 1000
-                        frame.operation.client_send_ms += (time.monotonic() - send_started) * 1000
-                        frame.operation.event("client.write.first", {
-                            "queue_wait_ms": (send_started - frame.enqueued_at) * 1000,
-                            "send_ms": (time.monotonic() - send_started) * 1000,
-                        })
-                        payload = frame.get("payload")
-                        if _is_chat_content_frame(frame, payload):
-                            frame.operation.event("client.first_content")
-                        frame.operation.release_delivery(count=frame.pending_count)
+                    _record_traced_frame_sent(frame, send_started)
                 except asyncio.TimeoutError:
-                    if isinstance(frame, _TraceFrame):
-                        frame.operation.release_delivery(reason="send_timeout", count=frame.pending_count)
+                    _release_frame_delivery(frame, reason="send_timeout")
                     # Drop only this frame. Killing the writer leaves an unbounded
                     # queue with nobody draining it — later unary res frames
                     # (e.g. command.workflows list) never reach the TUI and the
@@ -499,17 +510,20 @@ class BaseWsChannel(BaseWebChannel):
                     )
                     continue
                 except Exception as e:
-                    if isinstance(frame, _TraceFrame):
-                        frame.operation.release_delivery(reason="send_failed", count=frame.pending_count)
+                    _release_frame_delivery(frame, reason="send_failed")
                     if bool(getattr(ws, "closed", False)):
                         logger.debug(
                             "[%s] writer exit on closed ws ws_id=%s err=%s",
-                            self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
+                            self.channel_id,
+                            ws_id,
+                            _safe_frame_error(frame, e),
                         )
                     else:
                         logger.warning(
                             "[%s] writer ws.send error, exiting ws_id=%s err=%s",
-                            self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
+                            self.channel_id,
+                            ws_id,
+                            _safe_frame_error(frame, e),
                         )
                     return
 
