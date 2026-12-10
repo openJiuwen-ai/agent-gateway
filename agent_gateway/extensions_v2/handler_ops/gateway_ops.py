@@ -11,12 +11,14 @@ from openjiuwen.core.events import (
     Event,
     EventHandler,
     EventHandlerOps,
-    EventHandlerOpsBuilder,
-    EventNext,
     ExtensionEventBus,
 )
 
-from agent_gateway.extensions_v2.models import EVENT_GATEWAY_REQUEST, GatewayRequestInput
+from agent_gateway.extensions_v2.handler_ops import make_namespace_ops_build_handler
+from agent_gateway.extensions_v2.models import (
+    EVENT_GATEWAY_REQUEST,
+    GatewayRequestInput,
+)
 from agent_gateway.extensions_v2.webui.call_context import trusted_connection
 
 
@@ -161,21 +163,13 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
             return {"ok": False, "code": "FORBIDDEN"}
         return await runtime.close_connection(target_id, code, reason)
 
-    async def gateway_ops_build(
-        event: Event,
-        ops: EventHandlerOps | None,
-        next_handler: EventNext,
-    ) -> EventHandlerOpsBuilder:
-        del ops
-        builder = await next_handler(event)
-        if not isinstance(builder, EventHandlerOpsBuilder):
-            raise TypeError("ops.build must return EventHandlerOpsBuilder")
-        builder.add_namespace("gateway")
-        builder.add_method("gateway", "request", gateway_request)
-        builder.add_method("gateway", "connections", gateway_connections)
-        builder.add_method("gateway", "identity", gateway_identity)
-        builder.add_method("gateway", "send", gateway_send)
-        builder.add_method("gateway", "close", gateway_close)
-        return builder
-
-    return gateway_ops_build
+    return make_namespace_ops_build_handler(
+        "gateway",
+        {
+            "request": gateway_request,
+            "connections": gateway_connections,
+            "identity": gateway_identity,
+            "send": gateway_send,
+            "close": gateway_close,
+        },
+    )
