@@ -52,20 +52,6 @@ def _error(error: str, code: str, status_code: int) -> JSONResponse:
     return _json({"error": error, "code": code}, status_code)
 
 
-def error_status(code: str, reported_status: Any = None) -> int:
-    """Return the HTTP status carried on an AgentServer error payload.
-
-    Diagnosis errors include ``status``. Transport failures that never reach
-    the diagnosis service are mapped from ``code``. Anything else is 500.
-    """
-    return map_agent_server_error_status(
-        code,
-        reported_status,
-        log_logger=logger,
-        log_label="diagnosis",
-    )
-
-
 async def _read_json_object(request: Request) -> dict[str, Any]:
     raw = await request.body()
     if len(raw) > _MAX_BODY_BYTES:
@@ -151,7 +137,12 @@ def attach_diagnosis_routes(
             return _error(
                 str(payload.get("error") or "diagnosis request failed"),
                 code,
-                error_status(code, payload.get("status")),
+                map_agent_server_error_status(
+                    code,
+                    payload.get("status"),
+                    log_logger=logger,
+                    log_label="diagnosis",
+                ),
             )
         if success_status == 204:
             return Response(status_code=204, headers=_NO_STORE_HEADERS)
@@ -203,5 +194,4 @@ def attach_diagnosis_routes(
 __all__ = [
     "attach_diagnosis_routes",
     "build_diagnosis_fetch",
-    "error_status",
 ]

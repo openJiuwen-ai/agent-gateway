@@ -13,19 +13,17 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from fastapi import FastAPI
 from e2a.message import ReqMethod
+from fastapi import FastAPI
 
-from agent_gateway.channel_manager.web.diagnosis_http import (
-    error_status as diagnosis_error_status,
-)
+from agent_gateway.channel_manager.web.diagnosis_http import attach_diagnosis_routes
 from agent_gateway.channel_manager.web.trajectory_http import (
+    _MAX_BLOB_CHUNKS,
     TRAJECTORY_API_PREFIX,
     TRAJECTORY_ARCHIVE_ENTRY_NAME,
     TrajectoryHttpService,
-    _MAX_BLOB_CHUNKS,
     attach_trajectory_routes,
-    error_status as trajectory_error_status,
+    map_agent_server_error_status,
 )
 
 _TRACE_ID = "4" * 32
@@ -392,13 +390,40 @@ async def test_http_maps_transport_and_reported_errors(
         ("UNEXPECTED_CODE", True, 500),
     ],
 )
-def test_trajectory_and_diagnosis_share_agent_server_error_status_mapping(
+@pytest.mark.asyncio
+async def test_trajectory_and_diagnosis_share_agent_server_error_status_mapping(
     code: str,
     reported_status,
     expected: int,
 ) -> None:
-    assert trajectory_error_status(code, reported_status) == expected
-    assert diagnosis_error_status(code, reported_status) == expected
+    assert map_agent_server_error_status(code, reported_status) == expected
+
+    async def trajectory_fetch(method, params, user_id=None):
+        del method, params, user_id
+        return False, {"error": "boom", "code": code, "status": reported_status}
+
+    trajectory_service = TrajectoryHttpService(
+        metadata_loader=_metadata_loader(),
+        fetch=trajectory_fetch,
+    )
+    trajectory_response = await trajectory_service.list_subjects("session-1", after_revision=0)
+    assert trajectory_response.status_code == expected
+
+    async def diagnosis_fetch(method, session_id, params):
+        del method, session_id, params
+        return False, {"error": "boom", "code": code, "status": reported_status}
+
+    app = FastAPI()
+    attach_diagnosis_routes(app, None, fetch=diagnosis_fetch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        diagnosis_response = await client.get(
+            f"{TRAJECTORY_API_PREFIX}/sessions/session-1/diagnoses"
+        )
+    assert diagnosis_response.status_code == expected
+    assert diagnosis_response.json() == {"error": "boom", "code": code}
 
 
 def test_attach_trajectory_routes_registers_all_paths() -> None:

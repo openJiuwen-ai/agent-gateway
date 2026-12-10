@@ -84,16 +84,6 @@ _UNAVAILABLE_CODES = frozenset(
 _TIMEOUT_CODE = "AGENT_SERVER_TIMEOUT"
 
 
-def error_status(code: str, reported_status: Any = None) -> int:
-    """Return the HTTP status carried on a trajectory AgentServer error payload."""
-    return map_agent_server_error_status(
-        code,
-        reported_status,
-        log_logger=logger,
-        log_label="trajectory",
-    )
-
-
 def map_agent_server_error_status(
     code: str,
     reported_status: Any = None,
@@ -535,7 +525,7 @@ def _failure(payload: Mapping[str, Any]) -> JSONResponse:
     return _error_response(
         str(payload.get("error") or "trajectory query failed"),
         code,
-        error_status(code, payload.get("status")),
+        map_agent_server_error_status(code, payload.get("status")),
     )
 
 
@@ -1014,7 +1004,6 @@ __all__ = [
     "TRAJECTORY_ARCHIVE_ENTRY_NAME",
     "TrajectoryHttpService",
     "attach_trajectory_routes",
-    "error_status",
     "load_session_metadata",
     "map_agent_server_error_status",
     "validate_http_origin",
