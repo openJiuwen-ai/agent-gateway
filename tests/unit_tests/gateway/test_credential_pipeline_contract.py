@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+﻿# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """Explicit credential paths preserve the original channel and AS protocols."""
 from __future__ import annotations
 
@@ -77,6 +77,37 @@ async def test_asset_publish_skips_model_credentials(use_credential_access, meth
         normalize.assert_called_once_with(message)
     refresh.assert_not_awaited()
     access.request_model_auth.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("channel", "transport", "keeps_context"),
+    [("web", "web-http", True), ("tui", None, False)],
+    ids=["http-publish", "ws-tui-publish"],
+)
+async def test_asset_publish_transport_controls_trusted_context(channel, transport, keeps_context):
+    from agent_gateway.application import inbound
+
+    normalize = Mock(wraps=inbound._normalize_gateway_message)
+    processor = inbound.MessagePreprocessor(AsyncMock(), normalize, lambda msg: None)
+    manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
+    message = _message(channel=channel, method="assets.publish.commit")
+    message.params["auth"] = "test-publish-credential"
+    message.params["_publish_owner"] = {"iam_user_id": "publish-owner"}
+    message.params["_auth_mode"] = "keycloak"
+    if transport is not None:
+        message.metadata["transport"] = transport
+
+    await processor.forward(message, manager)
+
+    sent = manager.deliver_to_message_handler.await_args.args[0]
+    if keeps_context:
+        assert sent.params["_publish_owner"] == {"iam_user_id": "publish-owner"}
+        assert sent.params["_auth_mode"] == "keycloak"
+    else:
+        assert "_publish_owner" not in sent.params
+        assert "_auth_mode" not in sent.params
+    assert sent.params["auth"] == "test-publish-credential"
+    assert "_model_auth" not in sent.params
 
 
 async def test_client_credential_removal_is_audited(caplog):
