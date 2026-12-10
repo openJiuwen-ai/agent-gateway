@@ -24,6 +24,7 @@ from agent_gateway.channel_manager.base import BaseWebChannel
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
     ROUTE_FORWARD_UNKNOWN,
+    UNKNOWN_METHOD_FORWARD,
     route_req_method,
 )
 from agent_gateway.common.request_method import parse_request_method
@@ -109,6 +110,8 @@ class RouteConfig:
     forward_methods: frozenset[str] = frozenset()
     forward_no_local_handler_methods: frozenset[str] = frozenset()
     local_handlers: dict[str, Callable[..., Awaitable[None]]] = field(default_factory=dict)
+    #: 未登记方法的显式策略；ACP/TUI 默认透传，环境变量只做全局回滚。
+    unknown_method: str = UNKNOWN_METHOD_FORWARD
     inbound_interceptor: Callable[..., Awaitable[bool]] | None = None
     outbound_interceptor: Callable[..., Awaitable[bool]] | None = None
     cleanup_handler: Callable[..., Any] | None = None
@@ -126,8 +129,9 @@ def _forward_route_decision(route: RouteConfig, method: str) -> str | None:
     """ACP/TUI 通道的转发判定。
 
     这两个通道的方法集合归 AgentServer，网关只回答两个问题：这个方法是不是网关
-    自己要处理的、要不要拦截；其余方法一律当作不透明字符串传给上游。
-    未登记的方法按 ``AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS`` 决定是否透传。
+    自己要处理的、要不要拦截；其余方法由 ``RouteConfig.unknown_method`` 显式声明，
+    默认当作不透明字符串传给上游。``AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS`` 只作为
+    全局灰度/回滚开关。
     """
     if route.channel_id not in {"acp", "tui"}:
         return None
@@ -135,6 +139,7 @@ def _forward_route_decision(route: RouteConfig, method: str) -> str | None:
         method,
         forward_methods=route.forward_methods,
         local_methods=frozenset(route.local_handlers),
+        unknown_method=route.unknown_method,
     )
 
 
