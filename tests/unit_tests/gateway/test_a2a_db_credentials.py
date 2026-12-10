@@ -222,3 +222,40 @@ async def test_dispatch_uses_db_credential_and_refuses_cleared_reference(tmp_pat
         assert error.value.code == A2AOutboundErrorCode.AUTH_REQUIRED
         builder.assert_not_awaited()
         local_read.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_migration_rolls_back_import_when_target_credential_is_corrupt(tmp_path):
+    from unittest.mock import Mock
+
+    async with database(tmp_path / "shared.sqlite3") as handler:
+        store = DbOutboundCredentials(handler, "shared", Aes256GcmAlgorithm(token_bytes(32)))
+        values = {
+            "template_name": "agent", "source_url": "https://example.test",
+            "card_path": "/card", "agent_card": {}, "card_fingerprint": "fixture",
+            "card_revision": 1, "selected_interface": {},
+            "connect_timeout_seconds": 5, "sync_wait_seconds": 5,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        await store.write_template("first", values, "replace", "old", full=True)
+        await store.write_template("second", values, "replace", "old", full=True)
+        first_ref = "a2a/outbound/first.api_key"
+        second_ref = "a2a/outbound/second.api_key"
+        await store.delete(first_ref)
+        table = handler.get_table(TABLE_NAME)
+        async with handler.get_engine().begin() as conn:
+            await conn.execute(
+                update(table).where(table.c.credential_ref == second_ref)
+                .values(envelope="corrupt fixture data")
+            )
+
+        source = Mock()
+        source.get.return_value = "new fixture value"
+        with pytest.raises(A2AOutboundError) as error:
+            await store.import_local(source, apply=True)
+        assert error.value.code == A2AOutboundErrorCode.STORE_INVALID
+        assert await store.get(first_ref) == ""
+        async with handler.get_engine().connect() as conn:
+            assert (await conn.execute(select(table.c.envelope))).scalars().all() == [
+                "corrupt fixture data"
+            ]

@@ -6,7 +6,6 @@ from __future__ import annotations
 import json
 import logging
 
-from cryptography.exceptions import InvalidTag
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -77,7 +76,7 @@ class DbOutboundCredentials:
         async with self._transaction() as conn:
             rows = (await conn.execute(select(
                 template.c.template_id, template.c.credential_ref
-            ).where(template.c.credential_ref.is_not(None)))).all()
+            ).where(template.c.credential_ref.is_not(None)).order_by(template.c.template_id))).all()
             for template_id, ref in rows:
                 try:
                     A2AOutboundCredentialStore.validate_for_agent(template_id, ref)
@@ -93,9 +92,8 @@ class DbOutboundCredentials:
                 if row is not None:
                     try:
                         existing = self._decode(ref, row)
-                    except (ValueError, TypeError, InvalidTag):
-                        counts["unavailable"] += 1
-                        continue
+                    except Exception:
+                        raise A2AOutboundError(A2AOutboundErrorCode.STORE_INVALID) from None
                     counts["unchanged" if existing == value else "conflict"] += 1
                     continue
                 if not apply:
