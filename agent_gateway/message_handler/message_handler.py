@@ -5007,6 +5007,34 @@ class MessageHandler(ABC):
             enable_memory=enable_memory,
         )
 
+    async def _forward_stream_keepalive(
+        self,
+        chunk: AgentResponseChunk,
+        *,
+        session_id: str | None,
+        request_metadata: dict[str, Any] | None,
+    ) -> None:
+        """把保活帧投递给声明了 `WANTS_STREAM_KEEPALIVE` 的通道，其余通道维持
+        「不投递」语义。通道管理器缺失（部分 UT 未装配）时按默认不投递处理。"""
+        manager = getattr(self, "_channel_manager", None)
+        gate = getattr(manager, "channel_wants_stream_keepalive", None)
+        if not callable(gate):
+            return
+        try:
+            wanted = bool(gate(str(getattr(chunk, "channel_id", "") or "")))
+        except Exception:  # noqa: BLE001 - 能力查询失败不得中断流
+            logger.exception("[MessageHandler] keepalive 通道能力查询失败")
+            return
+        if not wanted:
+            return
+        out = self._chunk_to_message(
+            chunk,
+            session_id=session_id,
+            metadata=request_metadata,
+            app_id=self._stream_app_ids.get(chunk.request_id, ""),
+        )
+        await self.publish_robot_messages(out)
+
     @staticmethod
     def _enterprise_parked_read_timeout(exc: BaseException, forwarded_processing_false: bool) -> bool:
         """企业版结束灯已转发后，队长流空挂导致的读超时。
@@ -5067,9 +5095,13 @@ class MessageHandler(ABC):
             **(stream_meta.get(chunk.request_id) or {}),
             **(request_metadata or {}),
         }
-        # 跳过 keepalive chunk — 仅用于 WebSocket 保活，不投递到 IM 通道
+        # keepalive chunk 只用于保活，默认不投递到 IM 通道；但长静默期需要可见
+        # 心跳的通道（飞书，见 !623）要靠它判断「本轮仍存活」，故按通道能力转发。
         payload = getattr(chunk, "payload", None)
         if isinstance(payload, dict) and payload.get("event_type") == "keepalive":
+            await self._forward_stream_keepalive(
+                chunk, session_id=session_id, request_metadata=request_metadata
+            )
             return False
         if isinstance(payload, dict) and (request_metadata or {}).get(CRON_SESSION_STREAM_KEY):
             payload = {"request_id": chunk.request_id, **payload, CRON_SESSION_STREAM_KEY: True}
