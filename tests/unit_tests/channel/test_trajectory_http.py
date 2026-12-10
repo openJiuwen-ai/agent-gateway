@@ -23,7 +23,7 @@ from agent_gateway.channel_manager.web.trajectory_http import (
     TRAJECTORY_ARCHIVE_ENTRY_NAME,
     TrajectoryHttpService,
     attach_trajectory_routes,
-    map_agent_server_error_status,
+    error_status,
 )
 
 _TRACE_ID = "4" * 32
@@ -396,7 +396,7 @@ async def test_trajectory_and_diagnosis_share_agent_server_error_status_mapping(
     reported_status,
     expected: int,
 ) -> None:
-    assert map_agent_server_error_status(code, reported_status) == expected
+    assert error_status(code, reported_status) == expected
 
     async def trajectory_fetch(method, params, user_id=None):
         del method, params, user_id

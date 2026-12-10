@@ -24,7 +24,7 @@ from fastapi.responses import JSONResponse, Response
 
 from agent_gateway.channel_manager.web.trajectory_http import (
     TRAJECTORY_API_PREFIX,
-    map_agent_server_error_status,
+    error_status,
     validate_http_origin,
 )
 
@@ -137,7 +137,7 @@ def attach_diagnosis_routes(
             return _error(
                 str(payload.get("error") or "diagnosis request failed"),
                 code,
-                map_agent_server_error_status(
+                error_status(
                     code,
                     payload.get("status"),
                     log_logger=logger,
