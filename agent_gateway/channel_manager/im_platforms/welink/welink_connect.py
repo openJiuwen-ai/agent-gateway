@@ -5,34 +5,40 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import hashlib
 import json
+import logging
 import re
 import time
-from urllib.parse import urlparse
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 from agent_gateway.channel_manager.base import BaseChannel, RobotMessageRouter
-from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_link import AssistantLink, Mention
+from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_link import (
+    AssistantLink,
+    Mention,
+)
 from agent_gateway.channel_manager.im_platforms.welink.welink_cli import WelinkCli
 from agent_gateway.channel_manager.im_platforms.welink.welink_messages import (
     WelinkHistoryMessage,
     WelinkMedia,
-    is_image_media,
-    parse_auth_status,
     contact_mail_note,
+    is_image_media,
     mention_accounts_in_history,
+    parse_auth_status,
     parse_cli_json,
-    parse_history_messages,
     parse_group_members,
+    parse_history_messages,
     reader_assistant_accounts,
 )
 from agent_gateway.channel_manager.im_platforms.welink.welink_poller import (
-    MEMBERSHIP_TTL_SECONDS, CursorStore, MembershipStore, WelinkPoller,
+    MEMBERSHIP_TTL_SECONDS,
+    CursorStore,
+    MembershipStore,
+    WelinkPoller,
 )
 from agent_gateway.channel_manager.im_platforms.welink.welink_reader import (
     read_checkpoint,
@@ -80,9 +86,30 @@ class WelinkChannel(BaseChannel):
         self._journal = None
         self._preflight_retry_at = 0.0
         self._inbound_handler: WelinkInboundHandler | None = None
-        self._cli = WelinkCli(config.cli_path, Path(config.reader_credential_dir or config.credential_dir), env_name=config.env_name)
+        self._cli = WelinkCli(
+            config.cli_path,
+            self._reader_dir(),
+            env_name=config.env_name,
+        )
         self._link: AssistantLink | None = None
         self.remember_account: Callable[[str], bool] | None = None
+
+    def _reader_dir(self) -> Path:
+        return Path(self.config.reader_credential_dir or self.config.credential_dir)
+
+    def _mention_subscriptions(self):
+        from .welink_subscriptions import MentionSubscriptions
+
+        return MentionSubscriptions(
+            self._reader_dir() / "mention-subscriptions.sqlite3",
+            self.config.account,
+        )
+
+    def _assistant_credentials_ready(self) -> bool:
+        return bool(
+            self.config.assistant_credential_id.strip()
+            and self.config.assistant_secret.strip()
+        )
 
     @property
     def channel_id(self) -> str:
@@ -108,7 +135,7 @@ class WelinkChannel(BaseChannel):
             return
         self._running = True
         self._auth_ok_at = 0.0
-        assistant_ready = bool(self.config.assistant_credential_id.strip() and self.config.assistant_secret.strip())
+        assistant_ready = self._assistant_credentials_ready()
         logger.info(
             "[Welink] channel account=%s agent=%s assistant_reply=%s",
             self.config.account,
@@ -126,11 +153,7 @@ class WelinkChannel(BaseChannel):
                 await asyncio.Event().wait()
             else:
                 cursors = CursorStore(Path(self.config.credential_dir) / "cursors.json")
-                from .welink_subscriptions import MentionSubscriptions
-                subscriptions = MentionSubscriptions(
-                    Path(self.config.reader_credential_dir or self.config.credential_dir) / "mention-subscriptions.sqlite3",
-                    self.config.account,
-                )
+                subscriptions = self._mention_subscriptions()
                 await self._poll_loop(WelinkPoller(
                     self._cli, self.config.account, cursors,
                     registered_groups=lambda: subscriptions.groups({self.config.assistant_credential_id: self.config.agent_id}),
@@ -142,17 +165,34 @@ class WelinkChannel(BaseChannel):
             if link is not None:
                 await asyncio.to_thread(link.stop)
 
+    @staticmethod
+    async def _persist_pending_checkpoint(
+        pending_path: Path,
+        pending: list[WelinkHistoryMessage],
+    ) -> None:
+        await asyncio.to_thread(
+            write_checkpoint,
+            pending_path,
+            [asdict(message) for message in pending],
+        )
+
+    @staticmethod
+    def _load_pending_checkpoint(pending_path: Path) -> list[WelinkHistoryMessage]:
+        if not pending_path.is_file():
+            return []
+        pending: list[WelinkHistoryMessage] = []
+        for raw in read_checkpoint(pending_path):
+            raw["media"] = tuple(WelinkMedia(**item) for item in raw.get("media", ()))
+            pending.append(WelinkHistoryMessage(**raw))
+        return pending
+
     async def _poll_loop(self, poller: WelinkPoller) -> None:
         # Do not replay discovery-era or differently owned pending messages.
         owner = json.dumps([self.config.account, self.config.agent_id, self.config.assistant_credential_id])
         pending_path = Path(self.config.credential_dir) / (
             "registered-pending-" + hashlib.sha256(owner.encode()).hexdigest()[:24] + ".json"
         )
-        pending: list[WelinkHistoryMessage] = []
-        if pending_path.is_file():
-            for raw in read_checkpoint(pending_path):
-                raw["media"] = tuple(WelinkMedia(**item) for item in raw.get("media", ()))
-                pending.append(WelinkHistoryMessage(**raw))
+        pending = self._load_pending_checkpoint(pending_path)
         while self._running:
             try:
                 now = time.monotonic()
@@ -161,9 +201,7 @@ class WelinkChannel(BaseChannel):
                 if self._auth_ok_at > 0:
                     if not pending:
                         pending = await asyncio.to_thread(poller.poll)
-                        await asyncio.to_thread(
-                            write_checkpoint, pending_path, [asdict(message) for message in pending]
-                        )
+                        await self._persist_pending_checkpoint(pending_path, pending)
                     while pending:
                         message = pending[0]
                         if not self._running:
@@ -171,16 +209,16 @@ class WelinkChannel(BaseChannel):
                         registered = getattr(poller, "_registered_groups", None)
                         if registered is not None and message.group_id not in registered():
                             pending.pop(0)
-                            await asyncio.to_thread(
-                                write_checkpoint, pending_path, [asdict(message) for message in pending]
+                            await self._persist_pending_checkpoint(
+                                pending_path, pending
                             )
                             continue
                         accepted = await self._deliver(message)
                         if accepted:
                             poller.commit(message.group_id, message.message_id)
                             pending.pop(0)
-                            await asyncio.to_thread(
-                                write_checkpoint, pending_path, [asdict(message) for message in pending]
+                            await self._persist_pending_checkpoint(
+                                pending_path, pending
                             )
                         else:
                             break
@@ -219,7 +257,7 @@ class WelinkChannel(BaseChannel):
             journal = self._delivery_journal()
             if journal.get(idempotency_key) is not None:
                 return await self.reconcile_group_text(chat_id=chat_id, idempotency_key=idempotency_key)
-            if not self.config.assistant_credential_id.strip() or not self.config.assistant_secret.strip():
+            if not self._assistant_credentials_ready():
                 return {"outcome": "failed", "error_code": "WELINK_ASSISTANT_NOT_CONFIGURED"}
             link = self._link
             if link is None:
@@ -249,10 +287,13 @@ class WelinkChannel(BaseChannel):
                     return journal.outcome(idempotency_key)
                 return {"outcome": "pending", "error_code": "WELINK_IDENTICAL_REPLY_UNRESOLVED"}
             try:
-                await asyncio.to_thread(
-                    link.send_text, chat_id, text, source_message_id,
-                    on_prepared=lambda message_id, session_id, trace_id: journal.mark_wire(
-                        idempotency_key, message_id, session_id, trace_id),
+                await self._send_via_link(
+                    link,
+                    journal,
+                    idempotency_key=idempotency_key,
+                    chat_id=chat_id,
+                    text=text,
+                    source_message_id=source_message_id,
                 )
             except Exception:
                 logger.warning("[Welink] send awaiting reconciliation chat_id=%s", chat_id)
@@ -292,17 +333,52 @@ class WelinkChannel(BaseChannel):
             if not prepared:
                 return await self.reconcile_group_text(chat_id=chat_id, idempotency_key=idempotency_key)
             try:
-                await asyncio.to_thread(
-                    link.send_text, chat_id, text, source_message_id, finish_task=not keep_task_open,
-                    on_prepared=lambda message_id, session_id, trace_id: journal.mark_wire(
-                        idempotency_key, message_id, session_id, trace_id),
+                await self._send_via_link(
+                    link,
+                    journal,
+                    idempotency_key=idempotency_key,
+                    chat_id=chat_id,
+                    text=text,
+                    source_message_id=source_message_id,
+                    finish_task=not keep_task_open,
                 )
             except Exception:
                 logger.warning("[Welink] private send awaiting confirmation chat_id=%s", chat_id)
             return await self.reconcile_group_text(chat_id=chat_id, idempotency_key=idempotency_key)
 
+    @staticmethod
+    async def _send_via_link(
+        link: AssistantLink,
+        journal: Any,
+        *,
+        idempotency_key: str,
+        chat_id: str,
+        text: str,
+        source_message_id: str,
+        finish_task: bool | None = None,
+    ) -> None:
+        def _mark_prepared(
+            message_id: str,
+            session_id: str,
+            trace_id: str,
+        ) -> None:
+            journal.mark_wire(idempotency_key, message_id, session_id, trace_id)
+
+        kwargs: dict[str, Any] = {"on_prepared": _mark_prepared}
+        if finish_task is not None:
+            kwargs["finish_task"] = finish_task
+        await asyncio.to_thread(
+            link.send_text,
+            chat_id,
+            text,
+            source_message_id,
+            **kwargs,
+        )
+
     def _delivery_journal(self):
-        from agent_gateway.channel_manager.im_platforms.welink.welink_delivery import DeliveryJournal
+        from agent_gateway.channel_manager.im_platforms.welink.welink_delivery import (
+            DeliveryJournal,
+        )
 
         if self._journal is None:
             # Separate account and credential identities when authorization changes.
@@ -312,21 +388,39 @@ class WelinkChannel(BaseChannel):
             self._journal = DeliveryJournal(Path(self.config.credential_dir) / f"deliveries-{identity}.sqlite3")
         return self._journal
 
+    @staticmethod
+    def _unwrap_cli_payload(
+        result: Any,
+        *,
+        operation: str,
+        resource: str | None = None,
+    ) -> dict[str, Any] | list[Any]:
+        target_resource = resource or operation
+        if not result.ok:
+            raise ValueError(f"{operation} unavailable")
+        payload = parse_cli_json(result.stdout)
+        if not isinstance(payload, (dict, list)):
+            raise ValueError(f"invalid {target_resource} response")
+        if isinstance(payload, dict) and payload.get("resultCode") not in (
+            None,
+            0,
+            "0",
+        ):
+            raise ValueError(f"{operation} rejected")
+        return payload
+
     def _reader_assistants(self, chat_id: str, *, force_refresh: bool = False) -> set[str]:
         """Reader-owned assistant member ids currently in the group. Empty when the group is not shared."""
-        membership = MembershipStore(Path(self.config.reader_credential_dir or self.config.credential_dir) / "membership.json")
+        membership = MembershipStore(self._reader_dir() / "membership.json")
         record = membership.get(chat_id)
         age = time.time() - membership.checked_at(chat_id)
         if not force_refresh and record is not None and 0 <= age < MEMBERSHIP_TTL_SECONDS:
             return set(record[1]) if record[0] else set()
-        result = self._cli.query_group_members(chat_id)
-        if not result.ok:
-            raise ValueError("membership query unavailable")
-        payload = parse_cli_json(result.stdout)
-        if not isinstance(payload, (dict, list)):
-            raise ValueError("invalid membership response")
-        if isinstance(payload, dict) and payload.get("resultCode") not in (None, 0, "0"):
-            raise ValueError("membership query rejected")
+        payload = self._unwrap_cli_payload(
+            self._cli.query_group_members(chat_id),
+            operation="membership query",
+            resource="membership",
+        )
         members = parse_group_members(payload)
         if not any(member.account == self.config.account for member in members):
             return set()
@@ -373,14 +467,10 @@ class WelinkChannel(BaseChannel):
         return set()
 
     def _history(self, chat_id: str) -> list[WelinkHistoryMessage]:
-        result = self._cli.query_history(chat_id, None)
-        if not result.ok:
-            raise ValueError("history unavailable")
-        payload = parse_cli_json(result.stdout)
-        if not isinstance(payload, (dict, list)):
-            raise ValueError("invalid history response")
-        if isinstance(payload, dict) and payload.get("resultCode") not in (None, 0, "0"):
-            raise ValueError("history rejected")
+        payload = self._unwrap_cli_payload(
+            self._cli.query_history(chat_id, None),
+            operation="history",
+        )
         return parse_history_messages(payload, group_id=chat_id)
 
     async def reconcile_group_text(self, *, chat_id: str, idempotency_key: str) -> dict[str, Any]:
@@ -420,10 +510,11 @@ class WelinkChannel(BaseChannel):
 
     async def _on_mention(self, mention: Mention) -> bool:
         if not mention.direct:
-            from .welink_subscriptions import MentionSubscriptions
-            directory = Path(self.config.reader_credential_dir or self.config.credential_dir)
-            subscriptions = MentionSubscriptions(directory / "mention-subscriptions.sqlite3", self.config.account)
-            subscriptions.register(self.config.assistant_credential_id, self.config.agent_id, mention.group_id)
+            self._mention_subscriptions().register(
+                self.config.assistant_credential_id,
+                self.config.agent_id,
+                mention.group_id,
+            )
         message = WelinkHistoryMessage(
             message_id=mention.message_id,
             sender_id=mention.sender_id,
