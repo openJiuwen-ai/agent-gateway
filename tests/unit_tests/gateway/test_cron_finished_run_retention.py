@@ -11,9 +11,11 @@ import pytest
 from agent_gateway.cron.models import CronRunState
 from agent_gateway.cron.scheduler import CronSchedulerService
 from agent_gateway.cron.store import CronJobStore
+from agent_gateway.runtime.cron.models import CRON_MAX_TIMEOUT_SECONDS
 
 BASE = 1_800_000_000.0
 RETENTION = CronSchedulerService._FINISHED_RUN_RETENTION_SECONDS
+AWAITING_RETENTION = CronSchedulerService._AWAITING_APPROVAL_RETENTION_SECONDS
 
 
 def _scheduler(tmp_path, now: list[float]) -> CronSchedulerService:
@@ -25,7 +27,13 @@ def _scheduler(tmp_path, now: list[float]) -> CronSchedulerService:
     )
 
 
-def _run(run_id: str, *, status: str = "succeeded", finished_at: float | None = None) -> CronRunState:
+def _run(
+    run_id: str,
+    *,
+    status: str = "succeeded",
+    finished_at: float | None = None,
+    started_at: float | None = None,
+) -> CronRunState:
     return CronRunState(
         run_id=run_id,
         job_id=run_id.rpartition(":")[0],
@@ -33,6 +41,7 @@ def _run(run_id: str, *, status: str = "succeeded", finished_at: float | None = 
         push_at_iso="",
         status=status,
         result_text="result",
+        started_at=started_at,
         finished_at=finished_at,
     )
 
@@ -105,15 +114,39 @@ def test_run_that_finished_long_before_its_push_time_is_kept(tmp_path) -> None:
     assert scheduler._prune_finished_runs() == 1
 
 
-def test_run_waiting_for_approval_is_kept(tmp_path) -> None:
-    """等人审批的一趟不会因为时间久了被回收：人点完之后还要靠它改成已完成。"""
+def test_run_waiting_for_approval_outlives_the_finished_retention(tmp_path) -> None:
+    """等人审批的记录不按已结束的保留期回收：开跑两天后仍然留着。
+
+    审批暂停时这一轮还没有结束，纸条和去重都靠这条记录。
+    """
+    started_at = BASE - 2 * 24 * 3600
     now = [BASE]
     scheduler = _scheduler(tmp_path, now)
-    run_id = _run_id(BASE - 10 * RETENTION)
-    scheduler._runs[run_id] = _run(run_id, status="awaiting_approval", finished_at=BASE - 9 * RETENTION)
+    run_id = _run_id(started_at)
+    scheduler._runs[run_id] = _run(run_id, status="awaiting_approval", started_at=started_at)
 
     assert scheduler._prune_finished_runs() == 0
     assert run_id in scheduler._runs
+
+
+def test_run_waiting_for_approval_is_reclaimed_once_no_approval_can_be_pending(tmp_path) -> None:
+    """从开跑起过了「两个任务超时上界 + 保留期」，审批等待必然已经结束，记录回收。"""
+    started_at = BASE - AWAITING_RETENTION + 1
+    now = [BASE]
+    scheduler = _scheduler(tmp_path, now)
+    run_id = _run_id(started_at)
+    scheduler._runs[run_id] = _run(run_id, status="awaiting_approval", started_at=started_at)
+
+    assert scheduler._prune_finished_runs() == 0
+
+    now[0] = started_at + AWAITING_RETENTION + 1
+    assert scheduler._prune_finished_runs() == 1
+    assert run_id not in scheduler._runs
+
+
+def test_awaiting_retention_covers_a_question_asked_at_the_last_moment(tmp_path) -> None:
+    """提问最晚出现在开跑后一个超时上界，纸条再留一个超时上界：保留期必须盖过这两段。"""
+    assert AWAITING_RETENTION > 2 * CRON_MAX_TIMEOUT_SECONDS
 
 
 def test_running_run_is_kept(tmp_path) -> None:
