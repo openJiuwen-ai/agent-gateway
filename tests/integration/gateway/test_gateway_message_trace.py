@@ -22,6 +22,7 @@ from e2a.wire_codec import encode_agent_response_for_wire, encode_agent_chunk_fo
 from e2a.message import ReqMethod
 
 from agent_gateway import app_gateway, telemetry
+from agent_gateway.application import inbound
 from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.channel_manager import ChannelManager
@@ -51,11 +52,7 @@ async def wait_for(predicate):
 
 
 def _build_test_preprocessor():
-    return MessagePreprocessor(
-        app_gateway._refresh_expired_login_credential,
-        app_gateway._normalize_gateway_message,
-        app_gateway._inject_session_work_mode,
-    )
+    return MessagePreprocessor()
 
 
 @pytest.fixture
@@ -311,7 +308,7 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
     async def no_refresh(_msg):
         pass
 
-    monkeypatch.setattr(app_gateway, '_refresh_expired_login_credential', no_refresh)
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', no_refresh)
 
     async def no_hook(_self, _msg):
         pass
@@ -436,7 +433,7 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, monke
     async def no_refresh(_msg):
         pass
 
-    monkeypatch.setattr(app_gateway, '_refresh_expired_login_credential', no_refresh)
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', no_refresh)
 
     async def no_hook(_self, _msg):
         pass
@@ -545,7 +542,7 @@ async def test_stream_business_delivery_without_tracing(collector, monkeypatch, 
     async def no_refresh(_msg):
         pass
 
-    monkeypatch.setattr(app_gateway, '_refresh_expired_login_credential', no_refresh)
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', no_refresh)
 
     async def no_hook(_self, _msg):
         pass

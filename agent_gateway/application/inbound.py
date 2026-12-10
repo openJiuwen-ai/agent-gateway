@@ -241,31 +241,23 @@ class InboundQueue:
 class MessagePreprocessor:
     """Inbound preprocessing shared by Web, TUI and ACP channels.
 
-    Production assembly binds ``credential_access`` (explicit port mode) and uses pure
-    message normalization plus ``inject_work_mode``. ``refresh_credentials`` and
-    ``normalize`` remain optional fallback hooks when ``credential_access`` is ``None``.
+    When ``credential_access`` is bound (production mode), ``_prepare`` runs pure
+    message normalization and resolves model login credentials through ``credential_access``.
+    When ``credential_access`` is ``None``, it falls back to ``_refresh_expired_login_credential``
+    followed by ``_normalize_gateway_message``.
     """
 
-    refresh_credentials: Callable[[Any], Awaitable[None]] = _refresh_expired_login_credential
-    normalize: Callable[[Any], Any] = _normalize_gateway_message
-    inject_work_mode: Callable[[Any], None] = _inject_session_work_mode
     credential_access: CredentialAccess | None = None
 
     def with_credential_access(self, access: CredentialAccess | None) -> MessagePreprocessor:
-        """Return a preprocessor bound to explicit credential access.
-
-        When ``access`` is non-None, ``_prepare`` uses shared pure normalization
-        (``_normalize_gateway_message(..., apply_model_auth=False)``) and resolves
-        credentials strictly through ``access``, ignoring the legacy
-        ``refresh_credentials`` and ``normalize`` callbacks.
-        """
-        return MessagePreprocessor(self.refresh_credentials, self.normalize, self.inject_work_mode, access)
+        """Return a preprocessor bound to explicit credential access."""
+        return MessagePreprocessor(credential_access=access)
 
     async def _prepare(self, msg: Any) -> Any:
         if self.credential_access is None:
             with trace_stage("preprocess.credentials"):
-                await self.refresh_credentials(msg)
-            return self.normalize(msg)
+                await _refresh_expired_login_credential(msg)
+            return _normalize_gateway_message(msg)
 
         normalized = _normalize_gateway_message(msg, apply_model_auth=False)
         params = getattr(normalized, "params", None)
@@ -285,7 +277,7 @@ class MessagePreprocessor:
         normalized = await self._prepare(msg)
         method = request_method_name(getattr(msg, "req_method", None))
         if method == "session.create":
-            self.inject_work_mode(normalized)
+            _inject_session_work_mode(normalized)
         await channel_manager.deliver_to_message_handler(normalized)
 
     async def forward(self, msg: Any, channel_manager: Any) -> None:
