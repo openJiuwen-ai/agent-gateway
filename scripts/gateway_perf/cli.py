@@ -23,9 +23,15 @@ from .wire import Clients, Lane
 
 def fixture_digest():
     digest = sha256()
-    for name in ("cli.py", "local.py", "measure.py", "mock.py", "runner.py", "wire.py"):
-        digest.update(Path(__file__).with_name(name).read_bytes())
+    package = Path(__file__).resolve().parent
+    modules = [package / name for name in ("cli.py", "local.py", "measure.py", "mock.py", "runner.py", "wire.py")]
+    for path in (*modules, package.parent / "perf.py"):
+        digest.update(path.read_bytes())
     return digest.hexdigest()
+
+
+def worktree_dirty(status: str) -> bool:
+    return any(not line.startswith("?? ") or line.endswith(".py") for line in status.splitlines())
 
 
 def parser():
@@ -228,7 +234,9 @@ async def stage(args, rate):
     host = {"system": platform.platform(), "arch": platform.machine(), "cpu": platform.processor(),
             "logical_cpus": psutil.cpu_count(), "memory_bytes": psutil.virtual_memory().total}
     revision = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True, check=False)
-    status = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT, capture_output=True, text=True, check=False)
+    status = subprocess.run(["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT,
+                            capture_output=True, text=True, check=False)
+    dirty = worktree_dirty(status.stdout) if status.returncode == 0 else None
     config = {name: getattr(args, name) for name in ("scenario", "profile", "load_model", "lanes", "users", "limit",
               "http_max_connections", "timeout", "request_size", "chunks", "chunk_size", "interval_ms",
               "first_delay_ms", "seconds", "warmup")}
@@ -240,7 +248,7 @@ async def stage(args, rate):
                   targets=args.users if args.scenario == "agentos" else 1,
                   auth={"personal": "local", "enterprise": "platform-session+instance+agent", "agentos": "local"}[args.scenario])
     return {"schema_version": 1, "revision": revision.stdout.strip() or None,
-            "dirty_worktree": bool(status.stdout) if status.returncode == 0 else None,
+            "dirty_worktree": dirty,
             "config": config, "metrics": metrics, "load": load, "resources": resources,
             "valid": not invalid, "invalid_reasons": invalid, "failed_gates": failures,
             "gates": {"max_p95_ms": args.max_p95_ms, "max_failure_ratio": args.max_failure_ratio,

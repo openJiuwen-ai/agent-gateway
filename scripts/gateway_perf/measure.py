@@ -82,7 +82,7 @@ def collect(samples: list[Sample], downstream: list[dict], start: int, end: int,
     successes = completed = drained = window_segments = 0
     cohort = received_window = in_flight_start = in_flight_end = 0
     hard_errors = {"invalid_content", "wrong_session", "wrong_request", "wrong_target", "wrong_user",
-                   "duplicate_downstream"}
+                   "duplicate_downstream", "missing_downstream", "incomplete_downstream"}
     for records in by_tag.values():
         received_window += sum(start <= row.get("received_ns", 0) < end for row in records)
     for sample in samples:
@@ -144,7 +144,7 @@ def collect(samples: list[Sample], downstream: list[dict], start: int, end: int,
         "errors": dict(errors), "error_codes": dict(error_codes), "integrity_errors": dict(integrity),
         "failure_ratio": (cohort - successes) / cohort if cohort else 1.0,
         "in_flight_at_start": in_flight_start, "in_flight_at_end": in_flight_end,
-        "offered_req_s": cohort / seconds,
+        "injected_req_s": cohort / seconds,
         "completed_req_s": completed / seconds, "completed_in_window": completed,
         "downstream_req_s": received_window / seconds,
         "delivered_segments_s": window_segments / seconds,
@@ -158,19 +158,28 @@ def compare(baseline: dict, candidate: dict, *, throughput_drop_pct: float | Non
             max_failure_ratio: float | None = None) -> dict:
     if (not isinstance(baseline, dict) or not isinstance(candidate, dict) or
             not baseline.get("valid") or not candidate.get("valid") or
-            baseline.get("schema_version") != 1 or candidate.get("schema_version") != 1):
+            baseline.get("schema_version") != 1 or candidate.get("schema_version") != 1 or
+            not isinstance(baseline.get("config"), dict) or not isinstance(candidate.get("config"), dict)):
         raise ValueError("invalid or incompatible report")
+    if baseline.get("dirty_worktree") is not False or candidate.get("dirty_worktree") is not False:
+        raise ValueError("compare requires a clean worktree on both sides")
     if baseline["config"] != candidate["config"]:
-        raise ValueError("incompatible configuration")
+        changed = sorted(key for key in baseline["config"].keys() | candidate["config"].keys()
+                         if key not in baseline["config"] or key not in candidate["config"] or
+                         baseline["config"][key] != candidate["config"][key])
+        raise ValueError(f"incompatible configuration: {', '.join(changed)}")
     if baseline["config"].get("profile") in ("quick", "capacity"):
         raise ValueError("compare requires two baseline runs")
     before, after = baseline["metrics"], candidate["metrics"]
     old, new = before["completed_req_s"], after["completed_req_s"]
-    throughput = (new - old) / old * 100 if old else None
-    result = {"throughput_change_pct": throughput,
+    if isinstance(old, bool) or not isinstance(old, (int, float)) or not 0 < old < float("inf"):
+        raise ValueError("baseline completed_req_s must be a positive finite number; not comparable")
+    throughput = (new - old) / old * 100
+    result = {"baseline_revision": baseline.get("revision"), "candidate_revision": candidate.get("revision"),
+              "throughput_change_pct": throughput,
               "failure_change_pp": (after["failure_ratio"] - before["failure_ratio"]) * 100,
               "latency_changes": {}, "regressions": []}
-    if throughput_drop_pct is not None and throughput is not None and throughput < -throughput_drop_pct:
+    if throughput_drop_pct is not None and throughput < -throughput_drop_pct:
         result["regressions"].append("throughput")
     if max_failure_ratio is not None and after["failure_ratio"] > max_failure_ratio:
         result["regressions"].append("failure_ratio")

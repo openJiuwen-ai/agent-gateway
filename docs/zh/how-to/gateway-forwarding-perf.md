@@ -36,5 +36,5 @@ uv run --locked python scripts/perf.py compare baseline.json candidate.json
 
 - `completed_req_s` 是在测量窗口发出且完成真实终态的成功请求速率，不包含预热与收尾。`drained` 是测量窗口发出、收尾才完成的成功请求。有效文本带宽按应用字节数，不是网卡字节数。
 - `latency_ms` 分别报告入站请求转发 `forward`、首段回转 `first_return`、首段文本 `first_text`、扣除 Mock 首段等待 `first_text_net` 和流式完成 `completion` 的 P50/P95/P99。这些时延包含本机邻接传输开销，不等同于 Gateway 函数耗时。
-- `resources` 给出测量窗口内的 CPU 秒数和窗口末尾 RSS。比较只接受有效且配置一致的 `baseline` 报告，分位门槛至少需要双方各有 1,000 个成功样本。无门槛时只列变化；可选 `--throughput-drop-pct`、`--latency-growth-pct`、`--latency-growth-ms` 和 `--max-failure-ratio` 启用判定。
+- `resources` 给出测量窗口内的 CPU 秒数和窗口末尾 RSS。比较只接受有效、配置一致且两侧工作区都干净的 `baseline` 报告，配置不一致时列出差异键，基线吞吐不是正有限数判为不可比；`dirty_worktree` 统计已跟踪文件的改动和未跟踪的 `.py` 文件，报告等未跟踪产物不算。分位门槛至少需要双方各有 1,000 个成功样本。无门槛时只列变化；可选 `--throughput-drop-pct`、`--latency-growth-pct`、`--latency-growth-ms` 和 `--max-failure-ratio` 启用判定。
 - 退出码：`0` 通过，`1` 有效运行未达到门槛，`2` 无效或不可比。正式看护应在固定、独占 runner 上先校验施压器和 Mock 的余量，再逐场景重复多轮；本机短跑不是容量承诺。

@@ -5,7 +5,7 @@
 import argparse
 import asyncio
 import json
-import sys
+from pathlib import Path
 from time import monotonic_ns
 
 import uvicorn
@@ -19,8 +19,8 @@ from e2a.wire_codec import encode_agent_chunk_for_wire, encode_agent_response_fo
 from .measure import segment
 
 
-def write_record(record: dict) -> None:
-    sys.stdout.write(json.dumps(record, separators=(",", ":")) + "\n")
+def write_record(records, record: dict) -> None:
+    records.write(json.dumps(record, separators=(",", ":")) + "\n")
 
 
 def bench_tag(params: dict) -> str:
@@ -30,7 +30,8 @@ def bench_tag(params: dict) -> str:
     return ""
 
 
-def build_mock(chunks: int, size: int, interval: float, first_delay: float, origin: str, adx_users: int) -> FastAPI:
+def build_mock(chunks: int, size: int, interval: float, first_delay: float, origin: str, adx_users: int,
+               records) -> FastAPI:
     app = FastAPI()
     targets = {f"default-perf-user-{index}+jiuwenswarm": index for index in range(adx_users)}
 
@@ -68,9 +69,9 @@ def build_mock(chunks: int, size: int, interval: float, first_delay: float, orig
             yield terminal
             complete = True
         finally:
-            write_record({"tag": tag, "session": session, "target": target, "received_ns": received, "user": user,
-                          "events": events, "transport": transport, "complete": complete,
-                          "terminal_ns": terminal_ns if complete else None})
+            write_record(records, {"tag": tag, "session": session, "target": target, "received_ns": received,
+                                   "user": user, "events": events, "transport": transport, "complete": complete,
+                                   "terminal_ns": terminal_ns if complete else None})
 
     @app.get("/ready")
     async def ready():
@@ -98,14 +99,14 @@ def build_mock(chunks: int, size: int, interval: float, first_delay: float, orig
         def completed(task):
             tasks.discard(task)
             if not task.cancelled() and task.exception() is not None:
-                write_record({"mock_error": type(task.exception()).__name__})
+                write_record(records, {"mock_error": type(task.exception()).__name__})
 
         try:
             while True:
                 raw = await socket.receive_text()
                 received = monotonic_ns()
                 if len(tasks) >= 2048:
-                    write_record({"mock_error": "too_many_tasks"})
+                    write_record(records, {"mock_error": "too_many_tasks"})
                     return
                 task = asyncio.create_task(reply(json.loads(raw), received))
                 tasks.add(task)
@@ -126,7 +127,7 @@ def build_mock(chunks: int, size: int, interval: float, first_delay: float, orig
         if instance_id not in targets or port != 18092:
             await socket.close()
             return
-        write_record({"adx_connection_ns": monotonic_ns(), "target": targets[instance_id]})
+        write_record(records, {"adx_connection_ns": monotonic_ns(), "target": targets[instance_id]})
         await accept_ws(socket, targets[instance_id])
 
     @app.get("/api/instances")
@@ -138,7 +139,7 @@ def build_mock(chunks: int, size: int, interval: float, first_delay: float, orig
 
     @app.post("/api/environment/v1/environments")
     async def adx_create():
-        write_record({"mock_error": "unexpected_adx_create"})
+        write_record(records, {"mock_error": "unexpected_adx_create"})
         return JSONResponse({"message": "only pre-existing ADX targets are allowed"}, status_code=409)
 
     @app.put("/api/environment/v1/environments/{instance_id}/network")
@@ -204,16 +205,14 @@ def main():
     parser.add_argument("--interval-ms", type=float, required=True)
     parser.add_argument("--first-delay-ms", type=float, required=True)
     parser.add_argument("--adx-users", type=int, default=0)
+    parser.add_argument("--records", type=Path, required=True)
     args = parser.parse_args()
-    sys.stdout.reconfigure(line_buffering=True)
     origin = f"http://127.0.0.1:{args.port}"
-    try:
-        uvicorn.run(build_mock(args.chunks, args.chunk_size, args.interval_ms / 1000,
-                               args.first_delay_ms / 1000, origin, args.adx_users), host="127.0.0.1", port=args.port,
+    with args.records.open("a", encoding="utf-8", buffering=1) as records:
+        uvicorn.run(build_mock(args.chunks, args.chunk_size, args.interval_ms / 1000, args.first_delay_ms / 1000,
+                               origin, args.adx_users, records), host="127.0.0.1", port=args.port,
                     access_log=False, log_level="warning", ws_per_message_deflate=False,
                     timeout_graceful_shutdown=2)
-    finally:
-        sys.stdout.flush()
 
 
 if __name__ == "__main__":

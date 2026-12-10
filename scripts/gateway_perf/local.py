@@ -5,6 +5,7 @@
 import asyncio
 import json
 import os
+import signal
 import socket
 import sqlite3
 import subprocess
@@ -26,21 +27,40 @@ def ports():
         return tuple(listener.getsockname()[1] for listener in (gateway, mock, internal))
 
 
+def signal_group(process, number):
+    try:
+        os.killpg(process.pid, number)
+    except ProcessLookupError:
+        pass
+
+
+def stop(process):
+    if os.name != "posix":
+        process.terminate()
+        try:
+            process.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        return
+    signal_group(process, signal.SIGTERM)
+    try:
+        process.wait(timeout=8)
+    except subprocess.TimeoutExpired:
+        signal_group(process, signal.SIGKILL)
+        process.wait()
+    signal_group(process, signal.SIGKILL)
+
+
 @contextmanager
 def child(command, root, env, name):
     with (root / f"{name}.out").open("w") as output, (root / f"{name}.err").open("w") as errors:
         process = subprocess.Popen([sys.executable, "-m", *command], cwd=root, env=env,
-                                   stdout=output, stderr=errors)
+                                   stdout=output, stderr=errors, start_new_session=True)
         try:
             yield process
         finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=8)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            stop(process)
 
 
 async def wait_ready(url, process, status=200):
@@ -126,6 +146,15 @@ def agentos_environment(root, origin, users):
 
 
 async def local_run(args, exercise):
+    for attempt in range(3):
+        try:
+            return await local_run_once(args, exercise)
+        except RuntimeError as error:
+            if attempt == 2 or "address already in use" not in str(error).lower():
+                raise
+
+
+async def local_run_once(args, exercise):
     gateway_port, mock_port, internal_port = ports()
     origin = f"http://127.0.0.1:{mock_port}"
     gateway = f"http://127.0.0.1:{gateway_port}"
@@ -140,7 +169,8 @@ async def local_run(args, exercise):
         mock_args = ["scripts.gateway_perf.mock", "--port", str(mock_port), "--chunks", str(args.chunks),
                      "--chunk-size", str(args.chunk_size), "--interval-ms", str(args.interval_ms),
                      "--first-delay-ms", str(args.first_delay_ms),
-                     "--adx-users", str(args.users if args.scenario == "agentos" else 0)]
+                     "--adx-users", str(args.users if args.scenario == "agentos" else 0),
+                     "--records", str(root / "records.jsonl")]
         gateway_args = ["agent_gateway.app_gateway"]
         if args.scenario == "enterprise":
             env.update(enterprise_environment(root, origin))
@@ -162,7 +192,7 @@ async def local_run(args, exercise):
                     result = await exercise(gateway, gateway_process.pid, mock_process.pid)
                     if gateway_process.poll() is not None or mock_process.poll() is not None:
                         raise RuntimeError("benchmark subprocess exited before completion")
-            with (root / "mock.out").open() as stream:
+            with (root / "records.jsonl").open() as stream:
                 rows = [json.loads(line) for line in stream if line.strip()]
             return result, rows
         except Exception as error:

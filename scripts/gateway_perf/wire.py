@@ -10,6 +10,7 @@ from time import monotonic_ns
 
 import httpx
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from .measure import Delivery, Sample
 
@@ -73,9 +74,9 @@ class Clients:
                     outcome = await self._ws_send(lane, tag, params, delivery)
         except TimeoutError:
             outcome = "timeout"
-        except (websockets.exceptions.ConnectionClosed, httpx.TransportError):
+        except (ConnectionClosed, httpx.TransportError):
             outcome = "disconnect"
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError, httpx.DecodingError):
             outcome = "protocol_error"
         return Sample(tag, lane.session, lane.target, started, monotonic_ns(), outcome, delivery.received_ns,
                       delivery.error_code, delivery.terminal_ns, lane.user)
@@ -86,7 +87,9 @@ class Clients:
         async for raw in socket:
             now = monotonic_ns()
             frame = json.loads(raw)
-            payload = frame.get("payload") or {}
+            if not isinstance(frame, dict):
+                return "protocol_error"
+            payload = frame.get("payload", {})
             if frame.get("type") == "res" and frame.get("id") == tag and not frame.get("ok"):
                 return "busy" if str(frame.get("code", "")).upper() == "BUSY" else "rejected"
             if frame.get("type") != "event":
@@ -94,6 +97,8 @@ class Clients:
             name = frame.get("event", "")
             if name not in {"chat.delta", "chat.final", "chat.processing_status", "chat.error"}:
                 continue
+            if not isinstance(payload, dict):
+                return "protocol_error"
             request_id = payload.get("request_id")
             if request_id and request_id != tag:
                 return "wrong_request"
@@ -110,8 +115,13 @@ class Clients:
         async with self.http.stream("POST", self.url, json=params, headers=headers) as response:
             if response.status_code != 200:
                 await response.aread()
+                if response.status_code == 429:
+                    return "busy"
                 body = response.json()
-                if response.status_code == 429 or (body.get("error") or {}).get("code") == "BUSY":
+                error = body.get("error", {}) if isinstance(body, dict) else None
+                if not isinstance(error, dict):
+                    return "protocol_error"
+                if error.get("code") == "BUSY":
                     return "busy"
                 return f"http_{response.status_code}"
             if not response.headers.get("content-type", "").startswith("text/event-stream"):
@@ -124,6 +134,8 @@ class Clients:
                     now = monotonic_ns()
                     if data:
                         payload = json.loads("\n".join(data))
+                        if not isinstance(payload, dict):
+                            return "protocol_error"
                         if event_id not in ("", tag) or payload.get("request_id") not in (None, "", tag):
                             return "wrong_request"
                         if result is not None and name in ("chat.delta", "chat.error", "chat.processing_status"):

@@ -13,7 +13,7 @@ files:
   - scripts/gateway_perf/mock.py
   - scripts/gateway_perf/runner.py
   - scripts/gateway_perf/wire.py
-  - tests/unit_tests/tooling/test_gateway_perf.py
+  - tests/unit_tests/gateway_perf/test_gateway_perf.py
   - tests/integration/gateway/test_gateway_perf.py
 designs: [D-20261210-0927-gateway-forwarding-perf]
 ---
@@ -62,3 +62,18 @@ designs: [D-20261210-0927-gateway-forwarding-perf]
 ## 遗留与边界
 
 未在独占 runner 重复运行，也未单独直压 Mock 来确定最大处理余量。高档若施压器迟到超过计划量的 1%，结果明确无效；低于该阈值不证明 Mock 尚未饱和。正式看护前先做余量校准和重复采样，独立定三场景的日常率和告警门槛。未执行全量集成测试、生产依赖集成或冷路径容量测试。
+
+## 检视后修订（2026-12-10）
+
+rebase 到 `origin/develop` `61b756017` 后按检视意见修订。索引冲突不手工合并，重跑 `sync_documents.py` 重新生成。
+
+- 畸形响应只记一条失败样本，不再中断整轮：非 200 错误体、SSE `data` 载荷、WS 帧或事件载荷不是对象时归类 `protocol_error`；429 直接判 `busy`，不再解析错误体。事件载荷为 `[]`、`""`、`0`、`false`、`null`，响应无法按 `Content-Encoding` 解码，或 JSON 嵌套过深时同样归类 `protocol_error`。
+- `compare` 要求两侧 `dirty_worktree` 为 `false`，输出并列两侧 `revision`；配置不一致时列出差异键，含只有一侧声明的键；基线 `completed_req_s` 不是正有限数判不可比。`dirty_worktree` 统计已跟踪文件的改动和未跟踪的 `.py` 文件，写在仓库内的报告文件不算。
+- `missing_downstream` 与 `incomplete_downstream` 计入 `integrity_errors`，触发 `stream_integrity` 门。
+- 夹具子进程放进独立进程组，收尾对整个进程组发 SIGTERM，直接子进程退出后仍对残留成员补 SIGKILL；非 POSIX 平台回退到 terminate/kill。集成用例超时先杀整棵进程树再失败。perf.py 自身被 SIGKILL 时仍会留下临时目录。
+- 端口在探测与绑定之间被抢占时重试，最多 3 次。Mock 和 Gateway 的监听套接字已带 `SO_REUSEADDR`，在探测套接字上设置它不起作用。
+- Mock 记录改写独立 `records.jsonl`，stdout 只留日志。
+- `fixture_sha256` 覆盖入口 `scripts/perf.py`；`offered_req_s` 更名 `injected_req_s`。
+- 单测迁到 `tests/unit_tests/gateway_perf/`，并补 `wire`、完整性、比较与端口重试用例。
+
+本机复验（worktree `.venv`，Python 3.12.14，macOS arm64）：新工具 UT 51 项、三场景真实进程冒烟 3 项通过；`git merge-tree origin/develop HEAD` 无冲突。
