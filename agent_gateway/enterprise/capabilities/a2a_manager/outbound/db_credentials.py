@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import json
+import logging
+
+from cryptography.exceptions import InvalidTag
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -17,6 +20,8 @@ from agent_gateway.common.secrets.providers import Aes256GcmAlgorithm
 
 from .credentials import A2AOutboundCredentialStore
 from .errors import A2AOutboundError, A2AOutboundErrorCode
+
+logger = logging.getLogger(__name__)
 
 TABLE_NAME = "a2a_outbound_credential"
 
@@ -79,14 +84,19 @@ class DbOutboundCredentials:
                     value = source.get(ref)
                     if not value:
                         raise ValueError("Missing source credential")
-                    row = (await conn.execute(
-                        select(self._table.c.envelope).where(*self._match(ref)).with_for_update()
-                    )).scalar_one_or_none()
-                    if row is not None:
-                        counts["unchanged" if self._decode(ref, row) == value else "conflict"] += 1
-                        continue
-                except Exception:
+                except (ValueError, OSError, RuntimeError):
                     counts["unavailable"] += 1
+                    continue
+                row = (await conn.execute(
+                    select(self._table.c.envelope).where(*self._match(ref)).with_for_update()
+                )).scalar_one_or_none()
+                if row is not None:
+                    try:
+                        existing = self._decode(ref, row)
+                    except (ValueError, TypeError, InvalidTag):
+                        counts["unavailable"] += 1
+                        continue
+                    counts["unchanged" if existing == value else "conflict"] += 1
                     continue
                 if not apply:
                     counts["ready"] += 1
@@ -214,7 +224,8 @@ async def configure_db_credentials() -> None:
         )
         backend = DbOutboundCredentials(handler, scope, cipher)
         await backend.check_ready()
-    except Exception:
+    except Exception as exc:
+        logger.error("A2A DB credential initialization failed (%s)", type(exc).__name__)
         raise RuntimeError("A2A DB credential storage initialization failed") from None
     _backend = backend
 

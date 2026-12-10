@@ -152,13 +152,10 @@ class A2AOutboundTemplateService:
         tid = _template_id(template_id)
         if not isinstance(updates, dict) or not updates:
             raise ValueError("a2a_outbound_templates.update requires non-empty updates")
-        if self._db_credentials() is not None:
-            await self._upsert({**updates, "template_id": tid}, full=False)
-            return
-        repo = require_enterprise_repository(_TABLE)
-        existing = await repo.get(template_id=tid)
-        if existing is None:
-            raise ValueError(f"a2a outbound template template_id={tid!r} not found")
+        if self._db_credentials() is None:
+            repo = require_enterprise_repository(_TABLE)
+            if await repo.get(template_id=tid) is None:
+                raise ValueError(f"a2a outbound template template_id={tid!r} not found")
         await self._upsert({**updates, "template_id": tid}, full=False)
         logger.info(
             "[ManagerConfigReceiver] a2a_outbound_templates update template_id=%s",
@@ -170,6 +167,7 @@ class A2AOutboundTemplateService:
         db = self._db_credentials()
         if db is not None:
             await db.delete_template(tid)
+            logger.info("[ManagerConfigReceiver] a2a_outbound_templates delete template_id=%s", tid)
             return
         repo = require_enterprise_repository(_TABLE)
         user_states = require_enterprise_repository(_USER_STATE_TABLE)
