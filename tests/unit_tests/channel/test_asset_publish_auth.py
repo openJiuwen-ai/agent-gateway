@@ -290,13 +290,19 @@ async def test_publish_commit_with_verified_portal_session(portal, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_gitcode_publish_preserves_oauth_credentials(monkeypatch):
+@pytest.mark.parametrize("oauth_provider", ["gitcode", "github"])
+async def test_gitcode_publish_preserves_oauth_credentials(monkeypatch, oauth_provider):
     from unittest.mock import AsyncMock
 
+    from e2a.models import E2AEnvelope
+
+    from agent_gateway.southbound.data.rest_map import assemble_rest_request
+
     monkeypatch.setenv("TEAM_SKILLS_HUB_AUTH_MODE", "gitcode")
+    monkeypatch.setenv("JIUWENSWARM_GATEWAY_INTERNAL_TOKEN", "synthetic-internal-token")
     handoff = AsyncMock()
     monkeypatch.setattr(asset_publish_auth, "_check_handoff", handoff)
-    auth = {"oauth_provider": "github", "access_token": "existing-publish-token"}
+    auth = {"oauth_provider": oauth_provider, "access_token": "existing-publish-token"}
     params = await asset_publish_auth.authorize_publish(
         method="assets.publish.commit",
         params={"auth": auth, "_auth_mode": "keycloak", "_publish_owner": {}},
@@ -304,6 +310,15 @@ async def test_gitcode_publish_preserves_oauth_credentials(monkeypatch):
     )
     assert params == {"auth": auth}
     handoff.assert_not_awaited()
+
+    envelope = E2AEnvelope(
+        request_id="oauth-publish", channel="web", method="assets.publish.commit",
+        user_id="test-user", params=params, channel_context={"transport": "web-http"},
+    )
+    request = assemble_rest_request(envelope, base_url="http://agentserver.test")
+    assert request.headers["X-Jiuwen-Gateway-Internal"] == "synthetic-internal-token"
+    assert not any(name.lower() == "authorization" for name in request.headers)
+    assert request.json_body == {"auth": auth}
 
 
 @pytest.mark.asyncio

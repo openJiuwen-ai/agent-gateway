@@ -641,7 +641,6 @@ def assemble_rest_request(envelope: E2AEnvelope, *, base_url: str) -> AssembledR
     if (
         method in ASSET_PUBLISH_PATHS
         and (envelope.channel_context or {}).get("transport") == "web-http"
-        and values.get("_auth_mode") == "keycloak"
     ):
         from agent_gateway.telemetry import inject_request_headers
 
