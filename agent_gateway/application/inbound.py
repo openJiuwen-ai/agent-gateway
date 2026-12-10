@@ -87,9 +87,15 @@ async def _refresh_expired_login_credential(msg) -> None:
 def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
 
     req_method = getattr(msg, "req_method", None) or ReqMethod.CHAT_SEND
-    params = msg.params
+    is_resume = req_method == ReqMethod.CHAT_RESUME
+    if is_resume:
+        req_method = ReqMethod.CHAT_CANCEL
+
+    # 上游方法可能是枚举，也可能是 ACP 透传的未知方法字符串。
     method_val = request_method_name(req_method)
     is_publish = method_val in SKILL_HUB_PUBLISH_METHODS
+
+    params = msg.params
     if is_publish:
         from agent_gateway.auth.passthrough import normalize_model_auth
 
@@ -102,10 +108,8 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
             params.pop(key, None)
     if "query" not in params and "content" in params:
         params["query"] = params["content"]
-    if req_method == ReqMethod.CHAT_RESUME:
-        req_method = ReqMethod.CHAT_CANCEL
+    if is_resume:
         params.setdefault("intent", "resume")
-        method_val = ReqMethod.CHAT_CANCEL.value
     is_stream = bool(
         msg.is_stream
         or method_val in (ReqMethod.CHAT_SEND.value, ReqMethod.HISTORY_GET.value)
