@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -93,6 +94,53 @@ def build_group_frames(
     return message_id, frames
 
 
+def send_assistant_frame(socket: Any, frame: dict[str, Any]) -> None:
+    socket.send(json.dumps(frame, ensure_ascii=False, separators=(",", ":")))
+
+
+def close_assistant_socket(socket: Any) -> None:
+    if socket is None:
+        return
+    close = getattr(socket, "close", None)
+    if callable(close):
+        with contextlib.suppress(Exception):
+            close()
+
+
+def recv_assistant_frame(socket: Any, timeout: float) -> dict[str, Any] | None:
+    """Receive one JSON dict frame.
+
+    Returns ``None`` on timeout and an empty dict for an empty, unparseable or non-dict frame.
+    """
+    settimeout = getattr(socket, "settimeout", None)
+    if callable(settimeout):
+        settimeout(timeout)
+    try:
+        raw = socket.recv()
+    except Exception as exc:
+        if exc.__class__.__name__ in {"WebSocketTimeoutException", "TimeoutError"} or isinstance(exc, TimeoutError):
+            return None
+        raise
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def register_assistant_socket(socket: Any, timeout: float) -> None:
+    send_assistant_frame(socket, build_register_frame())
+    registered = _read_control(socket, timeout, accept={"register_ok"}, reject={"register_rejected"})
+    if registered is None:
+        raise AssistantSendError("register_timeout")
+    if registered.get("type") == "register_rejected":
+        raise AssistantSendError(str(registered.get("reason") or "register_rejected"))
+
+
 def push_group_text(
     credential_id: str,
     secret: str,
@@ -116,16 +164,11 @@ def push_group_text(
     except Exception as exc:
         raise AssistantSendError(type(exc).__name__) from None
     try:
-        socket.send(json.dumps(build_register_frame(), separators=(",", ":")))
-        registered = _read_control(socket, timeout, accept={"register_ok"}, reject={"register_rejected"})
-        if registered is None:
-            raise AssistantSendError("register_timeout")
-        if registered.get("type") == "register_rejected":
-            raise AssistantSendError(str(registered.get("reason") or "register_rejected"))
+        register_assistant_socket(socket, timeout)
         suffix = uuid.uuid4().hex[:12]
         message_id, frames = build_group_frames(group_id, text, suffix=suffix, trace_id=uuid.uuid4().hex)
         for frame in frames:
-            socket.send(json.dumps(frame, ensure_ascii=False, separators=(",", ":")))
+            send_assistant_frame(socket, frame)
         finished = _read_control(socket, 2, accept={"tool_done"}, reject={"tool_error", "register_rejected"})
         if finished is not None and finished.get("type") in {"tool_error", "register_rejected"}:
             raise AssistantSendError(str(finished.get("type")))
@@ -135,12 +178,7 @@ def push_group_text(
     except Exception as exc:
         raise AssistantSendError(type(exc).__name__) from None
     finally:
-        close = getattr(socket, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        close_assistant_socket(socket)
 
 
 def _open_socket(url: str, *, subprotocols: list[str], timeout: float) -> Any:
@@ -153,22 +191,10 @@ def _read_control(socket: Any, timeout: float, *, accept: set[str], reject: set[
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         remaining = max(deadline - time.monotonic(), 0.1)
-        settimeout = getattr(socket, "settimeout", None)
-        if callable(settimeout):
-            settimeout(remaining)
-        try:
-            raw = socket.recv()
-        except Exception as exc:
-            if exc.__class__.__name__ in {"WebSocketTimeoutException", "TimeoutError"} or isinstance(exc, TimeoutError):
-                return None
-            raise
-        if not isinstance(raw, str) or not raw:
-            continue
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict):
+        payload = recv_assistant_frame(socket, remaining)
+        if payload is None:
+            return None
+        if not payload:
             continue
         kind = str(payload.get("type") or "")
         if kind in accept or kind in reject:

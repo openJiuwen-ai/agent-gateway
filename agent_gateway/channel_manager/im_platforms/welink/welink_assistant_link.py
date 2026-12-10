@@ -26,11 +26,13 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send imp
     ASSISTANT_WS_URL,
     AssistantSendError,
     Connect,
+    _open_socket,
     build_auth_protocol,
     build_group_frames,
-    build_register_frame,
-    _open_socket,
-    _read_control,
+    close_assistant_socket,
+    recv_assistant_frame,
+    register_assistant_socket,
+    send_assistant_frame,
 )
 
 logger = logging.getLogger(__name__)
@@ -302,12 +304,7 @@ class AssistantLink:
         socket = self._connect(ASSISTANT_WS_URL, subprotocols=[protocol], timeout=20)
         self._socket = socket
         try:
-            self._send_raw(socket, build_register_frame())
-            registered = _read_control(socket, 20, accept={"register_ok"}, reject={"register_rejected"})
-            if registered is None:
-                raise AssistantSendError("register_timeout")
-            if registered.get("type") == "register_rejected":
-                raise AssistantSendError(str(registered.get("reason") or "register_rejected"))
+            register_assistant_socket(socket, 20)
             self._ready.set()
             logger.info("[Welink] assistant link ready")
             last_heartbeat = time.monotonic()
@@ -323,32 +320,11 @@ class AssistantLink:
         finally:
             self._ready.clear()
             self._socket = None
-            close = getattr(socket, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
+            close_assistant_socket(socket)
 
     def _recv(self, socket: Any, wait: float) -> None:
-        settimeout = getattr(socket, "settimeout", None)
-        if callable(settimeout):
-            settimeout(wait)
-        try:
-            raw = socket.recv()
-        except Exception as exc:
-            if exc.__class__.__name__ in {"WebSocketTimeoutException", "TimeoutError"} or isinstance(exc, TimeoutError):
-                return
-            raise
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8", errors="replace")
-        if not isinstance(raw, str) or not raw:
-            return
-        try:
-            frame = json.loads(raw)
-        except json.JSONDecodeError:
-            return
-        if not isinstance(frame, dict):
+        frame = recv_assistant_frame(socket, wait)
+        if not frame:
             return
         self._on_frame(socket, frame)
 
@@ -501,15 +477,7 @@ class AssistantLink:
         self._send_qa_event(socket, slot, {"protocol": "cloud", "type": "step.done", "properties": {"messageId": slot.reply_message_id}})
         if not finish_task:
             return slot.reply_message_id
-        self._send_raw(
-            socket,
-            {
-                "type": "tool_done",
-                "toolSessionId": slot.tool_session_id,
-                "traceId": slot.trace_id,
-                "businessPushType": "q_a",
-            },
-        )
+        self._finish_quiet(socket, slot.tool_session_id, slot.trace_id)
         with self._lock:
             self._delivered.add((group_id, slot.message_id))
             if source_message_id:
@@ -586,15 +554,7 @@ class AssistantLink:
         )
 
     def _send_raw(self, socket: Any, frame: dict[str, Any]) -> None:
-        socket.send(json.dumps(frame, ensure_ascii=False, separators=(",", ":")))
+        send_assistant_frame(socket, frame)
 
     def _close_socket(self) -> None:
-        socket = self._socket
-        if socket is None:
-            return
-        close = getattr(socket, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        close_assistant_socket(self._socket)
