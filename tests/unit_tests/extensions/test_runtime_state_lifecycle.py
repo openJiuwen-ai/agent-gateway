@@ -395,3 +395,213 @@ async def test_maybe_release_team_busy_affinity_round_terminal_only(payload, sho
         release.assert_awaited_once_with("s1")
     else:
         release.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_broadcast_agent_reload_reaches_every_push_endpoint(client, monkeypatch):
+    instance, http = client
+    bases = ["http://pod1:8766", "http://pod2:8766"]
+    monkeypatch.setattr(
+        instance._push_pool, "endpoints", AsyncMock(return_value=bases)
+    )
+    http.send_request.return_value = SimpleNamespace(ok=True)
+
+    outcomes = await instance.broadcast_agent_reload()
+
+    assert outcomes == {"http://pod1:8766": "ok", "http://pod2:8766": "ok"}
+    assert [call.kwargs["base_url"] for call in http.send_request.await_args_list] == bases
+    envelopes = [call.args[0] for call in http.send_request.await_args_list]
+    for envelope in envelopes:
+        assert envelope.method == "agent.reload_config"
+        assert envelope.session_id == "sess_reload"
+        assert envelope.user_id == "agentos_test"
+        assert envelope.request_id.startswith("agent-reload-bcast-")
+        assert envelope.params["reload_scopes"] == ["permissions", "team"]
+
+
+@pytest.mark.asyncio
+async def test_broadcast_agent_reload_continues_after_one_pod_fails(client, monkeypatch):
+    instance, http = client
+    monkeypatch.setattr(
+        instance._push_pool,
+        "endpoints",
+        AsyncMock(return_value=["http://pod1:8766", "http://pod2:8766"]),
+    )
+    http.send_request.side_effect = [ConnectionError("pod gone"), SimpleNamespace(ok=True)]
+
+    outcomes = await instance.broadcast_agent_reload()
+
+    assert outcomes == {
+        "http://pod1:8766": "error:ConnectionError",
+        "http://pod2:8766": "ok",
+    }
+    assert http.send_request.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_permanent_push_loss_ends_only_the_affected_deferred_round(client):
+    from e2a.wire_codec import parse_agent_server_wire_chunk
+
+    router, _ = client
+    for session, base, request in [("s1", "http://old", "old-turn"), ("s2", "http://new", "new-turn")]:
+        router._busy_holds[session] = routed_impl._BusyHoldState(
+            (session, "group", "bot", "user"), time.monotonic() + 60,
+            base_url=base, request_id=request, channel_id="web",
+        )
+    handler = AsyncMock()
+    await router._end_lost_pod_rounds("http://old", handler)
+
+    handler.assert_awaited_once()
+    chunk = parse_agent_server_wire_chunk(handler.await_args.args[0])
+    assert chunk.request_id == "old-turn"
+    assert chunk.payload["code"] == "WORKER_CLOSED"
+    assert chunk.is_complete
+    assert set(router._busy_holds) == {"s2"}
+
+
+# --------------------------------------------------------------------------- #
+# 陈旧终结帧过滤与 hold 续期跟随：hold 指向哪个 Pod，谁的终结帧才算数
+# --------------------------------------------------------------------------- #
+
+
+def _push_wire(
+    payload: dict, *, session_id: str, request_id: str, is_complete: bool,
+) -> dict:
+    """按 `_end_lost_pod_rounds` 同款编码路径构造一条可解析的推送 wire。"""
+    from e2a.wire_codec import encode_agent_chunk_for_wire
+
+    chunk = routed_impl.AgentResponseChunk(
+        request_id=request_id,
+        channel_id="web",
+        is_complete=is_complete,
+        payload={"session_id": session_id, "request_id": request_id, **payload},
+    )
+    wire = encode_agent_chunk_for_wire(chunk, response_id=request_id, sequence=0)
+    wire["session_id"] = session_id
+    return wire
+
+
+def _hold(router, session_id: str, *, base_url: str, request_id: str) -> None:
+    router._busy_holds[session_id] = routed_impl._BusyHoldState(
+        (session_id, "group", "bot", "user"), time.monotonic() + 60,
+        base_url=base_url, request_id=request_id, channel_id="web",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"event_type": "team.completed", "is_complete": True},
+        {"event_type": "chat.error", "error": "boom", "is_complete": True},
+        {
+            "event_type": "chat.processing_status",
+            "is_processing": False,
+            "is_complete": True,
+        },
+    ],
+)
+async def test_stale_terminal_event_from_other_pod_is_dropped(client, payload):
+    """Hold 已指向新 Pod 时，旧 Pod 迟到的终结帧必须丢弃，不得误释放亲和。"""
+    router, _ = client
+    _hold(router, "s1", base_url="http://live", request_id="live-turn")
+    handler = AsyncMock()
+    router.set_server_push_handler(handler)
+
+    wire = _push_wire(
+        payload, session_id="s1", request_id="stale-turn", is_complete=True,
+    )
+    await router._handle_pod_push("http://gone", wire)
+
+    handler.assert_not_awaited()
+    assert "s1" in router._busy_holds
+
+
+@pytest.mark.asyncio
+async def test_terminal_event_from_hold_pod_passes_through(client):
+    """当前 hold 指向的 Pod 发来的终结帧是合法收尾，必须原样透传。"""
+    router, _ = client
+    _hold(router, "s1", base_url="http://live", request_id="live-turn")
+    handler = AsyncMock()
+    router.set_server_push_handler(handler)
+
+    wire = _push_wire(
+        {"event_type": "team.completed", "is_complete": True},
+        session_id="s1",
+        request_id="live-turn",
+        is_complete=True,
+    )
+    await router._handle_pod_push("http://live", wire)
+
+    handler.assert_awaited_once_with(wire)
+    assert "s1" in router._busy_holds
+
+
+@pytest.mark.asyncio
+async def test_non_terminal_event_from_other_pod_passes_through(client):
+    """过滤只拦终结帧：旧 Pod 的中途帧（成员消息/进行中状态）照常透传。"""
+    router, _ = client
+    _hold(router, "s1", base_url="http://live", request_id="live-turn")
+    handler = AsyncMock()
+    router.set_server_push_handler(handler)
+
+    wire = _push_wire(
+        {"event_type": "chat.message", "text": "member partial"},
+        session_id="s1",
+        request_id="stale-turn",
+        is_complete=False,
+    )
+    await router._handle_pod_push("http://gone", wire)
+
+    handler.assert_awaited_once_with(wire)
+    assert "s1" in router._busy_holds
+
+
+@pytest.mark.asyncio
+async def test_hold_refresh_repoints_to_the_live_pod(client):
+    """续期 deferred 来自新 Pod 时 hold 必须跟着换指向，否则新 Pod 的收尾被误丢。"""
+    router, _ = client
+    _hold(router, "s1", base_url="http://old", request_id="old-turn")
+
+    # 会话重路由到新 Pod 后再次 deferred：走既有 hold 的续期路径。
+    router.hold_busy_session_affinity(
+        session_id="s1",
+        route_id="route-2",
+        base_url="http://new",
+        group_id="group",
+        bot_id="bot",
+        user_id="user",
+        request_id="new-turn",
+        channel_id="web",
+    )
+
+    hold = router._busy_holds["s1"]
+    assert hold.base_url == "http://new"
+    assert hold.request_id == "new-turn"
+    assert hold.channel_id == "web"
+
+    # 旧 Pod 迟到的终结帧仍被丢弃……
+    handler = AsyncMock()
+    router.set_server_push_handler(handler)
+    await router._handle_pod_push(
+        "http://old",
+        _push_wire(
+            {"event_type": "team.completed", "is_complete": True},
+            session_id="s1",
+            request_id="old-turn",
+            is_complete=True,
+        ),
+    )
+    handler.assert_not_awaited()
+
+    # ……而新 Pod 的终结帧正常放行，用户能收到收尾。
+    await router._handle_pod_push(
+        "http://new",
+        _push_wire(
+            {"event_type": "team.completed", "is_complete": True},
+            session_id="s1",
+            request_id="new-turn",
+            is_complete=True,
+        ),
+    )
+    handler.assert_awaited_once()

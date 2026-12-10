@@ -92,14 +92,57 @@ def _schedule_agentserver_refresh() -> None:
     _config_update_handle = None
     try:
         loop = asyncio.get_running_loop()
+
+        async def _reload_then_refresh() -> None:
+            # reload first: cancelling old-policy rounds on the live
+            # Pods recovers their stuck sessions within seconds. The sunset
+            # below rebuilds Pods for future sessions at its own pace.
+            await _broadcast_agent_reload_on_connected_pods()
+            await _request_agentserver_refresh()
+
         loop.create_task(
-            _request_agentserver_refresh(),
+            _reload_then_refresh(),
             name="runtime-agentserver-refresh",
         )
     except RuntimeError:
         logger.warning(
             "[ManagerConfigReceiver] no running event loop, agentserver refresh skipped"
         )
+
+
+async def _broadcast_agent_reload_on_connected_pods() -> None:
+    """Ask connected AgentServer Pods to apply the manager-side config change.
+
+    The config_refresh sunset preserves live session affinity on purpose: a
+    Pod holding a live team runtime never re-reads the changed template
+    until it is asked. ``agent.reload_config`` cancels those old-policy rounds
+    so the stuck sessions recover while the sunset rebuild handles the
+    future ones. Non-runtime deployments have no pod-routed client and skip
+    this broadcast (their reload travels the local config-save path).
+    """
+    try:
+        from agent_gateway.extensions.registry import ExtensionRegistry
+
+        ext = ExtensionRegistry.get_instance().get_agent_server_client_extension()
+        client = ext.get_client() if ext is not None else None
+    except Exception as exc:  # noqa: BLE001 - the sunset path must still run
+        logger.warning(
+            "[ManagerConfigReceiver] agent reload client lookup failed: %s", exc
+        )
+        return
+    broadcast = getattr(client, "broadcast_agent_reload", None)
+    if not callable(broadcast):
+        return
+    try:
+        outcomes = await broadcast()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "[ManagerConfigReceiver] agent reload broadcast failed: %s", exc
+        )
+        return
+    logger.info(
+        "[ManagerConfigReceiver] agent reload broadcast outcomes: %s", outcomes
+    )
 
 
 async def _request_agentserver_refresh(

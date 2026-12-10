@@ -74,6 +74,7 @@ class RuntimeTargetControl:
             bot_id=request.bot_id,
             request_id=request.request_id,
             user_id=request.user_id,
+            **({"new_turn": True} if request.new_turn else {}),
         )
         parsed = urlsplit((result.pod_sse_url or "").strip())
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -161,6 +162,7 @@ class RuntimeSessionRouteClient:
         bot_id: str,
         request_id: str,
         user_id: str | None = None,
+        new_turn: bool = False,
     ) -> RouteResult:
         session_id = (session_id or "").strip()
         group_id = (group_id or "").strip()
@@ -181,6 +183,8 @@ class RuntimeSessionRouteClient:
         }
         if user_id:
             metadata["user_id"] = user_id
+        if new_turn:
+            metadata["extra"]["new_turn"] = True
         body = await self._post(
             self._route_url,
             {"type": "route", "metadata": metadata, "rawdata": {}},

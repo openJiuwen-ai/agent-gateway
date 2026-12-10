@@ -24,6 +24,7 @@ class TargetRequest:
     group_id: str = ""
     bot_id: str = ""
     user_id: str | None = None
+    new_turn: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,7 +79,7 @@ class DelegatedControl(Protocol[RouteResultT]):
 
     async def route(
         self, *, session_id: str, group_id: str, bot_id: str,
-        request_id: str, user_id: str | None = None,
+        request_id: str, user_id: str | None = None, new_turn: bool = False,
     ) -> RouteResultT: ...
 
     async def touch(self, *, session_id: str, request_id: str) -> bool: ...

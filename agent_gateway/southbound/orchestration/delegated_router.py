@@ -335,6 +335,9 @@ class _StreamKeepalive:
 class _BusyHoldState:
     key: tuple[str, str, str, str | None]
     expires_at: float  # time.monotonic() deadline
+    base_url: str = ""
+    request_id: str = ""
+    channel_id: str = ""
 
 
 class DelegatedRouter(SouthboundAgentClient):
@@ -412,6 +415,17 @@ class DelegatedRouter(SouthboundAgentClient):
             return
         chunk = parse_agent_server_wire_chunk(wire)
         payload = chunk.payload if isinstance(chunk.payload, dict) else {}
+        if payload.get("event_type") == "gateway.push_terminated":
+            await self._end_lost_pod_rounds(base_url, handler)
+        session_id = _first_text(wire.get("session_id"), payload.get("session_id"))
+        hold = self._busy_holds.get(session_id)
+        if hold is not None and hold.base_url and hold.base_url != base_url:
+            if payload.get("event_type") in {"chat.error", "team.completed"} or (
+                payload.get("event_type") == "chat.processing_status"
+                and payload.get("is_processing") is False
+                and payload.get("is_complete") is True
+            ):
+                return
         rpc = payload.get("jsonrpc", payload)
         key = None
         origin = None
@@ -430,11 +444,103 @@ class DelegatedRouter(SouthboundAgentClient):
                 self._rpc_origins.pop(key, None)
             raise
 
+    async def _end_lost_pod_rounds(
+        self, base_url: str, handler: Callable[[dict[str, Any]], Awaitable[None]],
+    ) -> None:
+        from e2a.constants import E2A_WIRE_SERVER_PUSH_KEY
+        from e2a.wire_codec import encode_agent_chunk_for_wire
+
+        for session_id, hold in list(self._busy_holds.items()):
+            if (hold.base_url != base_url or not hold.request_id
+                    or self._busy_holds.get(session_id) is not hold):
+                continue
+            request_id = hold.request_id
+            chunk = AgentResponseChunk(
+                request_id=request_id,
+                channel_id=hold.channel_id,
+                is_complete=True,
+                payload={
+                    "event_type": "chat.error",
+                    "session_id": session_id,
+                    "request_id": request_id,
+                    "code": "WORKER_CLOSED",
+                    "runtime_affinity_release_managed": True,
+                    "error": "The agent runtime disconnected before the request completed",
+                    "is_complete": True,
+                },
+            )
+            wire = encode_agent_chunk_for_wire(chunk, response_id=request_id, sequence=0)
+            wire["session_id"] = session_id
+            wire.setdefault("metadata", {})[E2A_WIRE_SERVER_PUSH_KEY] = True
+            try:
+                await handler(wire)
+            except Exception:
+                logger.exception("[RuntimeRouted] Failed to publish lost round: request=%s", request_id)
+            finally:
+                if self._busy_holds.get(session_id) is hold:
+                    await self.release_busy_session_affinity(session_id)
+
     async def _ensure_pod_push(self, base_url: str) -> None:
         if self._on_server_push is None:
             return
         self._ensure_connected()
         await self._push_pool.ensure(base_url, lambda wire: self._handle_pod_push(base_url, wire))
+
+
+    async def broadcast_agent_reload(
+        self,
+        *,
+        reload_scopes: list[str] | None = None,
+        timeout: float = 60.0,
+    ) -> dict[str, str]:
+        """Ask every connected AgentServer Pod to apply an agent config reload.
+
+        Manager-side template changes land in the shared DB and the
+        config_refresh sunset rebuilds Pods for future sessions, but Pods
+        holding live sessions keep their in-memory spec until they
+        are explicitly asked to reload. This broadcast reaches exactly those
+        Pods through their push-channel bases; the agent.reload_config
+        handler cancels old-policy rounds so their sessions recover.
+        Returns a per-base outcome map for logging.
+        """
+        from e2a.gateway_normalize import e2a_from_agent_fields
+
+        from agent_gateway.common.protocol_methods import ReqMethod
+
+        scopes = list(reload_scopes or ["permissions", "team"])
+        outcomes: dict[str, str] = {}
+        for base in await self._push_pool.endpoints():
+            envelope = e2a_from_agent_fields(
+                request_id=f"agent-reload-bcast-{uuid.uuid4().hex[:8]}",
+                channel_id="",
+                session_id="sess_reload",
+                user_id="agentos_test",
+                req_method=ReqMethod.AGENT_RELOAD_CONFIG,
+                params={"reload_scopes": scopes},
+            )
+            # Same preparation the send_request entry applies before fanout.
+            self._prepare_envelope(envelope)
+            try:
+                result = await self._http.send_request(
+                    envelope, base_url=base, timeout=timeout
+                )
+            except Exception as exc:  # noqa: BLE001 - one Pod failure must not stop others
+                outcomes[base] = f"error:{type(exc).__name__}"
+                logger.warning(
+                    "[RuntimeRouted] agent.reload_config broadcast to %s failed: %s",
+                    base,
+                    exc,
+                )
+                continue
+            ok = bool(getattr(result, "ok", False))
+            outcomes[base] = "ok" if ok else "rejected"
+            logger.info(
+                "[RuntimeRouted] agent.reload_config broadcast to %s ok=%s scopes=%s",
+                base,
+                ok,
+                scopes,
+            )
+        return outcomes
 
 
     async def connect(self, uri: str) -> None:
@@ -724,12 +830,22 @@ class DelegatedRouter(SouthboundAgentClient):
         session_id, group_id, bot_id, request_id, user_id = identity_from_envelope(
             envelope, authorized_identity=authorized_identity,
         )
+        from agent_gateway.common.interrupt_resume import answers_paused_calls
+
+        new_turn = (
+            envelope.method == "chat.send"
+            and not answers_paused_calls(envelope.params)
+            and not (envelope.params or {}).get("answers")
+            and session_id not in self._busy_holds
+            and not self._session_stream_bases.get(session_id)
+        )
         base_url, route_id = await self._route_with_retry(
             session_id=session_id,
             group_id=group_id,
             bot_id=bot_id,
             request_id=request_id,
             user_id=user_id,
+            new_turn=new_turn,
         )
         yielded = 0
         try:
@@ -774,6 +890,7 @@ class DelegatedRouter(SouthboundAgentClient):
                 bot_id=bot_id,
                 request_id=uuid.uuid4().hex,
                 user_id=user_id,
+                new_turn=new_turn,
             )
             async for chunk in self._stream_with_touch(
                 envelope,
@@ -837,6 +954,8 @@ class DelegatedRouter(SouthboundAgentClient):
                         group_id=group_id,
                         bot_id=bot_id,
                         user_id=user_id,
+                        request_id=str(chunk.request_id or envelope.request_id or ""),
+                        channel_id=str(envelope.channel or "web"),
                     )
                 yield chunk
         finally:
@@ -859,12 +978,15 @@ class DelegatedRouter(SouthboundAgentClient):
         group_id: str,
         bot_id: str,
         user_id: str | None,
+        request_id: str = "",
+        channel_id: str = "web",
     ) -> None:
         """Keep Runtime session affinity after a team deferred short stream ends.
 
         Per ``session_id``: leader/member work share one chat session, so this
         adds at most one extra keepalive user (still one SM session slot).
-        A later deferred on the same session only refreshes the hold deadline.
+        A later deferred on the same session refreshes the hold deadline and
+        repoints it at the Pod that streamed that deferred round.
         No-op when touch is disabled. Ordinary enterprise chat never emits
         ``processing_status_deferred``, so it never enters this path.
         """
@@ -877,9 +999,20 @@ class DelegatedRouter(SouthboundAgentClient):
         existing = self._busy_holds.get(sid)
         if existing is not None:
             existing.expires_at = expires_at
+            # A refresh deferred can stream from a different Pod (affinity
+            # expiry / sunset rebind / stream re-route). Repoint the hold at
+            # the live round: the stale-terminal filter and push_terminated
+            # synthesis read these fields, and a stale base would drop the
+            # new Pod's terminal frames until the hold times out.
+            existing.base_url = base_url
+            if request_id:
+                existing.request_id = request_id
+            if channel_id:
+                existing.channel_id = channel_id
             logger.debug(
-                "[RuntimeRouted] team busy affinity hold refreshed: session=%s",
+                "[RuntimeRouted] team busy affinity hold refreshed: session=%s base=%s",
                 sid,
+                base_url,
             )
             return
         # Same key shape as ``_stream_with_touch`` so we bump that keepalive
@@ -894,7 +1027,10 @@ class DelegatedRouter(SouthboundAgentClient):
             keepalive = self._stream_keepalives[key] = _StreamKeepalive(task)
         else:
             keepalive.users += 1
-        self._busy_holds[sid] = _BusyHoldState(key=key, expires_at=expires_at)
+        self._busy_holds[sid] = _BusyHoldState(
+            key=key, expires_at=expires_at, base_url=base_url,
+            request_id=request_id, channel_id=channel_id,
+        )
         logger.info(
             "[RuntimeRouted] team busy affinity hold: session=%s users=%s ttl=%.0fs",
             sid,
@@ -1112,6 +1248,7 @@ class DelegatedRouter(SouthboundAgentClient):
         request_id: str,
         user_id: str | None,
         budget_seconds: float = _ROUTE_BUDGET_SECONDS,
+        new_turn: bool = False,
     ) -> tuple[str, str]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + budget_seconds
@@ -1127,6 +1264,7 @@ class DelegatedRouter(SouthboundAgentClient):
                             bot_id=bot_id,
                             request_id=request_id,
                             user_id=user_id,
+                            new_turn=new_turn,
                         ))
                     except RetryableRouteError as exc:
                         last_error = exc

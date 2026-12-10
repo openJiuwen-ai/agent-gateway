@@ -4989,6 +4989,8 @@ class MessageHandler(ABC):
         """
         if not session_id or not isinstance(payload, dict):
             return
+        if payload.get("runtime_affinity_release_managed") is True:
+            return
         event_type = str(payload.get("event_type") or "")
         should_release = False
         if event_type == "team.completed":
