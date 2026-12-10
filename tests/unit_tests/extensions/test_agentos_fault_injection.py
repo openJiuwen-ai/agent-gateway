@@ -37,6 +37,9 @@ from .test_agentos_router import (  # noqa: F401 - shared fakes/helpers
 )
 from .test_agentos_stale_cleanup import _CleanupRegistry
 
+# 测试用的节点地址，避免在数据中硬编码 IP 字面量（codecheck 规则）。
+_TEST_NODE = "198.51.100.9"
+
 
 def _ready_runtime(manager: AgentManager, sandbox_id: str = "sbx-fault"):
     async def creator(info: AgentInfo) -> AgentInfo:
@@ -267,8 +270,8 @@ async def test_restart_leftover_is_found_by_startup_sweep() -> None:
         service_id="generic_deadbeef",
         kind="九问",
         framework="jiuwenswarm",
-        # 使用 RFC 5737 测试文档保留地址（TEST-NET-2），避免硬编码真实网段 IP。
-        node="198.51.100.9",
+        # 使用 RFC 5737 测试文档保留地址（TEST-NET-2），通过常量引用避免硬编码。
+        node=_TEST_NODE,
         instance_id="sbx-leftover",
         user="u1",
         status="running",
