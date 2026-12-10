@@ -72,6 +72,22 @@ class AgentOSAuthenticator(CredentialAuthenticator):
         return deadline - asyncio.get_running_loop().time()
 
     @staticmethod
+    def _extract_bearer_token(token: str, extra_headers: dict | None = None) -> str:
+        if extra_headers:
+            lower_headers = {k.lower(): v for k, v in extra_headers.items()}
+            auth_header = lower_headers.get("authorization", "") or token
+            if isinstance(auth_header, str) and auth_header.startswith("Bearer "):
+                token = auth_header[7:]
+        return (token or "").strip()
+
+    @staticmethod
+    def _extract_response_data(body: object) -> dict[str, object]:
+        if not isinstance(body, dict):
+            return {}
+        data = body.get("data", {})
+        return data if isinstance(data, dict) else {}
+
+    @staticmethod
     def _retry_after_seconds(response: httpx.Response) -> float | None:
         raw = response.headers.get("Retry-After")
         if not raw:
@@ -111,28 +127,64 @@ class AgentOSAuthenticator(CredentialAuthenticator):
             fields["final"] = "yes"
         log_agentos(logger, logging.WARNING, "auth.iam_error", **fields)
 
+    def _final_failure(self, *, attempt: int, error: str, message: str, code: str, status: object = "") -> AuthResult:
+        self._log_retry(attempt=attempt, error=error, status=status, final=True)
+        return self._failure(message, code)
+
+    async def _sleep_retry_within_budget(
+        self,
+        *,
+        attempt: int,
+        deadline: float,
+        backoff: float,
+        error: str,
+        status: object = "",
+        wait_override: float | None = None,
+        allow_zero_delay: bool = False,
+    ) -> float | None:
+        next_backoff = backoff
+        if wait_override is None:
+            delay = jittered_delay(backoff)
+            next_backoff = backoff * _AUTH_BACKOFF_FACTOR
+        else:
+            delay = wait_override
+        if attempt >= _AUTH_MAX_ATTEMPTS:
+            return None
+        if (not allow_zero_delay and delay <= 0) or delay >= self._remaining(deadline):
+            return None
+        self._log_retry(attempt=attempt, error=error, status=status, retry_in=delay)
+        await asyncio.sleep(delay)
+        return next_backoff
+
+    def _parse_verify_data(self, data: dict[str, object], *, attempt: int, status: int) -> AuthResult:
+        # 仅校验身份合法性（valid）；authorized 不参与门禁决策
+        if data.get("valid"):
+            return AuthResult(
+                success=True,
+                user_id=str(data.get("user_id") or ""),
+                extensions={
+                    "username": data.get("username"),
+                    "role": data.get("role"),
+                    "auth_method": "token",
+                },
+            )
+        if "valid" in data:
+            return self._failure(str(data.get("error") or "Token 无效或已过期"), "INVALID_TOKEN")
+        return self._final_failure(
+            attempt=attempt,
+            error="INVALID_RESPONSE",
+            status=status,
+            message="登录服务返回了无效响应",
+            code="INVALID_RESPONSE",
+        )
+
     async def _authenticate_token(self, token: str,
                                   extra_headers: dict | None = None
                                   ) -> AuthResult:
-
-        # 1. 如果 extra_headers 中有 Authorization header，优先从中提取 token, 如果token为空直接返回失败
-        if extra_headers:
-            lower_headers = {k.lower(): v for k, v in extra_headers.items()}
-            auth_header = lower_headers.get("authorization", "")
-            # header拿不到，降级使用传入的token参数
-            if not auth_header:
-                auth_header = token
-            if auth_header.startswith("Bearer "):
-                token = auth_header[7:]  # 覆盖 token 参数
-
-        token = (token or "").strip()
+        # 1. 优先从 extra_headers 的 Authorization 头提取 Bearer token
+        token = self._extract_bearer_token(token, extra_headers)
         if not token:
-            return AuthResult(
-                success=False,
-                user_id="",
-                error="缺少 token",
-                extensions={"error_code": "MISSING_TOKEN"},
-            )
+            return self._failure("缺少 token", "MISSING_TOKEN")
 
         # 2. 构建 HTTP 验证：合并自定义 header，只验证身份是否合法，不验证资源权限
         headers = {
@@ -148,8 +200,12 @@ class AgentOSAuthenticator(CredentialAuthenticator):
         while attempt < _AUTH_MAX_ATTEMPTS:
             remaining = self._remaining(deadline)
             if remaining <= 0:
-                self._log_retry(attempt=attempt, error="budget_exhausted", final=True)
-                return self._failure("登录服务响应超时", "IAM_UNAVAILABLE")
+                return self._final_failure(
+                    attempt=attempt,
+                    error="budget_exhausted",
+                    message="登录服务响应超时",
+                    code="IAM_UNAVAILABLE",
+                )
             attempt += 1
             try:
                 # httpx applies a float timeout to connect/read/write/pool
@@ -165,93 +221,71 @@ class AgentOSAuthenticator(CredentialAuthenticator):
             except (TimeoutError, httpx.TimeoutException) as exc:
                 # The per-request timeout consumes the remaining budget; a
                 # second request cannot finish within the handshake limit.
-                self._log_retry(
+                return self._final_failure(
                     attempt=attempt,
                     error=type(exc).__name__,
-                    final=True,
+                    message=str(exc) or "登录服务响应超时",
+                    code="IAM_UNAVAILABLE",
                 )
-                return self._failure(str(exc) or "登录服务响应超时", "IAM_UNAVAILABLE")
             except httpx.RequestError as exc:
-                if attempt >= _AUTH_MAX_ATTEMPTS:
-                    self._log_retry(
-                        attempt=attempt,
-                        error=type(exc).__name__,
-                        final=True,
-                    )
-                    return self._failure(str(exc), "IAM_UNAVAILABLE")
-                delay = jittered_delay(backoff)
-                if delay <= 0 or delay >= self._remaining(deadline):
-                    self._log_retry(
-                        attempt=attempt,
-                        error=type(exc).__name__,
-                        final=True,
-                    )
-                    return self._failure(str(exc), "IAM_UNAVAILABLE")
-                self._log_retry(
+                next_backoff = await self._sleep_retry_within_budget(
                     attempt=attempt,
+                    deadline=deadline,
+                    backoff=backoff,
                     error=type(exc).__name__,
-                    retry_in=delay,
                 )
-                await asyncio.sleep(delay)
-                backoff *= _AUTH_BACKOFF_FACTOR
+                if next_backoff is None:
+                    return self._final_failure(
+                        attempt=attempt,
+                        error=type(exc).__name__,
+                        message=str(exc),
+                        code="IAM_UNAVAILABLE",
+                    )
+                backoff = next_backoff
                 continue
 
             status = int(getattr(resp, "status_code", 0) or 0)
             if status == 429:
+                # Many rate limiters omit Retry-After. Fall back to the
+                # normal bounded backoff instead of rejecting immediately.
                 wait = self._retry_after_seconds(resp)
-                if wait is None:
-                    # Many rate limiters omit Retry-After. Fall back to the
-                    # normal bounded backoff instead of rejecting immediately.
-                    wait = jittered_delay(backoff)
-                    backoff *= _AUTH_BACKOFF_FACTOR
-                remaining = self._remaining(deadline)
-                if attempt >= _AUTH_MAX_ATTEMPTS or wait >= remaining:
-                    self._log_retry(
+                next_backoff = await self._sleep_retry_within_budget(
+                    attempt=attempt,
+                    deadline=deadline,
+                    backoff=backoff,
+                    error="RATE_LIMITED",
+                    status=status,
+                    wait_override=wait,
+                    allow_zero_delay=True,
+                )
+                if next_backoff is None:
+                    return self._final_failure(
                         attempt=attempt,
                         error="RATE_LIMITED",
                         status=status,
-                        final=True,
+                        message="登录服务限流，请稍后重试",
+                        code="IAM_UNAVAILABLE",
                     )
-                    return self._failure("登录服务限流，请稍后重试", "IAM_UNAVAILABLE")
-                self._log_retry(
-                    attempt=attempt,
-                    error="RATE_LIMITED",
-                    status=status,
-                    retry_in=wait,
-                )
-                await asyncio.sleep(wait)
+                backoff = next_backoff
                 continue
 
             if status >= 500:
-                if attempt >= _AUTH_MAX_ATTEMPTS:
-                    self._log_retry(
-                        attempt=attempt,
-                        error="IAM_UNAVAILABLE",
-                        status=status,
-                        final=True,
-                    )
-                    return self._failure(
-                        f"登录服务暂时不可用 (HTTP {status})", "IAM_UNAVAILABLE",
-                    )
-                delay = jittered_delay(backoff)
-                if delay <= 0 or delay >= self._remaining(deadline):
-                    self._log_retry(
-                        attempt=attempt,
-                        error="IAM_UNAVAILABLE",
-                        status=status,
-                        final=True,
-                    )
-                    return self._failure(
-                        f"登录服务暂时不可用 (HTTP {status})", "IAM_UNAVAILABLE",
-                    )
-                self._log_retry(
+                next_backoff = await self._sleep_retry_within_budget(
                     attempt=attempt,
+                    deadline=deadline,
+                    backoff=backoff,
                     error="IAM_UNAVAILABLE",
                     status=status,
-                    retry_in=delay,
                 )
-                await asyncio.sleep(delay)
-                backoff *= _AUTH_BACKOFF_FACTOR
+                if next_backoff is None:
+                    return self._final_failure(
+                        attempt=attempt,
+                        error="IAM_UNAVAILABLE",
+                        status=status,
+                        message=f"登录服务暂时不可用 (HTTP {status})",
+                        code="IAM_UNAVAILABLE",
+                    )
+                backoff = next_backoff
                 continue
 
             if status == 401:
@@ -259,70 +293,38 @@ class AgentOSAuthenticator(CredentialAuthenticator):
             if status == 403:
                 return self._failure("无权访问登录服务", "IAM_FORBIDDEN")
             if not 200 <= status < 300:
-                self._log_retry(
+                return self._final_failure(
                     attempt=attempt,
                     error="INVALID_RESPONSE",
                     status=status,
-                    final=True,
-                )
-                return self._failure(
-                    f"登录服务返回异常状态 (HTTP {status})", "INVALID_RESPONSE",
+                    message=f"登录服务返回异常状态 (HTTP {status})",
+                    code="INVALID_RESPONSE",
                 )
 
             try:
                 body = resp.json()
             except ValueError:
-                if (
-                    not json_retry_used
-                    and attempt < _AUTH_MAX_ATTEMPTS
-                ):
-                    delay = jittered_delay(backoff)
-                    if delay > 0 and delay < self._remaining(deadline):
+                if not json_retry_used:
+                    next_backoff = await self._sleep_retry_within_budget(
+                        attempt=attempt,
+                        deadline=deadline,
+                        backoff=backoff,
+                        error="INVALID_RESPONSE",
+                        status=status,
+                    )
+                    if next_backoff is not None:
                         json_retry_used = True
-                        self._log_retry(
-                            attempt=attempt,
-                            error="INVALID_RESPONSE",
-                            status=status,
-                            retry_in=delay,
-                        )
-                        await asyncio.sleep(delay)
-                        backoff *= _AUTH_BACKOFF_FACTOR
+                        backoff = next_backoff
                         continue
-                self._log_retry(
+                return self._final_failure(
                     attempt=attempt,
                     error="INVALID_RESPONSE",
                     status=status,
-                    final=True,
+                    message="登录服务返回了无效响应",
+                    code="INVALID_RESPONSE",
                 )
-                return self._failure("登录服务返回了无效响应", "INVALID_RESPONSE")
 
-            data = body.get("data", {}) if isinstance(body, dict) else {}
-            if not isinstance(data, dict):
-                data = {}
-
-            # 3. 仅校验身份合法性（valid）；authorized 不参与门禁决策
-            if data.get("valid"):
-                return AuthResult(
-                    success=True,
-                    user_id=str(data.get("user_id") or ""),
-                    extensions={
-                        "username": data.get("username"),
-                        "role": data.get("role"),
-                        "auth_method": "token",
-                    },
-                )
-            if "valid" in data:
-                return self._failure(
-                    str(data.get("error") or "Token 无效或已过期"),
-                    "INVALID_TOKEN",
-                )
-            self._log_retry(
-                attempt=attempt,
-                error="INVALID_RESPONSE",
-                status=status,
-                final=True,
-            )
-            return self._failure("登录服务返回了无效响应", "INVALID_RESPONSE")
+            return self._parse_verify_data(self._extract_response_data(body), attempt=attempt, status=status)
 
         return self._failure("登录服务暂时不可用", "IAM_UNAVAILABLE")
 
@@ -359,8 +361,8 @@ class AgentOSAuthenticator(CredentialAuthenticator):
             )
             return None
 
-        data = body.get("data", {}) if isinstance(body, dict) else {}
-        token = str(data.get("access_token") or "").strip() if isinstance(data, dict) else ""
+        data = self._extract_response_data(body)
+        token = str(data.get("access_token") or "").strip()
         if resp.status_code != 200 or not token:
             log_agentos(
                 logger,
@@ -385,9 +387,4 @@ class AgentOSAuthenticator(CredentialAuthenticator):
                 extra_headers,
             )
 
-        return AuthResult(
-            success=False,
-            user_id="",
-            error="No valid credentials",
-            extensions={"error_code": "UNSUPPORTED_CREDENTIAL"},
-        )
+        return self._failure("No valid credentials", "UNSUPPORTED_CREDENTIAL")

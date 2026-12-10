@@ -85,6 +85,20 @@ class TestAuthenticateToken:
         assert result.success is False
         assert result.error == "缺少 token"
 
+    @pytest.mark.asyncio
+    async def test_authorization_bearer_header_overrides_token_argument(self):
+        seen_tokens: list[str] = []
+
+        def handler(request):
+            seen_tokens.append(request.headers.get("Authorization", ""))
+            return _valid_response()
+
+        async with _auth_with_transport(handler) as auth:
+            result = await auth._authenticate_token("fallback-token", {"authorization": "Bearer header-token"})
+
+        assert result.success is True
+        assert seen_tokens == ["Bearer header-token"]
+
 class TestAuthenticate:
 
     @pytest.mark.asyncio
@@ -331,3 +345,14 @@ class TestAuthRetryBehavior:
         assert result.success is False
         assert result.extensions.get("error_code") == "INVALID_RESPONSE"
         assert calls["n"] == 1
+
+    @pytest.mark.asyncio
+    async def test_refresh_access_token_extracts_nested_data(self):
+        def handler(request):
+            assert request.url.path == "/api/v1/auth/refresh"
+            return httpx.Response(200, json={"data": {"access_token": "  refreshed-tok  "}})
+
+        async with _auth_with_transport(handler) as auth:
+            refreshed = await auth.refresh_access_token("refresh-1")
+
+        assert refreshed == "refreshed-tok"
