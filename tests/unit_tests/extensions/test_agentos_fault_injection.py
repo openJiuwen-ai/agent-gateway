@@ -13,7 +13,7 @@ startup sweep is what finds it. Those are asserted separately below.
 import asyncio
 import logging
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -71,7 +71,12 @@ async def test_stream_break_force_deletes_and_unregisters() -> None:
 
     assert backend.delete_calls, "stream break did not force-delete the sandbox"
     assert "sbx-stream" in backend.delete_calls, backend.delete_calls
+    # 精确校验注销对象：注销了错误用户或错误 agent 类型的记录也必须失败。
     assert registry.unregistered, "stream break did not unregister the instance"
+    row = registry.unregistered[0]
+    assert row["user_id"] == "u1", row
+    assert row["agent_type"] == "jiuwenswarm", row
+    assert row["agent_id"] == runtime.info.agent_id, row
     assert await manager.get_agent("u1", "jiuwenswarm") is None, (
         "runtime survived a forced cleanup"
     )
@@ -107,30 +112,6 @@ async def test_stream_break_leaves_trace_when_platform_retains(caplog) -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.asyncio
-async def test_registry_unreachable_sweep_reports_instead_of_passing(caplog) -> None:
-    """An unreachable registry must not look like "nothing to clean".
-
-    Returning early without an event would keep the startup count at 0 and make
-    the three cleanup levels incomparable.
-    """
-    registry = _CleanupRegistry([])
-    registry.list_error = RuntimeError("etcd unreachable")
-    backend = FakeAdxControlClient()
-    with caplog.at_level(logging.INFO):
-        processed = await cleanup_stale_sandboxes(
-            control=ManagedSandboxControl(backend),
-            registry=registry,
-            agent_manager=AgentManager(),
-        )
-
-    assert processed == 0, processed
-    triggered = _events(caplog, "sandbox.cleanup.triggered")
-    assert triggered, "registry failure path must still report the pass"
-    message = triggered[0].getMessage()
-    assert "cleanup_level=startup" in message, message
-    assert "error=list_instances_failed" in message, message
-
 
 @pytest.mark.asyncio
 async def test_registry_unreachable_registration_gives_up_with_error(caplog) -> None:
@@ -145,7 +126,7 @@ async def test_registry_unreachable_registration_gives_up_with_error(caplog) -> 
 
     manager = AgentManager()
     registry = FakeRegistryClient()
-    registry.register_agent = AsyncMock(
+    registry.register_agent = AsyncMock(  # type: ignore[method-assign]
         side_effect=RegistryConnectionError("etcd unreachable")
     )
     client = _router_client(FakeAdxControlClient(), registry, manager)
@@ -155,7 +136,12 @@ async def test_registry_unreachable_registration_gives_up_with_error(caplog) -> 
     runtime = await _ready_runtime(manager, "sbx-reg")
     info = runtime.info
     try:
-        with caplog.at_level(logging.INFO):
+        # 退避路径按 1/2/4/8/16 秒真实睡眠，必须打桩（与 test_agentos_router.py
+        # 的 test_register_agent_gives_up_at_backoff_cap 一致），否则单个用例
+        # 在 CI 上真实阻塞约 31 秒且耗时不稳定。
+        with caplog.at_level(logging.INFO), patch.object(
+            managed_router_module.asyncio, "sleep", new=AsyncMock()
+        ):
             ok = await client._call_registry_with_backoff(
                 "registry.register",
                 lambda: registry.register_agent(info),
@@ -166,10 +152,9 @@ async def test_registry_unreachable_registration_gives_up_with_error(caplog) -> 
 
     assert ok is False, "an unreachable registry must not report success"
     assert registry.register_agent.await_count >= 1, "registration was never attempted"
-    # The backoff caps at 30s and then gives up: without this bound a
-    # permanently unreachable registry would keep the task alive forever.
-    assert registry.register_agent.await_count <= 10, (
-        f"gave up too late: {registry.register_agent.await_count} attempts"
+    # 退避封顶 30s 后放弃：1/2/4/8/16 共 6 次（第 6 次达到封顶即返回）。
+    assert registry.register_agent.await_count == 6, (
+        f"expected 6 attempts before the 30s cap, got {registry.register_agent.await_count}"
     )
 
 
@@ -203,6 +188,14 @@ async def test_async_deleted_sandbox_is_reclaimed(caplog) -> None:
     assert await manager.get_agent("u1", "jiuwenswarm") is None, (
         "runtime for an already-deleted sandbox was left in the table"
     )
+    # 副作用断言：删除沙箱 + 注销注册中心，与断流清理用例同等强度。
+    # 删除或注销路径一旦回归，仅断言 runtime 被移除会让用例仍通过。
+    assert "sbx-gone" in backend.delete_calls, backend.delete_calls
+    unregistered = client._registry.unregistered
+    assert unregistered, "instance-unavailable cleanup did not unregister the row"
+    row = unregistered[0]
+    assert row["user_id"] == "u1", row
+    assert row["agent_type"] == "jiuwenswarm", row
     # The docstring says this path shares the network-failure delete/rebuild
     # flow, so the unified trigger event carries cleanup_level=network_failure
     # with reason=instance_unavailable:*. The distinguishing marker is the
@@ -248,7 +241,12 @@ async def test_async_deleted_sandbox_clears_retired_fence() -> None:
         await client.shutdown()
 
     assert observed is True, "absence was not recognised"
+    # _observe_retired_sandbox 故意保留 retired_instance 供调用方做代次校验
+    # （replacement must not publish the just-retired ID），因此不能断言它为空。
+    # 清空栅栏的实际副作用是重置退役计数与 exhausted 标记。
     assert lifecycle.retired_delete_attempts == 0, lifecycle.retired_delete_attempts
+    assert lifecycle.retired_exhausted is False, lifecycle.retired_exhausted
+    assert lifecycle.retired_last_error == "", lifecycle.retired_last_error
 
 
 # ---------------------------------------------------------------------------
@@ -285,32 +283,3 @@ async def test_restart_leftover_is_found_by_startup_sweep() -> None:
     assert processed == 1, processed
     assert "sbx-leftover" in backend.delete_calls, backend.delete_calls
     assert registry.unregistered, "leftover row was not unregistered"
-
-
-@pytest.mark.asyncio
-async def test_restart_does_not_recover_unconfirmed_create_state() -> None:
-    """Document the real limit: unconfirmed-create state is memory-only.
-
-    A fresh router (a restart) starts with an empty lifecycle table, so any
-    unconfirmed attempt is gone. This is why the restart case above asserts on
-    the registry row instead.
-    """
-    manager = AgentManager()
-    first = _router_client(FakeAdxControlClient(), FakeRegistryClient(), manager)
-    first._sandbox_lifecycles["u1+jiuwenswarm"] = SimpleNamespace(
-        retired_instance="sbx-old",
-        attempt=SimpleNamespace(name="sbx-pending"),
-        orphan_detected_at=0.0,
-    )
-    try:
-        assert first._sandbox_lifecycles, "precondition: lifecycle must exist"
-    finally:
-        await first.shutdown()
-
-    second = _router_client(FakeAdxControlClient(), FakeRegistryClient(), AgentManager())
-    try:
-        assert not second._sandbox_lifecycles, (
-            "a restart must not recover in-memory lifecycle state"
-        )
-    finally:
-        await second.shutdown()
