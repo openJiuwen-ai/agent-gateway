@@ -6,12 +6,22 @@ import base64
 import json
 import os
 import secrets
+from unittest.mock import create_autospec
 
 import pytest
 import yaml
 
 from agent_gateway.common import local_env_config
 from agent_gateway.common.secrets import SecretStore
+from agent_gateway.common.secrets.persistence import (
+    DefaultFileStorageBackend,
+    EnvMediumAdapter,
+    FileMediumAdapter,
+    PersistenceGateway,
+)
+from agent_gateway.common.secrets.persistence.db import DbMediumAdapter
+from agent_gateway.common.secrets.registry import SecretRegistry, StorageLocation
+from agent_gateway.common.secrets.transform import SecretTransform
 
 
 @pytest.fixture(autouse=True)
@@ -206,3 +216,36 @@ def test_requesting_unconfigured_encryption_preserves_previous_value(store_facto
 
     assert path.read_bytes() == original
     assert build().get("sample-token") == "previous"
+
+
+def test_db_entry_uses_injected_adapter(store_factory):
+    _, config, workspace = store_factory
+    location = StorageLocation(medium="db", path="credentials", field="service.token")
+    registry = SecretRegistry(
+        config_dir=config, workspace_dir=workspace, entries={"sample-token": location}
+    )
+    db = create_autospec(DbMediumAdapter, instance=True, spec_set=True)
+    gateway = PersistenceGateway(
+        env_adapter=EnvMediumAdapter(config / ".env"),
+        file_adapter=FileMediumAdapter(config_dir=config, workspace_dir=workspace),
+        default_backend=DefaultFileStorageBackend(config / "secrets_store.json"),
+        db_adapter=db,
+    )
+    store = SecretStore(registry=registry, transform=SecretTransform(), gateway=gateway)
+
+    db.read_raw.return_value = "previous"
+    assert store.get("sample-token") == "previous"
+    db.read_raw.assert_called_once_with(location)
+    store.set("sample-token", "replacement")
+    db.write_raw.assert_called_once_with(location, "replacement")
+    store.delete("sample-token")
+    db.delete_raw.assert_called_once_with(location)
+
+
+@pytest.mark.parametrize("action", ["get", "set", "delete"])
+def test_default_store_reports_unavailable_db_adapter(store_factory, action):
+    build, _, _ = store_factory
+    store = build({"sample-token": {"medium": "db", "path": "credentials"}})
+    args = ("sample-token", "replacement") if action == "set" else ("sample-token",)
+    with pytest.raises(NotImplementedError, match="medium=db.*credentials"):
+        getattr(store, action)(*args)
