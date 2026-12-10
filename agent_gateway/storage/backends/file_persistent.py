@@ -258,6 +258,10 @@ class FilePersistentBackend:
             wrapped = data.get(doc_key)
             if isinstance(wrapped, list):
                 return _json_records(wrapped, path)
+            if doc_key in data:
+                raise StorageUnavailableError(
+                    f"expected JSON array for field {doc_key!r} in {path}"
+                )
             return []
         if isinstance(data, dict) and layout.shape == "map" and layout.key_fields:
             field = layout.key_fields[0]

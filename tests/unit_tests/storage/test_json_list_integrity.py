@@ -50,3 +50,35 @@ async def test_repaired_legacy_array_can_be_updated_without_restarting_store(tmp
     updated = await store.update("jobs", {"id": "old"}, {"enabled": True})
     assert updated == {"id": "old", "enabled": True}
     assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "jobs": [updated]}
+
+
+@pytest.mark.parametrize("invalid_jobs", [{"old": {"enabled": True}}, "legacy", None])
+async def test_create_preserves_document_with_non_array_jobs(tmp_path, invalid_jobs):
+    path = tmp_path / "jobs.json"
+    path.write_text(json.dumps({"version": 1, "jobs": invalid_jobs}), encoding="utf-8")
+    original = path.read_bytes()
+    registry = StoreRegistry()
+    registry.register("jobs", StoreLayout(file=FileLayout(
+        path=str(path), key_fields=("id",), shape="list", json_document_key="jobs",
+    )))
+    store = FilePersistentBackend(registry=registry)
+
+    with pytest.raises(StorageUnavailableError, match="jobs"):
+        await store.create("jobs", {"id": "new"})
+
+    assert path.read_bytes() == original
+
+
+async def test_empty_jobs_array_accepts_first_record(tmp_path):
+    path = tmp_path / "schedule.json"
+    path.write_text('{"version": 1, "scheduled": []}', encoding="utf-8")
+    registry = StoreRegistry()
+    registry.register("jobs", StoreLayout(file=FileLayout(
+        path=str(path), key_fields=("id",), shape="list", json_document_key="scheduled",
+    )))
+    store = FilePersistentBackend(registry=registry)
+
+    await store.create("jobs", {"id": "first"})
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "version": 1, "scheduled": [{"id": "first"}],
+    }
