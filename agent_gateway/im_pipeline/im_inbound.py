@@ -171,14 +171,13 @@ class IMConversationProcessor:
             if user_profile_path is not None
             else get_deepagent_user_md_path()
         )
-        self._model_name, self._model_client_raw, self._model_config_raw = self._load_model_config(model_name)
+        (
+            self._model_name,
+            self._model_client_raw,
+            self._model_config_raw,
+        ) = load_react_model_raw_config(model_name)
         self._llm: Model | None = None
         self._llm_types: tuple[type, type, type] | None = None
-
-    @staticmethod
-    def _load_model_config(model_name_override: str | None = None) -> tuple[str, dict, dict]:
-        """与 react agent 一致的模型配置读取：config.yaml → 环境变量 → 默认值。"""
-        return load_react_model_raw_config(model_name_override)
 
     async def process(
         self,
