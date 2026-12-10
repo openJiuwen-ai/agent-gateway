@@ -167,7 +167,7 @@ class GatewayLock:
             try:
                 lock.acquire()
             except portalocker.exceptions.AlreadyLocked:
-                holder = self._read_holder()
+                holder = self._read_marker(self.lock_path)
                 pid = _holder_pid(holder)
                 if pid == os.getpid():
                     # Self-owned: an os.execv restart reuses the same PID while
@@ -271,21 +271,14 @@ class GatewayLock:
         crashed and released the OS lock, so we return None.
         """
         lock_path = workspace / GATEWAY_LOCK_FILENAME
-        if not lock_path.exists():
+        data = GatewayLock._read_marker(lock_path)
+        pid = _holder_pid(data)
+        if pid <= 0 or not _is_process_alive(pid):
             return None
-        try:
-            data = json.loads(lock_path.read_text(encoding="utf-8"))
-            pid = _holder_pid(data)
-            if pid <= 0 or not _is_process_alive(pid):
-                return None
-            # PID is alive, but the OS lock may have been released after a
-            # crash. Probe the companion OS lock: if we can acquire it, no
-            # Gateway actually holds the workspace despite the stale metadata.
-            if not GatewayLock._is_os_lock_held(workspace):
-                return None
-            return data if isinstance(data, dict) else None
-        except (json.JSONDecodeError, IOError):
+        # A live PID can have been reused after a previous Gateway crashed.
+        if not GatewayLock._is_os_lock_held(workspace):
             return None
+        return data
 
     @staticmethod
     def _is_os_lock_held(workspace: Path) -> bool:
@@ -318,9 +311,10 @@ class GatewayLock:
             pass
         return False
 
-    def _read_holder(self) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _read_marker(path: Path) -> Optional[Dict[str, Any]]:
         try:
-            data = json.loads(self.lock_path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else None
-        except (json.JSONDecodeError, IOError):
+        except (UnicodeDecodeError, json.JSONDecodeError, OSError):
             return None
