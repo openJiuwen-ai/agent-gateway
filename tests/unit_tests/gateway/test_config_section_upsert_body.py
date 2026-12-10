@@ -83,21 +83,33 @@ async def test_memory_repository_delegates_body_upsert() -> None:
         _DictPersistentStore(),
         DbBodySectionCodec(),
     )
+    assert isinstance(repo, SectionDocumentRepository)
 
     saved = await repo.upsert_body({"enabled": True})
     updated = await repo.upsert_body({"enabled": False})
+    await repo.set_forbidden_enabled(True)
+    await repo.merge_forbidden({"keywords": ["secret"]})
+    await repo.merge_forbidden_description({"zh": "禁止项"})
 
     assert saved.revision == 1
     assert saved.body == {"enabled": True}
     assert saved.source == "manager"
     assert updated.revision == 2
     assert updated.body == {"enabled": False}
-    assert await repo.get_body() == {"enabled": False}
+    assert await repo.get_body() == {
+        "enabled": False,
+        "forbidden_memory_definition": {
+            "enabled": True,
+            "keywords": ["secret"],
+            "description": {"zh": "禁止项"},
+        },
+    }
 
 
 @pytest.mark.asyncio
 async def test_permissions_repository_delegates_body_upsert() -> None:
     repo = PermissionsConfigRepository(_DictPersistentStore(), YamlSectionCodec())
+    assert isinstance(repo, SectionDocumentRepository)
 
     await repo.upsert_body({"enabled": True})
     await repo.upsert_body({"enabled": False})
