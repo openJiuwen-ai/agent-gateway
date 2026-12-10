@@ -242,7 +242,7 @@ class SshRelay:
         before the ADX instance is reachable.
         """
         conn = await self._connect_until_ready(instance_id, user_id=user_id)
-        await self._close_and_wait(conn, label="probe")
+        await self._close_backend(conn, label="probe")
 
     async def _connect_until_ready(
         self, instance_id: str, *, user_id: str = "", session_id: str = "",
@@ -269,7 +269,7 @@ class SshRelay:
         try:
             return await self._relay_over_connection(session, conn)
         finally:
-            await self._close_and_wait(conn, label="connection")
+            await self._close_backend(conn, label="connection")
 
     @staticmethod
     def _build_backend_process_kwargs(session: Any, process: Any) -> dict[str, Any]:
@@ -286,12 +286,9 @@ class SshRelay:
 
     @staticmethod
     async def _cancel_and_wait_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:
-        task_list = list(tasks)
-        if not task_list:
-            return
-        for task in task_list:
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*task_list, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _relay_over_connection(self, session: Any, conn: Any) -> int:
         process = session.process
@@ -333,14 +330,14 @@ class SshRelay:
             await self._cancel_and_wait_tasks(pumps)
             raise
         finally:
-            await self._close_backend(backend)
+            await self._close_backend(backend, label="backend")
             self._exit_northbound(process, backend.exit_status)
 
         exit_status = backend.exit_status
         return int(exit_status) if exit_status is not None else 0
 
     @staticmethod
-    async def _close_and_wait(resource: Any, *, label: str) -> None:
+    async def _close_backend(resource: Any, *, label: str) -> None:
         try:
             resource.close()
         except Exception:  # noqa: BLE001
@@ -351,10 +348,6 @@ class SshRelay:
             logger.debug(
                 "[SshRelay] %s.wait_closed failed", label, exc_info=True
             )
-
-    @classmethod
-    async def _close_backend(cls, backend: Any) -> None:
-        await cls._close_and_wait(backend, label="backend")
 
     @staticmethod
     def _exit_northbound(process: Any, exit_status: Any) -> None:
