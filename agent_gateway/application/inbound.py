@@ -120,7 +120,7 @@ def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
     )
 
     # 登录模型的凭据在这里挂上，随请求带给AgentServer
-    if apply_model_auth and method_val not in SKILL_HUB_PUBLISH_METHODS:
+    if apply_model_auth:
         _normalize_model_auth(params, msg)
 
     normalized = Message(
