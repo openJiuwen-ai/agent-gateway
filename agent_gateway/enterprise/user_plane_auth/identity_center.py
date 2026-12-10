@@ -12,12 +12,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from http.cookies import CookieError, SimpleCookie
-from typing import Any, Mapping
+from typing import Any
 from urllib.parse import unquote
 
 import httpx
+
+from agent_gateway.extensions.auth.common import header_values
 
 _SESSION_PATH = "/v1/auth/user-session"
 _USER_SURFACE_HEADER = "X-Jiuwen-Web-Surface"
@@ -44,18 +47,6 @@ class IdentityCenterUser:
 
     user_id: str
     groups: Mapping[str, str] = field(default_factory=dict)
-
-
-def header_values(headers: Any, name: str) -> list[str]:
-    """某个请求头的全部值。兼容 Starlette、websockets 和普通映射三种头容器。"""
-    for getter in ("getlist", "get_all"):
-        get_values = getattr(headers, getter, None)
-        if callable(get_values):
-            return [str(value) for value in get_values(name)]
-    items = getattr(headers, "items", None)
-    if not callable(items):
-        return []
-    return [str(value) for key, value in items() if str(key).lower() == name.lower()]
 
 
 def platform_credential(headers: Any) -> str:
