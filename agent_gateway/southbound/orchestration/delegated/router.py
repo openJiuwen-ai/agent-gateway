@@ -506,6 +506,65 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={},
         )
 
+    def _should_reroute_after_error(
+        self,
+        exc: BaseException,
+        *,
+        envelope: E2AEnvelope,
+        session_id: str,
+        kind: str,
+        reroute_reason: str,
+        already_progressed: bool = False,
+    ) -> bool:
+        if already_progressed or not _is_http_retryable(exc):
+            return False
+        if not _may_resend(exc, str(envelope.method or "")):
+            logger.warning(
+                "[RuntimeRouted] %s http failed but NOT resent "
+                "(may have executed): method=%s session=%s err=%s",
+                kind,
+                envelope.method,
+                session_id,
+                exc,
+            )
+            return False
+        logger.warning("[RuntimeRouted] %s, re-route: session=%s err=%s", reroute_reason, session_id, exc)
+        return True
+
+    def _acquire_stream_keepalive(
+        self,
+        key: tuple[str, str, str, str | None],
+        *,
+        route_id: str,
+        base_url: str,
+        task_name: str,
+    ) -> _StreamKeepalive:
+        keepalive = self._stream_keepalives.get(key)
+        if keepalive is None:
+            task = asyncio.create_task(self._keep_stream_affinity(key, route_id, base_url), name=task_name)
+            keepalive = self._stream_keepalives[key] = _StreamKeepalive(task)
+        else:
+            keepalive.users += 1
+        return keepalive
+
+    async def _release_stream_keepalive(
+        self,
+        key: tuple[str, str, str, str | None],
+        keepalive: _StreamKeepalive,
+    ) -> int:
+        keepalive.users -= 1
+        remaining = keepalive.users
+        if remaining > 0:
+            return remaining
+        if self._stream_keepalives.get(key) is keepalive:
+            self._stream_keepalives.pop(key, None)
+        # Timeout can call release from inside the keepalive task itself.
+        # Cancelling/awaiting the current task recurses on runner shutdown.
+        if asyncio.current_task() is not keepalive.task:
+            keepalive.task.cancel()
+            await asyncio.gather(keepalive.task, return_exceptions=True)
+        return remaining
+
     async def send_request(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
@@ -598,25 +657,17 @@ class DelegatedRouter(SouthboundAgentClient):
                 envelope, base_url=base_url, timeout=timeout,
             )
         except Exception as exc:
-            if not _is_http_retryable(exc):
-                raise
-            if not _may_resend(exc, str(envelope.method or "")):
-                # 请求可能已被 Pod 执行，只是响应丢了（ReadError/ReadTimeout/5xx）。
-                # 对 session.create、session.rename、command.* 这类方法重发会造成
-                # 重复创建/重复执行，宁可把错误交给调用方重试（由人决定）。
-                logger.warning(
-                    "[RuntimeRouted] unary http failed but NOT resent "
-                    "(may have executed): method=%s session=%s err=%s",
-                    envelope.method,
-                    session_id,
-                    exc,
-                )
-                raise
-            logger.warning(
-                "[RuntimeRouted] unary http failed, re-route: session=%s err=%s",
-                session_id,
+            # 请求可能已被 Pod 执行，只是响应丢了（ReadError/ReadTimeout/5xx）。
+            # 对 session.create、session.rename、command.* 这类方法重发会造成
+            # 重复创建/重复执行，宁可把错误交给调用方重试（由人决定）。
+            if not self._should_reroute_after_error(
                 exc,
-            )
+                envelope=envelope,
+                session_id=session_id,
+                kind="unary",
+                reroute_reason="unary http failed",
+            ):
+                raise
             base_url, route_id = await self._route_with_retry(
                 session_id=session_id,
                 group_id=group_id,
@@ -745,25 +796,18 @@ class DelegatedRouter(SouthboundAgentClient):
                 yielded += 1
                 yield chunk
         except Exception as exc:
-            if yielded or not _is_http_retryable(exc):
-                raise
-            if not _may_resend(exc, str(envelope.method or "")):
-                # 与 unary 同口径：首帧前失败也不证明业务没执行。ReadError/
-                # ReadTimeout 可能意味着 Pod 已在跑 chat.send，重发会让同一会话
-                # 执行两次（模型调用成本翻倍、产生重复副作用）。
-                logger.warning(
-                    "[RuntimeRouted] stream http failed but NOT resent "
-                    "(may have executed): method=%s session=%s err=%s",
-                    envelope.method,
-                    session_id,
-                    exc,
-                )
-                raise
-            logger.warning(
-                "[RuntimeRouted] stream http failed before first chunk, re-route: session=%s err=%s",
-                session_id,
+            # 与 unary 同口径：首帧前失败也不证明业务没执行。ReadError/
+            # ReadTimeout 可能意味着 Pod 已在跑 chat.send，重发会让同一会话
+            # 执行两次（模型调用成本翻倍、产生重复副作用）。
+            if not self._should_reroute_after_error(
                 exc,
-            )
+                envelope=envelope,
+                session_id=session_id,
+                kind="stream",
+                reroute_reason="stream http failed before first chunk",
+                already_progressed=bool(yielded),
+            ):
+                raise
             # 重试复用同一 envelope/request_id：上一次尝试的生成器 finally 已把
             # 该 rid 标记「已取消」（TTL 2s），不清掉的话重试流的全部 chunk 会
             # 被 _should_drop_stream_chunk 当残余帧丢弃——前端只看到空完成。
@@ -812,15 +856,12 @@ class DelegatedRouter(SouthboundAgentClient):
         key = (session_id, group_id, bot_id, user_id)
         keepalive = None
         if self._touch_interval_seconds > 0:
-            keepalive = self._stream_keepalives.get(key)
-            if keepalive is None:
-                task = asyncio.create_task(
-                    self._keep_stream_affinity(key, route_id, base_url),
-                    name="runtime-stream-keepalive",
-                )
-                keepalive = self._stream_keepalives[key] = _StreamKeepalive(task)
-            else:
-                keepalive.users += 1
+            keepalive = self._acquire_stream_keepalive(
+                key,
+                route_id=route_id,
+                base_url=base_url,
+                task_name="runtime-stream-keepalive",
+            )
         try:
             async for chunk in self._http.send_request_stream(envelope, base_url=base_url):
                 payload = getattr(chunk, "payload", None)
@@ -844,11 +885,7 @@ class DelegatedRouter(SouthboundAgentClient):
             if not streams:
                 self._session_stream_bases.pop(session_id, None)
             if keepalive is not None:
-                keepalive.users -= 1
-                if keepalive.users == 0 and self._stream_keepalives.get(key) is keepalive:
-                    self._stream_keepalives.pop(key)
-                    keepalive.task.cancel()
-                    await asyncio.gather(keepalive.task, return_exceptions=True)
+                await self._release_stream_keepalive(key, keepalive)
 
     def hold_busy_session_affinity(
         self,
@@ -885,15 +922,12 @@ class DelegatedRouter(SouthboundAgentClient):
         # Same key shape as ``_stream_with_touch`` so we bump that keepalive
         # instead of starting a second touch loop for one session slot.
         key = (session_id, group_id, bot_id, user_id)
-        keepalive = self._stream_keepalives.get(key)
-        if keepalive is None:
-            task = asyncio.create_task(
-                self._keep_stream_affinity(key, route_id, base_url),
-                name="runtime-team-busy-keepalive",
-            )
-            keepalive = self._stream_keepalives[key] = _StreamKeepalive(task)
-        else:
-            keepalive.users += 1
+        keepalive = self._acquire_stream_keepalive(
+            key,
+            route_id=route_id,
+            base_url=base_url,
+            task_name="runtime-team-busy-keepalive",
+        )
         self._busy_holds[sid] = _BusyHoldState(key=key, expires_at=expires_at)
         logger.info(
             "[RuntimeRouted] team busy affinity hold: session=%s users=%s ttl=%.0fs",
@@ -918,22 +952,12 @@ class DelegatedRouter(SouthboundAgentClient):
                 sid,
             )
             return
-        keepalive.users -= 1
+        remaining = await self._release_stream_keepalive(key, keepalive)
         logger.info(
             "[RuntimeRouted] team busy affinity release: session=%s users=%s",
             sid,
-            keepalive.users,
+            remaining,
         )
-        if keepalive.users > 0:
-            return
-        if self._stream_keepalives.get(key) is keepalive:
-            self._stream_keepalives.pop(key, None)
-        # Timeout can call release from inside the keepalive task itself.
-        # Cancelling/awaiting the current task recurses on runner shutdown.
-        if asyncio.current_task() is keepalive.task:
-            return
-        keepalive.task.cancel()
-        await asyncio.gather(keepalive.task, return_exceptions=True)
 
     async def _keep_stream_affinity(
         self, key: tuple[str, str, str, str | None], route_id: str, base_url: str,
