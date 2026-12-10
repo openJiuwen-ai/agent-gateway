@@ -400,3 +400,42 @@ def test_main_rejects_a_lock_held_by_another_process_without_releasing_it(
         _stop_lock_holder(holder)
 
     _assert_lock_is_released(tmp_path)
+
+
+@pytest.mark.parametrize("failure_phase", ["acquire", "release"])
+def test_workspace_lock_marker_write_failure_allows_process_takeover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_phase: str
+) -> None:
+    from agent_gateway.gateway_lock import GatewayLock
+
+    lock = GatewayLock(tmp_path)
+    original_write = Path.write_text
+    failed_writes = []
+
+    def reject_marker(path, *args, **kwargs):
+        if path == lock.lock_path:
+            failed_writes.append(path)
+            raise PermissionError("marker is read-only")
+        return original_write(path, *args, **kwargs)
+
+    if failure_phase == "release":
+        assert lock.acquire(timeout=0)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "write_text", reject_marker)
+            if failure_phase == "acquire":
+                assert not lock.acquire(timeout=0)
+            else:
+                lock.release()
+        assert failed_writes == [lock.lock_path]
+        probe = subprocess.run(
+            [sys.executable, "-c", _LOCK_PROBE_SCRIPT, str(tmp_path)],
+            env=_isolated_python_env(tmp_path),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        assert probe.returncode == 0, (probe.stdout, probe.stderr)
+        assert "acquired" in probe.stdout.splitlines()
+    finally:
+        lock.release()
