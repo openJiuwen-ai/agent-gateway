@@ -2,13 +2,13 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import logging
 import os
 from pathlib import Path
 import signal
 from types import FrameType
-from typing import Any, NoReturn
+from typing import NoReturn
 
 from agent_gateway.gateway_lock import GatewayLock
 
@@ -41,7 +41,6 @@ async def run_with_shutdown_signals(
     """Run on the main thread with idempotent signal-driven shutdown."""
     loop = asyncio.get_running_loop()
     shutdown_event = asyncio.Event()
-    previous_handlers: dict[signal.Signals, Any] = {}
     shutdown_requested = False
 
     def request_shutdown(signum: int, frame: FrameType | None) -> None:
@@ -56,12 +55,10 @@ async def run_with_shutdown_signals(
         loop.call_soon_threadsafe(shutdown_event.set)
 
     try:
-        for signum in (signal.SIGINT, signal.SIGTERM):
-            previous_handlers[signum] = signal.signal(signum, request_shutdown)
-        await run(shutdown_event)
+        with ExitStack() as restore:
+            for signum in (signal.SIGINT, signal.SIGTERM):
+                previous = signal.signal(signum, request_shutdown)
+                restore.callback(signal.signal, signum, previous)
+            await run(shutdown_event)
     finally:
-        try:
-            for signum, handler in previous_handlers.items():
-                signal.signal(signum, handler)
-        finally:
-            await cleanup()
+        await cleanup()

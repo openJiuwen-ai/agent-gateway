@@ -89,6 +89,34 @@ async def test_run_failure_restores_signals_and_cleans_up() -> None:
 
 
 @pytest.mark.asyncio
+async def test_restore_failure_still_attempts_other_handler_and_cleans_up(monkeypatch):
+    from agent_gateway.startup import lifecycle
+
+    originals = {number: object() for number in (signal.SIGINT, signal.SIGTERM)}
+    restored = []
+    cleaned = []
+
+    def install(number, handler):
+        if handler is originals[number]:
+            restored.append(number)
+            if len(restored) == 1:
+                raise OSError("restore failed")
+        return originals[number]
+
+    async def run(shutdown_event):
+        pass
+
+    async def cleanup():
+        cleaned.append(True)
+
+    monkeypatch.setattr(lifecycle.signal, "signal", install)
+    with pytest.raises(OSError, match="restore failed"):
+        await lifecycle.run_with_shutdown_signals(run, cleanup)
+    assert set(restored) == set(originals)
+    assert cleaned == [True]
+
+
+@pytest.mark.asyncio
 async def test_partial_signal_installation_is_restored(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway.startup import lifecycle
 
