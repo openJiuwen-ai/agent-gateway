@@ -2,7 +2,7 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import logging
 import os
 from pathlib import Path
@@ -61,7 +61,8 @@ async def run_with_shutdown_signals(
         await run(shutdown_event)
     finally:
         try:
-            for signum, handler in previous_handlers.items():
-                signal.signal(signum, handler)
+            with ExitStack() as restore:
+                for signum, handler in reversed(previous_handlers.items()):
+                    restore.callback(signal.signal, signum, handler)
         finally:
             await cleanup()

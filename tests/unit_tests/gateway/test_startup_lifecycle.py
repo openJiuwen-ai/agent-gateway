@@ -115,3 +115,31 @@ async def test_partial_signal_installation_is_restored(monkeypatch: pytest.Monke
         assert cleaned.is_set()
     finally:
         real_signal(signal.SIGINT, original)
+
+
+@pytest.mark.asyncio
+async def test_restore_failure_still_restores_other_signal_and_runs_cleanup(monkeypatch):
+    from agent_gateway.startup import lifecycle
+
+    restored = []
+    cleaned = []
+    original = object()
+
+    def register(number, handler):
+        if handler is original:
+            restored.append(number)
+            if number == signal.SIGINT:
+                raise OSError("restore interrupted")
+        return original
+
+    async def run(event):
+        pass
+
+    async def cleanup():
+        cleaned.append(True)
+
+    monkeypatch.setattr(lifecycle.signal, "signal", register)
+    with pytest.raises(OSError, match="restore interrupted"):
+        await lifecycle.run_with_shutdown_signals(run, cleanup)
+    assert restored == [signal.SIGINT, signal.SIGTERM]
+    assert cleaned == [True]
