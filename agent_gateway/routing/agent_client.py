@@ -283,8 +283,7 @@ class WebSocketAgentServerClient(AgentServerClient):
         uri: str,
         extra_headers: Mapping[str, str] | None = None,
     ) -> None:
-        with (trace_operation("gw.agent.ws.connect")
-              if current_request_trace() is not None else nullcontext(None)) as operation:
+        with trace_operation("gw.agent.ws.connect") as operation:
             # Initial connection and its startup retries own connection setup until
             # one attempt finishes. Proxy requests must not start another attempt.
             self._reconnect_enabled = False

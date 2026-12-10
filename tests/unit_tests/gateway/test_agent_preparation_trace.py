@@ -680,7 +680,11 @@ async def test_ws_reconnect_does_not_reuse_router_sdk_headers(monkeypatch):
     _check_trace_headers(calls[0], first_span)
     client._ws = None
     await client._ensure_connected_for_request()
-    assert calls[1] == {'Authorization': 'Bearer token'}
+    # Reconnect builds a fresh connection span, so it carries a new trace
+    # rather than reusing the finished request's trace.
+    assert calls[1].get('Authorization') == 'Bearer token'
+    assert 'traceparent' in calls[1], 'reconnect must carry a fresh trace'
+    assert calls[1]['traceparent'].split('-')[1] != parent.trace_id
     await client.disconnect()
     parent.finish('success')
     runtime.provider.shutdown()
