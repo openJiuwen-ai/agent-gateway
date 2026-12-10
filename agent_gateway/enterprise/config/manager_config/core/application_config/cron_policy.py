@@ -24,7 +24,7 @@ def _require_limit(raw: Any) -> int:
         raise ValueError("max_jobs_per_user must be an integer >= 0")
     try:
         value = int(raw)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError("max_jobs_per_user must be an integer >= 0") from exc
     if value < 0:
         raise ValueError("max_jobs_per_user must be an integer >= 0")

@@ -21,7 +21,7 @@ def coerce_max_jobs_per_user(
         return default
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if value < 0:
         return default
