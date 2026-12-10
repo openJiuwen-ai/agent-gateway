@@ -29,3 +29,10 @@ def test_absent_anchor_preserves_available_window_and_skips_echo():
     page = [message("a"), message("b", "bot")]
     assert poll(page, "expired") == (["a"], "b")
     assert poll([], "b") == ([], "b")
+
+
+def test_unanchored_latest_page_sets_baseline_without_replaying_history():
+    page = [message("old"), message("recent")]
+    assert select_new_messages(page, "unavailable", account="reader", latest_page=True) == ([], "recent")
+    page.append(message("next"))
+    assert poll(page, "recent") == (["next"], "next")

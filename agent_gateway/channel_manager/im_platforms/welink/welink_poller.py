@@ -411,6 +411,7 @@ class WelinkPoller:
             cursor,
             account=self._account,
             ignore_senders=assistants,
+            latest_page=catch_up,
         )
         self._history_checked.add(group_id)
         if advanced and advanced != cursor and not newer:

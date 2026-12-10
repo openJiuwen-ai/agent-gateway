@@ -329,6 +329,7 @@ def select_new_messages(
     *,
     account: str,
     ignore_senders: set[str] | None = None,
+    latest_page: bool = False,
 ) -> tuple[list[WelinkHistoryMessage], str | None]:
     """Keep the reading account's own texts. Drop the assistant echo and anything at or before the cursor.
 
@@ -356,7 +357,13 @@ def select_new_messages(
         advanced = max(ahead, key=lambda item: int(item.message_id)).message_id if ahead else cursor
         return deliver, advanced
     # Opaque IDs only have an order within the returned history page.
-    start = next((i + 1 for i, item in enumerate(messages) if item.message_id == cursor), 0)
+    start = next((i + 1 for i, item in enumerate(messages) if item.message_id == cursor), None)
+    if start is None:
+        # A latest-page fetch has no ordering guarantee relative to an opaque checkpoint.
+        if latest_page and messages:
+            return [], messages[-1].message_id
+        # A forward query can legitimately exclude its anchor.
+        start = 0
     deliver = [item for item in messages[start:] if item.sender_id.strip() not in ignored]
     advanced = messages[-1].message_id if messages else cursor
     return deliver, advanced
