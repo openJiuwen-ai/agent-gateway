@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import httpx
-
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.constants import (
     E2A_RESPONSE_KIND_ACP_OUTPUT_REQUEST,
@@ -22,18 +21,18 @@ from e2a.constants import (
 from e2a.models import E2AEnvelope
 from e2a.wire_codec import (
     encode_agent_chunk_for_wire,
-    is_e2a_response_wire_dict,
     parse_agent_server_wire_chunk,
 )
 
 from agent_gateway.enterprise.plane import require_gateway_link_profile
+from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
 from agent_gateway.southbound.data.rest_map import (
+    AssembledRestRequest,
     HttpMethodNotHandled,
     RestAssemblyError,
     assemble_rest_request,
     normalize_agent_http_base,
 )
-from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
 
 if TYPE_CHECKING:
     from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
@@ -66,25 +65,59 @@ _PUSH_TERMINATED_EVENT_TYPE = "gateway.push_terminated"
 _CANCELLED_RID_TTL_SECONDS = 2.0
 
 
-def _http_method_not_handled(envelope: E2AEnvelope, message: str) -> AgentResponse:
-    """没有专用网址时直接回给调用方，不再发往 Agent。"""
+def _error_agent_response(envelope: E2AEnvelope, *, message: str, code: str) -> AgentResponse:
     return AgentResponse(
         request_id=str(envelope.request_id or ""),
         channel_id=str(envelope.channel or "web"),
         ok=False,
-        payload={"error": message, "code": "HTTP_METHOD_NOT_HANDLED"},
+        payload={"error": message, "code": code},
     )
 
 
-def _http_method_not_handled_chunk(
-    envelope: E2AEnvelope, message: str
-) -> AgentResponseChunk:
+def _error_agent_chunk(envelope: E2AEnvelope, *, message: str, code: str) -> AgentResponseChunk:
     return AgentResponseChunk(
         request_id=str(envelope.request_id or ""),
         channel_id=str(envelope.channel or "web"),
-        payload={"error": message, "code": "HTTP_METHOD_NOT_HANDLED"},
+        payload={"error": message, "code": code},
         is_complete=True,
     )
+
+
+async def _cancel_and_clear_tasks(tasks: set[asyncio.Task[None]]) -> None:
+    pending = list(tasks)
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+    tasks.clear()
+
+
+def _parse_sse_frame_to_chunk(frame: dict[str, Any], *, rid: str, channel_id: str) -> AgentResponseChunk | None:
+    if "ok" in frame and "is_complete" not in frame:
+        # AgentResponse 形状帧（unary 错误/收尾帧，如服务端流式处理异常回包）。
+        # 转成终态 chunk 继续外发，避免整帧丢弃导致错误静默丢失。
+        ok = bool(frame.get("ok"))
+        raw_payload = frame.get("payload")
+        payload = dict(raw_payload) if isinstance(raw_payload, dict) else {}
+        if not ok:
+            payload.setdefault("event_type", "chat.error")
+            payload.setdefault("error", str(payload.get("error") or "Runtime execution failed"))
+        chunk = AgentResponseChunk(
+            request_id=str(frame.get("request_id") or rid),
+            channel_id=str(frame.get("channel_id") or channel_id),
+            payload=payload,
+            is_complete=True,
+            metadata=frame.get("metadata") or {},
+        )
+    else:
+        try:
+            chunk = parse_agent_server_wire_chunk(frame)
+        except Exception:
+            logger.exception("[HttpSseAgentServerClient] SSE 帧无法按 E2A chunk 解析 request_id=%s", rid)
+            return None
+    if not chunk.channel_id:
+        chunk.channel_id = channel_id
+    return chunk
 
 
 def http_unary_to_agent_response(
@@ -344,22 +377,13 @@ class HttpSseConnection:
                 await task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
-        handlers = list(self._push_handlers)
-        for handler_task in handlers:
-            handler_task.cancel()
-        await asyncio.gather(*handlers, return_exceptions=True)
-        self._push_handlers.clear()
+        await _cancel_and_clear_tasks(self._push_handlers)
 
     async def disconnect(self) -> None:
         self._running = False
         self._server_ready = False
         await self._stop_push_tasks()
-        cleanup_tasks = list(self._cleanup_tasks)
-        for cleanup_task in cleanup_tasks:
-            cleanup_task.cancel()
-        if cleanup_tasks:
-            await asyncio.gather(*cleanup_tasks, return_exceptions=True)
-        self._cleanup_tasks.clear()
+        await _cancel_and_clear_tasks(self._cleanup_tasks)
         if self._owns_http and self._http is not None:
             await self._http.aclose()
             self._http = None
@@ -368,6 +392,46 @@ class HttpSseConnection:
         self._cancelled_request_ids.clear()
         logger.info("[HttpSseAgentServerClient] 已断开")
 
+    async def _prepare_rest_call(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        base_url: str | None,
+        is_stream: bool,
+    ) -> tuple[AssembledRestRequest | None, tuple[str, str] | None]:
+        mode = "stream" if is_stream else "unary"
+        api_root = self._resolve_api_root(base_url)
+        envelope.is_stream = is_stream
+        try:
+            assembled = await self._assemble_request(envelope, api_root)
+        except HttpMethodNotHandled as exc:
+            logger.info(
+                "[E2A][out][http][%s] request_id=%s method=%s 没有 HTTP 处理",
+                mode,
+                envelope.request_id,
+                envelope.method,
+            )
+            return None, (str(exc), "HTTP_METHOD_NOT_HANDLED")
+        except RestAssemblyError as exc:
+            logger.info(
+                "[E2A][out][http][%s] request_id=%s method=%s REST 组装失败: %s",
+                mode,
+                envelope.request_id,
+                envelope.method,
+                exc,
+            )
+            return None, (str(exc), "BAD_REQUEST")
+        logger.info(
+            "[E2A][out][http][%s] request_id=%s method=%s %s %s rpc=%s",
+            mode,
+            str(envelope.request_id or ""),
+            envelope.method,
+            assembled.verb,
+            assembled.url,
+            assembled.used_rpc_fallback,
+        )
+        return assembled, None
+
     async def send_request(
         self,
         envelope: E2AEnvelope,
@@ -375,41 +439,13 @@ class HttpSseConnection:
         base_url: str | None = None,
         timeout: float | None = None,
     ) -> AgentResponse:
-        api_root = self._resolve_api_root(base_url)
-        envelope.is_stream = False
-        try:
-            assembled = await self._assemble_request(envelope, api_root)
-        except HttpMethodNotHandled as exc:
-            logger.info(
-                "[E2A][out][http][unary] request_id=%s method=%s 没有 HTTP 处理",
-                envelope.request_id,
-                envelope.method,
-            )
-            return _http_method_not_handled(envelope, str(exc))
-        except RestAssemblyError as exc:
-            logger.info(
-                "[E2A][out][http][unary] request_id=%s method=%s REST 组装失败: %s",
-                envelope.request_id,
-                envelope.method,
-                exc,
-            )
-            return AgentResponse(
-                request_id=str(envelope.request_id or ""),
-                channel_id=str(envelope.channel or "web"),
-                ok=False,
-                payload={"error": str(exc), "code": "BAD_REQUEST"},
-            )
+        assembled, error = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=False)
+        if error is not None or assembled is None:
+            message, code = error or ("REST assembly failed", "BAD_REQUEST")
+            return _error_agent_response(envelope, message=message, code=code)
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
-        logger.info(
-            "[E2A][out][http][unary] request_id=%s method=%s %s %s rpc=%s",
-            rid,
-            envelope.method,
-            assembled.verb,
-            assembled.url,
-            assembled.used_rpc_fallback,
-        )
         response = await http.request(
             assembled.verb,
             assembled.url,
@@ -475,43 +511,14 @@ class HttpSseConnection:
     async def send_request_stream(
         self, envelope: E2AEnvelope, *, base_url: str | None = None
     ) -> AsyncIterator[AgentResponseChunk]:
-        api_root = self._resolve_api_root(base_url)
-        envelope.is_stream = True
-        try:
-            assembled = await self._assemble_request(envelope, api_root)
-        except HttpMethodNotHandled as exc:
-            logger.info(
-                "[E2A][out][http][stream] request_id=%s method=%s 没有 HTTP 处理",
-                envelope.request_id,
-                envelope.method,
-            )
-            yield _http_method_not_handled_chunk(envelope, str(exc))
-            return
-        except RestAssemblyError as exc:
-            logger.info(
-                "[E2A][out][http][stream] request_id=%s method=%s REST 组装失败: %s",
-                envelope.request_id,
-                envelope.method,
-                exc,
-            )
-            yield AgentResponseChunk(
-                request_id=str(envelope.request_id or ""),
-                channel_id=str(envelope.channel or "web"),
-                payload={"error": str(exc), "code": "BAD_REQUEST"},
-                is_complete=True,
-            )
+        assembled, error = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=True)
+        if error is not None or assembled is None:
+            message, code = error or ("REST assembly failed", "BAD_REQUEST")
+            yield _error_agent_chunk(envelope, message=message, code=code)
             return
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
-        logger.info(
-            "[E2A][out][http][stream] request_id=%s method=%s %s %s rpc=%s",
-            rid,
-            envelope.method,
-            assembled.verb,
-            assembled.url,
-            assembled.used_rpc_fallback,
-        )
         # Concurrent streams for the same session must coexist (parent chat +
         # steer short receipt). Never cancel a peer stream when opening another.
         timeout = httpx.Timeout(_STREAM_READ_TIMEOUT, connect=_CONNECT_TIMEOUT_SECONDS)
@@ -540,41 +547,9 @@ class HttpSseConnection:
                     )
                     return
                 async for frame in iter_sse_data_frames(response):
-                    if (
-                        isinstance(frame, dict)
-                        and "ok" in frame
-                        and "is_complete" not in frame
-                    ):
-                        # AgentResponse 形状帧（unary 错误/收尾帧，如服务端
-                        # 流式处理异常回包）。转成终态 chunk 继续外发，不允许
-                        # 整帧丢弃——丢帧会让错误静默丢失（前端只看到
-                        # total_chunks=0 的"正常完成"，什么也不显示）。
-                        ok = bool(frame.get("ok"))
-                        raw_payload = frame.get("payload")
-                        payload = dict(raw_payload) if isinstance(raw_payload, dict) else {}
-                        if not ok:
-                            payload.setdefault("event_type", "chat.error")
-                            payload.setdefault(
-                                "error", str(payload.get("error") or "Runtime execution failed")
-                            )
-                        chunk = AgentResponseChunk(
-                            request_id=str(frame.get("request_id") or rid),
-                            channel_id=str(frame.get("channel_id") or channel_id),
-                            payload=payload,
-                            is_complete=True,
-                            metadata=frame.get("metadata") or {},
-                        )
-                    else:
-                        try:
-                            chunk = parse_agent_server_wire_chunk(frame)
-                        except Exception:
-                            logger.exception(
-                                "[HttpSseAgentServerClient] SSE 帧无法按 E2A chunk 解析 request_id=%s",
-                                rid,
-                            )
-                            continue
-                    if not chunk.channel_id:
-                        chunk.channel_id = channel_id
+                    chunk = _parse_sse_frame_to_chunk(frame, rid=rid, channel_id=channel_id)
+                    if chunk is None:
+                        continue
                     chunk_rid = str(chunk.request_id or rid)
                     if self._should_drop_stream_chunk(
                         envelope_rid=rid, chunk_rid=chunk_rid
@@ -737,6 +712,18 @@ def _raise_for_pod_http_error(
         response.raise_for_status()
 
 
+def _http_error_payload(request_id: str, message: str) -> dict[str, Any]:
+    return {
+        "request_id": request_id,
+        "ok": False,
+        "error": {
+            "code": "HTTP_ERROR",
+            "message": message,
+            "details": {},
+        },
+    }
+
+
 def _response_json(response: httpx.Response, *, request_id: str) -> dict[str, Any]:
     try:
         parsed = response.json()
@@ -744,15 +731,7 @@ def _response_json(response: httpx.Response, *, request_id: str) -> dict[str, An
             return parsed
     except Exception:  # noqa: BLE001
         pass
-    return {
-        "request_id": request_id,
-        "ok": False,
-        "error": {
-            "code": "HTTP_ERROR",
-            "message": f"status={response.status_code} non-json body",
-            "details": {},
-        },
-    }
+    return _http_error_payload(request_id, f"status={response.status_code} non-json body")
 
 
 def _bytes_json(body: bytes, *, request_id: str) -> dict[str, Any]:
@@ -762,8 +741,4 @@ def _bytes_json(body: bytes, *, request_id: str) -> dict[str, Any]:
             return parsed
     except Exception:  # noqa: BLE001
         pass
-    return {
-        "request_id": request_id,
-        "ok": False,
-        "error": {"code": "HTTP_ERROR", "message": "stream open failed", "details": {}},
-    }
+    return _http_error_payload(request_id, "stream open failed")

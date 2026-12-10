@@ -6,12 +6,13 @@ from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-
 from e2a.models import E2AEnvelope
+
 from agent_gateway.southbound.contracts import ConnectionTarget, DeliveryState, TransportError, TransportKind
 from agent_gateway.southbound.data.connection_pool import ConnectionPool
 from agent_gateway.southbound.data.http_sse import HttpSseConnection
 from agent_gateway.southbound.data.push_hub import EndpointPushPool, sourced_push_handler
+from agent_gateway.southbound.data.rest_map import HttpMethodNotHandled, RestAssemblyError
 from agent_gateway.southbound.data.transport import AgentDataTransport
 
 
@@ -82,6 +83,38 @@ async def test_http_transport_unary_and_stream_preserve_wire_and_source(monkeypa
             assert chunk.source.target is target
         await transport.close()
         assert not http.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raised", "expected_code"),
+    [
+        (HttpMethodNotHandled("unsupported method"), "HTTP_METHOD_NOT_HANDLED"),
+        (RestAssemblyError("missing path param"), "BAD_REQUEST"),
+    ],
+)
+async def test_http_sse_rest_preparation_errors_map_consistently_for_unary_and_stream(
+    raised,
+    expected_code,
+    monkeypatch,
+):
+    connection = HttpSseConnection()
+    monkeypatch.setattr(connection, "_resolve_api_root", lambda _base=None: "http://pod/api/v1")
+    monkeypatch.setattr(connection, "_assemble_request", AsyncMock(side_effect=raised))
+
+    unary_resp = await connection.send_request(E2AEnvelope(method="custom.op", request_id="req-u", channel="web"))
+    assert unary_resp.ok is False
+    assert unary_resp.payload["code"] == expected_code
+
+    chunks = [
+        chunk
+        async for chunk in connection.send_request_stream(
+            E2AEnvelope(method="custom.op", request_id="req-s", channel="web")
+        )
+    ]
+    assert len(chunks) == 1
+    assert chunks[0].is_complete is True
+    assert chunks[0].payload["code"] == expected_code
 
 
 @pytest.mark.asyncio
