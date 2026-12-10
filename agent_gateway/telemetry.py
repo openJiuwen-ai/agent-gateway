@@ -65,6 +65,21 @@ _TRACESTATE_MEMBER = re.compile(
     r"=([\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255}[\x21-\x2b\x2d-\x3c\x3e-\x7e])",
 )
 
+# Span name for one accepted request; the plane sampler keys off it.
+_REQUEST_SPAN_NAME = "gw.session.message"
+
+
+# Only these methods carry a user turn and may open a sampled trace. Everything
+# else is control-plane traffic (page bootstrap, polling, listing) that must
+# stay unsampled so it cannot flood the trace backend as fake sessions.
+CONVERSATION_TRACE_METHODS = frozenset({
+    "chat.send",
+    "chat.resume",
+    "chat.user_answer",
+    "chat.interrupt",
+    "chat.swarmflow_reply",
+})
+
 
 def create_request_id_generator() -> object:
     """Use a supplied root trace ID only during request span creation."""
@@ -82,7 +97,9 @@ def create_request_id_generator() -> object:
 def _create_request_sampler() -> object:
     """Apply the server root policy to browser parents, regardless of flags."""
     from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
-    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON, ParentBased, TraceIdRatioBased
+    from opentelemetry.sdk.trace.sampling import (
+        ALWAYS_OFF, ALWAYS_ON, Decision, ParentBased, Sampler, SamplingResult, TraceIdRatioBased,
+    )
 
     name = os.environ.get("OTEL_TRACES_SAMPLER", "parentbased_always_on").lower()
     if name in ("always_on", "parentbased_always_on"):
@@ -107,7 +124,56 @@ def _create_request_sampler() -> object:
         root = ServerRatioSampler(rate)
     else:
         raise ValueError("Unsupported gateway trace sampler")
-    return ParentBased(root, remote_parent_sampled=root, remote_parent_not_sampled=root)
+
+    class PlaneSampler(Sampler):
+        """Cap control-plane RPCs so they can never open a sampled trace.
+
+        Only conversation methods carry a user turn, so only they may reach a
+        sampled root. Control-plane RPCs keep whatever the configured policy
+        allows up to RECORD_ONLY: a span that is still recorded locally, so
+        operators keep attributes, events and a usable parent context, but is
+        never exported and propagates an unsampled context, so ParentBased
+        samplers downstream skip the whole trace instead of recording spans
+        whose parent was never exported. An operator policy that records
+        nothing stays untouched.
+
+        Southbound spans are deliberately left alone. Capping parentless ADX
+        roots looks like a cheap way to hide background polling, but sandbox
+        creation also runs detached, so the rule removed ADX spans from real
+        user traces while saving only a handful of traces per interval.
+        """
+
+        def __init__(self, delegate: object) -> None:
+            self._delegate = delegate
+
+        def should_sample(
+            self, parent_context: object, trace_id: int, name: str,
+            kind: object | None = None, attributes: dict | None = None,
+            links: object | None = None, trace_state: object | None = None,
+        ) -> object:
+            result = self._delegate.should_sample(
+                parent_context, trace_id, name, kind, attributes, links, trace_state,
+            )
+            if not self._must_stay_unsampled(name, attributes):
+                return result
+            if result.decision == Decision.RECORD_AND_SAMPLE:
+                return SamplingResult(Decision.RECORD_ONLY, result.attributes, result.trace_state)
+            return result
+
+        @staticmethod
+        def _must_stay_unsampled(name: str, attributes: dict | None) -> bool:
+            if name != _REQUEST_SPAN_NAME:
+                return False
+            method = str((attributes or {}).get("method") or "")
+            return bool(method) and method not in CONVERSATION_TRACE_METHODS
+
+        def get_description(self) -> str:
+            return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
+
+    plane = PlaneSampler(root)
+    # Browser parents must not decide sampling either: the server owns the
+    # plane decision regardless of the incoming flags.
+    return ParentBased(plane, remote_parent_sampled=plane, remote_parent_not_sampled=plane)
 
 
 def _trace_context_warning(reason: str) -> None:
@@ -627,7 +693,7 @@ def start_request_trace(
             attrs["user_id"] = safe_user_id
         token = _root_trace_id.set(root_trace_id)
         try:
-            span = _runtime.tracer.start_span("gw.session.message", context=parent_context, attributes=attrs)
+            span = _runtime.tracer.start_span(_REQUEST_SPAN_NAME, context=parent_context, attributes=attrs)
         finally:
             _root_trace_id.reset(token)
         if root_trace_id and span.get_span_context().trace_id != root_trace_id:
