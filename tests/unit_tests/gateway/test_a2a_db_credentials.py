@@ -172,3 +172,53 @@ async def test_migration_preview_retry_and_conflict_do_not_overwrite(tmp_path):
         source.value = "different"
         assert (await store.import_local(source, apply=True))["conflict"] == 1
         assert await store.get(ref) == "migrated"
+
+
+@pytest.mark.asyncio
+async def test_dispatch_uses_db_credential_and_refuses_cleared_reference(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from agent_gateway.enterprise.capabilities.a2a_manager.outbound import db_credentials
+    from agent_gateway.enterprise.capabilities.a2a_manager.outbound.dispatcher import A2AOutboundDispatcher
+    from agent_gateway.enterprise.config.manager_config.core.template.a2a_outbound_template import (
+        A2AOutboundTemplateService,
+    )
+
+    async with database(tmp_path / "shared.sqlite3") as handler:
+        store = DbOutboundCredentials(handler, "shared", Aes256GcmAlgorithm(token_bytes(32)))
+        monkeypatch.setattr(db_credentials, "db_credentials_enabled", lambda: True)
+        monkeypatch.setattr(db_credentials, "_backend", store)
+        values = {
+            "template_name": "agent", "source_url": "https://example.test",
+            "card_path": "/card", "agent_card": {}, "card_fingerprint": "fixture",
+            "card_revision": 1, "selected_interface": {},
+            "connect_timeout_seconds": 5, "sync_wait_seconds": 5,
+            "updated_at": datetime.now(timezone.utc),
+        }
+        await store.write_template("agent", values, "replace", "synthetic", full=True)
+        ref = "a2a/outbound/agent.api_key"
+        agent = SimpleNamespace(credential_ref=ref, agent_card={
+            "securityRequirements": [{"schemes": {"bearer": {}}}],
+            "securitySchemes": {"bearer": {"httpAuthSecurityScheme": {"scheme": "bearer"}}},
+        })
+        builder = AsyncMock()
+        dispatcher = A2AOutboundDispatcher(SimpleNamespace(manager_owned=True), client_builder=builder)
+        local_read = Mock(return_value="stale-local-value")
+        monkeypatch.setattr(dispatcher._credentials, "get", local_read)
+        await dispatcher._build_client(agent)
+        builder.assert_awaited_once_with(agent, "synthetic")
+
+        await A2AOutboundTemplateService().update("agent", {"credential": {"operation": "clear"}})
+        table = handler.get_table("a2a_outbound_template")
+        async with handler.get_engine().connect() as conn:
+            row = (await conn.execute(select(table.c.credential_ref, table.c.template_name))).one()
+        assert tuple(row) == (None, "agent")
+        assert await store.get(ref) == ""
+
+        builder.reset_mock()
+        with pytest.raises(A2AOutboundError) as error:
+            await dispatcher._build_client(agent)
+        assert error.value.code == A2AOutboundErrorCode.AUTH_REQUIRED
+        builder.assert_not_awaited()
+        local_read.assert_not_called()
