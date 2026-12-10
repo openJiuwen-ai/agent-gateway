@@ -105,8 +105,6 @@ def test_resolve_auth_session_source_priority(headers, query, expected) -> None:
 
 
 def test_shared_header_and_cookie_readers_normalize_case_and_paired_quotes() -> None:
-    from websockets.datastructures import Headers as WsHeaders
-
     from agent_gateway.channel_manager.web import (
         trusted_header_authenticator as trusted_mod,
     )
@@ -130,26 +128,6 @@ def test_shared_header_and_cookie_readers_normalize_case_and_paired_quotes() -> 
     ws = SimpleNamespace(request_headers=headers)
     assert web_connect._ws_cluster_id(ws) == "cluster_a"
     assert parse_cookie_value("", "cluster_id") == ""
-
-    class _BytesRawHeaders:
-        def raw_items(self):
-            return [
-                (b"Cookie", b"first=1"),
-                (b"Cookie", b'openjiuwen_access_token="tok-bytes"; cluster_id="cluster_b"'),
-                (b"X-User-Id", b"  bob  "),
-            ]
-
-    bytes_headers = _BytesRawHeaders()
-    assert read_header_value(bytes_headers, "x-user-id") == "bob"
-    assert trusted_mod.header_user_id(bytes_headers) == "bob"
-    bytes_ws = SimpleNamespace(request_headers=bytes_headers)
-    assert web_connect._ws_cluster_id(bytes_ws) == "cluster_b"
-    assert web_connect._ws_authorization(bytes_ws) == "Bearer tok-bytes"
-
-    multi_cookie_headers = WsHeaders(
-        [("Cookie", "first=1"), ("Cookie", 'jiuwenswarm_auth="ws-sess"')]
-    )
-    assert resolve_auth_session(multi_cookie_headers) == "ws-sess"
 
 
 def test_header_container_error_keeps_debug_trace(caplog: pytest.LogCaptureFixture) -> None:

@@ -20,6 +20,7 @@ from typing import Any
 
 from agent_gateway.channel_manager.web.client_trust import trust_client_identity_headers
 from agent_gateway.common.request_identity import read_header_value
+from agent_gateway.common.security.ws_origin import get_header_value
 from agent_gateway.extensions.auth.gate import GateDecision, GateRequest
 from agent_gateway.extensions.auth.identity import (
     AuthMethod,
@@ -58,7 +59,11 @@ def query_user_id(flat_query: dict[str, str]) -> str | None:
 
 
 def header_user_id(headers: Any) -> str | None:
-    return read_header_value(headers, "X-User-Id") or None
+    raw = get_header_value(headers, "X-User-Id")
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    return text or None
 
 
 def ws_header_source(ws: Any) -> Any:
@@ -96,7 +101,7 @@ class TrustedHeaderAuthenticator:
     async def authenticate_http(self, request: GateRequest) -> GateDecision:
         """``request.headers`` 是请求头映射，``request.remote`` 是客户端主机字符串。"""
         trusted = trust_client_identity_headers(request.remote)
-        user_id = read_header_value(request.headers, "X-User-Id") if trusted else None
+        user_id = (header_user_id(request.headers) or "") if trusted else None
         routing: dict[str, str] = {}
         agent_identity: dict[str, str] = {}
         if trusted:
