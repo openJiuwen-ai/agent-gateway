@@ -27,6 +27,7 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     AgentGenerationMismatchError, AgentFailedError, AgentCreateUncertainError,
     TRACE_ID_HEADER, bind_southbound_trace_id,
 )
+from agent_gateway.telemetry import trace_operation
 from agent_gateway.trace_context import outbound_trace_headers, resolve_trace_id
 
 
@@ -112,6 +113,26 @@ class AdxControlClient:
     async def _request(self, method: str, path: str, *, body: dict | None = None,
                        request_id: str | None = None, operation_id: str | None = None, params: dict | None = None,
                        missing_ok: bool = False, trace_id: str | None = None) -> Any:
+        # Own a client span so ADX sees a parent that really exists on this side.
+        # No ``root``: inherit the current Gateway span when one is bound, so the
+        # ADX call stays inside the caller's trace; only background work falls
+        # back to its own root.
+        with trace_operation(
+            'adx.control.request',
+            attributes={'http.request.method': method, 'adx.path': path},
+        ) as operation:
+            if operation is not None:
+                operation.set_attribute('adx.request_id', str(request_id or ''))
+                operation.set_attribute('adx.operation_id', str(operation_id or ''))
+            return await self._request_impl(
+                method, path, body=body, request_id=request_id, operation_id=operation_id,
+                params=params, missing_ok=missing_ok, trace_id=trace_id, operation=operation,
+            )
+
+    async def _request_impl(self, method: str, path: str, *, body: dict | None = None,
+                            request_id: str | None = None, operation_id: str | None = None,
+                            params: dict | None = None, missing_ok: bool = False,
+                            trace_id: str | None = None, operation: Any = None) -> Any:
         headers = trace_headers({'Authorization': 'Bearer ' + self.config.token}, trace_id)
         if request_id:
             headers['X-Request-Id'] = request_id
@@ -124,6 +145,8 @@ class AdxControlClient:
             error = AdxCreateTimeout if method == 'POST' and path.endswith('/environments') else AdxControlError
             raise error('ADX operation outcome is unknown; reuse the same instance', outcome='unknown') from exc
         status = response.status_code
+        if operation is not None:
+            operation.set_attribute('http.response.status_code', status)
         if missing_ok and status == 404:
             return None
         try:
@@ -537,6 +560,16 @@ class AdxControlClient:
 
     async def invoke(self, environment: str, action: str, args: dict, *, trace_id: str | None = None) -> dict:
         rid = 'invoke-' + uuid.uuid4().hex
+        with trace_operation(
+            'adx.control.invoke',
+            attributes={'adx.action': action, 'adx.environment': environment},
+        ) as operation:
+            if operation is not None:
+                operation.set_attribute('adx.request_id', rid)
+            return await self._invoke_impl(environment, action, args, rid, trace_id, operation)
+
+    async def _invoke_impl(self, environment: str, action: str, args: dict, rid: str,
+                           trace_id: str | None, operation: Any) -> dict:
         try:
             response = await self.http.post(
                 urljoin(self.config.ingress_url, f'/direct/{quote(environment, safe="")}/invoke'),
@@ -545,6 +578,8 @@ class AdxControlClient:
             )
         except httpx.RequestError as exc:
             raise AdxControlError('ADX operation outcome is unknown; operation was not replayed') from exc
+        if operation is not None:
+            operation.set_attribute('http.response.status_code', response.status_code)
         try:
             result = response.json()
         except ValueError as exc:

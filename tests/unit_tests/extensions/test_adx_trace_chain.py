@@ -49,6 +49,14 @@ async def test_warmup_traceparent_reaches_adx_create(monkeypatch):
         assert create.context.trace_id == int(CALLER_TRACE_HEX, 16)
         assert create.parent.span_id == warmup.context.span_id
         assert parts[1] == CALLER_TRACE_HEX
-        assert parts[2] == format(create.context.span_id, "016x")
+        # The ADX call now owns its own client span under the create operation,
+        # so the parent ADX receives is a span that really exists on this side.
+        # Several ADX calls share the name; match the one the POST actually used.
+        by_span_id = {format(span.context.span_id, "016x"): span
+                      for span in exporter.get_finished_spans()}
+        client = by_span_id[parts[2]]
+        assert client.name == "adx.control.request"
+        assert client.context.trace_id == int(CALLER_TRACE_HEX, 16)
+        assert client.parent.span_id == create.context.span_id
     finally:
         await router.shutdown()
