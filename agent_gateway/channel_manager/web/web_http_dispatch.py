@@ -152,16 +152,8 @@ def _header_map(headers: Any) -> dict[str, str]:
     return out
 
 
-def _get_header(headers: Any, name: str) -> str:
-    return read_header_value(headers, name)
-
-
-def _cookie_value(headers: Any, name: str) -> str:
-    return read_cookie_value(headers, name)
-
-
 def _cluster_id_cookie(headers: dict[str, str]) -> str:
-    return _cookie_value(headers, "cluster_id")
+    return read_cookie_value(headers, "cluster_id")
 
 
 def _build_http_ext(
@@ -177,7 +169,7 @@ def _build_http_ext(
     # The enterprise login integration has one built-in credential field.
     # Other extension fields continue to use the existing allowlist.
     if is_enterprise():
-        user_token = _get_header(hdrs, "X-User-Token")
+        user_token = read_header_value(hdrs, "X-User-Token")
         if user_token:
             ext = dict(ext or {}, **{"X-User-Token": user_token})
     return ext
@@ -257,7 +249,7 @@ async def dispatch_http_request(
     # 登录会话只用于凭据检索（见 application/inbound.py）。取值口径与 WS 握手一致，
     # 采信与否在门禁给出主体身份之后决定，见下方 ``if not user_id`` 分支。
     auth_session = resolve_auth_session(hdrs)
-    req_id = (request_id or _get_header(hdrs, "X-Request-Id") or uuid.uuid4().hex).strip()
+    req_id = (request_id or read_header_value(hdrs, "X-Request-Id") or uuid.uuid4().hex).strip()
     # SwarmFlow 控制入口在转发前先过 run_id 入站契约：与 WS 入口共用同一份
     # 校验（protocol_ids.validate_swarmflow_control_params），超长/错配的
     # run_id 在这里被拒，不再透传给 AgentServer。
@@ -266,7 +258,7 @@ async def dispatch_http_request(
     session_id, params = bind_http_session(
         method,
         params,
-        header_session_id=_get_header(hdrs, "X-Session-Id"),
+        header_session_id=read_header_value(hdrs, "X-Session-Id"),
         bind_param=bind_session_param,
     )
     identity = user_plane_identity
@@ -298,8 +290,8 @@ async def dispatch_http_request(
         ).identity
     trust_tenant_headers = bool(identity.extensions["trusted"])
     user_id = identity.user_id
-    channel_id_hdr = _get_header(hdrs, "X-Channel-Id") or "web"
-    app_id = _get_header(hdrs, "X-App-Id") or "default"
+    channel_id_hdr = read_header_value(hdrs, "X-Channel-Id") or "web"
+    app_id = read_header_value(hdrs, "X-App-Id") or "default"
 
     outbound: HttpJsonOutbound | HttpSseOutbound
     if use_sse:
@@ -376,9 +368,9 @@ async def dispatch_http_request(
     if trust_tenant_headers:
         for hk, hv in (
             ("user_id", user_id or ""),
-            ("group_id", _get_header(hdrs, "X-Group-Id")),
-            ("bot_id", _get_header(hdrs, "X-Bot-Id")),
-            ("gateway_id", _get_header(hdrs, "X-Gateway-Id")),
+            ("group_id", read_header_value(hdrs, "X-Group-Id")),
+            ("bot_id", read_header_value(hdrs, "X-Bot-Id")),
+            ("gateway_id", read_header_value(hdrs, "X-Gateway-Id")),
         ):
             # 用户面的身份没有 gateway_id：它没有经过核对，不从请求头补进来。
             if hk == "gateway_id" and identity.auth_method == AuthMethod.PLATFORM_SESSION:
@@ -448,7 +440,7 @@ async def dispatch_http_request(
         outbound=outbound,
         session_id=session_id,
         user_message=user_message,
-        authorization=_get_header(hdrs, "authorization") or None,
+        authorization=read_header_value(hdrs, "authorization") or None,
         cluster_id=_cluster_id_cookie(hdrs) or None,
     )
     return outbound, req_id, session_id

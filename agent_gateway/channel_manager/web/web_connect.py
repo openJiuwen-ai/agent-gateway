@@ -52,7 +52,7 @@ from agent_gateway.common.protocol_methods import (
     is_dynamic_req_method_denied,
 )
 from agent_gateway.common.request_identity import (
-    parse_cookie_value,
+    read_cookie_value,
     read_header_value,
     resolve_auth_session,
 )
@@ -140,17 +140,8 @@ def _resolve_ws_auth_session(
     return resolve_auth_session(headers, query)
 
 
-def _ws_header(ws: Any, name: str) -> str:
-    """Read a handshake header from the WS connection, if the server exposes it."""
-    return read_header_value(getattr(ws, "request_headers", None), name)
-
-
-def _ws_cookie(ws: Any, name: str) -> str:
-    return parse_cookie_value(_ws_header(ws, "cookie"), name)
-
-
 def _ws_cluster_id(ws: Any) -> str:
-    return _ws_cookie(ws, "cluster_id")
+    return read_cookie_value(getattr(ws, "request_headers", None), "cluster_id")
 
 
 # Manager 登录态会把 JWT 同步进这个 cookie，浏览器 new WebSocket 又无法设置
@@ -166,10 +157,11 @@ def _ws_authorization(ws: Any) -> str | None:
     Manager session keeps in sync; otherwise an authorized browser would be
     rejected as "permission check unavailable".
     """
-    header = _ws_header(ws, "authorization")
+    request_headers = getattr(ws, "request_headers", None)
+    header = read_header_value(request_headers, "authorization")
     if header:
         return header
-    token = _ws_cookie(ws, _WS_ACCESS_TOKEN_COOKIE)
+    token = read_cookie_value(request_headers, _WS_ACCESS_TOKEN_COOKIE)
     return f"Bearer {token}" if token else None
 
 

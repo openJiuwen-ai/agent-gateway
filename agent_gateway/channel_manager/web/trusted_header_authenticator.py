@@ -20,7 +20,6 @@ from typing import Any
 
 from agent_gateway.channel_manager.web.client_trust import trust_client_identity_headers
 from agent_gateway.common.request_identity import read_header_value
-from agent_gateway.common.security.ws_origin import get_header_value
 from agent_gateway.extensions.auth.gate import GateDecision, GateRequest
 from agent_gateway.extensions.auth.identity import (
     AuthMethod,
@@ -42,11 +41,6 @@ _AGENT_HEADERS = (
 )
 
 
-def _header(headers: Any, name: str) -> str:
-    """与 ``web_http_dispatch._get_header`` 相同：不分大小写，取到后去空白，缺失给空串。"""
-    return read_header_value(headers, name)
-
-
 def routing_identity_from_headers(headers: Any, client_host: Any) -> dict[str, str]:
     """HTTP 入口的路由身份：来源不被信任时为空。"""
     if not trust_client_identity_headers(client_host):
@@ -54,7 +48,7 @@ def routing_identity_from_headers(headers: Any, client_host: Any) -> dict[str, s
     from agent_gateway.common.request_identity import normalize_routing_identity
 
     return normalize_routing_identity(
-        {key: _header(headers, name) for key, name in _TENANT_HEADERS}
+        {key: read_header_value(headers, name) for key, name in _TENANT_HEADERS}
     )
 
 
@@ -64,11 +58,7 @@ def query_user_id(flat_query: dict[str, str]) -> str | None:
 
 
 def header_user_id(headers: Any) -> str | None:
-    raw = get_header_value(headers, "X-User-Id")
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    return text or None
+    return read_header_value(headers, "X-User-Id") or None
 
 
 def ws_header_source(ws: Any) -> Any:
@@ -106,7 +96,7 @@ class TrustedHeaderAuthenticator:
     async def authenticate_http(self, request: GateRequest) -> GateDecision:
         """``request.headers`` 是请求头映射，``request.remote`` 是客户端主机字符串。"""
         trusted = trust_client_identity_headers(request.remote)
-        user_id = _header(request.headers, "X-User-Id") if trusted else None
+        user_id = read_header_value(request.headers, "X-User-Id") if trusted else None
         routing: dict[str, str] = {}
         agent_identity: dict[str, str] = {}
         if trusted:
@@ -116,13 +106,13 @@ class TrustedHeaderAuthenticator:
             )
 
             routing = normalize_routing_identity(
-                {key: _header(request.headers, name) for key, name in _TENANT_HEADERS}
+                {key: read_header_value(request.headers, name) for key, name in _TENANT_HEADERS}
             )
             if self._is_enterprise():
                 # 展示身份是企业版能力：个人版入口不采信（回环或显式开启信任开关
                 # 只影响路由身份，展示身份仍不下发）。
                 agent_identity = normalize_agent_identity(
-                    {key: _header(request.headers, name) for key, name in _AGENT_HEADERS}
+                    {key: read_header_value(request.headers, name) for key, name in _AGENT_HEADERS}
                 )
         return GateDecision.allow(
             IdentityContract(

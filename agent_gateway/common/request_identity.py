@@ -186,8 +186,14 @@ def build_message_metadata(
     return apply_agent_identity_metadata(meta, agent_identity)
 
 
-def _iter_header_values(headers: Any, name: str) -> list[str]:
-    """不分大小写收集指定请求头的所有非空文本值。"""
+def _decode_header_part(part: Any) -> str:
+    if isinstance(part, bytes):
+        return part.decode("latin-1")
+    return str(part)
+
+
+def _scan_header_values(headers: Any, name: str, *, first_only: bool = False) -> list[str]:
+    """不分大小写扫描指定请求头的非空文本值。"""
     if headers is None or not name:
         return []
     wanted = name.lower()
@@ -196,13 +202,12 @@ def _iter_header_values(headers: Any, name: str) -> list[str]:
         try:
             out: list[str] = []
             for key, value in raw_items():
-                if str(key).lower() != wanted:
+                if _decode_header_part(key).lower() != wanted:
                     continue
-                if isinstance(value, bytes):
-                    text = value.decode("latin-1").strip()
-                else:
-                    text = str(value).strip()
+                text = _decode_header_part(value).strip()
                 if text:
+                    if first_only:
+                        return [text]
                     out.append(text)
             return out
         except Exception:
@@ -213,10 +218,12 @@ def _iter_header_values(headers: Any, name: str) -> list[str]:
         try:
             out = []
             for key, value in items():
-                if str(key).lower() != wanted:
+                if _decode_header_part(key).lower() != wanted:
                     continue
-                text = str(value).strip()
+                text = _decode_header_part(value).strip()
                 if text:
+                    if first_only:
+                        return [text]
                     out.append(text)
             return out
         except Exception:
@@ -229,7 +236,7 @@ def _iter_header_values(headers: Any, name: str) -> list[str]:
             value = get(name)
             if value is None:
                 value = get(wanted)
-            text = str(value).strip() if value is not None else ""
+            text = _decode_header_part(value).strip() if value is not None else ""
             return [text] if text else []
         except Exception:
             logger.debug("[RequestIdentity] 读取请求头失败: header=%s", name, exc_info=True)
@@ -237,9 +244,14 @@ def _iter_header_values(headers: Any, name: str) -> list[str]:
     return []
 
 
+def _iter_header_values(headers: Any, name: str) -> list[str]:
+    """不分大小写收集指定请求头的所有非空文本值。"""
+    return _scan_header_values(headers, name)
+
+
 def read_header_value(headers: Any, name: str) -> str:
     """不分大小写读取一个头；缺失或容器不可迭代时给空串。"""
-    values = _iter_header_values(headers, name)
+    values = _scan_header_values(headers, name, first_only=True)
     return values[0] if values else ""
 
 
