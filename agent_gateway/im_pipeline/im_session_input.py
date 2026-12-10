@@ -105,11 +105,12 @@ def steer_busy_im_chat(msg: Message) -> bool:
         return False
     if existing is not None:
         return False
-    text = params.get("query") if isinstance(params.get("query"), str) else params.get("content")
-    if not isinstance(text, str) or not text.strip():
-        return False
-    if not isinstance(params.get("query"), str) or not params["query"].strip():
-        params["query"] = text
+    query = params.get("query")
+    if not isinstance(query, str) or not query.strip():
+        content = params.get("content")
+        if not isinstance(content, str) or not content.strip():
+            return False
+        params["query"] = content
     params["input_mode"] = SessionInputMode.STEER.value
     params.pop("runtime_mode", None)
     msg.params = params

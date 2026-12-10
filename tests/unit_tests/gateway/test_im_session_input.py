@@ -188,3 +188,17 @@ async def test_group_steer_keeps_sender_and_does_not_consume_pending_question(mo
     assert msg.params["input_mode"] == "steer"
     pending.assert_not_called()
     processor.process.assert_not_awaited()
+
+
+@pytest.mark.parametrize("query", ["", "   "])
+def test_busy_steer_uses_content_when_query_is_blank(query):
+    msg = _message("telegram", query=query, content="  continue here  ")
+    assert steer_busy_im_chat(msg)
+    assert msg.params["query"] == "  continue here  "
+    assert msg.params["input_mode"] == "steer"
+
+
+def test_busy_steer_keeps_nonblank_query_when_content_differs():
+    msg = _message("telegram", query="original", content="alternate")
+    assert steer_busy_im_chat(msg)
+    assert msg.params["query"] == "original"
