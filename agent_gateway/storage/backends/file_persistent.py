@@ -86,7 +86,7 @@ def _inject_map_key(layout: FileLayout, map_key: str, value: Any) -> dict[str, A
     """mapping 的 key 写回 record（如 channels.web → ``id=web``）。"""
     record = dict(value) if isinstance(value, dict) else {"value": value}
     if layout.key_fields:
-        record.setdefault(layout.key_fields[0], map_key)
+        record[layout.key_fields[0]] = map_key
     return record
 
 
@@ -251,13 +251,7 @@ class FilePersistentBackend:
                 return [dict(item) for item in wrapped if isinstance(item, dict)]
             return []
         if isinstance(data, dict) and layout.shape == "map" and layout.key_fields:
-            field = layout.key_fields[0]
-            records: list[dict[str, Any]] = []
-            for map_key, value in data.items():
-                record = _inject_map_key(layout, str(map_key), value)
-                record[field] = str(map_key)
-                records.append(record)
-            return records
+            return [_inject_map_key(layout, str(key), value) for key, value in data.items()]
         return []
 
     def _dump_json(self, path: Path, layout: FileLayout, records: list[dict[str, Any]]) -> None:
