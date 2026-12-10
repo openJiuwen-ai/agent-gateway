@@ -3692,7 +3692,6 @@ class ManagedRouter(SouthboundAgentClient):
                 succeeded=succeeded, remaining=len(pending),
             )
         return succeeded
-        return reaped
 
     def _report_idle_reaper(self, reaped_failed: int, reaped_idle: int) -> None:
         """Emit the cleanup trigger event once, after both reclaim passes ran.
