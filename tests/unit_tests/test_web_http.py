@@ -1862,3 +1862,25 @@ async def test_sse_close_drains_full_queue_before_ending_stream():
     assert await anext(frames) == frame
     with pytest.raises(StopAsyncIteration):
         await asyncio.wait_for(anext(frames), timeout=0.5)
+
+
+@pytest.mark.asyncio
+async def test_json_closed_after_unrelated_frames_reports_disconnect():
+    peer = outbound_mod.HttpJsonOutbound()
+    while peer.accept_frame({"type": "event", "event": "unrelated"}):
+        pass
+    await peer.close()
+    result = await asyncio.wait_for(peer.wait_response("request", timeout=30), timeout=2)
+    assert (result["ok"], result["error"]) == (False, "connection closed")
+
+
+@pytest.mark.asyncio
+async def test_closed_subscription_delivers_last_frame_without_waiting_for_keepalive():
+    peer = outbound_mod.HttpSseOutbound(maxsize=1)
+    frame = {"type": "event", "event": "chat.delta", "payload": {"content": "last"}}
+    assert peer.accept_frame(frame)
+    await peer.close()
+    frames = peer.iter_open_frames(keepalive=30)
+    assert await anext(frames) == frame
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(frames), timeout=2)

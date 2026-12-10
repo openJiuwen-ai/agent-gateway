@@ -273,7 +273,11 @@ class HttpJsonOutbound(_HttpOutboundBase):
                     "payload": {},
                 }
             try:
-                frame = await asyncio.wait_for(self._frames.get(), timeout=remaining)
+                # close() cannot enqueue its sentinel when the buffer is full.
+                if self.closed and self._frames.empty():
+                    frame = None
+                else:
+                    frame = await asyncio.wait_for(self._frames.get(), timeout=remaining)
             except asyncio.TimeoutError:
                 return {
                     "type": "res",
@@ -350,7 +354,7 @@ class HttpSseOutbound(_HttpOutboundBase):
         keepalive: float = 10.0,
     ) -> AsyncIterator[dict[str, Any]]:
         """把帧一直送出去。灭灯、chat.final、错误都不结束这条订阅。"""
-        while True:
+        while not self.closed or not self._frames.empty():
             try:
                 frame = await asyncio.wait_for(self._frames.get(), timeout=keepalive)
             except asyncio.TimeoutError:
