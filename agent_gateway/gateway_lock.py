@@ -89,7 +89,7 @@ def _holder_pid(data: Any) -> int:
     """
     try:
         return int(data.get("pid", 0) or 0) if isinstance(data, dict) else 0
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return 0
 
 
