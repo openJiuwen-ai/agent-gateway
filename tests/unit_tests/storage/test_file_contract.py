@@ -123,3 +123,34 @@ async def test_concurrent_creates_from_separate_instances_keep_both_records(tmp_
         backend(layout).create("records", second),
     )
     assert await backend(layout).list("records", order_by="id") == [first, second]
+
+
+@pytest.mark.asyncio
+async def test_failed_file_publication_preserves_bytes_and_allows_retry(file_store, monkeypatch):
+    from pathlib import Path
+
+    store, layout = file_store
+    target = Path(layout.path)
+    row = {"id": "alpha", "value": "original"}
+    await store.create("records", row)
+    before = target.read_bytes()
+    replace = Path.replace
+    staged = []
+
+    def deny_publication(source, destination):
+        if destination == target:
+            staged.append(source)
+            raise PermissionError("destination busy")
+        return replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", deny_publication)
+        with pytest.raises(PermissionError, match="destination busy"):
+            await store.update("records", {"id": "alpha"}, {"value": "updated"})
+
+    assert target.read_bytes() == before
+    assert staged and all(not path.exists() for path in staged)
+    reopened = backend(layout)
+    assert await reopened.get("records", {"id": "alpha"}) == row
+    await reopened.update("records", {"id": "alpha"}, {"value": "updated"})
+    assert await store.get("records", {"id": "alpha"}) == {"id": "alpha", "value": "updated"}
