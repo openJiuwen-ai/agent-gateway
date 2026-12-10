@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextvars import copy_context
 from typing import Any
 
 
@@ -24,7 +25,7 @@ def run_awaitable(awaitable: Any) -> Any:
         except BaseException as exc:
             error["exc"] = exc
 
-    thread = threading.Thread(target=_runner, daemon=True)
+    thread = threading.Thread(target=copy_context().run, args=(_runner,), daemon=True)
     thread.start()
     thread.join()
     if "exc" in error:
