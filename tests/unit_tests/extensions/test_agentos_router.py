@@ -7024,4 +7024,3 @@ async def test_pending_register_runs_even_when_idle_reaper_disabled() -> None:
         await client.shutdown()
 
     assert registered == ["sbx-1"], registered
-(feat(agentos): 登记失败后由空闲回收巡检补登，避免重启后沙箱成为平台孤儿)
