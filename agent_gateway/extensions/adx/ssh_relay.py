@@ -117,10 +117,10 @@ class AdxSshRelay(SshRelay):
                 status = int(status_line[1])
                 if operation is not None:
                     operation.set_attribute('http.response.status_code', status)
-            if status != 200:
-                if status in (502, 503, 504):
-                    raise ConnectionError(f'ADX SSH target unavailable: HTTP {status}')
-                raise ValueError(f'ADX SSH CONNECT rejected: HTTP {status}')
+                if status != 200:
+                    if status in (502, 503, 504):
+                        raise ConnectionError(f'ADX SSH target unavailable: HTTP {status}')
+                    raise ValueError(f'ADX SSH CONNECT rejected: HTTP {status}')
             client_socket, bridge_socket = socket.socketpair()
             client_socket.setblocking(False)
             bridge_socket.setblocking(False)
