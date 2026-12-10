@@ -17,12 +17,20 @@ def _message(channel='web', method=ReqMethod.CHAT_SEND):
 
 
 @pytest.mark.parametrize('channel', ['web', 'tui', 'acp'])
-async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, channel):
+@pytest.mark.parametrize('bind_directly', [False, True], ids=['bound', 'constructor'])
+async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, channel, bind_directly):
     from agent_gateway.application import inbound
     from agent_gateway.auth.credential_access import ModelCredential
     access = SimpleNamespace(request_model_auth=AsyncMock(return_value=ModelCredential('https://test.invalid', 'server-token', 'ref')))
-    processor = inbound.MessagePreprocessor(AsyncMock(), lambda msg: pytest.fail('legacy normalization used'), lambda msg: None)
-    processor = processor.with_credential_access(access)
+    refresh = AsyncMock()
+    monkeypatch.setattr('agent_gateway.auth.passthrough.normalize_model_auth',
+                        lambda *_: pytest.fail('local credential lookup used'))
+    if bind_directly:
+        processor = inbound.MessagePreprocessor(refresh_credentials=refresh, credential_access=access)
+    else:
+        processor = inbound.MessagePreprocessor(
+            refresh, lambda msg: pytest.fail('legacy normalization used'),
+        ).with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
     msg = _message(channel)
     assert await processor.for_channel(manager, {'chat.send'}, {'chat.send'}, channel)(msg) is True
@@ -33,6 +41,7 @@ async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, c
     assert sent.user_id == 'business-a' and sent.session_id == 'session-a'
     assert sent.metadata == {'auth_session': 'login-a'}
     access.request_model_auth.assert_awaited_once_with('login-a', 'login-model')
+    refresh.assert_not_awaited()
 
 
 async def test_credential_failure_keeps_dispatch_but_never_client_credentials():

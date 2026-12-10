@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -56,6 +57,44 @@ def test_normalize_still_accepts_enum_method() -> None:
     normalized = _normalize_gateway_message(_message(ReqMethod.CHAT_SEND))
 
     assert normalized.req_method is ReqMethod.CHAT_SEND
+
+
+@pytest.mark.parametrize("apply_model_auth", [True, False])
+def test_compat_normalizer_applies_local_credentials_only_when_enabled(monkeypatch, apply_model_auth):
+    msg = _message(ReqMethod.CHAT_SEND)
+    msg.metadata = {"auth_session": " login-a "}
+    msg.params.update(content="hello", model_name="login-model", _model_auth={"api_key": "client"})
+    lookup = Mock(return_value={"api_key": "server"})
+    monkeypatch.setattr("agent_gateway.auth.passthrough._build_model_auth", lookup)
+
+    sent = _normalize_gateway_message(msg, apply_model_auth=apply_model_auth)
+
+    assert sent.params["query"] == "hello"
+    if apply_model_auth:
+        lookup.assert_called_once_with("login-model", "login-a")
+        assert sent.params["_model_auth"] == {"api_key": "server"}
+        assert "_model_auth" not in msg.params
+    else:
+        lookup.assert_not_called()
+        assert "_model_auth" not in sent.params
+        assert msg.params["_model_auth"] == {"api_key": "client"}
+
+
+async def test_local_credential_failure_forwards_without_client_auth(monkeypatch):
+    msg = _message(ReqMethod.CHAT_SEND)
+    msg.metadata = {"auth_session": "login-a"}
+    msg.params.update(content="hello", model_name="login-model", _model_auth={"api_key": "client"})
+    lookup = Mock(side_effect=ConnectionError("offline"))
+    monkeypatch.setattr("agent_gateway.auth.passthrough._build_model_auth", lookup)
+    manager = _ChannelManager()
+
+    await MessagePreprocessor(refresh_credentials=_noop).forward(msg, manager)
+
+    lookup.assert_called_once_with("login-model", "login-a")
+    [sent] = manager.delivered
+    assert sent.params["query"] == "hello"
+    assert "_model_auth" not in sent.params
+    assert "_model_auth" not in msg.params
 
 
 def test_pure_normalize_gateway_message_preserves_fields_and_strips_client_auth() -> None:

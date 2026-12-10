@@ -54,16 +54,6 @@ def _strip_client_model_auth(params: dict[str, Any] | None) -> None:
         )
 
 
-def _normalize_model_auth(params: dict[str, Any], msg) -> None:
-    """给登录模型挂上本次调用方的凭据。失败不阻断转发。"""
-    try:
-        from agent_gateway.auth.passthrough import normalize_model_auth
-
-        normalize_model_auth(params, _auth_session_id(msg))
-    except Exception:  # noqa: BLE001 — 凭据注入失败不该让整条消息发不出去
-        logger.debug("[App] 模型凭据注入失败", exc_info=True)
-
-
 async def _refresh_expired_login_credential(msg) -> None:
     """用登录模型、而凭据已过期时，先把凭据续好再转发。
 
@@ -136,13 +126,18 @@ def normalize_gateway_message(msg: Message) -> Message:
     return normalized
 
 
-def _normalize_gateway_message(msg, *, apply_model_auth: bool = True):
+def _normalize_gateway_message(msg: Message, *, apply_model_auth: bool = True) -> Message:
     """兼容直调入口：执行协议归一化，并按开关注入本地登录模型凭据。"""
-    if apply_model_auth and isinstance(getattr(msg, "params", None), dict):
-        _strip_client_model_auth(msg.params)
+    if not apply_model_auth:
+        return normalize_gateway_message(msg)
+    _strip_client_model_auth(getattr(msg, "params", None))
     normalized = normalize_gateway_message(msg)
-    if apply_model_auth:
-        _normalize_model_auth(normalized.params, msg)
+    try:
+        from agent_gateway.auth.passthrough import normalize_model_auth
+
+        normalize_model_auth(normalized.params, _auth_session_id(msg))
+    except Exception:  # 本地凭据不可用时，仍转发已归一化的消息。
+        logger.debug("[App] 模型凭据注入失败", exc_info=True)
     return normalized
 
 
@@ -249,25 +244,21 @@ class InboundQueue:
 
 @dataclass(frozen=True)
 class MessagePreprocessor:
-    """Explicit callbacks shared by the original Web, TUI and ACP paths."""
+    """Prepare Web, TUI and ACP messages with either legacy or explicit credentials."""
 
     refresh_credentials: Callable[[Any], Awaitable[None]] = _refresh_expired_login_credential
     normalize: Callable[[Any], Any] = _normalize_gateway_message
     inject_work_mode: Callable[[Any], None] = _inject_session_work_mode
     credential_access: CredentialAccess | None = None
 
-    def with_credential_access(self, access: CredentialAccess) -> MessagePreprocessor:
-        """Bind explicit credential access with pure message normalization.
+    def __post_init__(self) -> None:
+        # Legacy normalizers may read local credentials. An explicit port must be
+        # the only credential source, including when passed to the constructor.
+        if self.credential_access is not None:
+            object.__setattr__(self, "normalize", normalize_gateway_message)
 
-        Legacy callbacks remain for instances without credential access. Binding an
-        access port switches normalization to ``normalize_gateway_message`` so the two
-        paths share one protocol normalizer without implicit credential side effects.
-        """
-        return replace(
-            self,
-            normalize=normalize_gateway_message,
-            credential_access=access,
-        )
+    def with_credential_access(self, access: CredentialAccess) -> MessagePreprocessor:
+        return replace(self, credential_access=access)
 
     async def _prepare(self, msg: Any) -> Any:
         if self.credential_access is None:
@@ -275,13 +266,10 @@ class MessagePreprocessor:
                 await self.refresh_credentials(msg)
             return self.normalize(msg)
 
-        # Never let caller-supplied credentials survive a failed lookup.
+        # Scrub the original as well: the protocol normalizer only edits a copy.
         _strip_client_model_auth(getattr(msg, "params", None))
         normalized = self.normalize(msg)
-        params = getattr(normalized, "params", None)
-        if not isinstance(params, dict):
-            return normalized
-        _strip_client_model_auth(params)
+        params = normalized.params
         model_name = str(params.get("model_name") or "").strip()
         with trace_stage("preprocess.credentials"):
             try:

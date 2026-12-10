@@ -10,6 +10,7 @@ files:
   - agent_gateway/application/inbound.py
   - agent_gateway/app_gateway.py
   - tests/unit_tests/gateway/test_inbound_request_method.py
+  - tests/unit_tests/gateway/test_credential_pipeline_contract.py
 designs: []
 design_note: 日常明确重构，收敛既有入站消息归一化职责与字段保留逻辑，不改变对外协议或新增独立设计。
 ---
@@ -73,3 +74,17 @@ design_note: 日常明确重构，收敛既有入站消息归一化职责与字�
 ## 已知遗留
 
 无。
+
+## 2026-12-10 修订：统一两种凭据装配方式
+
+在 `b011f82a3` 上复现：通过 `with_credential_access(access)` 装配会选择纯协议回调，但直接构造 `MessagePreprocessor(credential_access=access)` 仍先调用本地凭据包装，再查显式端口。原有测试只覆盖了前一种装配。
+
+- 将回调选择集中到实例初始化。未绑定端口时保留原有 `refresh_credentials` 和可注入的 `normalize`；绑定端口时只用纯协议函数和显式凭据源。保留 `_normalize_gateway_message` 的直调语义，不将所有调用者强制迁到异步凭据接口。
+- 显式路径仍清理原消息，避免其他持有者看到伪造凭据；归一化函数返回的 `params` 已是清理后的字典，不再重复检查和清理。协议规则和原消息其余字段不变。
+- 验证：Windows、Python 3.14.0，运行上表列出的同一组 8 个 pytest 文件。修复前新增的 Web/TUI/ACP 直接构造场景均因调用本地凭据逻辑而失败；修复后 **152 passed**，包含构造器与后绑定对照，以及旧直调开关两种取值。此次未运行全量测试或黑盒 ST。
+
+### 旧路径的本地凭据注入
+
+`_normalize_model_auth` 只被 `_normalize_gateway_message` 调用，不做协议改写。将其延迟导入、登录会话提取和异常处理并入这个调用方，保留 `auth.passthrough.normalize_model_auth` 作为本地凭据注入入口；显式端口不经过它。未把异常捕获移到公共鉴权函数，避免改变其直接调用语义。
+
+同一环境和 8 个测试文件重跑：**153 passed**。覆盖兼容开关、按登录会话而非对话会话查找凭据，以及本地查询异常时 `forward()` 仍投递且不携带客户端 `_model_auth`。未运行全量测试或黑盒 ST。
