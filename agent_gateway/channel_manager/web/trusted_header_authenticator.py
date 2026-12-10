@@ -19,9 +19,14 @@ from collections.abc import Callable
 from typing import Any
 
 from agent_gateway.channel_manager.web.client_trust import trust_client_identity_headers
+from agent_gateway.common.request_identity import read_header_value
 from agent_gateway.common.security.ws_origin import get_header_value
 from agent_gateway.extensions.auth.gate import GateDecision, GateRequest
-from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract, IdentitySource
+from agent_gateway.extensions.auth.identity import (
+    AuthMethod,
+    IdentityContract,
+    IdentitySource,
+)
 
 _TENANT_HEADERS = (
     ("user_id", "X-User-Id"),
@@ -39,14 +44,7 @@ _AGENT_HEADERS = (
 
 def _header(headers: Any, name: str) -> str:
     """与 ``web_http_dispatch._get_header`` 相同：不分大小写，取到后去空白，缺失给空串。"""
-    items = getattr(headers, "items", None)
-    if not callable(items):
-        return ""
-    want = name.lower()
-    for key, value in items():
-        if str(key).lower() == want:
-            return str(value).strip()
-    return ""
+    return read_header_value(headers, name)
 
 
 def routing_identity_from_headers(headers: Any, client_host: Any) -> dict[str, str]:

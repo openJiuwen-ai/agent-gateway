@@ -12,27 +12,34 @@ from typing import Any
 
 from e2a.message import Message
 
-from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
-from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
-from agent_gateway.common.protocol_ids import (
-    InvalidProtocolId,
-    validate_swarmflow_control_params,
+from agent_gateway.channel_manager.web.invoke import (
+    dispatch_web_request as invoke_web_request,
 )
-from agent_gateway.common.protocol_methods import SWARMFLOW_CONTROL_METHODS
-from agent_gateway.enterprise import is_enterprise
-from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
-from agent_gateway.channel_manager.web.trusted_header_authenticator import (
-    TrustedHeaderAuthenticator,
-    routing_identity_from_headers,
-)
-from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
-from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
-from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
 from agent_gateway.channel_manager.web.outbound import (
     HttpJsonOutbound,
     HttpSseOutbound,
     bind_http_session,
 )
+from agent_gateway.channel_manager.web.trusted_header_authenticator import (
+    TrustedHeaderAuthenticator,
+    routing_identity_from_headers,
+)
+from agent_gateway.common.protocol_ids import validate_swarmflow_control_params
+from agent_gateway.common.protocol_methods import SWARMFLOW_CONTROL_METHODS
+from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
+from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
+from agent_gateway.common.request_identity import (
+    read_cookie_value,
+    read_header_value,
+    resolve_auth_session,
+)
+from agent_gateway.enterprise import is_enterprise
+from agent_gateway.enterprise.user_plane_auth.enabled import (
+    user_plane_enabled,
+    user_plane_gates_method,
+)
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
+from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
 
 logger = logging.getLogger(__name__)
 
@@ -145,25 +152,12 @@ def _header_map(headers: Any) -> dict[str, str]:
     return out
 
 
-def _get_header(headers: dict[str, str], name: str) -> str:
-    want = name.lower()
-    for k, v in headers.items():
-        if k.lower() == want:
-            return str(v).strip()
-    return ""
+def _get_header(headers: Any, name: str) -> str:
+    return read_header_value(headers, name)
 
 
-def _cookie_value(headers: dict[str, str], name: str) -> str:
-    raw = _get_header(headers, "cookie")
-    if not raw:
-        return ""
-    from agent_gateway.common.request_identity import strip_optional_quotes
-
-    for chunk in raw.split(";"):
-        key, _, value = chunk.strip().partition("=")
-        if key == name and value:
-            return strip_optional_quotes(value.strip())
-    return ""
+def _cookie_value(headers: Any, name: str) -> str:
+    return read_cookie_value(headers, name)
 
 
 def _cluster_id_cookie(headers: dict[str, str]) -> str:
@@ -260,8 +254,6 @@ async def dispatch_http_request(
     """
     hdrs = _header_map(headers)
     params = dict(params or {})
-    from agent_gateway.common.request_identity import resolve_auth_session
-
     # 登录会话只用于凭据检索（见 application/inbound.py）。取值口径与 WS 握手一致，
     # 采信与否在门禁给出主体身份之后决定，见下方 ``if not user_id`` 分支。
     auth_session = resolve_auth_session(hdrs)

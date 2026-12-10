@@ -10,7 +10,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpGatewayBridge
-from agent_gateway.common.request_identity import build_message_metadata, resolve_auth_session
+from agent_gateway.common.request_identity import (
+    build_message_metadata,
+    parse_cookie_value,
+    read_cookie_value,
+    read_header_value,
+    resolve_auth_session,
+)
 from tests.unit_tests.gateway.test_app_gateway_acp import FakeWebSocket, build_server
 
 
@@ -96,6 +102,42 @@ def test_auth_session_none_does_not_add_key() -> None:
 )
 def test_resolve_auth_session_source_priority(headers, query, expected) -> None:
     assert resolve_auth_session(headers, query) == expected
+
+
+def test_shared_header_and_cookie_readers_normalize_case_and_paired_quotes() -> None:
+    from websockets.datastructures import Headers as WsHeaders
+
+    from agent_gateway.channel_manager.web import (
+        trusted_header_authenticator as trusted_mod,
+    )
+    from agent_gateway.channel_manager.web import web_connect, web_http_dispatch
+
+    headers = {
+        "X-Request-Id": "  req-42  ",
+        "Cookie": 'empty=""; cluster_id="cluster_a"; token="a"b"; repeated=""xy""',
+    }
+    assert read_header_value(headers, "x-request-id") == "req-42"
+    assert read_header_value(None, "x-request-id") == ""
+    assert trusted_mod._header(headers, "X-REQUEST-ID") == "req-42"
+    assert web_http_dispatch._get_header(headers, "x-request-id") == "req-42"
+
+    assert read_cookie_value(headers, "empty") == ""
+    assert read_cookie_value(headers, "cluster_id") == "cluster_a"
+    assert read_cookie_value(headers, "token") == 'a"b'
+    assert read_cookie_value(headers, "repeated") == '"xy"'
+    assert web_http_dispatch._cookie_value(headers, "cluster_id") == "cluster_a"
+
+    ws = SimpleNamespace(request_headers=headers)
+    assert web_connect._ws_header(ws, "x-request-id") == "req-42"
+    assert web_connect._ws_cookie(ws, "cluster_id") == "cluster_a"
+    assert web_connect._ws_cookie(ws, "token") == 'a"b'
+    assert web_connect._ws_cookie(ws, "repeated") == '"xy"'
+    assert parse_cookie_value("", "cluster_id") == ""
+
+    multi_cookie_headers = WsHeaders(
+        [("Cookie", "first=1"), ("Cookie", 'jiuwenswarm_auth="ws-sess"')]
+    )
+    assert resolve_auth_session(multi_cookie_headers) == "ws-sess"
 
 
 def test_header_container_error_keeps_debug_trace(caplog: pytest.LogCaptureFixture) -> None:

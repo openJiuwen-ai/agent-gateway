@@ -17,12 +17,11 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, KeysView, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, KeysView
-from weakref import WeakKeyDictionary, WeakSet
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
+from weakref import WeakKeyDictionary, WeakSet
 
 import aiohttp
 from e2a.message import EventType, Message, Mode, ReqMethod
@@ -33,17 +32,13 @@ from agent_gateway.channel_manager.base import (
     ConnectHook,
     RobotMessageRouter,
 )
-from agent_gateway.channel_manager.web.trusted_header_authenticator import (
-    TrustedHeaderAuthenticator,
-)
-from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
-from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
-from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     new_web_proxy_client_session,
 )
-from agent_gateway.enterprise.capabilities.skill_upload.guard import (
-    schedule_pending_install_result,
+from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
+from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
+from agent_gateway.channel_manager.web.trusted_header_authenticator import (
+    TrustedHeaderAuthenticator,
 )
 from agent_gateway.common.paths import get_logs_dir
 from agent_gateway.common.protocol_compat import ensure_req_method
@@ -56,8 +51,10 @@ from agent_gateway.common.protocol_methods import (
     SWARMFLOW_CONTROL_METHODS,
     is_dynamic_req_method_denied,
 )
-from agent_gateway.common.security.ws_origin import (
-    get_header_value,
+from agent_gateway.common.request_identity import (
+    parse_cookie_value,
+    read_header_value,
+    resolve_auth_session,
 )
 from agent_gateway.common.session_ids import make_session_id
 from agent_gateway.common.session_message import (
@@ -69,7 +66,10 @@ from agent_gateway.common.ws_diagnostics import (
     describe_ws_peer,
     format_ws_diagnostics,
 )
-from agent_gateway.trace_context import trace_context_from_headers
+from agent_gateway.enterprise.capabilities.skill_upload.guard import (
+    schedule_pending_install_result,
+)
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing import outbound_policy
 from agent_gateway.routing.base_ws_channel import BaseWsChannel
 from agent_gateway.routing.keys import AgentRef, RoutingKey
@@ -81,6 +81,7 @@ from agent_gateway.routing.outbound_resolution import (
     log_outbound_resolution,
 )
 from agent_gateway.routing.session_sharing import RoutingTarget
+from agent_gateway.trace_context import trace_context_from_headers
 
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialUpdateSink
@@ -136,24 +137,16 @@ def _resolve_ws_auth_session(
     headers = _trusted.ws_header_source(ws)
     if headers is None:
         return ""
-    from agent_gateway.common.request_identity import resolve_auth_session
-
     return resolve_auth_session(headers, query)
 
 
 def _ws_header(ws: Any, name: str) -> str:
     """Read a handshake header from the WS connection, if the server exposes it."""
-    value = get_header_value(getattr(ws, "request_headers", None), name)
-    return str(value).strip() if value else ""
+    return read_header_value(getattr(ws, "request_headers", None), name)
 
 
 def _ws_cookie(ws: Any, name: str) -> str:
-    raw = _ws_header(ws, "cookie")
-    for part in raw.split(";"):
-        key, _, value = part.strip().partition("=")
-        if key == name and value:
-            return value.strip().strip('"')
-    return ""
+    return parse_cookie_value(_ws_header(ws, "cookie"), name)
 
 
 def _ws_cluster_id(ws: Any) -> str:

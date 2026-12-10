@@ -46,8 +46,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from e2a.identity import (
@@ -186,21 +186,64 @@ def build_message_metadata(
     return apply_agent_identity_metadata(meta, agent_identity)
 
 
-def _header_value(headers: Any, name: str) -> str:
-    """不分大小写读取一个头；缺失或容器不可迭代时给空串。"""
-    items = getattr(headers, "items", None)
-    if not callable(items):
-        return ""
+def _iter_header_values(headers: Any, name: str) -> list[str]:
+    """不分大小写收集指定请求头的所有非空文本值。"""
+    if headers is None or not name:
+        return []
     wanted = name.lower()
-    try:
-        for key, value in items():
-            if str(key).lower() == wanted:
-                return str(value).strip()
-    except Exception:  # noqa: BLE001 — 头容器异常只影响登录凭据，不阻断请求
-        # 保留现场：连接没挂上登录凭据时，需要能看出是头容器读取失败而不是确实缺失。
-        logger.debug("[RequestIdentity] 读取请求头失败: header=%s", name, exc_info=True)
-        return ""
-    return ""
+    raw_items = getattr(headers, "raw_items", None)
+    if callable(raw_items):
+        try:
+            out: list[str] = []
+            for key, value in raw_items():
+                if str(key).lower() != wanted:
+                    continue
+                if isinstance(value, bytes):
+                    text = value.decode("latin-1").strip()
+                else:
+                    text = str(value).strip()
+                if text:
+                    out.append(text)
+            return out
+        except Exception:
+            logger.debug("[RequestIdentity] 读取请求头失败: header=%s", name, exc_info=True)
+            return []
+    items = getattr(headers, "items", None)
+    if callable(items):
+        try:
+            out = []
+            for key, value in items():
+                if str(key).lower() != wanted:
+                    continue
+                text = str(value).strip()
+                if text:
+                    out.append(text)
+            return out
+        except Exception:
+            # 保留现场：连接没挂上登录凭据时，需要能看出是头容器读取失败而不是确实缺失。
+            logger.debug("[RequestIdentity] 读取请求头失败: header=%s", name, exc_info=True)
+            return []
+    get = getattr(headers, "get", None)
+    if callable(get):
+        try:
+            value = get(name)
+            if value is None:
+                value = get(wanted)
+            text = str(value).strip() if value is not None else ""
+            return [text] if text else []
+        except Exception:
+            logger.debug("[RequestIdentity] 读取请求头失败: header=%s", name, exc_info=True)
+            return []
+    return []
+
+
+def read_header_value(headers: Any, name: str) -> str:
+    """不分大小写读取一个头；缺失或容器不可迭代时给空串。"""
+    values = _iter_header_values(headers, name)
+    return values[0] if values else ""
+
+
+_header_value = read_header_value
 
 
 def strip_optional_quotes(value: str) -> str:
@@ -208,6 +251,29 @@ def strip_optional_quotes(value: str) -> str:
     if len(value) >= 2 and value[0] == value[-1] == '"':
         return value[1:-1]
     return value
+
+
+def parse_cookie_value(raw_cookie: str, cookie_name: str) -> str:
+    """从 ``Cookie`` 头文本中按名提取非空值，并仅剥离首尾成对双引号。"""
+    if not raw_cookie or not cookie_name:
+        return ""
+    for part in raw_cookie.split(";"):
+        name, _, value = part.strip().partition("=")
+        if name != cookie_name:
+            continue
+        cleaned = strip_optional_quotes(value.strip())
+        if cleaned:
+            return cleaned
+    return ""
+
+
+def read_cookie_value(headers: Any, cookie_name: str) -> str:
+    """不分大小写读取 ``Cookie`` 头并提取指定 cookie 的非空值。"""
+    for raw_cookie in _iter_header_values(headers, "cookie"):
+        value = parse_cookie_value(raw_cookie, cookie_name)
+        if value:
+            return value
+    return ""
 
 
 def resolve_auth_session(
@@ -218,15 +284,12 @@ def resolve_auth_session(
 
     与 WS 握手既有取值规则一致；只作凭据检索，不参与身份推导。取不到给空串。
     """
-    header_value = _header_value(headers, "x-auth-session")
+    header_value = read_header_value(headers, "x-auth-session")
     if header_value:
         return header_value
-    for part in _header_value(headers, "cookie").split(";"):
-        name, _, value = part.strip().partition("=")
-        # 与 HTTP 侧 cookie 解析共用成对去引号口径。
-        value = strip_optional_quotes(value.strip())
-        if name == AUTH_SESSION_COOKIE and value:
-            return value
+    cookie_value = read_cookie_value(headers, AUTH_SESSION_COOKIE)
+    if cookie_value:
+        return cookie_value
     if not isinstance(query, Mapping):
         return ""
     values = query.get(AUTH_SESSION_METADATA_KEY)
@@ -260,24 +323,27 @@ def merge_routing_into_params(
 
 
 __all__ = (
-    "ROUTING_METADATA_KEY",
+    "AGENT_IDENTITY_FIELDS",
     "AGENT_IDENTITY_METADATA_KEY",
-    "AUTH_SESSION_METADATA_KEY",
     "AUTH_SESSION_COOKIE",
+    "AUTH_SESSION_METADATA_KEY",
+    "ROUTING_METADATA_KEY",
     "USER_GROUPS_METADATA_KEY",
     "USER_ID_FIELD",
-    "WEB_ROUTING_ID_FIELDS",
     "WEB_IDENTITY_FIELDS",
-    "AGENT_IDENTITY_FIELDS",
-    "normalize_routing_identity",
+    "WEB_ROUTING_ID_FIELDS",
+    "apply_agent_identity_metadata",
     "apply_routing_metadata",
+    "build_message_metadata",
     "merge_routing_into_params",
-    "web_routing_identity",
     "normalize_agent_identity",
     "normalize_agent_identity_query",
-    "apply_agent_identity_metadata",
-    "build_message_metadata",
+    "normalize_routing_identity",
+    "parse_cookie_value",
+    "read_agent_identity",
+    "read_cookie_value",
+    "read_header_value",
     "resolve_auth_session",
     "strip_optional_quotes",
-    "read_agent_identity",
+    "web_routing_identity",
 )
