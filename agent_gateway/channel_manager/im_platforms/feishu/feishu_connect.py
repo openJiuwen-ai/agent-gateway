@@ -36,7 +36,10 @@ from agent_gateway.channel_manager.im_platforms.group_ack import (
     generate_group_ack_text,
     normalize_group_ack_text,
 )
-from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.inbound_pipeline import (
+    InboundAdmission,
+    build_inbound_message,
+)
 from agent_gateway.channel_manager.im_platforms.feishu.feishu_file_service import (
     FeishuFileService,
     is_audio_file,
@@ -446,7 +449,7 @@ class FeishuChannel(BaseChannel):
         self._websocket_client: Any = None  # WebSocket客户端（用于接收消息）
         self._websocket_connected = threading.Event()
         self._websocket_thread: threading.Thread | None = None  # WebSocket运行线程
-        self._message_deduplicator = MessageDeduplicator()
+        self._inbound_admission = InboundAdmission()
         self._main_loop: asyncio.AbstractEventLoop | None = None  # 主线程事件循环
         self._ws_thread_loop: asyncio.AbstractEventLoop | None = None  # WebSocket线程事件循环
         self._message_callback: Callable[[Message], None] | None = None  # 网关模式回调
@@ -576,21 +579,19 @@ class FeishuChannel(BaseChannel):
                     return
 
         _effective_group_digital_avatar = self.config.group_digital_avatar and _is_group
-        msg = Message(
-            id=msg_id,
-            type="req",
+        msg = build_inbound_message(
             channel_id=self.channel_id,
+            message_id=msg_id,
             session_id=str(inbound.chat_id),
+            content=inbound.content,
             params=params,
-            timestamp=time.time(), ok=True,
+            metadata=_meta,
+            is_stream=_is_stream,
             provider=self.name,
             chat_id=str(inbound.chat_id or ""),
             user_id=str(inbound.user_id or ""),
             bot_id=str(inbound.bot_id or self.config.app_id or ""),
             app_id=self.config.app_id,
-            req_method=ReqMethod.CHAT_SEND,
-            is_stream=_is_stream,
-            metadata=_meta,
             group_digital_avatar=_effective_group_digital_avatar,
             enable_memory=self.config.enable_memory,
             enable_streaming=_msg_enable_streaming,
@@ -3632,7 +3633,7 @@ class FeishuChannel(BaseChannel):
                 return
 
             # 消息去重检查
-            if self._message_deduplicator.is_duplicate(message.message_id):
+            if self._inbound_admission.reject_duplicate(message.message_id):
                 return
 
             # 跳过机器人发送的消息
