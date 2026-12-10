@@ -3,12 +3,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
-from agent_gateway.common.etcd.client import etcd_ssl_context
-from agent_gateway.extensions.agentos.registry_watcher.client import RegistryWatcherClient
+from agent_gateway.extensions.agentos.client_lifecycle import EtcdWatcherServiceBase
+from agent_gateway.extensions.agentos.registry_watcher.client import (
+    RegistryWatcherClient,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -16,8 +17,11 @@ logger = logging.getLogger(__name__)
 ApplyHandler = Callable[[dict[str, int]], Awaitable[None]]
 
 
-class RegistryWatcherService:
+class RegistryWatcherService(EtcdWatcherServiceBase):
     """Watch the registry prefix; apply the desired map via an injected callback."""
+
+    _log_tag = "RegistryWatcher"
+    _task_name = "registry-watcher"
 
     def __init__(
         self,
@@ -27,39 +31,18 @@ class RegistryWatcherService:
         namespace: str | None = None,
         client: RegistryWatcherClient | None = None,
     ) -> None:
-        self._endpoints = [str(e).strip() for e in etcd_endpoints if str(e).strip()]
-        self._ssl_context = etcd_ssl_context(self._endpoints)
+        super().__init__(etcd_endpoints=etcd_endpoints, logger=logger)
         self._namespace = namespace
         self._on_desired = on_desired
         self._client = client
-        self._task: asyncio.Task[None] | None = None
 
-    @property
-    def enabled(self) -> bool:
-        return bool(self._endpoints)
-
-    async def start(self) -> None:
-        if self._task is not None:
-            return
-        if not self._endpoints:
-            logger.info("[RegistryWatcher] disabled: no etcd endpoints configured")
-            return
-
+    def _build_watch_coro(self) -> Awaitable[None]:
         client = self._client or RegistryWatcherClient(
-            etcd_endpoints=self._endpoints, namespace=self._namespace, ssl_context=self._ssl_context,
+            etcd_endpoints=self._endpoints,
+            namespace=self._namespace,
+            ssl_context=self._ssl_context,
         )
-        self._task = asyncio.create_task(self._watch(client), name="registry-watcher")
-        logger.info("[RegistryWatcher] watcher started endpoints=%s", self._endpoints)
-
-    async def stop(self) -> None:
-        task = self._task
-        self._task = None
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        return self._watch(client)
 
     async def _watch(self, client: RegistryWatcherClient) -> None:
         async def _apply(desired: dict[str, int]) -> None:
@@ -74,8 +57,7 @@ class RegistryWatcherService:
             logger.warning("[RegistryWatcher] watcher exited: %s", exc)
         finally:
             await client.aclose()
-            if self._task is asyncio.current_task():
-                self._task = None
+            self._clear_current_task()
 
 
-__all__ = ["RegistryWatcherService", "ApplyHandler"]
+__all__ = ["ApplyHandler", "RegistryWatcherService"]
