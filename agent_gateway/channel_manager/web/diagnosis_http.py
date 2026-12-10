@@ -18,12 +18,13 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
+from e2a.message import ReqMethod
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
 
-from e2a.message import ReqMethod
 from agent_gateway.channel_manager.web.trajectory_http import (
     TRAJECTORY_API_PREFIX,
+    map_agent_server_error_status,
     validate_http_origin,
 )
 
@@ -35,17 +36,6 @@ logger = logging.getLogger(__name__)
 DIAGNOSIS_CHANNEL_ID = "web"
 _NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 _MAX_BODY_BYTES = 64 * 1024
-_UNAVAILABLE_CODES = frozenset(
-    {
-        "SERVICE_UNAVAILABLE",
-        "RUNTIME_WARMING",
-        "RUNTIME_DRAINING",
-        "RUNTIME_FAILED",
-        "RUNTIME_QUEUE_FULL",
-        "REQUEST_CANCELLED",
-    },
-)
-_TIMEOUT_CODE = "AGENT_SERVER_TIMEOUT"
 
 DiagnosisFetch = Callable[[ReqMethod, str, dict[str, Any]], Awaitable[tuple[bool, dict[str, Any]]]]
 
@@ -68,14 +58,12 @@ def error_status(code: str, reported_status: Any = None) -> int:
     Diagnosis errors include ``status``. Transport failures that never reach
     the diagnosis service are mapped from ``code``. Anything else is 500.
     """
-    if isinstance(reported_status, int) and not isinstance(reported_status, bool) and 100 <= reported_status <= 599:
-        return reported_status
-    if code in _UNAVAILABLE_CODES:
-        return 503
-    if code == _TIMEOUT_CODE:
-        return 504
-    logger.warning("[diagnosis] error payload has no usable status, using 500: code=%s", code)
-    return 500
+    return map_agent_server_error_status(
+        code,
+        reported_status,
+        log_logger=logger,
+        log_label="diagnosis",
+    )
 
 
 async def _read_json_object(request: Request) -> dict[str, Any]:

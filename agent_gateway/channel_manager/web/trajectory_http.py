@@ -85,6 +85,22 @@ _TIMEOUT_CODE = "AGENT_SERVER_TIMEOUT"
 
 
 def error_status(code: str, reported_status: Any = None) -> int:
+    """Return the HTTP status carried on a trajectory AgentServer error payload."""
+    return map_agent_server_error_status(
+        code,
+        reported_status,
+        log_logger=logger,
+        log_label="trajectory",
+    )
+
+
+def map_agent_server_error_status(
+    code: str,
+    reported_status: Any = None,
+    *,
+    log_logger: logging.Logger = logger,
+    log_label: str = "trajectory",
+) -> int:
     """Return the HTTP status carried on an AgentServer error payload.
 
     Trajectory errors include ``status``. Transport failures that never reach
@@ -96,7 +112,7 @@ def error_status(code: str, reported_status: Any = None) -> int:
         return 503
     if code == _TIMEOUT_CODE:
         return 504
-    logger.warning("[trajectory] error payload has no usable status, using 500: code=%s", code)
+    log_logger.warning("[%s] error payload has no usable status, using 500: code=%s", log_label, code)
     return 500
 
 
@@ -998,6 +1014,8 @@ __all__ = [
     "TRAJECTORY_ARCHIVE_ENTRY_NAME",
     "TrajectoryHttpService",
     "attach_trajectory_routes",
+    "error_status",
     "load_session_metadata",
+    "map_agent_server_error_status",
     "validate_http_origin",
 ]

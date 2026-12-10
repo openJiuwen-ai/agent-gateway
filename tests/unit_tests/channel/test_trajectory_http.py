@@ -16,12 +16,16 @@ import pytest
 from fastapi import FastAPI
 from e2a.message import ReqMethod
 
+from agent_gateway.channel_manager.web.diagnosis_http import (
+    error_status as diagnosis_error_status,
+)
 from agent_gateway.channel_manager.web.trajectory_http import (
     TRAJECTORY_API_PREFIX,
     TRAJECTORY_ARCHIVE_ENTRY_NAME,
     TrajectoryHttpService,
     _MAX_BLOB_CHUNKS,
     attach_trajectory_routes,
+    error_status as trajectory_error_status,
 )
 
 _TRACE_ID = "4" * 32
@@ -375,6 +379,26 @@ async def test_http_maps_transport_and_reported_errors(
     assert response.status_code == expected_status
     assert response.headers["cache-control"] == "no-store"
     assert _response_json(response) == {"error": "read failed", "code": code}
+
+
+@pytest.mark.parametrize(
+    ("code", "reported_status", "expected"),
+    [
+        ("NOT_FOUND", 404, 404),
+        ("SERVICE_UNAVAILABLE", None, 503),
+        ("RUNTIME_DRAINING", None, 503),
+        ("AGENT_SERVER_TIMEOUT", None, 504),
+        ("UNEXPECTED_CODE", "403", 500),
+        ("UNEXPECTED_CODE", True, 500),
+    ],
+)
+def test_trajectory_and_diagnosis_share_agent_server_error_status_mapping(
+    code: str,
+    reported_status,
+    expected: int,
+) -> None:
+    assert trajectory_error_status(code, reported_status) == expected
+    assert diagnosis_error_status(code, reported_status) == expected
 
 
 def test_attach_trajectory_routes_registers_all_paths() -> None:
