@@ -22,6 +22,7 @@ from agent_gateway.extensions.auth.ssh_key_issuer import AgentOSSshKeyIssuer, Ss
 from agent_gateway.extensions.auth.ssh_key_registry import KeyRegistry
 from agent_gateway.channel_manager.protocol.ssh.config import proxy_config_from_dict
 from agent_gateway.channel_manager.protocol.ssh.server import SSHAgentHooks, SSHProxy
+from agent_gateway.routing.session_sharing import RoutingTarget
 
 logger = logging.getLogger(__name__)
 
@@ -356,7 +357,12 @@ class SshChannel(BaseChannel):
         if asyncio.iscoroutine(result):
             await result
 
-    async def send(self, msg: Message) -> None:
+    async def send(
+        self,
+        msg: Message,
+        *,
+        routing_target: RoutingTarget | None = None,
+    ) -> None:
         logger.debug(
             "[SSHChannel] outbound message ignored (PTY relay channel): %s",
             getattr(msg, "id", ""),
