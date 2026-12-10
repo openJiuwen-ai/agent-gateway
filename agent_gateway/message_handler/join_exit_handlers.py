@@ -25,6 +25,7 @@ from agent_gateway.routing.session_sharing import LogicalTarget
 
 if TYPE_CHECKING:
     from e2a.message import Message
+
     from agent_gateway.message_handler.command_parser.slash_command import (
         ParsedChannelControl,
     )
@@ -81,6 +82,82 @@ def _join_err_team_not_exist(team_name: str) -> str:
     )
 
 
+def _msg_metadata(msg: "Message") -> dict[str, Any]:
+    return msg.metadata if isinstance(msg.metadata, dict) else {}
+
+
+def _resolve_sender_user_id(msg: "Message") -> str:
+    return str(msg.user_id or _msg_metadata(msg).get("im_sender_user_id", ""))
+
+
+def _resolve_sender_display_name(msg: "Message") -> str:
+    meta = _msg_metadata(msg)
+    return str(meta.get("im_sender_name", "") or meta.get("sender_name", ""))
+
+
+def _filter_records_before_anchor(records: list[Any], anchor_ts: float) -> list[dict[str, Any]]:
+    """Keep only dict records whose completion/start timestamp precedes *anchor_ts*."""
+    before_anchor: list[dict[str, Any]] = []
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        # chat.final 可能用首包时刻作 timestamp、收尾另存 completed_at；
+        # 水位按「真正结束」判断，避免 join 前开写、join 后收尾的消息被历史+实时双推。
+        try:
+            completed = r.get("completed_at")
+            record_ts = float(completed if completed is not None else (r.get("timestamp") or 0))
+        except (TypeError, ValueError):
+            continue
+        if record_ts < anchor_ts:
+            before_anchor.append(r)
+    return before_anchor
+
+
+def _format_history_record_line(item: dict[str, Any], hist_prefix: str = "⏪ ") -> str | None:
+    et = item.get("event_type", "")
+    if et == "team.message":
+        # team.message 记录内容全在 event 内层：顶层 content 恒为空，
+        # type/from_member/to_member/content 都在 event 里
+        inner = item.get("event")
+        if not isinstance(inner, dict):
+            return None
+        content = str(inner.get("content", "") or "").strip()
+        if not content:
+            return None
+        msg_type = inner.get("type", "")
+        from_member = str(inner.get("from_member", "") or "").strip()
+        to_member = str(inner.get("to_member", "") or "").strip()
+        who = f"@{from_member}" if from_member else ""
+        if msg_type == "team.message.broadcast":
+            prefix = f"{hist_prefix}📢 {who} @all" if who else f"{hist_prefix}📢 @all"
+        else:
+            target = f"@{to_member}" if to_member else "@你"
+            prefix = f"{hist_prefix}💬 {who} → {target}"
+        return f"{prefix}：{content}"
+    if et == "chat.final":
+        content = str(item.get("content", "") or "").strip()
+        if not content:
+            return None
+        display_member = str(item.get("member_name", "") or "").strip()
+        who = f"@{display_member}" if display_member else ""
+        label = f"{hist_prefix}🤖 {who}" if who else f"{hist_prefix}🤖"
+        return f"{label}：{content}"
+    if et in ("chat.tool_call", "chat.tool_result"):
+        tool_call = item.get("tool_call")
+        tool_name = (
+            str(tool_call.get("name", "") or "").strip()
+            if isinstance(tool_call, dict)
+            else str(item.get("tool_name", "") or "").strip()
+        )
+        if not tool_name:
+            return None
+        display_member = str(item.get("member_name", "") or "").strip()
+        who = f"@{display_member}" if display_member else ""
+        label = f"{hist_prefix}🛠️ {who}" if who else f"{hist_prefix}🛠️"
+        return f"{label} 工具调用：{tool_name}"
+    return None
+
+
 class JoinExitHandlers:
     """/join /exit 团队成员管理。
 
@@ -112,14 +189,33 @@ class JoinExitHandlers:
         复用 resolve_member_by_user（已排除 GodView 订阅，只命中 /join 真实席位），
         命中即说明该用户在某 session 持有 member 订阅，应拒绝执行类控制指令。
         """
-        meta = msg.metadata if isinstance(msg.metadata, dict) else {}
+        meta = _msg_metadata(msg)
         result = self._h.get_session_sharing_registry().resolve_member_by_user(
             msg.channel_id,
             self._h.resolve_app_id(msg),
-            msg.user_id or meta.get("im_sender_user_id", ""),
+            _resolve_sender_user_id(msg),
             chat_id=meta.get("im_thread_id", ""),
         )
         return result is not None
+
+    async def _require_team_seat_channel(
+        self,
+        user_infos: dict[str, Any],
+        channel_id: str,
+        msg: "Message",
+        *,
+        command: str,
+        action_desc: str,
+    ) -> bool:
+        if str(msg.channel_id).lower() in _TEAM_SEAT_SUPPORTED_CHANNELS:
+            return True
+        await self._h.send_channel_notice(
+            user_infos,
+            channel_id,
+            msg.session_id,
+            f"当前通道暂不支持 /{command}，仅飞书和小艺支持{action_desc}。",
+        )
+        return False
 
     async def join_slash_handler(
         self,
@@ -131,13 +227,7 @@ class JoinExitHandlers:
         """处理 /join 指令：注册到 SessionSharingRegistry 并发送确认."""
         # Reject unsupported channels before any lookup or registration can
         # create partial state.
-        if str(msg.channel_id).lower() not in _TEAM_SEAT_SUPPORTED_CHANNELS:
-            await self._h.send_channel_notice(
-                user_infos,
-                channel_id,
-                msg.session_id,
-                "当前通道暂不支持 /join，仅飞书和小艺支持加入团队。",
-            )
+        if not await self._require_team_seat_channel(user_infos, channel_id, msg, command="join", action_desc="加入团队"):
             return
         sid = self._h.extract_session_id_from_ref(parsed.session_ref)
         if not sid or not parsed.member_name:
@@ -146,16 +236,18 @@ class JoinExitHandlers:
                 "⚠️ join 指令格式错误",
             )
             return
+        sender_user_id = _resolve_sender_user_id(msg)
+        join_team_name = self._h.extract_team_name_from_ref(parsed.session_ref)
         rk = RoutingKey(
-            user_id=msg.user_id or msg.metadata.get("im_sender_user_id", ""),
+            user_id=sender_user_id,
             channel_id=msg.channel_id,
             app_id=self._h.resolve_app_id(msg),
-            agent_ref=AgentRef("team", self._h.extract_team_name_from_ref(parsed.session_ref)),
+            agent_ref=AgentRef("team", join_team_name),
             session_id=sid,
         )
         _dt_extra: dict[str, Any] = {}
         if msg.channel_id == "xiaoyi":
-            _meta = msg.metadata if isinstance(msg.metadata, dict) else {}
+            _meta = _msg_metadata(msg)
             _dt_extra = {
                 "push_id": _meta.get("xiaoyi_push_id", ""),
                 "conversation_id": _meta.get("xiaoyi_conversation_id", ""),
@@ -163,7 +255,7 @@ class JoinExitHandlers:
         dt = make_delivery_target(
             msg.channel_id,
             chat_id=getattr(msg, "chat_id", None) or "",
-            physical_user_id=msg.user_id or msg.metadata.get("im_sender_user_id", ""),
+            physical_user_id=sender_user_id,
             **_dt_extra,
         )
         # ── V2: 跨 session 容器去重 ──
@@ -185,13 +277,11 @@ class JoinExitHandlers:
         # ── team/session 一致性校验 + 成员名校验 ──
         # team_name 与 session_id 同源于 session_ref，真伪交由下游 fetch_team_human_members 的 RPC 仲裁：
         # 按 team_name 直查 team.db，输错 team → 查不到席位 → 走"不存在"文案。
-        _join_team_name = self._h.extract_team_name_from_ref(parsed.session_ref)
         # 检查席位占用状态（V2 §8.1）
         # 优先内存判断,同时发多条join将"无需重复加入"提示挤到后面
-        joining_user_id = msg.user_id or msg.metadata.get("im_sender_user_id", "")
         existing_subs = self._h.get_session_sharing_registry().lookup_member(sid, parsed.member_name)
         for sub in existing_subs:
-            if sub.routing_key.user_id != joining_user_id:
+            if sub.routing_key.user_id != sender_user_id:
                 await self._h.send_channel_notice(
                     user_infos, channel_id, msg.session_id,
                     f"⚠️ 席位 **{parsed.member_name}** 已被其他人认领，无法加入。",
@@ -205,12 +295,12 @@ class JoinExitHandlers:
             )
             return
         human_member_names = await self.fetch_team_human_members(
-            msg.channel_id, sid, _join_team_name,
+            msg.channel_id, sid, join_team_name,
         )
         if human_member_names is None:
             await self._h.send_channel_notice(
                 user_infos, channel_id, msg.session_id,
-                f"⚠️ {_join_err_team_not_exist(_join_team_name)}",
+                f"⚠️ {_join_err_team_not_exist(join_team_name)}",
             )
             return
         if parsed.member_name not in human_member_names:
@@ -241,8 +331,8 @@ class JoinExitHandlers:
             # ── V2: 同步通知 godview（web 端 leader 视角）──
             await self.notify_godview_member_join(
                 sid, parsed.member_name, msg.channel_id,
-                user_id=msg.user_id or msg.metadata.get("im_sender_user_id", ""),
-                display_name=msg.metadata.get("im_sender_name", "") or msg.metadata.get("sender_name", ""),
+                user_id=sender_user_id,
+                display_name=_resolve_sender_display_name(msg),
                 agent_ref=rk.agent_ref,
             )
             # ── V2: 推送该 member 加入前的团队历史消息 ──
@@ -274,7 +364,7 @@ class JoinExitHandlers:
 
         action: "joined" | "left"，控制消息 ID 前缀、emoji/动词和 member_action 字段。
         """
-        from e2a.message import Message, EventType
+        from e2a.message import EventType, Message
 
         # 根据动作类型设置不同的显示内容
         if action == "joined":
@@ -405,22 +495,7 @@ class JoinExitHandlers:
             # 只保留 register 生效之前的记录：anchor 之后的消息走实时 fan_out，
             # 不进历史，避免同一条消息既实时又历史造成重复
             if anchor_ts:
-                before_anchor = []
-                for r in records:
-                    if not isinstance(r, dict):
-                        continue
-                    # chat.final 可能用首包时刻作 timestamp、收尾另存 completed_at；
-                    # 水位按「真正结束」判断，避免 join 前开写、join 后收尾的消息被历史+实时双推。
-                    try:
-                        completed = r.get("completed_at")
-                        record_ts = float(
-                            completed if completed is not None else (r.get("timestamp") or 0)
-                        )
-                    except (TypeError, ValueError):
-                        continue
-                    if record_ts < anchor_ts:
-                        before_anchor.append(r)
-                records = before_anchor
+                records = _filter_records_before_anchor(records, anchor_ts)
                 if not records:
                     logger.info(
                         "[MessageHandler] _push_join_history: all filtered by anchor_ts=%s "
@@ -513,50 +588,9 @@ class JoinExitHandlers:
         for item in records:
             if not isinstance(item, dict):
                 continue
-            et = item.get("event_type", "")
-
-            if et == "team.message":
-                # team.message 记录内容全在 event 内层：顶层 content 恒为空，
-                # type/from_member/to_member/content 都在 event 里
-                inner = item.get("event")
-                if not isinstance(inner, dict):
-                    continue
-                msg_type = inner.get("type", "")
-                from_member = str(inner.get("from_member", "") or "").strip()
-                to_member = str(inner.get("to_member", "") or "").strip()
-                content = str(inner.get("content", "") or "").strip()
-                if msg_type == "team.message.broadcast":
-                    # 广播：谁 @all
-                    who = f"@{from_member}" if from_member else ""
-                    prefix = f"{hist}📢 {who} @all" if who else f"{hist}📢 @all"
-                else:
-                    # p2p：谁 @谁（带 @ 结构，体现发给谁）
-                    who = f"@{from_member}" if from_member else ""
-                    target = f"@{to_member}" if to_member else "@你"
-                    prefix = f"{hist}💬 {who} → {target}"
-                if content:
-                    body.append(f"{prefix}：{content}")
-            elif et == "chat.final":
-                # teammate 流式输出：content/member_name 在顶层
-                content = str(item.get("content", "") or "").strip()
-                display_member = str(item.get("member_name", "") or "").strip()
-                who = f"@{display_member}" if display_member else ""
-                label = f"{hist}🤖 {who}" if who else f"{hist}🤖"
-                if content:
-                    body.append(f"{label}：{content}")
-            elif et in ("chat.tool_call", "chat.tool_result"):
-                # tool_call 工具名在 tool_call.name；tool_result 工具名在顶层 tool_name
-                tool_call = item.get("tool_call")
-                tool_name = (
-                    str(tool_call.get("name", "") or "").strip()
-                    if isinstance(tool_call, dict)
-                    else str(item.get("tool_name", "") or "").strip()
-                )
-                display_member = str(item.get("member_name", "") or "").strip()
-                who = f"@{display_member}" if display_member else ""
-                label = f"{hist}🛠️ {who}" if who else f"{hist}🛠️"
-                if tool_name:
-                    body.append(f"{label} 工具调用：{tool_name}")
+            rendered = _format_history_record_line(item, hist)
+            if rendered:
+                body.append(rendered)
 
         if not body:
             return []  # 无实际内容，不推送
@@ -570,13 +604,7 @@ class JoinExitHandlers:
         parsed: "ParsedChannelControl",
     ) -> None:
         """处理 /exit 指令：从 SessionSharingRegistry 注销并发送确认."""
-        if str(msg.channel_id).lower() not in _TEAM_SEAT_SUPPORTED_CHANNELS:
-            await self._h.send_channel_notice(
-                user_infos,
-                channel_id,
-                msg.session_id,
-                "当前通道暂不支持 /exit，仅飞书和小艺支持退出团队。",
-            )
+        if not await self._require_team_seat_channel(user_infos, channel_id, msg, command="exit", action_desc="退出团队"):
             return
         sid = self._h.extract_session_id_from_ref(parsed.session_ref)
         if not sid:
@@ -593,9 +621,8 @@ class JoinExitHandlers:
             return
         # 只退出当前用户所处的 member_name，不踢掉同一身份的其他席位。
         # member_name 由 handle_message 在已 /join 时写入 metadata，确定可用。
-        _member_name = ""
-        if isinstance(msg.metadata, dict):
-            _member_name = (msg.metadata.get("member_name") or "").strip()
+        _member_name = str(_msg_metadata(msg).get("member_name") or "").strip()
+        sender_user_id = _resolve_sender_user_id(msg)
         # ── 带完整 session_ref 时做一致性校验（不查 monitor，纯 registry 反查）──
         # 用户输入 team_<name>_session_<id>：从 registry 按 (channel+app+user+session)
         # 反查真实订阅，校验 member_name 命中 + 真实 team_name(agent_ref.id) 与
@@ -603,11 +630,8 @@ class JoinExitHandlers:
         # 走下方原注销逻辑。简化格式已在解析层拦为 EXIT_BAD，不会到这里。
         if parsed.session_ref:
             _exit_team_name = self._h.extract_team_name_from_ref(parsed.session_ref)
-            _user_id = msg.user_id or (
-                msg.metadata.get("im_sender_user_id", "") if isinstance(msg.metadata, dict) else ""
-            )
             held = self._h.get_session_sharing_registry().lookup_by_identity(
-                msg.channel_id, self._h.resolve_app_id(msg), _user_id,
+                msg.channel_id, self._h.resolve_app_id(msg), sender_user_id,
                 session_id=sid, member_name=_member_name or None,
             )
             if not held:
@@ -635,7 +659,7 @@ class JoinExitHandlers:
             results = await self._h.get_session_sharing_registry().unregister_all_for_identity(
                 msg.channel_id,
                 self._h.resolve_app_id(msg),
-                msg.user_id or msg.metadata.get("im_sender_user_id", "") if isinstance(msg.metadata, dict) else "",
+                sender_user_id,
                 session_id=sid,
                 member_name=_member_name or None,
             )
@@ -646,12 +670,14 @@ class JoinExitHandlers:
                     f"已退出 session {sid}，释放席位：{member_names}。",
                 )
                 # ── V2: 同步通知 godview（web 端 leader 视角）──
+                display_name = _resolve_sender_display_name(msg)
+                exit_agent_ref = AgentRef("team", self._h.extract_team_name_from_ref(parsed.session_ref))
                 for r in results:
                     await self.notify_godview_member_exit(
                         r.session_id, r.member_name, msg.channel_id,
-                        user_id=msg.user_id or msg.metadata.get("im_sender_user_id", ""),
-                        display_name=msg.metadata.get("im_sender_name", "") or msg.metadata.get("sender_name", ""),
-                        agent_ref=AgentRef("team", self._h.extract_team_name_from_ref(parsed.session_ref)),
+                        user_id=sender_user_id,
+                        display_name=display_name,
+                        agent_ref=exit_agent_ref,
                     )
             else:
                 # 未命中订阅：用户确实没 /join 该 session。提示用 channel state 的
