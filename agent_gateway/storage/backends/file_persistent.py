@@ -342,7 +342,9 @@ class FilePersistentBackend:
             return []
         if layout.key_fields:
             if not isinstance(node, dict):
-                return []
+                raise StorageUnavailableError(
+                    f"expected YAML mapping at {layout.yaml_pointer or '/'} in {path}"
+                )
             return [
                 _inject_map_key(layout, str(map_key), value)
                 for map_key, value in node.items()
