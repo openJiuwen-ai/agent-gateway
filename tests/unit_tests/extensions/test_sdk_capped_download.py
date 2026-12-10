@@ -3,6 +3,7 @@
 import hashlib
 import io
 import zipfile
+import zlib
 from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
@@ -29,9 +30,23 @@ class _Chunks(httpx.AsyncByteStream):
 
 def _zip_bytes(payload: str = "ok") -> bytes:
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("package.txt", payload)
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_STORED) as archive:
+        info = zipfile.ZipInfo("package.txt", date_time=(2026, 1, 1, 0, 0, 0))
+        archive.writestr(info, payload)
     return buffer.getvalue()
+
+
+def _corrupt_zip_crc(valid_zip: bytes) -> bytes:
+    """Flip a payload byte without breaking ZIP structure so ZipFile.testzip() fails."""
+    with zipfile.ZipFile(io.BytesIO(valid_zip), "r") as archive:
+        info = archive.infolist()[0]
+        raw = archive.read(info.filename)
+    assert raw
+    tampered = bytes([raw[0] ^ 0xFF]) + raw[1:]
+    assert zlib.crc32(tampered) != info.CRC
+    idx = valid_zip.find(raw)
+    assert idx != -1
+    return valid_zip[:idx] + tampered + valid_zip[idx + len(raw) :]
 
 
 def _source_kit(kind: str, url: str = _HTTPS_URL):
@@ -100,7 +115,7 @@ async def test_download_rejects_http_when_insecure_disabled(kind):
     descriptor, provider, policy, error = _source_kit(kind, _HTTP_URL)
     settings = SimpleNamespace(allow_insecure_http=False, verify_ssl=True)
     with pytest.raises(error) as exc_info:
-        await provider.download_artifact(settings, descriptor, policy())
+        await provider.download_artifact(settings, descriptor)
     assert exc_info.value.code == "invalid_download_url"
 
 
@@ -120,3 +135,123 @@ async def test_download_allows_http_when_insecure_enabled(kind, url, monkeypatch
     monkeypatch.setattr(httpx, "AsyncClient", partial(httpx.AsyncClient, transport=transport))
     settings = SimpleNamespace(allow_insecure_http=True, verify_ssl=True)
     assert await provider.download_artifact(settings, descriptor, policy(max_bytes=len(body))) == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["skill", "connector"])
+async def test_download_rejects_userinfo_in_url(kind):
+    descriptor, provider, policy, error = _source_kit(
+        kind, "https://user:secret@example.invalid/package.zip"
+    )
+    settings = SimpleNamespace(allow_insecure_http=False, verify_ssl=True)
+    with pytest.raises(error) as exc_info:
+        await provider.download_artifact(settings, descriptor, policy())
+    assert exc_info.value.code == "invalid_download_url"
+    assert str(exc_info.value) == "下载 URL 不能包含用户信息"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["skill", "connector"])
+@pytest.mark.parametrize("timeout_seconds", [None, 0.0, 10.0])
+async def test_download_clamps_default_and_short_policy_timeouts(
+    kind, timeout_seconds, monkeypatch
+):
+    descriptor, provider, policy, _ = _source_kit(kind)
+    body = _zip_bytes()
+    observed_timeouts: list[object] = []
+
+    class _Client(httpx.AsyncClient):
+        def __init__(self, *args, **kwargs):
+            observed_timeouts.append(kwargs.get("timeout"))
+            kwargs["transport"] = httpx.MockTransport(
+                lambda _: httpx.Response(200, stream=_Chunks(body))
+            )
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _Client)
+    settings = SimpleNamespace(allow_insecure_http=False, verify_ssl=True)
+    selected_policy = None if timeout_seconds is None else policy(timeout_seconds=timeout_seconds)
+    assert await provider.download_artifact(settings, descriptor, selected_policy) == body
+    assert observed_timeouts == [60.0 if timeout_seconds in (None, 0.0) else 30.0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["skill", "connector"])
+async def test_download_rejects_redirect_and_http_error(kind, monkeypatch):
+    descriptor, provider, policy, error = _source_kit(kind)
+    settings = SimpleNamespace(allow_insecure_http=False, verify_ssl=True)
+
+    redirect_transport = httpx.MockTransport(
+        lambda _: httpx.Response(302, headers={"Location": "https://other.invalid/p.zip"})
+    )
+    monkeypatch.setattr(
+        httpx, "AsyncClient", partial(httpx.AsyncClient, transport=redirect_transport)
+    )
+    with pytest.raises(error) as redirect_exc:
+        await provider.download_artifact(settings, descriptor, policy())
+    assert redirect_exc.value.code == "redirect_forbidden"
+
+    fail_transport = httpx.MockTransport(lambda _: httpx.Response(503))
+    monkeypatch.setattr(
+        httpx, "AsyncClient", partial(httpx.AsyncClient, transport=fail_transport)
+    )
+    with pytest.raises(error) as http_exc:
+        await provider.download_artifact(settings, descriptor, policy())
+    assert http_exc.value.code == "network_error"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "sha256", "expected_code"),
+    [
+        pytest.param(b"", None, "empty_content", id="empty_content"),
+        pytest.param(b"not-a-zip", None, "not_zip", id="not_zip"),
+        pytest.param(b"PK\x03\x04broken", None, "invalid_zip", id="invalid_zip"),
+        pytest.param(
+            _zip_bytes("ok"), "0" * 64, "checksum_mismatch", id="checksum_mismatch"
+        ),
+        pytest.param(
+            _corrupt_zip_crc(_zip_bytes("stored-payload")),
+            None,
+            "zip_corrupt",
+            id="zip_corrupt",
+        ),
+    ],
+)
+async def test_download_validates_zip_and_checksum(source, payload, sha256, expected_code):
+    download, error = source
+    with pytest.raises(error) as exc_info:
+        await download(_Chunks(payload), {}, max(len(payload), 16), sha256)
+    assert exc_info.value.code == expected_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kind", "verify_error", "expected_kind"),
+    [
+        ("skill", skill_source.SkillArtifactVerificationError, "skill"),
+        ("connector", connector_source.ConnectorArtifactVerificationError, "connector"),
+    ],
+)
+async def test_verify_artifact_default_skips_unsigned_and_rejects_signed(
+    kind, verify_error, expected_kind
+):
+    descriptor, provider, _, _ = _source_kit(kind)
+    owner = SimpleNamespace(source_id="hub-main")
+
+    assert await provider.verify_artifact(owner, descriptor, b"payload") is None
+    assert (
+        await provider.verify_artifact(
+            owner, replace(descriptor, signature="   "), b"payload"
+        )
+        is None
+    )
+
+    with pytest.raises(verify_error) as exc_info:
+        await provider.verify_artifact(
+            owner, replace(descriptor, signature="sig-1"), b"payload"
+        )
+    assert exc_info.value.code == "artifact_signature_unsupported"
+    assert f"{expected_kind} source hub-main received a signed artifact" in str(
+        exc_info.value
+    )
