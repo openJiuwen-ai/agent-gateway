@@ -13,9 +13,12 @@ from agent_gateway.auth.credential_access import ModelCredential
 from agent_gateway.auth.model_catalog import LoginModel
 from agent_gateway.cron import controller as cron_controller_module
 from agent_gateway.cron import scheduler as cron_scheduler_module
-from agent_gateway.cron.controller import CronController
 from agent_gateway.cron.scheduler import CronSchedulerService
 from agent_gateway.cron.store import CronJobStore
+from tests.unit_tests.gateway._cron_controller_stub import (
+    cron_job_params as _job_params,
+    make_cron_controller as _make_controller,
+)
 
 
 _LOGIN_REF = "0123456789abcdef0123456789abcdef"
@@ -86,27 +89,6 @@ def _credential_access(*, ref: str | None = _LOGIN_REF) -> SimpleNamespace:
             )
         ),
     )
-
-
-def _make_controller(tmp_path) -> tuple[CronController, CronJobStore]:
-    store = CronJobStore(path=tmp_path / "cron_jobs.json")
-    scheduler = SimpleNamespace(
-        reload=AsyncMock(),
-        project_execution_allowed=AsyncMock(return_value=True),
-    )
-    return CronController(store=store, scheduler=scheduler), store
-
-
-def _job_params(**overrides) -> dict:
-    params: dict = {
-        "name": "job",
-        "cron_expr": "0 0 9 * * ? *",
-        "timezone": "Asia/Shanghai",
-        "description": "reminder",
-        "targets": "web",
-    }
-    params.update(overrides)
-    return params
 
 
 @pytest.mark.asyncio
