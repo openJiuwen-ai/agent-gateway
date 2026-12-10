@@ -6,8 +6,10 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from agent_gateway.common.hooks_config import HookEvent, HookMatcher, HooksConfig
 from agent_gateway.hooks import executor
 from agent_gateway.hooks.executor import HookExecutor, HookOutcome
+from agent_gateway.hooks.handler import GatewayHookHandler
 
 
 @pytest.fixture
@@ -97,3 +99,50 @@ async def test_cancel_stops_real_direct_child(monkeypatch):
         if proc.returncode is None:
             proc.kill()
             await proc.wait()
+
+
+@pytest.mark.asyncio
+async def test_gateway_hook_handler_dispatches_events_without_mutating_config():
+    raw_hook: dict[str, object] = {"command": "echo ok"}
+    custom_timeout_hook: dict[str, object] = {"command": "echo slow", "timeout": 25}
+    config = HooksConfig(
+        events={
+            HookEvent.SESSION_START.value: [
+                HookMatcher(matcher="startup", hooks=[raw_hook])
+            ],
+            HookEvent.USER_PROMPT_SUBMIT.value: [
+                HookMatcher(matcher="*", hooks=[custom_timeout_hook])
+            ],
+            HookEvent.SESSION_END.value: [
+                HookMatcher(matcher="clear", hooks=[raw_hook])
+            ],
+            HookEvent.NOTIFICATION.value: [
+                HookMatcher(matcher="alert", hooks=[raw_hook])
+            ],
+        }
+    )
+    handler = GatewayHookHandler(config)
+    handler._executor.run_all = AsyncMock(return_value=[])
+
+    await handler.on_session_start("s1", source="startup")
+    await handler.on_session_start("s1", source="startup")
+    await handler.on_user_prompt_submit("s1", prompt="hi")
+    await handler.on_notification("alert", "disk full", session_id="s1")
+    await handler.on_session_end("s1", reason="clear")
+    await handler.on_session_start("s1", source="startup")
+
+    assert "timeout" not in raw_hook
+    calls = handler._executor.run_all.await_args_list
+    assert len(calls) == 5
+    assert calls[0].args[0] == [{"command": "echo ok", "timeout": 10}]
+    assert calls[0].kwargs["hook_input"]["event"] == "SessionStart"
+    assert calls[1].args[0] == [{"command": "echo slow", "timeout": 25}]
+    assert calls[1].kwargs["hook_input"]["event"] == "UserPromptSubmit"
+    assert calls[2].kwargs["hook_input"] == {
+        "event": "Notification",
+        "notification_type": "alert",
+        "message": "disk full",
+        "session_id": "s1",
+    }
+    assert calls[3].kwargs["hook_input"]["event"] == "SessionEnd"
+    assert calls[4].kwargs["hook_input"]["event"] == "SessionStart"
