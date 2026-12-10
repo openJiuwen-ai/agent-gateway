@@ -37,6 +37,21 @@ def file_store(request, tmp_path):
     return backend(layout), layout
 
 
+@pytest.mark.asyncio
+async def test_direction_suffix_preserves_field_name_before_pagination(file_store):
+    store, _ = file_store
+    for name, rank in (("middle", 2), ("last", 3), ("first", 1)):
+        await store.create("records", {"id": name, "item description": rank})
+
+    for expression, expected in (
+        ("item description", "first"),
+        ("item description aSc", "first"),
+        ("item description\tDeSc", "last"),
+    ):
+        page = await store.list("records", order_by=expression, limit=1)
+        assert [record["id"] for record in page] == [expected]
+
+
 async def test_reopened_store_preserves_shallow_update(file_store):
     store, layout = file_store
     key = {"id": "alpha"}

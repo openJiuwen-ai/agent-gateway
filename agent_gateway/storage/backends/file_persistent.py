@@ -56,9 +56,12 @@ def _apply_order(rows: list[dict[str, Any]], order_by: str) -> list[dict[str, An
     """按 ``order_by``（``field`` / ``field DESC``）原地排序。"""
     if not order_by:
         return rows
-    reverse = " DESC" in order_by.upper()
-    field = order_by.replace(" DESC", "").replace(" desc", "")
-    field = field.replace(" ASC", "").replace(" asc", "").strip()
+    field = order_by.strip()
+    parts = field.rsplit(None, 1)
+    reverse = False
+    if len(parts) == 2 and parts[1].upper() in {"ASC", "DESC"}:
+        field, direction = parts
+        reverse = direction.upper() == "DESC"
     if not field:
         return rows
     rows.sort(
