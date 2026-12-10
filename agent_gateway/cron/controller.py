@@ -556,6 +556,7 @@ class CronController:
         # Keep admission closed until the AgentServer commits hidden=True.
         self._scheduler.close_project_admission(project_id)
         enabled_job_ids: list[str] = []
+        commit_started = False
         try:
             jobs = [job for job in await self._store.list_jobs() if job.project_id == project_id]
             enabled_job_ids = [job.id for job in jobs if job.enabled]
@@ -569,9 +570,14 @@ class CronController:
             await self._scheduler.reload()
             await self._scheduler.stop_project_runs(project_id)
             if commit is not None:
+                commit_started = True
                 await commit()
             return {"stopped_cron_jobs": len(jobs)}
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
+            # Once the remote commit starts, cancellation cannot tell us whether
+            # the project was hidden. Do not reactivate jobs on an unknown outcome.
+            if isinstance(exc, asyncio.CancelledError) and commit_started:
+                raise
             # A rejected AgentServer commit must not leave visible-project jobs
             # disabled. Restore only jobs that were enabled before this attempt.
             try:
