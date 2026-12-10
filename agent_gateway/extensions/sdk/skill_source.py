@@ -14,12 +14,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_gateway.extensions.sdk._response_body import (
-    download_source_artifact,
-    reject_unexpected_artifact_signature,
-)
+import httpx  # noqa: F401 - re-exported module binding for downstream test monkeypatching
+
 from agent_gateway.extensions.sdk.base import (
     BaseExtension,
+    _ArtifactSourceProviderBase,
     _verification_result_to_dict,
 )
 
@@ -328,7 +327,7 @@ class ProviderInvocationContext:
     bot_id: str | None = None
 
 
-class SkillSourceProvider(ABC):
+class SkillSourceProvider(_ArtifactSourceProviderBase):
     """Remote catalogue adapter. Workspace mutation is intentionally absent."""
 
     source_id: str
@@ -347,11 +346,10 @@ class SkillSourceProvider(ABC):
     # restore integrity. Keep False unless the source truly cannot serve HTTPS.
     allow_insecure_http: bool = False
 
-    async def start(self) -> None:
-        return None
-
-    async def close(self) -> None:
-        return None
+    _source_kind = "skill"
+    _download_policy_cls = DownloadPolicy
+    _download_error_cls = SkillDownloadError
+    _verify_error_cls = SkillArtifactVerificationError
 
     @abstractmethod
     async def search(
@@ -404,55 +402,6 @@ class SkillSourceProvider(ABC):
         context: ProviderInvocationContext,
     ) -> ArtifactDescriptor:
         raise NotImplementedError
-
-    async def download_artifact(
-        self,
-        descriptor: ArtifactDescriptor,
-        download_policy: DownloadPolicy | None = None,
-    ) -> bytes:
-        """Download artifact bytes for an already platform-approved URL.
-
-        Host allow-listing is the platform install path's job. Default accepts
-        HTTPS only; plaintext ``http://`` is rejected unless this Provider sets
-        ``allow_insecure_http=True``. Also forbids redirects and URL userinfo,
-        enforces size/timeout via streaming read (peak memory capped by
-        ``max_bytes``), requires a ZIP payload, and checks ``content_sha256``
-        when present. Response ``Content-Length`` may fail fast when larger
-        than ``max_bytes``. Transport and HTTP status failures raise
-        ``SkillDownloadError(network_error)`` instead of raw ``httpx``
-        exceptions.
-        """
-        return await download_source_artifact(
-            descriptor=descriptor,
-            policy=download_policy or DownloadPolicy(),
-            allow_insecure_http=self.allow_insecure_http,
-            verify_ssl=self.verify_ssl,
-            error_type=SkillDownloadError,
-        )
-
-    async def verify_artifact(
-        self,
-        descriptor: ArtifactDescriptor,
-        content: bytes,
-    ) -> SkillVerificationResult | None:
-        """Verify downloaded artifact bytes before installation.
-
-        Generic SPI default (no source-specific signing contract):
-        - Does not re-check content SHA (that belongs to download).
-        - When no ``signature`` is present, return ``None`` (skip).
-        - When a ``signature`` is present, raise and require the Provider to
-          override (e.g. SwarmSkillHub HMAC).
-
-        Returns ``None`` when verification is skipped (unsigned).
-        Raises ``SkillArtifactVerificationError`` on failure.
-        """
-        _ = content
-        return reject_unexpected_artifact_signature(
-            descriptor=descriptor,
-            source_id=self.source_id,
-            source_kind="skill",
-            error_type=SkillArtifactVerificationError,
-        )
 
 
 class SkillSourceExtension(BaseExtension, ABC):

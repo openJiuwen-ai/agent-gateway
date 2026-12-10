@@ -19,6 +19,7 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [cron](#module-cron) |
+| [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
 | [southbound/data](#module-southbound-data) |
@@ -66,6 +67,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261204_1115_etcd_watch_reload_retry](cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
 | [B_20261204_1517_workspace_result_push_retry](cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
+
+<a id="module-enterprise-user_plane_auth"></a>
+
+## enterprise/user_plane_auth
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261209_1710_user-plane-no-organization-admission](enterprise/user_plane_auth/B_20261209_1710_user-plane-no-organization-admission.md) | B | 不属于任何组织的用户被 Gateway 的组织归属核对拒绝 | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
 <a id="module-extensions_v2"></a>
 

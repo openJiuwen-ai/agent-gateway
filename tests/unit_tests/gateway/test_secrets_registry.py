@@ -64,6 +64,25 @@ def test_set_os_environ_invalidates_resolved_config_cache(monkeypatch, value):
     assert calls == [("svc", "agt")]
 
 
+def test_user_registry_overrides_bundled_route_and_keeps_other_entries(tmp_path):
+    config = tmp_path / "config"
+    config.mkdir()
+    bundled = tmp_path / "bundled.yaml"
+    bundled.write_text(
+        "overridden: {medium: env, path: OLD_NAME}\n"
+        "retained: {medium: env, path: RETAINED_NAME}\n",
+        encoding="utf-8",
+    )
+    (config / "secret_registry.yaml").write_text(
+        "overridden: {medium: file, path: new.txt}\n", encoding="utf-8"
+    )
+    registry = SecretRegistry(config_dir=config, workspace_dir=tmp_path, bundled_path=bundled)
+
+    assert registry.resolve("overridden") == StorageLocation(medium="file", path="new.txt")
+    assert registry.resolve("retained") == StorageLocation(medium="env", path="RETAINED_NAME")
+    assert registry.resolve("unregistered") == DefaultLocation(logical_key="unregistered")
+
+
 def test_persistence_gateway_routes_all_media_and_default_backend(
     tmp_path, monkeypatch
 ):

@@ -99,3 +99,12 @@ def test_managed_legacy_denials_are_retained_and_unknown_policy_needs_migration(
     for old in ({'network_mode': 'host'}, {'traffic': {'egress_default_action': 'deny'}}):
         with pytest.raises(ValueError):
             managed_tool_policy(old)
+
+
+def test_workspace_model_origins_rejects_invalid_fallback_api_base(tmp_path):
+    config = tmp_path / '.jiuwenswarm/config'
+    config.mkdir(parents=True)
+    (config / 'config.yaml').write_text('models: {}\n')
+    (config / '.env').write_text('API_BASE=https://user:secret@model.example/v1\n')
+    with pytest.raises(ValueError, match='without credentials'):
+        workspace_model_origins(tmp_path)

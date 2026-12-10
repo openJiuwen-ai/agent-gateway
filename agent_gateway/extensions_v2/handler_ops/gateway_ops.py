@@ -29,11 +29,15 @@ def _current_runtime() -> Any | None:
     return get_gateway_runtime()
 
 
-def _caller_scope(ops_view: EventHandlerOps, runtime: Any) -> tuple[tuple[str, dict[str, Any]] | None, str | None]:
-    """Return the calling connection and its identity, or the error code that forbids the call.
+def _caller_scope(
+    ops_view: EventHandlerOps,
+    runtime: Any,
+) -> tuple[tuple[str, dict[str, Any]] | None, str | None]:
+    """Return the calling connection and identity, or an error code.
 
-    The scoped connection comes from the activation that issued ``ops``, so a package
-    that outlives its activation (reload, uninstall) loses every connection capability.
+    The scoped connection comes from the activation that issued ``ops``, so a
+    package that outlives its activation (reload, uninstall) loses every
+    connection capability.
     """
 
     caller = runtime.caller_for(ops_view)
@@ -54,7 +58,7 @@ def _may_operate(
     target_id: str,
     target_identity: Mapping[str, Any],
 ) -> bool:
-    """A caller may always reach its own connection; another connection needs a verified, shared principal."""
+    """Check whether source may reach target (self or verified shared principal)."""
 
     if not target_identity.get("found"):
         return False
@@ -68,13 +72,48 @@ def _may_operate(
     )
 
 
+def _authorize_target_connection(
+    ops_view: EventHandlerOps,
+    connection_id: str | None,
+    *,
+    default_to_caller: bool = False,
+) -> tuple[tuple[Any, str, dict[str, Any]] | None, str | None]:
+    """Resolve runtime, caller scope, and authorized target connection."""
+    runtime = _current_runtime()
+    if runtime is None:
+        return None, "UNAVAILABLE"
+    scope, error = _caller_scope(ops_view, runtime)
+    if scope is None:
+        return None, error
+    source_id, source_identity = scope
+    wanted = str(connection_id or "")
+    target_id = wanted or (source_id if default_to_caller else "")
+    if target_id == source_id:
+        return (runtime, target_id, source_identity), None
+    target_identity = runtime.connection_identity(target_id)
+    if not target_identity.get("found"):
+        return None, "CONNECTION_NOT_FOUND"
+    if not _may_operate(source_id, source_identity, target_id, target_identity):
+        return None, "FORBIDDEN"
+    return (runtime, target_id, target_identity), None
+
+
 def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     """Publish ``ops.gateway.request`` and the read-only connection capabilities."""
 
-    async def gateway_request(ops_view: EventHandlerOps, request: GatewayRequestInput) -> object:
-        return await bus.trigger(Event(EVENT_GATEWAY_REQUEST, request), ops_view.session_context)
+    async def gateway_request(
+        ops_view: EventHandlerOps,
+        request: GatewayRequestInput,
+    ) -> object:
+        return await bus.trigger(
+            Event(EVENT_GATEWAY_REQUEST, request),
+            ops_view.session_context,
+        )
 
-    async def gateway_connections(ops_view: EventHandlerOps, user_id: str | None = None) -> object:
+    async def gateway_connections(
+        ops_view: EventHandlerOps,
+        user_id: str | None = None,
+    ) -> object:
         runtime = _current_runtime()
         if runtime is None:
             return []
@@ -91,11 +130,19 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
             if target_id == source_id:
                 views.append(view)
                 continue
-            if _may_operate(source_id, source_identity, target_id, runtime.connection_identity(target_id)):
+            if _may_operate(
+                source_id,
+                source_identity,
+                target_id,
+                runtime.connection_identity(target_id),
+            ):
                 views.append(view)
         return views
 
-    async def gateway_identity(ops_view: EventHandlerOps, connection_id: str | None = None) -> object:
+    async def gateway_identity(
+        ops_view: EventHandlerOps,
+        connection_id: str | None = None,
+    ) -> object:
         wanted = str(connection_id or "")
         empty = {
             "connection_id": wanted,
@@ -104,19 +151,14 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
             "found": False,
             "identity_source": "none",
         }
-        runtime = _current_runtime()
-        if runtime is None:
+        authorized, _error = _authorize_target_connection(
+            ops_view,
+            wanted,
+            default_to_caller=True,
+        )
+        if authorized is None:
             return empty
-        scope, _error = _caller_scope(ops_view, runtime)
-        if scope is None:
-            return empty
-        source_id, source_identity = scope
-        target_id = wanted or source_id
-        if target_id == source_id:
-            return source_identity
-        target_identity = runtime.connection_identity(target_id)
-        if not _may_operate(source_id, source_identity, target_id, target_identity):
-            return empty
+        _runtime, _target_id, target_identity = authorized
         return target_identity
 
     async def gateway_send(
@@ -127,19 +169,10 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     ) -> object:
         if payload is not None and not isinstance(payload, Mapping):
             return {"ok": False, "code": "INVALID_PAYLOAD"}
-        runtime = _current_runtime()
-        if runtime is None:
-            return {"ok": False, "code": "UNAVAILABLE"}
-        scope, error = _caller_scope(ops_view, runtime)
-        if scope is None:
+        authorized, error = _authorize_target_connection(ops_view, connection_id)
+        if authorized is None:
             return {"ok": False, "code": error}
-        source_id, source_identity = scope
-        target_id = str(connection_id or "")
-        target_identity = runtime.connection_identity(target_id)
-        if not target_identity.get("found"):
-            return {"ok": False, "code": "CONNECTION_NOT_FOUND"}
-        if not _may_operate(source_id, source_identity, target_id, target_identity):
-            return {"ok": False, "code": "FORBIDDEN"}
+        runtime, target_id, _target_identity = authorized
         return await runtime.send_connection_event(target_id, event, payload)
 
     async def gateway_close(
@@ -148,19 +181,10 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         code: int = 1000,
         reason: str = "",
     ) -> object:
-        runtime = _current_runtime()
-        if runtime is None:
-            return {"ok": False, "code": "UNAVAILABLE"}
-        scope, error = _caller_scope(ops_view, runtime)
-        if scope is None:
+        authorized, error = _authorize_target_connection(ops_view, connection_id)
+        if authorized is None:
             return {"ok": False, "code": error}
-        source_id, source_identity = scope
-        target_id = str(connection_id or "")
-        target_identity = runtime.connection_identity(target_id)
-        if not target_identity.get("found"):
-            return {"ok": False, "code": "CONNECTION_NOT_FOUND"}
-        if not _may_operate(source_id, source_identity, target_id, target_identity):
-            return {"ok": False, "code": "FORBIDDEN"}
+        runtime, target_id, _target_identity = authorized
         return await runtime.close_connection(target_id, code, reason)
 
     return make_namespace_ops_build_handler(

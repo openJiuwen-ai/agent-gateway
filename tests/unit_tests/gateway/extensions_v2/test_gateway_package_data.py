@@ -18,7 +18,12 @@ from fastapi import FastAPI
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension import ExtensionFailure
 
-from agent_gateway.extensions_v2.config import GatewayExtensionConfig, load_gateway_config
+from agent_gateway.common.system_plugin_recovery import SystemPluginRecovery
+from agent_gateway.extensions_v2.config import (
+    GatewayExtensionConfig,
+    load_gateway_config,
+    resolve_examples_dir,
+)
 from agent_gateway.extensions_v2.loader import LoadedPackage
 from agent_gateway.extensions_v2.management.registry import GatewayPackageManager
 from agent_gateway.extensions_v2.models import GatewayRequestOutput
@@ -273,7 +278,26 @@ def test_data_dir_is_configurable_and_defaults_under_the_workspace(tmp_path, mon
     monkeypatch.setattr("agent_gateway.common.paths.get_user_workspace_dir", lambda: tmp_path / "workspace")
     default = load_gateway_config({})
     assert default.data_dir == (tmp_path / "workspace" / "extension" / "gateway").resolve()
+    assert resolve_examples_dir({"extensions": {"examples_dir": "custom_examples"}}) == (
+        tmp_path / "workspace" / "custom_examples"
+    ).resolve()
     assert not os.path.exists(default.data_dir)
+
+
+def test_broken_host_config_falls_back_to_workspace_defaults(tmp_path, monkeypatch):
+    def broken_get_config():
+        raise RuntimeError("corrupted config")
+
+    monkeypatch.setattr("agent_gateway.common.config.get_config", broken_get_config)
+    monkeypatch.setattr("agent_gateway.common.paths.get_user_workspace_dir", lambda: tmp_path / "workspace")
+    monkeypatch.delenv("EXTENSION_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("EXTENSION_DATA_DIR", raising=False)
+
+    cfg = load_gateway_config()
+    recovery = SystemPluginRecovery()
+    assert cfg.install_dir == (tmp_path / "workspace" / "extension_pkgs").resolve()
+    assert recovery.install_dir == cfg.install_dir
+    assert recovery.data_dir == (tmp_path / "workspace" / "extension").resolve()
 
 
 def test_legacy_install_dir_conflicts_only_with_an_explicit_shared_dir(tmp_path, monkeypatch):

@@ -14,12 +14,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from agent_gateway.extensions.sdk._response_body import (
-    download_source_artifact,
-    reject_unexpected_artifact_signature,
-)
+import httpx  # noqa: F401 - re-exported module binding for downstream test monkeypatching
+
 from agent_gateway.extensions.sdk.base import (
     BaseExtension,
+    _ArtifactSourceProviderBase,
     _verification_result_to_dict,
 )
 
@@ -341,7 +340,7 @@ class ConnectorArtifactDescriptor:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
-class ConnectorSourceProvider(ABC):
+class ConnectorSourceProvider(_ArtifactSourceProviderBase):
     """Remote connector catalogue adapter. Connect / credential mutation is absent."""
 
     source_id: str
@@ -360,11 +359,10 @@ class ConnectorSourceProvider(ABC):
     # restore integrity. Keep False unless the source truly cannot serve HTTPS.
     allow_insecure_http: bool = False
 
-    async def start(self) -> None:
-        return None
-
-    async def close(self) -> None:
-        return None
+    _source_kind = "connector"
+    _download_policy_cls = DownloadPolicy
+    _download_error_cls = ConnectorDownloadError
+    _verify_error_cls = ConnectorArtifactVerificationError
 
     @abstractmethod
     async def search(
@@ -413,56 +411,6 @@ class ConnectorSourceProvider(ABC):
         raise ConnectorCapabilityError(
             "capability_unsupported",
             f"connector source {self.source_id} does not support check_updates",
-        )
-
-    async def download_artifact(
-        self,
-        descriptor: ConnectorArtifactDescriptor,
-        download_policy: DownloadPolicy | None = None,
-    ) -> bytes:
-        """Download connector package bytes for an already platform-approved URL.
-
-        Host allow-listing is the platform install path's job. Default accepts
-        HTTPS only; plaintext ``http://`` is rejected unless this Provider sets
-        ``allow_insecure_http=True``. Also forbids redirects and URL userinfo,
-        enforces size/timeout via streaming read (peak memory capped by
-        ``max_bytes``), requires a ZIP payload, and checks ``content_sha256``
-        when present. Descriptor ``content_length`` is advisory only; response
-        ``Content-Length`` may fail fast when larger than ``max_bytes``.
-        Transport and HTTP status failures raise
-        ``ConnectorDownloadError(network_error)`` instead of raw ``httpx``
-        exceptions.
-        """
-        return await download_source_artifact(
-            descriptor=descriptor,
-            policy=download_policy or DownloadPolicy(),
-            allow_insecure_http=self.allow_insecure_http,
-            verify_ssl=self.verify_ssl,
-            error_type=ConnectorDownloadError,
-        )
-
-    async def verify_artifact(
-        self,
-        descriptor: ConnectorArtifactDescriptor,
-        content: bytes,
-    ) -> ConnectorVerificationResult | None:
-        """Verify downloaded connector package bytes before installation.
-
-        Generic SPI default (no source-specific signing contract):
-        - Does not re-check ``content_sha256`` (that belongs to download).
-        - When no ``signature`` is present, return ``None`` (skip).
-        - When a ``signature`` is present, raise and require the Provider to
-          override (e.g. OpenJiuwen Hub HMAC in ``swarm_connector_hub``).
-
-        Returns ``None`` when verification is skipped (unsigned).
-        Raises ``ConnectorArtifactVerificationError`` on failure.
-        """
-        _ = content  # Provider overrides may inspect bytes; default does not.
-        return reject_unexpected_artifact_signature(
-            descriptor=descriptor,
-            source_id=self.source_id,
-            source_kind="connector",
-            error_type=ConnectorArtifactVerificationError,
         )
 
 

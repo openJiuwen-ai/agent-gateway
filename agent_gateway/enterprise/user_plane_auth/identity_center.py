@@ -24,7 +24,12 @@ from agent_gateway.extensions.auth.common import header_values
 
 _SESSION_PATH = "/v1/auth/user-session"
 _USER_SURFACE_HEADER = "X-Jiuwen-Web-Surface"
-_NO_ORG = "__none__"
+# 身份中心用这一项表示“用户不属于任何组织”。
+NO_ORGANIZATION = "__none__"
+# 占位组织的显示名是固定文案，与 user-backend 的 ``User.groups`` 相同。身份中心为
+# ``__none__`` 这一项返回的 ``display_name`` 在这里不取用，user-backend 解析时同样丢弃它。
+# Gateway 用这份列表时只按组织标识核对归属，不读取显示名。
+_NO_ORGANIZATION_NAME = "无组织"
 # 访问令牌所在的 cookie；请求头 Authorization 优先于它。
 _TOKEN_COOKIE = "openjiuwen_user_access_token"
 
@@ -43,7 +48,7 @@ class IdentityCenterUnavailable(Exception):
 
 @dataclass(frozen=True)
 class IdentityCenterUser:
-    """通过认证的用户。``groups`` 是组织标识到显示名称的映射。"""
+    """通过认证的用户。``groups`` 是用户所属组织的标识到显示名称的映射，不含“无组织”的项。"""
 
     user_id: str
     groups: Mapping[str, str] = field(default_factory=dict)
@@ -122,6 +127,15 @@ class IdentityCenterClient:
         return _parse_user(response)
 
 
+def membership_groups(groups: Mapping[str, str]) -> dict[str, str]:
+    """组织归属核对使用的组织列表。
+
+    用户不属于任何组织时，列表里只有占位组织 ``NO_ORGANIZATION``：user-backend 把这类用户
+    可用的 Agent 归在这个占位组织下，请求里的 ``group_id`` 就是它。实例授权不按占位组织查询。
+    """
+    return dict(groups) if groups else {NO_ORGANIZATION: _NO_ORGANIZATION_NAME}
+
+
 def _parse_user(response: httpx.Response) -> IdentityCenterUser:
     try:
         body = response.json()
@@ -131,7 +145,7 @@ def _parse_user(response: httpx.Response) -> IdentityCenterUser:
         groups = {
             item["group_id"]: item.get("display_name") or item["group_id"]
             for item in body["orgs"]
-            if item["group_id"] != _NO_ORG
+            if item["group_id"] != NO_ORGANIZATION
         }
     except (ValueError, KeyError, TypeError) as exc:
         raise IdentityCenterUnavailable("malformed response") from exc
@@ -143,6 +157,8 @@ __all__ = [
     "IdentityCenterDenied",
     "IdentityCenterUnavailable",
     "IdentityCenterUser",
+    "NO_ORGANIZATION",
     "header_values",
+    "membership_groups",
     "platform_credential",
 ]

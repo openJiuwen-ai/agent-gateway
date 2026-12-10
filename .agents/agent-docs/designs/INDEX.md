@@ -27,7 +27,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
-| [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-05 |
+| [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-09 |
 
 <a id="module-enterprise"></a>
 
@@ -37,7 +37,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
-| [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-05 |
+| [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-09 |
 
 <a id="module-extensions"></a>
 
@@ -47,7 +47,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
-| [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-05 |
+| [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-09 |
 
 <a id="module-southbound-orchestration"></a>
 

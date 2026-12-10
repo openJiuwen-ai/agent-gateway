@@ -21,6 +21,12 @@ from urllib.parse import urlsplit
 
 import portalocker
 
+from agent_gateway.common.extension_config import (
+    read_host_config,
+    resolve_extension_data_dir,
+    resolve_install_dir,
+)
+
 _HISTORY_FILE = "system_plugin_recovery.json"
 _ENDPOINT_FILE = "system_plugin_recovery_endpoint.json"
 _RESTART_FILE = "system_plugin_recovery_restart.json"
@@ -30,11 +36,7 @@ _SCHEMA_VERSION = 1
 _INSTALL_STATE_FILE = "system_plugin_install_state.json"
 _STATUSES = frozenset({"pending", "active", "standby", "disabled", "failed", "uninstalling"})
 _RESTART_DELAY_SECONDS = 1.0
-_INSTALL_DIR_ENV = "EXTENSION_INSTALL_DIR"
-_DATA_DIR_ENV = "EXTENSION_DATA_DIR"
 _RESTART_SIGNAL_PATH_ENV = "JIUWENSWARM_RECOVERY_RESTART_SIGNAL_PATH"
-_INSTALL_DIR_DEFAULT = "extension_pkgs"
-_DATA_DIR_DEFAULT = "extension"
 
 
 class RecoveryRecordNotFound(LookupError):
@@ -64,20 +66,15 @@ class SystemPluginRecovery:
     """Record package states and restore a retained state without loading code."""
 
     def __init__(self, install_dir: Path | None = None, data_dir: Path | None = None) -> None:
-        resolved_install_dir = install_dir or _resolve_directory(
-            "install_dir",
-            _INSTALL_DIR_ENV,
-            _INSTALL_DIR_DEFAULT,
+        source = (
+            read_host_config(warn_on_error=False)
+            if install_dir is None or data_dir is None
+            else None
         )
-        resolved_data_dir = data_dir or _resolve_directory(
-            "data_dir",
-            _DATA_DIR_ENV,
-            _DATA_DIR_DEFAULT,
-        )
-        self.install_dir = resolved_install_dir
-        self.data_dir = resolved_data_dir
-        self.install_dir = self.install_dir.expanduser().resolve()
-        self.data_dir = self.data_dir.expanduser().resolve()
+        resolved_install_dir = install_dir or resolve_install_dir(source)
+        resolved_data_dir = data_dir or resolve_extension_data_dir(source)
+        self.install_dir = resolved_install_dir.expanduser().resolve()
+        self.data_dir = resolved_data_dir.expanduser().resolve()
         self.path = self.data_dir / _HISTORY_FILE
         self.endpoint_path = self.data_dir / _ENDPOINT_FILE
         self.restart_path = self.data_dir / _RESTART_FILE
@@ -797,28 +794,3 @@ def _write_json(path: Path, document: Mapping[str, Any]) -> None:
 
 def _valid_session_id(value: object) -> bool:
     return isinstance(value, str) and len(value) <= 128 and bool(value.strip())
-
-
-def _resolve_directory(key: str, env_name: str, default: str) -> Path:
-    """Resolve an extension directory without importing an extension runtime."""
-    value = _extension_config_value(key)
-    if not value:
-        value = os.getenv(env_name, "").strip() or default
-    path = Path(value).expanduser()
-    if path.is_absolute():
-        return path
-    from agent_gateway.common.paths import get_user_workspace_dir
-
-    return get_user_workspace_dir() / path
-
-
-def _extension_config_value(key: str) -> str:
-    try:
-        from agent_gateway.common.config import get_config
-
-        config = get_config()
-    except Exception:  # noqa: BLE001 - recovery must work with a damaged main configuration
-        return ""
-    extensions = config.get("extensions") if isinstance(config, Mapping) else None
-    value = extensions.get(key) if isinstance(extensions, Mapping) else None
-    return value.strip() if isinstance(value, str) else ""

@@ -19,9 +19,11 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from agent_gateway.common.extension_config import (
+    read_host_config,
     resolve_install_dir,
     resolve_install_report_path,
     resolve_install_report_settings,
+    resolve_workspace_dir,
 )
 
 logger = logging.getLogger(__name__)
@@ -137,8 +139,8 @@ def load_gateway_config(config: Mapping[str, Any] | None = None) -> GatewayExten
     return GatewayExtensionConfig(
         enabled=enabled if isinstance(enabled, bool) else True,
         install_dir=install_dir,
-        data_dir=_resolve_dir(data_dir),
-        recovery_data_dir=_resolve_dir(recovery_data_dir),
+        data_dir=resolve_workspace_dir(data_dir),
+        recovery_data_dir=resolve_workspace_dir(recovery_data_dir),
         http=_read_http_policy(gateway.get("http")),
         upload_max_bytes=_bounded_int(
             (gateway.get("uploads") if isinstance(gateway.get("uploads"), Mapping) else {}).get("max_bytes"),
@@ -161,7 +163,7 @@ def _gateway_install_dir(raw: Any, shared: Path, *, shared_explicit: bool) -> Pa
 
     if not isinstance(raw, str) or not raw.strip():
         return shared
-    legacy = _resolve_dir(raw.strip())
+    legacy = resolve_workspace_dir(raw.strip())
     if legacy == shared:
         return shared
     if shared_explicit:
@@ -202,15 +204,6 @@ def _bounded_int(value: Any, default: int, upper: int) -> int:
     return min(value, upper)
 
 
-def _resolve_dir(raw: str) -> Path:
-    path = Path(raw).expanduser()
-    if not path.is_absolute():
-        from agent_gateway.common.paths import get_user_workspace_dir
-
-        path = get_user_workspace_dir() / path
-    return path.resolve()
-
-
 def resolve_examples_dir(config: Mapping[str, Any] | None = None) -> Path:
     """Resolve ``extensions.examples_dir``, defaulting to the bundled presets."""
 
@@ -218,16 +211,9 @@ def resolve_examples_dir(config: Mapping[str, Any] | None = None) -> Path:
     extensions = source.get("extensions")
     raw = extensions.get("examples_dir") if isinstance(extensions, Mapping) else None
     if isinstance(raw, str) and raw.strip():
-        return _resolve_dir(raw.strip())
+        return resolve_workspace_dir(raw.strip())
     return (Path(__file__).resolve().parent / BUNDLED_EXAMPLES).resolve()
 
 
 def _read_config() -> Mapping[str, Any]:
-    try:
-        from agent_gateway.common.config import get_config
-
-        value = get_config()
-    except Exception:  # noqa: BLE001 - a broken config only disables the feature
-        logger.warning("[GatewayExtensions] cannot read host configuration; using defaults", exc_info=True)
-        return {}
-    return value if isinstance(value, Mapping) else {}
+    return read_host_config()

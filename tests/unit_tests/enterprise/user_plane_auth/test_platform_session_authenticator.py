@@ -12,6 +12,7 @@ from agent_gateway.enterprise import user_plane_auth
 from agent_gateway.enterprise.user_plane_auth.identity_center import (
     IdentityCenterClient,
     IdentityCenterUnavailable,
+    NO_ORGANIZATION,
 )
 from agent_gateway.enterprise.user_plane_auth.platform_session_authenticator import (
     GROUPS_KEY,
@@ -94,6 +95,17 @@ class TestDecision:
         assert identity.identity_source is IdentitySource.VERIFIED
         assert identity.auth_method == AuthMethod.PLATFORM_SESSION
         assert identity.extensions[GROUPS_KEY] == {"org-a": "org-a"}
+
+    @pytest.mark.asyncio
+    async def test_a_user_without_organizations_gets_the_placeholder_organization(self):
+        body = {"user_id": "u-alice", "orgs": [{"group_id": "__none__", "display_name": "无组织"}]}
+        authenticator, _ = _authenticator(httpx.Response(200, json=body))
+
+        decision = await UnifiedGate(authenticator).decide(
+            _request(Headers({"authorization": "Bearer abc"}))
+        )
+
+        assert decision.identity.extensions[GROUPS_KEY] == {NO_ORGANIZATION: "无组织"}
 
     @pytest.mark.asyncio
     async def test_legacy_result_shape_is_preserved(self):
