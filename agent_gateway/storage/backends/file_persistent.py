@@ -77,9 +77,10 @@ def _pointer_parts(pointer: str) -> list[str]:
 
 def _identity(layout: FileLayout, record: dict[str, Any]) -> dict[str, Any]:
     """从记录里抽出主键字段，用于判重。"""
-    if layout.key_fields:
-        return {field: record[field] for field in layout.key_fields if field in record}
-    return {}
+    missing = [field for field in layout.key_fields if field not in record]
+    if missing:
+        raise ValueError(f"missing primary key fields: {', '.join(missing)}")
+    return {field: record[field] for field in layout.key_fields}
 
 
 def _inject_map_key(layout: FileLayout, map_key: str, value: Any) -> dict[str, Any]:

@@ -123,3 +123,38 @@ async def test_concurrent_creates_from_separate_instances_keep_both_records(tmp_
         backend(layout).create("records", second),
     )
     assert await backend(layout).list("records", order_by="id") == [first, second]
+
+
+async def test_missing_primary_key_does_not_publish_or_modify_file(file_store):
+    from pathlib import Path
+
+    store, layout = file_store
+    target = Path(layout.path)
+    with pytest.raises(ValueError, match="id"):
+        await store.create("records", {"value": "unaddressable"})
+    assert not target.exists()
+
+    first = {"id": "alpha", "value": "kept"}
+    await store.create("records", first)
+    saved = target.read_bytes()
+    with pytest.raises(ValueError, match="id"):
+        await store.create("records", {"value": "another"})
+    assert target.read_bytes() == saved
+    assert await backend(layout).list("records") == [first]
+
+
+async def test_partial_composite_key_is_not_a_duplicate(tmp_path):
+    layout = FileLayout(
+        path=str(tmp_path / "records.json"),
+        shape="list",
+        key_fields=("service", "agent"),
+    )
+    store = backend(layout)
+    first = {"service": "shared", "agent": "one"}
+    second = {"service": "shared", "agent": "two"}
+    await store.create("records", first)
+    with pytest.raises(ValueError, match="agent") as error:
+        await store.create("records", {"service": "shared"})
+    assert not isinstance(error.value, DuplicateRecordError)
+    await store.create("records", second)
+    assert await backend(layout).list("records") == [first, second]
