@@ -30,3 +30,23 @@ async def test_mutation_preserves_json_array_with_invalid_entry(tmp_path, wrappe
         else:
             await store.delete("jobs", {"id": "existing"})
     assert path.read_bytes() == original
+
+
+async def test_repaired_legacy_array_can_be_updated_without_restarting_store(tmp_path):
+    path = tmp_path / "jobs.json"
+    registry = StoreRegistry()
+    registry.register("jobs", StoreLayout(file=FileLayout(
+        path=str(path), key_fields=("id",), shape="list", json_document_key="jobs",
+    )))
+    store = FilePersistentBackend(registry=registry)
+    job = {"id": "old", "enabled": False}
+    path.write_text(json.dumps([job, None]), encoding="utf-8")
+
+    with pytest.raises(StorageUnavailableError, match="index 1"):
+        await store.get("jobs", {"id": "old"})
+
+    path.write_text(json.dumps([job]), encoding="utf-8")
+    assert await store.get("jobs", {"id": "old"}) == job
+    updated = await store.update("jobs", {"id": "old"}, {"enabled": True})
+    assert updated == {"id": "old", "enabled": True}
+    assert json.loads(path.read_text(encoding="utf-8")) == {"version": 1, "jobs": [updated]}
