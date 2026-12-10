@@ -24,6 +24,8 @@ PUBLISH_FIELDS = frozenset({
     "draft_id", "operation_id", "request_id", "auth",
 })
 PUBLISH_KINDS = frozenset({"skill", "agent_template", "agent_group"})
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on", "enabled"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class PublishAuthError(Exception):
@@ -52,10 +54,40 @@ def _canonical_iam_user_id(value: str) -> str | None:
         return None
 
 
+def _allow_insecure_identity_http() -> bool:
+    return os.getenv(
+        "GATEWAY_IDENTITY_CENTER_ALLOW_INSECURE_HTTP", ""
+    ).strip().lower() in _TRUE_VALUES
+
+
+def _identity_auth_base(url: str) -> str:
+    """Accept only HTTPS, loopback HTTP, or explicitly opted-in plain HTTP."""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        raise PublishAuthError("PUBLISH_AUTH_UNAVAILABLE") from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise PublishAuthError("PUBLISH_AUTH_UNAVAILABLE")
+    if (
+        parsed.scheme == "http"
+        and parsed.hostname.lower() not in _LOOPBACK_HOSTS
+        and not _allow_insecure_identity_http()
+    ):
+        raise PublishAuthError("PUBLISH_AUTH_UNAVAILABLE")
+    return f"{url.rstrip('/')}/v1/auth"
+
+
 def _identity_base() -> str:
     identity_url = os.getenv("GATEWAY_IDENTITY_CENTER_URL", "").strip().rstrip("/")
     if identity_url:
-        return f"{identity_url}/v1/auth"
+        return _identity_auth_base(identity_url)
     # Enterprise deploy config puts Identity Center and Manager Server in the
     # same management namespace, which may differ from the Gateway namespace.
     manager_url = os.getenv("GATEWAY_MANAGER_HTTP_URL", "http://jiuwenswarm-manager-server:8765").strip()
@@ -69,7 +101,8 @@ def _identity_base() -> str:
     )
     if manager is None:
         raise PublishAuthError("PUBLISH_AUTH_UNAVAILABLE")
-    return f"http://jiuwenswarm-identity{manager[1] or ''}:8770/v1/auth"
+    scheme = "http" if _allow_insecure_identity_http() else "https"
+    return f"{scheme}://jiuwenswarm-identity{manager[1] or ''}:8770/v1/auth"
 
 
 async def verify_publish_identity(channel, authorization: str | None, remote: str = "") -> tuple[str | None, str | None]:
@@ -194,7 +227,7 @@ async def authorize_publish(
         raise PublishAuthError("IDENTITY_MISMATCH")
     kind = cleaned.get("kind")
     if kind is not None and (not isinstance(kind, str) or kind not in PUBLISH_KINDS):
-        raise PublishAuthError("AUTH_MODE_UNSUPPORTED")
+        raise PublishAuthError("INVALID_PUBLISH_KIND")
 
     if not os.getenv("JIUWENSWARM_GATEWAY_INTERNAL_TOKEN", "").strip():
         raise PublishAuthError("PUBLISH_AUTH_UNAVAILABLE")

@@ -380,9 +380,14 @@ async def dispatch_http_request(
     # deny/consume 由扩展向 outbound 注入合成 res 帧，调用方现有 wait_response
     # 会把它转成标准响应；一期任何异常都回落到原生逻辑。
     extension_params = params
+    protected_fields: frozenset[str] = frozenset()
     if keycloak_publish:
-        private_fields = ASSET_PUBLISH_CONTEXT_FIELDS | {"auth"}
-        extension_params = {key: value for key, value in params.items() if key not in private_fields}
+        protected_fields = ASSET_PUBLISH_CONTEXT_FIELDS | {"auth"}
+        extension_params = {
+            key: value
+            for key, value in params.items()
+            if key not in protected_fields
+        }
     handled, intercepted_params, verified_user_id = await _intercept_http_dispatch(
         channel=channel,
         method=method,
@@ -403,7 +408,29 @@ async def dispatch_http_request(
             if callable(close):
                 await close()
         return outbound, req_id, session_id
-    if not keycloak_publish:
+    if keycloak_publish:
+        extension_result = dict(intercepted_params)
+        shadowed = protected_fields.intersection(extension_result)
+        if shadowed:
+            logger.warning(
+                "[WebHTTP] publish extension returned protected fields; ignored: "
+                "method=%s fields=%s",
+                method,
+                ",".join(sorted(shadowed)),
+            )
+        # The extension may rewrite public publish fields, but the owner/auth
+        # context was authorized before interception and must not be replaced.
+        # Strip protected keys first, then restore the trusted originals.
+        extension_result = {
+            key: value
+            for key, value in extension_result.items()
+            if key not in protected_fields
+        }
+        params = {
+            **extension_result,
+            **{key: params[key] for key in protected_fields if key in params},
+        }
+    else:
         params = intercepted_params
     if keycloak_publish and verified_user_id and verified_user_id != user_id:
         code = "IDENTITY_MISMATCH"

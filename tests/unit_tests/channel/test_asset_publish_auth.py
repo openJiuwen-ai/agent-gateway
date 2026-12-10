@@ -36,7 +36,7 @@ async def test_publish_identity_comes_from_iam_and_auth_is_commit_only(portal, m
     def handoff(request):
         requests.append(request)
         assert str(request.url) == (
-            "http://jiuwenswarm-identity.manager-plane:8770/v1/auth/federation/keycloak-jiuwen/token-handoff"
+            "https://jiuwenswarm-identity.manager-plane:8770/v1/auth/federation/keycloak-jiuwen/token-handoff"
         )
         assert request.headers["authorization"] == "Bearer platform-token"
         assert request.headers["x-user-token"] == "Bearer synthetic-keycloak-token"
@@ -125,11 +125,44 @@ async def test_publish_stops_before_handoff_when_keycloak_token_has_expired(port
 
 
 def test_publish_identity_destination_uses_the_deployment_service(monkeypatch):
+    monkeypatch.delenv("GATEWAY_IDENTITY_CENTER_URL", raising=False)
+    monkeypatch.delenv("GATEWAY_IDENTITY_CENTER_ALLOW_INSECURE_HTTP", raising=False)
     monkeypatch.setenv("GATEWAY_MANAGER_HTTP_URL", "http://jiuwenswarm-manager-server:8765")
+    assert asset_publish_auth._identity_base() == "https://jiuwenswarm-identity:8770/v1/auth"
+
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_ALLOW_INSECURE_HTTP", "1")
     assert asset_publish_auth._identity_base() == "http://jiuwenswarm-identity:8770/v1/auth"
+
     monkeypatch.setenv("GATEWAY_MANAGER_HTTP_URL", "https://other.example")
     with pytest.raises(asset_publish_auth.PublishAuthError, match="PUBLISH_AUTH_UNAVAILABLE"):
         asset_publish_auth._identity_base()
+
+
+def test_publish_identity_url_rejects_plain_http_off_loopback(monkeypatch):
+    monkeypatch.delenv("GATEWAY_IDENTITY_CENTER_ALLOW_INSECURE_HTTP", raising=False)
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_URL", "https://identity.example:8770")
+    assert asset_publish_auth._identity_base() == "https://identity.example:8770/v1/auth"
+
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_URL", "http://identity.example:8770")
+    with pytest.raises(asset_publish_auth.PublishAuthError, match="PUBLISH_AUTH_UNAVAILABLE"):
+        asset_publish_auth._identity_base()
+
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_URL", "http://localhost:8770")
+    assert asset_publish_auth._identity_base() == "http://localhost:8770/v1/auth"
+
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_URL", "http://identity.example:8770")
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_ALLOW_INSECURE_HTTP", "true")
+    assert asset_publish_auth._identity_base() == "http://identity.example:8770/v1/auth"
+
+
+@pytest.mark.asyncio
+async def test_invalid_publish_kind_is_a_client_error(portal):
+    with pytest.raises(asset_publish_auth.PublishAuthError, match="INVALID_PUBLISH_KIND"):
+        await asset_publish_auth.authorize_publish(
+            method="assets.publish.describe",
+            params={"kind": "unknown"},
+            **portal,
+        )
 
 
 @pytest.mark.asyncio
@@ -173,6 +206,14 @@ async def test_keycloak_http_publish_uses_authenticated_owner(portal, monkeypatc
         assert captured == [(
             "assets.publish.describe", {"kind": "skill", "_auth_mode": "keycloak", "_publish_owner": {"iam_user_id": owner}},
         )]
+
+        invalid_kind = await client.post(
+            path,
+            json={"kind": "unknown"},
+            headers={"X-User-Id": owner, "Authorization": portal["authorization"]},
+        )
+        assert invalid_kind.status_code == 400
+        assert invalid_kind.json()["error"]["code"] == "INVALID_PUBLISH_KIND"
 
         handoffs = []
 
@@ -271,7 +312,7 @@ async def test_runtime_publish_checks_portal_me_without_legacy_iam_hook(portal, 
     from unittest.mock import AsyncMock
 
     def me(request):
-        assert str(request.url) == "http://jiuwenswarm-identity.manager-plane:8770/v1/auth/me"
+        assert str(request.url) == "https://jiuwenswarm-identity.manager-plane:8770/v1/auth/me"
         assert request.headers["authorization"] == portal["authorization"]
         return httpx.Response(200, json={"user_id": portal["iam_user_id"], "display_name": "Portal User"})
 
@@ -306,3 +347,91 @@ def test_runtime_rest_publish_attaches_only_the_internal_link_credential(portal,
     assert request.headers.get("X-Jiuwen-Gateway-Internal") == ("synthetic-internal-token" if transport else None)
     assert not any(name.lower() in {"authorization", "cookie", "x-user-token"} for name in request.headers)
     assert request.json_body["_publish_owner"] == {"iam_user_id": owner}
+
+
+@pytest.mark.asyncio
+async def test_keycloak_publish_merges_extension_fields_but_keeps_trusted(portal, monkeypatch, caplog):
+    from unittest.mock import AsyncMock
+
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web import web_http_dispatch
+    from agent_gateway.channel_manager.web.web_http_routes import register_web_http_api_routes
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+    from agent_gateway.extensions.auth.credential_authenticator import AuthResult
+
+    owner = portal["iam_user_id"]
+    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel.authenticate_handshake = AsyncMock(
+        return_value=AuthResult(success=True, user_id=owner, extensions={"username": "portal-user"}),
+    )
+    captured = []
+
+    async def invoke(channel, *, method, params, outbound, request_id, **kwargs):
+        captured.append((method, params))
+        await channel.send_response(outbound, request_id, ok=True, payload={"can_publish": True})
+
+    async def intercept(**kwargs):
+        rewritten = dict(kwargs["params"])
+        rewritten["metadata"] = {"display_name": "rewritten-by-extension"}
+        rewritten["_publish_owner"] = {"iam_user_id": "attacker"}
+        rewritten["_auth_mode"] = "gitcode"
+        rewritten["auth"] = {"access_token": "attacker-token"}
+        return False, rewritten, None
+
+    monkeypatch.setattr(web_http_dispatch, "invoke_web_request", invoke)
+    monkeypatch.setattr(web_http_dispatch, "_intercept_http_dispatch", intercept)
+    app = FastAPI()
+    register_web_http_api_routes(app, channel, enterprise=True)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 1234)), base_url="http://test") as client:
+        with caplog.at_level(logging.WARNING):
+            response = await client.post(
+                "/api/v1/marketplace/asset-publish/describe",
+                json={"kind": "skill", "metadata": {"display_name": "from-client"}},
+                headers={"X-User-Id": owner, "Authorization": portal["authorization"]},
+            )
+
+    assert response.status_code == 200
+    method, params = captured[0]
+    assert method == "assets.publish.describe"
+    assert params["metadata"] == {"display_name": "rewritten-by-extension"}
+    assert params["_publish_owner"] == {"iam_user_id": owner}
+    assert params["_auth_mode"] == "keycloak"
+    assert "auth" not in params
+    assert "protected fields" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_publish_unexpected_error_logs_traceback_and_emits_audit(portal, monkeypatch, caplog):
+    from unittest.mock import AsyncMock, Mock
+
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web import web_http_dispatch, web_http_routes
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+    from agent_gateway.extensions.auth.credential_authenticator import AuthResult
+
+    owner = portal["iam_user_id"]
+    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel.authenticate_handshake = AsyncMock(
+        return_value=AuthResult(success=True, user_id=owner, extensions={"username": "portal-user"}),
+    )
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("publish exploded")
+
+    audit = Mock()
+    monkeypatch.setattr(web_http_dispatch, "invoke_web_request", fail)
+    monkeypatch.setattr(web_http_routes, "_emit_http_internal_error_audit", audit)
+    app = FastAPI()
+    web_http_routes.register_web_http_api_routes(app, channel, enterprise=True)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("127.0.0.1", 1234)), base_url="http://test") as client:
+        with caplog.at_level(logging.ERROR):
+            response = await client.post(
+                "/api/v1/marketplace/asset-publish/describe",
+                json={"kind": "skill"},
+                headers={"X-User-Id": owner, "Authorization": portal["authorization"]},
+            )
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "PUBLISH_UNAVAILABLE"
+    assert "asset publish failed" in caplog.text
+    audit.assert_called_once()
