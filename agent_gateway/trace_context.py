@@ -50,6 +50,25 @@ def _traceparent_for(trace_id: str) -> str:
     return f"00-{trace_hex}-{span_id}-01"
 
 
+def _adx_traceparent(traceparent: str) -> str:
+    """Drop the random-trace-id flag so ADX accepts the parent.
+
+    ADX only accepts ``trace-flags`` of exactly ``01``. The OTel SDK also sets
+    ``0x02`` (random trace id, W3C Trace Context Level 2), which makes ADX
+    discard the whole ``traceparent`` and derive its own trace, so ADX spans
+    never join the Gateway trace. Nothing here consumes that flag, so keeping
+    only the sampled bit loses nothing.
+    """
+    parts = traceparent.split("-")
+    if len(parts) != 4:
+        return traceparent
+    try:
+        flags = int(parts[3], 16)
+    except ValueError:
+        return traceparent
+    return "-".join((*parts[:3], format(flags & 0x01, "02x")))
+
+
 def trace_context_from_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
     """Collect caller trace headers, lower-cased; empty values are dropped."""
     if headers is None:
@@ -135,7 +154,7 @@ def outbound_trace_headers(
         parent = _traceparent_for(resolved)
         carrier.pop("tracestate", None)
     if parent:
-        carrier["traceparent"] = parent
+        carrier["traceparent"] = _adx_traceparent(parent)
     else:
         carrier.pop("traceparent", None)
         carrier.pop("tracestate", None)
