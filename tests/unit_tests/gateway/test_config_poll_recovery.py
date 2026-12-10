@@ -7,9 +7,16 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+import agent_gateway.config.cluster_identity as cluster_identity_mod
 from agent_gateway.config import user_preference
 from agent_gateway.config_poll import db
 from agent_gateway.config_poll import syncer as syncer_module
+from agent_gateway.config_poll.appliers import (
+    TableApplyContext,
+    apply_audit_log_config_table,
+    apply_cluster_identity_table,
+    apply_logging_config_table,
+)
 from agent_gateway.config_poll.syncer import ConfigPollSyncer
 from agent_gateway.storage import access
 
@@ -115,3 +122,61 @@ async def test_recreated_channel_is_applied_without_removal(polling):
     ctx = polling.channel.await_args.args[0]
     assert ctx.rows == [channel("one", 2)]
     assert ctx.removed_channel_ids == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_singleton_table_appliers_use_first_row_and_warn_on_extra_rows(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    applied_logging: list[object] = []
+    applied_audit: list[object] = []
+    remembered_identity: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        "agent_gateway.common.logging_setup.apply_logging_config_payload",
+        applied_logging.append,
+    )
+    monkeypatch.setattr(
+        "agent_gateway.config.audit.access.apply_audit_log_config_row",
+        lambda row: applied_audit.append(row) or {"ok": True},
+    )
+    monkeypatch.setattr(
+        cluster_identity_mod,
+        "remember_cluster_identity",
+        lambda **kwargs: remembered_identity.append(kwargs),
+    )
+
+    with caplog.at_level("WARNING"):
+        await apply_logging_config_table(
+            TableApplyContext(rows=[{"level": "DEBUG"}, {"level": "ERROR"}])
+        )
+        await apply_audit_log_config_table(
+            TableApplyContext(
+                rows=[{"body": {"enabled": True}}, {"body": {"enabled": False}}]
+            )
+        )
+        await apply_cluster_identity_table(
+            TableApplyContext(
+                rows=[
+                    {"cluster_id": "first", "cluster_name": "c1", "namespace": "n1"},
+                    {"cluster_id": "second", "cluster_name": "c2", "namespace": "n2"},
+                ]
+            )
+        )
+
+    assert applied_logging and applied_logging[0]["level"] == "DEBUG"
+    assert applied_audit == [{"body": {"enabled": True}}]
+    assert remembered_identity == [
+        {
+            "cluster_id": "first",
+            "cluster_name": "c1",
+            "namespace": "n1",
+            "data": None,
+        }
+    ]
+    warnings = [
+        rec.getMessage() for rec in caplog.records if rec.levelname == "WARNING"
+    ]
+    assert any("logging_config expected one row, got 2" in msg for msg in warnings)
+    assert any("audit_log_config expected one row, got 2" in msg for msg in warnings)
+    assert any("cluster_identity expected one row, got 2" in msg for msg in warnings)

@@ -7,10 +7,15 @@ from typing import Any
 
 import pytest
 
+from agent_gateway.config.logging.repository import (
+    LOGGING_STORED_FIELDS,
+    LoggingConfigRepository,
+)
 from agent_gateway.config.memory.repository import MemoryConfigRepository
 from agent_gateway.config.permissions.repository import PermissionsConfigRepository
 from agent_gateway.config.section import (
     DbBodySectionCodec,
+    DbFlatSectionCodec,
     SectionDocumentRepository,
     YamlSectionCodec,
 )
@@ -115,3 +120,19 @@ async def test_permissions_repository_delegates_body_upsert() -> None:
     await repo.upsert_body({"enabled": False})
 
     assert await repo.get_body() == {"enabled": False}
+
+
+@pytest.mark.asyncio
+async def test_logging_repository_inherits_section_document_repository() -> None:
+    repo = LoggingConfigRepository(
+        _DictPersistentStore(),
+        DbFlatSectionCodec(LOGGING_STORED_FIELDS),
+    )
+    assert isinstance(repo, SectionDocumentRepository)
+
+    await repo.replace({"level": "INFO"})
+    await repo.merge_levels({"level": "DEBUG", "ignored_field": "TRACE"})
+
+    assert await repo.get_body() == {"level": "DEBUG"}
+    assert await repo.delete() is True
+    assert await repo.get() is None
