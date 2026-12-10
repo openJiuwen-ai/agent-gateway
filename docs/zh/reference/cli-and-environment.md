@@ -49,6 +49,7 @@ AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin�
 | `A2A_SERVER_CARD_PATH` | `/.well-known/agent-card.json` | Agent Card 路径 |
 | `A2A_SERVER_EXTENDED_CARD_PATH` | `/agent/authenticatedExtendedCard` | 扩展 Agent Card 路径 |
 | `A2A_SERVER_PROTOCOL_VERSION` | `1.0.0` | A2A 协议版本 |
+| `A2A_SERVER_REQUEST_TIMEOUT_SEC` | `600` | A2A 请求等待消息的空闲超时（秒）；每收到一条非终态消息重置计时，超时后任务按失败结束。非法或非正值回退默认值 |
 
 ### 工作区与运行时
 

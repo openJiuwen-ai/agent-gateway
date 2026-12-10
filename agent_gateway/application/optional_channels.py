@@ -8,6 +8,7 @@ import asyncio
 from importlib import import_module
 from collections.abc import Callable
 import logging
+import math
 import os
 import ssl
 import time
@@ -36,6 +37,22 @@ _DEFAULT_INSTANCE = "default"
 _DEFAULT_AGENT_CLIENT_TYPE = "websocket"
 # 这些族保留原有停止语义：取消旧任务后在后台等待，不阻塞配置回调。
 _BACKGROUND_STOP_FAMILIES = frozenset({ChannelType.DINGTALK.value})
+
+
+def _a2a_request_timeout(default: float = 600.0) -> float:
+    raw = str(os.getenv("A2A_SERVER_REQUEST_TIMEOUT_SEC", "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = None
+    if value is None or not math.isfinite(value) or value <= 0:
+        logger.warning(
+            "[App] A2A_SERVER_REQUEST_TIMEOUT_SEC=%r 无效，回退默认 %.0fs", raw, default
+        )
+        return default
+    return value
 
 
 async def _prepare_channel_module(name: str):
@@ -499,6 +516,7 @@ class OptionalChannels:
                     app_version=str(os.getenv("A2A_SERVER_APP_VERSION", "0.1.0")).strip() or "0.1.0",
                     expose_reasoning=str(os.getenv("A2A_SERVER_EXPOSE_REASONING", "true")).strip().lower()
                     not in {"0", "false", "no", "off"},
+                    request_timeout_sec=_a2a_request_timeout(),
                 ),
                 _DummyBus(),
             )
