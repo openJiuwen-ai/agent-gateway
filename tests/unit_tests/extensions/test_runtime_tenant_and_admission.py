@@ -73,6 +73,50 @@ def test_apply_twice_on_same_envelope_is_stable():
     assert all(is_final_invoke_id(value) for value in first)
 
 
+def _envelope_with_params(params: dict) -> E2AEnvelope:
+    return E2AEnvelope(
+        method="chat.send",
+        request_id="r",
+        session_id="s",
+        params=params,
+        channel_context={"routing": {"group_id": "g", "bot_id": "b"}, "user_id": "u"},
+    )
+
+
+def test_explicit_params_ids_change_service_and_agent_not_workspace():
+    explicit = _envelope_with_params({
+        "service_id": "issue6696-18g-fcab7df8-service",
+        "agent_id": "issue6696-18g-fcab7df8-agent",
+        "workspace_key": "should-not-promote",
+    })
+    default = _envelope_with_params({})
+    apply_invoke_ids_to_envelope(explicit)
+    apply_invoke_ids_to_envelope(default)
+    assert explicit.service_id == hashlib.md5(b"issue6696-18g-fcab7df8-service").hexdigest()
+    assert explicit.agent_id == hashlib.md5(b"issue6696-18g-fcab7df8-agent").hexdigest()
+    assert default.service_id == hashlib.md5(b"gb").hexdigest()
+    assert default.agent_id == hashlib.md5(b"gbu").hexdigest()
+    assert explicit.workspace_key == default.workspace_key == hashlib.md5(b"gbu").hexdigest()
+
+
+def test_blank_params_ids_stay_on_default_identity():
+    envelope = _envelope_with_params({"service_id": "  ", "agent_id": ""})
+    apply_invoke_ids_to_envelope(envelope)
+    assert envelope.service_id == hashlib.md5(b"gb").hexdigest()
+    assert envelope.agent_id == hashlib.md5(b"gbu").hexdigest()
+
+
+def test_promoted_params_ids_stay_stable_on_second_apply():
+    envelope = _envelope_with_params({
+        "service_id": "issue6696-18g-fcab7df8-service",
+        "agent_id": "issue6696-18g-fcab7df8-agent",
+    })
+    apply_invoke_ids_to_envelope(envelope)
+    first = (envelope.service_id, envelope.agent_id, envelope.workspace_key)
+    apply_invoke_ids_to_envelope(envelope)
+    assert (envelope.service_id, envelope.agent_id, envelope.workspace_key) == first
+
+
 # --------------------------------------------------------------------------- #
 # 09：资源过期后只读放行
 # --------------------------------------------------------------------------- #
