@@ -398,8 +398,17 @@ class CronSchedulerService:
     # _CRASH_RECOVERY_GRACE_SECONDS：否则启动后不久跑完的一趟被回收后，会被
     # reload 当成崩溃前漏跑的那一趟。
     _FINISHED_RUN_RETENTION_SECONDS = 5 * 60.0
+    # 等人审批的运行记录从开跑起至少留多久。提问可能出现在开跑后的任何时候，之后
+    # 纸条（_permission_hold）再保留一个任务超时；这两段都不超过
+    # CRON_MAX_TIMEOUT_SECONDS，所以过了这个时长，这一轮的审批等待必然已经结束，
+    # 不会再有有效的纸条指向它。在此之前不能回收：_is_orphan_permission_hold 靠
+    # 这条记录分辨「还在等人」和「人已点完、纸条没擦掉」。
+    _AWAITING_APPROVAL_RETENTION_SECONDS = (
+        2 * CRON_MAX_TIMEOUT_SECONDS + _FINISHED_RUN_RETENTION_SECONDS
+    )
     # 可以回收的状态：三种已结束的，外加始终没等到 wake 的 pending——wake 被闸门
-    # 拦下之后，到点的 push 仍会建一条 pending 记录。等人审批的不在其中。
+    # 拦下之后，到点的 push 仍会建一条 pending 记录。等人审批的另行计算保留期，
+    # 见 _AWAITING_APPROVAL_RETENTION_SECONDS。
     _PRUNABLE_RUN_STATUSES = frozenset({"succeeded", "failed", "skipped", "pending"})
 
     def __init__(
@@ -2117,26 +2126,36 @@ class CronSchedulerService:
         - 状态已结束，或者始终没等到 wake（见 ``_PRUNABLE_RUN_STATUSES``）；
         - 这一趟没有还在运行的任务；
         - 事件堆里没有这一趟的事件：push / push_update 要靠记录取结果；
-        - 到点时间和结束时间里较晚的那个，已经过去 ``_FINISHED_RUN_RETENTION_SECONDS``。
+        - 保留期已过，从到点时间和结束时间里较晚的那个起算
+          （``_FINISHED_RUN_RETENTION_SECONDS``）。
 
-        等人审批的运行（awaiting_approval）不回收：人点完之后还要靠这条记录把
-        这一轮改成已完成。
+        等人审批的运行（awaiting_approval）只有最后一条不同。审批暂停时这一轮
+        还没有结束，纸条和去重都靠这条记录，所以要等到审批等待必然已经结束，
+        也就是从开跑起过了 ``_AWAITING_APPROVAL_RETENTION_SECONDS`` 才回收。
         """
         now = self._now_fn()
         retention = self._FINISHED_RUN_RETENTION_SECONDS
         stale: list[str] = []
         for run_id, state in self._runs.items():
-            if state.status not in self._PRUNABLE_RUN_STATUSES:
-                continue
             push_ts = self._run_id_push_ts(run_id)
             if push_ts is None:
+                continue
+            if state.status == "awaiting_approval":
+                # 提问可以发生在开跑后的任何时候，保留期从开跑起算。
+                keep_until = (
+                    max(push_ts, state.started_at or push_ts)
+                    + self._AWAITING_APPROVAL_RETENTION_SECONDS
+                )
+            elif state.status in self._PRUNABLE_RUN_STATUSES:
+                # 到点后还可以跑很久（结束后再补发结果），所以保留期不从到点起算，
+                # 而是从到点和结束里较晚的那个起算。
+                keep_until = max(push_ts, state.finished_at or push_ts) + retention
+            else:
                 continue
             task = self._run_tasks.get(run_id)
             if task is not None and not task.done():
                 continue
-            # 到点后还可以跑很久（结束后再补发结果），所以保留期不从到点起算，
-            # 而是从到点和结束里较晚的那个起算。
-            if now < max(push_ts, state.finished_at or push_ts) + retention:
+            if now < keep_until:
                 continue
             stale.append(run_id)
         if not stale:

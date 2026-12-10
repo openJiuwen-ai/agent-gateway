@@ -29,6 +29,7 @@ from agent_gateway.common.cron_team_completion import (
 from agent_gateway.cron import scheduler as cron_scheduler_module
 from agent_gateway.cron.store import CronJobStore
 from agent_gateway.message_handler.message_handler import MessageHandler
+from agent_gateway.runtime.cron.models import CRON_MAX_TIMEOUT_SECONDS
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -138,6 +139,10 @@ class _TestableScheduler(CronSchedulerService):
     @property
     def finished_run_retention_seconds(self):
         return self._FINISHED_RUN_RETENTION_SECONDS
+
+    @property
+    def awaiting_approval_retention_seconds(self):
+        return self._AWAITING_APPROVAL_RETENTION_SECONDS
 
     def prune_finished_runs(self):
         """Expose _prune_finished_runs for test assertions."""
@@ -4294,6 +4299,46 @@ async def test_resume_success_clears_the_permission_hold(tmp_path):
     svc.mark_permission_resume("cron_waiting_4")
 
     assert waiting.status == "succeeded"
+    assert svc.local_permission_hold_session(job.id) == ""
+
+
+@pytest.mark.asyncio
+async def test_parked_run_outlives_its_permission_hold(tmp_path):
+    """等待审批的记录要比纸条活得久。
+
+    纸条还有效时记录若被回收，纸条会被当成过期清掉，再点立即执行会另开一轮，
+    和还停在提问上的那一轮叠在一起。
+    """
+    clock = [1_800_000_000.0]
+    store = CronJobStore(path=tmp_path / "cron_jobs.json")
+    job = await _create_one_job(store, targets="web")
+    job.timeout_seconds = CRON_MAX_TIMEOUT_SECONDS
+    svc = _make_scheduler(store, now_fn=lambda: clock[0])
+    session_id = "cron_waiting_retention"
+    run_id = f"{job.id}:{int(clock[0])}"
+    parked = _parked_run_state(job, run_id=run_id, session_id=session_id, manual=True)
+    parked.status = "awaiting_approval"
+    parked.started_at = clock[0]
+    svc.runs[run_id] = parked
+    svc.jobs[job.id] = job
+    svc.plant_permission_hold(job, session_id)
+
+    # 纸条即将到期：早已超过已结束运行的保留期，审批等待却还开着
+    clock[0] += CRON_MAX_TIMEOUT_SECONDS - 60
+    assert svc.prune_finished_runs() == 0
+    assert await svc.permission_hold_blocks(job.id) is True
+    info = await svc.trigger_run_now_info(job.id)
+    assert info["reused_pending_session"] is True
+    assert info["run_id"] == run_id
+
+    # 纸条必然失效之后才回收
+    clock[0] = parked.started_at + svc.awaiting_approval_retention_seconds + 1
+    assert svc.prune_finished_runs() == 1
+    assert run_id not in svc.runs
+
+    # 很晚才点允许：记录已经不在，收尾照常进行，不报错
+    svc.mark_permission_resume(session_id)
+    await asyncio.sleep(0)
     assert svc.local_permission_hold_session(job.id) == ""
 
 
