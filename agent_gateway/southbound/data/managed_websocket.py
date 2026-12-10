@@ -21,6 +21,17 @@ from agent_gateway.telemetry import TraceOperation, current_request_trace, recor
 logger = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
 
 
+def _close_outcome(exc: BaseException) -> str:
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return "timeout"
+    return "failed"
+
+
+def _cancel_inflight(inflight: asyncio.Future[Any] | None) -> None:
+    if inflight is not None and not inflight.done():
+        inflight.cancel()
+
+
 class ManagedWebSocketPool:
     def __init__(self, factory: Callable[[], Any] = WebSocketConnection) -> None:
         self._factory = factory
@@ -166,8 +177,7 @@ class ManagedWebSocketPool:
             client = self.clients.pop(key, None)
             inflight = self.connecting.pop(key, None)
             self._traces.pop(key, None)
-        if inflight is not None and not inflight.done():
-            inflight.cancel()
+        _cancel_inflight(inflight)
         if client is None:
             record_cleanup_result("ws.close", "skipped", reason="no_client")
             return
@@ -176,7 +186,7 @@ class ManagedWebSocketPool:
                 await client.disconnect()
                 record_cleanup_result("ws.close", "success")
             except Exception as exc:
-                outcome = "timeout" if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower() else "failed"
+                outcome = _close_outcome(exc)
                 if operation is not None:
                     operation.record_outcome(outcome, reason=type(exc).__name__)
                 record_cleanup_result("ws.close", outcome, reason=type(exc).__name__)
@@ -191,8 +201,7 @@ class ManagedWebSocketPool:
             self.connecting.clear()
             self._traces.clear()
         for future in inflight:
-            if not future.done():
-                future.cancel()
+            _cancel_inflight(future)
         for instance_id, client in clients:
             with trace_operation("gw.agent.ws.close", attributes={"instance_id": instance_id, "source": "shutdown"},
                                  root=True) as operation:
@@ -200,6 +209,5 @@ class ManagedWebSocketPool:
                     await client.disconnect()
                 except Exception as exc:
                     if operation is not None:
-                        outcome = "timeout" if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower() else "failed"
-                        operation.record_outcome(outcome, reason=type(exc).__name__)
+                        operation.record_outcome(_close_outcome(exc), reason=type(exc).__name__)
                     logger.warning("[AgentOSRouter] close agent ws failed", exc_info=True)
