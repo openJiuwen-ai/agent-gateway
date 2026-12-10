@@ -19,11 +19,18 @@ from fastapi import FastAPI
 from agent_gateway.channel_manager.web.diagnosis_http import attach_diagnosis_routes
 from agent_gateway.channel_manager.web.trajectory_http import (
     _MAX_BLOB_CHUNKS,
-    TRAJECTORY_API_PREFIX,
+    TRAJECTORY_API_PREFIX as REEXPORTED_TRAJECTORY_API_PREFIX,
     TRAJECTORY_ARCHIVE_ENTRY_NAME,
     TrajectoryHttpService,
     attach_trajectory_routes,
+)
+from agent_gateway.channel_manager.web.web_http_proxy import (
+    NO_STORE_HEADERS,
+    TRAJECTORY_API_PREFIX,
+    error_response,
     error_status,
+    json_response,
+    validate_http_origin,
 )
 
 _TRACE_ID = "4" * 32
@@ -424,6 +431,59 @@ async def test_trajectory_and_diagnosis_share_agent_server_error_status_mapping(
         )
     assert diagnosis_response.status_code == expected
     assert diagnosis_response.json() == {"error": "boom", "code": code}
+
+
+@pytest.mark.asyncio
+async def test_web_http_proxy_helpers_are_shared_across_trajectory_and_diagnosis(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert REEXPORTED_TRAJECTORY_API_PREFIX == TRAJECTORY_API_PREFIX
+    assert callable(validate_http_origin)
+
+    ok_resp = json_response({"ok": True}, status_code=202)
+    assert ok_resp.status_code == 202
+    assert ok_resp.headers["cache-control"] == NO_STORE_HEADERS["Cache-Control"]
+    assert _response_json(ok_resp) == {"ok": True}
+
+    err_resp = error_response("bad payload", "BAD_REQUEST", 400)
+    assert err_resp.status_code == 400
+    assert err_resp.headers["cache-control"] == "no-store"
+    assert _response_json(err_resp) == {"error": "bad payload", "code": "BAD_REQUEST"}
+
+    monkeypatch.setenv("JIUWENSWARM_ENABLE_ORIGIN_CHECK", "1")
+    monkeypatch.setenv("JIUWENSWARM_WS_ALLOWED_ORIGIN_HOSTS", "trusted.example")
+
+    async def diagnosis_fetch(method, session_id, params):
+        del method, session_id, params
+        return True, {"items": []}
+
+    app = FastAPI()
+    attach_diagnosis_routes(app, None, fetch=diagnosis_fetch)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://test",
+    ) as client:
+        rejected = await client.get(
+            f"{TRAJECTORY_API_PREFIX}/sessions/session-1/diagnoses",
+            headers={"Origin": "https://evil.example"},
+        )
+        allowed = await client.get(
+            f"{TRAJECTORY_API_PREFIX}/sessions/session-1/diagnoses",
+            headers={"Origin": "https://trusted.example"},
+        )
+        deleted = await client.delete(
+            f"{TRAJECTORY_API_PREFIX}/sessions/session-1/diagnoses/diag-1",
+            headers={"Origin": "https://trusted.example"},
+        )
+
+    assert rejected.status_code == 403
+    assert rejected.headers["cache-control"] == "no-store"
+    assert rejected.json() == {"error": "origin not allowed", "code": "FORBIDDEN_ORIGIN"}
+    assert allowed.status_code == 200
+    assert allowed.headers["cache-control"] == "no-store"
+    assert allowed.json() == {"items": []}
+    assert deleted.status_code == 204
+    assert deleted.headers["cache-control"] == "no-store"
 
 
 def test_attach_trajectory_routes_registers_all_paths() -> None:

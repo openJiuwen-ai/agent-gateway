@@ -20,11 +20,14 @@ from typing import TYPE_CHECKING, Any
 
 from e2a.message import ReqMethod
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import Response
 
-from agent_gateway.channel_manager.web.trajectory_http import (
+from agent_gateway.channel_manager.web.web_http_proxy import (
+    NO_STORE_HEADERS,
     TRAJECTORY_API_PREFIX,
+    error_response,
     error_status,
+    json_response,
     validate_http_origin,
 )
 
@@ -34,7 +37,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DIAGNOSIS_CHANNEL_ID = "web"
-_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 _MAX_BODY_BYTES = 64 * 1024
 
 DiagnosisFetch = Callable[[ReqMethod, str, dict[str, Any]], Awaitable[tuple[bool, dict[str, Any]]]]
@@ -42,14 +44,6 @@ DiagnosisFetch = Callable[[ReqMethod, str, dict[str, Any]], Awaitable[tuple[bool
 
 class _BadRequest(Exception):
     """Request rejected at the Gateway before it is forwarded."""
-
-
-def _json(content: Any, status_code: int = 200) -> JSONResponse:
-    return JSONResponse(content=content, status_code=status_code, headers=_NO_STORE_HEADERS)
-
-
-def _error(error: str, code: str, status_code: int) -> JSONResponse:
-    return _json({"error": error, "code": code}, status_code)
 
 
 async def _read_json_object(request: Request) -> dict[str, Any]:
@@ -128,13 +122,13 @@ def attach_diagnosis_routes(
                 params["request"] = await _read_json_object(request)
             ok, payload = await forward(method, session_id, params)
         except _BadRequest as exc:
-            return _error(str(exc), "BAD_REQUEST", 400)
+            return error_response(str(exc), "BAD_REQUEST", 400)
         except Exception:
             logger.exception("[diagnosis] proxy failed: method=%s session_id=%s", method.value, session_id)
-            return _error("diagnosis request failed", "INTERNAL_ERROR", 500)
+            return error_response("diagnosis request failed", "INTERNAL_ERROR", 500)
         if not ok:
             code = str(payload.get("code") or "INTERNAL_ERROR")
-            return _error(
+            return error_response(
                 str(payload.get("error") or "diagnosis request failed"),
                 code,
                 error_status(
@@ -145,8 +139,8 @@ def attach_diagnosis_routes(
                 ),
             )
         if success_status == 204:
-            return Response(status_code=204, headers=_NO_STORE_HEADERS)
-        return _json(payload, success_status)
+            return Response(status_code=204, headers=NO_STORE_HEADERS)
+        return json_response(payload, success_status)
 
     @app.post(base)
     async def run_diagnosis(session_id: str, request: Request) -> Response:
