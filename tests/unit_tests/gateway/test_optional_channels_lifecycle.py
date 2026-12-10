@@ -489,6 +489,28 @@ async def test_a2a_request_timeout_env_falls_back_to_default(monkeypatch, raw_ti
     await owner.stop_a2a()
 
 
+@pytest.mark.parametrize('raw_allow', ['allowed-agent', 123, {'name': 'allowed'}])
+async def test_xiaoyi_allow_from_non_list_is_rejected(raw_allow):
+    from agent_gateway.application import optional_channels
+
+    with pytest.raises(ValueError, match='allow_from'):
+        await optional_channels._create_xiaoyi({'allow_from': raw_allow})
+
+
+@pytest.mark.parametrize(
+    'raw_allow,expected',
+    [(None, []), ([' allowed ', 'other', ''], ['allowed', 'other'])],
+)
+async def test_xiaoyi_allow_from_is_parsed_from_app_config(raw_allow, expected):
+    from agent_gateway.application import optional_channels
+
+    channel = await optional_channels._create_xiaoyi(
+        {'agent_id': 'bot', 'allow_from': raw_allow}
+    )
+
+    assert channel.config.allow_from == expected
+
+
 @pytest.mark.parametrize('platform,class_name,config', [
     ('discord', 'DiscordChannel', {'enabled': True, 'bot_token': 'test-token'}),
     ('slack', 'SlackChannel', {'enabled': True, 'bot_token': 'test-token', 'app_token': 'test-app-token'}),

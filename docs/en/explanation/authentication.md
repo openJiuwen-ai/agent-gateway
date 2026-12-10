@@ -137,7 +137,7 @@ Major IM channels use official SDK long connections, replacing webhook signature
 - **WeCom**: `bot_id` / `secret` establish a WebSocket long connection.
 - **Telegram / Discord / Slack etc.**: bot-token long connections or polling.
 
-Above the app credentials sits the **user allowlist**: `channels.<platform>.allow_from` in `config.yaml` lists allowed sender IDs; an empty list means everyone, and non-matching messages are dropped (Telegram replies with a no-permission notice; others stay silent). DingTalk is stricter: an malformed `allow_from` refuses to start that app rather than treating it as empty. The IM message `user_id` is extracted by Gateway from the platform-signed event — senders have no channel through which to inject identity parameters.
+Above the app credentials sits the **user allowlist**: `channels.<platform>.allow_from` in `config.yaml` lists allowed sender IDs; an empty list means everyone, and non-matching messages are dropped (Telegram replies with a no-permission notice; others stay silent). DingTalk is stricter: an malformed `allow_from` refuses to start that app rather than treating it as empty. The IM message `user_id` is extracted by Gateway from the platform-signed event — senders have no channel through which to inject identity parameters. Exceptions: Feishu `allow_from` is currently not enforced for inbound messages; Xiaoyi matches it against the inbound `agentId` from the frame, and rejects with a JSON-RPC error when the field is missing and an allowlist is configured.
 
 ### Gateway ↔ AgentServer internal channel
 

@@ -14,6 +14,7 @@ from agent_gateway.channel_manager.base import (
     is_web_only_telemetry_event,
 )
 from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.channel_manager.im_platforms.outgoing_text import (
     extract_im_outgoing_text,
 )
@@ -51,6 +52,7 @@ class DiscordChannel(BaseChannel):
         self.config: DiscordChannelConfig = config
         self._client: Any = None
         self._message_callback: Callable[[Message], Any] | None = None
+        self._message_deduplicator = MessageDeduplicator()
 
     @property
     def channel_id(self) -> str:
@@ -156,6 +158,12 @@ class DiscordChannel(BaseChannel):
         if not self._running:
             return
         if message is None or getattr(message.author, "bot", False):
+            return
+
+        # Reconnects replay unacknowledged events with the same message id.
+        message_id = str(getattr(message, "id", "") or "")
+        if message_id and self._message_deduplicator.is_duplicate(message_id):
+            logger.info("[Discord] duplicate message ignored id=%s", message_id)
             return
 
         author_id = str(getattr(message.author, "id", "") or "")

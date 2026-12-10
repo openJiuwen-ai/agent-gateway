@@ -332,6 +332,13 @@ async def _create_xiaoyi(app):
     )
     XiaoyiChannel, XiaoyiChannelConfig = module.XiaoyiChannel, module.XiaoyiChannelConfig
     api_id = str(app.get("api_id") or "").strip()
+    raw_allow = app.get("allow_from")
+    if raw_allow is None:
+        allow_from = []
+    elif isinstance(raw_allow, list):
+        allow_from = [str(item).strip() for item in raw_allow if str(item).strip()]
+    else:
+        raise ValueError("channels.xiaoyi.apps[].allow_from must be a list")
     config = XiaoyiChannelConfig(
         enabled=True,
         channel_id=ChannelType.XIAOYI.value,
@@ -348,6 +355,7 @@ async def _create_xiaoyi(app):
         push_id=str(app.get("push_id") or "").strip(),
         push_url=str(app.get("push_url") or "").strip() or _XIAOYI_DEFAULT_PUSH_URL,
         file_upload_url=str(app.get("file_upload_url") or "").strip(),
+        allow_from=allow_from,
     )
     logger.info("[App] XiaoyiChannel(api_id=%s) from channels.xiaoyi.apps", api_id or _DEFAULT_INSTANCE)
     return XiaoyiChannel(config, _DummyBus())

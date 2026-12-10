@@ -59,6 +59,8 @@ from agent_gateway.routing.session_sharing import RoutingTarget
 from agent_gateway.channel_manager.persistent_events import FeishuInboundEvent, InboundDisposition
 
 logger = logging.getLogger(__name__)
+#: 配置面板为飞书 app 写入的历史“放行所有”值。
+_FEISHU_ALLOW_ALL_SENTINELS = frozenset({"0.0.0.0/0", "::/0"})
 _WORKSPACE_FILE_NAME_PATTERN = re.compile(
     r"""['"'《]([^'"'》\n]+\."""
     r"""(?:docx?|xlsx?|pptx?|pdf|csv|txt|md|zip|tar|gz|"""
@@ -602,11 +604,23 @@ class FeishuChannel(BaseChannel):
             callback=self._message_callback,
         )
 
+    def _warn_unenforced_allow_from(self) -> None:
+        """allow_from 尚未接入入站门禁；任何非全放行配置都无法生效，启动时告警。"""
+        entries = [
+            str(item).strip() for item in (self.config.allow_from or []) if str(item).strip()
+        ]
+        if any(item not in _FEISHU_ALLOW_ALL_SENTINELS for item in entries):
+            logger.error(
+                "[FeishuChannel] allow_from 当前不参与入站校验（配置不生效）: app_id=%s",
+                self.config.app_id,
+            )
+
     async def start(self) -> None:
         """启动飞书机器人，使用WebSocket长连接接收消息。"""
         if not self._validate_start_conditions():
             return
 
+        self._warn_unenforced_allow_from()
         self._running = True
         self._main_loop = asyncio.get_running_loop()
         self._websocket_connected.clear()

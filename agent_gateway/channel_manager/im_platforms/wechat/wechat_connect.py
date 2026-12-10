@@ -24,6 +24,7 @@ from agent_gateway.channel_manager.base import (
     is_web_only_telemetry_event,
 )
 from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.channel_manager.im_platforms.thinking_content import (
     is_thinking_only_content,
     strip_think_tags,
@@ -366,6 +367,7 @@ class WechatChannel(BaseChannel):
         self.config: WechatConfig = config
         self._http: aiohttp.ClientSession | None = None
         self._message_callback: Callable[[Message], Any] | None = None
+        self._message_deduplicator = MessageDeduplicator()
         self._poll_task: asyncio.Task | None = None
         self._poll_cursor: str = ""
         self._context_tokens: dict[str, str] = {}
@@ -1195,6 +1197,12 @@ class WechatChannel(BaseChannel):
         if message_type != 1:
             return
 
+        # 轮询重启后服务端可能重放历史消息；去重必须先于缓存补发等副作用。
+        raw_message_id = str(wx_msg.get("message_id") or "").strip()
+        if raw_message_id and self._message_deduplicator.is_duplicate(raw_message_id):
+            logger.info("WechatChannel duplicate message ignored: id=%s", raw_message_id)
+            return
+
         user_id = str(wx_msg.get("from_user_id") or "").strip()
         if not user_id:
             return
@@ -1274,7 +1282,7 @@ class WechatChannel(BaseChannel):
         # 仅在无待发缓存时清空队列：用户新问题不应与旧缓存混发（有待发时已在上方分支处理）。
         self._pending_overflow_messages.pop(user_id, None)
 
-        req_id = str(wx_msg.get("message_id") or f"wechat_{int(time.time() * 1000)}")
+        req_id = raw_message_id or f"wechat_{int(time.time() * 1000)}"
         msg = Message(
             id=req_id,
             type="req",

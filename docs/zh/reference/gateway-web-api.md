@@ -2081,8 +2081,8 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 | 渠道 | 关键字段（默认） |
 |------|----------------|
-| feishu | `app_id/app_secret`、`encrypt_key/verification_token`、`allow_from(["0.0.0.0/0"])`、`enabled(true)/is_default`、`name`、`enable_streaming(true)`、`my_user_id/bot_name`、`group_digital_avatar/enable_memory(false)` |
-| xiaoyi | `ak/sk`、`agent_id/api_id/app_id/uid/api_key/push_id`、`ws_url1/ws_url2`（华为 HAG）、`push_url/file_upload_url`、`enable_streaming(true)`、`phone_tools_enabled(false)` |
+| feishu | `app_id/app_secret`、`encrypt_key/verification_token`、`allow_from`（当前不参与入站校验）、`enabled(true)/is_default`、`name`、`enable_streaming(true)`、`my_user_id/bot_name`、`group_digital_avatar/enable_memory(false)` |
+| xiaoyi | `ak/sk`、`agent_id/api_id/app_id/uid/api_key/push_id`、`allow_from`（按入站 `agentId` 匹配；空列表=放行所有）、`ws_url1/ws_url2`（华为 HAG）、`push_url/file_upload_url`、`enable_streaming(true)`、`phone_tools_enabled(false)` |
 | telegram | `enabled(false)`、`bot_token`、`allow_from`、`parse_mode("Markdown")`、`group_chat_mode("mention")` |
 | dingtalk | app 级 `client_id/client_secret/persistent_agent_id/robot_code/allow_from`（空列表=放行所有）/`enabled`（缺省"有凭证即启用"）；共享段 `api_base/oapi_base` + 文件族 `max_download_size/download_timeout/send_file_allowed/enable_file_download/workspace_dir` |
 | whatsapp | `enabled(false)`、`bridge_ws_url("ws://127.0.0.1:19600/ws")`、`allow_from/default_jid`、`auto_start_bridge(false)`、`bridge_command/bridge_workdir/bridge_env` |
@@ -6012,4 +6012,3 @@ ws.addEventListener('open', async () => {
 
 - [返回文档首页](../../README.md)
 - [返回项目首页](../../../README.zh.md)
-
