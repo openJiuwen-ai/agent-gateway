@@ -1,17 +1,29 @@
 """Owner-local Web operations for authorizing one reader and its assistant bindings."""
 import asyncio
 import logging
+from typing import Any
 
 from agent_gateway.channel_manager.base import ChannelType
-from agent_gateway.channel_manager.web.persistent_bindings import BindingError
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
+from agent_gateway.channel_manager.web.persistent_bindings import BindingError
 
 logger = logging.getLogger(__name__)
+
+
+def _selected_agent_id(params: dict[str, Any] | None) -> str:
+    data = params if isinstance(params, dict) else {}
+    return str(data.get("config_id") or data.get("persistent_agent_id") or "").strip()
 
 
 def register_welink_bindings(
     channel, manager, request, colleague_lock, welink_authorization_lock, client,
 ):
+
+    async def _require_object_params(ws, req_id, params) -> dict[str, Any] | None:
+        if isinstance(params, dict):
+            return params
+        await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        return None
 
     async def _connection_request(method, params):
         try:
@@ -38,7 +50,7 @@ def register_welink_bindings(
             )
             cm = manager()
             conf = cm.get_conf("welink") if cm is not None else load_welink_section()
-            selected = str((params or {}).get("config_id") or (params or {}).get("persistent_agent_id") or "") or None
+            selected = _selected_agent_id(params) or None
             await channel.send_response(
                 ws,
                 req_id,
@@ -50,11 +62,11 @@ def register_welink_bindings(
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_welink_login_start(ws, req_id, params, session_id):
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        data = await _require_object_params(ws, req_id, params)
+        if data is None:
             return
-        account = str(params.get("account") or "").strip()
-        agent_id = str(params.get("config_id") or params.get("persistent_agent_id") or "").strip()
+        account = str(data.get("account") or "").strip()
+        agent_id = _selected_agent_id(data)
         if not agent_id:
             await channel.send_response(
                 ws,
@@ -64,12 +76,13 @@ def register_welink_bindings(
                 code="BAD_REQUEST",
             )
             return
-        from agent_gateway.channel_manager.im_platforms.welink.welink_login import LOGIN_MANAGER
-        from agent_gateway.channel_manager.im_platforms.welink.facts import credential_dir_for
         import uuid
 
-        cli_path = str(params.get("cli_path") or "welink-cli").strip() or "welink-cli"
-        env_name = str(params.get("env") or "pro").strip() or "pro"
+        from agent_gateway.channel_manager.im_platforms.welink.facts import credential_dir_for
+        from agent_gateway.channel_manager.im_platforms.welink.welink_login import LOGIN_MANAGER
+
+        cli_path = str(data.get("cli_path") or "welink-cli").strip() or "welink-cli"
+        env_name = str(data.get("env") or "pro").strip() or "pro"
         # A new QR must not run inside the directory that already holds the reader
         # session. Logout and an abandoned scan were clearing that session while
         # the saved account still looked bound.
@@ -84,37 +97,58 @@ def register_welink_bindings(
         )
         await channel.send_response(ws, req_id, ok=True, payload=started.snapshot())
 
-    async def _channel_welink_login_status(ws, req_id, params, session_id):
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+    async def _poll_welink_login_status(
+        ws,
+        req_id,
+        params,
+        *,
+        login_manager,
+        refresh_args: tuple[Any, ...],
+        kind: str,
+        failure_log_message: str,
+    ) -> None:
+        data = await _require_object_params(ws, req_id, params)
+        if data is None:
             return
-        session_key = str(params.get("session_id") or "").strip()
-        from agent_gateway.channel_manager.im_platforms.welink.welink_login import LOGIN_MANAGER
-
-        login_session = LOGIN_MANAGER.get(session_key)
+        session_key = str(data.get("session_id") or "").strip()
+        login_session = login_manager.get(session_key)
         if login_session is None:
             await channel.send_response(ws, req_id, ok=False, error="login session not found", code="NOT_FOUND")
             return
-        payload = await asyncio.to_thread(LOGIN_MANAGER.refresh, login_session, "welink-cli", "pro")
+        payload = await asyncio.to_thread(login_manager.refresh, login_session, *refresh_args)
         if payload.get("status") == "success" and not login_session.saved:
             try:
-                payload = await _persist_welink_login_step(login_session, "cli")
+                payload = await _persist_welink_login_step(login_session, kind)
             except Exception as e:  # noqa: BLE001
-                logger.exception("[channel.welink.login_status] 保存绑定失败, req_id=%s: %s", req_id, e)
+                logger.exception(failure_log_message, req_id, e)
                 login_session.status = "failed"
                 login_session.error = str(e)
                 payload = login_session.snapshot()
         await channel.send_response(ws, req_id, ok=True, payload=payload)
 
+    async def _channel_welink_login_status(ws, req_id, params, session_id):
+        from agent_gateway.channel_manager.im_platforms.welink.welink_login import LOGIN_MANAGER
+
+        await _poll_welink_login_status(
+            ws,
+            req_id,
+            params,
+            login_manager=LOGIN_MANAGER,
+            refresh_args=("welink-cli", "pro"),
+            kind="cli",
+            failure_log_message="[channel.welink.login_status] 保存绑定失败, req_id=%s: %s",
+        )
+
     async def _save_welink_connection(config_id, account, patch, *, credential_source=None):
         """Commit either authorization step to the account's own agent, in order with deletion."""
         from e2a.message import ReqMethod
-        from agent_gateway.channel_manager.im_platforms.welink.welink_binding import save_welink_authorization
 
         from agent_gateway.channel_manager.im_platforms.welink.facts import credential_dir_for, welink_connection_key
-
         from agent_gateway.channel_manager.im_platforms.welink.welink_binding import (
-            apply_welink_authorization, load_welink_section, normalize_welink_section,
+            apply_welink_authorization,
+            load_welink_section,
+            normalize_welink_section,
+            save_welink_authorization,
         )
 
         async with colleague_lock(config_id):
@@ -206,11 +240,11 @@ def register_welink_bindings(
         return snapshot
 
     async def _channel_welink_assistant_login_start(ws, req_id, params, session_id):
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        data = await _require_object_params(ws, req_id, params)
+        if data is None:
             return
-        account = str(params.get("account") or "").strip()
-        agent_id = str(params.get("config_id") or params.get("persistent_agent_id") or "").strip()
+        account = str(data.get("account") or "").strip()
+        agent_id = _selected_agent_id(data)
         if not account or not agent_id:
             await channel.send_response(
                 ws,
@@ -228,33 +262,26 @@ def register_welink_bindings(
         await channel.send_response(ws, req_id, ok=True, payload=started.snapshot())
 
     async def _channel_welink_assistant_login_status(ws, req_id, params, session_id):
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        session_key = str(params.get("session_id") or "").strip()
         from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_login import (
             ASSISTANT_LOGIN_MANAGER,
         )
 
-        login_session = ASSISTANT_LOGIN_MANAGER.get(session_key)
-        if login_session is None:
-            await channel.send_response(ws, req_id, ok=False, error="login session not found", code="NOT_FOUND")
-            return
-        payload = await asyncio.to_thread(ASSISTANT_LOGIN_MANAGER.refresh, login_session)
-        if payload.get("status") == "success" and not login_session.saved:
-            try:
-                payload = await _persist_welink_login_step(login_session, "assistant")
-            except Exception as e:  # noqa: BLE001
-                logger.exception("[channel.welink.assistant_login_status] 保存助手凭证失败, req_id=%s: %s", req_id, e)
-                login_session.status = "failed"
-                login_session.error = str(e)
-                payload = login_session.snapshot()
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
+        await _poll_welink_login_status(
+            ws,
+            req_id,
+            params,
+            login_manager=ASSISTANT_LOGIN_MANAGER,
+            refresh_args=(),
+            kind="assistant",
+            failure_log_message=(
+                "[channel.welink.assistant_login_status] 保存助手凭证失败, req_id=%s: %s"
+            ),
+        )
 
     async def _channel_welink_assistant_credential_save(ws, req_id, params, session_id):
         """Store an existing assistant AK/SK for this colleague. The secret is not returned."""
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        data = await _require_object_params(ws, req_id, params)
+        if data is None:
             return
         from agent_gateway.channel_manager.im_platforms.welink.welink_binding import (
             manual_assistant_patch,
@@ -262,10 +289,10 @@ def register_welink_bindings(
 
         try:
             patch = manual_assistant_patch(
-                agent_id=str(params.get("config_id") or params.get("persistent_agent_id") or ""),
-                account=str(params.get("account") or ""),
-                credential_id=str(params.get("assistant_credential_id") or ""),
-                secret=str(params.get("assistant_secret") or ""),
+                agent_id=_selected_agent_id(data),
+                account=str(data.get("account") or ""),
+                credential_id=str(data.get("assistant_credential_id") or ""),
+                secret=str(data.get("assistant_secret") or ""),
             )
         except ValueError as exc:
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
@@ -286,10 +313,10 @@ def register_welink_bindings(
 
     async def _channel_welink_revoke(ws, req_id, params, session_id):
         """Remove one colleague's WeLink assistant while retaining the shared reader login."""
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        data = await _require_object_params(ws, req_id, params)
+        if data is None:
             return
-        selected_id = str(params.get("config_id") or params.get("persistent_agent_id") or "").strip()
+        selected_id = _selected_agent_id(data)
         if not selected_id:
             await channel.send_response(ws, req_id, ok=False, error="config_id is required", code="BAD_REQUEST")
             return
@@ -301,10 +328,10 @@ def register_welink_bindings(
             return
         try:
             async with colleague_lock(selected_id), welink_authorization_lock:
-                from agent_gateway.common.config import update_config
                 from agent_gateway.channel_manager.im_platforms.welink.welink_binding import (
                     normalize_welink_section, revoke_welink_authorization,
                 )
+                from agent_gateway.common.config import update_config
                 current = normalize_welink_section(cm.get_conf("welink"))
                 binding = next((item for item in current["bindings"]
                                 if item["persistent_agent_id"] == selected_id or item.get("config_id") == selected_id), None)
