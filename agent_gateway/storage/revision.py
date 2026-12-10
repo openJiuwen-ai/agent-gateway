@@ -48,7 +48,7 @@ def revision_of(row: dict[str, Any] | None) -> int | None:
         return raw.expected_revision
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
