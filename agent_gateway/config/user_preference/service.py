@@ -90,30 +90,32 @@ class UserPreferenceService:
                 return lang
 
             resolved = await self._resolve_cluster_or_yaml_language()
-            await self._materialize_user_language(uid, resolved)
-            return resolved
+            return await self._materialize_user_language(uid, resolved)
 
         return await self._resolve_cluster_or_yaml_language()
 
-    async def _materialize_user_language(self, user_id: str, language: str) -> None:
+    async def _materialize_user_language(self, user_id: str, language: str) -> str:
         """用户行缺失时写入；已有行绝不覆盖。失败只打日志。"""
         try:
             inserted = await self._db_insert_if_absent(user_id, language)
             if inserted:
                 self._cache.put(user_id, language, touch=True)
-                return
+                return language
             row = await self._db_get(user_id)
             existing = normalize_preferred_language(
                 (row or {}).get("preferred_language") if row else None
             )
             if existing:
                 self._cache.put(user_id, existing, touch=True)
+                return existing
         except Exception:  # noqa: BLE001
             logger.exception(
                 "[UserPreference] materialize failed user_id=%s language=%s",
                 user_id,
                 language,
             )
+
+        return language
 
     async def _db_insert_if_absent(self, user_id: str, language: str) -> bool:
         """仅当行不存在时 create；返回是否由本调用插入。"""

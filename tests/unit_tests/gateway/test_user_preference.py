@@ -250,3 +250,22 @@ async def test_poll_discards_result_if_cache_entry_changed(monkeypatch, old_row,
         release.set()
 
     assert cache.get("alice", touch=False) == expected
+
+
+async def test_first_read_returns_concurrently_saved_preference(monkeypatch):
+    class ConcurrentStore(_FakeStore):
+        async def create(self, name, record):
+            # Another request committed a user choice after the absence check.
+            self.rows[record["user_id"]] = {**record, "preferred_language": "zh"}
+            raise RuntimeError("duplicate user preference")
+
+    store = ConcurrentStore()
+    store.rows[DEFAULT_USER_ID] = {"preferred_language": "en"}
+    monkeypatch.setattr(
+        "agent_gateway.config.user_preference.service.get_persistent_store", lambda: store
+    )
+    service = UserPreferenceService(cache=UserPreferenceCache())
+
+    assert await service.get_language("alice") == "zh"
+    assert await service.get_language("alice") == "zh"
+    assert store.rows["alice"]["preferred_language"] == "zh"
