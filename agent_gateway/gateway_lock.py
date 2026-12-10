@@ -284,7 +284,7 @@ class GatewayLock:
             if not GatewayLock._is_os_lock_held(workspace):
                 return None
             return data if isinstance(data, dict) else None
-        except (json.JSONDecodeError, IOError):
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             return None
 
     @staticmethod
@@ -322,5 +322,5 @@ class GatewayLock:
         try:
             data = json.loads(self.lock_path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else None
-        except (json.JSONDecodeError, IOError):
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             return None
