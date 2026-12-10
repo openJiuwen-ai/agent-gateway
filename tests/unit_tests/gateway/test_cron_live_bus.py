@@ -247,6 +247,28 @@ def test_redis_replay_still_delivers_frames_seen_by_previous_queue(monkeypatch) 
     asyncio.run(_run())
 
 
+def test_unencodable_frame_does_not_strand_next_sessions_terminal_event(monkeypatch):
+    async def run():
+        published = asyncio.Event()
+        wires = []
+
+        async def push(**kwargs):
+            wires.append(json.loads(kwargs["message"])["f"])
+            published.set()
+
+        client = SimpleNamespace(push_trim_expire_publish=push)
+        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        bus = CronLiveBus()
+        bus.publish("job-a", {"event": "chat.delta", "payload": {"content": object()}})
+        final = {"event": "cron.final", "payload": {"content": "done"}}
+        bus.publish("job-b", final)
+
+        await asyncio.wait_for(published.wait(), timeout=3)
+        assert wires == [final]
+
+    asyncio.run(run())
+
+
 def test_redis_publish_is_serialized_under_burst(monkeypatch) -> None:
     """密集 publish 不得并发借多个 Redis 连接（否则 pool=10 会 MaxConnectionsError）。"""
 

@@ -479,8 +479,8 @@ class CronLiveBus:
         client = _redis_client()
         if client is None:
             return
-        wire = _encode_wire(origin=self._origin, frame=frame)
         try:
+            wire = _encode_wire(origin=self._origin, frame=frame)
             push = getattr(client, "push_trim_expire_publish", None)
             if callable(push):
                 await push(
