@@ -136,14 +136,13 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
     deploy_saved = {
         k: os.environ[k] for k in DEPLOY_PRESERVED_ENV_KEYS if k in os.environ
     }
-    loaded = load_dotenv(dotenv_path=dotenv_path, override=override)
-    if saved:
+    try:
+        return load_dotenv(dotenv_path=dotenv_path, override=override)
+    finally:
         os.environ.update(saved)
-    if deploy_saved:
         os.environ.update(deploy_saved)
-    if preserve:
-        os.environ.pop("AGENT_SERVER_URL", None)
-    return loaded
+        if preserve:
+            os.environ.pop("AGENT_SERVER_URL", None)
 
 
 def parse_dotenv_early(component_name: str = "agent-gateway") -> Path | None:

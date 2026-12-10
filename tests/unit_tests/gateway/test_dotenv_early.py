@@ -20,6 +20,25 @@ from agent_gateway.dotenv_early import (
 )
 
 
+def test_partial_dotenv_failure_preserves_launcher_port_and_deployment_flag(tmp_path, monkeypatch):
+    monkeypatch.setenv(CLI_PORTS_ENV_FLAG, "1")
+    monkeypatch.setenv("GATEWAY_PORT", "5100")
+    monkeypatch.setenv("WORKSPACE_QUOTA_ENABLED", "true")
+    monkeypatch.delenv("AGENT_SERVER_URL", raising=False)
+    path = tmp_path / ".env"
+    path.write_bytes(
+        b"GATEWAY_PORT=5200\nWORKSPACE_QUOTA_ENABLED=false\n"
+        b"AGENT_SERVER_URL=stale\nINVALID_VALUE=bad\x00value\n"
+    )
+
+    with pytest.raises(ValueError):
+        load_dotenv_runtime(path)
+
+    assert os.environ["GATEWAY_PORT"] == "5100"
+    assert os.environ["WORKSPACE_QUOTA_ENABLED"] == "true"
+    assert "AGENT_SERVER_URL" not in os.environ
+
+
 def _argv(monkeypatch, *args: str) -> None:
     monkeypatch.setattr(sys, "argv", ["jiuwenswarm-gateway", *args])
 
@@ -77,7 +96,7 @@ def test_name_loads_workspace_line(tmp_path: Path, monkeypatch, home_var: str) -
     (yaml_dir / "instances.yaml").write_text(
         "instances:\n"
         "  demo:\n"
-        f'    workspace: "{workspace}"\n',
+        f'    workspace: "{workspace.as_posix()}"\n',
         encoding="utf-8",
     )
     monkeypatch.delenv("JIUWENSWARM_HOME", raising=False)
@@ -126,7 +145,7 @@ def test_name_missing_env_does_not_create_file(tmp_path: Path, monkeypatch) -> N
     (yaml_dir / "instances.yaml").write_text(
         "instances:\n"
         "  demo:\n"
-        f'    workspace: "{workspace}"\n',
+        f'    workspace: "{workspace.as_posix()}"\n',
         encoding="utf-8",
     )
     monkeypatch.setenv("JIUWENSWARM_HOME", str(home))
