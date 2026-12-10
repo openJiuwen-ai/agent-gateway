@@ -1713,7 +1713,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
     from agent_gateway.channel_manager.web.lifecycle_handlers import (
         compose_session_deleted_hooks,
         register_lifecycle_handlers,
-        release_session_alias_hook,
+        release_session_context_hook,
     )
 
     def _tui_bindings() -> list[tuple[tuple, Any]]:
@@ -1846,7 +1846,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         lambda: cron_controller_ref,
         on_session_deleted=compose_session_deleted_hooks(
             on_session_left_project,
-            release_session_alias_hook(lambda: bind.message_handler),
+            release_session_context_hook(lambda: bind.message_handler),
         ),
         register_method=lambda method, handler: channel.register_local_handler(path, method, handler),
         clients_for_user=_tui_clients,

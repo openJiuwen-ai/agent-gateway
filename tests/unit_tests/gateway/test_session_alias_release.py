@@ -15,7 +15,7 @@ from agent_gateway.channel_manager.tui.tui_connect import (
 from agent_gateway.channel_manager.web import lifecycle_handlers
 from agent_gateway.channel_manager.web.lifecycle_handlers import (
     register_lifecycle_handlers,
-    release_session_alias_hook,
+    release_session_context_hook,
 )
 from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.app_gateway import (
@@ -28,7 +28,7 @@ from agent_gateway.app_gateway import (
 class _AliasOnlyHandler:
     """The alias maps and release path, without MessageHandler's dependencies."""
 
-    forget_session_aliases = MessageHandler.forget_session_aliases
+    forget_session_context = MessageHandler.forget_session_context
     _resolve_acp_internal_session_id = MessageHandler._resolve_acp_internal_session_id
     _resolve_acp_external_session_id = MessageHandler._resolve_acp_external_session_id
     _resolve_external_channel_session = MessageHandler._resolve_external_channel_session
@@ -66,15 +66,19 @@ def _a2a_message(external_id: str) -> Message:
 
 
 @pytest.mark.asyncio
-async def test_forget_session_aliases_drops_acp_alias() -> None:
+async def test_forget_session_context_drops_acp_alias() -> None:
     handler = _AliasOnlyHandler()
 
     internal, aliased = await handler._resolve_acp_internal_session_id("ide-session-1")
     assert (internal, aliased) == ("internal-1", True)
     assert handler._acp_session_aliases == {"ide-session-1": "internal-1"}
+    handler._session_last_user_query["internal-1"] = "hello"
+    handler._session_last_originator["internal-1"] = ("web", "alice")
 
-    handler.forget_session_aliases("internal-1")
+    handler.forget_session_context("internal-1")
 
+    assert handler._session_last_user_query == {}
+    assert handler._session_last_originator == {}
     assert handler._acp_session_aliases == {}
     assert handler._acp_alias_by_internal == {}
     # No alias left: the caller's id is passed through unchanged.
@@ -82,7 +86,7 @@ async def test_forget_session_aliases_drops_acp_alias() -> None:
 
 
 @pytest.mark.asyncio
-async def test_forget_session_aliases_drops_a2a_alias() -> None:
+async def test_forget_session_context_drops_a2a_alias() -> None:
     handler = _AliasOnlyHandler()
     msg = _a2a_message("context-1")
 
@@ -90,35 +94,35 @@ async def test_forget_session_aliases_drops_a2a_alias() -> None:
     assert msg.session_id == "internal-1"
     assert handler._external_session_aliases == {("a2a", "context-1"): "internal-1"}
 
-    handler.forget_session_aliases("internal-1")
+    handler.forget_session_context("internal-1")
 
     assert handler._external_session_aliases == {}
     assert handler._external_alias_by_internal == {}
 
 
 @pytest.mark.asyncio
-async def test_forget_session_aliases_keeps_aliases_of_other_sessions() -> None:
+async def test_forget_session_context_keeps_aliases_of_other_sessions() -> None:
     handler = _AliasOnlyHandler()
     await handler._resolve_acp_internal_session_id("ide-a")
     await handler._resolve_acp_internal_session_id("ide-b")
     a2a = _a2a_message("context-b")
     await handler._resolve_external_channel_session(a2a)
 
-    handler.forget_session_aliases("internal-1")
+    handler.forget_session_context("internal-1")
 
     assert handler._acp_session_aliases == {"ide-b": "internal-2"}
     assert handler._external_session_aliases == {("a2a", "context-b"): "internal-3"}
     assert handler._resolve_acp_external_session_id("internal-2") == "ide-b"
 
 
-def test_forget_session_aliases_ignores_blank_ids() -> None:
+def test_forget_session_context_ignores_blank_ids_for_aliases() -> None:
     handler = _AliasOnlyHandler()
     handler._acp_session_aliases["ide-a"] = "internal-1"
     handler._acp_alias_by_internal["internal-1"] = "ide-a"
 
-    handler.forget_session_aliases("")
-    handler.forget_session_aliases("   ")
-    handler.forget_session_aliases(None)
+    handler.forget_session_context("")
+    handler.forget_session_context("   ")
+    handler.forget_session_context(None)
 
     assert handler._acp_session_aliases == {"ide-a": "internal-1"}
     assert handler._acp_alias_by_internal == {"internal-1": "ide-a"}
@@ -146,7 +150,7 @@ async def test_alias_maps_enforce_one_to_one_inverse_binding(
     assert handler._external_session_aliases == {("a2a", "ctx-second"): "shared-internal"}
     assert handler._external_alias_by_internal == {"shared-internal": ("a2a", "ctx-second")}
 
-    handler.forget_session_aliases("shared-internal")
+    handler.forget_session_context("shared-internal")
 
     assert handler._acp_session_aliases == {}
     assert handler._acp_alias_by_internal == {}
@@ -201,7 +205,7 @@ async def test_session_delete_releases_aliases_after_agent_confirms(
         channel,
         resolve_client=lambda: None,
         resolve_cron=lambda: None,
-        on_session_deleted=release_session_alias_hook(lambda: handler),
+        on_session_deleted=release_session_context_hook(lambda: handler),
     )
 
     await channel.methods["session.delete"](
@@ -287,7 +291,7 @@ async def test_session_delete_batch_skips_failed_and_pending_until_poll_complete
         channel,
         resolve_client=lambda: None,
         resolve_cron=lambda: None,
-        on_session_deleted=release_session_alias_hook(lambda: handler),
+        on_session_deleted=release_session_context_hook(lambda: handler),
     )
 
     await channel.methods["session.delete"](
@@ -388,7 +392,7 @@ async def test_pending_delete_completes_after_last_client_disconnects(
         channel,
         resolve_client=lambda: None,
         resolve_cron=lambda: None,
-        on_session_deleted=release_session_alias_hook(lambda: handler),
+        on_session_deleted=release_session_context_hook(lambda: handler),
     )
 
     await channel.methods["session.delete"](
@@ -452,7 +456,7 @@ async def test_pending_delete_timeout_releases_alias_and_stops_watcher(
         channel,
         resolve_client=lambda: None,
         resolve_cron=lambda: None,
-        on_session_deleted=release_session_alias_hook(lambda: handler),
+        on_session_deleted=release_session_context_hook(lambda: handler),
     )
 
     await channel.methods["session.delete"](
@@ -470,14 +474,14 @@ async def test_pending_delete_timeout_releases_alias_and_stops_watcher(
     assert handler._acp_alias_by_internal == {}
 
 
-def test_forget_session_aliases_preserves_rebound_forward_entry() -> None:
+def test_forget_session_context_preserves_rebound_forward_entry() -> None:
     handler = _AliasOnlyHandler()
     handler._acp_session_aliases["ide-rebound"] = "internal-new"
     handler._acp_alias_by_internal["internal-old"] = "ide-rebound"
     handler._external_session_aliases[("a2a", "ctx-rebound")] = "internal-new"
     handler._external_alias_by_internal["internal-old"] = ("a2a", "ctx-rebound")
 
-    handler.forget_session_aliases("internal-old")
+    handler.forget_session_context("internal-old")
 
     assert handler._acp_session_aliases == {"ide-rebound": "internal-new"}
     assert handler._external_session_aliases == {("a2a", "ctx-rebound"): "internal-new"}
@@ -489,6 +493,8 @@ async def test_tui_session_delete_releases_aliases_and_runs_project_hook(
 ) -> None:
     handler = _AliasOnlyHandler()
     await handler._resolve_acp_internal_session_id("ide-tui")
+    handler._session_last_user_query["internal-1"] = "from tui"
+    handler._session_last_originator["internal-1"] = ("tui", "alice")
     left_events: list[tuple[str, str]] = []
 
     async def on_left(project_id: str, session_id: str) -> None:
@@ -529,6 +535,8 @@ async def test_tui_session_delete_releases_aliases_and_runs_project_hook(
         )
         assert left_events == [("p1", "internal-1")]
         assert handler._acp_session_aliases == {}
+        assert handler._session_last_user_query == {}
+        assert handler._session_last_originator == {}
     finally:
         watchers = [task for task in asyncio.all_tasks() if task.get_name() == "web-lifecycle-events"]
         for task in watchers:

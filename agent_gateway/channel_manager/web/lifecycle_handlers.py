@@ -18,30 +18,12 @@ _SESSION_TARGET_METHODS = frozenset({"session.archive", "session.unarchive", "se
 _PENDING_DELETE_TIMEOUT_SECONDS = 300.0
 
 
-def release_session_alias_hook(resolve_message_handler):
-    """Build the ``on_session_deleted`` hook that frees external-id aliases.
-
-    ACP session ids and a2a context ids are translated onto internal product
-    Sessions and cached by the message handler. A deleted Session never comes
-    back, so those aliases are released as soon as the deletion is confirmed.
-    """
-
-    async def hook(_project_id, session_id):
-        handler = resolve_message_handler()
-        forget = getattr(handler, "forget_session_aliases", None)
-        if callable(forget):
-            forget(session_id)
-
-    return hook
-
-
 def release_session_context_hook(resolve_message_handler):
     """Build the ``on_session_deleted`` hook that frees per-session context.
 
-    The handler keeps the last user query and last human originator per
-    Session so follow-up RPCs can be attributed. A deleted Session never comes
-    back, so those entries are released at the same moment the deletion is
-    confirmed.
+    The handler keeps the last user query, last human originator, and
+    ACP/a2a external-id aliases per Session. A deleted Session never comes
+    back, so those entries are released as soon as the deletion is confirmed.
     """
 
     async def hook(_project_id, session_id):
@@ -250,7 +232,7 @@ def register_lifecycle_handlers(
                         "session deletion follow-up failed", exc_info=True
                     )
         logging.getLogger(__name__).warning(
-            "session deletion completion timed out; released %d alias set(s)",
+            "session deletion completion timed out; released %d session context(s)",
             len(expired),
         )
 

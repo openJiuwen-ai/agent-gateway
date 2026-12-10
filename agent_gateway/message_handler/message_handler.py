@@ -1123,8 +1123,8 @@ class MessageHandler(ABC):
             return None
         return self._session_last_originator.get(str(session_id))
 
-    def forget_session_aliases(self, session_id: str | None) -> None:
-        """Drop the external-id alias of a session that no longer exists.
+    def forget_session_context(self, session_id: str | None) -> None:
+        """Drop cached query/originator and external-id aliases for a deleted session.
 
         Keep this method synchronous. The rebinding guard relies on event-loop
         atomicity: no ``await`` may split its inverse-index removal from the
@@ -1133,20 +1133,14 @@ class MessageHandler(ABC):
         sid = str(session_id or "").strip()
         if not sid:
             return
+        self._session_last_user_query.pop(sid, None)
+        self._session_last_originator.pop(sid, None)
         external = self._acp_alias_by_internal.pop(sid, None)
         if external is not None and self._acp_session_aliases.get(external) == sid:
             self._acp_session_aliases.pop(external, None)
         key = self._external_alias_by_internal.pop(sid, None)
         if key is not None and self._external_session_aliases.get(key) == sid:
             self._external_session_aliases.pop(key, None)
-
-    def forget_session_context(self, session_id: str | None) -> None:
-        """Drop the cached query/originator for a session that no longer exists."""
-        sid = str(session_id or "").strip()
-        if not sid:
-            return
-        self._session_last_user_query.pop(sid, None)
-        self._session_last_originator.pop(sid, None)
 
     def _attach_original_request_to_ask_user_answer(self, msg: "Message") -> "Message":
         if not isinstance(msg.params, dict):
