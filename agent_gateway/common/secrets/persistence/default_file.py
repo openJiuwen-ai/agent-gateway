@@ -30,9 +30,7 @@ class DefaultFileStorageBackend:
         self._save(data)
 
     def delete(self, logical_key: str) -> None:
-        data = self._load()
-        data.pop(logical_key, None)
-        self._save(data)
+        self.write(logical_key, "")
 
     def _load(self) -> dict:
         if not self._path.is_file():

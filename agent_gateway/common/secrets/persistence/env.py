@@ -6,7 +6,10 @@ import logging
 import re
 from pathlib import Path
 
-from agent_gateway.common.local_env_config import set_os_environ, update_process_baseline
+from agent_gateway.common.local_env_config import (
+    set_os_environ,
+    update_process_baseline,
+)
 from agent_gateway.common.secrets.registry import StorageLocation
 
 logger = logging.getLogger(__name__)
@@ -16,22 +19,20 @@ class EnvMediumAdapter:
     def __init__(self, env_path: Path) -> None:
         self._env_path = env_path
 
-    def read_raw(self, loc: StorageLocation) -> str:
+    @staticmethod
+    def _require_env_name(loc: StorageLocation) -> str:
         if loc.medium != "env":
             raise ValueError("EnvMediumAdapter requires medium=env")
-        return _read_env_var(self._env_path, loc.path)
+        return loc.path
+
+    def read_raw(self, loc: StorageLocation) -> str:
+        return _read_env_var(self._env_path, self._require_env_name(loc))
 
     def write_raw(self, loc: StorageLocation, raw: str) -> None:
-        if loc.medium != "env":
-            raise ValueError("EnvMediumAdapter requires medium=env")
-        name = loc.path
-        if raw == "":
-            set_os_environ(name, None)
-            update_process_baseline({name: None})
-            _persist_env_updates(self._env_path, {name: ""})
-            return
-        set_os_environ(name, raw)
-        update_process_baseline({name: raw})
+        name = self._require_env_name(loc)
+        env_value = None if raw == "" else raw
+        set_os_environ(name, env_value)
+        update_process_baseline({name: env_value})
         _persist_env_updates(self._env_path, {name: raw})
 
     def delete_raw(self, loc: StorageLocation) -> None:
