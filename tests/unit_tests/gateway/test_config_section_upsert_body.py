@@ -136,3 +136,19 @@ async def test_logging_repository_inherits_section_document_repository() -> None
     assert await repo.get_body() == {"level": "DEBUG"}
     assert await repo.delete() is True
     assert await repo.get() is None
+
+
+@pytest.mark.asyncio
+async def test_merge_does_not_restore_fields_deleted_by_another_writer():
+    from unittest.mock import AsyncMock
+
+    stale = {"id": 4, "revision": 7, "body": {"removed": True}, "source": "manager"}
+    store = _DictPersistentStore()
+    store.list = AsyncMock(side_effect=[[stale], [], [], []])
+    repo = SectionDocumentRepository(store, DbBodySectionCodec(), "audit_log_config")
+
+    merged = await repo.merge({"enabled": True})
+
+    assert merged.body == {"enabled": True}
+    assert store.rows["audit_log_config"][0]["body"] == {"enabled": True}
+    assert merged.revision == 1

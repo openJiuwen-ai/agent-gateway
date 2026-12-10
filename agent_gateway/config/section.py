@@ -319,14 +319,9 @@ class SectionDocumentRepository:
             row = await self._store.update(self._store_name, key, updates)
             if row is not None:
                 return self._codec.from_record(row)
-            if (
-                expected_revision is not None
-                and self._store_name in POLL_REVISION_TABLES
-            ):
-                # 行在读到之后被删掉。不能改成直接插入，否则会绕过乐观锁。
-                raise RevisionConflictError(
-                    f"{self._store_name} revision conflict during upsert"
-                )
+        if expected_revision is not None and self._store_name in POLL_REVISION_TABLES:
+            # A checked update cannot create a row from the previous snapshot.
+            raise RevisionConflictError(f"{self._store_name} revision conflict during upsert")
         row = await self._store.create(
             self._store_name,
             self._codec.to_record(document, instance_id=self._instance_id),
