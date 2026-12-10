@@ -6,24 +6,41 @@ from contextlib import aclosing
 from unittest.mock import AsyncMock
 
 import pytest
-from websockets.datastructures import Headers
-from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidStatus
-from websockets.http11 import Response
-
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.constants import E2A_WIRE_SERVER_PUSH_KEY
 from e2a.message import ReqMethod
 from e2a.models import E2AEnvelope
 from e2a.wire_codec import encode_agent_chunk_for_wire, encode_agent_response_for_wire
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidStatus
+from websockets.http11 import Response
 
-from agent_gateway.routing.e2a_proxy import _agent_unavailable, fetch_agent_unary, is_legacy_shared_directory_client
-from agent_gateway.southbound.orchestration.static.client import build_static_client
-from agent_gateway.southbound.contracts import ConnectionTarget, Source, TransportKind
+from agent_gateway.routing.e2a_proxy import (
+    _agent_unavailable,
+    fetch_agent_unary,
+    is_legacy_shared_directory_client,
+)
+from agent_gateway.southbound.contracts import (
+    ConnectionTarget,
+    DeliveryState,
+    Source,
+    TransportError,
+    TransportKind,
+)
 from agent_gateway.southbound.control.local import FixedTargetControl
-from agent_gateway.southbound.data.websocket import AgentServerUnaryTimeout, DuplicateRequestIdError
+from agent_gateway.southbound.data.websocket import (
+    AgentServerUnaryTimeout,
+    DuplicateRequestIdError,
+)
 from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
-from agent_gateway.southbound.orchestration.static.router import RouteRequest, StaticRouter
-
+from agent_gateway.southbound.orchestration.static.client import (
+    StaticAgentClient,
+    build_static_client,
+)
+from agent_gateway.southbound.orchestration.static.router import (
+    RouteRequest,
+    StaticRouter,
+)
 
 URL = "ws://agentserver:18092"
 
@@ -330,3 +347,46 @@ async def test_request_errors_cancellation_and_shutdown_are_compatible(sockets):
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)
         await client.disconnect()
+
+
+@pytest.mark.parametrize("with_cause", [True, False])
+async def test_static_client_unwraps_transport_error_for_unary_and_stream(with_cause: bool):
+    target = ConnectionTarget(TransportKind.WEBSOCKET, URL)
+    control = FixedTargetControl(target)
+    router = StaticRouter(control)
+    envelope = E2AEnvelope(method="chat.send", request_id="err", channel="web")
+
+    def build_error() -> TransportError:
+        err = TransportError(
+            "request transport failed",
+            delivery=DeliveryState.NOT_SENT,
+            source=Source(target, "err", None),
+        )
+        if with_cause:
+            err.__cause__ = ValueError("underlying cause")
+        return err
+
+    class FailingTransport:
+        server_ready = True
+        agent_ready = True
+        can_reconnect = False
+
+        async def send_request(self, _target, _envelope, *, timeout=None):
+            _ = timeout
+            raise build_error()
+
+        async def send_request_stream(self, _target, _envelope):
+            if False:
+                yield None
+            raise build_error()
+
+    client = StaticAgentClient(control, router, FailingTransport())  # type: ignore[arg-type]
+    expected_exc = ValueError if with_cause else TransportError
+    expected_match = "underlying cause" if with_cause else "request transport failed"
+
+    with pytest.raises(expected_exc, match=expected_match):
+        await client.send_request(envelope)
+
+    with pytest.raises(expected_exc, match=expected_match):
+        async with aclosing(client.send_request_stream(envelope)) as stream:
+            await anext(stream)
