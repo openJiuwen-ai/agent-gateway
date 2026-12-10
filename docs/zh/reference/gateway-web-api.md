@@ -208,6 +208,8 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | `GIT_PUSH_TIMEOUT_SEC`（env） | 60s | `project.git.push` 的命令超时 |
 | 登录开关（部署侧） | 未开启 | `/api/v1/auth/authorize` 等 → 404 `login_disabled`；登录模型凭据链路不可用 |
 | 部署形态：单用户 vs AgentOS | 单用户 | 握手鉴权启用与否、`/file-api` 挂载与否、接口数据隔离方式（§3.5） |
+| `TEAM_SKILLS_HUB_AUTH_MODE`（env） | `gitcode` | 企业版 SkillHub 发布鉴权模式。设为 `keycloak` 时，发布接口从 `Authorization` 请求头或 `openjiuwen_user_access_token` Cookie 读取门户凭据并校验身份 |
+| `GATEWAY_IDENTITY_CENTER_URL`（env） | 按管理服务地址推导 | 用于 Keycloak 发布鉴权的身份中心地址。默认要求 HTTPS，回环地址可用 HTTP。非回环 HTTP 需显式设置 `GATEWAY_IDENTITY_CENTER_ALLOW_INSECURE_HTTP=1`，否则发布鉴权返回 `PUBLISH_AUTH_UNAVAILABLE` |
 
 ---
 
