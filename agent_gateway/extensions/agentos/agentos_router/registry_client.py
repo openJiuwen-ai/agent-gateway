@@ -15,22 +15,25 @@ import asyncio
 import hashlib
 import logging
 import ssl
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
 import httpx
 
-from agent_gateway.telemetry import current_request_trace, inject_request_headers, record_cleanup_result, trace_operation
-
-from agent_gateway.southbound.orchestration.managed.agent_manager import (
-    BUILTIN_AGENT_TYPE,
-)
 from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, ImageInfo
 from agent_gateway.extensions.agentos.registry_watcher.decode import (
     parse_access_mode,
     port_from_access_mode,
+)
+from agent_gateway.southbound.orchestration.managed.agent_manager import BUILTIN_AGENT_TYPE
+from agent_gateway.telemetry import (
+    current_request_trace,
+    inject_request_headers,
+    record_cleanup_result,
+    trace_operation,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,6 +43,66 @@ KIND_JIUWEN = "九问"
 _JIUWEN_FRAMEWORKS = frozenset({"jiuwenswarm", "jiuwen-report"})
 # Offline registry stub default list when no framework filter is given.
 _LOCAL_STUB_FRAMEWORKS = frozenset({BUILTIN_AGENT_TYPE})
+_UNREGISTER_OP = "registry.unregister"
+
+
+@contextmanager
+def _traced_registry_http(span_name: str, method: str) -> Iterator[tuple[Any | None, dict[str, str] | None]]:
+    """Bind a registry HTTP span and inject outbound headers when traced."""
+    if current_request_trace() is None:
+        yield None, None
+        return
+    with trace_operation(span_name, attributes={"http.request.method": method}) as operation:
+        headers = inject_request_headers({}) if operation is not None else None
+        yield operation, headers
+
+
+def _record_unregister_skipped(operation: Any | None, reason: str) -> None:
+    if operation is not None:
+        operation.record_outcome("skipped", reason=reason)
+    record_cleanup_result(_UNREGISTER_OP, "skipped", reason=reason)
+
+
+def _extract_agent_registration_fields(info: AgentInfo) -> dict[str, str]:
+    """Map ``AgentInfo`` to registry instance fields.
+
+    Placement node is Environment node_ip, patched after running. Do not stamp
+    Gateway heartbeat IP (RegistryConfig.node) as the sandbox site. Placement
+    IP is patched after Environment get_agent_info. The first POST leaves
+    address empty, same as node, until that IP exists.
+    """
+    user = str(info.user_id or "").strip()
+    framework = str(info.agent_type or "").strip()
+    image_meta = info.metadata.get("image_info")
+    if not isinstance(image_meta, dict):
+        image_meta = {}
+    sandbox_meta = info.metadata.get("sandbox")
+    if not isinstance(sandbox_meta, dict):
+        sandbox_meta = {}
+    framework_version = str(
+        image_meta.get("framework_version")
+        or info.metadata.get("framework_version")
+        or "default"
+    ).strip()
+    node = str(info.metadata.get("node") or sandbox_meta.get("node") or "").strip()
+    address = str(info.metadata.get("address") or sandbox_meta.get("address") or "").strip()
+    instance_id = str(
+        info.sandbox_id
+        or info.metadata.get("instance_id")
+        or sandbox_meta.get("instance_id")
+        or ""
+    ).strip()
+    kind = str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip()
+    return {
+        "service_id": instance_service_id(user, framework),
+        "kind": kind,
+        "framework": framework,
+        "framework_version": framework_version,
+        "node": node,
+        "address": address,
+        "instance_id": instance_id,
+        "user": user,
+    }
 
 
 @dataclass(frozen=True)
@@ -379,9 +442,7 @@ class RegistryClient:
         params: dict[str, Any] = {}
         if version is not None and str(version).strip():
             params["version"] = str(version).strip()
-        with (trace_operation("registry.launch_spec", attributes={"http.request.method": "GET"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.launch_spec", "GET") as (_op, headers):
             data = await self._request_json(
                 "GET",
                 f"api/images/{_encode(fw)}/launch-spec",
@@ -464,9 +525,7 @@ class RegistryClient:
             )
         if not self.enabled:
             return InstanceRecord.from_dict({**body, "status": "运行", "dataset": "default"})
-        with (trace_operation("registry.register", attributes={"http.request.method": "POST"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.register", "POST") as (_op, headers):
             data = await self._request_json(
                 "POST", "api/instances", json=body,
                 headers=headers,
@@ -507,9 +566,7 @@ class RegistryClient:
             return InstanceRecord.from_dict(
                 {"service_id": sid, **body, "status": body.get("status") or "运行"}
             )
-        with (trace_operation("registry.register", attributes={"http.request.method": "PATCH"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.register", "PATCH") as (_op, headers):
             data = await self._request_json(
                 "PATCH",
                 f"api/instances/{_encode(sid)}",
@@ -590,13 +647,11 @@ class RegistryClient:
             )
         expected = str(expected_instance_id or "").strip()
         if not self.enabled:
-            record_cleanup_result("registry.unregister", "skipped", reason="disabled")
+            record_cleanup_result(_UNREGISTER_OP, "skipped", reason="disabled")
             return {"service_id": sid, "dataset": "default", "deleted": True}
         params: dict[str, Any] | None = {"instance_id": expected} if expected else None
         try:
-            with (trace_operation("registry.unregister", attributes={"http.request.method": "DELETE"})
-                  if current_request_trace() is not None else nullcontext(None)) as operation:
-                headers = inject_request_headers({}) if operation is not None else None
+            with _traced_registry_http(_UNREGISTER_OP, "DELETE") as (operation, headers):
                 try:
                     data = await self._request_json(
                         "DELETE",
@@ -605,23 +660,17 @@ class RegistryClient:
                         headers=headers,
                     )
                 except RegistryNotFoundError:
-                    if operation is not None:
-                        operation.record_outcome("skipped", reason="not_found")
-                    record_cleanup_result("registry.unregister", "skipped", reason="not_found")
+                    _record_unregister_skipped(operation, "not_found")
                     return {"service_id": sid, "deleted": False}
                 except RegistryConflictError:
-                    if operation is not None:
-                        operation.record_outcome("skipped", reason="instance_id_mismatch")
-                    record_cleanup_result("registry.unregister", "skipped", reason="instance_id_mismatch")
+                    _record_unregister_skipped(operation, "instance_id_mismatch")
                     return {
                         "service_id": sid,
                         "deleted": False,
                         "reason": "instance_id_mismatch",
                     }
                 if not isinstance(data, dict):
-                    if operation is not None:
-                        operation.record_outcome("skipped", reason="unconfirmed")
-                    record_cleanup_result("registry.unregister", "skipped", reason="unconfirmed")
+                    _record_unregister_skipped(operation, "unconfirmed")
                     return {"service_id": sid, "deleted": True}
                 if data.get("deleted") is False:
                     response_reason = data.get("reason")
@@ -629,22 +678,18 @@ class RegistryClient:
                         reason = response_reason
                     else:
                         reason = "instance_id_mismatch" if expected and not response_reason else "not_deleted"
-                    if operation is not None:
-                        operation.record_outcome("skipped", reason=reason)
-                    record_cleanup_result("registry.unregister", "skipped", reason=reason)
+                    _record_unregister_skipped(operation, reason)
                 elif data.get("deleted") is True:
-                    record_cleanup_result("registry.unregister", "success", reason="removed")
+                    record_cleanup_result(_UNREGISTER_OP, "success", reason="removed")
                 else:
-                    if operation is not None:
-                        operation.record_outcome("skipped", reason="unconfirmed")
-                    record_cleanup_result("registry.unregister", "skipped", reason="unconfirmed")
+                    _record_unregister_skipped(operation, "unconfirmed")
                 if expected and data.get("deleted") is False and data.get("reason"):
                     return data
                 if expected and data.get("deleted") is False:
                     return {**data, "reason": data.get("reason") or "instance_id_mismatch"}
                 return data
         except asyncio.CancelledError:
-            record_cleanup_result("registry.unregister", "cancelled", reason="cancelled")
+            record_cleanup_result(_UNREGISTER_OP, "cancelled", reason="cancelled")
             raise
         except Exception as exc:
             cause = exc.__cause__
@@ -653,7 +698,7 @@ class RegistryClient:
                 or isinstance(cause, httpx.TimeoutException)
                 else "failed"
             )
-            record_cleanup_result("registry.unregister", outcome, reason=type(exc).__name__)
+            record_cleanup_result(_UNREGISTER_OP, outcome, reason=type(exc).__name__)
             raise
 
     # ── Compatibility helpers used by AgentOSRouterClient ─────────────────
@@ -753,54 +798,11 @@ class RegistryClient:
     async def register_agent(self, agent_info: AgentInfo) -> None:
         """Map ``AgentInfo`` → ``POST /api/instances`` (or local bookkeeping)."""
         info = agent_info.copy()
-        user = str(info.user_id or "").strip()
-        framework = str(info.agent_type or "").strip()
-        service_id = instance_service_id(user, framework)
-        image_meta = info.metadata.get("image_info")
-        if not isinstance(image_meta, dict):
-            image_meta = {}
-        sandbox_meta = info.metadata.get("sandbox")
-        if not isinstance(sandbox_meta, dict):
-            sandbox_meta = {}
-
-        framework_version = str(
-            image_meta.get("framework_version")
-            or info.metadata.get("framework_version")
-            or "default"
-        ).strip()
-        # Placement node is Environment node_ip, patched after running. Do not
-        # stamp Gateway heartbeat IP (RegistryConfig.node) as the sandbox site.
-        node = str(
-            info.metadata.get("node")
-            or sandbox_meta.get("node")
-            or ""
-        ).strip()
-        instance_id = str(
-            info.sandbox_id
-            or info.metadata.get("instance_id")
-            or sandbox_meta.get("instance_id")
-            or ""
-        ).strip()
-        # Placement IP is patched after Environment get_agent_info. The first
-        # POST leaves address empty, same as node, until that IP exists.
-        address = str(
-            info.metadata.get("address")
-            or sandbox_meta.get("address")
-            or ""
-        ).strip()
-        kind = str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip()
+        fields = _extract_agent_registration_fields(info)
+        service_id = fields["service_id"]
 
         if self.enabled:
-            record = await self.register_instance(
-                service_id=service_id,
-                kind=kind,
-                framework=framework,
-                framework_version=framework_version,
-                node=node,
-                address=address,
-                instance_id=instance_id,
-                user=user,
-            )
+            record = await self.register_instance(**fields)
             info.metadata["service_id"] = record.service_id
             info.metadata["registry_status"] = record.status
         else:
@@ -847,30 +849,13 @@ class RegistryClient:
         if self.enabled:
             await self.unregister_instance(service_id)
         else:
-            record_cleanup_result("registry.unregister", "skipped", reason="disabled")
+            record_cleanup_result(_UNREGISTER_OP, "skipped", reason="disabled")
 
     @staticmethod
     def _instance_record_from_agent(info: AgentInfo) -> InstanceRecord:
-        user = str(info.user_id or "").strip()
-        framework = str(info.agent_type or "").strip()
-        sandbox_meta = info.metadata.get("sandbox")
-        if not isinstance(sandbox_meta, dict):
-            sandbox_meta = {}
+        fields = _extract_agent_registration_fields(info)
         return InstanceRecord(
-            service_id=instance_service_id(user, framework),
-            kind=str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip(),
-            framework=framework,
-            framework_version=str(info.metadata.get("framework_version") or "default").strip(),
-            node=str(
-                info.metadata.get("node") or sandbox_meta.get("node") or ""
-            ).strip(),
-            address=str(
-                info.metadata.get("address") or sandbox_meta.get("address") or ""
-            ).strip(),
-            instance_id=str(
-                info.sandbox_id or info.metadata.get("instance_id") or ""
-            ).strip(),
-            user=user,
+            **fields,
             status=str(info.metadata.get("registry_status") or "运行").strip(),
         )
 
