@@ -186,24 +186,33 @@ def build_message_metadata(
     return apply_agent_identity_metadata(meta, agent_identity)
 
 
-def read_header_value(headers: Any, name: str) -> str:
-    """不分大小写读取一个头；缺失或容器不可迭代时给空串。"""
-    items = getattr(headers, "items", None)
-    if not callable(items) or not name:
-        return ""
-    wanted = name.lower()
+def _read_header_values(headers: Any, name: str) -> list[str]:
+    """按目标头名称不分大小写读取所有值；缺失或容器异常时给空列表。"""
+    if headers is None or not name:
+        return []
     try:
-        for key, value in items():
-            if str(key).lower() == wanted:
-                return str(value).strip()
+        for getter in ("getlist", "get_all"):
+            get_values = getattr(headers, getter, None)
+            if callable(get_values):
+                return [str(value) for value in get_values(name)]
+        items = getattr(headers, "items", None)
+        if not callable(items):
+            return []
+        wanted = name.lower()
+        return [str(value) for key, value in items() if str(key).lower() == wanted]
     except Exception:  # noqa: BLE001 — 头容器异常只影响登录凭据，不阻断请求
         # 保留现场：连接没挂上登录凭据时，需要能看出是头容器读取失败而不是确实缺失。
         logger.debug("[RequestIdentity] 读取请求头失败: header=%s", name, exc_info=True)
-        return ""
+        return []
+
+
+def read_header_value(headers: Any, name: str) -> str:
+    """不分大小写读取一个头；缺失或容器不可迭代时给空串。"""
+    for value in _read_header_values(headers, name):
+        text = value.strip()
+        if text:
+            return text
     return ""
-
-
-_header_value = read_header_value
 
 
 def strip_optional_quotes(value: str) -> str:
@@ -229,7 +238,11 @@ def parse_cookie_value(raw_cookie: str, cookie_name: str) -> str:
 
 def read_cookie_value(headers: Any, cookie_name: str) -> str:
     """不分大小写读取 ``Cookie`` 头并提取指定 cookie 的非空值。"""
-    return parse_cookie_value(read_header_value(headers, "cookie"), cookie_name)
+    for raw_cookie in _read_header_values(headers, "cookie"):
+        value = parse_cookie_value(raw_cookie, cookie_name)
+        if value:
+            return value
+    return ""
 
 
 def resolve_auth_session(

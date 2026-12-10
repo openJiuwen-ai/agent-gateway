@@ -130,6 +130,29 @@ def test_shared_header_and_cookie_readers_normalize_case_and_paired_quotes() -> 
     assert parse_cookie_value("", "cluster_id") == ""
 
 
+def test_ws_headers_reads_unique_target_when_other_header_repeats() -> None:
+    """其他头多值重复时，按目标头名称读取不能把唯一的 Authorization / Cookie 读空。"""
+    from websockets.datastructures import Headers as WsHeaders
+
+    from agent_gateway.channel_manager.web import web_connect
+
+    ws_headers = WsHeaders(
+        [
+            ("X-Forwarded-For", "10.0.0.1"),
+            ("X-Forwarded-For", "10.0.0.2"),
+            ("Authorization", "  Bearer ws-token  "),
+            ("Cookie", "first=1"),
+            ("Cookie", 'cluster_id="cluster_b"; jiuwenswarm_auth="ws-sess"'),
+        ]
+    )
+    ws = SimpleNamespace(request_headers=ws_headers)
+
+    assert read_header_value(ws_headers, "authorization") == "Bearer ws-token"
+    assert web_connect._ws_authorization(ws) == "Bearer ws-token"
+    assert web_connect._ws_cluster_id(ws) == "cluster_b"
+    assert resolve_auth_session(ws_headers) == "ws-sess"
+
+
 def test_header_container_error_keeps_debug_trace(caplog: pytest.LogCaptureFixture) -> None:
     """头容器读取失败要留下带堆栈的 debug 线索，而不是静默当作缺失。"""
 
