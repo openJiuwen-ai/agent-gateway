@@ -219,3 +219,13 @@ A2A 出站 Agent 的领域记录只存凭据引用 `a2a/outbound/<agent_id>.api_
 - [架构说明](architecture.md)
 - [E2A 协议参考](../reference/e2a-protocol.md)
 - [配置渠道](../how-to/configure-channels.md)
+
+### 企业版 A2A 出站凭据共享库
+
+只适用于 Manager 管理的出站模板。设置 GATEWAY_A2A_DB_CREDENTIALS=1，并为同一部署的所有副本配置相同的 GATEWAY_A2A_CREDENTIAL_SCOPE、企业库和 AES 主密钥。每个 Manager 模板目录使用自己的企业库；作用域不替代模板目录隔离。多副本需使用 MySQL 或 PostgreSQL。启用后只读写数据库；缺少密钥、密文损坏或数据库故障时不回退到本地。
+
+升级已有部署时，备份凭据和模板，暂停所有副本及 Manager 对模板的写入。仅在迁移进程中设置上述开关和作用域，使用原来存有凭据的网关配置运行：
+
+    python -m agent_gateway.enterprise.capabilities.a2a_manager.outbound.migrate_db_credentials
+
+默认只预检。确认 conflict 和 unavailable 均为 0 后，用同一命令加 --apply，重复预检确认 ready、conflict 和 unavailable 均为 0，再统一启用所有副本并恢复写入。命令只报告计数，不覆盖冲突值。切换后若在数据库产生新变更，先暂停写入并核对回迁，不能直接关闭开关。

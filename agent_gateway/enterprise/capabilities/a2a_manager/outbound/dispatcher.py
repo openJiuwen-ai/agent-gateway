@@ -146,6 +146,7 @@ class A2AOutboundDispatcher:
     ) -> None:
         self._repository = repository
         self._credentials = credential_store or A2AOutboundCredentialStore()
+        self._credential_store_overridden = credential_store is not None
         self._discovery = discovery_service or A2AOutboundDiscoveryService()
         self._client_builder = client_builder
         self._global_limit = max(1, int(global_concurrency))
@@ -708,7 +709,17 @@ class A2AOutboundDispatcher:
                     logger.debug("a2a.outbound client close failed", exc_info=True)
 
     async def _build_client(self, agent: A2AOutboundAgent) -> _ClientLike:
-        credential = self._credentials.get(agent.credential_ref)
+        from .db_credentials import db_credentials_enabled, require_db_credentials
+
+        if (
+            getattr(self._repository, "manager_owned", False) and not self._credential_store_overridden
+            and db_credentials_enabled()
+        ):
+            credential = await require_db_credentials().get(agent.credential_ref)
+            if agent.credential_ref and not credential:
+                raise A2AOutboundError(A2AOutboundErrorCode.AUTH_REQUIRED)
+        else:
+            credential = self._credentials.get(agent.credential_ref)
         if self._credential_required(agent.agent_card) and not credential:
             raise A2AOutboundError(A2AOutboundErrorCode.AUTH_REQUIRED)
         headers, params, cookies = self._credential_transport_options(

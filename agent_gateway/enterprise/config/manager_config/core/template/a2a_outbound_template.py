@@ -50,6 +50,17 @@ class A2AOutboundTemplateService:
         self, credential_store: A2AOutboundCredentialStore | None = None
     ) -> None:
         self._credentials = credential_store or A2AOutboundCredentialStore()
+        self._credential_store_overridden = credential_store is not None
+
+    def _db_credentials(self):
+        from agent_gateway.enterprise.capabilities.a2a_manager.outbound.db_credentials import (
+            db_credentials_enabled,
+            require_db_credentials,
+        )
+
+        if not self._credential_store_overridden and db_credentials_enabled():
+            return require_db_credentials()
+        return None
 
     def _restore_credential(
         self,
@@ -72,11 +83,6 @@ class A2AOutboundTemplateService:
                 {key: value for key, value in template.items() if key != "template_id"}
             )
         )
-        repo = require_enterprise_repository(_TABLE)
-        existing = await repo.get(template_id=template_id)
-        old_ref = str(existing.get("credential_ref") or "") if existing else ""
-        old_secret = self._credentials.get(old_ref) if old_ref else ""
-
         values = request.model_dump(
             exclude_unset=True,
             exclude={"credential", "template_id"},
@@ -85,6 +91,18 @@ class A2AOutboundTemplateService:
             if field in values:
                 values[field] = sanitize_persisted_value(values[field])
         operation = request.credential.operation if request.credential else "keep"
+        db = self._db_credentials()
+        if db is not None:
+            values["updated_at"] = parse_iso_datetime(values.get("updated_at")) or utc_now()
+            secret = request.credential.value if request.credential else None
+            await db.write_template(template_id, values, operation, secret, full=full)
+            return template_id
+
+        repo = require_enterprise_repository(_TABLE)
+        existing = await repo.get(template_id=template_id)
+        old_ref = str(existing.get("credential_ref") or "") if existing else ""
+        old_secret = self._credentials.get(old_ref) if old_ref else ""
+
         if operation == "replace":
             values["credential_ref"] = self._credentials.set_for_agent(
                 template_id, request.credential.value or ""
@@ -134,11 +152,14 @@ class A2AOutboundTemplateService:
         tid = _template_id(template_id)
         if not isinstance(updates, dict) or not updates:
             raise ValueError("a2a_outbound_templates.update requires non-empty updates")
+        if self._db_credentials() is not None:
+            await self._upsert({**updates, "template_id": tid}, full=False)
+            return
         repo = require_enterprise_repository(_TABLE)
         existing = await repo.get(template_id=tid)
         if existing is None:
             raise ValueError(f"a2a outbound template template_id={tid!r} not found")
-        await self._upsert({"template_id": tid, **updates}, full=False)
+        await self._upsert({**updates, "template_id": tid}, full=False)
         logger.info(
             "[ManagerConfigReceiver] a2a_outbound_templates update template_id=%s",
             tid,
@@ -146,6 +167,10 @@ class A2AOutboundTemplateService:
 
     async def delete(self, template_id: str) -> None:
         tid = _template_id(template_id)
+        db = self._db_credentials()
+        if db is not None:
+            await db.delete_template(tid)
+            return
         repo = require_enterprise_repository(_TABLE)
         user_states = require_enterprise_repository(_USER_STATE_TABLE)
         runtime_states = require_enterprise_repository(_RUNTIME_STATE_TABLE)
