@@ -88,15 +88,6 @@ async def file_request(control, environment: str, method: str, path: str, *,
     """Keep the native response open until the caller finishes or cancels."""
     endpoint = 'upload' if method == 'POST' else 'download'
     url = control.config.ingress_url.rstrip('/') + '/direct/' + quote(environment, safe='') + '/' + endpoint
-    headers = trace_headers({
-        'Authorization': 'Bearer ' + control.config.token,
-        'Accept-Encoding': 'identity',
-    }, None)
-    headers.setdefault('X-Trace-Id', str(uuid.uuid4()))
-    if method == 'POST':
-        headers['Content-Type'] = 'application/octet-stream'
-    if byte_range:
-        headers['Range'] = byte_range
     try:
         # The span covers connection setup only; the streaming transfer itself
         # is long-lived and is measured by other means.
@@ -104,6 +95,15 @@ async def file_request(control, environment: str, method: str, path: str, *,
             'adx.file.request',
             attributes={'http.request.method': method, 'adx.endpoint': endpoint, 'adx.environment': environment},
         ) as operation:
+            headers = trace_headers({
+                'Authorization': 'Bearer ' + control.config.token,
+                'Accept-Encoding': 'identity',
+            }, None)
+            headers.setdefault('X-Trace-Id', str(uuid.uuid4()))
+            if method == 'POST':
+                headers['Content-Type'] = 'application/octet-stream'
+            if byte_range:
+                headers['Range'] = byte_range
             async with control.http.stream(method, url, params={'path': path, 'type': 'file'},
                                            headers=headers, content=content) as response:
                 if operation is not None:
