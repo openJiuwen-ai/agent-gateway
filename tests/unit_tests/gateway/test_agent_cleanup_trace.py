@@ -23,37 +23,11 @@ from agent_gateway.extensions.agentos.agentos_router.registry_client import (
 from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
 from agent_gateway.extensions.agentos.agentos_router.stale_cleanup import cleanup_stale_sandboxes
 from agent_gateway.southbound.control.managed import ManagedSandboxControl
-
-
-def _setup_trace(monkeypatch, request_id="r", method="chat.send", connection_id="c"):
-    monkeypatch.setattr(telemetry, "_runtime", None)
-    monkeypatch.delenv("OTEL_ENABLED", raising=False)
-    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
-    runtime = telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
-    exporter = InMemorySpanExporter()
-    runtime.provider.add_span_processor(SimpleSpanProcessor(exporter))
-    parent = telemetry.start_request_trace(
-        request_id, method, channel="web", connection_id=connection_id,
-        trace_context={"traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
-                       "tracestate": "vendor=value"},
-    )
-    return runtime, exporter, parent
-
-
-def _check_trace_headers(headers, span):
-    headers = {key.lower(): value for key, value in headers.items()}
-    parts = headers["traceparent"].split("-")
-    assert int(parts[1], 16) == span.context.trace_id
-    assert int(parts[2], 16) == span.context.span_id
-    assert UUID(headers["x-trace-id"]).int == span.context.trace_id
-    assert headers.get("tracestate", "") == span.context.trace_state.to_header()
-
-
-async def _wait_for(predicate):
-    async def poll():
-        while not predicate():
-            await asyncio.sleep(0.001)
-    await asyncio.wait_for(poll(), 5)
+from tests.unit_tests.gateway._trace_stubs import (
+    check_trace_headers as _check_trace_headers,
+    setup_trace as _setup_trace,
+    wait_for as _wait_for,
+)
 
 
 async def test_delete_records_swallowed_failure_and_preserves_parent(monkeypatch):
