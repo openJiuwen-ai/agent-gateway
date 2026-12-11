@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 from agent_gateway.common.config import _parse_custom_headers
 
 if TYPE_CHECKING:
-    from agent_gateway.im_pipeline.im_inbound import IMPlatformAdapter
+    from agent_gateway.im_pipeline.inbound import IMPlatformAdapter
 
 
 @dataclass(frozen=True)

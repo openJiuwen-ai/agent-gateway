@@ -61,7 +61,7 @@ from agent_gateway.common.mode_matrix import (
 )
 from agent_gateway.common.cron_events import CRON_SESSION_STREAM_KEY
 from agent_gateway.hooks.handler import GatewayHookHandler
-from agent_gateway.im_pipeline.im_session_input import (
+from agent_gateway.im_pipeline.session_input import (
     prepare_im_session_input,
     steer_busy_im_chat,
 )
