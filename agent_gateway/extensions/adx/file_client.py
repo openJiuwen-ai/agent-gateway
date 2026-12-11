@@ -99,7 +99,7 @@ async def file_request(control, environment: str, method: str, path: str, *,
                 'Authorization': 'Bearer ' + control.config.token,
                 'Accept-Encoding': 'identity',
             }, None)
-            headers.setdefault('X-Trace-Id', str(uuid.uuid4()))
+
             if method == 'POST':
                 headers['Content-Type'] = 'application/octet-stream'
             if byte_range:
