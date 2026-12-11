@@ -10,7 +10,7 @@ from .factory import create_gateway_cron_store
 from .models import CronJob, CronTarget, CronTargetChannel
 from .scheduler import CronSchedulerService
 from .store import CronJobStore, FileCronJobStore
-from .store_base import CronJobStoreBackend
+from agent_gateway.runtime.cron.store_base import CronJobStoreBackend
 
 __all__ = [
     "CronJob",
