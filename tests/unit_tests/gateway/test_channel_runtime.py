@@ -16,11 +16,14 @@ from agent_gateway.application.channel_runtime import (
 )
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.routing.keys import ChannelKey
-from tests.unit_tests.gateway._channel_manager_stubs import _MessageHandler, _StubChannel
+from tests.unit_tests.gateway.channel_manager_stubs import (
+    MessageHandlerStub,
+    StubChannel,
+)
 
 
 def _manager() -> ChannelManager:
-    return ChannelManager(_MessageHandler())
+    return ChannelManager(MessageHandlerStub())
 
 
 def test_lifecycle_state_values():
@@ -50,7 +53,7 @@ def test_spec_holds_key_config_factory():
 
 def test_shared_inbound_adapter_wires_default_callback():
     manager = _manager()
-    channel = _StubChannel("telegram")
+    channel = StubChannel("telegram")
     SharedInboundAdapter().register(manager, ChannelKey("telegram", "default"), channel)
     assert manager.get_by_key(ChannelKey("telegram", "default")) is channel
     channel.on_message.assert_called_once_with(manager._on_channel_message)
@@ -58,7 +61,7 @@ def test_shared_inbound_adapter_wires_default_callback():
 
 def test_custom_inbound_adapter_wires_custom_callback():
     manager = _manager()
-    channel = _StubChannel("web")
+    channel = StubChannel("web")
     callback = Mock()
     CustomInboundAdapter(callback).register(manager, ChannelKey("web", "default"), channel)
     assert manager.get_by_key(ChannelKey("web", "default")) is channel
@@ -67,7 +70,7 @@ def test_custom_inbound_adapter_wires_custom_callback():
 
 def test_proxy_adapter_registers_without_inbound_wiring():
     manager = _manager()
-    channel = _StubChannel("acp")
+    channel = StubChannel("acp")
     ProxyAdapter().register(manager, ChannelKey("acp", "default"), channel)
     assert manager.get_by_key(ChannelKey("acp", "default")) is channel
     channel.on_message.assert_not_called()
@@ -76,7 +79,7 @@ def test_proxy_adapter_registers_without_inbound_wiring():
 def test_adapter_uses_explicit_key_not_app_id_guess():
     manager = _manager()
     # 通道自带 app_id 与期望键不同：注册必须落在显式键上，而非属性猜测。
-    channel = _StubChannel("dingtalk", "guess-me")
+    channel = StubChannel("dingtalk", "guess-me")
     SharedInboundAdapter().register(manager, ChannelKey("dingtalk", "default"), channel)
     assert manager.get_by_key(ChannelKey("dingtalk", "default")) is channel
     assert manager.get_by_key(ChannelKey("dingtalk", "guess-me")) is None
@@ -84,8 +87,8 @@ def test_adapter_uses_explicit_key_not_app_id_guess():
 
 def test_unregister_by_key_is_precise_for_multi_instance():
     manager = _manager()
-    first = _StubChannel("feishu", "app-1")
-    second = _StubChannel("feishu", "app-2")
+    first = StubChannel("feishu", "app-1")
+    second = StubChannel("feishu", "app-2")
     adapter = SharedInboundAdapter()
     adapter.register(manager, ChannelKey("feishu", "app-1"), first)
     adapter.register(manager, ChannelKey("feishu", "app-2"), second)
@@ -97,14 +100,14 @@ def test_unregister_by_key_is_precise_for_multi_instance():
 
 def test_first_registered_instance_is_stable_across_reregistration():
     manager = _manager()
-    first = _StubChannel("feishu", "A")
-    second = _StubChannel("feishu", "B")
+    first = StubChannel("feishu", "A")
+    second = StubChannel("feishu", "B")
     manager.register_channel_by_key(ChannelKey("feishu", "A"), first)
     manager.register_channel_by_key(ChannelKey("feishu", "B"), second)
     assert manager._get_channel_by_id("feishu") is first
     # 同键重启：注销后重新注册不得把 A 变成"最后注册"，兜底仍选 A 的新实例。
     manager.unregister_channel(ChannelKey("feishu", "A"))
-    replacement = _StubChannel("feishu", "A")
+    replacement = StubChannel("feishu", "A")
     manager.register_channel_by_key(ChannelKey("feishu", "A"), replacement)
     assert manager._get_channel_by_id("feishu") is replacement
     assert manager.get_channels_by_id("feishu") == [replacement, second]
@@ -115,21 +118,21 @@ def test_first_registered_instance_is_stable_across_reregistration():
 
 def test_enabled_channels_keeps_first_registration_order():
     manager = _manager()
-    manager.register_channel_by_key(ChannelKey("feishu", "A"), _StubChannel("feishu", "A"))
-    manager.register_channel_by_key(ChannelKey("xiaoyi", "X"), _StubChannel("xiaoyi", "X"))
+    manager.register_channel_by_key(ChannelKey("feishu", "A"), StubChannel("feishu", "A"))
+    manager.register_channel_by_key(ChannelKey("xiaoyi", "X"), StubChannel("xiaoyi", "X"))
     manager.unregister_channel(ChannelKey("feishu", "A"))
-    manager.register_channel_by_key(ChannelKey("feishu", "A"), _StubChannel("feishu", "A"))
+    manager.register_channel_by_key(ChannelKey("feishu", "A"), StubChannel("feishu", "A"))
     assert manager.enabled_channels == ["feishu", "xiaoyi"]
 
 
 def test_shared_inbound_adapter_refuses_to_overwrite_registered_instance():
     manager = _manager()
     key = ChannelKey("feishu", "app-1")
-    first = _StubChannel("feishu", "app-1")
+    first = StubChannel("feishu", "app-1")
     adapter = SharedInboundAdapter()
     adapter.register(manager, key, first)
     # 同一实例重复注册幂等。
     adapter.register(manager, key, first)
     with pytest.raises(ValueError, match="already registered"):
-        adapter.register(manager, key, _StubChannel("feishu", "app-1"))
+        adapter.register(manager, key, StubChannel("feishu", "app-1"))
     assert manager.get_by_key(key) is first
