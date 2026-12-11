@@ -21,6 +21,12 @@ from agent_gateway.telemetry import TraceOperation, current_request_trace, recor
 logger = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
 
 
+def _close_outcome(exc: BaseException) -> str:
+    if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+        return "timeout"
+    return "failed"
+
+
 class ManagedWebSocketPool:
     def __init__(self, factory: Callable[[], Any] = WebSocketConnection) -> None:
         self._factory = factory
@@ -176,7 +182,7 @@ class ManagedWebSocketPool:
                 await client.disconnect()
                 record_cleanup_result("ws.close", "success")
             except Exception as exc:
-                outcome = "timeout" if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower() else "failed"
+                outcome = _close_outcome(exc)
                 if operation is not None:
                     operation.record_outcome(outcome, reason=type(exc).__name__)
                 record_cleanup_result("ws.close", outcome, reason=type(exc).__name__)
@@ -200,6 +206,5 @@ class ManagedWebSocketPool:
                     await client.disconnect()
                 except Exception as exc:
                     if operation is not None:
-                        outcome = "timeout" if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower() else "failed"
-                        operation.record_outcome(outcome, reason=type(exc).__name__)
+                        operation.record_outcome(_close_outcome(exc), reason=type(exc).__name__)
                     logger.warning("[AgentOSRouter] close agent ws failed", exc_info=True)
