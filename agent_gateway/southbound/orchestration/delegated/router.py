@@ -812,15 +812,12 @@ class DelegatedRouter(SouthboundAgentClient):
         key = (session_id, group_id, bot_id, user_id)
         keepalive = None
         if self._touch_interval_seconds > 0:
-            keepalive = self._stream_keepalives.get(key)
-            if keepalive is None:
-                task = asyncio.create_task(
-                    self._keep_stream_affinity(key, route_id, base_url),
-                    name="runtime-stream-keepalive",
-                )
-                keepalive = self._stream_keepalives[key] = _StreamKeepalive(task)
-            else:
-                keepalive.users += 1
+            keepalive = self._acquire_stream_keepalive(
+                key,
+                route_id=route_id,
+                base_url=base_url,
+                task_name="runtime-stream-keepalive",
+            )
         try:
             async for chunk in self._http.send_request_stream(envelope, base_url=base_url):
                 payload = getattr(chunk, "payload", None)
@@ -844,11 +841,41 @@ class DelegatedRouter(SouthboundAgentClient):
             if not streams:
                 self._session_stream_bases.pop(session_id, None)
             if keepalive is not None:
-                keepalive.users -= 1
-                if keepalive.users == 0 and self._stream_keepalives.get(key) is keepalive:
-                    self._stream_keepalives.pop(key)
-                    keepalive.task.cancel()
-                    await asyncio.gather(keepalive.task, return_exceptions=True)
+                await self._release_stream_keepalive(key, keepalive)
+
+    def _acquire_stream_keepalive(
+        self,
+        key: tuple[str, str, str, str | None],
+        *,
+        route_id: str,
+        base_url: str,
+        task_name: str,
+    ) -> _StreamKeepalive:
+        keepalive = self._stream_keepalives.get(key)
+        if keepalive is None:
+            task = asyncio.create_task(self._keep_stream_affinity(key, route_id, base_url), name=task_name)
+            keepalive = self._stream_keepalives[key] = _StreamKeepalive(task)
+        else:
+            keepalive.users += 1
+        return keepalive
+
+    async def _release_stream_keepalive(
+        self,
+        key: tuple[str, str, str, str | None],
+        keepalive: _StreamKeepalive,
+    ) -> int:
+        keepalive.users -= 1
+        remaining = keepalive.users
+        if remaining > 0:
+            return remaining
+        if self._stream_keepalives.get(key) is keepalive:
+            self._stream_keepalives.pop(key, None)
+        # Timeout can call release from inside the keepalive task itself.
+        # Cancelling/awaiting the current task recurses on runner shutdown.
+        if asyncio.current_task() is not keepalive.task:
+            keepalive.task.cancel()
+            await asyncio.gather(keepalive.task, return_exceptions=True)
+        return remaining
 
     def hold_busy_session_affinity(
         self,
@@ -885,15 +912,12 @@ class DelegatedRouter(SouthboundAgentClient):
         # Same key shape as ``_stream_with_touch`` so we bump that keepalive
         # instead of starting a second touch loop for one session slot.
         key = (session_id, group_id, bot_id, user_id)
-        keepalive = self._stream_keepalives.get(key)
-        if keepalive is None:
-            task = asyncio.create_task(
-                self._keep_stream_affinity(key, route_id, base_url),
-                name="runtime-team-busy-keepalive",
-            )
-            keepalive = self._stream_keepalives[key] = _StreamKeepalive(task)
-        else:
-            keepalive.users += 1
+        keepalive = self._acquire_stream_keepalive(
+            key,
+            route_id=route_id,
+            base_url=base_url,
+            task_name="runtime-team-busy-keepalive",
+        )
         self._busy_holds[sid] = _BusyHoldState(key=key, expires_at=expires_at)
         logger.info(
             "[RuntimeRouted] team busy affinity hold: session=%s users=%s ttl=%.0fs",
@@ -918,22 +942,12 @@ class DelegatedRouter(SouthboundAgentClient):
                 sid,
             )
             return
-        keepalive.users -= 1
+        remaining = await self._release_stream_keepalive(key, keepalive)
         logger.info(
             "[RuntimeRouted] team busy affinity release: session=%s users=%s",
             sid,
-            keepalive.users,
+            remaining,
         )
-        if keepalive.users > 0:
-            return
-        if self._stream_keepalives.get(key) is keepalive:
-            self._stream_keepalives.pop(key, None)
-        # Timeout can call release from inside the keepalive task itself.
-        # Cancelling/awaiting the current task recurses on runner shutdown.
-        if asyncio.current_task() is keepalive.task:
-            return
-        keepalive.task.cancel()
-        await asyncio.gather(keepalive.task, return_exceptions=True)
 
     async def _keep_stream_affinity(
         self, key: tuple[str, str, str, str | None], route_id: str, base_url: str,
