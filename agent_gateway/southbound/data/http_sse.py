@@ -87,6 +87,34 @@ def _http_method_not_handled_chunk(
     )
 
 
+def _parse_sse_frame_to_chunk(frame: dict[str, Any], *, rid: str, channel_id: str) -> AgentResponseChunk | None:
+    if "ok" in frame and "is_complete" not in frame:
+        # AgentResponse 形状帧（unary 错误/收尾帧，如服务端流式处理异常回包）。
+        # 转成终态 chunk 继续外发，避免整帧丢弃导致错误静默丢失。
+        ok = bool(frame.get("ok"))
+        raw_payload = frame.get("payload")
+        payload = dict(raw_payload) if isinstance(raw_payload, dict) else {}
+        if not ok:
+            payload.setdefault("event_type", "chat.error")
+            payload.setdefault("error", str(payload.get("error") or "Runtime execution failed"))
+        chunk = AgentResponseChunk(
+            request_id=str(frame.get("request_id") or rid),
+            channel_id=str(frame.get("channel_id") or channel_id),
+            payload=payload,
+            is_complete=True,
+            metadata=frame.get("metadata") or {},
+        )
+    else:
+        try:
+            chunk = parse_agent_server_wire_chunk(frame)
+        except Exception:
+            logger.exception("[HttpSseAgentServerClient] SSE 帧无法按 E2A chunk 解析 request_id=%s", rid)
+            return None
+    if not chunk.channel_id:
+        chunk.channel_id = channel_id
+    return chunk
+
+
 def http_unary_to_agent_response(
     payload: dict[str, Any],
     *,
@@ -540,41 +568,9 @@ class HttpSseConnection:
                     )
                     return
                 async for frame in iter_sse_data_frames(response):
-                    if (
-                        isinstance(frame, dict)
-                        and "ok" in frame
-                        and "is_complete" not in frame
-                    ):
-                        # AgentResponse 形状帧（unary 错误/收尾帧，如服务端
-                        # 流式处理异常回包）。转成终态 chunk 继续外发，不允许
-                        # 整帧丢弃——丢帧会让错误静默丢失（前端只看到
-                        # total_chunks=0 的"正常完成"，什么也不显示）。
-                        ok = bool(frame.get("ok"))
-                        raw_payload = frame.get("payload")
-                        payload = dict(raw_payload) if isinstance(raw_payload, dict) else {}
-                        if not ok:
-                            payload.setdefault("event_type", "chat.error")
-                            payload.setdefault(
-                                "error", str(payload.get("error") or "Runtime execution failed")
-                            )
-                        chunk = AgentResponseChunk(
-                            request_id=str(frame.get("request_id") or rid),
-                            channel_id=str(frame.get("channel_id") or channel_id),
-                            payload=payload,
-                            is_complete=True,
-                            metadata=frame.get("metadata") or {},
-                        )
-                    else:
-                        try:
-                            chunk = parse_agent_server_wire_chunk(frame)
-                        except Exception:
-                            logger.exception(
-                                "[HttpSseAgentServerClient] SSE 帧无法按 E2A chunk 解析 request_id=%s",
-                                rid,
-                            )
-                            continue
-                    if not chunk.channel_id:
-                        chunk.channel_id = channel_id
+                    chunk = _parse_sse_frame_to_chunk(frame, rid=rid, channel_id=channel_id)
+                    if chunk is None:
+                        continue
                     chunk_rid = str(chunk.request_id or rid)
                     if self._should_drop_stream_chunk(
                         envelope_rid=rid, chunk_rid=chunk_rid
