@@ -12,6 +12,7 @@ from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpChannel, AcpChannelConfig
 from tests._support.contract_snapshot import assert_contract_baseline
+from tests.unit_tests.channel._acp_stdio import FakeStdoutBuffer, FakeStdout
 
 
 class DummyBus:
@@ -33,27 +34,6 @@ class FakeStdinBuffer:
 class FakeStdin:
     def __init__(self, lines):
         self.buffer = FakeStdinBuffer(lines)
-
-
-class FakeStdoutBuffer:
-    def __init__(self):
-        self.parts = []
-
-    def write(self, data):
-        self.parts.append(data)
-
-    @staticmethod
-    def flush():
-        return None
-
-    def json_lines(self):
-        raw = b"".join(self.parts).decode("utf-8")
-        return [json.loads(line) for line in raw.splitlines() if line.strip()]
-
-
-class FakeStdout:
-    def __init__(self):
-        self.buffer = FakeStdoutBuffer()
 
 
 class AcpChannelHarness(AcpChannel):
