@@ -11,7 +11,6 @@ from e2a.acp.acp_tool_updates import is_reasoning_event
 from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.base import BaseChannel
-from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
 logger = logging.getLogger(__name__)
@@ -449,6 +448,31 @@ class A2AChannel(BaseChannel):
         self._pending.pop(str(request_id), None)
 
     @staticmethod
+    def _file_item_to_a2a_parts(file_item: dict[str, Any], idx: int) -> list[Any]:
+        from a2a.types import Part
+
+        file_name = str(file_item.get("filename") or file_item.get("name") or f"file_{idx}").strip()
+        media_type = str(file_item.get("media_type") or file_item.get("type") or "").strip()
+        url = str(file_item.get("url") or file_item.get("uri") or "").strip()
+        data = str(file_item.get("data") or "").strip()
+        raw = str(file_item.get("raw") or "").strip()
+
+        common_fields: dict[str, str] = {}
+        if file_name:
+            common_fields["filename"] = file_name
+        if media_type:
+            common_fields["media_type"] = media_type
+
+        file_parts: list[Any] = []
+        if url:
+            file_parts.append(Part(url=url, **common_fields))
+        if data:
+            file_parts.append(Part(data=data, **common_fields))
+        if raw:
+            file_parts.append(Part(raw=raw, **common_fields))
+        return file_parts
+
+    @staticmethod
     def message_to_text(msg: Message) -> str:
         payload = msg.payload if isinstance(msg.payload, dict) else {}
         if msg.type == "event" and msg.event_type == EventType.CHAT_ERROR:
@@ -511,23 +535,7 @@ class A2AChannel(BaseChannel):
         for idx, file_item in enumerate(files):
             if not isinstance(file_item, dict):
                 continue
-            file_name = str(file_item.get("filename") or file_item.get("name") or f"file_{idx}").strip()
-            media_type = str(file_item.get("media_type") or file_item.get("type") or "").strip()
-            url = str(file_item.get("url") or file_item.get("uri") or "").strip()
-            data = str(file_item.get("data") or "").strip()
-            raw = str(file_item.get("raw") or "").strip()
-
-            common_fields: dict[str, str] = {}
-            if file_name:
-                common_fields["filename"] = file_name
-            if media_type:
-                common_fields["media_type"] = media_type
-            if url:
-                parts.append(Part(url=url, **common_fields))
-            if data:
-                parts.append(Part(data=data, **common_fields))
-            if raw:
-                parts.append(Part(raw=raw, **common_fields))
+            parts.extend(A2AChannel._file_item_to_a2a_parts(file_item, idx))
 
         if parts:
             return parts
