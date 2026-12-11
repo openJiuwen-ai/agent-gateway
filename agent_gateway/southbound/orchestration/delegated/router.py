@@ -813,10 +813,7 @@ class DelegatedRouter(SouthboundAgentClient):
         keepalive = None
         if self._touch_interval_seconds > 0:
             keepalive = self._acquire_stream_keepalive(
-                key,
-                route_id=route_id,
-                base_url=base_url,
-                task_name="runtime-stream-keepalive",
+                key, route_id=route_id, base_url=base_url, task_name="runtime-stream-keepalive",
             )
         try:
             async for chunk in self._http.send_request_stream(envelope, base_url=base_url):
@@ -844,12 +841,7 @@ class DelegatedRouter(SouthboundAgentClient):
                 await self._release_stream_keepalive(key, keepalive)
 
     def _acquire_stream_keepalive(
-        self,
-        key: tuple[str, str, str, str | None],
-        *,
-        route_id: str,
-        base_url: str,
-        task_name: str,
+        self, key: tuple[str, str, str, str | None], route_id: str, base_url: str, task_name: str,
     ) -> _StreamKeepalive:
         keepalive = self._stream_keepalives.get(key)
         if keepalive is None:
@@ -860,9 +852,7 @@ class DelegatedRouter(SouthboundAgentClient):
         return keepalive
 
     async def _release_stream_keepalive(
-        self,
-        key: tuple[str, str, str, str | None],
-        keepalive: _StreamKeepalive,
+        self, key: tuple[str, str, str, str | None], keepalive: _StreamKeepalive,
     ) -> int:
         keepalive.users -= 1
         remaining = keepalive.users
@@ -913,10 +903,7 @@ class DelegatedRouter(SouthboundAgentClient):
         # instead of starting a second touch loop for one session slot.
         key = (session_id, group_id, bot_id, user_id)
         keepalive = self._acquire_stream_keepalive(
-            key,
-            route_id=route_id,
-            base_url=base_url,
-            task_name="runtime-team-busy-keepalive",
+            key, route_id=route_id, base_url=base_url, task_name="runtime-team-busy-keepalive",
         )
         self._busy_holds[sid] = _BusyHoldState(key=key, expires_at=expires_at)
         logger.info(
@@ -943,11 +930,7 @@ class DelegatedRouter(SouthboundAgentClient):
             )
             return
         remaining = await self._release_stream_keepalive(key, keepalive)
-        logger.info(
-            "[RuntimeRouted] team busy affinity release: session=%s users=%s",
-            sid,
-            remaining,
-        )
+        logger.info("[RuntimeRouted] team busy affinity release: session=%s users=%s", sid, remaining)
 
     async def _keep_stream_affinity(
         self, key: tuple[str, str, str, str | None], route_id: str, base_url: str,
