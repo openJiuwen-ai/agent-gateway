@@ -6921,3 +6921,106 @@ async def test_steady_orphan_is_reported_periodically(caplog) -> None:
     # 首次出现用 WARNING 告警，后续周期重报降为 INFO。
     assert lines[0].levelno == logging.WARNING, lines[0].getMessage()
     assert lines[1].levelno == logging.INFO, lines[1].getMessage()
+
+
+def _install_runtime(manager: AgentManager, info: AgentInfo) -> None:
+    """让代次校验能通过：runtime 存在且 agent_id 与待补登记录一致。"""
+    key = AgentRuntime.build_key(manager.key_fields, user_id=info.user_id, agent_type=info.agent_type)
+    manager._runtimes[key] = AgentRuntime(info=info, key=key)
+
+
+@pytest.mark.asyncio
+async def test_pending_register_is_retried_and_cleared() -> None:
+    """登记失败后巡检必须补登，成功后清除待补登标记。
+
+    登记是沙箱就绪后的后台任务，注册中心不可用时放弃本轮。若不补登，
+    Gateway 重启后启动清扫只认登记表，该沙箱会成为平台孤儿。
+    """
+    registry = FakeRegistryClient()
+    client = _router_client(FakeAdxControlClient(), registry, AgentManager())
+    info = AgentInfo(user_id="u1", agent_type="jiuwenswarm", sandbox_id="sbx-1")
+    _install_runtime(client._agent_manager, info)
+    client._pending_registers[sandbox_name("u1", "jiuwenswarm")] = info
+    try:
+        succeeded = await client._retry_pending_registers_once()
+        registered = [a.sandbox_id for a in registry.registered]
+        remaining = dict(client._pending_registers)
+    finally:
+        await client.shutdown()
+
+    assert succeeded == 1, succeeded
+    assert registered == ["sbx-1"], registered
+    assert remaining == {}, remaining
+
+
+@pytest.mark.asyncio
+async def test_pending_register_survives_registry_outage() -> None:
+    """注册中心持续不可用时保留标记，恢复后补登成功。
+
+    不能因一次重试失败就放弃：补登的代价是一次 HTTP 请求，而放弃意味着
+    该沙箱在 Gateway 重启后永久无人清理。
+    """
+    registry = FakeRegistryClient()
+    client = _router_client(FakeAdxControlClient(), registry, AgentManager())
+    info = AgentInfo(user_id="u1", agent_type="jiuwenswarm", sandbox_id="sbx-1")
+    key = sandbox_name("u1", "jiuwenswarm")
+    _install_runtime(client._agent_manager, info)
+    client._pending_registers[key] = info
+    try:
+        with patch.object(registry, "register_agent", AsyncMock(side_effect=RegistryConnectionError("down"))):
+            first = await client._retry_pending_registers_once()
+        kept = key in client._pending_registers
+        # 恢复后补登成功
+        second = await client._retry_pending_registers_once()
+        cleared = key not in client._pending_registers
+    finally:
+        await client.shutdown()
+
+    assert first == 0 and kept, (first, kept)
+    assert second == 1 and cleared, (second, cleared)
+
+
+@pytest.mark.asyncio
+async def test_pending_register_is_dropped_when_runtime_is_gone() -> None:
+    """runtime 已删或已换代时清除标记，不得把已退役的实例写回注册中心。
+
+    复用 _call_registry_with_backoff 的代次校验（agent_id 比对）：
+    沙箱已换代时补登旧记录会让注册中心指向一个已被替换的实例。
+    """
+    registry = FakeRegistryClient()
+    client = _router_client(FakeAdxControlClient(), registry, AgentManager())
+    info = AgentInfo(user_id="u1", agent_type="jiuwenswarm", sandbox_id="sbx-old")
+    key = sandbox_name("u1", "jiuwenswarm")
+    client._pending_registers[key] = info
+    # runtime 不存在 → _call_registry_with_backoff 判为 skipped_deleted
+    try:
+        succeeded = await client._retry_pending_registers_once()
+        cleared = key not in client._pending_registers
+    finally:
+        await client.shutdown()
+
+    assert succeeded == 0, succeeded
+    assert cleared, "runtime 已删，标记应被清除"
+    assert registry.registered == [], registry.registered
+
+
+@pytest.mark.asyncio
+async def test_pending_register_runs_even_when_idle_reaper_disabled() -> None:
+    """补登必须在空闲回收关闭时也执行。
+
+    登记缺口与空闲回收是否启用无关：未登记的沙箱在 Gateway 重启后同样
+    会成为平台孤儿，因此补登放在 idle 开关判断之前。
+    """
+    registry = FakeRegistryClient()
+    client = _router_client(FakeAdxControlClient(), registry, AgentManager())
+    info = AgentInfo(user_id="u1", agent_type="jiuwenswarm", sandbox_id="sbx-1")
+    _install_runtime(client._agent_manager, info)
+    client._pending_registers[sandbox_name("u1", "jiuwenswarm")] = info
+    try:
+        with patch.object(client, "_idle_reaper_enabled", return_value=False):
+            await client._reap_idle_once()
+        registered = [a.sandbox_id for a in registry.registered]
+    finally:
+        await client.shutdown()
+
+    assert registered == ["sbx-1"], registered

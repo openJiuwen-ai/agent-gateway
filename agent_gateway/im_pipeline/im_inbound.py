@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -14,11 +13,18 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from e2a.message import Message, ReqMethod
 
-from agent_gateway.common.config import _parse_custom_headers
 from agent_gateway.common.paths import get_deepagent_user_md_path, logger
 from agent_gateway.common.reasoning_injector import build_reasoning_model_request_kwargs
+from agent_gateway.im_pipeline import (
+    IMAdapterRegistry,
+    build_im_llm_model,
+    load_react_model_raw_config,
+    resolve_im_model_settings,
+)
 from agent_gateway.im_pipeline.im_session_input import prepare_im_session_input
-from agent_gateway.message_handler.command_parser.slash_command import CONTROL_MESSAGE_TEXTS
+from agent_gateway.message_handler.command_parser.slash_command import (
+    CONTROL_MESSAGE_TEXTS,
+)
 from agent_gateway.routing.interaction_context import PendingInteraction
 
 if TYPE_CHECKING:
@@ -165,29 +171,13 @@ class IMConversationProcessor:
             if user_profile_path is not None
             else get_deepagent_user_md_path()
         )
-        self._model_name, self._model_client_raw, self._model_config_raw = self._load_model_config(model_name)
+        (
+            self._model_name,
+            self._model_client_raw,
+            self._model_config_raw,
+        ) = load_react_model_raw_config(model_name)
         self._llm: Model | None = None
         self._llm_types: tuple[type, type, type] | None = None
-
-    @staticmethod
-    def _load_model_config(model_name_override: str | None = None) -> tuple[str, dict, dict]:
-        """与 react agent 一致的模型配置读取：config.yaml → 环境变量 → 默认值。"""
-        try:
-            from agent_gateway.common.config import get_config
-            cfg = get_config() or {}
-        except Exception:
-            cfg = {}
-        react = cfg.get("react") or {}
-        mcc = react.get("model_client_config") or {}
-        mco = react.get("model_config_obj") or {}
-        name = (
-            (model_name_override or "").strip()
-            or react.get("model_name", "")
-            or mcc.get("model_name", "")
-            or os.getenv("MODEL_NAME", "").strip()
-            or "gpt-4o"
-        )
-        return name, mcc, mco
 
     async def process(
         self,
@@ -406,44 +396,20 @@ class IMConversationProcessor:
         try:
             if self._llm_types is None:
                 self._llm_types = _load_llm_types()
-            Model, ModelClientConfig, ModelRequestConfig = self._llm_types
-            mcc = self._model_client_raw
-            model_config_obj = {
-                **(self._model_config_raw or {}),
-                "temperature": 0.2,
-                "top_p": 0.7,
-            }
-            api_key = (mcc.get("api_key") or os.getenv("API_KEY") or "").strip()
-            api_base = (mcc.get("api_base") or os.getenv("API_BASE") or "").strip()
-            if api_base.endswith("/chat/completions"):
-                api_base = api_base.rsplit("/chat/completions", 1)[0]
-            client_provider = mcc.get("client_provider") or os.getenv("MODEL_PROVIDER", "OpenAI")
-            custom_headers = _parse_custom_headers(mcc.get("custom_headers") or os.getenv("CUSTOM_HEADERS"))
-            reasoning_mcc = {
-                **dict(mcc or {}),
-                "client_provider": client_provider,
-                "api_base": api_base,
-            }
-            model_cfg = ModelRequestConfig(
-                **build_reasoning_model_request_kwargs(
-                    model_client_config=reasoning_mcc,
-                    model_config_obj=model_config_obj,
-                    model_name=self._model_name,
-                )
+            settings = resolve_im_model_settings(
+                model_name=self._model_name,
+                model_client_raw=self._model_client_raw,
+                model_config_raw=self._model_config_raw,
+                provider_env_fallback=True,
             )
-            model_client_cfg = ModelClientConfig(
+            self._llm = build_im_llm_model(
+                self._llm_types,
+                settings,
+                temperature=0.2,
+                top_p=0.7,
+                build_request_kwargs=build_reasoning_model_request_kwargs,
                 client_id="im_conversation_processor_client",
-                client_provider=client_provider,
-                api_key=api_key,
-                api_base=api_base,
-                verify_ssl=mcc.get("verify_ssl", True),
-                ssl_cert=mcc.get("ssl_cert", None),
                 timeout=180.0,
-                custom_headers=custom_headers,
-            )
-            self._llm = Model(
-                model_config=model_cfg,
-                model_client_config=model_client_cfg,
             )
         except Exception as exc:
             logger.warning(
@@ -495,21 +461,15 @@ class IMConversationProcessor:
         return None
 
 
-class IMInboundPipeline:
+class IMInboundPipeline(IMAdapterRegistry):
     def __init__(
         self,
         *,
         processor: IMConversationProcessor | None = None,
         adapters: dict[str, IMPlatformAdapter] | None = None,
     ) -> None:
+        super().__init__(adapters)
         self._processor = processor or IMConversationProcessor()
-        self._adapters: dict[str, IMPlatformAdapter] = dict(adapters or {})
-
-    def register_adapter(self, channel_id: str, adapter: IMPlatformAdapter) -> None:
-        self._adapters[channel_id] = adapter
-
-    def unregister_adapter(self, channel_id: str) -> None:
-        self._adapters.pop(channel_id, None)
 
     @staticmethod
     def _inject_agent_visible_sender_identity(

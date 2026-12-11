@@ -17,7 +17,10 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-from agent_gateway.extensions_v2.webui.constants import MAX_INSTANCES_PER_SESSION, SlotScope
+from agent_gateway.extensions_v2.webui.constants import (
+    MAX_INSTANCES_PER_SESSION,
+    SlotScope,
+)
 from agent_gateway.extensions_v2.webui.models import (
     ClearFrame,
     RenderFrame,
@@ -78,8 +81,7 @@ class ActiveRenderRegistry:
         self._revisions.clear()
         self._reserved_evictions.clear()
         for key in list(self._locks):
-            if self._lock_users.get(key, 0) == 0:
-                self._locks.pop(key, None)
+            self._release_unused_lock(key)
 
     @asynccontextmanager
     async def claim(self, target: RenderTarget) -> AsyncIterator[RenderClaim]:
@@ -154,8 +156,8 @@ class ActiveRenderRegistry:
 
         removed = self._instances.pop(target.key, None) is not None
         self._reserved_evictions.discard(target.key)
-        if removed and self._lock_users.get(target.key, 0) == 0:
-            self._locks.pop(target.key, None)
+        if removed:
+            self._release_unused_lock(target.key)
         return removed
 
     def drop_session(self, session_id: str) -> tuple[RenderInstance, ...]:
@@ -180,12 +182,10 @@ class ActiveRenderRegistry:
         above the clear frame the browser has already accepted.
         """
 
-        frames: list[ClearFrame] = []
-        for instance in self.drop_package(package_id):
-            revision = instance.revision + 1
-            self._revisions[instance.target.key] = (instance.target, revision)
-            frames.append(ClearFrame(target=instance.target, revision=revision, reason="released"))
-        return tuple(frames)
+        return tuple(
+            self._reserve_clear_frame(instance, "released")
+            for instance in self.drop_package(package_id)
+        )
 
     def retire_instance(self, target: RenderTarget, reason: str) -> ClearFrame | None:
         """Drop one instance and reserve the revision of its clear frame, like ``retire_package``."""
@@ -194,9 +194,18 @@ class ActiveRenderRegistry:
         if instance is None:
             return None
         self.drop_instance(target)
+        return self._reserve_clear_frame(instance, reason)
+
+    def _reserve_clear_frame(
+        self, instance: RenderInstance, reason: str
+    ) -> ClearFrame:
         revision = instance.revision + 1
-        self._revisions[target.key] = (instance.target, revision)
+        self._revisions[instance.target.key] = (instance.target, revision)
         return ClearFrame(target=instance.target, revision=revision, reason=reason)
+
+    def _release_unused_lock(self, key: str) -> None:
+        if self._lock_users.get(key, 0) == 0:
+            self._locks.pop(key, None)
 
     def drop_connection(self, connection_id: str) -> tuple[RenderInstance, ...]:
         """Release application instances without touching any chat session."""
@@ -242,8 +251,7 @@ class ActiveRenderRegistry:
             dropped.append(instance)
             self._instances.pop(key, None)
             self._reserved_evictions.discard(key)
-            if self._lock_users.get(key, 0) == 0:
-                self._locks.pop(key, None)
+            self._release_unused_lock(key)
         return tuple(dropped)
 
     def _evict_candidates(self, target: RenderTarget) -> tuple[RenderInstance, ...]:

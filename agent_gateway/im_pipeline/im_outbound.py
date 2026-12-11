@@ -13,13 +13,17 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import secrets
 from typing import TYPE_CHECKING, Any
 
-from agent_gateway.common.config import _parse_custom_headers
 from agent_gateway.common.reasoning_injector import build_reasoning_model_request_kwargs
+from agent_gateway.im_pipeline import (
+    IMAdapterRegistry,
+    build_im_llm_model,
+    load_react_model_raw_config,
+    resolve_im_model_settings,
+)
 from agent_gateway.routing.interaction_context import PendingInteraction
 
 if TYPE_CHECKING:
@@ -47,19 +51,13 @@ _RE_GROUP_FOLLOWUP = re.compile(r"^\[群聊追问(?:@(.+?))?\]\s*")
 _RE_DM_FOLLOWUP = re.compile(r"^\[私聊追问\]\s*")
 
 
-class IMOutboundPipeline:
+class IMOutboundPipeline(IMAdapterRegistry):
     """出站预处理管线：根据回复内容决定是否私发给目标用户。"""
 
     def __init__(self) -> None:
-        self._adapters: dict[str, "IMPlatformAdapter"] = {}
+        super().__init__()
         self._llm = None          # openjiuwen Model instance (lazy)
         self._llm_model_name: str = ""
-
-    def register_adapter(self, channel_id: str, adapter: "IMPlatformAdapter") -> None:
-        self._adapters[channel_id] = adapter
-
-    def unregister_adapter(self, channel_id: str) -> None:
-        self._adapters.pop(channel_id, None)
 
     # ---- LLM 初始化（与 react agent 一致） ----
 
@@ -68,33 +66,19 @@ class IMOutboundPipeline:
         if self._llm is not None:
             return True
 
-        try:
-            from agent_gateway.common.config import get_config
-            cfg = get_config() or {}
-        except Exception:
-            cfg = {}
+        model_name, mcc_raw, model_config_obj = load_react_model_raw_config()
+        settings = resolve_im_model_settings(
+            model_name=model_name,
+            model_client_raw=mcc_raw,
+            model_config_raw=model_config_obj,
+            provider_env_fallback=False,
+        )
 
-        react = cfg.get("react") or {}
-        mcc_raw = react.get("model_client_config") or {}
-        model_config_obj = react.get("model_config_obj") or {}
-        api_key = (mcc_raw.get("api_key") or os.getenv("API_KEY") or "").strip()
-        api_base = (mcc_raw.get("api_base") or os.getenv("API_BASE") or "").strip()
-        if api_base.endswith("/chat/completions"):
-            api_base = api_base.rsplit("/chat/completions", 1)[0]
-        model_name = (
-            react.get("model_name")
-            or mcc_raw.get("model_name")
-            or os.getenv("MODEL_NAME")
-            or "gpt-4o"
-        ).strip()
-        client_provider = mcc_raw.get("client_provider", "OpenAI")
-        custom_headers = _parse_custom_headers(mcc_raw.get("custom_headers") or os.getenv("CUSTOM_HEADERS"))
-
-        if not api_key or not api_base:
+        if not settings.api_key or not settings.api_base:
             logger.warning(
                 "[IMOutboundPipeline] LLM 跳过：API_KEY=%s API_BASE=%s",
-                "set" if api_key else "empty",
-                "set" if api_base else "empty",
+                "set" if settings.api_key else "empty",
+                "set" if settings.api_base else "empty",
             )
             return False
 
@@ -105,37 +89,23 @@ class IMOutboundPipeline:
                 ModelRequestConfig,
             )
 
-            client_config = ModelClientConfig(
-                client_provider=client_provider,
-                api_key=api_key,
-                api_base=api_base,
-                verify_ssl=mcc_raw.get("verify_ssl", True),
-                ssl_cert=mcc_raw.get("ssl_cert", None),
-                custom_headers=custom_headers,
+            self._llm = build_im_llm_model(
+                (Model, ModelClientConfig, ModelRequestConfig),
+                settings,
+                temperature=0.1,
+                top_p=0.1,
+                build_request_kwargs=build_reasoning_model_request_kwargs,
             )
-            reasoning_mcc = {
-                **dict(mcc_raw or {}),
-                "client_provider": client_provider,
-                "api_base": api_base,
-            }
-            runtime_model_config_obj = {
-                **dict(model_config_obj or {}),
-                "temperature": 0.1,
-                "top_p": 0.1,
-            }
-            model_config = ModelRequestConfig(
-                **build_reasoning_model_request_kwargs(
-                    model_client_config=reasoning_mcc,
-                    model_config_obj=runtime_model_config_obj,
-                    model_name=model_name,
-                )
-            )
-            self._llm = Model(model_client_config=client_config, model_config=model_config)
-            self._llm_model_name = model_name
+            self._llm_model_name = settings.model_name
             logger.info(
                 "[IMOutboundPipeline] LLM 初始化完成: model=%s provider=%s api_base=%s",
-                model_name, client_provider,
-                api_base[:30] + "..." if len(api_base) > 30 else api_base,
+                settings.model_name,
+                settings.client_provider,
+                (
+                    settings.api_base[:30] + "..."
+                    if len(settings.api_base) > 30
+                    else settings.api_base
+                ),
             )
             return True
         except Exception as exc:

@@ -7,16 +7,15 @@ from typing import Any
 import pytest
 from e2a.message import EventType, Message
 
-from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.app_web_handlers import (
     WebHandlersBindParams,
     _register_web_handlers,
 )
 from agent_gateway.channel_manager.web.web_connect import (
     WebChannel,
-    WebChannelConfig,
     _MethodHandlerInvocation,
 )
+from tests.unit_tests.channel._web_channel_factory import make_web_channel
 
 
 class _FakeRequestHeaders:
@@ -185,7 +184,7 @@ def test_routing_key_user_id_fallback():
 
 @pytest.mark.asyncio
 async def test_web_channel_handle_raw_message_uses_connection_user_id():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     ws = FakeWebSocket(query_user_id="alice")
     seen = []
 
@@ -218,7 +217,7 @@ async def test_web_channel_handle_raw_message_uses_connection_user_id():
 
 @pytest.mark.asyncio
 async def test_web_channel_handle_raw_message_ignores_params_user_id():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     ws = FakeWebSocket(query_user_id="alice")
     seen = []
 
@@ -248,7 +247,7 @@ async def test_web_channel_handle_raw_message_ignores_params_user_id():
 
 @pytest.mark.asyncio
 async def test_web_channel_handle_raw_message_without_user_id():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     ws = FakeWebSocket()
     seen = []
 
@@ -278,7 +277,7 @@ async def test_web_channel_handle_raw_message_without_user_id():
 
 @pytest.mark.asyncio
 async def test_web_channel_invoke_method_handler_injects_user_id():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     captured: list[str | None] = []
 
     async def handler(ws, req_id, params, session_id, user_id=None):
@@ -294,7 +293,7 @@ async def test_web_channel_invoke_method_handler_injects_user_id():
 
 @pytest.mark.asyncio
 async def test_web_channel_cron_push_targets_only_its_agentos_user(monkeypatch):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     alice = FakeWebSocket(query_user_id="alice")
     bob = FakeWebSocket(query_user_id="bob")
     # ``clients`` is the established connection collection used by the cron
@@ -322,7 +321,7 @@ async def test_web_channel_cron_push_targets_only_its_agentos_user(monkeypatch):
 @pytest.mark.asyncio
 async def test_web_channel_cron_push_default_user_reaches_personal_client(monkeypatch):
     """个人版历史误写的 default 用户仍当无主，结果要送到当前网页。"""
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     personal = FakeWebSocket(query_user_id="zhangsan")
     monkeypatch.setattr(WebChannel, "clients", property(lambda _: {personal}))
     sent: list[object] = []
@@ -347,7 +346,7 @@ async def test_web_channel_cron_push_default_user_reaches_personal_client(monkey
 @pytest.mark.asyncio
 async def test_web_channel_cron_push_empty_user_reaches_personal_client(monkeypatch):
     """个人版任务没填用户（空串）时，结果要送到当前网页。"""
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     personal = FakeWebSocket(query_user_id="zhangsan")
     monkeypatch.setattr(WebChannel, "clients", property(lambda _: {personal}))
     sent: list[object] = []
@@ -371,7 +370,7 @@ async def test_web_channel_cron_push_empty_user_reaches_personal_client(monkeypa
 
 @pytest.mark.asyncio
 async def test_openai_account_unexpected_error_uses_method_dispatcher(monkeypatch):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     _register_web_handlers(WebHandlersBindParams(channel=channel))
     responses: list[dict[str, Any]] = []
 
@@ -472,7 +471,7 @@ async def test_session_create_ignores_params_user_id(tmp_path, monkeypatch):
 @pytest.mark.parametrize("owner", ["", "default"])
 async def test_enterprise_cron_missing_or_default_owner_never_broadcasts(monkeypatch, owner):
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     alice = FakeWebSocket(query_user_id="alice")
     bob = FakeWebSocket(query_user_id="bob")
     monkeypatch.setattr(WebChannel, "clients", property(lambda _: {alice, bob}))

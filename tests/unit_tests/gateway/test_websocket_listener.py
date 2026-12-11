@@ -334,6 +334,17 @@ async def test_stop_returns_when_cancelled_task_does_not_exit(
     await asyncio.wait_for(listener.stop(), timeout=0.5)
 
     assert not run_task.done()
+    run_task.cancel()
+
+
+def test_collect_bound_addresses_normalizes_socket_names() -> None:
+    from agent_gateway.transport import collect_bound_addresses
+
+    sockets = [
+        SimpleNamespace(getsockname=lambda: ("127.0.0.1", 19001)),
+        SimpleNamespace(getsockname=lambda: ("::1", 19002, 0, 0)),
+    ]
+    assert collect_bound_addresses(sockets) == (("127.0.0.1", 19001), ("::1", 19002))
 
 
 @pytest.mark.asyncio

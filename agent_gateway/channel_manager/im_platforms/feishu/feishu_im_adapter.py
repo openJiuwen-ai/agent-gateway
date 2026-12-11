@@ -4,11 +4,11 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
-from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
-from agent_gateway.im_pipeline.im_inbound import IMHistoryMessage
+from agent_gateway.channel_manager.im_platforms.platform_adapter.base import (
+    IMPlatformAdapterBase,
+)
 
 try:
     import lark_oapi as lark
@@ -24,19 +24,15 @@ except ImportError:
 from agent_gateway.common.paths import logger
 
 
-class FeishuIMPlatformAdapter:
+class FeishuIMPlatformAdapter(IMPlatformAdapterBase):
     channel_id = "feishu"
+    _history_user_id_field = "open_id"
+    _reply_candidate_key = "reply_candidate_feishu_open_id"
 
     def __init__(self, *, api_client: Any = None, my_open_id: str = "", bot_name: str = "") -> None:
+        super().__init__(api_client=api_client)
         self._my_open_id = my_open_id
         self._bot_name = bot_name
-        self._api_client = api_client
-        self._message_store = MessageStore()
-        self._target_user_name_cache: str | None = None
-
-    def set_api_client(self, api_client: Any) -> None:
-        self._api_client = api_client
-        self._target_user_name_cache = None
 
     def get_principal_user_id(self) -> str:
         return (self._my_open_id or "").strip()
@@ -91,17 +87,6 @@ class FeishuIMPlatformAdapter:
             return ""
         return f"Open ID 尾号是 {open_id[-4:]} 的用户"
 
-    def get_principal_display_name(self) -> str:
-        if self._target_user_name_cache is not None:
-            return self._target_user_name_cache
-        principal_user_id = self.get_principal_user_id()
-        self._target_user_name_cache = (
-            self.resolve_user_display_name(principal_user_id)
-            if principal_user_id
-            else ""
-        )
-        return self._target_user_name_cache
-
     def get_bot_name(self) -> str:
         """获取机器人名称。优先使用飞书 API 动态获取，配置的 bot_name 作为兜底。"""
         if (self._bot_name or "").strip():
@@ -132,64 +117,6 @@ class FeishuIMPlatformAdapter:
         bot_name = self.get_bot_name()
         return [f"@{bot_name}"] if bot_name else []
 
-    def load_recent_messages(
-        self,
-        thread_id: str,
-        limit: int = 500,
-    ) -> list[IMHistoryMessage]:
-        history = self._message_store.load_memory(thread_id)
-        if not isinstance(history, list):
-            return []
-
-        recent_history = history[-limit:] if len(history) > limit else history
-        normalized_history: list[IMHistoryMessage] = []
-        for item in recent_history:
-            if not isinstance(item, dict):
-                continue
-            normalized_history.append(
-                IMHistoryMessage(
-                    user_id=str(item.get("open_id") or "").strip(),
-                    user_name=str(
-                        item.get("user_name")
-                        or self.resolve_user_display_name(
-                            str(item.get("open_id") or "").strip()
-                        )
-                    ).strip(),
-                    content=str(item.get("content") or "").strip(),
-                    timestamp_ms=int(item.get("timestamp") or 0),
-                )
-            )
-        return normalized_history
-
-    def build_relevance_metadata(
-        self,
-        metadata: dict[str, Any],
-        *,
-        sender_user_id: str,
-        relevant: bool,
-    ) -> dict[str, Any]:
-        if not relevant:
-            return {}
-
-        if str(metadata.get("reply_scope") or "").strip():
-            return {}
-        if str(metadata.get("chat_type") or "").strip() != "group":
-            return {}
-
-        principal_user_id = self.get_principal_user_id()
-        if not principal_user_id or sender_user_id == principal_user_id:
-            return {}
-
-        patch: dict[str, Any] = {
-            "reply_candidate_feishu_open_id": principal_user_id,
-            "reply_candidate_reason": "processor_target_user",
-            "reply_candidate_user_id": principal_user_id,
-        }
-        principal_name = self.get_principal_display_name()
-        if principal_name:
-            patch["reply_target_name"] = principal_name
-        return patch
-
     # --- 出站能力 ---
 
     @property
@@ -212,20 +139,4 @@ class FeishuIMPlatformAdapter:
         """根据用户名在群聊历史中查找对应的 open_id。"""
         if not name or not self._api_client:
             return ""
-        try:
-            from agent_gateway.common.paths import get_interactions_dir
-
-            interactions_dir = get_interactions_dir()
-            for fp in interactions_dir.glob("*.json"):
-                try:
-                    data = json.loads(fp.read_text(encoding="utf-8"))
-                    if data.get("target_user_name") == name:
-                        uid = str(data.get("target_user_id") or "").strip()
-                        if uid:
-                            return uid
-                except Exception as e:
-                    logger.debug("[FeishuIMAdapter] 解析交互文件 %s 失败: %s", fp, e)
-                    continue
-        except Exception as e:
-            logger.warning("[FeishuIMAdapter] resolve_user_id_by_name 失败: %s", e)
-        return ""
+        return self._lookup_interaction_user_id(name, log_tag="FeishuIMAdapter")

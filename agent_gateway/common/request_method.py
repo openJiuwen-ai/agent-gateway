@@ -9,6 +9,14 @@ from typing import Any
 from agent_gateway.common.protocol_methods import ReqMethod
 
 
+ASSET_PUBLISH_PATHS = {
+    f"assets.publish.{operation}": f"/marketplace/asset-publish/{operation.replace('_', '-')}"
+    for operation in ("describe", "prepare", "commit", "status", "records", "local_status")
+}
+ASSET_PUBLISH_CONTEXT_FIELDS = frozenset({"_publish_owner", "_auth_mode"})
+SKILL_HUB_PUBLISH_METHODS = frozenset(ASSET_PUBLISH_PATHS) | {"skills.teamskillshub.publish"}
+
+
 def parse_request_method(method: str) -> ReqMethod | None:
     """Parse a request method string into its protocol enum member."""
     if not method:

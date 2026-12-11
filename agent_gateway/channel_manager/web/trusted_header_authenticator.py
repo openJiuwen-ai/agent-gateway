@@ -22,11 +22,7 @@ from agent_gateway.channel_manager.web.client_trust import trust_client_identity
 from agent_gateway.common.request_identity import read_header_value
 from agent_gateway.common.security.ws_origin import get_header_value
 from agent_gateway.extensions.auth.gate import GateDecision, GateRequest
-from agent_gateway.extensions.auth.identity import (
-    AuthMethod,
-    IdentityContract,
-    IdentitySource,
-)
+from agent_gateway.extensions.auth.identity import (AuthMethod, IdentityContract, IdentitySource)
 
 _TENANT_HEADERS = (
     ("user_id", "X-User-Id"),

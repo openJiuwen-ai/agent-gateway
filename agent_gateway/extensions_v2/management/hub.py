@@ -36,6 +36,7 @@ _DEFAULT_ALLOWED_HOSTS = (
     "localhost",
 )
 _TRUE_VALUES = {"1", "true", "yes", "on", "enabled"}
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class HubUnavailable(RuntimeError):
@@ -61,6 +62,30 @@ def _allow_insecure_http() -> bool:
     return os.getenv("TEAM_SKILLS_HUB_ALLOW_INSECURE_HTTP", "").strip().lower() in _TRUE_VALUES
 
 
+def _validate_hub_http_url(
+    raw_url: str,
+    *,
+    subject: str,
+    https_subject: str,
+    error_cls: type[RuntimeError],
+) -> str:
+    """Validate scheme, host presence and non-loopback HTTPS requirement."""
+
+    parsed = urlparse(raw_url)
+    if parsed.scheme not in {"http", "https"}:
+        raise error_cls(f"{subject} must use HTTP or HTTPS")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise error_cls(f"{subject} has no host")
+    if (
+        parsed.scheme == "http"
+        and host not in _LOOPBACK_HOSTS
+        and not _allow_insecure_http()
+    ):
+        raise error_cls(f"{https_subject} must use HTTPS outside loopback")
+    return host
+
+
 def hub_base_url() -> str:
     """Return the configured Hub endpoint (SkillHub compatible API).
 
@@ -69,18 +94,12 @@ def hub_base_url() -> str:
     """
 
     configured = os.getenv("TEAM_SKILLS_HUB_BASE_URL", "").strip() or DEFAULT_HUB_BASE_URL
-    parsed = urlparse(configured)
-    if parsed.scheme not in {"http", "https"}:
-        raise HubUnavailable("Hub base URL must use HTTP or HTTPS")
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise HubUnavailable("Hub base URL has no host")
-    if (
-        parsed.scheme == "http"
-        and host not in {"localhost", "127.0.0.1", "::1"}
-        and not _allow_insecure_http()
-    ):
-        raise HubUnavailable("Hub base URL must use HTTPS outside loopback")
+    _validate_hub_http_url(
+        configured,
+        subject="Hub base URL",
+        https_subject="Hub base URL",
+        error_cls=HubUnavailable,
+    )
     return configured.rstrip("/")
 
 
@@ -109,7 +128,7 @@ async def _get_data(path: str, params: dict[str, str] | None = None) -> dict:
     try:
         async with httpx.AsyncClient(timeout=_timeout(), follow_redirects=False) as client:
             response = await client.get(url, params=params, headers=_headers())
-    except Exception as exc:  # noqa: BLE001 - transport failures all degrade the same way
+    except Exception as exc:  # transport failures all degrade the same way
         raise HubUnavailable(f"Hub is unreachable: {type(exc).__name__}") from exc
     if response.status_code == 404:
         raise HubUnavailable("Hub asset not found")
@@ -203,20 +222,25 @@ async def download_package(package: HubPackage, destination: Path) -> Path:
 
     _assert_download_url_allowed(package.download_url)
     try:
-        async with httpx.AsyncClient(timeout=max(60.0, _timeout()), follow_redirects=False) as client:
-            async with client.stream("GET", package.download_url) as response:
-                response.raise_for_status()
-                declared = response.headers.get("content-length")
-                if declared and declared.isdigit() and int(declared) > _MAX_DOWNLOAD_BYTES:
+        async with (
+            httpx.AsyncClient(
+                timeout=max(60.0, _timeout()),
+                follow_redirects=False,
+            ) as client,
+            client.stream("GET", package.download_url) as response,
+        ):
+            response.raise_for_status()
+            declared = response.headers.get("content-length")
+            if declared and declared.isdigit() and int(declared) > _MAX_DOWNLOAD_BYTES:
+                raise HubDownloadError("Hub ZIP exceeds the download limit")
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > _MAX_DOWNLOAD_BYTES:
                     raise HubDownloadError("Hub ZIP exceeds the download limit")
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > _MAX_DOWNLOAD_BYTES:
-                        raise HubDownloadError("Hub ZIP exceeds the download limit")
     except HubDownloadError:
         raise
-    except Exception as exc:  # noqa: BLE001 - surface every transport failure the same way
+    except Exception as exc:  # surface every transport failure the same way
         raise HubDownloadError(f"Hub download failed: {type(exc).__name__}") from exc
     if not body:
         raise HubDownloadError("Hub download is empty")
@@ -249,17 +273,11 @@ def _host_matches(host: str, rule: str) -> bool:
 
 
 def _assert_download_url_allowed(url: str) -> None:
-    parsed = urlparse(str(url or "").strip())
-    if parsed.scheme not in {"http", "https"}:
-        raise HubDownloadError("Hub download_url must use HTTP or HTTPS")
-    host = (parsed.hostname or "").strip().lower()
-    if not host:
-        raise HubDownloadError("Hub download_url has no host")
-    if (
-        parsed.scheme == "http"
-        and host not in {"localhost", "127.0.0.1", "::1"}
-        and not _allow_insecure_http()
-    ):
-        raise HubDownloadError("Hub downloads must use HTTPS outside loopback")
+    host = _validate_hub_http_url(
+        str(url or "").strip(),
+        subject="Hub download_url",
+        https_subject="Hub downloads",
+        error_cls=HubDownloadError,
+    )
     if not any(_host_matches(host, rule) for rule in _allowed_hosts()):
         raise HubDownloadError(f"Hub download host is not allowlisted: {host}")

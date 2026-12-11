@@ -7,6 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from agent_gateway.transport import collect_bound_addresses, stop_listener_task
 
 _STOP_TIMEOUT_SECONDS = 5.0
 _CANCEL_TIMEOUT_SECONDS = 1.0
@@ -89,28 +90,14 @@ class WebSocketListener:
             return
         if self._server is not None:
             self._server.close()
-        try:
-            await asyncio.wait_for(asyncio.shield(run_task), _STOP_TIMEOUT_SECONDS)
-        except asyncio.CancelledError:
-            if not run_task.cancelled():
-                raise
-        except TimeoutError:
-            self._log_stop_timeout(run_task)
-            run_task.cancel()
-            try:
-                await asyncio.wait_for(asyncio.shield(run_task), _CANCEL_TIMEOUT_SECONDS)
-            except asyncio.CancelledError:
-                if not run_task.cancelled():
-                    raise
-            except TimeoutError:
-                _logger.warning(
-                    "[App] WebSocket listener did not finish after cancellation; "
-                    "abandoning listener task"
-                )
-            except BaseException:
-                pass
-        except BaseException:
-            pass
+        await stop_listener_task(
+            run_task,
+            listener_name="WebSocket listener",
+            stop_timeout=_STOP_TIMEOUT_SECONDS,
+            cancel_timeout=_CANCEL_TIMEOUT_SECONDS,
+            bound_addresses=self._bound_addresses,
+            logger=_logger,
+        )
 
     async def _run(self) -> None:
         try:
@@ -140,13 +127,7 @@ class WebSocketListener:
                 **serve_options,
             )
             self._server = server
-            self._bound_addresses = tuple(
-                (
-                    str(sock.getsockname()[0]),
-                    int(sock.getsockname()[1]),
-                )
-                for sock in server.sockets or ()
-            )
+            self._bound_addresses = collect_bound_addresses(server.sockets or ())
             if self._stop_requested:
                 server.close()
                 await server.wait_closed()
@@ -174,19 +155,6 @@ class WebSocketListener:
                 await asyncio.wait_for(server.wait_closed(), _STOP_TIMEOUT_SECONDS)
             except Exception:
                 pass
-
-    def _log_stop_timeout(self, run_task: asyncio.Task[None]) -> None:
-        stack = "".join(
-            f"  {frame.f_code.co_filename}:{frame.f_lineno} in {frame.f_code.co_name}\n"
-            for frame in run_task.get_stack(limit=20)
-        )
-        _logger.warning(
-            "[App] WebSocket listener stop timed out after %.2fs; "
-            "cancelling listener task (bound_addresses=%s)\n%s",
-            _STOP_TIMEOUT_SECONDS,
-            self._bound_addresses,
-            stack.rstrip(),
-        )
 
     def _finish(self, run_task: asyncio.Task[None]) -> None:
         try:

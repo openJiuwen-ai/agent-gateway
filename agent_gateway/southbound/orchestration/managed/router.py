@@ -738,6 +738,10 @@ class ManagedRouter(SouthboundAgentClient):
         self._registry = registry
         self._agent_manager = agent_manager
         self._sandbox_lifecycles: dict[str, _SandboxLifecycle] = {}
+        # 登记失败后留下的待补登标记：注册中心不可用时登记是后台任务，退避封顶
+        # 后放弃本轮。沙箱照常服务，但注册中心没有它 —— Gateway 重启后启动清扫
+        # 只认登记表，这样的沙箱会成为平台上的孤儿。由空闲回收巡检顺带补登。
+        self._pending_registers: dict[str, AgentInfo] = {}
         self._ssh_relay = ssh_relay
         self._ssh_channel_endpoint = ssh_channel_endpoint
         self._key_issuer = key_issuer
@@ -3609,6 +3613,10 @@ class ManagedRouter(SouthboundAgentClient):
         """
         reaped_failed = await self._reap_stale_failed_once()
         reaped = reaped_failed
+        # 补登与空闲回收共用一次巡检：两者都是「之前没做成的清理动作」，
+        # 都不需要单独的定时器。放在 idle 开关之前，因为登记缺口与空闲回收
+        # 是否启用无关 —— 未登记的沙箱重启后同样会成为平台孤儿。
+        await self._retry_pending_registers_once()
         if not self._idle_reaper_enabled():
             self._report_idle_reaper(reaped_failed, 0)
             return reaped
@@ -3643,6 +3651,47 @@ class ManagedRouter(SouthboundAgentClient):
                 reaped_idle += 1
         self._report_idle_reaper(reaped_failed, reaped_idle)
         return reaped
+
+    async def _retry_pending_registers_once(self) -> int:
+        """Retry registry registration for sandboxes whose first attempt gave up.
+
+        Registration runs in the background after the sandbox is ready, so a
+        registry outage only costs bookkeeping -- but an unregistered sandbox
+        becomes a platform orphan after a Gateway restart, because startup
+        cleanup trusts the registry alone.
+
+        No cap on retries: one registry write is far cheaper than a leaked
+        sandbox, and ``_call_registry_with_backoff`` already skips entries whose
+        runtime was deleted or superseded (``skipped_deleted``).
+        """
+        # getattr 兜底：部分测试用 object.__new__ 绕过构造函数，没有该字段。
+        pending = getattr(self, "_pending_registers", None)
+        if not pending:
+            return 0
+        succeeded = 0
+        for name, agent_info in list(pending.items()):
+            observation: dict[str, bool] = {}
+            try:
+                ok = await self._call_registry_with_backoff(
+                    "registry.register",
+                    lambda info=agent_info: self._registry.register_agent(info),
+                    agent_info=agent_info,
+                    observation=observation,
+                )
+            except Exception:  # noqa: BLE001 - one bad entry must not stop the pass
+                logger.exception("[AgentOS] pending register retry failed: name=%s", name)
+                continue
+            if ok:
+                succeeded += 1
+            if ok or observation.get("skipped_deleted"):
+                # 成功补登，或 runtime 已删/已换代（旧沙箱不该再写回注册中心）
+                pending.pop(name, None)
+        if succeeded or pending:
+            log_agentos(
+                logger, logging.INFO, "sandbox.register.retry",
+                succeeded=succeeded, remaining=len(pending),
+            )
+        return succeeded
 
     def _report_idle_reaper(self, reaped_failed: int, reaped_idle: int) -> None:
         """Emit the cleanup trigger event once, after both reclaim passes ran.
@@ -5268,6 +5317,16 @@ class ManagedRouter(SouthboundAgentClient):
                         operation.record_outcome("incomplete", reason="registry_skipped_deleted")
                     else:
                         operation.record_outcome("failed", reason="registry_post_failed")
+                # 只在「注册中心写不进去」时补登：skipped_deleted 说明 runtime
+                # 已删或已换代，补登会把已退役的实例写回注册中心。
+                if not observation.get("skipped_deleted"):
+                    name = sandbox_name(agent_info.user_id, agent_info.agent_type)
+                    self._pending_registers[name] = agent_info
+                    log_agentos(
+                        logger, logging.WARNING, "sandbox.register.pending",
+                        user_id=agent_info.user_id, agent_type=agent_info.agent_type,
+                        instance=str(agent_info.sandbox_id or ""),
+                    )
                 return
 
             # create 返回时沙箱通常还在探针中：address 与 node 都留空。

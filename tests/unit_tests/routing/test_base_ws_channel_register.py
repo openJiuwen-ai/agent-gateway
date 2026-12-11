@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import importlib
 import logging
 
 import pytest
@@ -13,29 +12,8 @@ pytest.importorskip("e2a")
 
 from e2a.agent_models import AgentRef
 
-# Load the package first so web_connect -> base_ws_channel resolve in the same
-# order the runtime uses; importing base_ws_channel directly hits a pre-existing
-# circular import through channel_manager/__init__.
-importlib.import_module("agent_gateway.channel_manager")
-from agent_gateway.routing.base_ws_channel import BaseWsChannel
 from agent_gateway.routing.keys import RoutingKey
-
-
-class _FakeWs:
-    closed = False
-
-
-class _Channel(BaseWsChannel):
-    channel_id = "test"
-
-    async def start(self) -> None:
-        pass
-
-    async def stop(self) -> None:
-        pass
-
-    def _serialize_frame(self, msg, routing_target, *, member_names=None):
-        return {}
+from tests.unit_tests.routing._base_ws_channel_stub import Channel, FakeWs
 
 
 def _key(session_id: str) -> RoutingKey:
@@ -49,8 +27,8 @@ def _key(session_id: str) -> RoutingKey:
 
 
 async def test_register_ws_is_idempotent(caplog) -> None:
-    channel = _Channel(None, None)
-    ws = _FakeWs()
+    channel = Channel(None, None)
+    ws = FakeWs()
     key = _key("s1")
     await channel.register_ws(ws, key)
     ws_id = channel._id_by_ws[id(ws)]
@@ -67,8 +45,8 @@ async def test_register_ws_is_idempotent(caplog) -> None:
 
 
 async def test_evict_previous_still_unlinks_old_keys() -> None:
-    channel = _Channel(None, None)
-    ws = _FakeWs()
+    channel = Channel(None, None)
+    ws = FakeWs()
     first, second = _key("s1"), _key("s2")
     await channel.register_ws(ws, first)
     await channel.register_ws(ws, second, evict_previous=True)
@@ -80,7 +58,7 @@ async def test_evict_previous_still_unlinks_old_keys() -> None:
     await channel.unregister_ws(ws)
 
 
-class _RecordingWs(_FakeWs):
+class _RecordingWs(FakeWs):
     def __init__(self) -> None:
         self.sent: list[str] = []
 
@@ -91,7 +69,7 @@ class _RecordingWs(_FakeWs):
 @pytest.mark.parametrize("routing_key", [_key("s1"), None])
 async def test_register_after_ensure_ws_id_still_delivers_frames(routing_key: RoutingKey | None) -> None:
     """Extensions may assign the ws_id first; registration must still build the writer."""
-    channel = _Channel(None, None)
+    channel = Channel(None, None)
     ws = _RecordingWs()
     ws_id = await channel.ensure_ws_id(ws)
     await channel.register_ws(ws, routing_key)

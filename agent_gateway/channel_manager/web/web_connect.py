@@ -37,9 +37,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
 )
 from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
 from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
-from agent_gateway.channel_manager.web.trusted_header_authenticator import (
-    TrustedHeaderAuthenticator,
-)
+from agent_gateway.channel_manager.web.trusted_header_authenticator import (TrustedHeaderAuthenticator)
 from agent_gateway.common.paths import get_logs_dir
 from agent_gateway.common.protocol_compat import ensure_req_method
 from agent_gateway.common.protocol_ids import (
@@ -51,11 +49,7 @@ from agent_gateway.common.protocol_methods import (
     SWARMFLOW_CONTROL_METHODS,
     is_dynamic_req_method_denied,
 )
-from agent_gateway.common.request_identity import (
-    read_cookie_value,
-    read_header_value,
-    resolve_auth_session,
-)
+from agent_gateway.common.request_identity import (read_cookie_value, read_header_value, resolve_auth_session)
 from agent_gateway.common.session_ids import make_session_id
 from agent_gateway.common.session_message import (
     SESSION_MESSAGE_ANONYMOUS_OWNER_METADATA_KEY,
@@ -66,9 +60,7 @@ from agent_gateway.common.ws_diagnostics import (
     describe_ws_peer,
     format_ws_diagnostics,
 )
-from agent_gateway.enterprise.capabilities.skill_upload.guard import (
-    schedule_pending_install_result,
-)
+from agent_gateway.enterprise.capabilities.skill_upload.guard import (schedule_pending_install_result)
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing import outbound_policy
 from agent_gateway.routing.base_ws_channel import BaseWsChannel

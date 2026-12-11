@@ -10,7 +10,7 @@ import re
 import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 
@@ -198,15 +198,18 @@ class SshRelay:
                 # 北向 waiter 已在 finally 中释放。
                 raise
         finally:
-            session.exit_code = exit_code
-            session.done.set()
+            self._finish_session(session, exit_code)
         return exit_code
+
+    @staticmethod
+    def _finish_session(session: Any, exit_code: int) -> None:
+        session.exit_code = exit_code
+        session.done.set()
 
     def fail_session(self, session: Any, reason: str) -> None:
         """Mark *session* failed and release the northbound waiter."""
         self._write_client_error(session, reason)
-        session.exit_code = 1
-        session.done.set()
+        self._finish_session(session, 1)
 
     @staticmethod
     def _write_client_error(session: Any, reason: str) -> None:
@@ -239,11 +242,7 @@ class SshRelay:
         before the ADX instance is reachable.
         """
         conn = await self._connect_until_ready(instance_id, user_id=user_id)
-        conn.close()
-        try:
-            await conn.wait_closed()
-        except Exception:  # noqa: BLE001
-            logger.debug("[SshRelay] probe close failed", exc_info=True)
+        await self._close_backend(conn, label="probe")
 
     async def _connect_until_ready(
         self, instance_id: str, *, user_id: str = "", session_id: str = "",
@@ -270,51 +269,55 @@ class SshRelay:
         try:
             return await self._relay_over_connection(session, conn)
         finally:
-            conn.close()
-            try:
-                await conn.wait_closed()
-            except Exception:  # noqa: BLE001
-                logger.debug("[SshRelay] close failed", exc_info=True)
+            await self._close_backend(conn, label="connection")
 
-    async def _relay_over_connection(self, session: Any, conn: Any) -> int:
-        process = session.process
-
-        # Interactive shell, or forward northbound exec command into the sandbox.
+    @staticmethod
+    def _build_backend_process_kwargs(session: Any, process: Any) -> dict[str, Any]:
+        """Build ``create_process`` kwargs for shell or exec command forwarding."""
         kwargs: dict[str, Any] = {"encoding": None}
         command = str(getattr(session, "command", None) or "").strip() or None
         if command:
             kwargs["command"] = command
-        term_type = process.get_terminal_type() or "xterm"
-        kwargs["term_type"] = term_type
+        kwargs["term_type"] = process.get_terminal_type() or "xterm"
         term_size = process.get_terminal_size()
         if term_size and term_size[0]:
             kwargs["term_size"] = term_size
-        backend = await conn.create_process(**kwargs)
+        return kwargs
+
+    @staticmethod
+    async def _cancel_and_wait_tasks(tasks: Iterable[asyncio.Task[Any]]) -> None:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _relay_over_connection(self, session: Any, conn: Any) -> int:
+        process = session.process
+        backend = await conn.create_process(
+            **self._build_backend_process_kwargs(session, process)
+        )
 
         # Either side dying must tear down the other: wait FIRST_COMPLETED,
         # then cancel remaining pumps and close both ends.
+        session_prefix = session.session_id[:16]
         pumps = [
             asyncio.create_task(
                 self._pump_client_to_backend(session, backend),
-                name=f"ssh-pump-n2s-{session.session_id[:16]}",
+                name=f"ssh-pump-n2s-{session_prefix}",
             ),
             asyncio.create_task(
                 self._pump_backend_to_client(backend.stdout, process.stdout),
-                name=f"ssh-pump-s2n-out-{session.session_id[:16]}",
+                name=f"ssh-pump-s2n-out-{session_prefix}",
             ),
             asyncio.create_task(
                 self._pump_backend_to_client(backend.stderr, process.stderr),
-                name=f"ssh-pump-s2n-err-{session.session_id[:16]}",
+                name=f"ssh-pump-s2n-err-{session_prefix}",
             ),
         ]
         try:
             done, pending = await asyncio.wait(
                 pumps, return_when=asyncio.FIRST_COMPLETED
             )
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            await self._cancel_and_wait_tasks(pending)
             for task in done:
                 exc = task.exception() if not task.cancelled() else None
                 if exc is not None:
@@ -324,28 +327,26 @@ class SshRelay:
                         exc_info=exc,
                     )
         except asyncio.CancelledError:
-            for task in pumps:
-                task.cancel()
-            await asyncio.gather(*pumps, return_exceptions=True)
+            await self._cancel_and_wait_tasks(pumps)
             raise
         finally:
-            await self._close_backend(backend)
+            await self._close_backend(backend, label="backend")
             self._exit_northbound(process, backend.exit_status)
 
         exit_status = backend.exit_status
         return int(exit_status) if exit_status is not None else 0
 
     @staticmethod
-    async def _close_backend(backend: Any) -> None:
+    async def _close_backend(resource: Any, *, label: str) -> None:
         try:
-            backend.close()
+            resource.close()
         except Exception:  # noqa: BLE001
-            logger.debug("[SshRelay] backend.close failed", exc_info=True)
+            logger.debug("[SshRelay] %s.close failed", label, exc_info=True)
         try:
-            await backend.wait_closed()
+            await resource.wait_closed()
         except Exception:  # noqa: BLE001
             logger.debug(
-                "[SshRelay] backend.wait_closed failed", exc_info=True
+                "[SshRelay] %s.wait_closed failed", label, exc_info=True
             )
 
     @staticmethod

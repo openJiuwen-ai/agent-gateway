@@ -74,6 +74,7 @@ from agent_gateway.common.paths import (
 )
 from agent_gateway.common.security.ws_origin import get_header_value
 from agent_gateway.common.session_ids import make_session_id
+from agent_gateway.common.request_method import SKILL_HUB_PUBLISH_METHODS
 from agent_gateway.common.protocol_methods import (
     SKILL_UPLOAD_FINALIZE,
     SKILL_UPLOAD_STAGE,
@@ -601,16 +602,10 @@ _FORWARD_REQ_METHODS = frozenset({
     "skills.teamskillshub.init",
     "skills.teamskillshub.validate",
     "skills.teamskillshub.pack",
-    "assets.publish.describe",
-    "assets.publish.prepare",
-    "assets.publish.commit",
-    "assets.publish.status",
-    "assets.publish.records",
-    "assets.publish.local_status",
+    *SKILL_HUB_PUBLISH_METHODS,
     "skills.teamskillshub.search",
     "skills.swarmskillshub.recommend",
     "skills.teamskillshub.install",
-    "skills.teamskillshub.publish",
     "skills.teamskillshub.delete",
     "skills.swarmskillshub.detail",
     "skills.retrieval.status",
@@ -856,16 +851,10 @@ _FORWARD_NO_LOCAL_HANDLER_METHODS = frozenset({
     "skills.teamskillshub.init",
     "skills.teamskillshub.validate",
     "skills.teamskillshub.pack",
-    "assets.publish.describe",
-    "assets.publish.prepare",
-    "assets.publish.commit",
-    "assets.publish.status",
-    "assets.publish.records",
-    "assets.publish.local_status",
+    *SKILL_HUB_PUBLISH_METHODS,
     "skills.teamskillshub.search",
     "skills.swarmskillshub.recommend",
     "skills.teamskillshub.install",
-    "skills.teamskillshub.publish",
     "skills.teamskillshub.delete",
     "skills.swarmskillshub.detail",
     "skills.retrieval.status",

@@ -178,11 +178,7 @@ async def test_web_ws_and_http_use_explicit_credentials_over_real_as_network(
             auth_service_provider=auth_service_provider,
             credential_update_sink=sink,
         )
-        preprocessor = MessagePreprocessor(
-            lambda msg: None,
-            lambda msg: msg,
-            lambda msg: None,
-        ).with_credential_access(credential_access)
+        preprocessor = MessagePreprocessor().with_credential_access(credential_access)
         manager.register_channel_with_inbound(
             web_channel,
             preprocessor.for_channel(manager, {"chat.send"}, {"chat.send"}, "Web"),

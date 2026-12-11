@@ -8,8 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from e2a.message import EventType, Message
-from agent_gateway.channel_manager.base import RobotMessageRouter
-from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+from tests.unit_tests.channel._web_channel_factory import make_web_channel
 
 
 def status(request_id, processing, team_id=""):
@@ -26,7 +25,7 @@ def status(request_id, processing, team_id=""):
 
 @pytest.mark.parametrize("owner_running", [False, True])
 def test_busy_aggregates_owner_and_all_expert_requests(owner_running):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel._track_session_busy(status("owner", owner_running))
     channel._track_session_busy(status("a", True, "expert"))
     channel._track_session_busy(status("b", True, "expert"))
@@ -44,7 +43,7 @@ def test_busy_aggregates_owner_and_all_expert_requests(owner_running):
 
 
 def test_missing_request_id_never_uses_message_frame_id():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     message = status("frame-1", True, "expert")
     message.payload.pop("request_id")
     channel._track_session_busy(message)
@@ -62,7 +61,7 @@ def test_missing_request_id_never_uses_message_frame_id():
 @pytest.mark.parametrize("live", [[], [{"team_id": "expert", "request_id": "request"}]])
 @pytest.mark.parametrize("snapshot_key", ["expert_requests", "organization_requests"])
 async def test_disconnect_reconciles_live_requests_instead_of_clearing_work(monkeypatch, live, snapshot_key):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter(), agent_client=object())
+    channel = make_web_channel(agent_client=object())
     channel._track_session_busy(status("request", True, "expert"))
     payload = {snapshot_key: live}
     if snapshot_key == "organization_requests":
@@ -82,7 +81,7 @@ async def test_disconnect_reconciles_live_requests_instead_of_clearing_work(monk
 async def test_session_close_cleans_records_only_after_completion(monkeypatch, ok, payload, busy):
     from agent_gateway.channel_manager.web.lifecycle_handlers import register_lifecycle_handlers
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel._track_session_busy(status("request", True, "expert"))
     monkeypatch.setattr(channel, "send_response", AsyncMock())
     monkeypatch.setattr(channel, "send_event", AsyncMock())
@@ -100,7 +99,7 @@ async def test_session_close_cleans_records_only_after_completion(monkeypatch, o
 
 @pytest.mark.parametrize("source", ["org_expert_background", "org_summary_background", "org_root_background", "org_root_delivery"])
 def test_background_round_cannot_clear_another_round_or_owner(source):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel._track_session_busy(status("foreground", True))
     for round_id in ("a", "b"):
         event = status(round_id, True, "expert")
@@ -117,7 +116,7 @@ def test_background_round_cannot_clear_another_round_or_owner(source):
 
 
 def test_missing_round_identity_does_not_create_an_unmatched_busy_entry():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     event = status("frame-id", True, "expert")
     event.payload.pop("request_id")
     channel._track_session_busy(event)
@@ -126,7 +125,7 @@ def test_missing_round_identity_does_not_create_an_unmatched_busy_entry():
 
 @pytest.mark.asyncio
 async def test_expert_cancel_result_never_synthesizes_owner_status(monkeypatch):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     broadcast = AsyncMock()
     monkeypatch.setattr(channel, "_broadcast_to", broadcast)
     message = status("cancel", False, "expert")
@@ -150,7 +149,7 @@ async def test_expert_cancel_result_never_synthesizes_owner_status(monkeypatch):
 ])
 @pytest.mark.parametrize("source", ["org_expert_direct", "org_expert_background", "org_summary_background"])
 def test_organization_terminal_fallback_preserves_other_rounds(event, role, terminal, source):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel._track_session_busy(status("first", True, "expert"))
     channel._track_session_busy(status("second", True, "expert"))
     ended = status("first", False, "expert")
@@ -173,7 +172,7 @@ def test_organization_terminal_fallback_preserves_other_rounds(event, role, term
 
 @pytest.mark.parametrize("success", [False, True])
 def test_owner_stop_only_releases_git_busy_guard_after_success(success):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel._track_session_busy(status("owner", True))
     response = status("stop", False)
     response.event_type = EventType.CHAT_INTERRUPT_RESULT
@@ -185,7 +184,7 @@ def test_owner_stop_only_releases_git_busy_guard_after_success(success):
 @pytest.mark.parametrize("envelope_session", [None, "", "other"])
 @pytest.mark.parametrize("success", [False, True])
 def test_organization_stop_uses_payload_session_and_preserves_uncancelled_requests(envelope_session, success):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel._track_session_busy(status("owner", True))
     channel._track_session_busy(status("first", True, "expert"))
     channel._track_session_busy(status("second", True, "expert"))
@@ -211,7 +210,7 @@ def test_organization_stop_uses_payload_session_and_preserves_uncancelled_reques
 
 
 def test_organization_stop_without_session_does_not_create_busy_entry():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     response = status("stop", False)
     response.session_id = None
     response.payload.update({"source": "org_stop", "success": True})
@@ -227,7 +226,7 @@ def test_organization_stop_without_session_does_not_create_busy_entry():
     ([None, {"team_id": "expert", "request_id": "round"}], True),
 ])
 async def test_malformed_stop_request_list_does_not_prevent_result_delivery(monkeypatch, items, removed):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel._track_session_busy(status("round", True, "expert"))
     broadcast = AsyncMock()
     monkeypatch.setattr(channel, "_broadcast_to", broadcast)

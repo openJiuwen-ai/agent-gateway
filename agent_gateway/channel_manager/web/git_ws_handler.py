@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from agent_gateway.channel_manager.web.git_diff_status import (
@@ -37,6 +38,10 @@ _VALID_SOURCES: frozenset[str] = frozenset({"current", "last_turn"})
 
 #: /ws/git 支持的 unwatch scope 取值
 _VALID_UNWATCH_SCOPES: frozenset[str] = frozenset({"all", "files", "detail"})
+
+
+def _initial_revision() -> str:
+    return f"gitdiff:{int(time.time())}:init"
 
 
 class GitDiffWebSocketHandler:
@@ -67,14 +72,10 @@ class GitDiffWebSocketHandler:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
-            await self._channel.send_response(
-                ws, "", ok=False, error="invalid json", code="BAD_REQUEST",
-            )
+            await self._send_bad_request(ws, "", "invalid json")
             return
         if not isinstance(data, dict):
-            await self._channel.send_response(
-                ws, "", ok=False, error="invalid request", code="BAD_REQUEST",
-            )
+            await self._send_bad_request(ws, "", "invalid request")
             return
 
         req_type = data.get("type")
@@ -82,36 +83,123 @@ class GitDiffWebSocketHandler:
         method = data.get("method")
         params = data.get("params")
 
-        if req_type != "req" or not isinstance(req_id, str) or not isinstance(method, str):
-            await self._channel.send_response(
+        if (
+            req_type != "req"
+            or not isinstance(req_id, str)
+            or not isinstance(method, str)
+        ):
+            await self._send_bad_request(
                 ws,
                 req_id if isinstance(req_id, str) else "",
-                ok=False,
-                error="invalid request",
-                code="BAD_REQUEST",
+                "invalid request",
             )
             return
         if not isinstance(params, dict):
             params = {}
 
-        if method == "project.git.diff_watch":
-            await self._handle_diff_watch(ws, req_id, params)
-        elif method == "project.git.diff_files_watch":
-            await self._handle_diff_files_watch(ws, req_id, params)
-        elif method == "project.git.diff_detail_watch":
-            await self._handle_diff_detail_watch(ws, req_id, params)
-        elif method == "project.git.diff_unwatch":
-            await self._handle_diff_unwatch(ws, req_id, params)
-        elif method == "project.git.discard_turn_changes":
-            await self._handle_discard_turn_changes(ws, req_id, params)
-        elif method == "project.git.redo_turn_changes":
-            await self._handle_redo_turn_changes(ws, req_id, params)
-        else:
-            await self._channel.send_response(
-                ws, req_id, ok=False,
-                error=f"unknown method: {method}", code="BAD_REQUEST",
-            )
+        handlers = {
+            "project.git.diff_watch": self._handle_diff_watch,
+            "project.git.diff_files_watch": self._handle_diff_files_watch,
+            "project.git.diff_detail_watch": self._handle_diff_detail_watch,
+            "project.git.diff_unwatch": self._handle_diff_unwatch,
+            "project.git.discard_turn_changes": self._handle_discard_turn_changes,
+            "project.git.redo_turn_changes": self._handle_redo_turn_changes,
+        }
+        handler = handlers.get(method)
+        if handler is None:
+            await self._send_bad_request(ws, req_id, f"unknown method: {method}")
             return
+        await handler(ws, req_id, params)
+
+    async def _send_bad_request(
+        self,
+        ws: Any,
+        req_id: str,
+        error: str,
+    ) -> None:
+        await self._channel.send_response(
+            ws,
+            req_id,
+            ok=False,
+            error=error,
+            code="BAD_REQUEST",
+        )
+
+    async def _require_watch_id(
+        self,
+        ws: Any,
+        req_id: str,
+        params: dict[str, Any],
+    ) -> str | None:
+        watch_id = str(params.get("watch_id") or "").strip()
+        if not watch_id:
+            await self._send_bad_request(ws, req_id, "watch_id is required")
+            return None
+        return watch_id
+
+    async def _require_watch_id_and_source(
+        self,
+        ws: Any,
+        req_id: str,
+        params: dict[str, Any],
+    ) -> tuple[str, str] | None:
+        watch_id = await self._require_watch_id(ws, req_id, params)
+        if watch_id is None:
+            return None
+        source = str(params.get("source") or "").strip()
+        if source not in _VALID_SOURCES:
+            await self._send_bad_request(
+                ws,
+                req_id,
+                f"invalid source: {source}, must be 'current' or 'last_turn'",
+            )
+            return None
+        return watch_id, source
+
+    async def _require_detail_files(
+        self,
+        ws: Any,
+        req_id: str,
+        files_param: Any,
+    ) -> list[str] | None:
+        if not isinstance(files_param, list) or not files_param:
+            await self._send_bad_request(
+                ws,
+                req_id,
+                "files must be a non-empty array of strings",
+            )
+            return None
+        detail_files: list[str] = []
+        for item in files_param:
+            if not isinstance(item, str) or not item.strip():
+                await self._send_bad_request(
+                    ws,
+                    req_id,
+                    "files must contain only non-empty strings",
+                )
+                return None
+            detail_files.append(item.strip())
+        return detail_files
+
+    async def _apply_watch_update(
+        self,
+        ws: Any,
+        req_id: str,
+        updater: Callable[[], Awaitable[Any]],
+    ) -> None:
+        try:
+            watch = await updater()
+        except Exception as exc:  # noqa: BLE001
+            await self._send_git_error_response(ws, req_id, exc)
+            return
+        if watch is None:
+            await self._channel.send_response(
+                ws,
+                req_id,
+                ok=False,
+                error="watch not found",
+                code="NOT_FOUND",
+            )
 
     async def _send_git_error_response(
         self, ws: Any, req_id: str, exc: Exception,
@@ -120,7 +208,9 @@ class GitDiffWebSocketHandler:
 
         委托给共享 helper ``project_git.send_git_error_response``。
         """
-        from agent_gateway.channel_manager.web.project_git import send_git_error_response
+        from agent_gateway.channel_manager.web.project_git import (
+            send_git_error_response,
+        )
         await send_git_error_response(self._channel, ws, req_id, exc)
 
     @staticmethod
@@ -226,10 +316,10 @@ class GitDiffWebSocketHandler:
         session_id = str(params.get("session_id") or "").strip()
         scope = str(params.get("scope") or "summary").strip() or "summary"
         if scope != "summary":
-            await self._channel.send_response(
-                ws, req_id, ok=False,
-                error=f"invalid scope: {scope}, only 'summary' is supported",
-                code="BAD_REQUEST",
+            await self._send_bad_request(
+                ws,
+                req_id,
+                f"invalid scope: {scope}, only 'summary' is supported",
             )
             return
 
@@ -318,7 +408,7 @@ class GitDiffWebSocketHandler:
                 },
                 "current": build_summary_entry(current),
                 "last_turn": build_turn_summary_entry(last_turn),
-                "revision": f"gitdiff:{int(time.time())}:init",
+                "revision": _initial_revision(),
             },
         }
 
@@ -332,21 +422,10 @@ class GitDiffWebSocketHandler:
         ``project.git.diff_files_changed``。
         """
         project_id = str(params.get("project_id") or "").strip()
-        watch_id = str(params.get("watch_id") or "").strip()
-        source = str(params.get("source") or "").strip()
-
-        if not watch_id:
-            await self._channel.send_response(
-                ws, req_id, ok=False, error="watch_id is required", code="BAD_REQUEST",
-            )
+        validated = await self._require_watch_id_and_source(ws, req_id, params)
+        if validated is None:
             return
-        if source not in _VALID_SOURCES:
-            await self._channel.send_response(
-                ws, req_id, ok=False,
-                error=f"invalid source: {source}, must be 'current' or 'last_turn'",
-                code="BAD_REQUEST",
-            )
-            return
+        watch_id, source = validated
 
         async def _on_snapshot(watch: Any) -> None:
             """计算首次 files 快照并发送响应;抛错由 registry 触发回滚。"""
@@ -364,28 +443,24 @@ class GitDiffWebSocketHandler:
             payload = {
                 "watch_id": watch_id,
                 "files_scope": {"source": source},
-                "revision": f"gitdiff:{int(time.time())}:init",
+                "revision": _initial_revision(),
                 "files": files_no_hunks,
             }
             await self._channel.send_response(ws, req_id, ok=True, payload=payload)
             # seed files fingerprint + mark_dirty(Registry 内部完成)
             self._registry.commit_initial_files(watch_id, status_dict, source)
 
-        try:
-            watch = await self._registry.update_files_with_restore(
-                watch_id, source,
+        await self._apply_watch_update(
+            ws,
+            req_id,
+            lambda: self._registry.update_files_with_restore(
+                watch_id,
+                source,
                 expected_ws=ws,
                 expected_project_id=project_id,
                 on_snapshot=_on_snapshot,
-            )
-        except Exception as exc:  # noqa: BLE001
-            await self._send_git_error_response(ws, req_id, exc)
-            return
-        if watch is None:
-            await self._channel.send_response(
-                ws, req_id, ok=False, error="watch not found", code="NOT_FOUND",
-            )
-            return
+            ),
+        )
 
     async def _handle_diff_detail_watch(
         self, ws: Any, req_id: str, params: dict[str, Any],
@@ -397,40 +472,17 @@ class GitDiffWebSocketHandler:
         才推送 ``project.git.diff_detail_changed``。
         """
         project_id = str(params.get("project_id") or "").strip()
-        watch_id = str(params.get("watch_id") or "").strip()
-        source = str(params.get("source") or "").strip()
-        files_param = params.get("files")
-
-        if not watch_id:
-            await self._channel.send_response(
-                ws, req_id, ok=False, error="watch_id is required", code="BAD_REQUEST",
-            )
+        validated = await self._require_watch_id_and_source(ws, req_id, params)
+        if validated is None:
             return
-        if source not in _VALID_SOURCES:
-            await self._channel.send_response(
-                ws, req_id, ok=False,
-                error=f"invalid source: {source}, must be 'current' or 'last_turn'",
-                code="BAD_REQUEST",
-            )
+        watch_id, source = validated
+        detail_files = await self._require_detail_files(
+            ws,
+            req_id,
+            params.get("files"),
+        )
+        if detail_files is None:
             return
-
-        if not isinstance(files_param, list) or not files_param:
-            await self._channel.send_response(
-                ws, req_id, ok=False,
-                error="files must be a non-empty array of strings",
-                code="BAD_REQUEST",
-            )
-            return
-        detail_files: list[str] = []
-        for f in files_param:
-            if not isinstance(f, str) or not f.strip():
-                await self._channel.send_response(
-                    ws, req_id, ok=False,
-                    error="files must contain only non-empty strings",
-                    code="BAD_REQUEST",
-                )
-                return
-            detail_files.append(f.strip())
 
         async def _on_snapshot(watch: Any) -> None:
             """计算首次 detail 快照并发送响应;抛错由 registry 触发回滚。"""
@@ -455,7 +507,7 @@ class GitDiffWebSocketHandler:
             payload = {
                 "watch_id": watch_id,
                 "detail_scope": {"source": source, "files": detail_files},
-                "revision": f"gitdiff:{int(time.time())}:init",
+                "revision": _initial_revision(),
                 "files": detail_files_map,
             }
             await self._channel.send_response(ws, req_id, ok=True, payload=payload)
@@ -464,21 +516,18 @@ class GitDiffWebSocketHandler:
                 watch_id, status_dict, source, detail_files,
             )
 
-        try:
-            watch = await self._registry.update_detail_with_restore(
-                watch_id, source, detail_files,
+        await self._apply_watch_update(
+            ws,
+            req_id,
+            lambda: self._registry.update_detail_with_restore(
+                watch_id,
+                source,
+                detail_files,
                 expected_ws=ws,
                 expected_project_id=project_id,
                 on_snapshot=_on_snapshot,
-            )
-        except Exception as exc:  # noqa: BLE001
-            await self._send_git_error_response(ws, req_id, exc)
-            return
-        if watch is None:
-            await self._channel.send_response(
-                ws, req_id, ok=False, error="watch not found", code="NOT_FOUND",
-            )
-            return
+            ),
+        )
 
     async def _handle_diff_unwatch(
         self, ws: Any, req_id: str, params: dict[str, Any],
@@ -489,19 +538,15 @@ class GitDiffWebSocketHandler:
         ``scope="detail"`` 仅取消文件内容。后两者保留 summary 订阅。
         watch_id 不存在时幂等成功。
         """
-        watch_id = str(params.get("watch_id") or "").strip()
-        scope = str(params.get("scope") or "all").strip() or "all"
-
-        if not watch_id:
-            await self._channel.send_response(
-                ws, req_id, ok=False, error="watch_id is required", code="BAD_REQUEST",
-            )
+        watch_id = await self._require_watch_id(ws, req_id, params)
+        if watch_id is None:
             return
+        scope = str(params.get("scope") or "all").strip() or "all"
         if scope not in _VALID_UNWATCH_SCOPES:
-            await self._channel.send_response(
-                ws, req_id, ok=False,
-                error=f"invalid scope: {scope}, must be 'all', 'files', or 'detail'",
-                code="BAD_REQUEST",
+            await self._send_bad_request(
+                ws,
+                req_id,
+                f"invalid scope: {scope}, must be 'all', 'files', or 'detail'",
             )
             return
 

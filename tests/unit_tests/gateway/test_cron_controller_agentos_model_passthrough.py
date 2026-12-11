@@ -10,14 +10,13 @@ AgentOS 把对话模型放在各用户沙箱的 ``models.agentos``，Gateway 自
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
-
 import pytest
 
 from agent_gateway.common import config as config_mod
-from agent_gateway.cron.controller import CronController
-from agent_gateway.cron.store import CronJobStore
+from tests.unit_tests.gateway._cron_controller_stub import (
+    cron_job_params as _job_params,
+    make_cron_controller as _make_controller,
+)
 
 
 def _entry(model_name: str) -> dict:
@@ -53,27 +52,6 @@ def _patch_config(monkeypatch: pytest.MonkeyPatch, models: dict) -> None:
     raw = {"models": models}
     monkeypatch.setattr(config_mod, "get_config_raw", lambda: raw)
     monkeypatch.setattr(config_mod, "get_config", lambda *args, **kwargs: raw)
-
-
-def _make_controller(tmp_path) -> tuple[CronController, CronJobStore]:
-    store = CronJobStore(path=tmp_path / "cron_jobs.json")
-    scheduler = SimpleNamespace(
-        reload=AsyncMock(),
-        project_execution_allowed=AsyncMock(return_value=True),
-    )
-    return CronController(store=store, scheduler=scheduler), store
-
-
-def _job_params(**overrides) -> dict:
-    params: dict = {
-        "name": "job",
-        "cron_expr": "0 0 9 * * ? *",
-        "timezone": "Asia/Shanghai",
-        "description": "reminder",
-        "targets": "web",
-    }
-    params.update(overrides)
-    return params
 
 
 @pytest.mark.asyncio

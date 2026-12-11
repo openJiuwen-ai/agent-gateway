@@ -11,13 +11,10 @@ from agent_gateway.common.session_message import (
     SESSION_MESSAGE_ANONYMOUS_OWNER_METADATA_KEY,
     SESSION_MESSAGE_OWNER_SCOPE_METADATA_KEY,
 )
-from agent_gateway.channel_manager.base import RobotMessageRouter
-from agent_gateway.channel_manager.web.web_connect import (
-    WebChannel,
-    WebChannelConfig,
-)
+from agent_gateway.channel_manager.web.web_connect import WebChannel
 from agent_gateway.routing.keys import RoutingKey
 from agent_gateway.routing.session_sharing import RoutingTarget
+from tests.unit_tests.channel._web_channel_factory import make_web_channel
 
 
 @pytest.mark.asyncio
@@ -26,7 +23,7 @@ async def test_web_channel_persists_frontend_context_usage_off_loop(tmp_path, mo
     monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
     monkeypatch.setattr(paths, "get_user_workspace_dir", lambda: tmp_path)
     logs = tmp_path / "logs" / "agent"
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     frame = {
         "event": "context.usage",
         "payload": {"session_id": "sess-context", "tokens_used": 12},
@@ -78,7 +75,7 @@ async def test_web_channel_stream_callback_preserves_delivery_state_and_legacy_p
     from e2a.agent_models import AgentResponseChunk
     from agent_gateway.message_handler.message_handler import MessageHandler
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     routing_key = RoutingKey(
         channel_id="web", app_id="default", user_id="owner", session_id="delivery-session", agent_ref=None,
@@ -128,7 +125,7 @@ async def test_web_channel_stream_callback_preserves_delivery_state_and_legacy_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("owner_user_id", ["owner", None, "local"])
 async def test_web_channel_routes_session_message_status_to_owner_only(owner_user_id):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     owner = _FakeClient()
     other = _FakeClient()
     WebChannel._resolve_connection_user_id(
@@ -200,7 +197,7 @@ async def test_web_channel_routes_session_message_status_to_owner_only(owner_use
 
 @pytest.mark.asyncio
 async def test_web_channel_preserves_a4p_authorization_request_payload():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     routing_key = RoutingKey(
         channel_id="web",
@@ -481,7 +478,7 @@ def test_web_channel_preserves_organization_progress_payload(phase):
 
 @pytest.mark.asyncio
 async def test_web_channel_preserves_symphony_status_payload():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     routing_key = RoutingKey(
         channel_id="web",
@@ -546,7 +543,7 @@ async def test_web_channel_preserves_symphony_status_payload():
 @pytest.mark.asyncio
 async def test_web_channel_preserves_client_is_stream_on_command_goal():
     """Web must not drop top-level is_stream (needed for streaming command.goal set)."""
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     seen = {}
 
@@ -580,7 +577,7 @@ async def test_web_channel_preserves_client_is_stream_on_command_goal():
 
 @pytest.mark.asyncio
 async def test_web_channel_chat_send_ack_before_forward_callback_finishes():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     callback_started = asyncio.Event()
     release_callback = asyncio.Event()
@@ -629,7 +626,7 @@ async def test_web_channel_chat_send_ack_before_forward_callback_finishes():
 @pytest.mark.asyncio
 async def test_web_channel_failure_res_uses_payload_message_as_top_level_error():
     """Unary failures that only set payload.message still surface top-level error."""
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     routing_key = RoutingKey(
         channel_id="web",
@@ -675,7 +672,7 @@ async def test_web_channel_failure_res_uses_payload_message_as_top_level_error()
 
 @pytest.mark.asyncio
 async def test_web_channel_routes_rpc_response_by_request_ws_id():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     other_client = _FakeClient()
     routing_key = RoutingKey(
@@ -730,7 +727,7 @@ async def test_web_channel_routes_rpc_response_by_request_ws_id():
 
 @pytest.mark.asyncio
 async def test_web_channel_routes_event_by_request_ws_id_before_session_bucket():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     other_client = _FakeClient()
     old_routing_key = RoutingKey(
@@ -825,7 +822,7 @@ async def test_web_channel_session_busy_cleared_when_processing_status_routes_vi
     /ws/git 的 discard/redo 会被 is_session_busy 误判,永远报 SESSION_BUSY
     (前端却显示任务已完成)。
     """
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     routing_key = RoutingKey(
         channel_id="web",
@@ -874,7 +871,7 @@ async def test_web_channel_session_busy_cleared_when_processing_status_routes_vi
 @pytest.mark.asyncio
 async def test_web_channel_session_busy_tracks_interrupt_result_via_fanout():
     """interrupt_result 的 busy 维护同样必须与路由路径解耦(V2 路径)。"""
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = _FakeClient()
     routing_key = RoutingKey(
         channel_id="web",

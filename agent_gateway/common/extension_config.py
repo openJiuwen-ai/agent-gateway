@@ -133,6 +133,11 @@ def _resolve_configured_dir(
     if not raw:
         raw = os.getenv(env_name, "").strip() or default
 
+    return resolve_workspace_dir(raw)
+
+
+def resolve_workspace_dir(raw: str) -> Path:
+    """Resolve ``raw`` to an absolute directory anchored at the user workspace."""
     path = Path(raw).expanduser()
     if not path.is_absolute():
         from agent_gateway.common.paths import get_user_workspace_dir
@@ -141,18 +146,25 @@ def _resolve_configured_dir(
     return path.resolve()
 
 
-def _read_config() -> Mapping[str, Any]:
+def read_host_config(*, warn_on_error: bool = True) -> Mapping[str, Any]:
+    """Read the host configuration mapping, returning ``{}`` when unavailable."""
     try:
         from agent_gateway.common.config import get_config
 
         value = get_config()
-    except Exception:  # noqa: BLE001 - a broken config only disables the feature
-        logger.warning(
-            "[Extensions] cannot read the configuration; falling back to environment and default directories",
-            exc_info=True,
-        )
+    except Exception:  # a broken config only disables the feature
+        if warn_on_error:
+            logger.warning(
+                "[Extensions] cannot read the configuration; "
+                "falling back to environment and default directories",
+                exc_info=True,
+            )
         return {}
     return value if isinstance(value, Mapping) else {}
+
+
+def _read_config() -> Mapping[str, Any]:
+    return read_host_config()
 
 
 def _configured_value(config: Mapping[str, Any], key: str) -> str:

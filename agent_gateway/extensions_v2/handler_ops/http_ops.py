@@ -19,15 +19,10 @@ from typing import Any, Final
 from urllib.parse import urljoin
 
 import httpx
-from openjiuwen.core.events import (
-    Event,
-    EventHandler,
-    EventHandlerOps,
-    EventHandlerOpsBuilder,
-    EventNext,
-)
+from openjiuwen.core.events import EventHandler, EventHandlerOps
 
 from agent_gateway.extensions_v2.config import MAX_HTTP_TIMEOUT_MS, HttpPolicy
+from agent_gateway.extensions_v2.handler_ops import make_namespace_ops_build_handler
 from agent_gateway.extensions_v2.models import HttpFetchInput, HttpFetchOutput
 
 logger = logging.getLogger(__name__)
@@ -69,20 +64,7 @@ def build_http_ops_build_handler(policy: HttpPolicy) -> EventHandler:
             )
             return HttpFetchOutput(code=CODE_REQUEST_FAILED, elapsed_ms=_elapsed(started))
 
-    async def http_ops_build(
-        event: Event,
-        ops: EventHandlerOps | None,
-        next_handler: EventNext,
-    ) -> EventHandlerOpsBuilder:
-        del ops
-        builder = await next_handler(event)
-        if not isinstance(builder, EventHandlerOpsBuilder):
-            raise TypeError("ops.build must return EventHandlerOpsBuilder")
-        builder.add_namespace("http")
-        builder.add_method("http", "fetch", http_fetch)
-        return builder
-
-    return http_ops_build
+    return make_namespace_ops_build_handler("http", {"fetch": http_fetch})
 
 
 async def _fetch(

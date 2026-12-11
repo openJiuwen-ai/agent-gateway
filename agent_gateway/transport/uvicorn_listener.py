@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
-from collections.abc import Iterator
 import logging
 import socket
 import ssl
+from collections.abc import Iterator
+from contextlib import contextmanager
 
-from starlette.types import ASGIApp
 import uvicorn
+from starlette.types import ASGIApp
 
+from agent_gateway.transport import collect_bound_addresses, stop_listener_task
 
 _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _STOP_TIMEOUT_SECONDS = _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + 1.0
@@ -41,8 +42,8 @@ class _EmbeddedServer(uvicorn.Server):
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         await super().startup(sockets=sockets)
-        self.bound_addresses = tuple(
-            (str(sock.getsockname()[0]), int(sock.getsockname()[1]))
+        self.bound_addresses = collect_bound_addresses(
+            sock
             for server in self.servers
             for sock in server.sockets or ()
         )
@@ -118,29 +119,15 @@ class UvicornListener:
         task = self._task
         try:
             if task is not None:
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), _STOP_TIMEOUT_SECONDS)
-                except asyncio.CancelledError:
-                    if not task.cancelled():
-                        raise
-                except TimeoutError:
-                    self._log_stop_timeout(task)
-                    self._close_bound_sockets()
-                    task.cancel()
-                    try:
-                        await asyncio.wait_for(asyncio.shield(task), _CANCEL_TIMEOUT_SECONDS)
-                    except asyncio.CancelledError:
-                        if not task.cancelled():
-                            raise
-                    except TimeoutError:
-                        _logger.warning(
-                            "[App] Uvicorn listener did not finish after cancellation; "
-                            "abandoning listener task"
-                        )
-                    except BaseException:
-                        pass
-                except BaseException:
-                    pass
+                await stop_listener_task(
+                    task,
+                    listener_name="Uvicorn listener",
+                    stop_timeout=_STOP_TIMEOUT_SECONDS,
+                    cancel_timeout=_CANCEL_TIMEOUT_SECONDS,
+                    bound_addresses=self.bound_addresses,
+                    logger=_logger,
+                    on_stop_timeout=self._close_bound_sockets,
+                )
         finally:
             self._ready.set()
 
@@ -150,19 +137,6 @@ class UvicornListener:
             return
         for bound_server in server.servers or ():
             bound_server.close()
-
-    def _log_stop_timeout(self, task: asyncio.Task[None]) -> None:
-        stack = "".join(
-            f"  {frame.f_code.co_filename}:{frame.f_lineno} in {frame.f_code.co_name}\n"
-            for frame in task.get_stack(limit=20)
-        )
-        _logger.warning(
-            "[App] Uvicorn listener stop timed out after %.2fs; "
-            "cancelling listener task (bound_addresses=%s)\n%s",
-            _STOP_TIMEOUT_SECONDS,
-            self.bound_addresses,
-            stack.rstrip(),
-        )
 
     async def _serve(self) -> None:
         try:

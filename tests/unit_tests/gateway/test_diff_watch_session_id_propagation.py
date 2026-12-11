@@ -450,3 +450,34 @@ async def test_detail_first_snapshot_failure_preserves_error_code():
     resp = channel.responses[0]
     assert resp["ok"] is False
     assert resp["code"] == "PROJECT_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raw_message", "expected_error"),
+    [
+        ("{not-json", "invalid json"),
+        ('{"type":"req","id":"r1","method":"project.git.unknown"}', "unknown method: project.git.unknown"),
+        ('{"type":"req","id":"r1","method":"project.git.diff_files_watch","params":{}}', "watch_id is required"),
+        (
+            '{"type":"req","id":"r1","method":"project.git.diff_files_watch","params":{"watch_id":"w1","source":"bad"}}',
+            "invalid source: bad, must be 'current' or 'last_turn'",
+        ),
+        (
+            '{"type":"req","id":"r1","method":"project.git.diff_detail_watch","params":{"watch_id":"w1","source":"current","files":[""]}}',
+            "files must contain only non-empty strings",
+        ),
+    ],
+)
+async def test_handle_message_validation_errors(raw_message, expected_error):
+    channel = FakeWebChannel()
+    registry = FakeRegistry()
+    handler = _make_handler(channel, registry)
+
+    await handler._handle_message(ws=None, raw=raw_message)
+
+    assert len(channel.responses) == 1
+    resp = channel.responses[0]
+    assert resp["ok"] is False
+    assert resp["code"] == "BAD_REQUEST"
+    assert resp["error"] == expected_error

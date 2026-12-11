@@ -5,20 +5,34 @@
 import asyncio
 import logging
 import ssl
-from contextlib import aclosing
-from typing import Any, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing, asynccontextmanager
+from typing import Any
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
-from agent_gateway.southbound.contracts import ConnectionTarget, PushEvent, TransportError, TransportKind
+from agent_gateway.southbound.contracts import (
+    ConnectionTarget,
+    PushEvent,
+    TransportError,
+    TransportKind,
+)
 from agent_gateway.southbound.control.interfaces import StaticControl
-from agent_gateway.southbound.control.local import FixedTargetControl, PersonalRecoveryControl, RestartAgentServer
+from agent_gateway.southbound.control.local import (
+    FixedTargetControl,
+    PersonalRecoveryControl,
+    RestartAgentServer,
+)
 from agent_gateway.southbound.data.transport import StaticWebSocketTransport
 from agent_gateway.southbound.data.websocket import RequestNotSentError
 from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
-from agent_gateway.southbound.orchestration.static.router import RoutePolicy, RouteRequest, StaticRouter
+from agent_gateway.southbound.orchestration.static.router import (
+    RoutePolicy,
+    RouteRequest,
+    StaticRouter,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -108,7 +122,7 @@ class _PersonalRecovery:
                 return
             except TimeoutError:
                 delay = min(delay * 2, 30.0)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 logger.warning("Personal AgentServer reconnect failed; retrying with backoff: %s", type(exc).__name__)
                 delay = min(delay * 2, 30.0)
 
@@ -162,21 +176,41 @@ class StaticAgentClient(SouthboundAgentClient):
     def lifecycle_status(self) -> dict[str, Any] | None:
         return self._lifecycle.status() if self._lifecycle else None
 
+    @property
+    def _lifecycle_available(self) -> bool:
+        return self._lifecycle is None or self._lifecycle.available
+
     def _check_recovery(self) -> None:
-        if self._lifecycle is not None and not self._lifecycle.available:
+        if not self._lifecycle_available:
             raise RequestNotSentError("AgentServer unavailable during lifecycle recovery")
+
+    @asynccontextmanager
+    async def _resolved_target(
+        self,
+        envelope: E2AEnvelope,
+    ) -> AsyncIterator[ConnectionTarget]:
+        self._check_recovery()
+        async with self._router.resolve(
+            RouteRequest(envelope, allow_create=False)
+        ) as route:
+            try:
+                yield route.targets[0]
+            except TransportError as exc:
+                if exc.__cause__ is not None:
+                    raise exc.__cause__
+                raise
 
     @property
     def server_ready(self) -> bool:
-        return (self._lifecycle is None or self._lifecycle.available) and self._transport.server_ready
+        return self._lifecycle_available and self._transport.server_ready
 
     @property
     def agent_ready(self) -> bool:
-        return (self._lifecycle is None or self._lifecycle.available) and self._transport.agent_ready
+        return self._lifecycle_available and self._transport.agent_ready
 
     @property
     def can_reconnect(self) -> bool:
-        return (self._lifecycle is None or self._lifecycle.available) and self._transport.can_reconnect
+        return self._lifecycle_available and self._transport.can_reconnect
 
     async def connect(self, uri: str) -> None:
         target = self._control.get_target()
@@ -209,27 +243,21 @@ class StaticAgentClient(SouthboundAgentClient):
         self._transport.set_push_handler(receive)
 
     async def send_request(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
-        self._check_recovery()
-        async with self._router.resolve(RouteRequest(envelope, allow_create=False)) as route:
-            try:
-                result = await self._transport.send_request(route.targets[0], envelope, timeout=timeout)
-            except TransportError as exc:
-                if exc.__cause__ is not None:
-                    raise exc.__cause__
-                raise
+        async with self._resolved_target(envelope) as target:
+            result = await self._transport.send_request(
+                target,
+                envelope,
+                timeout=timeout,
+            )
             return result.payload
 
     async def send_request_stream(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
-        self._check_recovery()
-        async with self._router.resolve(RouteRequest(envelope, allow_create=False)) as route:
-            try:
-                async with aclosing(self._transport.send_request_stream(route.targets[0], envelope)) as stream:
-                    async for result in stream:
-                        yield result.payload
-            except TransportError as exc:
-                if exc.__cause__ is not None:
-                    raise exc.__cause__
-                raise
+        async with (
+            self._resolved_target(envelope) as target,
+            aclosing(self._transport.send_request_stream(target, envelope)) as stream,
+        ):
+            async for result in stream:
+                yield result.payload
 
 
 def build_static_client(

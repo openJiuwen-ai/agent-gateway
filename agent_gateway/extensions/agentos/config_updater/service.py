@@ -9,7 +9,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping
 
-from agent_gateway.common.etcd.client import etcd_ssl_context
+from agent_gateway.extensions.agentos.client_lifecycle import EtcdWatcherServiceBase
 from agent_gateway.extensions.agentos.config_updater.client import ConfigUpdaterClient
 from agent_gateway.extensions.agentos.config_updater.merge import (
     filter_managed_section,
@@ -177,8 +177,11 @@ class ConfigUpdaterApplier:
         return ApplyResult(applied=True)
 
 
-class ConfigUpdaterService:
+class ConfigUpdaterService(EtcdWatcherServiceBase):
     """Watch the data-plane key and apply it to the running Gateway."""
+
+    _log_tag = "ConfigUpdater"
+    _task_name = "config-updater-watcher"
 
     def __init__(
         self,
@@ -190,30 +193,14 @@ class ConfigUpdaterService:
         overrides_handler: Callable[[dict[str, Any]], None] | None = None,
         client: ConfigUpdaterClient | None = None,
     ) -> None:
-        self._endpoints = [
-            str(item).strip() for item in etcd_endpoints if str(item).strip()
-        ]
-        # Built here, during startup, so bad etcd TLS settings stop the Gateway
-        # instead of failing later inside the watcher task.
-        self._ssl_context = etcd_ssl_context(self._endpoints)
+        super().__init__(etcd_endpoints=etcd_endpoints, logger=logger)
         self._config = copy.deepcopy(dict(config))
         self._config_provider = config_provider
         self._refresh_handler = refresh_handler
         self._overrides_handler = overrides_handler
         self._client = client
-        self._task: asyncio.Task[None] | None = None
 
-    @property
-    def enabled(self) -> bool:
-        return bool(self._endpoints)
-
-    async def start(self) -> None:
-        if self._task is not None:
-            return
-        if not self._endpoints:
-            logger.info("[ConfigUpdater] disabled: no etcd endpoints configured")
-            return
-
+    def _build_watch_coro(self) -> Awaitable[None]:
         client = self._client or ConfigUpdaterClient(
             etcd_endpoints=self._endpoints, ssl_context=self._ssl_context,
         )
@@ -223,21 +210,7 @@ class ConfigUpdaterService:
             refresh_handler=self._refresh_handler,
             overrides_handler=self._overrides_handler,
         )
-        self._task = asyncio.create_task(
-            self._watch(client, applier),
-            name="config-updater-watcher",
-        )
-        logger.info("[ConfigUpdater] watcher started endpoints=%s", self._endpoints)
-
-    async def stop(self) -> None:
-        task = self._task
-        self._task = None
-        if task is not None:
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
+        return self._watch(client, applier)
 
     async def _watch(
         self,
@@ -283,8 +256,7 @@ class ConfigUpdaterService:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
             await client.aclose()
-            if self._task is asyncio.current_task():
-                self._task = None
+            self._clear_current_task()
 
 
 __all__ = [

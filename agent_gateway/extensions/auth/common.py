@@ -29,6 +29,19 @@ def headers_to_dict(headers: Any) -> dict[str, str]:
         return {}
 
 
+def header_values(headers: Any, name: str) -> list[str]:
+    """某个请求头的全部值。兼容 Starlette、websockets 和普通映射三种头容器。"""
+    for getter in ("getlist", "get_all"):
+        get_values = getattr(headers, getter, None)
+        if callable(get_values):
+            return [str(value) for value in get_values(name)]
+    items = getattr(headers, "items", None)
+    if not callable(items):
+        return []
+    target = name.lower()
+    return [str(value) for key, value in items() if str(key).lower() == target]
+
+
 # 从 URL query / Authorization header / X-Token header 提取 token
 def extract_token_from_path_and_headers(
         path: str,
