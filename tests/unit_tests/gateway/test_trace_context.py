@@ -112,3 +112,43 @@ def test_outbound_headers_keep_explicit_and_current_on_the_same_key(monkeypatch)
         assert "traceparent" not in fallback
     finally:
         operation.finish("success")
+
+
+@pytest.mark.parametrize("flags,expected", [("03", "01"), ("01", "01"), ("07", "01"),
+                                           ("02", "00"), ("00", "00"), ("ff", "01")])
+def test_adx_traceparent_keeps_only_the_sampled_bit(flags, expected) -> None:
+    """ADX only accepts trace-flags of exactly 01.
+
+    The OTel SDK also sets 0x02 (random trace id, W3C Trace Context Level 2),
+    which makes ADX discard the whole traceparent and derive its own trace, so
+    ADX spans never join the Gateway trace. Nothing here reads that flag.
+    """
+    from agent_gateway.trace_context import _normalize_outbound_trace_flags
+
+    traceparent = f"00-{'a' * 32}-{'b' * 16}-{flags}"
+    assert _normalize_outbound_trace_flags(traceparent) == f"00-{'a' * 32}-{'b' * 16}-{expected}"
+
+
+def test_adx_traceparent_leaves_malformed_values_alone() -> None:
+    from agent_gateway.trace_context import _normalize_outbound_trace_flags
+
+    assert _normalize_outbound_trace_flags("garbage") == "garbage"
+    assert _normalize_outbound_trace_flags("00-" + "a" * 32 + "-" + "b" * 16 + "-zz") == (
+        "00-" + "a" * 32 + "-" + "b" * 16 + "-zz")
+
+
+def test_outbound_traceparent_keeps_the_real_parent_and_drops_the_extra_flag(monkeypatch) -> None:
+    from agent_gateway.telemetry import bind_request_trace, configure_gateway_telemetry, start_request_trace
+
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
+    operation = start_request_trace("r", "chat.send", channel="web", connection_id="c")
+    try:
+        with bind_request_trace(operation):
+            carrier = outbound_trace_headers({}, None)
+        context = operation.span.get_span_context()
+        assert carrier["traceparent"].split("-")[1] == format(context.trace_id, "032x")
+        assert carrier["traceparent"].split("-")[2] == format(context.span_id, "016x")
+        assert carrier["traceparent"].split("-")[3] == "01"
+    finally:
+        operation.finish("success")
