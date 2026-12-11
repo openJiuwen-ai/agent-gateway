@@ -6,12 +6,12 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from urllib.parse import quote
-from uuid import uuid4
 
 import httpx
 
 from agent_gateway.extensions.adx.control_client import AdxControlError
-from agent_gateway.telemetry import inject_request_headers
+from agent_gateway.extensions.adx.control_client import trace_headers
+from agent_gateway.telemetry import trace_operation
 
 
 logger = logging.getLogger(__name__)
@@ -57,11 +57,10 @@ async def file_request(control, environment: str, method: str, path: str, *,
     """Keep the native response open until the caller finishes or cancels."""
     endpoint = 'upload' if method == 'POST' else 'download'
     url = control.config.ingress_url.rstrip('/') + '/direct/' + quote(environment, safe='') + '/' + endpoint
-    headers = inject_request_headers({
+    headers = trace_headers({
         'Authorization': 'Bearer ' + control.config.token,
         'Accept-Encoding': 'identity',
-    })
-    headers.setdefault('X-Trace-Id', str(uuid4()))
+    }, None)
     if method == 'POST':
         headers['Content-Type'] = 'application/octet-stream'
     if byte_range:
@@ -69,9 +68,17 @@ async def file_request(control, environment: str, method: str, path: str, *,
     try:
         async with control.http.stream(method, url, params={'path': path, 'type': 'file'},
                                        headers=headers, content=content) as response:
-            if not (pass_range_error and byte_range and response.status_code == 416):
-                await _check_response(response)
-            logger.info('[ADX] file.%s.native environment=%s status=%s', endpoint, environment, response.status_code)
+            # The span covers connection setup only; the streaming transfer itself
+            # is long-lived and is measured by other means.
+            with trace_operation(
+                'adx.file.request',
+                attributes={'http.request.method': method, 'adx.endpoint': endpoint, 'adx.environment': environment},
+            ) as operation:
+                if operation is not None:
+                    operation.set_attribute('http.response.status_code', response.status_code)
+                if not (pass_range_error and byte_range and response.status_code == 416):
+                    await _check_response(response)
+                logger.info('[ADX] file.%s.native environment=%s status=%s', endpoint, environment, response.status_code)
             yield response
     except httpx.RequestError as exc:
         raise AdxControlError('ADX file transfer interrupted; outcome is unknown') from exc
