@@ -183,32 +183,9 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                             )
                     continue
 
-                # A terminal reasoning chunk still closes the task but must
-                # not leak thinking text into the response artifact.
-                response_parts = (
-                    []
-                    if is_reasoning
-                    else self._channel.message_to_a2a_parts(
-                        response_msg,
-                        fallback_to_text=False,
-                    )
+                response_parts = self._collect_artifact_parts(
+                    response_msg, is_terminal=is_terminal, is_reasoning=is_reasoning,
                 )
-                if (
-                    is_terminal
-                    and not response_parts
-                    and response_msg.event_type == EventType.CHAT_ERROR
-                ):
-                    response_parts = self._channel.message_to_a2a_parts(
-                        response_msg,
-                        fallback_to_text=True,
-                    )
-                filtered_parts = []
-                for part in response_parts:
-                    part_text = str(getattr(part, "text", "") or "").strip()
-                    if self._channel.is_completion_sentinel_text(part_text):
-                        continue
-                    filtered_parts.append(part)
-                response_parts = filtered_parts
                 if response_parts:
                     await event_queue.enqueue_event(
                         TaskArtifactUpdateEvent(
@@ -268,6 +245,20 @@ class _A2AAgentExecutor(_AgentExecutorBase):
             )
         )
         await event_queue.close(immediate=True)
+
+    def _collect_artifact_parts(self, response_msg: Message, *, is_terminal: bool, is_reasoning: bool) -> list[Any]:
+        # A terminal reasoning chunk still closes the task but must not leak
+        # thinking text into the response artifact.
+        response_parts = (
+            [] if is_reasoning else self._channel.message_to_a2a_parts(response_msg, fallback_to_text=False)
+        )
+        if is_terminal and not response_parts and response_msg.event_type == EventType.CHAT_ERROR:
+            response_parts = self._channel.message_to_a2a_parts(response_msg, fallback_to_text=True)
+        return [
+            part
+            for part in response_parts
+            if not self._channel.is_completion_sentinel_text(str(getattr(part, "text", "") or "").strip())
+        ]
 
 
 class A2AChannel(BaseChannel):
