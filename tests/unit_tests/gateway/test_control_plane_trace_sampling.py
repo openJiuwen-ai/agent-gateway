@@ -7,9 +7,7 @@ from agent_gateway.telemetry import CONTROL_PLANE_TRACE_METHODS
 
 CONVERSATION_METHODS = ("chat.send", "chat.resume", "chat.user_answer",
                         "chat.interrupt", "chat.swarmflow_reply")
-CONTROL_METHODS = ("session.get_metadata", "session.switch", "history.get",
-                   "command.goal", "models.list", "skills.list", "mcp.list",
-                   "config.get", "project.list")
+
 
 
 @pytest.fixture(autouse=True)
@@ -37,7 +35,7 @@ def test_conversation_methods_stay_sampled(monkeypatch, method):
     operation.finish("success")
 
 
-@pytest.mark.parametrize("method", CONTROL_METHODS)
+@pytest.mark.parametrize("method", sorted(CONTROL_PLANE_TRACE_METHODS))
 def test_control_plane_methods_are_not_sampled(monkeypatch, method):
     _enable_trace(monkeypatch)
     operation = telemetry.start_request_trace("req-1", method, channel="web", connection_id="conn")

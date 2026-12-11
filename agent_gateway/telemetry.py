@@ -74,9 +74,11 @@ _REQUEST_SPAN_NAME = "gw.session.message"
 # stays sampled so real user turns are never silently dropped.
 CONTROL_PLANE_TRACE_METHODS = frozenset({
     "command.goal",
+    "command.status",
     "webui.connection.closed",
     "models.list",
     "session.get_metadata",
+    "session.list",
     "session.switch",
     "skills.list",
     "mcp.list",
@@ -84,6 +86,7 @@ CONTROL_PLANE_TRACE_METHODS = frozenset({
     "config.get",
     "history.get",
     "project.list",
+    "project.get_sessions",
 })
 
 
