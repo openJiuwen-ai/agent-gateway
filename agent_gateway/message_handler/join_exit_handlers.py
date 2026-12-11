@@ -81,6 +81,24 @@ def _join_err_team_not_exist(team_name: str) -> str:
     )
 
 
+def _filter_records_before_anchor(records: list[Any], anchor_ts: float) -> list[dict[str, Any]]:
+    """Keep only dict records that ended before *anchor_ts*."""
+    before_anchor: list[dict[str, Any]] = []
+    for r in records:
+        if not isinstance(r, dict):
+            continue
+        # chat.final 可能用首包时刻作 timestamp、收尾另存 completed_at；
+        # 水位按「真正结束」判断，避免 join 前开写、join 后收尾的消息被历史+实时双推。
+        try:
+            completed = r.get("completed_at")
+            record_ts = float(completed if completed is not None else (r.get("timestamp") or 0))
+        except (TypeError, ValueError):
+            continue
+        if record_ts < anchor_ts:
+            before_anchor.append(r)
+    return before_anchor
+
+
 class JoinExitHandlers:
     """/join /exit 团队成员管理。
 
@@ -405,22 +423,7 @@ class JoinExitHandlers:
             # 只保留 register 生效之前的记录：anchor 之后的消息走实时 fan_out，
             # 不进历史，避免同一条消息既实时又历史造成重复
             if anchor_ts:
-                before_anchor = []
-                for r in records:
-                    if not isinstance(r, dict):
-                        continue
-                    # chat.final 可能用首包时刻作 timestamp、收尾另存 completed_at；
-                    # 水位按「真正结束」判断，避免 join 前开写、join 后收尾的消息被历史+实时双推。
-                    try:
-                        completed = r.get("completed_at")
-                        record_ts = float(
-                            completed if completed is not None else (r.get("timestamp") or 0)
-                        )
-                    except (TypeError, ValueError):
-                        continue
-                    if record_ts < anchor_ts:
-                        before_anchor.append(r)
-                records = before_anchor
+                records = _filter_records_before_anchor(records, anchor_ts)
                 if not records:
                     logger.info(
                         "[MessageHandler] _push_join_history: all filtered by anchor_ts=%s "
