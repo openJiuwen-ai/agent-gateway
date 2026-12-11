@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -135,12 +136,16 @@ def push_group_text(
     except Exception as exc:
         raise AssistantSendError(type(exc).__name__) from None
     finally:
-        close = getattr(socket, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        close_assistant_socket(socket)
+
+
+def close_assistant_socket(socket: Any) -> None:
+    if socket is None:
+        return
+    close = getattr(socket, "close", None)
+    if callable(close):
+        with contextlib.suppress(Exception):
+            close()
 
 
 def _open_socket(url: str, *, subprotocols: list[str], timeout: float) -> Any:
