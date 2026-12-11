@@ -24,38 +24,10 @@ from agent_gateway.extensions_v2.registry import HandlerDeclaration
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
 from agent_gateway.extensions_v2.webui.bridge import BrowserConnection
 from agent_gateway.extensions_v2.webui.models import RenderNode, RenderTarget, UiRenderInput
-
-
-class FakeChannel:
-    """Minimal stand-in for WebChannel used by the runtime."""
-
-    channel_id = "web"
-
-    def __init__(self) -> None:
-        self.responses: list[dict] = []
-        self._ids: dict[int, str] = {}
-
-    async def ensure_ws_id(self, ws) -> str:
-        key = id(ws)
-        if key not in self._ids:
-            self._ids[key] = f"ws-{len(self._ids) + 1}"
-            setattr(ws, "_jiuwen_ws_id", self._ids[key])
-        return self._ids[key]
-
-    def connection_user_id(self, ws):
-        return getattr(ws, "_user", None)
-
-    async def send_response(self, ws, req_id, *, ok, payload=None, error=None, code=None):
-        self.responses.append(
-            {"id": req_id, "ok": ok, "payload": payload or {}, "error": error, "code": code}
-        )
-
-
-def _ws(user: str | None = None) -> SimpleNamespace:
-    ws = SimpleNamespace(closed=False)
-    if user is not None:
-        ws._user = user
-    return ws
+from tests.unit_tests.gateway.extensions_v2._gateway_runtime_stubs import (
+    FakeChannel,
+    make_ws as _ws,
+)
 
 
 def _package(handler, event_type: str = EVENT_GATEWAY_REQUEST) -> LoadedPackage:
