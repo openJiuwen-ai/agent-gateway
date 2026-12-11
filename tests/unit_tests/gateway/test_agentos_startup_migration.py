@@ -40,7 +40,7 @@ def _reset_path_cache(monkeypatch) -> None:
 
 def _prepare_paths(monkeypatch, tmp_path: Path):
     workspace = tmp_path / "workspace"
-    gateway_dir = tmp_path / "infra" / "config"
+    gateway_dir = tmp_path / "gateway" / "config"
     monkeypatch.setenv("JIUWENSWARM_RUNTIME_PROFILE", "agentos")
     monkeypatch.setenv("JIUWENSWARM_GATEWAY_CONFIG_DIR", str(gateway_dir))
     monkeypatch.setattr(paths, "get_user_workspace_dir", lambda: workspace)
@@ -53,8 +53,7 @@ def _prepare_paths(monkeypatch, tmp_path: Path):
 def _prepare_same_path(monkeypatch, tmp_path: Path) -> Path:
     workspace = tmp_path / "workspace"
     monkeypatch.setenv("JIUWENSWARM_RUNTIME_PROFILE", "agentos")
-    # The reverted layout defaults to infra/config. Explicitly select the
-    # legacy shared file to exercise the in-place migration guard.
+    # 未启用配置拆分：Gateway 配置与共享配置同址（与 0.1.0 行为一致）。
     monkeypatch.setenv("JIUWENSWARM_GATEWAY_CONFIG_DIR", str(workspace / "config"))
     monkeypatch.setattr(paths, "get_user_workspace_dir", lambda: workspace)
     monkeypatch.setattr(paths, "get_agent_workspace_dir", lambda: tmp_path / "agent-workspace")
@@ -156,7 +155,7 @@ def test_startup_replaces_stock_config_from_legacy(monkeypatch, tmp_path: Path) 
     assert migrated["gateway"]["agent_client"]["type"] == "agentos_router"
 
 
-def test_startup_refuses_to_rewrite_shared_config_in_place(
+def test_startup_without_config_split_reads_shared_config_in_place(
     monkeypatch, tmp_path: Path
 ) -> None:
     shared = _prepare_same_path(monkeypatch, tmp_path)
@@ -164,20 +163,21 @@ def test_startup_refuses_to_rewrite_shared_config_in_place(
     original = yaml.safe_dump({"gateway": {"agent_client": {"type": "websocket"}}})
     shared.write_text(original, encoding="utf-8")
 
-    with pytest.raises(RuntimeError, match="refusing to rewrite"):
-        paths.prepare_runtime_workspace(cleanup_stale_descs=False)
+    paths.prepare_runtime_workspace(cleanup_stale_descs=False)
 
+    # 同址即未启用拆分：共享配置原样保留，Gateway 直接读取，不做模板投影。
     assert shared.read_text(encoding="utf-8") == original
     assert not list(shared.parent.glob("config.yaml.bak.*"))
 
 
-def test_startup_fails_fast_when_shared_config_is_missing(
+def test_startup_without_config_split_tolerates_missing_shared_config(
     monkeypatch, tmp_path: Path
 ) -> None:
     _prepare_same_path(monkeypatch, tmp_path)
 
-    with pytest.raises(RuntimeError, match="resolves to the same file"):
-        paths.prepare_runtime_workspace(cleanup_stale_descs=False)
+    paths.prepare_runtime_workspace(cleanup_stale_descs=False)
+
+    assert not (tmp_path / "workspace" / "config" / "config.yaml").exists()
 
 
 def test_startup_keeps_shared_agentos_config_in_place(

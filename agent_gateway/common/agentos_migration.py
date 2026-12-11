@@ -1,18 +1,18 @@
-"""AgentOS 一体机旧共享配置的启动期迁移。
+"""AgentOS 一体机共享配置的启动期投影（可选配置拆分）。
 
-旧版一体机只有 ``<workspace>/config/config.yaml``，Gateway 和 AS 共用。
-AGW 的默认 Gateway 配置目录是 ``<workspace>/config``；一体机部署脚本通过
-``JIUWENSWARM_GATEWAY_CONFIG_DIR`` 把 Gateway 配置指向
-``<workspace>/infra/config/config.yaml``，与 AS 共享配置分开。如果升级只做了
-``pip install`` + ``systemctl restart``，部署脚本不会执行，Gateway 可能读到
-旧共享配置（``agent_client.type`` 不是 ``agentos_router``）或找不到新路径。
+一体机上 Gateway 与 AgentServer 默认共用 ``<workspace>/config/config.yaml``
+（与 0.1.0 布局一致）：未设置 ``JIUWENSWARM_GATEWAY_CONFIG_DIR`` 时 Gateway
+直接读取共享配置，本模块不参与。部署脚本通过该环境变量把 Gateway 配置指向
+独立目录以启用拆分；若升级只做了 ``pip install`` + ``systemctl restart``，
+部署脚本不会执行，Gateway 可能读到旧共享配置（``agent_client.type`` 不是
+``agentos_router``）或缺少拆分后的配置。
 
-本模块在 Gateway 启动早期、配置加载之前，把旧共享配置投影到
+本模块在 Gateway 启动早期、配置加载之前，把共享配置投影到
 ``resources/config.agentos.yaml`` 模板，并写入部署脚本指定的 Gateway 路径。
 这样“部署参数不变”的升级可以零额外步骤完成；部署参数变化时仍应由部署脚本重新渲染。
 
-如果目标路径与旧共享配置解析到同一个文件（没有设置 override），本模块不会
-原地重写 AS 共享配置，调用方会 fail fast 要求部署脚本/override 指定独立目录。
+若目标路径与共享配置解析到同一个文件（未启用拆分时调用方不会进入本模块），
+本模块拒绝原地改写 AgentServer 共享配置并 fail fast。
 """
 
 from __future__ import annotations
@@ -164,8 +164,7 @@ def prepare_agentos_config(
                 "AgentOS Gateway config is missing and the legacy shared config "
                 f"path resolves to the same file ({config_file}). Set "
                 "JIUWENSWARM_GATEWAY_CONFIG_DIR to a dedicated Gateway config "
-                "directory (for the appliance deploy: <workspace>/infra/config) "
-                "and re-run the deploy script before starting Gateway."
+                "directory and re-run the deploy script before starting Gateway."
             )
         raise RuntimeError(
             "AgentOS Gateway config path resolves to the legacy shared config "

@@ -43,19 +43,17 @@ def _capture_faulthandler(monkeypatch):
 
 
 def test_new_faulthandler_log_is_owner_only(tmp_path, monkeypatch):
-    (tmp_path / "agent").mkdir()
     monkeypatch.setattr(debug_dump, "get_logs_dir", lambda: tmp_path)
 
     debug_dump._enable_faulthandler("gateway")
 
-    log = tmp_path / "agent" / "faulthandler-gateway.log"
+    log = tmp_path / "faulthandler-gateway.log"
     assert log.exists()
     assert _mode(log) == 0o600
 
 
 def test_existing_world_readable_faulthandler_log_is_tightened(tmp_path, monkeypatch):
-    (tmp_path / "agent").mkdir()
-    log = tmp_path / "agent" / "faulthandler-gateway.log"
+    log = tmp_path / "faulthandler-gateway.log"
     log.write_text("old\n", encoding="utf-8")
     log.chmod(0o644)
     monkeypatch.setattr(debug_dump, "get_logs_dir", lambda: tmp_path)
@@ -76,7 +74,7 @@ def test_async_dump_is_owner_only(tmp_path, monkeypatch):
 
 
 def test_existing_async_dumps_are_tightened_on_startup(tmp_path, monkeypatch):
-    dump_dir = tmp_path / "agent" / "async_dump"
+    dump_dir = tmp_path / "async_dump"
     dump_dir.mkdir(parents=True)
     old = dump_dir / "gateway_1_20260101_000000_000.txt"
     old.write_text("old\n", encoding="utf-8")

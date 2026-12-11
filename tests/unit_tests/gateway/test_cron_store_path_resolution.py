@@ -19,11 +19,14 @@ def workspace(tmp_path, monkeypatch):
     return tmp_path
 
 
-@pytest.mark.parametrize("domain", [".", "domain"], ids=["flat", "partitioned"])
-def test_cron_uses_dedicated_directory(workspace, domain):
-    gateway_dir = workspace / domain / "gateway"
+def test_cron_uses_dedicated_directory(workspace):
+    gateway_dir = workspace / "gateway"
     gateway_dir.mkdir(parents=True)
     (gateway_dir / "cron_jobs.json").write_text("{}", encoding="utf-8")
+    # 旧分区布局残留的 domain/gateway 不参与路径解析（路径不随目录存在性漂移）。
+    legacy_domain_dir = workspace / "domain" / "gateway"
+    (legacy_domain_dir / "cron").mkdir(parents=True)
+    (legacy_domain_dir / "cron" / "cron_jobs.json").write_text("{}", encoding="utf-8")
     assert get_cron_jobs_path() == gateway_dir / "cron" / "cron_jobs.json"
 
 
@@ -103,7 +106,7 @@ async def test_reload_reports_how_many_jobs_it_loaded(workspace):
     same with one job or none."""
     from agent_gateway.cron.store import CronJobStore
 
-    path = _write_job(workspace / "domain" / "agent" / "home" / "cron_jobs.json")
+    path = _write_job(workspace / "agent" / "home" / "cron_jobs.json")
     with _scheduler_logs() as records:
         await _scheduler(CronJobStore(path=path)).reload()
 
@@ -116,7 +119,7 @@ async def test_reload_warns_when_it_loads_nothing(workspace):
     """Zero jobs is a warning, not silence: it is the symptom of the bug."""
     from agent_gateway.cron.store import CronJobStore
 
-    missing = workspace / "domain" / "agent" / "home" / "cron_jobs.json"
+    missing = workspace / "agent" / "home" / "cron_jobs.json"
     with _scheduler_logs(logging.DEBUG) as records:
         await _scheduler(CronJobStore(path=missing)).reload()
 
@@ -130,7 +133,7 @@ async def test_a_store_vanishing_under_us_warns_by_name(workspace):
     read the same whether the file was edited or had vanished with the schedules."""
     from agent_gateway.cron.store import CronJobStore
 
-    path = _write_job(workspace / "domain" / "agent" / "home" / "cron_jobs.json")
+    path = _write_job(workspace / "agent" / "home" / "cron_jobs.json")
     scheduler = _scheduler(CronJobStore(path=path))
     await scheduler.reload()
     await scheduler._sync_store_revision()

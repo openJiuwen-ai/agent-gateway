@@ -119,7 +119,7 @@ def test_default_reuses_mother_handlers_and_remains_idempotent(tmp_path, monkeyp
 
 def test_default_without_mother_handlers_uses_default_and_gateway_paths(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path
     gateway_dir = tmp_path / "gateway-override"
     _patch_default_paths(monkeypatch, tmp_path, gateway_dir)
 
@@ -135,7 +135,7 @@ def test_default_without_mother_handlers_uses_default_and_gateway_paths(tmp_path
 
 def test_default_gateway_override_falls_back_when_not_writable(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path
     blocked_dir = tmp_path / "blocked"
     blocked_dir.write_text("not a directory", encoding="utf-8")
     _patch_default_paths(monkeypatch, tmp_path, blocked_dir)
