@@ -39,6 +39,11 @@ from agent_gateway.channel_manager.web.trusted_header_authenticator import (
 from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
+from agent_gateway.channel_manager.web.trace_agent_name import (
+    LEGACY_ACCESS_TOKEN_COOKIE,
+    USER_ACCESS_TOKEN_COOKIE,
+    TraceAgentNameLookup,
+)
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     new_web_proxy_client_session,
 )
@@ -160,11 +165,6 @@ def _ws_cluster_id(ws: Any) -> str:
     return _ws_cookie(ws, "cluster_id")
 
 
-# Manager 登录态会把 JWT 同步进这个 cookie，浏览器 new WebSocket 又无法设置
-# Authorization 头，所以 WS 握手只能靠它携带凭据。
-_WS_ACCESS_TOKEN_COOKIE = "openjiuwen_access_token"
-
-
 def _ws_authorization(ws: Any) -> str | None:
     """Return the upload credential carried by the WS handshake.
 
@@ -176,7 +176,7 @@ def _ws_authorization(ws: Any) -> str | None:
     header = _ws_header(ws, "authorization")
     if header:
         return header
-    token = _ws_cookie(ws, _WS_ACCESS_TOKEN_COOKIE)
+    token = _ws_cookie(ws, LEGACY_ACCESS_TOKEN_COOKIE)
     return f"Bearer {token}" if token else None
 
 
@@ -399,6 +399,7 @@ class WebChannel(BaseWsChannel):
         )
 
         self.delivery = WebDeliveryRegistry()
+        self.trace_agent_names = TraceAgentNameLookup()
         # 3rd-agent Web UI proxy: one northbound port per agent_type.
         self.web_proxy_enabled: bool = False
         self.web_proxy_auth_enabled: bool = True
@@ -2645,6 +2646,16 @@ class WebChannel(BaseWsChannel):
 
     # ── 内部实现 ──────────────────────────────────────────
 
+    async def _ws_trace_metadata(
+        self, ws: Any, routing: dict[str, str], params: dict[str, Any],
+        metadata: dict[str, Any] | None = None, *, prefetch_only: bool = False,
+    ) -> dict[str, Any] | None:
+        return await self.trace_agent_names.attach(
+            params=params, metadata=metadata, routing=routing, prefetch_only=prefetch_only,
+            cluster_id=_ws_cluster_id(ws), authorization=_ws_header(ws, "authorization"),
+            access_token=_ws_cookie(ws, USER_ACCESS_TOKEN_COOKIE) or _ws_cookie(ws, LEGACY_ACCESS_TOKEN_COOKIE),
+        )
+
     async def handle_connection(self, ws: Any, path: str | None = None) -> None:
         """Public entry for serving one accepted WebSocket (FastAPI adapter or tests)."""
         await self._connection_handler(ws, path=path)
@@ -2849,6 +2860,8 @@ class WebChannel(BaseWsChannel):
                 welcome["event"],
                 welcome_payload if isinstance(welcome_payload, dict) else {},
             )
+
+        await self._ws_trace_metadata(ws, _routing, {"mode": _mode}, prefetch_only=True)
 
         # 上报连接事件
         self.report_connect(ws)
@@ -3388,6 +3401,8 @@ class WebChannel(BaseWsChannel):
             include_user_id=True,
             extra=_extra,
         )
+        if method == ReqMethod.CHAT_SEND.value:
+            _meta = await self._ws_trace_metadata(ws, _routing, params, _meta)
         user_message = Message(
             id=req_id,
             type="req",

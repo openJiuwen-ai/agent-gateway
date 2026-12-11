@@ -10,7 +10,7 @@ import time
 import uuid
 from typing import Any
 
-from e2a.message import Message
+from e2a.message import Message, ReqMethod
 
 from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
 from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
@@ -36,6 +36,7 @@ from agent_gateway.channel_manager.web.trusted_header_authenticator import (
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
 from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
+from agent_gateway.channel_manager.web.trace_agent_name import LEGACY_ACCESS_TOKEN_COOKIE, USER_ACCESS_TOKEN_COOKIE
 from agent_gateway.channel_manager.web.outbound import (
     HttpJsonOutbound,
     HttpSseOutbound,
@@ -522,6 +523,21 @@ async def dispatch_http_request(
     # 与 WS 入站保持一致：协议包未发布的业务方法动态登记，避免被转发门禁短路。
     parse_req_method = getattr(channel, "parse_req_method", None) or WebChannel.parse_req_method
 
+    authorization = _get_header(hdrs, "authorization")
+    cluster_id = _cluster_id_cookie(hdrs)
+    metadata = _ext_attach(_meta, ext=ext)
+    if trust_tenant_headers and method in (ReqMethod.SESSION_CREATE.value, ReqMethod.CHAT_SEND.value):
+        metadata = await channel.trace_agent_names.attach(
+            params=params,
+            metadata=metadata,
+            prefetch_only=method == ReqMethod.SESSION_CREATE.value,
+            routing=_routing,
+            cluster_id=cluster_id,
+            authorization=authorization,
+            access_token=_cookie_value(hdrs, USER_ACCESS_TOKEN_COOKIE)
+            or _cookie_value(hdrs, LEGACY_ACCESS_TOKEN_COOKIE),
+        )
+
     user_message = Message(
         id=req_id,
         type="req",
@@ -536,7 +552,7 @@ async def dispatch_http_request(
         app_id=app_id,
         agent_ref={"mode": mode, "id": agent_id},
         user_id=user_id,
-        metadata=_ext_attach(_meta, ext=ext),
+        metadata=metadata,
     )
 
     await invoke_web_request(
@@ -547,7 +563,7 @@ async def dispatch_http_request(
         outbound=outbound,
         session_id=session_id,
         user_message=user_message,
-        authorization=_get_header(hdrs, "authorization") or None,
-        cluster_id=_cluster_id_cookie(hdrs) or None,
+        authorization=authorization or None,
+        cluster_id=cluster_id or None,
     )
     return outbound, req_id, session_id
