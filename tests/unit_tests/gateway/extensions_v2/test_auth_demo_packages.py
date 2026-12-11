@@ -19,45 +19,14 @@ from agent_gateway.extensions_v2.models import (
     GatewayRequestInput,
 )
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
+from tests.unit_tests.gateway.extensions_v2._auth_fakes import FakeChannel, FakeOutbound
 
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "gateway_auth_demo"
 DEMO_TOKEN = "demo-token"
 
 
-class FakeChannel:
-    channel_id = "web"
-
-    def __init__(self) -> None:
-        self.responses: list[dict] = []
-
-    async def ensure_ws_id(self, ws) -> str:
-        if not getattr(ws, "_jiuwen_ws_id", ""):
-            ws._jiuwen_ws_id = "ws-demo"
-        return ws._jiuwen_ws_id
-
-    def connection_user_id(self, ws):
-        return getattr(ws, "_user", None)
-
-    def routing_identity(self, ws):
-        return dict(getattr(ws, "_web_routing", {}) or {})
-
-    async def send_response(self, ws, req_id, *, ok, payload=None, error=None, code=None):
-        self.responses.append(
-            {"id": req_id, "ok": ok, "payload": payload or {}, "error": error, "code": code}
-        )
-
-
-class FakeOutbound:
-    def __init__(self) -> None:
-        self.frames: list[dict] = []
-        self._jiuwen_ws_id = "http-1"
-
-    def accept_frame(self, frame: dict) -> None:
-        self.frames.append(frame)
-
-
 async def _runtime(tmp_path) -> tuple[GatewayRuntime, FakeChannel]:
-    channel = FakeChannel()
+    channel = FakeChannel("ws-demo")
     runtime = GatewayRuntime(
         channel=channel,
         config=GatewayExtensionConfig(install_dir=FIXTURES, data_dir=tmp_path / "data"),

@@ -25,6 +25,7 @@ from agent_gateway.extensions_v2.models import (
 from agent_gateway.extensions_v2.registry import HandlerDeclaration
 from agent_gateway.extensions_v2 import runtime as runtime_module
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
+from tests.unit_tests.gateway.extensions_v2._auth_fakes import FakeChannel, FakeOutbound
 
 PACKAGE_ID = "gateway.auth.observer"
 EXAMPLES = Path(__file__).resolve().parents[4] / "examples" / "extensions"
@@ -33,40 +34,8 @@ OBSERVER_ROOT = EXAMPLES / "gateway-auth-observer"
 _OBSERVER_LOGGER_SUFFIX = "auth_observer.extension"
 
 
-class FakeChannel:
-    channel_id = "web"
-
-    def __init__(self) -> None:
-        self.responses: list[dict] = []
-
-    async def ensure_ws_id(self, ws) -> str:
-        if not getattr(ws, "_jiuwen_ws_id", ""):
-            ws._jiuwen_ws_id = "ws-observer"
-        return ws._jiuwen_ws_id
-
-    def connection_user_id(self, ws):
-        return getattr(ws, "_user", None)
-
-    def routing_identity(self, ws):
-        return dict(getattr(ws, "_web_routing", {}) or {})
-
-    async def send_response(self, ws, req_id, *, ok, payload=None, error=None, code=None):
-        self.responses.append(
-            {"id": req_id, "ok": ok, "payload": payload or {}, "error": error, "code": code}
-        )
-
-
-class FakeOutbound:
-    def __init__(self) -> None:
-        self.frames: list[dict] = []
-        self._jiuwen_ws_id = "http-observer"
-
-    def accept_frame(self, frame: dict) -> None:
-        self.frames.append(frame)
-
-
 async def _runtime(tmp_path, *, installed: bool = True) -> tuple[GatewayRuntime, FakeChannel]:
-    channel = FakeChannel()
+    channel = FakeChannel("ws-observer")
     runtime = GatewayRuntime(
         channel=channel,
         config=GatewayExtensionConfig(
@@ -100,7 +69,7 @@ async def _three_entries(runtime: GatewayRuntime) -> dict:
         query={"token": "secret-token", "user_id": "alice"},
     )
     frame = await runtime.intercept(_ws(), "r1", "chat.send", {"q": "hi"})
-    outbound = FakeOutbound()
+    outbound = FakeOutbound("http-observer")
     http = await runtime.intercept_http(
         method="chat.send", params={"x": 1}, request_id="h1", outbound=outbound
     )
@@ -185,7 +154,7 @@ async def test_http_dispatch_line_records_presence_only(tmp_path, caplog):
         with caplog.at_level(logging.INFO):
             await runtime.intercept_http(
                 method="session.create", params={}, user_id="alice", request_id="h1",
-                routing={"group_id": "g1", "bot_id": "b1"}, outbound=FakeOutbound(),
+                routing={"group_id": "g1", "bot_id": "b1"}, outbound=FakeOutbound("http-observer"),
             )
     finally:
         await runtime.shutdown()
@@ -213,7 +182,7 @@ async def test_log_lines_stay_readable_under_log_masking(tmp_path, caplog):
             )
             await runtime.intercept_http(
                 method="session.create", params={}, user_id="alice", request_id="h1",
-                routing={"group_id": "g1"}, outbound=FakeOutbound(),
+                routing={"group_id": "g1"}, outbound=FakeOutbound("http-observer"),
             )
     finally:
         await runtime.shutdown()
@@ -288,7 +257,7 @@ async def test_handshake_never_takes_over(tmp_path):
 @pytest.mark.asyncio
 async def test_http_dispatch_never_claims_a_verified_identity(tmp_path):
     runtime, _ = await _runtime(tmp_path)
-    outbound = FakeOutbound()
+    outbound = FakeOutbound("http-observer")
     try:
         handled, params, verified = await runtime.intercept_http(
             method="chat.send", params={"x": 1}, user_id="spoofed", outbound=outbound
