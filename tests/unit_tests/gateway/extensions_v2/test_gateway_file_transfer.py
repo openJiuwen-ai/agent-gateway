@@ -28,6 +28,7 @@ from agent_gateway.extensions_v2.webui.schema import validate_target
 from agent_gateway.extensions_v2.webui.models import (
     RenderMode, RenderNode, RenderTarget, UiActionOutput, UiRenderInput,
 )
+from tests.unit_tests.gateway.extensions_v2._channel_stub import channel as _channel
 
 PACKAGE = "test.theme"
 SLOT = "application.settings"
@@ -49,25 +50,6 @@ def _settings_items(package_id: str, instance_key: str = "main") -> list[dict]:
         {**slot, "id": "main", "location": {"menu": menu, "section": section}, "renderer": {"kind": "webui-tree"},
          "scope": "application", "instanceKey": instance_key},
     ]
-
-
-def _channel():
-    responses, events, sockets = [], [], {}
-
-    async def ensure_ws_id(ws):
-        ws._jiuwen_ws_id = getattr(ws, "name", "browser-1")
-        sockets[ws._jiuwen_ws_id] = ws
-        return ws._jiuwen_ws_id
-
-    async def send_event(ws, event, payload):
-        events.append((ws._jiuwen_ws_id, event, payload))
-
-    async def send_response(ws, req_id, *, ok, payload=None, error=None, code=None):
-        responses.append({"ok": ok, "payload": payload, "error": error, "code": code})
-
-    return SimpleNamespace(channel_id="web", responses=responses, events=events, ensure_ws_id=ensure_ws_id,
-                           connection_user_id=lambda ws: None, ws_by_id=sockets.get,
-                           send_event=send_event, send_response=send_response)
 
 
 class ThemePackage:

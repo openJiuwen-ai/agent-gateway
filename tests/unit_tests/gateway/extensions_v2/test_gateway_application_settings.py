@@ -20,31 +20,13 @@ from agent_gateway.extensions_v2.webui import host_settings
 from agent_gateway.extensions_v2.webui.models import (
     RenderMode, RenderNode, RenderTarget, UiActionOutput, UiRenderInput,
 )
+from tests.unit_tests.gateway.extensions_v2._channel_stub import channel as _channel
 
 SURFACE = RenderNode(component="MediaSurface", props={"kind": "html", "src": "/extension-assets/p/g/boot.html",
                                                       "title": "Boot"})
 PAGE = RenderNode(component="Box", children=(RenderNode(component="Text", props={"value": "Theme settings"}),))
 READY = {"launch_id": "launch-1", "first_visit": False, "reduced_motion": False, "preview": False}
 AUTH = {"authorization": "Bearer tk"}
-
-
-def _channel():
-    responses, events, sockets = [], [], {}
-
-    async def ensure_ws_id(ws):
-        ws._jiuwen_ws_id = getattr(ws, "name", "browser-1")
-        sockets[ws._jiuwen_ws_id] = ws
-        return ws._jiuwen_ws_id
-
-    async def send_event(ws, event, payload):
-        events.append((ws._jiuwen_ws_id, event, payload))
-
-    async def send_response(ws, req_id, *, ok, payload=None, error=None, code=None):
-        responses.append({"ok": ok, "payload": payload, "error": error, "code": code})
-
-    return SimpleNamespace(channel_id="web", responses=responses, events=events, ensure_ws_id=ensure_ws_id,
-                           connection_user_id=lambda ws: None, ws_by_id=sockets.get,
-                           send_event=send_event, send_response=send_response)
 
 
 def _settings_items(package_id: str, title: dict | None = None) -> list[dict]:
