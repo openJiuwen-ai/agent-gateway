@@ -25,10 +25,11 @@ A bug report should include the gateway version, OS and Python version, reproduc
 ## Submitting Pull Requests
 
 1. Fork [openJiuwen/agent-gateway](https://gitcode.com/openJiuwen/agent-gateway).
-2. Branch from `agent_os` (the repository will move to `develop` later):
+2. Branch from upstream `develop`:
 
 ```bash
-git checkout -b feature/your-feature-name origin/agent_os
+git fetch origin develop
+git checkout -b feature/your-feature-name origin/develop
 ```
 
 3. Make changes and verify locally:
@@ -45,14 +46,14 @@ bash scripts/build.sh      # verify packaging when needed
 git commit -s -m "feat(gateway): add xxx"
 ```
 
-5. Push the branch and open a PR following `.gitcode/PULL_REQUEST_TEMPLATE.md`, describing the problem, changes, and test results.
+5. Push the branch to your personal fork first, then open a PR against `openJiuwen/agent-gateway` (`develop` branch) following `.gitcode/PULL_REQUEST_TEMPLATE.md`, describing the problem, changes, test results, and linked Issue (`Fixes #<id>` when closing a standalone issue, or `Refs #<id>` when linking an umbrella tracking issue).
 
 ## Branch and Commit Conventions
 
-- Branch names: `feature/<name>`, `fix/<name>`, `docs/<name>`, `chore/<name>`
+- Branch names: `feature/<name>`, `fix/<name>`, `refactor/<name>`, `docs/<name>`, `chore/<name>` (or `codex/<name>` for AI-assisted branches)
 - Commit messages follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/): `<type>(<scope>): <summary>`
 - Common types: `feat`, `fix`, `docs`, `refactor`, `test`, `chore`
-- One PR should do one thing; avoid unrelated formatting or refactoring
+- Scope commits and PRs at module granularity: one PR per module/concern with a single signed-off commit (avoiding `stat/needs-squash`), without unrelated formatting or cross-module refactoring
 
 ## Code Standards
 

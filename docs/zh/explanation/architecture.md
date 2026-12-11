@@ -41,15 +41,14 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 
 | 模块 | 职责 |
 | --- | --- |
-| `app_gateway.py` | 进程入口：启动编排、AgentServer 连接与重试、频道配置应用、工作区锁、后台任务生命周期 |
-| `channel_manager/` | 频道注册、懒加载与消息分发；`web/`、`tui/`、`im_platforms/`、`protocol/`（ACP、A2A、SSH、web proxy） |
-| `message_handler/` | 消息归一化、命令解析、会话加入/退出、演进审批等处理逻辑 |
-| `routing/` | AgentServer 客户端、E2A 转发、路由绑定、会话映射与多实例路由 |
-| `cron/` | 定时任务存储、调度器与命令回执；任务由 AgentServer 执行 |
-| `heartbeat/`、`health_check/` | 周期性健康检查与心跳，暴露 Gateway / AgentServer 状态 |
-| `im_pipeline/` | IM 入站/出站适配与媒体处理 |
-| `extensions/` | 扩展注册、认证等可插拔能力 |
-| `embedded/` | 内置运行时适配：agent 预热、附件、会话、HarmonyOS 等 |
+| `app_gateway.py`、`startup/`、`application/`、`transport/` | 进程入口、装配根、分阶段启停编排与 uvicorn 监听管理 |
+| `channel_manager/`、`im_pipeline/`、`message_handler/` | 北向频道注册与惰性加载（`web/`、`tui/`、`im_platforms/`、`protocol/`）、IM 入站/出站媒体管道、命令与会话处理 |
+| `routing/`、`southbound/` | E2A 转发、会话与路由绑定、南向传输与编排（delegated / managed）及内部契约 |
+| `cron/`、`heartbeat/`、`health_check/`、`config_poll/`、`hooks/`、`runtime/` | 定时任务存储与调度、心跳与健康检查、配置轮询、生命周期钩子与运行时共享模型 |
+| `storage/`、`storage_assembly/`、`config/` | Persistent / Ephemeral 存储屏蔽层、按版本形态装配与配置 Repository |
+| `auth/`、`enterprise/` | 统一认证闸门与会话凭据、企业版控制/数据平面及 `is_enterprise()` 边界 |
+| `extensions/`、`extensions_v2/` | V1 场景扩展（AgentOS、ADX 等）与 V2 扩展运行时及 WebUI 宿主桥接 |
+| `common/`、`resources/` | 无状态公共工具（环境变量、配置、日志、TLS、密钥持久化等）与内置静态资源 |
 
 ## 启动顺序
 
