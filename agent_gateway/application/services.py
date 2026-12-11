@@ -319,8 +319,8 @@ async def assemble_services(
     await message_handler.start_forwarding()
 
     # IM Pipeline 初始化（数字分身）
-    from agent_gateway.im_pipeline.im_inbound import IMInboundPipeline
-    from agent_gateway.im_pipeline.im_outbound import IMOutboundPipeline
+    from agent_gateway.im_pipeline.inbound import IMInboundPipeline
+    from agent_gateway.im_pipeline.outbound import IMOutboundPipeline
     im_inbound = IMInboundPipeline()
     im_outbound = IMOutboundPipeline()
     message_handler.set_inbound_pipeline(im_inbound)

@@ -18,12 +18,12 @@ from unittest.mock import Mock
 
 from agent_gateway.im_pipeline import (
     IMAdapterRegistry,
-    im_inbound,
+    inbound as im_inbound,
     load_react_model_raw_config,
     resolve_im_model_settings,
 )
-from agent_gateway.im_pipeline.im_inbound import IMConversationProcessor
-from agent_gateway.im_pipeline.im_outbound import IMOutboundPipeline
+from agent_gateway.im_pipeline.inbound import IMConversationProcessor
+from agent_gateway.im_pipeline.outbound import IMOutboundPipeline
 
 
 class _Config(dict):
@@ -56,7 +56,7 @@ def test_import_keeps_llm_sdk_unloaded(tmp_path):
     result = subprocess.run(
         [sys.executable, '-c', '''
 import importlib, sys
-importlib.import_module('agent_gateway.im_pipeline.im_inbound')
+importlib.import_module('agent_gateway.im_pipeline.inbound')
 for module in ('openai', 'mcp'):
     assert module not in sys.modules, module
 '''], env=env, capture_output=True, text=True, timeout=25,
