@@ -12,12 +12,7 @@ from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpChannel, AcpChannelConfig
 from tests._support.contract_snapshot import assert_contract_baseline
-
-
-class DummyBus:
-    @staticmethod
-    async def publish_user_messages(msg):
-        return None
+from tests.unit_tests.channel._dummy_bus import DummyBus
 
 
 class FakeStdinBuffer:

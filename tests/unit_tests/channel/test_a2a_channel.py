@@ -10,12 +10,7 @@ from agent_gateway.channel_manager.protocol.a2a.a2a_connect import (
     _A2AAgentExecutor,
 )
 from tests._support.contract_snapshot import assert_contract_baseline
-
-
-class DummyBus:
-    @staticmethod
-    async def publish_user_messages(msg):
-        return None
+from tests.unit_tests.channel._dummy_bus import DummyBus
 
 
 class DummyPart:
