@@ -58,6 +58,19 @@ async def test_evict_previous_still_unlinks_old_keys() -> None:
     await channel.unregister_ws(ws)
 
 
+async def test_unregister_returns_affected_routing_keys() -> None:
+    channel = Channel(None, None)
+    ws = FakeWs()
+    first, second = _key("s1"), _key("s2")
+    await channel.register_ws(ws, first)
+    await channel.register_ws(ws, second)
+
+    affected = await channel.unregister_ws(ws)
+
+    assert affected == [first, second]
+    assert channel._clients_by_key == {}
+
+
 class _RecordingWs(FakeWs):
     def __init__(self) -> None:
         self.sent: list[str] = []

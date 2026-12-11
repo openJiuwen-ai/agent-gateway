@@ -120,6 +120,11 @@ class BaseWsChannel(BaseWebChannel):
         return self._ws_by_id.get(ws_id)
 
     def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> list[RoutingKey]:
+        """Remove ``ws`` from routing buckets and return the keys it left.
+
+        ``unregister_ws`` exposes those keys to channel subclasses; ``register_ws``
+        eviction only needs the removal side effect.
+        """
         removed: list[RoutingKey] = []
         for rk, ws_list in list(self._clients_by_key.items()):
             try:
