@@ -812,16 +812,8 @@ class WebSocketConnection:
                 operation.record_outcome("failed", reason="agent_response")
             response_delivered = True
             return resp
-        except asyncio.CancelledError:
-            if operation is not None:
-                operation.event("response.failed", {"reason": "cancelled"})
-                operation.record_outcome("cancelled", reason="cancelled")
-            raise
-        except Exception as exc:
-            if operation is not None:
-                operation.event("response.failed", {"error_type": type(exc).__name__})
-                operation.record_outcome("timeout" if isinstance(exc, AgentServerUnaryTimeout) else "failed",
-                                         reason=type(exc).__name__)
+        except (asyncio.CancelledError, Exception) as exc:
+            self._record_response_failure(operation, exc)
             raise
         finally:
             # 清理队列。unary 正常送达后不再立"已取消"标记：协议上每个
@@ -978,22 +970,27 @@ class WebSocketConnection:
             # The one-per-stream completion/cancellation INFO lives in
             # MessageHandler.process_stream (with total_chunks); do not print a
             # duplicate here.
-        except asyncio.CancelledError:
-            if operation is not None:
-                operation.event("response.failed", {"reason": "cancelled"})
-                operation.record_outcome("cancelled", reason="cancelled")
-            raise
-        except Exception as exc:
-            if operation is not None:
-                operation.event("response.failed", {"error_type": type(exc).__name__})
-                operation.record_outcome("timeout" if isinstance(exc, AgentServerUnaryTimeout) else "failed",
-                                         reason=type(exc).__name__)
+        except (asyncio.CancelledError, Exception) as exc:
+            self._record_response_failure(operation, exc)
             raise
         finally:
             # 清理队列；流式路径保留已取消标记：complete 之后仍可能有重复/迟到
             # chunk（见 _STREAM_TRAILING_MESSAGE_GRACE_SECONDS），复用同 rid 时
             # 需由接收循环丢弃，避免串进新等待者。
             await self._drain_and_remove_queue(rid, expected_queue=queue)
+
+    @staticmethod
+    def _record_response_failure(operation: Any | None, exc: BaseException) -> None:
+        if operation is None:
+            return
+        if isinstance(exc, asyncio.CancelledError):
+            operation.event("response.failed", {"reason": "cancelled"})
+            operation.record_outcome("cancelled", reason="cancelled")
+            return
+        error_type = type(exc).__name__
+        outcome = "timeout" if isinstance(exc, AgentServerUnaryTimeout) else "failed"
+        operation.event("response.failed", {"error_type": error_type})
+        operation.record_outcome(outcome, reason=error_type)
 
     async def _drain_and_remove_queue(
         self, rid: str, *, mark_cancelled: bool = True,
