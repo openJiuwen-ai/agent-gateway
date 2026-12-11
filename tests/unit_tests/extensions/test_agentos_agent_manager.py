@@ -21,7 +21,7 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     AgentApiError,
     AgentTimeoutError,
 )
-from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, AgentStatus
+from agent_gateway.extensions.agentos.agentos_router.models import AgentFailure, AgentInfo, AgentStatus
 
 
 @pytest.mark.asyncio
@@ -214,6 +214,26 @@ async def test_failed_create_records_structured_failure() -> None:
 
     with pytest.raises(AgentCreateFailed, match=r"AGENT_CREATE_FAILED\[PLATFORM_REJECTED\]"):
         await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+
+
+@pytest.mark.asyncio
+async def test_create_failed_from_creator_keeps_its_structured_failure() -> None:
+    agent_manager = AgentManager()
+    failure = AgentFailure(code="SANDBOX_CREATE_UNCERTAIN", message="uncertain", attempts=2, retryable=True)
+    raised = AgentCreateFailed("create uncertain", failure=failure)
+
+    async def creator(agent: AgentInfo) -> AgentInfo:
+        del agent
+        raise raised
+
+    with pytest.raises(AgentCreateFailed) as exc_info:
+        await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+
+    assert exc_info.value.failure is failure
+    assert exc_info.value.__cause__ is raised
+    failed = await agent_manager.list_user_agents("u1")
+    assert failed[0].info.failure is failure
+    assert failed[0].info.error == "uncertain"
 
 
 def test_classify_failure_marks_timeout_retryable() -> None:
