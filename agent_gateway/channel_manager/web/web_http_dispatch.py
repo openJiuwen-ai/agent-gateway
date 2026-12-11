@@ -19,8 +19,8 @@ from agent_gateway.channel_manager.web.asset_publish_auth import (
     publish_auth_mode,
     verify_publish_identity,
 )
-from agent_gateway.channel_manager.web.invoke import (dispatch_web_request as invoke_web_request)
-from agent_gateway.channel_manager.web.outbound import (HttpJsonOutbound, HttpSseOutbound, bind_http_session)
+from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
+from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound, bind_http_session
 from agent_gateway.channel_manager.web.trusted_header_authenticator import (
     TrustedHeaderAuthenticator,
     routing_identity_from_headers,
@@ -29,10 +29,10 @@ from agent_gateway.common.protocol_ids import validate_swarmflow_control_params
 from agent_gateway.common.protocol_methods import SWARMFLOW_CONTROL_METHODS
 from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
 from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
-from agent_gateway.common.request_identity import (read_cookie_value, read_header_value, resolve_auth_session)
+from agent_gateway.common.request_identity import read_cookie_value, read_header_value, resolve_auth_session
 from agent_gateway.common.request_method import ASSET_PUBLISH_CONTEXT_FIELDS, ASSET_PUBLISH_PATHS
 from agent_gateway.enterprise import is_enterprise
-from agent_gateway.enterprise.user_plane_auth.enabled import (user_plane_enabled, user_plane_gates_method)
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
 

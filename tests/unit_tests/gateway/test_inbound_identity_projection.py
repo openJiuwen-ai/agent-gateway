@@ -105,7 +105,7 @@ def test_resolve_auth_session_source_priority(headers, query, expected) -> None:
 
 
 def test_shared_header_and_cookie_readers_normalize_case_and_paired_quotes() -> None:
-    from agent_gateway.channel_manager.web import (trusted_header_authenticator as trusted_mod)
+    from agent_gateway.channel_manager.web import trusted_header_authenticator as trusted_mod
     from agent_gateway.channel_manager.web import web_connect, web_http_dispatch
 
     headers = {
