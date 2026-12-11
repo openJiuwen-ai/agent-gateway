@@ -51,6 +51,20 @@ def _is_chat_content_frame(frame: dict, payload: object) -> bool:
     return bool(payload.get("content"))
 
 
+def _record_traced_frame_sent(frame: Any, send_started: float) -> None:
+    if not isinstance(frame, _TraceFrame):
+        return
+    queue_wait_ms = (send_started - frame.enqueued_at) * 1000
+    send_ms = (time.monotonic() - send_started) * 1000
+    frame.operation.written_frames += 1
+    frame.operation.client_queue_wait_ms += queue_wait_ms
+    frame.operation.client_send_ms += send_ms
+    frame.operation.event("client.write.first", {"queue_wait_ms": queue_wait_ms, "send_ms": send_ms})
+    if _is_chat_content_frame(frame, frame.get("payload")):
+        frame.operation.event("client.first_content")
+    frame.operation.release_delivery(count=frame.pending_count)
+
+
 class BaseWsChannel(BaseWebChannel):
     """WebSocket 通道共享基类。
 
@@ -474,18 +488,7 @@ class BaseWsChannel(BaseWebChannel):
                 try:
                     send_started = time.monotonic()
                     await asyncio.wait_for(ws.send(wire), timeout=10.0)
-                    if isinstance(frame, _TraceFrame):
-                        frame.operation.written_frames += 1
-                        frame.operation.client_queue_wait_ms += (send_started - frame.enqueued_at) * 1000
-                        frame.operation.client_send_ms += (time.monotonic() - send_started) * 1000
-                        frame.operation.event("client.write.first", {
-                            "queue_wait_ms": (send_started - frame.enqueued_at) * 1000,
-                            "send_ms": (time.monotonic() - send_started) * 1000,
-                        })
-                        payload = frame.get("payload")
-                        if _is_chat_content_frame(frame, payload):
-                            frame.operation.event("client.first_content")
-                        frame.operation.release_delivery(count=frame.pending_count)
+                    _record_traced_frame_sent(frame, send_started)
                 except asyncio.TimeoutError:
                     if isinstance(frame, _TraceFrame):
                         frame.operation.release_delivery(reason="send_timeout", count=frame.pending_count)
