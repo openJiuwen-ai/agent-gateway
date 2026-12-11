@@ -20,6 +20,9 @@ from agent_gateway.extensions_v2.webui import host_settings
 from agent_gateway.extensions_v2.webui.models import (
     RenderMode, RenderNode, RenderTarget, UiActionOutput, UiRenderInput,
 )
+from tests.unit_tests.gateway.extensions_v2._settings_contributions import (
+    settings_items as _settings_items,
+)
 
 SURFACE = RenderNode(component="MediaSurface", props={"kind": "html", "src": "/extension-assets/p/g/boot.html",
                                                       "title": "Boot"})
@@ -45,19 +48,6 @@ def _channel():
     return SimpleNamespace(channel_id="web", responses=responses, events=events, ensure_ws_id=ensure_ws_id,
                            connection_user_id=lambda ws: None, ws_by_id=sockets.get,
                            send_event=send_event, send_response=send_response)
-
-
-def _settings_items(package_id: str, title: dict | None = None) -> list[dict]:
-    """An S_18 settings menu after the host Extensions module, with one application-scoped page."""
-    title = title or {"zh": "主题", "en": "Theme"}
-    menu, section = f"{package_id}::menu", f"{package_id}::section"
-    slot = {"type": "web.slot.contribution", "slot": "application.settings"}
-    return [
-        {**slot, "id": "menu", "kind": "menu", "location": {"after": "extensions"}, "title": title, "icon": "image"},
-        {**slot, "id": "section", "kind": "section", "location": {"menu": menu}, "title": title},
-        {**slot, "id": "main", "location": {"menu": menu, "section": section}, "renderer": {"kind": "webui-tree"},
-         "scope": "application", "instanceKey": "main"},
-    ]
 
 
 class Package:
