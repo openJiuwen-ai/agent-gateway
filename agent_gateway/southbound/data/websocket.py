@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from dataclasses import asdict, replace
 from time import monotonic
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, NamedTuple
 from urllib.parse import urlsplit
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
@@ -105,6 +105,17 @@ class _ReceiverFailure:
 
 class RequestNotSentError(RuntimeError):
     """The connection was retired before the request could be written."""
+
+
+class _RequestTransport(NamedTuple):
+    """A registered request: what the scoped send, wait and cleanup steps need."""
+
+    generation: int
+    rid: str
+    queue: asyncio.Queue
+    operation: Any | None
+    wire_envelope: E2AEnvelope
+    timeout: float  # 非流式等待上限；流式路径不使用。
 
 
 def _wire_request_id_key(request_id: Any) -> str:
@@ -713,43 +724,44 @@ class WebSocketConnection:
         with bind_agent_request_trace(envelope):
             return await self._send_request_scoped(envelope, timeout=timeout)
 
-    async def _send_request_scoped(
+    async def _prepare_request_transport(
         self,
         envelope: E2AEnvelope,
         *,
+        is_stream: bool,
         timeout: float | None = None,
-    ) -> AgentResponse:
+    ) -> _RequestTransport:
         await self._ensure_connected_for_request()
         generation = self._connection_generation
         await self._prepare_envelope(envelope)
         self._check_request_connection(generation)
-        # 非流式 API 必须与 AgentServer 的 unary 路径一致；忽略信封上误带的 is_stream=True。
-        envelope.is_stream = False
+        envelope.is_stream = is_stream
         rid = _wire_request_id_key(envelope.request_id)
         # 调用方可显式覆盖等待上限（如 cron 任务的 timeout_seconds）；未指定时
         # 回退到客户端默认 600s。这样任务自身的超时真正生效，而非被内层默认值
         # 提前截断成裸 RuntimeError、跳过调用方的超时收尾（cancel 后端会话等）。
-        effective_timeout = (
-            float(timeout) if timeout is not None else _UNARY_REQUEST_TIMEOUT_SECONDS
-        )
+        # 与重构前一致：在登记响应队列之前换算，非法 timeout 不会留下已登记的队列。
+        effective_timeout = float(timeout) if timeout is not None else _UNARY_REQUEST_TIMEOUT_SECONDS
         sid = str(envelope.session_id or "")
         logger.debug(
-            "[E2A][out][nostream] request_id=%s channel=%s method=%s session_id=%s is_stream=%s",
+            "[E2A][out] request_id=%s channel=%s method=%s session_id=%s is_stream=%s",
             rid,
             envelope.channel,
             envelope.method,
             sid,
-            envelope.is_stream,
+            is_stream,
             extra={"session_id": sid} if sid else {},
         )
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) E2A: %s", _to_json(envelope.to_dict()))
+            logger.debug(
+                "[WebSocketAgentServerClient] 发送请求(is_stream=%s) E2A: %s", is_stream, _to_json(envelope.to_dict())
+            )
 
         if rid in self._message_queues:
             raise DuplicateRequestIdError(rid)
 
         # 创建该请求的消息队列
-        queue = asyncio.Queue()
+        queue: asyncio.Queue = asyncio.Queue()
         self._message_queues[rid] = queue
 
         operation = current_request_trace()
@@ -759,6 +771,22 @@ class WebSocketConnection:
         if operation is not None:
             wire_envelope = replace(envelope, channel_context=dict(envelope.channel_context or {}))
             inject_request_trace(wire_envelope)
+        return _RequestTransport(generation, rid, queue, operation, wire_envelope, effective_timeout)
+
+    async def _send_request_scoped(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        timeout: float | None = None,
+    ) -> AgentResponse:
+        # 非流式 API 必须与 AgentServer 的 unary 路径一致；忽略信封上误带的 is_stream=True。
+        transport = await self._prepare_request_transport(envelope, is_stream=False, timeout=timeout)
+        operation = transport.operation
+        effective_timeout = transport.timeout
+        generation = transport.generation
+        wire_envelope = transport.wire_envelope
+        rid = transport.rid
+        queue = transport.queue
 
         response_delivered = False
         try:
@@ -872,39 +900,12 @@ class WebSocketConnection:
     async def _send_request_stream_scoped(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
-        await self._ensure_connected_for_request()
-        generation = self._connection_generation
-        await self._prepare_envelope(envelope)
-        self._check_request_connection(generation)
-        envelope.is_stream = True
-        rid = _wire_request_id_key(envelope.request_id)
-        sid = str(envelope.session_id or "")
-        logger.debug(
-            "[E2A][out][stream] request_id=%s channel=%s method=%s session_id=%s is_stream=%s",
-            rid,
-            envelope.channel,
-            envelope.method,
-            sid,
-            envelope.is_stream,
-            extra={"session_id": sid} if sid else {},
-        )
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("[WebSocketAgentServerClient] 发送请求(流式) E2A: %s", _to_json(envelope.to_dict()))
-
-        if rid in self._message_queues:
-            raise DuplicateRequestIdError(rid)
-
-        # 创建该请求的消息队列
-        queue = asyncio.Queue()
-        self._message_queues[rid] = queue
-
-        operation = current_request_trace()
-        if not _operation_matches(operation, rid, envelope):
-            operation = None
-        wire_envelope = envelope
-        if operation is not None:
-            wire_envelope = replace(envelope, channel_context=dict(envelope.channel_context or {}))
-            inject_request_trace(wire_envelope)
+        transport = await self._prepare_request_transport(envelope, is_stream=True)
+        operation = transport.operation
+        generation = transport.generation
+        wire_envelope = transport.wire_envelope
+        rid = transport.rid
+        queue = transport.queue
 
         try:
             lock_started = monotonic()
