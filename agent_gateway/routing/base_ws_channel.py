@@ -119,6 +119,18 @@ class BaseWsChannel(BaseWebChannel):
         """按物理连接 ID 反查 ws，供扩展运行时判断连接是否存活。"""
         return self._ws_by_id.get(ws_id)
 
+    def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> list[RoutingKey]:
+        removed: list[RoutingKey] = []
+        for rk, ws_list in list(self._clients_by_key.items()):
+            try:
+                ws_list.remove(ws)
+            except ValueError:
+                continue
+            removed.append(rk)
+            if not ws_list:
+                del self._clients_by_key[rk]
+        return removed
+
     async def ensure_ws_id(self, ws: Any) -> str:
         """返回 ws 的物理连接 ID；未注册时补一个稳定 ID。
 
@@ -197,13 +209,7 @@ class BaseWsChannel(BaseWebChannel):
             # Web 普通请求（chat.send / history.get / session.create）不摘，
             # 让同一 ws 的多 session 在途流式输出互不干扰。
             if evict_previous:
-                for rk, ws_list in list(self._clients_by_key.items()):
-                    try:
-                        ws_list.remove(ws)
-                    except ValueError:
-                        continue
-                    if not ws_list:
-                        del self._clients_by_key[rk]
+                self._remove_ws_from_routing_buckets_locked(ws)
             bucket = self._clients_by_key.setdefault(routing_key, [])
             if ws not in bucket:
                 bucket.append(ws)
@@ -230,16 +236,8 @@ class BaseWsChannel(BaseWebChannel):
         若先取消 writer，队尾帧将永远送不出去（残留 bug）。ws 已断时 flush
         会快速失败退出，不会卡住。
         """
-        affected: list[RoutingKey] = []
         async with self._lock:
-            for rk, ws_list in list(self._clients_by_key.items()):
-                try:
-                    ws_list.remove(ws)
-                except ValueError:
-                    continue
-                affected.append(rk)
-                if not ws_list:
-                    del self._clients_by_key[rk]
+            affected = self._remove_ws_from_routing_buckets_locked(ws)
             # 清理 ws_id ↔ ws 映射
             ws_key = id(ws)
             ws_id = self._id_by_ws.pop(ws_key, None)
