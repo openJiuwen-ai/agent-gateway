@@ -19,7 +19,7 @@ from agent_gateway.channel_manager.im_platforms.platform_adapter.message import 
 from agent_gateway.channel_manager.im_platforms.wecom.wecom_im_adapter import (
     WecomIMPlatformAdapter,
 )
-from agent_gateway.im_pipeline.im_inbound import IMHistoryMessage
+from agent_gateway.im_pipeline.inbound import IMHistoryMessage
 
 ADAPTER_CASES = (
     (FeishuIMPlatformAdapter, "_my_open_id"),

@@ -29,7 +29,7 @@ from agent_gateway.routing.interaction_context import PendingInteraction
 if TYPE_CHECKING:
     from e2a.message import Message
 
-    from agent_gateway.im_pipeline.im_inbound import IMPlatformAdapter
+    from agent_gateway.im_pipeline.inbound import IMPlatformAdapter
 
 logger = logging.getLogger(__name__)
 
