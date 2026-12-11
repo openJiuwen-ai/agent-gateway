@@ -88,6 +88,7 @@ async def test_enable_uses_target_loader_outcome(enable, status):
 @pytest.mark.parametrize("final", ["active", "failed", "disabled", "removed"])
 async def test_pending_enable_waits_for_same_standalone_instance(enable, final):
     store, runtime, request = enable
+    runtime.config = replace(runtime.config, dependency_timeout=5.0)
     started = asyncio.Event()
 
     async def first_sync():

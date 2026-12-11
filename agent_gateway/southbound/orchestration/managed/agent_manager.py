@@ -305,25 +305,13 @@ class AgentRuntime:
             )
         return previous
 
-    def _commit_status_transition(
-        self,
-        target: AgentStatus,
-        reason: str,
-        next_info: AgentInfo,
-    ) -> None:
+    def _commit_status_transition(self, target: AgentStatus, reason: str, next_info: AgentInfo) -> None:
         previous = self._check_transition(target, reason)
         next_info.status = target
         next_info.updated_at = time.time()
         self.info = next_info
         if previous is not target:
-            _log_state_event(
-                self,
-                previous,
-                target,
-                reason,
-                event=AGENT_STATE_CHANGED_EVENT,
-                level=logging.INFO,
-            )
+            _log_state_event(self, previous, target, reason, event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO)
         self.creating_event.set()
 
     def mark_ready(
@@ -560,11 +548,7 @@ class AgentManager:
         runtime.task_count += 1
         runtime.touch()
 
-    def _get_matching_runtime_locked(
-        self,
-        key: AgentKey,
-        expected_agent_id: str | None = None,
-    ) -> AgentRuntime | None:
+    def _get_matching_runtime_locked(self, key: AgentKey, expected_agent_id: str | None = None) -> AgentRuntime | None:
         runtime = self._runtimes.get(key)
         if runtime is None:
             return None
@@ -572,23 +556,13 @@ class AgentManager:
             return None
         return runtime
 
-    def _pop_and_mark_deleted_locked(
-        self,
-        targets: Sequence[tuple[AgentKey, AgentRuntime]],
-        *,
-        reason: str,
-    ) -> None:
+    def _pop_and_mark_deleted_locked(self, targets: Sequence[tuple[AgentKey, AgentRuntime]], *, reason: str) -> None:
         for target_key, target_runtime in targets:
             self._runtimes.pop(target_key)
             target_runtime.mark_deleted(reason=reason)
 
     @staticmethod
-    def _is_stale_failed_runtime(
-        runtime: AgentRuntime,
-        *,
-        now: float,
-        threshold: float,
-    ) -> bool:
+    def _is_stale_failed_runtime(runtime: AgentRuntime, *, now: float, threshold: float) -> bool:
         return (
             runtime.is_failed()
             and runtime.task_count == 0
@@ -804,9 +778,7 @@ class AgentManager:
     async def is_current(self, runtime: AgentRuntime) -> bool:
         """Check that a snapshot still identifies the READY runtime for its key."""
         async with self._runtimes_lock:
-            current = self._get_matching_runtime_locked(
-                runtime.key, runtime.info.agent_id
-            )
+            current = self._get_matching_runtime_locked(runtime.key, runtime.info.agent_id)
             return bool(current is not None and current.is_ready())
 
     def _shared_sandbox_runtimes_locked(
@@ -958,9 +930,7 @@ class AgentManager:
         threshold = max(0.0, float(stale_after_seconds))
         async with self._runtimes_lock:
             runtime = self._get_matching_runtime_locked(key, expected_agent_id)
-            if runtime is None or not self._is_stale_failed_runtime(
-                runtime, now=time.time(), threshold=threshold
-            ):
+            if runtime is None or not self._is_stale_failed_runtime(runtime, now=time.time(), threshold=threshold):
                 return None
             self._pop_and_mark_deleted_locked([(key, runtime)], reason=reason)
             return runtime.snapshot()
