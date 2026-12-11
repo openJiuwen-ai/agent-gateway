@@ -123,17 +123,17 @@ def test_adx_traceparent_keeps_only_the_sampled_bit(flags, expected) -> None:
     which makes ADX discard the whole traceparent and derive its own trace, so
     ADX spans never join the Gateway trace. Nothing here reads that flag.
     """
-    from agent_gateway.trace_context import _adx_traceparent
+    from agent_gateway.trace_context import _normalize_outbound_trace_flags
 
     traceparent = f"00-{'a' * 32}-{'b' * 16}-{flags}"
-    assert _adx_traceparent(traceparent) == f"00-{'a' * 32}-{'b' * 16}-{expected}"
+    assert _normalize_outbound_trace_flags(traceparent) == f"00-{'a' * 32}-{'b' * 16}-{expected}"
 
 
 def test_adx_traceparent_leaves_malformed_values_alone() -> None:
-    from agent_gateway.trace_context import _adx_traceparent
+    from agent_gateway.trace_context import _normalize_outbound_trace_flags
 
-    assert _adx_traceparent("garbage") == "garbage"
-    assert _adx_traceparent("00-" + "a" * 32 + "-" + "b" * 16 + "-zz") == (
+    assert _normalize_outbound_trace_flags("garbage") == "garbage"
+    assert _normalize_outbound_trace_flags("00-" + "a" * 32 + "-" + "b" * 16 + "-zz") == (
         "00-" + "a" * 32 + "-" + "b" * 16 + "-zz")
 
 
