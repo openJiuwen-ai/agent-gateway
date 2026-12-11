@@ -28,6 +28,7 @@ from e2a.wire_codec import (
 
 from agent_gateway.enterprise.plane import require_gateway_link_profile
 from agent_gateway.southbound.data.rest_map import (
+    AssembledRestRequest,
     HttpMethodNotHandled,
     RestAssemblyError,
     assemble_rest_request,
@@ -66,23 +67,20 @@ _PUSH_TERMINATED_EVENT_TYPE = "gateway.push_terminated"
 _CANCELLED_RID_TTL_SECONDS = 2.0
 
 
-def _http_method_not_handled(envelope: E2AEnvelope, message: str) -> AgentResponse:
-    """没有专用网址时直接回给调用方，不再发往 Agent。"""
+def _error_agent_response(envelope: E2AEnvelope, *, message: str, code: str) -> AgentResponse:
     return AgentResponse(
         request_id=str(envelope.request_id or ""),
         channel_id=str(envelope.channel or "web"),
         ok=False,
-        payload={"error": message, "code": "HTTP_METHOD_NOT_HANDLED"},
+        payload={"error": message, "code": code},
     )
 
 
-def _http_method_not_handled_chunk(
-    envelope: E2AEnvelope, message: str
-) -> AgentResponseChunk:
+def _error_agent_chunk(envelope: E2AEnvelope, *, message: str, code: str) -> AgentResponseChunk:
     return AgentResponseChunk(
         request_id=str(envelope.request_id or ""),
         channel_id=str(envelope.channel or "web"),
-        payload={"error": message, "code": "HTTP_METHOD_NOT_HANDLED"},
+        payload={"error": message, "code": code},
         is_complete=True,
     )
 
@@ -368,6 +366,42 @@ class HttpSseConnection:
         self._cancelled_request_ids.clear()
         logger.info("[HttpSseAgentServerClient] 已断开")
 
+    async def _prepare_rest_call(
+        self, envelope: E2AEnvelope, *, base_url: str | None, is_stream: bool,
+    ) -> tuple[AssembledRestRequest | None, tuple[str, str] | None]:
+        mode = "stream" if is_stream else "unary"
+        api_root = self._resolve_api_root(base_url)
+        envelope.is_stream = is_stream
+        try:
+            assembled = await self._assemble_request(envelope, api_root)
+        except HttpMethodNotHandled as exc:
+            logger.info(
+                "[E2A][out][http][%s] request_id=%s method=%s 没有 HTTP 处理",
+                mode,
+                envelope.request_id,
+                envelope.method,
+            )
+            return None, (str(exc), "HTTP_METHOD_NOT_HANDLED")
+        except RestAssemblyError as exc:
+            logger.info(
+                "[E2A][out][http][%s] request_id=%s method=%s REST 组装失败: %s",
+                mode,
+                envelope.request_id,
+                envelope.method,
+                exc,
+            )
+            return None, (str(exc), "BAD_REQUEST")
+        logger.info(
+            "[E2A][out][http][%s] request_id=%s method=%s %s %s rpc=%s",
+            mode,
+            str(envelope.request_id or ""),
+            envelope.method,
+            assembled.verb,
+            assembled.url,
+            assembled.used_rpc_fallback,
+        )
+        return assembled, None
+
     async def send_request(
         self,
         envelope: E2AEnvelope,
@@ -375,41 +409,13 @@ class HttpSseConnection:
         base_url: str | None = None,
         timeout: float | None = None,
     ) -> AgentResponse:
-        api_root = self._resolve_api_root(base_url)
-        envelope.is_stream = False
-        try:
-            assembled = await self._assemble_request(envelope, api_root)
-        except HttpMethodNotHandled as exc:
-            logger.info(
-                "[E2A][out][http][unary] request_id=%s method=%s 没有 HTTP 处理",
-                envelope.request_id,
-                envelope.method,
-            )
-            return _http_method_not_handled(envelope, str(exc))
-        except RestAssemblyError as exc:
-            logger.info(
-                "[E2A][out][http][unary] request_id=%s method=%s REST 组装失败: %s",
-                envelope.request_id,
-                envelope.method,
-                exc,
-            )
-            return AgentResponse(
-                request_id=str(envelope.request_id or ""),
-                channel_id=str(envelope.channel or "web"),
-                ok=False,
-                payload={"error": str(exc), "code": "BAD_REQUEST"},
-            )
+        assembled, error = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=False)
+        if error is not None or assembled is None:
+            message, code = error or ("REST assembly failed", "BAD_REQUEST")
+            return _error_agent_response(envelope, message=message, code=code)
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
-        logger.info(
-            "[E2A][out][http][unary] request_id=%s method=%s %s %s rpc=%s",
-            rid,
-            envelope.method,
-            assembled.verb,
-            assembled.url,
-            assembled.used_rpc_fallback,
-        )
         response = await http.request(
             assembled.verb,
             assembled.url,
@@ -475,43 +481,14 @@ class HttpSseConnection:
     async def send_request_stream(
         self, envelope: E2AEnvelope, *, base_url: str | None = None
     ) -> AsyncIterator[AgentResponseChunk]:
-        api_root = self._resolve_api_root(base_url)
-        envelope.is_stream = True
-        try:
-            assembled = await self._assemble_request(envelope, api_root)
-        except HttpMethodNotHandled as exc:
-            logger.info(
-                "[E2A][out][http][stream] request_id=%s method=%s 没有 HTTP 处理",
-                envelope.request_id,
-                envelope.method,
-            )
-            yield _http_method_not_handled_chunk(envelope, str(exc))
-            return
-        except RestAssemblyError as exc:
-            logger.info(
-                "[E2A][out][http][stream] request_id=%s method=%s REST 组装失败: %s",
-                envelope.request_id,
-                envelope.method,
-                exc,
-            )
-            yield AgentResponseChunk(
-                request_id=str(envelope.request_id or ""),
-                channel_id=str(envelope.channel or "web"),
-                payload={"error": str(exc), "code": "BAD_REQUEST"},
-                is_complete=True,
-            )
+        assembled, error = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=True)
+        if error is not None or assembled is None:
+            message, code = error or ("REST assembly failed", "BAD_REQUEST")
+            yield _error_agent_chunk(envelope, message=message, code=code)
             return
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
-        logger.info(
-            "[E2A][out][http][stream] request_id=%s method=%s %s %s rpc=%s",
-            rid,
-            envelope.method,
-            assembled.verb,
-            assembled.url,
-            assembled.used_rpc_fallback,
-        )
         # Concurrent streams for the same session must coexist (parent chat +
         # steer short receipt). Never cancel a peer stream when opening another.
         timeout = httpx.Timeout(_STREAM_READ_TIMEOUT, connect=_CONNECT_TIMEOUT_SECONDS)
