@@ -42,6 +42,7 @@ def _redis_client() -> Any | None:
 
 def _create_persistent() -> PersistentStore:
     if is_enterprise():
+        from agent_gateway.enterprise.plane import load_gateway_link_profile
         from agent_gateway.storage.backends.db.persistent_store import (
             DbPersistentBackend,
         )
@@ -52,7 +53,7 @@ def _create_persistent() -> PersistentStore:
 
         assert_replicas_db_compat()
         return DbPersistentBackend(
-            GatewayDbConnection(),
+            GatewayDbConnection(link_profile=load_gateway_link_profile()),
             build_gateway_store_registry(),
         )
 
@@ -337,6 +338,13 @@ async def start_gateway_storage(
         logger.warning(
             "[StorageAssembly] enterprise storage repositories disabled by flag"
         )
+        from agent_gateway.enterprise.plane import load_gateway_link_profile
+
+        # Binding verification is required even when all repositories are disabled.
+        if load_gateway_link_profile() is not None:
+            ctx = create_gateway_storage_context(cfg)
+            await ctx.persistent()
+            return ctx
         return None
     try:
         from agent_gateway.config.audit.access import (

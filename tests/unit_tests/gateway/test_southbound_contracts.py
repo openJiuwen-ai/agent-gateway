@@ -8,7 +8,7 @@ import pytest
 from e2a.agent_models import AgentResponse
 from e2a.models import E2AEnvelope
 
-from agent_gateway.common.security.link_mtls import MTLSDeploymentIdentity
+from openjiuwen_runtime.foundation.security.link_mtls_config import MTLSDeploymentIdentity
 from agent_gateway.southbound.contracts import (
     ConnectionTarget, DeliveryState, Source, Sourced, TransportError, TransportKind,
 )

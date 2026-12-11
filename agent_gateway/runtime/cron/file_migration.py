@@ -9,6 +9,7 @@ from pathlib import Path
 
 import portalocker
 
+from agent_gateway.common import paths
 from agent_gateway.common.paths import get_legacy_cron_jobs_path
 
 
@@ -17,9 +18,15 @@ def migrate_legacy_cron_files(destination: Path) -> None:
     if destination.exists() and destination.with_name("cron_lifecycle_owners.json").exists():
         return
 
-    legacy = get_legacy_cron_jobs_path()
     destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with portalocker.Lock(str(destination) + ".migration.lock", timeout=10):
+        previous = paths.get_user_workspace_dir() / "gateway" / "cron" / "cron_jobs.json"
+        # The previous Gateway store may have changed since its initial import
+        # from agent/home. Use its jobs and lifecycle registry as one source.
+        legacy = (
+            previous if previous != destination and previous.is_file()
+            else get_legacy_cron_jobs_path()
+        )
         for source, target, key in (
             (legacy, destination, "jobs"),
             (

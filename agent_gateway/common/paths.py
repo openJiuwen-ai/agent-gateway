@@ -230,7 +230,7 @@ def get_interactions_dir() -> Path:
 
 def get_gateway_cron_dir() -> Path:
     """Return the Gateway-owned cron state directory, outside the Agent home."""
-    return get_user_workspace_dir() / "gateway" / "cron"
+    return get_profile_data_dir() / "gateway" / "cron"
 
 
 def get_cron_jobs_path() -> Path:

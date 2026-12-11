@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Generic, TypeVar
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 
 if TYPE_CHECKING:
-    from agent_gateway.common.security.link_mtls import MTLSDeploymentIdentity
+    from openjiuwen_runtime.foundation.security.link_mtls_config import MTLSDeploymentIdentity
 
 
 class TransportKind(str, Enum):

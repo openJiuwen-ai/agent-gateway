@@ -106,7 +106,7 @@ health_check:
 | `<root>/profile/agent/sessions/` | Session data (written by the AgentServer) |
 | `<root>/logs/agent/` | Gateway, AgentServer, and combined logs |
 | `<root>/.gateway.lock` | Workspace singleton lock |
-| `<root>/profile/agent/home/cron_jobs.json` | Cron job store (maintained by the gateway) |
+| `<root>/profile/gateway/cron/cron_jobs.json` | Cron job store (maintained by the gateway) |
 
 `<root>` is `AGENT_GATEWAY_DATA_DIR` when set, otherwise `AGENT_GATEWAY_HOME/.jiuwenswarm`.
 
