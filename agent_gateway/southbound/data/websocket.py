@@ -790,7 +790,7 @@ class WebSocketConnection:
 
         response_delivered = False
         try:
-            await self._write_traced_wire_envelope(generation, wire_envelope, operation, is_stream=False)
+            await self._write_traced_wire_envelope(generation, wire_envelope, operation)
 
             response_started = monotonic()
             try:
@@ -829,7 +829,7 @@ class WebSocketConnection:
             await self._drain_and_remove_queue(rid, mark_cancelled=not response_delivered, expected_queue=queue)
 
     async def _write_traced_wire_envelope(
-        self, generation: int, wire_envelope: E2AEnvelope, operation: Any | None, *, is_stream: bool
+        self, generation: int, wire_envelope: E2AEnvelope, operation: Any | None
     ) -> None:
         lock_started = monotonic()
         send_started = None
@@ -842,7 +842,9 @@ class WebSocketConnection:
                 payload = _e2a_to_wire(wire_envelope)
                 if logger.isEnabledFor(logging.DEBUG):
                     logger.debug(
-                        "[WebSocketAgentServerClient] 发送请求(is_stream=%s) payload: %s", is_stream, _to_json(payload)
+                        "[WebSocketAgentServerClient] 发送请求(is_stream=%s) payload: %s",
+                        wire_envelope.is_stream,
+                        _to_json(payload),
                     )
                 send_started = monotonic()
                 await self._send_wire_payload(payload)
@@ -923,7 +925,7 @@ class WebSocketConnection:
         queue = transport.queue
 
         try:
-            await self._write_traced_wire_envelope(generation, wire_envelope, operation, is_stream=True)
+            await self._write_traced_wire_envelope(generation, wire_envelope, operation)
             response_started = monotonic()
             # 从队列中接收流式响应
             chunk_count = 0
