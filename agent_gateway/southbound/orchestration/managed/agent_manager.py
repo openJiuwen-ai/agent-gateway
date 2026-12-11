@@ -1062,18 +1062,6 @@ class AgentManager:
                 rebuild_pending=str(exc) if isinstance(exc, AgentRebuildPending) else None,
             )
             raise
-        except AgentCreateFailed as exc:
-            failure = exc.failure or classify_failure(exc)
-            await self._mark_creator_failed(
-                key,
-                exc,
-                owner_runtime=owner_runtime,
-                failure=failure,
-            )
-            raise AgentCreateFailed(
-                format_failure(failure, key_desc=key_desc),
-                failure=failure,
-            ) from exc
         except Exception as exc:
             failure = classify_failure(exc)
             await self._mark_creator_failed(
