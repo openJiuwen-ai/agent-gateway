@@ -122,8 +122,10 @@ class AdxControlClient:
             attributes={'http.request.method': method, 'adx.path': path},
         ) as operation:
             if operation is not None:
-                operation.set_attribute('adx.request_id', str(request_id or ''))
-                operation.set_attribute('adx.operation_id', str(operation_id or ''))
+                if request_id:
+                    operation.set_attribute('adx.request_id', str(request_id))
+                if operation_id:
+                    operation.set_attribute('adx.operation_id', str(operation_id))
             return await self._request_impl(
                 method, path, body=body, request_id=request_id, operation_id=operation_id,
                 params=params, missing_ok=missing_ok, trace_id=trace_id, operation=operation,

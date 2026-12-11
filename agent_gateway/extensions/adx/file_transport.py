@@ -62,8 +62,6 @@ async def file_request(control, environment: str, method: str, path: str, *,
         'Authorization': 'Bearer ' + control.config.token,
         'Accept-Encoding': 'identity',
     }, None)
-    # Only mint an opaque id when no Gateway span could supply a real one.
-    headers.setdefault('X-Trace-Id', str(uuid4()))
     if method == 'POST':
         headers['Content-Type'] = 'application/octet-stream'
     if byte_range:
