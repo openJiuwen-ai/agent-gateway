@@ -61,6 +61,15 @@ class _FakeHTTP:
             {"ok": True, "payload": {}, "request_id": envelope.request_id},
         )()
 
+    async def clear_stream_cancelled(self, _request_id: str) -> None:
+        return None
+
+    async def send_request_stream(self, envelope, *, base_url=None):
+        self.sent.append(base_url)
+        if len(self.sent) == 1 and self._first_error is not None:
+            raise self._first_error
+        yield type("_Chunk", (), {"payload": {}, "request_id": envelope.request_id, "is_complete": True})()
+
 
 class _Envelope:
     """够 identity_from_envelope 用的最小信封。"""
@@ -133,6 +142,34 @@ def test_connect_failures_are_always_resent(patched_identity, error):
 
     asyncio.run(client.send_request(_Envelope("session.create")))
 
+    assert http.sent == ["http://pod1:8766", "http://pod2:8766"]
+
+
+def test_stream_read_error_before_first_chunk_is_not_resent_for_non_idempotent(patched_identity):
+    route, http = _FakeRoute(), _FakeHTTP(httpx.ReadError("response lost"))
+    client = _make_client(route, http)
+    client._touch_interval_seconds = 0.0
+
+    async def _collect():
+        return [chunk async for chunk in client.send_request_stream(_Envelope("chat.send"))]
+
+    with pytest.raises(httpx.ReadError):
+        asyncio.run(_collect())
+
+    assert http.sent == ["http://pod1:8766"]
+
+
+def test_stream_connect_failure_before_first_chunk_reroutes(patched_identity):
+    route, http = _FakeRoute(), _FakeHTTP(httpx.ConnectError("refused"))
+    client = _make_client(route, http)
+    client._touch_interval_seconds = 0.0
+
+    async def _collect():
+        return [chunk async for chunk in client.send_request_stream(_Envelope("chat.send"))]
+
+    chunks = asyncio.run(_collect())
+
+    assert len(chunks) == 1
     assert http.sent == ["http://pod1:8766", "http://pod2:8766"]
 
 

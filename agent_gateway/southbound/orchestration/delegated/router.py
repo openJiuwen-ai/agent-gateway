@@ -506,6 +506,31 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={},
         )
 
+    def _should_reroute_after_error(
+        self,
+        exc: BaseException,
+        *,
+        envelope: E2AEnvelope,
+        session_id: str,
+        kind: str,
+        reroute_reason: str,
+        already_progressed: bool = False,
+    ) -> bool:
+        if already_progressed or not _is_http_retryable(exc):
+            return False
+        if not _may_resend(exc, str(envelope.method or "")):
+            logger.warning(
+                "[RuntimeRouted] %s http failed but NOT resent "
+                "(may have executed): method=%s session=%s err=%s",
+                kind,
+                envelope.method,
+                session_id,
+                exc,
+            )
+            return False
+        logger.warning("[RuntimeRouted] %s, re-route: session=%s err=%s", reroute_reason, session_id, exc)
+        return True
+
     async def send_request(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
@@ -598,25 +623,17 @@ class DelegatedRouter(SouthboundAgentClient):
                 envelope, base_url=base_url, timeout=timeout,
             )
         except Exception as exc:
-            if not _is_http_retryable(exc):
-                raise
-            if not _may_resend(exc, str(envelope.method or "")):
-                # 请求可能已被 Pod 执行，只是响应丢了（ReadError/ReadTimeout/5xx）。
-                # 对 session.create、session.rename、command.* 这类方法重发会造成
-                # 重复创建/重复执行，宁可把错误交给调用方重试（由人决定）。
-                logger.warning(
-                    "[RuntimeRouted] unary http failed but NOT resent "
-                    "(may have executed): method=%s session=%s err=%s",
-                    envelope.method,
-                    session_id,
-                    exc,
-                )
-                raise
-            logger.warning(
-                "[RuntimeRouted] unary http failed, re-route: session=%s err=%s",
-                session_id,
+            # 请求可能已被 Pod 执行，只是响应丢了（ReadError/ReadTimeout/5xx）。
+            # 对 session.create、session.rename、command.* 这类方法重发会造成
+            # 重复创建/重复执行，宁可把错误交给调用方重试（由人决定）。
+            if not self._should_reroute_after_error(
                 exc,
-            )
+                envelope=envelope,
+                session_id=session_id,
+                kind="unary",
+                reroute_reason="unary http failed",
+            ):
+                raise
             base_url, route_id = await self._route_with_retry(
                 session_id=session_id,
                 group_id=group_id,
@@ -745,25 +762,18 @@ class DelegatedRouter(SouthboundAgentClient):
                 yielded += 1
                 yield chunk
         except Exception as exc:
-            if yielded or not _is_http_retryable(exc):
-                raise
-            if not _may_resend(exc, str(envelope.method or "")):
-                # 与 unary 同口径：首帧前失败也不证明业务没执行。ReadError/
-                # ReadTimeout 可能意味着 Pod 已在跑 chat.send，重发会让同一会话
-                # 执行两次（模型调用成本翻倍、产生重复副作用）。
-                logger.warning(
-                    "[RuntimeRouted] stream http failed but NOT resent "
-                    "(may have executed): method=%s session=%s err=%s",
-                    envelope.method,
-                    session_id,
-                    exc,
-                )
-                raise
-            logger.warning(
-                "[RuntimeRouted] stream http failed before first chunk, re-route: session=%s err=%s",
-                session_id,
+            # 与 unary 同口径：首帧前失败也不证明业务没执行。ReadError/
+            # ReadTimeout 可能意味着 Pod 已在跑 chat.send，重发会让同一会话
+            # 执行两次（模型调用成本翻倍、产生重复副作用）。
+            if not self._should_reroute_after_error(
                 exc,
-            )
+                envelope=envelope,
+                session_id=session_id,
+                kind="stream",
+                reroute_reason="stream http failed before first chunk",
+                already_progressed=bool(yielded),
+            ):
+                raise
             # 重试复用同一 envelope/request_id：上一次尝试的生成器 finally 已把
             # 该 rid 标记「已取消」（TTL 2s），不清掉的话重试流的全部 chunk 会
             # 被 _should_drop_stream_chunk 当残余帧丢弃——前端只看到空完成。
