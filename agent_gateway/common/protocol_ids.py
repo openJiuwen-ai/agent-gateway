@@ -10,7 +10,7 @@ into logs.  The session limit matches the existing persistent-session contract:
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Mapping
 
 SESSION_ID_MAX_LEN = 80
 WORKFLOW_RUN_ID_MAX_LEN = 256
@@ -65,3 +65,21 @@ def validate_workflow_run_id(value: Any) -> str:
     if any(ord(char) < 32 or ord(char) == 127 for char in value):
         raise InvalidProtocolId("invalid run_id")
     return value
+
+
+def validate_swarmflow_control_params(params: Mapping[str, Any]) -> None:
+    """Validate the swarmflow pause/resume/stop inbound run-id contract.
+
+    WS 和 HTTP 两条入口共用：``run_id`` 与 ``workflow_run_id`` 同时给出且不相等
+    时拒绝，生效的 run id 须满足 :func:`validate_workflow_run_id` 的类型/长度
+    约束。必须在请求转发给 AgentServer 之前调用，保证两个入口的入站边界一致。
+    """
+    run_id = params.get("run_id")
+    workflow_run_id = params.get("workflow_run_id")
+    if (
+        run_id not in (None, "")
+        and workflow_run_id not in (None, "")
+        and run_id != workflow_run_id
+    ):
+        raise InvalidProtocolId("run_id and workflow_run_id must match")
+    validate_workflow_run_id(run_id or workflow_run_id)
