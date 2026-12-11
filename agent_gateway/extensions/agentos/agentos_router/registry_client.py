@@ -15,7 +15,8 @@ import asyncio
 import hashlib
 import logging
 import ssl
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -40,6 +41,17 @@ KIND_JIUWEN = "九问"
 _JIUWEN_FRAMEWORKS = frozenset({"jiuwenswarm", "jiuwen-report"})
 # Offline registry stub default list when no framework filter is given.
 _LOCAL_STUB_FRAMEWORKS = frozenset({BUILTIN_AGENT_TYPE})
+
+
+@contextmanager
+def _traced_registry_http(span_name: str, method: str) -> Iterator[tuple[Any | None, dict[str, str] | None]]:
+    """Bind a registry HTTP span and inject outbound headers when traced."""
+    if current_request_trace() is None:
+        yield None, None
+        return
+    with trace_operation(span_name, attributes={"http.request.method": method}) as operation:
+        headers = inject_request_headers({}) if operation is not None else None
+        yield operation, headers
 
 
 @dataclass(frozen=True)
@@ -379,9 +391,7 @@ class RegistryClient:
         params: dict[str, Any] = {}
         if version is not None and str(version).strip():
             params["version"] = str(version).strip()
-        with (trace_operation("registry.launch_spec", attributes={"http.request.method": "GET"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.launch_spec", "GET") as (_op, headers):
             data = await self._request_json(
                 "GET",
                 f"api/images/{_encode(fw)}/launch-spec",
@@ -464,9 +474,7 @@ class RegistryClient:
             )
         if not self.enabled:
             return InstanceRecord.from_dict({**body, "status": "运行", "dataset": "default"})
-        with (trace_operation("registry.register", attributes={"http.request.method": "POST"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.register", "POST") as (_op, headers):
             data = await self._request_json(
                 "POST", "api/instances", json=body,
                 headers=headers,
@@ -507,9 +515,7 @@ class RegistryClient:
             return InstanceRecord.from_dict(
                 {"service_id": sid, **body, "status": body.get("status") or "运行"}
             )
-        with (trace_operation("registry.register", attributes={"http.request.method": "PATCH"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.register", "PATCH") as (_op, headers):
             data = await self._request_json(
                 "PATCH",
                 f"api/instances/{_encode(sid)}",
@@ -594,9 +600,7 @@ class RegistryClient:
             return {"service_id": sid, "dataset": "default", "deleted": True}
         params: dict[str, Any] | None = {"instance_id": expected} if expected else None
         try:
-            with (trace_operation("registry.unregister", attributes={"http.request.method": "DELETE"})
-                  if current_request_trace() is not None else nullcontext(None)) as operation:
-                headers = inject_request_headers({}) if operation is not None else None
+            with _traced_registry_http("registry.unregister", "DELETE") as (operation, headers):
                 try:
                     data = await self._request_json(
                         "DELETE",
