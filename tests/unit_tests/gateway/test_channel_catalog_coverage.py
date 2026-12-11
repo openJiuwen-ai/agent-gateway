@@ -16,6 +16,7 @@ from agent_gateway.channel_manager.catalog import (
 )
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.routing.keys import ChannelKey
+from tests.unit_tests.gateway._channel_manager_stubs import _MessageHandler, _StubChannel
 
 ROOT = Path(__file__).resolve().parents[3]
 RESOURCES = ROOT / "agent_gateway" / "resources"
@@ -63,21 +64,6 @@ def test_registered_channel_id_literals_all_resolvable():
         if d.registered:
             assert describe(d.family) is not None
             assert resolve_family(d.family) == d.family
-
-
-class _MessageHandler:
-    @staticmethod
-    def resolve_app_id(msg) -> str:
-        return getattr(msg, "app_id", None) or "default"
-
-
-class _StubChannel:
-    def __init__(self, channel_id: str, app_id: str = "default") -> None:
-        self.channel_id = channel_id
-        self.app_id = app_id
-
-    def on_message(self, callback) -> None:
-        pass
 
 
 def test_registered_families_match_channel_manager_index():

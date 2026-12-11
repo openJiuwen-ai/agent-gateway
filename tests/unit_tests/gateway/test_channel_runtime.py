@@ -16,19 +16,7 @@ from agent_gateway.application.channel_runtime import (
 )
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.routing.keys import ChannelKey
-
-
-class _MessageHandler:
-    @staticmethod
-    def resolve_app_id(msg) -> str:
-        return getattr(msg, "app_id", None) or "default"
-
-
-class _StubChannel:
-    def __init__(self, channel_id: str, app_id: str = "default") -> None:
-        self.channel_id = channel_id
-        self.app_id = app_id
-        self.on_message = Mock()
+from tests.unit_tests.gateway._channel_manager_stubs import _MessageHandler, _StubChannel
 
 
 def _manager() -> ChannelManager:
