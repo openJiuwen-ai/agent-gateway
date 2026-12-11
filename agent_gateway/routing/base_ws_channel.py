@@ -17,7 +17,7 @@ from abc import abstractmethod
 from typing import Any
 
 from agent_gateway.channel_manager.base import BaseWebChannel
-from agent_gateway.routing.keys import DeliveryTarget, RoutingKey
+from agent_gateway.routing.keys import RoutingKey
 from agent_gateway.routing.session_sharing import RoutingTarget
 from agent_gateway.trace_context import trace_context_from_headers
 
@@ -272,23 +272,8 @@ class BaseWsChannel(BaseWebChannel):
         """子类可覆写控制是否启用广播兜底."""
         return self.channel_id in _BROADCAST_FALLBACK_CHANNEL_IDS
 
-    async def send(
-        self,
-        msg: Any,                                        # Message（跨协议兼容）
-        *,
-        routing_target: RoutingTarget | None = None,
-    ) -> None:
-        """默认 ws send：按 resolved.routing_keys 查 ws 列表，写序列化后的帧。
-
-        V2: send(msg, routing_target=RoutingTarget)，2 参数，RoutingTarget 自包含 delivery。
-        不再平铺 at_user_ids / member_names / routing_keys 等散参数。
-        """
-        if routing_target is None:
-            return
-
+    def _resolve_target_sockets(self, routing_target: RoutingTarget) -> set[Any]:
         routing_keys = routing_target.routing_keys
-        member_names = list(routing_target.member_names)
-
         ws_set: set[Any] = set()
 
         # ── 优先：按 delivery.ws_id 物理寻址（V2 §3.1 职责分界）──
@@ -314,6 +299,24 @@ class BaseWsChannel(BaseWebChannel):
                     if not getattr(w, "closed", False):
                         ws_set.add(w)
 
+        return ws_set
+
+    async def send(
+        self,
+        msg: Any,                                        # Message（跨协议兼容）
+        *,
+        routing_target: RoutingTarget | None = None,
+    ) -> None:
+        """默认 ws send：按 resolved.routing_keys 查 ws 列表，写序列化后的帧。
+
+        V2: send(msg, routing_target=RoutingTarget)，2 参数，RoutingTarget 自包含 delivery。
+        不再平铺 at_user_ids / member_names / routing_keys 等散参数。
+        """
+        if routing_target is None:
+            return
+
+        member_names = list(routing_target.member_names)
+        ws_set = self._resolve_target_sockets(routing_target)
         if not ws_set:
             return
 
