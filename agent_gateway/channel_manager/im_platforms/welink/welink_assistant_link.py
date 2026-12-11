@@ -31,6 +31,7 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send imp
     build_register_frame,
     _open_socket,
     _read_control,
+    recv_assistant_frame,
 )
 
 logger = logging.getLogger(__name__)
@@ -331,24 +332,8 @@ class AssistantLink:
                     pass
 
     def _recv(self, socket: Any, wait: float) -> None:
-        settimeout = getattr(socket, "settimeout", None)
-        if callable(settimeout):
-            settimeout(wait)
-        try:
-            raw = socket.recv()
-        except Exception as exc:
-            if exc.__class__.__name__ in {"WebSocketTimeoutException", "TimeoutError"} or isinstance(exc, TimeoutError):
-                return
-            raise
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8", errors="replace")
-        if not isinstance(raw, str) or not raw:
-            return
-        try:
-            frame = json.loads(raw)
-        except json.JSONDecodeError:
-            return
-        if not isinstance(frame, dict):
+        frame = recv_assistant_frame(socket, wait)
+        if not frame:
             return
         self._on_frame(socket, frame)
 

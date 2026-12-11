@@ -17,6 +17,7 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send imp
     build_auth_protocol,
     build_group_frames,
     push_group_text,
+    recv_assistant_frame,
 )
 from agent_gateway.channel_manager.im_platforms.welink import welink_cli as welink_cli_module
 from agent_gateway.channel_manager.im_platforms.welink.welink_cli import (
@@ -87,6 +88,33 @@ def test_push_stops_when_the_assistant_slot_is_taken() -> None:
         raise AssertionError("occupied credential must not send")
     assert [item["type"] for item in socket.sent] == ["register"]
     assert socket.closed is True
+
+
+def test_recv_assistant_frame_handles_bytes_and_timeouts() -> None:
+    class _BytesAndTimeoutSocket:
+        def __init__(self) -> None:
+            self._items: list[object] = [b"not-json", json.dumps({"type": "register_ok"}).encode("utf-8")]
+
+        def settimeout(self, _value: float) -> None:
+            return None
+
+        def recv(self) -> object:
+            if not self._items:
+                raise TimeoutError("idle")
+            return self._items.pop(0)
+
+    socket = _BytesAndTimeoutSocket()
+    assert recv_assistant_frame(socket, 0.1) == {}
+    assert recv_assistant_frame(socket, 0.1) == {"type": "register_ok"}
+    assert recv_assistant_frame(socket, 0.1) is None
+
+
+def test_recv_assistant_frame_returns_empty_dict_for_malformed_frames() -> None:
+    socket = _Socket(["not-json", "", json.dumps(["not", "a", "dict"])])
+    assert recv_assistant_frame(socket, 0.1) == {}
+    assert recv_assistant_frame(socket, 0.1) == {}
+    assert recv_assistant_frame(socket, 0.1) == {}
+    assert recv_assistant_frame(socket, 0.1) is None
 
 
 def test_personal_cli_refuses_every_send_command(tmp_path) -> None:
