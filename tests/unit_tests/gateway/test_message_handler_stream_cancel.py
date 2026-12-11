@@ -786,24 +786,30 @@ async def test_tui_no_longer_cancels_orphan_session() -> None:
 
 
 @pytest.mark.asyncio
-async def test_web_channel_only_cancels_matching_session() -> None:
+@pytest.mark.parametrize("channel_id", ["web", "acp"])
+async def test_chat_send_only_cancels_matching_session(channel_id: str) -> None:
     handler = _TestMessageHandler.create()
     same_session_task = _seed_stream_task(
-        handler, rid="rid-a", channel_id="web", session_id="sess_a",
+        handler, rid="rid-a", channel_id=channel_id, session_id="sess_a",
     )
     other_session_task = _seed_stream_task(
-        handler, rid="rid-b", channel_id="web", session_id="sess_b",
+        handler, rid="rid-b", channel_id=channel_id, session_id="sess_b",
     )
 
+    if channel_id == "acp":
+        handler._acp_session_aliases["sess_a"] = "internal-a"
+
     cancelled = await handler.cancel_stream_tasks_for_channel(
-        _chat_send_message(channel_id="web", session_id="sess_a"),
+        _chat_send_message(channel_id=channel_id, session_id="sess_a"),
     )
 
     assert cancelled == 1
     assert same_session_task.cancelled()
     assert not other_session_task.cancelled()
     await asyncio.sleep(0)
-    assert len(_FakeAgentClient.sent_requests) == 1
+    assert [env.session_id for env in _FakeAgentClient.sent_requests] == [
+        "internal-a" if channel_id == "acp" else "sess_a",
+    ]
 
 
 @pytest.mark.asyncio
@@ -825,11 +831,11 @@ async def test_ordinary_replacement_keeps_develop_cleanup_failure_behavior() -> 
 
 
 @pytest.mark.asyncio
-async def test_tui_keeps_streams_on_different_session() -> None:
-    """TUI is no longer single-user: different session preserves all in-flight streams."""
+@pytest.mark.parametrize("channel_id", ["tui", "acp"])
+async def test_chat_send_keeps_other_and_unbound_streams(channel_id: str) -> None:
     handler = _TestMessageHandler.create()
     _seed_stream_task(
-        handler, rid="rid-peer", channel_id="tui", session_id="sess_resolved",
+        handler, rid="rid-peer", channel_id=channel_id, session_id="sess_resolved",
     )
 
     async def _long_run() -> None:
@@ -837,27 +843,19 @@ async def test_tui_keeps_streams_on_different_session() -> None:
 
     orphan_task = asyncio.create_task(_long_run())
     getattr(handler, "_stream_tasks")["rid-no-sid"] = orphan_task
-    getattr(handler, "_stream_channels")["rid-no-sid"] = "tui"
+    getattr(handler, "_stream_channels")["rid-no-sid"] = channel_id
     getattr(handler, "_stream_sessions")["rid-no-sid"] = None
     getattr(handler, "_stream_modes")["rid-no-sid"] = "agent.plan"
     getattr(handler, "_stream_emits_processing_status")["rid-no-sid"] = False
 
     cancelled = await handler.cancel_stream_tasks_for_channel(
-        _chat_send_message(channel_id="tui", session_id="sess_new"),
+        _chat_send_message(channel_id=channel_id, session_id="sess_new"),
     )
 
     assert cancelled == 0
     assert not orphan_task.cancelled()
     await asyncio.sleep(0)
     assert len(_FakeAgentClient.sent_requests) == 0
-
-
-def test_is_single_user_channel_acp_only() -> None:
-    _is_single_user_channel = getattr(MessageHandler, "_is_single_user_channel")
-    assert not _is_single_user_channel("tui")
-    assert _is_single_user_channel("acp")
-    assert not _is_single_user_channel("cli")
-    assert not _is_single_user_channel("web")
 
 
 def test_team_chat_send_keeps_existing_team_stream() -> None:

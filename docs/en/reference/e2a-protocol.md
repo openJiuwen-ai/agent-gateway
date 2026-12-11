@@ -153,6 +153,8 @@ The same field **`method`** means different things by origin. It is **not** two 
 | `method` | JSON-RPC method | Abstract op (binding maps) | See **§2** |
 | Extension | `_meta` | `metadata` | Gateway uses normalized fields; `a2a_metadata` / `acp_meta` for interop only |
 
+The gateway tracks in-flight ACP prompts by `sessionId`. Different sessions can run in parallel on one connection. A new prompt replaces earlier work in its own session, and `session/cancel` interrupts only the named session.
+
 ---
 
 ## 4. `E2AEnvelope` field reference

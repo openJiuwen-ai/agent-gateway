@@ -531,6 +531,7 @@ async def test_gateway_server_send_event_targets_session_client():
     frame = ws.sent_frames[0]
     assert frame == {
         "type": "event",
+        "id": "req-2",
         "event": "chat.delta",
         "payload": {
             "content": "hello",
@@ -2563,3 +2564,41 @@ async def test_gateway_agent_switch_rejects_missing_session_id():
     assert len(ws.sent_frames) == 1
     assert ws.sent_frames[0]["ok"] is False
     assert ws.sent_frames[0].get("code") == "BAD_REQUEST"
+
+
+@pytest.mark.asyncio
+async def test_acp_jsonrpc_cancel_forwards_only_the_callers_session():
+    server = build_server()
+    ws = FakeWebSocket()
+    other_ws = FakeWebSocket()
+    seen = []
+
+    async def on_message(msg):
+        seen.append(msg)
+
+    server.on_message(on_message)
+
+    async def send(client, request_id, method, session_id, **params):
+        await server.handle_raw_message_public(
+            client,
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": {"sessionId": session_id, **params},
+            }),
+        )
+
+    for session_id in ("session-a", "session-b"):
+        await send(ws, session_id, "session/prompt", session_id, text=session_id)
+
+    await send(other_ws, "foreign-cancel", "session/cancel", "session-a")
+    assert [ctx.session_id for ctx in server.get_acp_pending_request_contexts_for_test()] == [
+        "session-a", "session-b",
+    ]
+    await send(ws, "cancel-a", "session/cancel", "session-a")
+
+    cancels = [msg for msg in seen if msg.req_method == ReqMethod.CHAT_CANCEL]
+    assert [msg.session_id for msg in cancels] == ["session-a"]
+    assert [ctx.session_id for ctx in server.get_acp_pending_request_contexts_for_test()] == ["session-b"]
+    assert {"jsonrpc": "2.0", "id": "session-a", "result": {"stopReason": "cancelled"}} in ws.sent_frames
