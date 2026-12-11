@@ -6,6 +6,7 @@ import asyncio
 import mimetypes
 import os
 import re
+from collections.abc import Callable
 from typing import Any
 
 from agent_gateway.channel_manager.im_platforms.errors import (
@@ -246,26 +247,32 @@ class FeishuFileService:
     # 各类型下载实现
     # ──────────────────────────────────────────────────────────────────────────
 
-    async def _download_image_internal(
+    async def _download_message_resource(
         self,
-        image_key: str,
+        *,
+        file_key: str,
         message_id: str,
-    ) -> dict | None:
-        """
-        下载图片文件。
-
-        用户发送的图片必须通过 messageResource 接口下载（而非 image.get，
-        后者仅支持应用自己上传的图片）。
-        """
+        resource_type: str,
+        persist_category: str,
+        file_category: str,
+        label: str,
+        original_name: str = "",
+        extension_detector: Callable[[bytes], str] | None = None,
+        prefer_persisted_name: bool = True,
+        log_start: bool = False,
+    ) -> dict[str, Any] | None:
         try:
             from lark_oapi.api.im.v1 import GetMessageResourceRequest
+
+            if log_start:
+                logger.info("飞书%s下载: message_id=%s file_key=%s", label, message_id, file_key)
 
             def _do_download():
                 request = (
                     GetMessageResourceRequest.builder()
                     .message_id(message_id)
-                    .file_key(image_key)
-                    .type("image")
+                    .file_key(file_key)
+                    .type(resource_type)
                     .build()
                 )
                 return self._api_client.im.v1.message_resource.get(request)
@@ -274,31 +281,52 @@ class FeishuFileService:
             if not file_content:
                 return None
 
-            # 通过文件头魔数推断图片格式
-            extension = self._detect_image_extension(file_content)
+            if extension_detector is not None:
+                extension = extension_detector(file_content)
+            else:
+                extension = os.path.splitext(original_name)[1] if original_name else ""
 
             local_name = self._generate_local_filename(
-                message_id, image_key, extension=extension
+                message_id, file_key, original_name, extension,
             )
-            persisted = await self._persist_downloaded_file(file_content, "images", local_name)
+            # 同名去重由落盘侧完成：经钩子（AgentServer 注入目录 unique_upload_path）
+            # 或本地回落（下载目录内重命名）。此处不做依赖 CWD 的无效检查。
+            persisted = await self._persist_downloaded_file(file_content, persist_category, local_name)
             file_path = persisted["path"]
+            logger.info("飞书%s下载成功: %s", label, file_path)
 
-            logger.info("飞书图片下载成功: %s", file_path)
-
+            display_name = original_name or (persisted.get("name", local_name) if prefer_persisted_name else local_name)
+            mime_hint = original_name or local_name
             return {
                 "path": file_path,
-                "name": persisted.get("name", local_name),
+                "name": display_name,
                 "size": len(file_content),
-                "mime_type": self._guess_mime_type(local_name),
-                "file_key": image_key,
-                "file_category": "image",
+                "mime_type": self._guess_mime_type(mime_hint),
+                "file_key": file_key,
+                "file_category": file_category,
             }
-
         except AttachmentPersistError:
             raise
-        except Exception as e:
-            logger.error("下载飞书图片失败: %s", e)
+        except Exception as e:  # noqa: BLE001
+            logger.error("下载飞书%s失败: %s", label, e)
             return None
+
+    async def _download_image_internal(self, image_key: str, message_id: str) -> dict | None:
+        """
+        下载图片文件。
+
+        用户发送的图片必须通过 messageResource 接口下载（而非 image.get，
+        后者仅支持应用自己上传的图片）。
+        """
+        return await self._download_message_resource(
+            file_key=image_key,
+            message_id=message_id,
+            resource_type="image",
+            persist_category="images",
+            file_category="image",
+            label="图片",
+            extension_detector=self._detect_image_extension,
+        )
 
     async def download_image(self, file_key: str, message_id: str) -> dict | None:
         """下载图片文件（公开接口）。"""
@@ -315,53 +343,17 @@ class FeishuFileService:
 
         用户发送的文件通过 messageResource 接口下载。
         """
-        try:
-            from lark_oapi.api.im.v1 import GetMessageResourceRequest
-
-            extra_info = extra_info or {}
-            original_name = extra_info.get("file_name", "")
-
-            # 尝试下载文件，即使文件大小为0（可能是飞书端显示问题）
-            def _do_download():
-                request = (
-                    GetMessageResourceRequest.builder()
-                    .message_id(message_id)
-                    .file_key(file_key)
-                    .type("file")
-                    .build()
-                )
-                return self._api_client.im.v1.message_resource.get(request)
-
-            file_content = await self._download_with_retry(_do_download)
-            if not file_content:
-                return None
-
-            extension = os.path.splitext(original_name)[1] if original_name else ""
-            local_name = self._generate_local_filename(
-                message_id, file_key, original_name, extension
-            )
-            # 同名去重由落盘侧完成：经钩子（AgentServer 注入目录 unique_upload_path）
-            # 或本地回落（下载目录内重命名）。此处不做依赖 CWD 的无效检查。
-
-            persisted = await self._persist_downloaded_file(file_content, "files", local_name)
-            file_path = persisted["path"]
-
-            logger.info("飞书文件下载成功: %s", file_path)
-
-            return {
-                "path": file_path,
-                "name": original_name or local_name,
-                "size": len(file_content),
-                "mime_type": self._guess_mime_type(original_name or local_name),
-                "file_key": file_key,
-                "file_category": "file",
-            }
-
-        except AttachmentPersistError:
-            raise
-        except Exception as e:
-            logger.error("下载飞书文件失败: %s", e)
-            return None
+        original_name = (extra_info or {}).get("file_name", "")
+        return await self._download_message_resource(
+            file_key=file_key,
+            message_id=message_id,
+            resource_type="file",
+            persist_category="files",
+            file_category="file",
+            label="文件",
+            original_name=original_name,
+            prefer_persisted_name=False,
+        )
 
     async def download_file_resource(
         self, file_key: str, message_id: str, extra_info: dict | None = None
@@ -380,53 +372,16 @@ class FeishuFileService:
         飞书音频消息(msg_type=audio)的 file_key 同为 file.create 上传产物，
         下载 type 取 "file"（与视频/普通文件一致，非图片资源统一用 file）。
         """
-        try:
-            from lark_oapi.api.im.v1 import GetMessageResourceRequest
-
-            logger.info(
-                "飞书音频下载: message_id=%s file_key=%s",
-                message_id, file_key,
-            )
-
-            def _do_download():
-                request = (
-                    GetMessageResourceRequest.builder()
-                    .message_id(message_id)
-                    .file_key(file_key)
-                    .type("file")
-                    .build()
-                )
-                return self._api_client.im.v1.message_resource.get(request)
-
-            file_content = await self._download_with_retry(_do_download)
-            if not file_content:
-                return None
-
-            # 飞书音频原生格式为 opus，通过文件头进一步确认
-            extension = self._detect_audio_extension(file_content)
-
-            local_name = self._generate_local_filename(
-                message_id, file_key, extension=extension
-            )
-            persisted = await self._persist_downloaded_file(file_content, "audio", local_name)
-            file_path = persisted["path"]
-
-            logger.info("飞书音频下载成功: %s", file_path)
-
-            return {
-                "path": file_path,
-                "name": persisted.get("name", local_name),
-                "size": len(file_content),
-                "mime_type": self._guess_mime_type(local_name),
-                "file_key": file_key,
-                "file_category": "audio",
-            }
-
-        except AttachmentPersistError:
-            raise
-        except Exception as e:
-            logger.error("下载飞书音频失败: %s", e)
-            return None
+        return await self._download_message_resource(
+            file_key=file_key,
+            message_id=message_id,
+            resource_type="file",
+            persist_category="audio",
+            file_category="audio",
+            label="音频",
+            extension_detector=self._detect_audio_extension,
+            log_start=True,
+        )
 
     async def download_audio(self, file_key: str, message_id: str) -> dict | None:
         """下载音频文件（公开接口）。"""
@@ -445,52 +400,16 @@ class FeishuFileService:
         的 type 参数应传 "file"。传 "media"/"video" 均会被服务端拒绝，
         返回 234001 Invalid request param。
         """
-        try:
-            from lark_oapi.api.im.v1 import GetMessageResourceRequest
-
-            logger.info(
-                "飞书视频下载: message_id=%s file_key=%s",
-                message_id, file_key,
-            )
-
-            def _do_download():
-                request = (
-                    GetMessageResourceRequest.builder()
-                    .message_id(message_id)
-                    .file_key(file_key)
-                    .type("file")
-                    .build()
-                )
-                return self._api_client.im.v1.message_resource.get(request)
-
-            file_content = await self._download_with_retry(_do_download)
-            if not file_content:
-                return None
-
-            extension = self._detect_video_extension(file_content)
-
-            local_name = self._generate_local_filename(
-                message_id, file_key, extension=extension
-            )
-            persisted = await self._persist_downloaded_file(file_content, "media", local_name)
-            file_path = persisted["path"]
-
-            logger.info("飞书视频下载成功: %s", file_path)
-
-            return {
-                "path": file_path,
-                "name": persisted.get("name", local_name),
-                "size": len(file_content),
-                "mime_type": self._guess_mime_type(local_name),
-                "file_key": file_key,
-                "file_category": "media",
-            }
-
-        except AttachmentPersistError:
-            raise
-        except Exception as e:
-            logger.error("下载飞书视频失败: %s", e)
-            return None
+        return await self._download_message_resource(
+            file_key=file_key,
+            message_id=message_id,
+            resource_type="file",
+            persist_category="media",
+            file_category="media",
+            label="视频",
+            extension_detector=self._detect_video_extension,
+            log_start=True,
+        )
 
     async def download_media(self, file_key: str, message_id: str) -> dict | None:
         """下载视频文件（公开接口）。"""
