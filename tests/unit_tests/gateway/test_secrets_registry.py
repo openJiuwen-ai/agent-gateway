@@ -83,9 +83,7 @@ def test_user_registry_overrides_bundled_route_and_keeps_other_entries(tmp_path)
     assert registry.resolve("unregistered") == DefaultLocation(logical_key="unregistered")
 
 
-def test_persistence_gateway_routes_all_media_and_default_backend(
-    tmp_path, monkeypatch
-):
+def test_persistence_gateway_routes_all_media_and_default_backend(tmp_path, monkeypatch):
     monkeypatch.delenv("TEST_SECRET_ENV_KEY", raising=False)
     cfg_dir = tmp_path / "cfg"
     ws_dir = tmp_path / "ws"
@@ -102,9 +100,7 @@ def test_persistence_gateway_routes_all_media_and_default_backend(
     gateway.delete(default_target)
     assert gateway.read(default_target) == ""
 
-    file_target = StorageLocation(
-        medium="file", path="creds.json", field="auth.token", format="json"
-    )
+    file_target = StorageLocation(medium="file", path="creds.json", field="auth.token", format="json")
     assert gateway.read(file_target) == ""
     gateway.write(file_target, "file-val")
     assert gateway.read(file_target) == "file-val"
@@ -112,9 +108,11 @@ def test_persistence_gateway_routes_all_media_and_default_backend(
     assert gateway.read(file_target) == ""
 
     env_target = StorageLocation(medium="env", path="TEST_SECRET_ENV_KEY")
-    gateway.write(env_target, "env-val")
-    assert gateway.read(env_target) == "env-val"
-    gateway.delete(env_target)
+    try:
+        gateway.write(env_target, "env-val")
+        assert gateway.read(env_target) == "env-val"
+    finally:
+        gateway.delete(env_target)
     assert gateway.read(env_target) == ""
 
     db_target = StorageLocation(medium="db", path="secrets_table")

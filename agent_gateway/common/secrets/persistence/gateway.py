@@ -5,16 +5,10 @@ from __future__ import annotations
 from typing import Protocol
 
 from agent_gateway.common.secrets.persistence.db import DbMediumAdapter
-from agent_gateway.common.secrets.persistence.default_file import (
-    DefaultFileStorageBackend,
-)
+from agent_gateway.common.secrets.persistence.default_file import DefaultFileStorageBackend
 from agent_gateway.common.secrets.persistence.env import EnvMediumAdapter
 from agent_gateway.common.secrets.persistence.file import FileMediumAdapter
-from agent_gateway.common.secrets.registry import (
-    DefaultLocation,
-    StorageLocation,
-    StorageTarget,
-)
+from agent_gateway.common.secrets.registry import DefaultLocation, StorageLocation, StorageTarget
 
 
 class MediumAdapter(Protocol):

@@ -8,16 +8,8 @@ from pathlib import Path
 
 import yaml
 
-from agent_gateway.common.secrets.persistence._dotted import (
-    delete_dotted,
-    get_dotted,
-    set_dotted,
-)
-from agent_gateway.common.secrets.registry import (
-    StorageLocation,
-    infer_format_from_path,
-    resolve_file_path,
-)
+from agent_gateway.common.secrets.persistence._dotted import delete_dotted, get_dotted, set_dotted
+from agent_gateway.common.secrets.registry import StorageLocation, infer_format_from_path, resolve_file_path
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +22,7 @@ class FileMediumAdapter:
     def _resolve_target(self, loc: StorageLocation) -> tuple[Path, str]:
         if loc.medium != "file":
             raise ValueError("FileMediumAdapter requires medium=file")
-        path = resolve_file_path(
-            loc.path,
-            config_dir=self._config_dir,
-            workspace_dir=self._workspace_dir,
-        )
+        path = resolve_file_path(loc.path, config_dir=self._config_dir, workspace_dir=self._workspace_dir)
         fmt = loc.format or infer_format_from_path(loc.path)
         return path, fmt
 
@@ -85,14 +73,8 @@ def _load_file(path: Path, fmt: str) -> object:
 def _save_file(path: Path, fmt: str, data: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if fmt == "json":
-        path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     elif fmt == "yaml":
-        path.write_text(
-            yaml.safe_dump(data, allow_unicode=True, sort_keys=False),
-            encoding="utf-8",
-        )
+        path.write_text(yaml.safe_dump(data, allow_unicode=True, sort_keys=False), encoding="utf-8")
     else:
         path.write_text(str(data), encoding="utf-8")
