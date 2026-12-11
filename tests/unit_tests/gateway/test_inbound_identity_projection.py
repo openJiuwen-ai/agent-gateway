@@ -129,7 +129,7 @@ def test_shared_header_and_cookie_readers_normalize_case_and_paired_quotes() -> 
 
 
 def test_ws_headers_reads_unique_target_when_other_header_repeats() -> None:
-    """其他头多值重复时，按目标头名称读取不能把唯一的 Authorization / Cookie 读空。"""
+    """websockets.Headers.items() 在任意头重复时会报错，目标头需按名称读取。"""
     from websockets.datastructures import Headers as WsHeaders
 
     from agent_gateway.channel_manager.web import web_connect

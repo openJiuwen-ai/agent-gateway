@@ -191,6 +191,8 @@ def _read_header_values(headers: Any, name: str) -> list[str]:
     if headers is None or not name:
         return []
     try:
+        # Starlette exposes getlist(); websockets exposes get_all(). Calling
+        # websockets' items() with any repeated header raises MultipleValuesError.
         for getter in ("getlist", "get_all"):
             get_values = getattr(headers, getter, None)
             if callable(get_values):
