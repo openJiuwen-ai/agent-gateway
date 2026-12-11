@@ -112,9 +112,7 @@ async def test_feishu_download_image_propagates_persist_error(monkeypatch, tmp_p
 
 
 @pytest.mark.asyncio
-async def test_dingtalk_download_methods_share_persist_metadata_and_propagate_error(
-    tmp_path,
-):
+async def test_dingtalk_download_methods_share_persist_metadata_and_propagate_error(tmp_path):
     service = _dingtalk_service(tmp_path)
     saved_calls: list[tuple[str, str]] = []
 
@@ -169,9 +167,7 @@ async def test_feishu_download_methods_share_persist_metadata(tmp_path):
     service.set_persist_hook(_ok_hook)
     service._download_with_retry = AsyncMock(return_value=b"\x00\x01\x02\x03")
 
-    doc = await service.download_file_resource(
-        "file_v3_1", "msg-1", {"file_name": "notes.txt"},
-    )
+    doc = await service.download_file_resource("file_v3_1", "msg-1", {"file_name": "notes.txt"})
     audio = await service.download_audio("file_v3_2", "msg-1")
     media = await service.download_media("file_v3_3", "msg-1")
 
@@ -188,6 +184,23 @@ async def test_feishu_download_methods_share_persist_metadata(tmp_path):
     assert media is not None and media["file_category"] == "media"
     assert media["name"].endswith(".mp4")
     assert [cat for cat, _ in saved_calls] == ["files", "audio", "media"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_file_without_original_name_keeps_local_name(tmp_path):
+    service = _feishu_service(tmp_path)
+
+    async def _renaming_hook(_content: bytes, _category: str, filename: str):
+        return {"path": f"/ws/files/renamed-{filename}", "name": "renamed.txt"}
+
+    service.set_persist_hook(_renaming_hook)
+    service._download_with_retry = AsyncMock(return_value=b"\x00\x01\x02\x03")
+
+    doc = await service.download_file_resource("file_v3_4", "msg-1", None)
+
+    assert doc is not None
+    assert doc["name"] == "msg-1_file_v3_4"
+    assert doc["path"] == "/ws/files/renamed-msg-1_file_v3_4"
 
 
 # ── channel_manager._persist_hook 大小分流（Phase 2 传输取舍） ────────────────

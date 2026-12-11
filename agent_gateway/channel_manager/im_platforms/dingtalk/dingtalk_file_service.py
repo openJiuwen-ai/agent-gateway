@@ -434,9 +434,7 @@ class DingTalkFileService:
             filename = f"{message_id}_{safe_code}{ext}"
 
         try:
-            persisted = await self._persist_downloaded_file(
-                content, persist_category, filename,
-            )
+            persisted = await self._persist_downloaded_file(content, persist_category, filename)
             return {
                 "path": persisted["path"],
                 "name": persisted.get("name", filename),
@@ -471,9 +469,7 @@ class DingTalkFileService:
             label="图片",
         )
 
-    async def download_file(
-        self, download_code: str, message_id: str, original_name: str = "",
-    ) -> dict | None:
+    async def download_file(self, download_code: str, message_id: str, original_name: str = "") -> dict | None:
         """下载普通文件。
 
         Args:

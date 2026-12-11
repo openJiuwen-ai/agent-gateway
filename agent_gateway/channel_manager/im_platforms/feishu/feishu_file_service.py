@@ -258,16 +258,14 @@ class FeishuFileService:
         label: str,
         original_name: str = "",
         extension_detector: Callable[[bytes], str] | None = None,
+        prefer_persisted_name: bool = True,
         log_start: bool = False,
     ) -> dict[str, Any] | None:
         try:
             from lark_oapi.api.im.v1 import GetMessageResourceRequest
 
             if log_start:
-                logger.info(
-                    "飞书%s下载: message_id=%s file_key=%s",
-                    label, message_id, file_key,
-                )
+                logger.info("飞书%s下载: message_id=%s file_key=%s", label, message_id, file_key)
 
             def _do_download():
                 request = (
@@ -291,17 +289,13 @@ class FeishuFileService:
             local_name = self._generate_local_filename(
                 message_id, file_key, original_name, extension,
             )
-            persisted = await self._persist_downloaded_file(
-                file_content, persist_category, local_name,
-            )
+            # 同名去重由落盘侧完成：经钩子（AgentServer 注入目录 unique_upload_path）
+            # 或本地回落（下载目录内重命名）。此处不做依赖 CWD 的无效检查。
+            persisted = await self._persist_downloaded_file(file_content, persist_category, local_name)
             file_path = persisted["path"]
             logger.info("飞书%s下载成功: %s", label, file_path)
 
-            display_name = (
-                original_name or local_name
-                if original_name
-                else persisted.get("name", local_name)
-            )
+            display_name = original_name or (persisted.get("name", local_name) if prefer_persisted_name else local_name)
             mime_hint = original_name or local_name
             return {
                 "path": file_path,
@@ -317,11 +311,7 @@ class FeishuFileService:
             logger.error("下载飞书%s失败: %s", label, e)
             return None
 
-    async def _download_image_internal(
-        self,
-        image_key: str,
-        message_id: str,
-    ) -> dict | None:
+    async def _download_image_internal(self, image_key: str, message_id: str) -> dict | None:
         """
         下载图片文件。
 
@@ -362,6 +352,7 @@ class FeishuFileService:
             file_category="file",
             label="文件",
             original_name=original_name,
+            prefer_persisted_name=False,
         )
 
     async def download_file_resource(
