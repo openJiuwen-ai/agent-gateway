@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -134,6 +135,8 @@ class AcpGatewayRequestContext:
     saw_processing_idle: bool = False
     client_ws: Any | None = None
     idle_finalize_task: asyncio.Task | None = None
+    parent_request_id: str | None = None
+    child_request_ids: set[str] = field(default_factory=set)
 
 
 def _cancel_idle_finalize_task(ctx: Any) -> None:
@@ -317,8 +320,8 @@ class AcpGatewayBridge:
                 session_id = str(params.get("sessionId") or "").strip()
                 if not session_id:
                     raise ValueError("sessionId is required")
-                text = self.extract_prompt_text(params)
-                if not text:
+                text, prompt_parts = self.extract_prompt_content(params)
+                if not text and not prompt_parts:
                     raise ValueError("prompt is required")
 
                 request_id = f"acp_{uuid.uuid4().hex[:12]}"
@@ -330,6 +333,12 @@ class AcpGatewayBridge:
                     client_ws=ws,
                 )
                 self._active_prompt_request_by_session[session_id] = request_id
+                prompt_params = deepcopy(params)
+                if prompt_parts:
+                    attachments = prompt_params.get("attachments")
+                    prompt_params["attachments"] = (
+                        attachments if isinstance(attachments, list) else []
+                    ) + deepcopy(prompt_parts)
                 await self._dispatch_message(
                     Message(
                         id=request_id,
@@ -337,7 +346,7 @@ class AcpGatewayBridge:
                         channel_id=self._channel_id,
                         session_id=session_id,
                         params={
-                            **dict(params),
+                            **prompt_params,
                             "content": text,
                             "query": text,
                             "session_id": session_id,
@@ -357,9 +366,9 @@ class AcpGatewayBridge:
             if method == "session/cancel":
                 session_id = str(params.get("sessionId") or "").strip()
                 if session_id:
-                    request_id = self._active_prompt_request_by_session.pop(session_id, None)
+                    request_id = self._active_prompt_request_by_session.get(session_id)
                     if request_id is not None:
-                        ctx = self._request_ctx_by_request_id.pop(request_id, None)
+                        ctx = self._request_ctx_by_request_id.get(request_id)
                         if ctx is not None:
                             await self._send_raw_jsonrpc_result(
                                 ws,
@@ -369,6 +378,9 @@ class AcpGatewayBridge:
                                     user_message_id=ctx.user_message_id,
                                 ),
                             )
+                        # Recursively drop child contexts created for multi-message
+                        # normalization instead of leaving them bound to this ws.
+                        self._clear_request_context(request_id, session_id)
                 await self._send_raw_jsonrpc_result(ws, rpc_id, None)
                 return True
             if method == "session/list":
@@ -403,6 +415,17 @@ class AcpGatewayBridge:
 
         if ctx is None:
             return False
+
+        child_ids = payload.get("normalized_request_ids")
+        if msg.event_type == EventType.CHAT_PROCESSING_STATUS and isinstance(child_ids, list):
+            ctx.child_request_ids = set(child_ids)
+            for child_id in child_ids:
+                self._request_ctx_by_request_id[child_id] = AcpGatewayRequestContext(
+                    jsonrpc_id=ctx.jsonrpc_id, session_id=ctx.session_id,
+                    user_message_id=ctx.user_message_id, client_ws=ctx.client_ws,
+                    parent_request_id=str(msg.id),
+                )
+            return True
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_DELTA:
             update = build_acp_session_update(msg, payload, ctx)
@@ -464,28 +487,21 @@ class AcpGatewayBridge:
                     ctx.pending_stop_reason = "end_turn"
                     return True
                 _cancel_idle_finalize_task(ctx)
-                await self._send_raw_jsonrpc_result(
-                    ws,
-                    ctx.jsonrpc_id,
-                    build_acp_prompt_result(
-                        stop_reason="end_turn",
-                        user_message_id=ctx.user_message_id,
-                    ),
-                )
-                self._clear_request_context(str(msg.id), ctx.session_id)
+                await self._complete_prompt(str(msg.id), ws)
                 return True
             _cancel_idle_finalize_task(ctx)
             return True
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_ERROR:
             _cancel_idle_finalize_task(ctx)
+            target_id, target_ctx = self._prompt_target(str(msg.id))
             await self._send_raw_jsonrpc_error(
                 ws,
-                ctx.jsonrpc_id,
+                target_ctx.jsonrpc_id,
                 -32603,
                 str(payload.get("error") or payload.get("content") or "Agent error"),
             )
-            self._clear_request_context(str(msg.id), ctx.session_id)
+            self._clear_request_context(target_id, target_ctx.session_id)
             return True
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_PROCESSING_STATUS:
@@ -505,15 +521,7 @@ class AcpGatewayBridge:
                         self._schedule_idle_finalize(str(msg.id), ctx, ws)
                         return True
                     _cancel_idle_finalize_task(ctx)
-                    await self._send_raw_jsonrpc_result(
-                        ws,
-                        ctx.jsonrpc_id,
-                        build_acp_prompt_result(
-                            stop_reason="end_turn",
-                            user_message_id=ctx.user_message_id,
-                        ),
-                    )
-                    self._clear_request_context(str(msg.id), ctx.session_id)
+                    await self._complete_prompt(str(msg.id), ws)
                     return True
                 if payload.get("is_processing") is True:
                     ctx.saw_processing_idle = False
@@ -531,22 +539,31 @@ class AcpGatewayBridge:
         )
 
     @staticmethod
-    def extract_prompt_text(params: dict[str, Any]) -> str:
+    def extract_prompt_content(params: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
         prompt = params.get("prompt")
         if isinstance(prompt, list):
             texts: list[str] = []
+            parts: list[dict[str, Any]] = []
             for item in prompt:
-                if isinstance(item, dict) and item.get("type") == "text":
+                if not isinstance(item, dict):
+                    continue
+                if item.get("type") == "text":
                     text = item.get("text")
                     if isinstance(text, str) and text:
                         texts.append(text)
-            if texts:
-                return "\n".join(texts)
+                    continue
+                parts.append(deepcopy(item))
+            if texts or parts:
+                return "\n".join(texts), parts
         for key in ("text", "content", "query"):
             value = params.get(key)
             if isinstance(value, str) and value.strip():
-                return value.strip()
-        return ""
+                return value.strip(), []
+        return "", []
+
+    @staticmethod
+    def extract_prompt_text(params: dict[str, Any]) -> str:
+        return AcpGatewayBridge.extract_prompt_content(params)[0]
 
     async def _dispatch_message(self, msg: Message) -> bool:
         if self._on_message_cb is None:
@@ -638,18 +655,44 @@ class AcpGatewayBridge:
                 self._schedule_idle_finalize(request_id, ctx, ws)
                 continue
             _cancel_idle_finalize_task(ctx)
-            await self._send_raw_jsonrpc_result(
-                ws,
-                ctx.jsonrpc_id,
-                build_acp_prompt_result(
-                    stop_reason=stop_reason,
-                    user_message_id=ctx.user_message_id,
-                ),
-            )
-            self._clear_request_context(request_id, sid)
+            await self._complete_prompt(request_id, ws, stop_reason)
+
+    def _prompt_target(self, request_id: str) -> tuple[str, AcpGatewayRequestContext]:
+        ctx = self._request_ctx_by_request_id.get(request_id)
+        if ctx is None:
+            raise KeyError(request_id)
+        if ctx.parent_request_id:
+            parent = self._request_ctx_by_request_id.get(ctx.parent_request_id)
+            if parent is not None:
+                return ctx.parent_request_id, parent
+        return request_id, ctx
+
+    async def _complete_prompt(self, request_id: str, ws: Any, stop_reason: str = "end_turn") -> None:
+        ctx = self._request_ctx_by_request_id.get(request_id)
+        if ctx is None:
+            return
+        if ctx.parent_request_id:
+            parent_id = ctx.parent_request_id
+            parent = self._request_ctx_by_request_id.get(parent_id)
+            self._clear_request_context(request_id, ctx.session_id)
+            if parent is None:
+                return
+            parent.child_request_ids.discard(request_id)
+            if parent.child_request_ids:
+                return
+            request_id, ctx = parent_id, parent
+        await self._send_raw_jsonrpc_result(
+            ws,
+            ctx.jsonrpc_id,
+            build_acp_prompt_result(stop_reason=stop_reason, user_message_id=ctx.user_message_id),
+        )
+        self._clear_request_context(request_id, ctx.session_id)
 
     def _clear_request_context(self, request_id: str, session_id: str) -> None:
         ctx = self._request_ctx_by_request_id.pop(request_id, None)
+        if ctx is not None:
+            for child_id in list(ctx.child_request_ids):
+                self._clear_request_context(child_id, session_id)
         if ctx is not None and ctx.idle_finalize_task is not None:
             ctx.idle_finalize_task.cancel()
             ctx.idle_finalize_task = None
@@ -676,15 +719,7 @@ class AcpGatewayBridge:
                 ctx.pending_stop_reason = "end_turn"
                 ctx.idle_finalize_task = None
                 return
-            await self._send_raw_jsonrpc_result(
-                ws,
-                ctx.jsonrpc_id,
-                build_acp_prompt_result(
-                    stop_reason="end_turn",
-                    user_message_id=ctx.user_message_id,
-                ),
-            )
-            self._clear_request_context(request_id, ctx.session_id)
+            await self._complete_prompt(request_id, ws)
         except asyncio.CancelledError:
             return
 

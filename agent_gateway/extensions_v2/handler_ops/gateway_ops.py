@@ -187,9 +187,17 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         runtime, target_id, _target_identity = authorized
         return await runtime.close_connection(target_id, code, reason)
 
+    async def gateway_normalize(ops_view: EventHandlerOps, message: Any = None) -> object:
+        from agent_gateway.extensions_v2.business_models import EVENT_MESSAGE_NORMALIZE
+        from agent_gateway.extensions_v2.business_runtime import execute_operation
+
+        changes = {} if message is None else {"message": message}
+        return await execute_operation(ops_view, EVENT_MESSAGE_NORMALIZE, changes)
+
     return make_namespace_ops_build_handler(
         "gateway",
         {
+            "normalize": gateway_normalize,
             "request": gateway_request,
             "connections": gateway_connections,
             "identity": gateway_identity,

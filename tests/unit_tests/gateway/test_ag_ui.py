@@ -225,7 +225,7 @@ async def test_app_tools_batch_and_latest_state(tmp_path, result, with_user, obs
 
 @pytest.mark.parametrize("messages", [[], [user(), user("u2")],
     [{"id": "a", "role": "assistant", "content": "external"}, user()],
-    [user(), user()], [{"id": "u", "role": "user", "content": [{"type": "text", "text": "x"}]}]])
+    [user(), user()]])
 async def test_invalid_first_inputs_do_not_create_session(tmp_path, messages):
     app, host, _ = make_app(tmp_path)
     async with client(app) as http:
