@@ -749,13 +749,12 @@ class WebChannel(BaseWsChannel):
         if routing_key is not None and routing_key.session_id:
             self._claim_detached_origin(ws, routing_key.session_id)
 
-    async def unregister_ws(self, ws: Any) -> list[RoutingKey]:
+    async def unregister_ws(self, ws: Any) -> None:
         # The socket's sessions must be read before the shared index drops them.
         sessions = {rk.session_id for rk in self.routing_keys_for(ws) if rk.session_id}
         sessions.update(self._ws_sessions.get(id(ws), ()))
-        affected = await super().unregister_ws(ws)
+        await super().unregister_ws(ws)
         self._remember_detached_origin(ws, sessions)
-        return affected
 
     def _remember_detached_origin(self, ws: Any, session_ids: set[str]) -> None:
         ws_id = str(getattr(ws, "_jiuwen_ws_id", "") or "")

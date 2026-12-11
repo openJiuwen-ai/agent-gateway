@@ -119,22 +119,15 @@ class BaseWsChannel(BaseWebChannel):
         """按物理连接 ID 反查 ws，供扩展运行时判断连接是否存活。"""
         return self._ws_by_id.get(ws_id)
 
-    def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> list[RoutingKey]:
-        """Remove ``ws`` from routing buckets and return the keys it left.
-
-        ``unregister_ws`` uses those keys for its return value and cleanup log;
-        ``register_ws`` eviction only needs the removal side effect.
-        """
-        removed: list[RoutingKey] = []
+    def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> None:
+        """Remove ``ws`` from routing buckets."""
         for rk, ws_list in list(self._clients_by_key.items()):
             try:
                 ws_list.remove(ws)
             except ValueError:
                 continue
-            removed.append(rk)
             if not ws_list:
                 del self._clients_by_key[rk]
-        return removed
 
     async def ensure_ws_id(self, ws: Any) -> str:
         """返回 ws 的物理连接 ID；未注册时补一个稳定 ID。
@@ -232,10 +225,10 @@ class BaseWsChannel(BaseWebChannel):
         """Routing keys ``ws`` is registered under (a snapshot; changes nothing)."""
         return [rk for rk, ws_list in self._clients_by_key.items() if ws in ws_list]
 
-    async def unregister_ws(self, ws: Any) -> list[RoutingKey]:
+    async def unregister_ws(self, ws: Any) -> None:
         """断连时扫描 _clients_by_key 摘除死 ws，并清理 ws_id 映射。
 
-        返回受影响的 RoutingKey 列表，保持 BaseWsChannel 的既有返回契约。
+        只执行清理，不返回数据。
 
         收尾顺序（关键）：先 flush 残余帧 → 再 cancel writer + 清队列。
         若先取消 writer，队尾帧将永远送不出去（残留 bug）。ws 已断时 flush
@@ -251,14 +244,7 @@ class BaseWsChannel(BaseWebChannel):
         # 在锁外 flush + 清理 writer（flush 要 await，避免长持锁）
         if ws_id:
             await self._drain_and_cleanup_writer(ws, ws_id)
-        if affected:
-            logger.info(
-                "[%s] ws unregistered: removed from %d routing keys ws_id=%s",
-                self.channel_id,
-                len(affected),
-                ws_id,
-            )
-        return affected
+        logger.info("[%s] ws unregistered ws_id=%s", self.channel_id, ws_id)
 
     async def routing_keys_for_ws(self, ws: Any) -> list[RoutingKey]:
         """Return the logical routes currently associated with a WebSocket."""
