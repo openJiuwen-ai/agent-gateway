@@ -9,7 +9,6 @@ checks cover the contract an extension author actually sees.
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 from openjiuwen.core.events import Event, SessionContext
 
@@ -19,27 +18,24 @@ from agent_gateway.extensions_v2.models import (
     GatewayRequestInput,
 )
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
-from tests.unit_tests.gateway.extensions_v2._auth_fakes import FakeChannel, FakeOutbound
+from tests.unit_tests.gateway.extensions_v2._gateway_runtime_stubs import (
+    FakeChannel,
+    FakeOutbound,
+    make_ws as _ws,
+)
 
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "gateway_auth_demo"
 DEMO_TOKEN = "demo-token"
 
 
 async def _runtime(tmp_path) -> tuple[GatewayRuntime, FakeChannel]:
-    channel = FakeChannel("ws-demo")
+    channel = FakeChannel(ws_id="ws-demo")
     runtime = GatewayRuntime(
         channel=channel,
         config=GatewayExtensionConfig(install_dir=FIXTURES, data_dir=tmp_path / "data"),
     )
     await runtime.start()
     return runtime, channel
-
-
-def _ws(user: str | None = None) -> SimpleNamespace:
-    ws = SimpleNamespace(closed=False)
-    if user is not None:
-        ws._user = user
-    return ws
 
 
 # ── package A: demo.ws.auth ────────────────────────────────────────────────

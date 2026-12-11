@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -25,17 +24,22 @@ from agent_gateway.extensions_v2.models import (
 from agent_gateway.extensions_v2.registry import HandlerDeclaration
 from agent_gateway.extensions_v2 import runtime as runtime_module
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
-from tests.unit_tests.gateway.extensions_v2._auth_fakes import FakeChannel, FakeOutbound
+from tests.unit_tests.gateway.extensions_v2._gateway_runtime_stubs import (
+    FakeChannel,
+    FakeOutbound,
+    make_ws as _ws,
+)
 
 PACKAGE_ID = "gateway.auth.observer"
 EXAMPLES = Path(__file__).resolve().parents[4] / "examples" / "extensions"
 OBSERVER_ROOT = EXAMPLES / "gateway-auth-observer"
 # loader 把包当作一个生成的顶层包执行，logger 名形如 agent_gateway_ext_<hash>.auth_observer.extension
 _OBSERVER_LOGGER_SUFFIX = "auth_observer.extension"
+_OBSERVER_ROUTING = {"group_id": "g1", "bot_id": "b1"}
 
 
 async def _runtime(tmp_path, *, installed: bool = True) -> tuple[GatewayRuntime, FakeChannel]:
-    channel = FakeChannel("ws-observer")
+    channel = FakeChannel(ws_id="ws-observer")
     runtime = GatewayRuntime(
         channel=channel,
         config=GatewayExtensionConfig(
@@ -45,14 +49,6 @@ async def _runtime(tmp_path, *, installed: bool = True) -> tuple[GatewayRuntime,
     )
     await runtime.start()
     return runtime, channel
-
-
-def _ws(user: str | None = None) -> SimpleNamespace:
-    ws = SimpleNamespace(closed=False)
-    if user is not None:
-        ws._user = user
-    ws._web_routing = {"group_id": "g1", "bot_id": "b1"}
-    return ws
 
 
 def _opinion(decision):
@@ -68,8 +64,8 @@ async def _three_entries(runtime: GatewayRuntime) -> dict:
         headers={"authorization": "Bearer secret-bearer"},
         query={"token": "secret-token", "user_id": "alice"},
     )
-    frame = await runtime.intercept(_ws(), "r1", "chat.send", {"q": "hi"})
-    outbound = FakeOutbound("http-observer")
+    frame = await runtime.intercept(_ws(web_routing=_OBSERVER_ROUTING), "r1", "chat.send", {"q": "hi"})
+    outbound = FakeOutbound(ws_id="http-observer")
     http = await runtime.intercept_http(
         method="chat.send", params={"x": 1}, request_id="h1", outbound=outbound
     )
@@ -137,7 +133,7 @@ async def test_ws_frame_line_records_presence_only(tmp_path, caplog):
     runtime, _ = await _runtime(tmp_path)
     try:
         with caplog.at_level(logging.INFO):
-            await runtime.intercept(_ws(), "r1", "chat.send", {"q": "hi"})
+            await runtime.intercept(_ws(web_routing=_OBSERVER_ROUTING), "r1", "chat.send", {"q": "hi"})
     finally:
         await runtime.shutdown()
     line = next(m for m in _observer_lines(caplog) if "ws_frame" in m)
@@ -154,7 +150,8 @@ async def test_http_dispatch_line_records_presence_only(tmp_path, caplog):
         with caplog.at_level(logging.INFO):
             await runtime.intercept_http(
                 method="session.create", params={}, user_id="alice", request_id="h1",
-                routing={"group_id": "g1", "bot_id": "b1"}, outbound=FakeOutbound("http-observer"),
+                routing={"group_id": "g1", "bot_id": "b1"},
+                outbound=FakeOutbound(ws_id="http-observer"),
             )
     finally:
         await runtime.shutdown()
@@ -177,12 +174,12 @@ async def test_log_lines_stay_readable_under_log_masking(tmp_path, caplog):
                 headers={"Authorization": "Bearer secret-bearer"},
             )
             await runtime.intercept(
-                _ws("alice"), "r1", "chat.send", {"q": "hi"},
+                _ws("alice", web_routing=_OBSERVER_ROUTING), "r1", "chat.send", {"q": "hi"},
                 request_context={"headers": {"authorization": "Bearer secret-bearer"}},
             )
             await runtime.intercept_http(
                 method="session.create", params={}, user_id="alice", request_id="h1",
-                routing={"group_id": "g1"}, outbound=FakeOutbound("http-observer"),
+                routing={"group_id": "g1"}, outbound=FakeOutbound(ws_id="http-observer"),
             )
     finally:
         await runtime.shutdown()
@@ -257,7 +254,7 @@ async def test_handshake_never_takes_over(tmp_path):
 @pytest.mark.asyncio
 async def test_http_dispatch_never_claims_a_verified_identity(tmp_path):
     runtime, _ = await _runtime(tmp_path)
-    outbound = FakeOutbound("http-observer")
+    outbound = FakeOutbound(ws_id="http-observer")
     try:
         handled, params, verified = await runtime.intercept_http(
             method="chat.send", params={"x": 1}, user_id="spoofed", outbound=outbound
@@ -291,7 +288,9 @@ async def test_a_crashing_handler_keeps_the_no_opinion_result(tmp_path):
         runtime.publish(_package(broken, EVENT_GATEWAY_REQUEST))
         decision = await runtime.handshake(path="/ws", headers={}, query={})
         assert _opinion(decision) is None
-        assert await runtime.intercept(_ws(), "r1", "chat.send", {"q": "hi"}) == (
+        assert await runtime.intercept(
+            _ws(web_routing=_OBSERVER_ROUTING), "r1", "chat.send", {"q": "hi"}
+        ) == (
             False, {"q": "hi"}
         )
     finally:

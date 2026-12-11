@@ -18,6 +18,9 @@ from agent_gateway.extensions_v2.webui import bridge as bridge_module
 from agent_gateway.extensions_v2.webui.models import (
     RenderMode, RenderNode, RenderTarget, UiActionInput, UiActionOutput, UiRenderInput,
 )
+from tests.unit_tests.gateway.extensions_v2._settings_contributions import (
+    settings_items as _settings_items,
+)
 
 SURFACE = RenderNode(component="MediaSurface", props={"kind": "html", "src": "/extension-assets/p/g/boot.html",
                                                       "title": "Boot"})
@@ -253,19 +256,6 @@ async def test_slow_ready_handlers_time_out(tmp_path, monkeypatch):
         assert response["payload"] == {"accepted": False, "status": "timeout"}
     finally:
         await runtime.shutdown()
-
-
-def _settings_items(package_id: str) -> list[dict]:
-    """An S_18 settings menu with one application-scoped page (instance ``main``)."""
-    menu, section = f"{package_id}::menu", f"{package_id}::section"
-    slot = {"type": "web.slot.contribution", "slot": "application.settings"}
-    return [
-        {**slot, "id": "menu", "kind": "menu", "location": {"after": "extensions"},
-         "title": {"zh": "主题", "en": "Theme"}, "icon": "image"},
-        {**slot, "id": "section", "kind": "section", "location": {"menu": menu}, "title": {"zh": "主题", "en": "Theme"}},
-        {**slot, "id": "main", "location": {"menu": menu, "section": section}, "renderer": {"kind": "webui-tree"},
-         "scope": "application", "instanceKey": "main"},
-    ]
 
 
 SETTINGS = "application.settings"

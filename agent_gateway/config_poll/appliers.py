@@ -107,6 +107,16 @@ async def apply_log_masking_rule_table(ctx: TableApplyContext) -> None:
     logger.info("[ConfigPoll] log_masking_rule applied rows=%d", len(rows))
 
 
+async def apply_content_masking_config_table(ctx: TableApplyContext) -> None:
+    from agent_gateway.channel_manager.web.sensitive_mask import (
+        apply_content_masking_row,
+        select_content_masking_row,
+    )
+
+    apply_content_masking_row(select_content_masking_row(ctx.rows))
+    logger.info("[ConfigPoll] content_masking_config applied rows=%d", len(ctx.rows))
+
+
 async def apply_channel_config_table(ctx: TableApplyContext) -> None:
     """Apply channel_config rows via overlay reload hooks.
 
@@ -151,4 +161,5 @@ TABLE_APPLIERS: dict[str, ApplyTableFn] = {
     "log_masking_rule": apply_log_masking_rule_table,
     "audit_log_config": apply_audit_log_config_table,
     "cluster_identity": apply_cluster_identity_table,
+    "content_masking_config": apply_content_masking_config_table,
 }
