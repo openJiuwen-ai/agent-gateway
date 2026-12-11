@@ -2663,7 +2663,7 @@ class WebChannel(BaseWsChannel):
         _app_id = _flat_query.get("app_id") or "default"
         setattr(ws, "_jiuwen_app_id", _app_id)
         _mode = _flat_query.get("mode", "agent")
-        _agent_id = _flat_query.get("agent_id", "default")
+        _agent_id = "default" if is_enterprise() else _flat_query.get("agent_id", "default")
         _raw_initial_sid = _flat_query.get("session_id")
         try:
             _initial_sid = (
@@ -3286,7 +3286,9 @@ class WebChannel(BaseWsChannel):
         # ── V2: 用实际的 session_id / mode / agent_id 更新 ws 注册 ──
         _flat_query = {k: (v[0] if v else "") for k, v in query.items()}
         _mode = params.get("mode", "agent")
-        _agent_id = params.get("agent_id", "default")
+        from agent_gateway.enterprise import is_enterprise
+
+        _agent_id = "default" if is_enterprise() else params.get("agent_id", "default")
         _app_id = _flat_query.get("app_id") or "default"
         req_user_id = self._connection_user_id(ws)
         if has_explicit_session and not method.startswith("a4p."):

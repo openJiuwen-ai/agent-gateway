@@ -397,7 +397,8 @@ async def dispatch_http_request(
     ext = _build_http_ext(hdrs, query if trust_tenant_headers else {})
 
     mode = str(params.get("mode") or "agent")
-    agent_id = str(params.get("agent_id") or "default")
+    # 企业版不再用聊天 body 的 agent_id 做 AgentRef。该键若出现，只留给调用身份派生。
+    agent_id = "default" if is_enterprise() else str(params.get("agent_id") or "default")
 
     from agent_gateway.common.request_identity import (
         USER_GROUPS_METADATA_KEY,
