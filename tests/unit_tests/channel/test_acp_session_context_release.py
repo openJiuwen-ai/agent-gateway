@@ -15,28 +15,16 @@ from agent_gateway.channel_manager.protocol.acp.acp_connect import (
     AcpChannel,
     AcpChannelConfig,
 )
+from tests.unit_tests.channel._acp_stdio import (
+    FakeStdoutBuffer as _FakeStdoutBuffer,
+    FakeStdout as _FakeStdout,
+)
 
 
 class _DummyBus:
     @staticmethod
     async def publish_user_messages(msg):
         return None
-
-
-class _FakeStdoutBuffer:
-    def __init__(self) -> None:
-        self.parts: list[bytes] = []
-
-    def write(self, data: bytes) -> None:
-        self.parts.append(data)
-
-    def flush(self) -> None:
-        return None
-
-
-class _FakeStdout:
-    def __init__(self) -> None:
-        self.buffer = _FakeStdoutBuffer()
 
 
 async def _send_line(channel: AcpChannel, payload: dict) -> None:
