@@ -33,6 +33,17 @@ _TEAM_CONTROL_REQ_METHODS: tuple[tuple[str, str], ...] = (
 TEAM_CONTROL_METHODS = frozenset(value for _, value in _TEAM_CONTROL_REQ_METHODS)
 
 
+# SwarmFlow 运行控制（协议包已含这三个成员）：转发白名单与北向 HTTP 路由共用，
+# 入站 run_id 契约由 ``protocol_ids.validate_swarmflow_control_params`` 按此集合生效。
+SWARMFLOW_CONTROL_METHODS = frozenset(
+    {
+        ReqMethod.SWARMFLOW_PAUSE.value,
+        ReqMethod.SWARMFLOW_RESUME.value,
+        ReqMethod.SWARMFLOW_STOP.value,
+    }
+)
+
+
 def ensure_team_control_req_methods() -> None:
     """登记企业团队控制面方法；个人版不调用（避免暴露不可达的方法名）。"""
     for name, value in _TEAM_CONTROL_REQ_METHODS:
