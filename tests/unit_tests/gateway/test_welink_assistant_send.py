@@ -16,6 +16,7 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send imp
     AssistantSendError,
     build_auth_protocol,
     build_group_frames,
+    close_assistant_socket,
     push_group_text,
 )
 from agent_gateway.channel_manager.im_platforms.welink import welink_cli as welink_cli_module
@@ -120,6 +121,20 @@ def test_channel_refuses_to_send_with_the_personal_account(tmp_path) -> None:
     missing = asyncio.run(channel.send_group_text(chat_id="1023", text="你好", idempotency_key="k1"))
     assert missing["error_code"] == "WELINK_ASSISTANT_NOT_CONFIGURED"
 
+
+
+def test_close_assistant_socket_tolerates_missing_socket_and_close_failures() -> None:
+    class _FailingCloseSocket(_Socket):
+        def close(self) -> None:
+            raise OSError("already closed")
+
+    close_assistant_socket(None)
+    close_assistant_socket(object())
+    close_assistant_socket(_FailingCloseSocket([]))
+
+    socket = _Socket([])
+    close_assistant_socket(socket)
+    assert socket.closed is True
 
 
 class _QueuedSocket:

@@ -29,6 +29,7 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send imp
     build_auth_protocol,
     build_group_frames,
     build_register_frame,
+    close_assistant_socket,
     _open_socket,
     _read_control,
 )
@@ -323,12 +324,7 @@ class AssistantLink:
         finally:
             self._ready.clear()
             self._socket = None
-            close = getattr(socket, "close", None)
-            if callable(close):
-                try:
-                    close()
-                except Exception:
-                    pass
+            close_assistant_socket(socket)
 
     def _recv(self, socket: Any, wait: float) -> None:
         settimeout = getattr(socket, "settimeout", None)
@@ -589,12 +585,4 @@ class AssistantLink:
         socket.send(json.dumps(frame, ensure_ascii=False, separators=(",", ":")))
 
     def _close_socket(self) -> None:
-        socket = self._socket
-        if socket is None:
-            return
-        close = getattr(socket, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception:
-                pass
+        close_assistant_socket(self._socket)
