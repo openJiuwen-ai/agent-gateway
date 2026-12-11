@@ -21,7 +21,6 @@ import subprocess
 import sys
 import tempfile
 import time
-from functools import lru_cache
 from pathlib import Path
 from typing import Optional
 
@@ -74,21 +73,11 @@ def get_user_workspace_dir() -> Path:
     return _workspace_base_dir
 
 
-# --- 数据根分区（domain/infra 两区，与 jiuwenswarm.common.utils 同契约）---
-# gateway 包自包含：分区根由本模块手工推导（同 get_user_workspace_dir 的
-# env/home 语义），不 import jiuwenswarm。
-_DOMAIN_DIR_NAME = "domain"
-_INFRA_DIR_NAME = "infra"
+# --- 包内资源与配置目录 ---
 _config_dir: Path | None = None
 _workspace_dir: Path | None = None
 _root_dir: Path | None = None
 _initialized: bool = False
-
-
-_BUSINESS_ENTRIES = (
-    "agent", "gateway", "application_plugins", ".agent_teams", ".organizations",
-    "jiuwenmate", ".trace", ".agent_history", "agents", ".personal_context", "runtime_state",
-)
 
 
 def _is_directory_link(path: Path) -> bool:
@@ -104,103 +93,6 @@ def _is_directory_link(path: Path) -> bool:
     return False
 
 
-def _restore_profile_alias(legacy: Path, current: Path) -> None:
-    """Restore a missing alias from an earlier profile upgrade without moving data."""
-    if not current.exists():
-        raise RuntimeError(f"Invalid profile data path: {current}")
-    if legacy.exists() or _is_directory_link(legacy):
-        if legacy.exists() and current.exists() and legacy.samefile(current):
-            return
-        raise RuntimeError(f"Conflicting personal layout: {legacy} and {current}; preserve both before rollback")
-    try:
-        if sys.platform == "win32" and current.is_dir():
-            import _winapi
-
-            _winapi.CreateJunction(str(current.absolute()), str(legacy.absolute()))
-        else:
-            legacy.symlink_to(current.absolute(), target_is_directory=current.is_dir())
-    except FileExistsError:
-        pass
-    except OSError as exc:
-        raise RuntimeError(f"Could not restore legacy data alias: {legacy} -> {current}") from exc
-    if not legacy.exists() or not legacy.samefile(current):
-        raise RuntimeError(f"Could not restore legacy data alias: {legacy} -> {current}")
-
-
-@lru_cache(maxsize=32)
-def _personal_storage_roots(root: Path) -> tuple[Path, Path]:
-    """Reuse existing personal data without another on-disk layout migration."""
-    domain = root / _DOMAIN_DIR_NAME
-    infra = root / _INFRA_DIR_NAME
-    profile = root / "profile"
-    if _is_directory_link(domain) or _is_directory_link(infra):
-        return domain, infra
-
-    names = set(_BUSINESS_ENTRIES)
-    for location in (root, profile, domain):
-        names.update(path.name for path in location.glob("workspace_*"))
-
-    def entries(location: Path) -> set[str]:
-        return {name for name in names if (location / name).exists() or _is_directory_link(location / name)}
-
-    flat_entries = entries(root)
-    # Existing flat configuration is authoritative for Swarm. If only the
-    # partitioned config exists, keep reading it instead of seeding a new one.
-    system_root = root if (root / "config").exists() or not (infra / "config").exists() else infra
-    profile_entries = entries(profile)
-    domain_entries = entries(domain)
-    if profile_entries:
-        for name in domain_entries:
-            other = domain / name
-            target = profile / name if name in profile_entries else root / name
-            if not target.exists() or not other.exists() or not other.samefile(target):
-                raise RuntimeError(f"Conflicting personal layout: {other} and {target}; preserve both")
-
-        for name in profile_entries:
-            legacy = root / name
-            current = profile / name
-            if name == "agent" and legacy.is_dir() and not _is_directory_link(legacy):
-                # The old Swarm can have its log directory open here. Keep it
-                # local and restore only missing business directory aliases.
-                for child in current.iterdir():
-                    if child.name != ".logs":
-                        _restore_profile_alias(legacy / child.name, child)
-            else:
-                _restore_profile_alias(legacy, current)
-        return root, system_root
-
-    if flat_entries:
-        for name in domain_entries:
-            other = domain / name
-            target = root / name
-            if not target.exists() or not other.exists() or not other.samefile(target):
-                raise RuntimeError(f"Conflicting personal layout: {other} and {target}; preserve both")
-        return root, system_root
-    if (root / "config").is_dir():
-        return (domain if domain_entries else root), root
-    return domain, infra
-
-
-def _storage_roots() -> tuple[Path, Path]:
-    from agent_gateway.enterprise.edition import is_enterprise
-    from agent_gateway.common.agentos_runtime import is_agentos_runtime
-
-    root = get_user_workspace_dir()
-    if is_enterprise() or is_agentos_runtime():
-        return root / _DOMAIN_DIR_NAME, root / _INFRA_DIR_NAME
-    return _personal_storage_roots(root)
-
-
-def get_domain_data_dir() -> Path:
-    """Return the existing personal business root or the configured domain partition."""
-    return _storage_roots()[0]
-
-
-def get_infra_data_dir() -> Path:
-    """Return the existing personal system root or the configured infra partition."""
-    return _storage_roots()[1]
-
-
 def get_bundled_resources_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "resources"
 
@@ -212,9 +104,10 @@ def _resolve_paths() -> None:
     if _initialized:
         return
 
-    _root_dir = get_user_workspace_dir()
-    _config_dir = get_infra_data_dir() / "config"
-    _workspace_dir = get_domain_data_dir() / "agent" / "workspace"
+    workspace_dir = get_user_workspace_dir()
+    _root_dir = workspace_dir
+    _config_dir = workspace_dir / "config"
+    _workspace_dir = workspace_dir / "agent" / "workspace"
 
     _initialized = True
 
@@ -240,9 +133,9 @@ def get_root_dir() -> Path:
 def get_config_file() -> Path:
     """获取 Gateway 配置文件路径。
 
-    默认优先使用已存在的 ``<workspace>/infra/config/config.yaml``，否则回退到
-    ``<config_dir>/config.yaml``。拆分部署时可用
-    ``JIUWENSWARM_GATEWAY_CONFIG_DIR`` 指定目录，文件名固定为 ``config.yaml``。
+    默认与母仓共享 ``<config_dir>/config.yaml``（与 0.1.0 布局一致）。拆分部署
+    时可用 ``JIUWENSWARM_GATEWAY_CONFIG_DIR`` 指定 Gateway 专属目录，文件名
+    固定为 ``config.yaml``。
 
     该环境变量必须在 Gateway 进程启动、config 模块导入前设置，运行中修改不受支持。
     """
@@ -252,10 +145,6 @@ def get_config_file() -> Path:
         if not path.is_absolute():
             path = get_config_dir() / path
         return path / "config.yaml"
-
-    gateway_config = get_user_workspace_dir() / _INFRA_DIR_NAME / "config" / "config.yaml"
-    if gateway_config.is_file():
-        return gateway_config
     return get_config_dir() / "config.yaml"
 
 
@@ -285,7 +174,7 @@ def env_url(name: str, default: str) -> str:
 
 # --- agent 工作区子目录 ---
 def get_agent_root_dir() -> Path:
-    return get_domain_data_dir() / "agent"
+    return get_user_workspace_dir() / "agent"
 
 
 def get_agent_home_dir() -> Path:
@@ -293,7 +182,7 @@ def get_agent_home_dir() -> Path:
 
 
 def get_agent_workspace_dir() -> Path:
-    """DeepAgent 标准工作区：``~/.jiuwenswarm/domain/agent/workspace``。"""
+    """DeepAgent 标准工作区：``~/.jiuwenswarm/agent/workspace``。"""
     return get_agent_root_dir() / "workspace"
 
 
@@ -319,7 +208,7 @@ def get_interactions_dir() -> Path:
 
 def get_gateway_cron_dir() -> Path:
     """Return the Gateway-owned cron state directory, outside the Agent home."""
-    return get_domain_data_dir() / "gateway" / "cron"
+    return get_user_workspace_dir() / "gateway" / "cron"
 
 
 def get_cron_jobs_path() -> Path:
@@ -333,7 +222,7 @@ def get_legacy_cron_jobs_path() -> Path:
 
 
 def get_xy_tmp_dir() -> Path:
-    xy_tmp_dir = get_infra_data_dir() / "tmp" / "xiaoyi"
+    xy_tmp_dir = get_user_workspace_dir() / "tmp" / "xiaoyi"
     xy_tmp_dir.mkdir(parents=True, exist_ok=True)
     return xy_tmp_dir
 
@@ -359,11 +248,9 @@ def _move_if_absent(old: Path, new: Path) -> None:
 
 
 def _migrate_legacy_checkpoint_and_logs() -> None:
-    """数据根旧平铺路径一次性搬迁。
+    """一次性迁移 ``.checkpoint`` / ``.logs`` 到 ``agent/`` 下（幂等）。
 
-    - ``.checkpoint`` → 当前业务根的 ``agent/``
-    - ``.logs`` → 当前系统根的 ``logs/agent/``
-    已有平铺/profile 数据继续原位使用，回退版本不做跨布局搬迁。
+    目标已存在时不搬迁，避免覆盖新数据；目录链接跳过。
     """
     global _legacy_migration_done
     if _legacy_migration_done:
@@ -371,8 +258,9 @@ def _migrate_legacy_checkpoint_and_logs() -> None:
     _legacy_migration_done = True
 
     workspace = get_user_workspace_dir()
-    _move_if_absent(workspace / ".checkpoint", get_agent_root_dir() / ".checkpoint")
-    _move_if_absent(workspace / ".logs", get_logs_dir() / "agent")
+    agent_root = get_agent_root_dir()
+    _move_if_absent(workspace / ".checkpoint", agent_root / ".checkpoint")
+    _move_if_absent(workspace / ".logs", agent_root / ".logs")
 
 
 def get_checkpoint_dir() -> Path:
@@ -380,8 +268,8 @@ def get_checkpoint_dir() -> Path:
 
 
 def get_logs_dir() -> Path:
-    """Return the Pod-local log root; component logs use subdirectories here."""
-    return get_infra_data_dir() / "logs"
+    """获取日志根目录（与母仓一致：``agent/.logs``，组件日志用子目录）。"""
+    return get_agent_root_dir() / ".logs"
 
 
 def get_gateway_log_dir() -> Optional[Path]:
@@ -510,11 +398,14 @@ def prepare_runtime_workspace(*, cleanup_stale_descs: bool = True) -> None:
     if is_agentos_runtime():
         from agent_gateway.common.agentos_migration import prepare_agentos_config
 
-        prepare_agentos_config(
-            config_file=config_file,
-            template=get_bundled_resources_dir() / "config.agentos.yaml",
-            legacy_config=get_user_workspace_dir() / "config" / "config.yaml",
-        )
+        legacy_config = get_user_workspace_dir() / "config" / "config.yaml"
+        if config_file.resolve() != legacy_config.resolve():
+            prepare_agentos_config(
+                config_file=config_file,
+                template=get_bundled_resources_dir() / "config.agentos.yaml",
+                legacy_config=legacy_config,
+            )
+        # 同址（未启用配置拆分）：Gateway 直接读取共享配置，与 0.1.0 行为一致。
         return
 
     if not config_file.exists():
@@ -544,10 +435,8 @@ __all__ = [
     "get_config_file",
     "get_cron_jobs_path",
     "get_deepagent_user_md_path",
-    "get_domain_data_dir",
     "get_env_file",
     "get_gateway_log_dir",
-    "get_infra_data_dir",
     "get_interactions_dir",
     "get_logs_dir",
     "get_root_dir",

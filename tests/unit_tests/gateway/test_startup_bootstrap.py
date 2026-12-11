@@ -105,7 +105,7 @@ def test_process_logging_writes_in_selected_workspace(tmp_path: Path) -> None:
             "logging.getLogger('gateway').warning('startup-log-contract')",
             "assert stages == ['third_party_logging_pinned', 'logging_ready']",
             "from agent_gateway.common.paths import get_logs_dir",
-            "assert 'startup-log-contract' in (get_logs_dir() / 'agent' / 'gateway.log').read_text()",
+            "assert 'startup-log-contract' in (get_logs_dir() / 'gateway.log').read_text()",
         ])],
         env=dict(os.environ, JIUWENSWARM_HOME=str(tmp_path),
                  JIUWENSWARM_DATA_DIR=str(tmp_path / "data"), AGENTOS_GATEWAY_LOG_DIR=""),

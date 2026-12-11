@@ -75,7 +75,7 @@ from agent_gateway.common.debug_dump import (
 from agent_gateway.common.paths import (
     apply_free_search_runtime_defaults,
     get_env_file,
-    get_infra_data_dir,
+    get_user_workspace_dir,
 )
 from agent_gateway.common.process_supervision import (
     GATEWAY_RESTART_EXIT_CODE,
@@ -624,7 +624,7 @@ def main() -> None:
     # cron_jobs.json => duplicate cron executions).
     from agent_gateway.startup.lifecycle import gateway_workspace_lock
 
-    with gateway_workspace_lock(get_infra_data_dir()):
+    with gateway_workspace_lock(get_user_workspace_dir()):
         asyncio.run(
             _run_with_shutdown_signals(
                 agent_server_url=agent_server_url,
