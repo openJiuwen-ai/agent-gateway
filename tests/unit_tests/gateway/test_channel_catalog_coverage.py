@@ -16,6 +16,10 @@ from agent_gateway.channel_manager.catalog import (
 )
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.routing.keys import ChannelKey
+from tests.unit_tests.gateway.channel_manager_stubs import (
+    MessageHandlerStub,
+    StubChannel,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 RESOURCES = ROOT / "agent_gateway" / "resources"
@@ -65,30 +69,15 @@ def test_registered_channel_id_literals_all_resolvable():
             assert resolve_family(d.family) == d.family
 
 
-class _MessageHandler:
-    @staticmethod
-    def resolve_app_id(msg) -> str:
-        return getattr(msg, "app_id", None) or "default"
-
-
-class _StubChannel:
-    def __init__(self, channel_id: str, app_id: str = "default") -> None:
-        self.channel_id = channel_id
-        self.app_id = app_id
-
-    def on_message(self, callback) -> None:
-        pass
-
-
 def test_registered_families_match_channel_manager_index():
     """目录在册族与 ChannelManager 实际可注册的通道集合一致（含动态 id 归一）。"""
-    manager = ChannelManager(_MessageHandler())
+    manager = ChannelManager(MessageHandlerStub())
     registered = {d.family for d in iter_descriptors() if d.registered}
     resolved = set()
     for family in registered:
         # 企业飞书运行 id 携带 app_id，按真实注册形态登记。
         cid = "feishu_enterprise:cli_demo" if family == "feishu_enterprise" else family
-        stub = _StubChannel(cid)
+        stub = StubChannel(cid)
         manager.register_channel(stub)
         assert manager.get_by_key(ChannelKey(cid, "default")) is stub
         resolved.add(resolve_family(cid))
