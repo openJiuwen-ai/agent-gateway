@@ -501,15 +501,7 @@ class AssistantLink:
         self._send_qa_event(socket, slot, {"protocol": "cloud", "type": "step.done", "properties": {"messageId": slot.reply_message_id}})
         if not finish_task:
             return slot.reply_message_id
-        self._send_raw(
-            socket,
-            {
-                "type": "tool_done",
-                "toolSessionId": slot.tool_session_id,
-                "traceId": slot.trace_id,
-                "businessPushType": "q_a",
-            },
-        )
+        self._finish_quiet(socket, slot.tool_session_id, slot.trace_id)
         with self._lock:
             self._delivered.add((group_id, slot.message_id))
             if source_message_id:
