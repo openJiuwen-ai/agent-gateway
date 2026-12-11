@@ -122,8 +122,8 @@ class BaseWsChannel(BaseWebChannel):
     def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> list[RoutingKey]:
         """Remove ``ws`` from routing buckets and return the keys it left.
 
-        ``unregister_ws`` exposes those keys to channel subclasses; ``register_ws``
-        eviction only needs the removal side effect.
+        ``unregister_ws`` uses those keys for its return value and cleanup log;
+        ``register_ws`` eviction only needs the removal side effect.
         """
         removed: list[RoutingKey] = []
         for rk, ws_list in list(self._clients_by_key.items()):
@@ -235,7 +235,7 @@ class BaseWsChannel(BaseWebChannel):
     async def unregister_ws(self, ws: Any) -> list[RoutingKey]:
         """断连时扫描 _clients_by_key 摘除死 ws，并清理 ws_id 映射。
 
-        返回受影响的 RoutingKey 列表（供子类 on_disconnect 使用）。
+        返回受影响的 RoutingKey 列表，保持 BaseWsChannel 的既有返回契约。
 
         收尾顺序（关键）：先 flush 残余帧 → 再 cancel writer + 清队列。
         若先取消 writer，队尾帧将永远送不出去（残留 bug）。ws 已断时 flush
