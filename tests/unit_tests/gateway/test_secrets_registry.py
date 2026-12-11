@@ -17,6 +17,12 @@ import pytest
 
 import agent_gateway
 import agent_gateway.common.local_env_config as lec
+from agent_gateway.common.secrets.persistence import (
+    DefaultFileStorageBackend,
+    EnvMediumAdapter,
+    FileMediumAdapter,
+    PersistenceGateway,
+)
 from agent_gateway.common.secrets.registry import (
     DefaultLocation,
     SecretRegistry,
@@ -75,3 +81,48 @@ def test_user_registry_overrides_bundled_route_and_keeps_other_entries(tmp_path)
     assert registry.resolve("overridden") == StorageLocation(medium="file", path="new.txt")
     assert registry.resolve("retained") == StorageLocation(medium="env", path="RETAINED_NAME")
     assert registry.resolve("unregistered") == DefaultLocation(logical_key="unregistered")
+
+
+def test_persistence_gateway_routes_all_media_and_default_backend(tmp_path, monkeypatch):
+    monkeypatch.delenv("TEST_SECRET_ENV_KEY", raising=False)
+    cfg_dir = tmp_path / "cfg"
+    ws_dir = tmp_path / "ws"
+    gateway = PersistenceGateway(
+        env_adapter=EnvMediumAdapter(cfg_dir / ".env"),
+        file_adapter=FileMediumAdapter(config_dir=cfg_dir, workspace_dir=ws_dir),
+        default_backend=DefaultFileStorageBackend(cfg_dir / "secrets_store.json"),
+    )
+
+    default_target = DefaultLocation(logical_key="default.token")
+    assert gateway.read(default_target) == ""
+    gateway.write(default_target, "default-val")
+    assert gateway.read(default_target) == "default-val"
+    gateway.delete(default_target)
+    assert gateway.read(default_target) == ""
+
+    file_target = StorageLocation(medium="file", path="creds.json", field="auth.token", format="json")
+    assert gateway.read(file_target) == ""
+    gateway.write(file_target, "file-val")
+    assert gateway.read(file_target) == "file-val"
+    gateway.delete(file_target)
+    assert gateway.read(file_target) == ""
+
+    env_target = StorageLocation(medium="env", path="TEST_SECRET_ENV_KEY")
+    try:
+        gateway.write(env_target, "env-val")
+        assert gateway.read(env_target) == "env-val"
+    finally:
+        gateway.delete(env_target)
+    assert gateway.read(env_target) == ""
+
+    db_target = StorageLocation(medium="db", path="secrets_table")
+    with pytest.raises(NotImplementedError, match="medium=db is not available yet"):
+        gateway.read(db_target)
+    with pytest.raises(NotImplementedError, match="medium=db is not available yet"):
+        gateway.write(db_target, "db-val")
+    with pytest.raises(NotImplementedError, match="medium=db is not available yet"):
+        gateway.delete(db_target)
+
+    unknown_target = StorageLocation(medium="vault", path="k")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="unknown medium: vault"):
+        gateway.read(unknown_target)
