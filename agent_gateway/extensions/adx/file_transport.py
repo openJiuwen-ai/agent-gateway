@@ -6,7 +6,6 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from urllib.parse import quote
-from uuid import uuid4
 
 import httpx
 
