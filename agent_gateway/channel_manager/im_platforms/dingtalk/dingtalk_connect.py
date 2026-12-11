@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PureWindowsPath
@@ -124,6 +125,7 @@ class DingTalkInboundMessage:
     conversation_id: str
     conversation_type: str
     files: list[dict] | None = None
+    message_id: str = ""
 
 
 @dataclass
@@ -300,6 +302,7 @@ class DingTalkHandler(CallbackHandler):
                     conversation_id=conversation_id,
                     conversation_type=conversation_type,
                     files=files,
+                    message_id=str(raw_data.get("msgId") or ""),
                 )
             )
 
@@ -674,7 +677,8 @@ class DingTalkChannel(BaseChannel):
     def _build_user_message(self, chat_id: str, sender_id: str, content: str,
                             conversation_id: str, conversation_type: str,
                             metadata: dict[str, Any] | None = None,
-                            files: list[dict] | None = None) -> Message:
+                            files: list[dict] | None = None,
+                            message_id: str = "") -> Message:
         """构建用户消息对象"""
         metadata = metadata or {}
         metadata.update({"conversation_id": conversation_id, "conversation_type": conversation_type})
@@ -682,7 +686,7 @@ class DingTalkChannel(BaseChannel):
         if files:
             params["files"] = files
         return Message(
-            id=chat_id,
+            id=message_id or f"{chat_id}-{uuid.uuid4().hex}",
             type="req",
             channel_id=self.name,
             session_id=str(chat_id),
@@ -696,9 +700,13 @@ class DingTalkChannel(BaseChannel):
 
     async def _process_incoming_message(self, chat_id: str, sender_id: str, content: str, conversation_id: str,
                                         conversation_type: str, metadata: dict[str, Any] | None = None,
-                                        files: list[dict] | None = None) -> None:
+                                        files: list[dict] | None = None,
+                                        message_id: str = "") -> None:
         """处理来自钉钉通道的传入消息"""
-        msg = self._build_user_message(chat_id, sender_id, content, conversation_id, conversation_type, metadata, files)
+        msg = self._build_user_message(
+            chat_id, sender_id, content, conversation_id, conversation_type,
+            metadata, files, message_id=message_id,
+        )
 
         await dispatch_inbound_message(
             msg,
@@ -1148,6 +1156,7 @@ class DingTalkChannel(BaseChannel):
                     "dingtalk_sender_id": message.sender_id,
                 },
                 files=message.files,
+                message_id=message.message_id,
             )
         except Exception as e:
             logger.error(f"发布钉钉消息时出错: {e}")
