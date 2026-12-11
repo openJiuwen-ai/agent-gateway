@@ -52,6 +52,10 @@ dependencies = [
     "psutil>=7.2.2,<8",
     # 企业版 OBS 对象存储（common/obs_files.py 顶层 import）
     "minio>=7.2,<8",
+    # 网页出站内容脱敏引擎：security 仓子包（零第三方依赖），未发布到 PyPI，
+    # 只能按 rev 从 git 子目录安装，故这里直接写 URL 并由本文件单边钉住版本；
+    # 不引入聚合包 openjiuwen-security，避免网关拖入 shield/box/ssas。
+    "security-mask @ git+https://gitcode.com/openJiuwen/agent-security.git@ea2aea1b268912b26c1a0d2761ba049e2747a894#subdirectory=foundation/security-mask",
     # OpenTelemetry 1.45.2 fixes CVE-2026-126360 and aligns with openjiuwen.
     "opentelemetry-api>=1.45.2,<1.46",
     "opentelemetry-sdk>=1.45.2,<1.46",
