@@ -554,6 +554,26 @@ async def test_pop_if_idle_respects_expected_generation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_release_and_failed_pop_respect_expected_generation() -> None:
+    manager = AgentManager()
+    first = await manager.get_or_create_agent("u1", "jiuwenswarm")
+    await manager.pop_agent("u1", "jiuwenswarm", expected_agent_id=first.info.agent_id)
+    current = await manager.get_or_create_agent("u1", "jiuwenswarm", acquire=True)
+
+    await manager.release(current.key, expected_agent_id=first.info.agent_id)
+    held = await manager.get_agent("u1", "jiuwenswarm")
+    assert held is not None and held.task_count == 1
+    await manager.release(current.key)
+    released = await manager.get_agent("u1", "jiuwenswarm")
+    assert released is not None and released.task_count == 0
+
+    manager._runtimes[current.key].mark_failed(RuntimeError("boom"))
+    assert await manager.pop_failed_if_expired(current.key, 0, expected_agent_id=first.info.agent_id) is None
+    assert await manager.get_agent("u1", "jiuwenswarm") is not None
+    assert await manager.pop_failed_if_expired(current.key, 0) is not None
+
+
+@pytest.mark.asyncio
 async def test_pop_if_idle_disabled_with_nonpositive_timeout() -> None:
     agent_manager = AgentManager()
     runtime = await agent_manager.get_or_create_agent("u1", "jiuwenswarm")
