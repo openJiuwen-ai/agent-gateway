@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 from types import SimpleNamespace
-from typing import Any
 
 import pytest
 
@@ -19,18 +18,7 @@ from agent_gateway.routing.session_metadata_remote import (
 )
 from agent_gateway.common import external_providers
 from agent_gateway.common.external_providers import provider
-
-
-class _FakeUnary:
-    """Captures fetch_agent_unary kwargs and replays a canned (ok, payload)."""
-
-    def __init__(self) -> None:
-        self.captured: dict[str, Any] = {}
-        self.result: tuple[bool, dict[str, Any]] = (True, {"team_name": "remote-team"})
-
-    async def __call__(self, **kwargs: Any) -> tuple[bool, dict[str, Any]]:
-        self.captured.update(kwargs)
-        return self.result
+from tests.unit_tests.gateway._remote_provider_stubs import FakeUnary
 
 
 @pytest.fixture(autouse=True)
@@ -40,8 +28,8 @@ def _reset_agent_client(monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture(name="fake_unary")
-def _fake_unary(monkeypatch: pytest.MonkeyPatch) -> _FakeUnary:
-    fake = _FakeUnary()
+def _fake_unary(monkeypatch: pytest.MonkeyPatch) -> FakeUnary:
+    fake = FakeUnary((True, {"team_name": "remote-team"}))
     monkeypatch.setattr(session_metadata_remote, "fetch_agent_unary", fake)
     return fake
 
