@@ -96,18 +96,41 @@ class _A2AAgentExecutor(_AgentExecutorBase):
         context_id = str(context.context_id or f"a2a_ctx_{uuid.uuid4().hex[:8]}")
         return new_task(task_id, context_id, TaskState.TASK_STATE_SUBMITTED)
 
+    async def _enqueue_thought_update(
+        self, event_queue: Any, *, task_id: str, context_id: str, response_msg: Message,
+    ) -> None:
+        if not self._channel.config.expose_reasoning:
+            return
+        thought_parts = self._channel.message_to_a2a_parts(response_msg, fallback_to_text=False)
+        if not thought_parts:
+            return
+        from a2a.types import Message as A2AMessage, Role, TaskState, TaskStatus, TaskStatusUpdateEvent
+
+        await event_queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=task_id,
+                context_id=context_id,
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_WORKING,
+                    message=A2AMessage(
+                        message_id=f"{task_id}_thought_{uuid.uuid4().hex[:8]}",
+                        task_id=task_id,
+                        context_id=context_id,
+                        role=Role.ROLE_AGENT,
+                        parts=thought_parts,
+                    ),
+                ),
+            )
+        )
+
     async def execute(self, context: Any, event_queue: Any) -> None:
         from a2a.helpers import new_text_status_update_event
         from a2a.types import (
             Artifact,
-            Role,
             TaskArtifactUpdateEvent,
             TaskState,
             TaskStatus,
             TaskStatusUpdateEvent,
-        )
-        from a2a.types import (
-            Message as A2AMessage,
         )
 
         task = self._resolve_task(context)
@@ -159,28 +182,9 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                 # it is streamed as working-state status updates with thought
                 # metadata so callers can render or ignore it structurally.
                 if not is_terminal and is_reasoning:
-                    if self._channel.config.expose_reasoning:
-                        thought_parts = self._channel.message_to_a2a_parts(
-                            response_msg,
-                            fallback_to_text=False,
-                        )
-                        if thought_parts:
-                            await event_queue.enqueue_event(
-                                TaskStatusUpdateEvent(
-                                    task_id=task_id,
-                                    context_id=context_id,
-                                    status=TaskStatus(
-                                        state=TaskState.TASK_STATE_WORKING,
-                                        message=A2AMessage(
-                                            message_id=f"{task_id}_thought_{uuid.uuid4().hex[:8]}",
-                                            task_id=task_id,
-                                            context_id=context_id,
-                                            role=Role.ROLE_AGENT,
-                                            parts=thought_parts,
-                                        ),
-                                    ),
-                                )
-                            )
+                    await self._enqueue_thought_update(
+                        event_queue, task_id=task_id, context_id=context_id, response_msg=response_msg,
+                    )
                     continue
 
                 # A terminal reasoning chunk still closes the task but must
