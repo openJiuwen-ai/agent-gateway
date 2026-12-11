@@ -1724,10 +1724,7 @@ class MessageHandler(ABC):
         )
 
         if channel_id == _ACP_CHANNEL_ID:
-            for rid in rids_cancelled:
-                await self._send_interrupt_result_notification(
-                    rid, channel_id, session_id, "cancel", metadata=self._stream_metadata.get(rid),
-                )
+            await self._notify_cancelled_acp_prompts(session_id, rids_cancelled)
 
         # Stop gateway consumers before awaiting the AgentServer interrupt.
         for _, task in candidates:
@@ -1747,6 +1744,14 @@ class MessageHandler(ABC):
             agent_notify="await",
         )
         return len(candidates)
+
+    async def _notify_cancelled_acp_prompts(self, session_id: str, request_ids: list[str]) -> None:
+        """Finish each cancelled prompt by its own ID, before stream cleanup emits idle."""
+        for rid in request_ids:
+            if self._stream_channels.get(rid) == _ACP_CHANNEL_ID:
+                await self._send_interrupt_result_notification(
+                    rid, _ACP_CHANNEL_ID, session_id, "cancel", metadata=self._stream_metadata.get(rid),
+                )
 
     async def _cancel_streams_for_paused_session(
         self, msg: "Message", session_mode: str = "",
@@ -1966,6 +1971,8 @@ class MessageHandler(ABC):
             env_interrupt.channel_context[E2A_INTERNAL_CANCEL_SOURCE_KEY] = cancel_source_value
 
         if cancel_gateway_tasks:
+            if msg.channel_id == _ACP_CHANNEL_ID and publish_interrupt_result:
+                await self._notify_cancelled_acp_prompts(sid_for_agent, rids_cancelled)
             await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
             await _cancel_tasks(tasks_to_cancel)
             await self._pop_stream_tracking_and_broadcast(rids_cancelled)

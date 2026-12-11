@@ -1542,3 +1542,30 @@ async def test_group_chat_send_preserves_running_expert_stream(mode: str) -> Non
     assert not travel_task.cancelled()
     await asyncio.sleep(0)
     assert not _FakeAgentClient.sent_requests
+
+
+@pytest.mark.asyncio
+async def test_acp_session_interrupt_notifies_original_prompt_request():
+    from e2a.message import EventType
+
+    handler = _TestMessageHandler.create()
+    handler._acp_session_aliases["session-a"] = "internal-a"
+    cancelled = _seed_stream_task(handler, rid="prompt-a", channel_id="acp", session_id="session-a")
+    survivor = _seed_stream_task(handler, rid="prompt-b", channel_id="acp", session_id="session-b")
+    msg = _chat_send_message(channel_id="acp", session_id="session-a")
+    msg.id = "cancel-command"
+    msg.req_method = ReqMethod.CHAT_CANCEL
+
+    try:
+        await handler.cancel_agent_work_for_session(msg, "session-a")
+        frames = await _drain_robot_messages(handler)
+        assert cancelled.cancelled()
+        assert not survivor.done()
+        assert [
+            (event.id, event.session_id)
+            for event in frames
+            if event.event_type == EventType.CHAT_INTERRUPT_RESULT and event.id.startswith("prompt-")
+        ] == [("prompt-a", "session-a")]
+    finally:
+        survivor.cancel()
+        await asyncio.gather(survivor, return_exceptions=True)
