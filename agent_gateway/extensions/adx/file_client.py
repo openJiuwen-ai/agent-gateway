@@ -111,7 +111,7 @@ async def file_request(control, environment: str, method: str, path: str, *,
                 if not (pass_range_error and byte_range and response.status_code == 416):
                     await _check_response(response)
                 logger.info('[ADX] file.%s.native environment=%s status=%s', endpoint, environment, response.status_code)
-                yield response
+        yield response
     except httpx.RequestError as exc:
         raise AdxControlError('ADX file transfer interrupted; outcome is unknown') from exc
 
