@@ -90,7 +90,12 @@ def _create_request_sampler() -> object:
     elif name in ("always_off", "parentbased_always_off"):
         root = ALWAYS_OFF
     elif name in ("traceidratio", "parentbased_traceidratio"):
-        rate = float(os.environ.get("OTEL_TRACES_SAMPLER_ARG", "1.0"))
+        try:
+            rate = float(os.environ.get("OTEL_TRACES_SAMPLER_ARG", "1.0"))
+        except ValueError as exc:
+            raise ValueError(
+                "OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1"
+            ) from exc
         if not 0 <= rate <= 1:
             raise ValueError("Invalid gateway trace sampling ratio")
 

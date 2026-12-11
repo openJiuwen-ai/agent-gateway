@@ -504,6 +504,13 @@ def test_browser_cannot_select_an_id_that_forces_ratio_sampling(monkeypatch):
     operation.finish("success")
 
 
+def test_ratio_sampler_rejects_malformed_arg(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "parentbased_traceidratio")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "not-a-number")
+    with pytest.raises(ValueError, match="OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1"):
+        telemetry._create_request_sampler()
+
+
 def test_unassociated_transport_masks_gateway_owner_and_restores_sdk_scope():
     from opentelemetry import context
 
