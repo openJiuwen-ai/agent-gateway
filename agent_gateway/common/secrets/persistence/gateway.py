@@ -36,31 +36,22 @@ class PersistenceGateway:
     def read(self, target: StorageTarget) -> str:
         if isinstance(target, DefaultLocation):
             return self._default.read(target.logical_key)
-        return self._read_location(target)
+        return self._adapter_for(target).read_raw(target)
 
     def write(self, target: StorageTarget, raw: str) -> None:
         if isinstance(target, DefaultLocation):
             self._default.write(target.logical_key, raw)
             return
-        self._write_location(target, raw)
+        self._adapter_for(target).write_raw(target, raw)
 
     def delete(self, target: StorageTarget) -> None:
         if isinstance(target, DefaultLocation):
             self._default.delete(target.logical_key)
             return
-        self._delete_location(target)
+        self._adapter_for(target).delete_raw(target)
 
     def _adapter_for(self, loc: StorageLocation) -> MediumAdapter:
         adapter = self._adapters.get(loc.medium)
         if adapter is None:
             raise ValueError(f"unknown medium: {loc.medium}")
         return adapter
-
-    def _read_location(self, loc: StorageLocation) -> str:
-        return self._adapter_for(loc).read_raw(loc)
-
-    def _write_location(self, loc: StorageLocation, raw: str) -> None:
-        self._adapter_for(loc).write_raw(loc, raw)
-
-    def _delete_location(self, loc: StorageLocation) -> None:
-        self._adapter_for(loc).delete_raw(loc)
