@@ -17,10 +17,7 @@ from agent_gateway.channel_manager.protocol.acp.acp_connect import (
     AcpChannelConfig,
     AcpGatewayBridge,
 )
-from tests.unit_tests.channel._acp_stdio import (
-    FakeStdoutBuffer as _FakeStdoutBuffer,
-    FakeStdout as _FakeStdout,
-)
+from tests.unit_tests.channel._acp_stdio import FakeStdout
 
 
 class _DummyBus:
@@ -115,7 +112,7 @@ async def test_bridge_prompt_after_disconnect_rebinds_the_session():
 
 @pytest.mark.asyncio
 async def test_channel_stop_releases_known_sessions_and_active_prompts(monkeypatch):
-    fake_stdout = _FakeStdout()
+    fake_stdout = FakeStdout()
     monkeypatch.setattr(acp_connect, "_ACP_STDOUT", fake_stdout)
     channel = AcpChannel(AcpChannelConfig(enabled=True), _DummyBus())
 

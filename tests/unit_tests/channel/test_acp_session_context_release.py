@@ -15,10 +15,7 @@ from agent_gateway.channel_manager.protocol.acp.acp_connect import (
     AcpChannel,
     AcpChannelConfig,
 )
-from tests.unit_tests.channel._acp_stdio import (
-    FakeStdoutBuffer as _FakeStdoutBuffer,
-    FakeStdout as _FakeStdout,
-)
+from tests.unit_tests.channel._acp_stdio import FakeStdout
 
 
 class _DummyBus:
@@ -33,7 +30,7 @@ async def _send_line(channel: AcpChannel, payload: dict) -> None:
 
 @pytest.mark.asyncio
 async def test_channel_stop_releases_captured_session_new_context(monkeypatch):
-    fake_stdout = _FakeStdout()
+    fake_stdout = FakeStdout()
     monkeypatch.setattr(acp_connect, "_ACP_STDOUT", fake_stdout)
     channel = AcpChannel(AcpChannelConfig(enabled=True), _DummyBus())
     dispatched = []
