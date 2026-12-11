@@ -334,6 +334,48 @@ def _wrap_http_error(resp: httpx.Response) -> RegistryHTTPError:
     return RegistryHTTPError(message, status_code=status, payload=payload)
 
 
+def _extract_agent_registration_fields(info: AgentInfo) -> dict[str, str]:
+    """Map ``AgentInfo`` to registry instance fields.
+
+    Placement node is Environment node_ip, patched after running. Do not stamp
+    Gateway heartbeat IP (RegistryConfig.node) as the sandbox site. Placement
+    IP is patched after Environment get_agent_info. The first POST leaves
+    address empty, same as node, until that IP exists.
+    """
+    user = str(info.user_id or "").strip()
+    framework = str(info.agent_type or "").strip()
+    image_meta = info.metadata.get("image_info")
+    if not isinstance(image_meta, dict):
+        image_meta = {}
+    sandbox_meta = info.metadata.get("sandbox")
+    if not isinstance(sandbox_meta, dict):
+        sandbox_meta = {}
+    framework_version = str(
+        image_meta.get("framework_version")
+        or info.metadata.get("framework_version")
+        or "default"
+    ).strip()
+    node = str(info.metadata.get("node") or sandbox_meta.get("node") or "").strip()
+    address = str(info.metadata.get("address") or sandbox_meta.get("address") or "").strip()
+    instance_id = str(
+        info.sandbox_id
+        or info.metadata.get("instance_id")
+        or sandbox_meta.get("instance_id")
+        or ""
+    ).strip()
+    kind = str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip()
+    return {
+        "service_id": instance_service_id(user, framework),
+        "kind": kind,
+        "framework": framework,
+        "framework_version": framework_version,
+        "node": node,
+        "address": address,
+        "instance_id": instance_id,
+        "user": user,
+    }
+
+
 class RegistryClient:
     """httpx long-lived client for Agent OS registry (gateway write path)."""
 
@@ -753,54 +795,11 @@ class RegistryClient:
     async def register_agent(self, agent_info: AgentInfo) -> None:
         """Map ``AgentInfo`` → ``POST /api/instances`` (or local bookkeeping)."""
         info = agent_info.copy()
-        user = str(info.user_id or "").strip()
-        framework = str(info.agent_type or "").strip()
-        service_id = instance_service_id(user, framework)
-        image_meta = info.metadata.get("image_info")
-        if not isinstance(image_meta, dict):
-            image_meta = {}
-        sandbox_meta = info.metadata.get("sandbox")
-        if not isinstance(sandbox_meta, dict):
-            sandbox_meta = {}
-
-        framework_version = str(
-            image_meta.get("framework_version")
-            or info.metadata.get("framework_version")
-            or "default"
-        ).strip()
-        # Placement node is Environment node_ip, patched after running. Do not
-        # stamp Gateway heartbeat IP (RegistryConfig.node) as the sandbox site.
-        node = str(
-            info.metadata.get("node")
-            or sandbox_meta.get("node")
-            or ""
-        ).strip()
-        instance_id = str(
-            info.sandbox_id
-            or info.metadata.get("instance_id")
-            or sandbox_meta.get("instance_id")
-            or ""
-        ).strip()
-        # Placement IP is patched after Environment get_agent_info. The first
-        # POST leaves address empty, same as node, until that IP exists.
-        address = str(
-            info.metadata.get("address")
-            or sandbox_meta.get("address")
-            or ""
-        ).strip()
-        kind = str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip()
+        fields = _extract_agent_registration_fields(info)
+        service_id = fields["service_id"]
 
         if self.enabled:
-            record = await self.register_instance(
-                service_id=service_id,
-                kind=kind,
-                framework=framework,
-                framework_version=framework_version,
-                node=node,
-                address=address,
-                instance_id=instance_id,
-                user=user,
-            )
+            record = await self.register_instance(**fields)
             info.metadata["service_id"] = record.service_id
             info.metadata["registry_status"] = record.status
         else:
@@ -851,26 +850,9 @@ class RegistryClient:
 
     @staticmethod
     def _instance_record_from_agent(info: AgentInfo) -> InstanceRecord:
-        user = str(info.user_id or "").strip()
-        framework = str(info.agent_type or "").strip()
-        sandbox_meta = info.metadata.get("sandbox")
-        if not isinstance(sandbox_meta, dict):
-            sandbox_meta = {}
+        fields = _extract_agent_registration_fields(info)
         return InstanceRecord(
-            service_id=instance_service_id(user, framework),
-            kind=str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip(),
-            framework=framework,
-            framework_version=str(info.metadata.get("framework_version") or "default").strip(),
-            node=str(
-                info.metadata.get("node") or sandbox_meta.get("node") or ""
-            ).strip(),
-            address=str(
-                info.metadata.get("address") or sandbox_meta.get("address") or ""
-            ).strip(),
-            instance_id=str(
-                info.sandbox_id or info.metadata.get("instance_id") or ""
-            ).strip(),
-            user=user,
+            **fields,
             status=str(info.metadata.get("registry_status") or "运行").strip(),
         )
 
