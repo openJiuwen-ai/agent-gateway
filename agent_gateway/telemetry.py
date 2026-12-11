@@ -180,9 +180,22 @@ def _create_request_sampler() -> object:
             return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
 
     plane = PlaneSampler(root)
+    # Control-plane spans stay locally recorded (attributes, events, status)
+    # even when unsampled, so operators retain observability of ADX calls.
+    # Only the export is suppressed; downstream receives unsampled context.
+    class _RecordOnlySampler(Sampler):
+        def should_sample(self, *args, **kwargs):
+            return SamplingResult(Decision.RECORD_ONLY)
+        def get_description(self):
+            return "RecordOnly"
     # Browser parents must not decide sampling either: the server owns the
     # plane decision regardless of the incoming flags.
-    return ParentBased(plane, remote_parent_sampled=plane, remote_parent_not_sampled=plane)
+    return ParentBased(
+        plane,
+        remote_parent_sampled=plane,
+        remote_parent_not_sampled=plane,
+        local_parent_not_sampled=_RecordOnlySampler(),
+    )
 
 
 def _trace_context_warning(reason: str) -> None:
