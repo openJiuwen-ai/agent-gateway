@@ -305,22 +305,22 @@ class AgentRuntime:
             )
         return previous
 
+    def _commit_status_transition(self, target: AgentStatus, reason: str, next_info: AgentInfo) -> None:
+        previous = self._check_transition(target, reason)
+        next_info.status = target
+        next_info.updated_at = time.time()
+        self.info = next_info
+        if previous is not target:
+            _log_state_event(self, previous, target, reason, event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO)
+        self.creating_event.set()
+
     def mark_ready(
         self, resolved: AgentInfo, *, reason: str = "create_ok",
     ) -> None:
-        previous = self._check_transition(AgentStatus.READY, reason)
         ready = resolved.copy()
-        ready.status = AgentStatus.READY
         ready.error = None
         ready.failure = None
-        ready.updated_at = time.time()
-        self.info = ready
-        if previous is not AgentStatus.READY:
-            _log_state_event(
-                self, previous, AgentStatus.READY, reason,
-                event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO,
-            )
-        self.creating_event.set()
+        self._commit_status_transition(AgentStatus.READY, reason, ready)
 
     def mark_failed(
         self,
@@ -329,34 +329,16 @@ class AgentRuntime:
         reason: str = "create_failed",
         failure: AgentFailure | None = None,
     ) -> None:
-        previous = self._check_transition(AgentStatus.FAILED, reason)
         resolved_failure = failure or classify_failure(exc)
         failed = self.info.copy()
-        failed.status = AgentStatus.FAILED
         failed.error = resolved_failure.message
         failed.failure = resolved_failure
-        failed.updated_at = time.time()
-        self.info = failed
-        if previous is not AgentStatus.FAILED:
-            _log_state_event(
-                self, previous, AgentStatus.FAILED, reason,
-                event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO,
-            )
-        self.creating_event.set()
+        self._commit_status_transition(AgentStatus.FAILED, reason, failed)
 
     def mark_deleted(self, *, reason: str = DELETE_REASON_UNSPECIFIED) -> None:
-        previous = self._check_transition(AgentStatus.DELETED, reason)
         deleted = self.info.copy()
-        deleted.status = AgentStatus.DELETED
         deleted.error = "agent deleted"
-        deleted.updated_at = time.time()
-        self.info = deleted
-        if previous is not AgentStatus.DELETED:
-            _log_state_event(
-                self, previous, AgentStatus.DELETED, reason,
-                event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO,
-            )
-        self.creating_event.set()
+        self._commit_status_transition(AgentStatus.DELETED, reason, deleted)
 
     async def wait_until_settled(self, timeout: float) -> None:
         await asyncio.wait_for(self.creating_event.wait(), timeout=timeout)
