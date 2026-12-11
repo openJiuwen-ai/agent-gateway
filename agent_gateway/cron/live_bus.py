@@ -28,7 +28,7 @@ import os
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
-from typing import Any
+from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +211,10 @@ def _frame_fingerprint(frame: dict[str, Any]) -> str:
     return f"{event}|{rid}{proc_part}{seq_part}|{body}"
 
 
-def _queue_put(queue: asyncio.Queue[dict[str, Any]], frame: dict[str, Any]) -> bool:
+_T = TypeVar("_T")
+
+
+def _queue_put(queue: asyncio.Queue[_T], frame: _T) -> bool:
     """Enqueue ``frame``; on full drop the oldest slot so the newest is kept."""
     try:
         queue.put_nowait(frame)
@@ -444,22 +447,13 @@ class CronLiveBus:
             )
         assert self._redis_pub_queue is not None
         # 与 _queue_put 一致：满时丢最旧、保最新，避免终态/清理被连续丢弃。
-        try:
-            self._redis_pub_queue.put_nowait((sid, frame))
-        except asyncio.QueueFull:
-            try:
-                self._redis_pub_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                pass
-            try:
-                self._redis_pub_queue.put_nowait((sid, frame))
-            except asyncio.QueueFull:
-                logger.warning(
-                    "[CronLiveBus] redis publish queue full; drop %s session_id=%s event=%s",
-                    "clear" if frame is None else "frame",
-                    sid,
-                    None if frame is None else frame.get("event"),
-                )
+        if not _queue_put(self._redis_pub_queue, (sid, frame)):
+            logger.warning(
+                "[CronLiveBus] redis publish queue full; drop %s session_id=%s event=%s",
+                "clear" if frame is None else "frame",
+                sid,
+                None if frame is None else frame.get("event"),
+            )
 
     async def _redis_publish_loop(self) -> None:
         queue = self._redis_pub_queue
