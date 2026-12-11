@@ -18,6 +18,11 @@ from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.telemetry import TraceOperation, current_request_trace, record_cleanup_result, trace_operation
 
+def _cancel_inflight(inflight: asyncio.Future[Any] | None) -> None:
+    if inflight is not None and not inflight.done():
+        inflight.cancel()
+
+
 logger = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
 
 
@@ -166,8 +171,7 @@ class ManagedWebSocketPool:
             client = self.clients.pop(key, None)
             inflight = self.connecting.pop(key, None)
             self._traces.pop(key, None)
-        if inflight is not None and not inflight.done():
-            inflight.cancel()
+        _cancel_inflight(inflight)
         if client is None:
             record_cleanup_result("ws.close", "skipped", reason="no_client")
             return
@@ -191,8 +195,7 @@ class ManagedWebSocketPool:
             self.connecting.clear()
             self._traces.clear()
         for future in inflight:
-            if not future.done():
-                future.cancel()
+            _cancel_inflight(future)
         for instance_id, client in clients:
             with trace_operation("gw.agent.ws.close", attributes={"instance_id": instance_id, "source": "shutdown"},
                                  root=True) as operation:

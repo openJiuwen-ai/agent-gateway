@@ -39,6 +39,21 @@ async def test_connection_pool_coalesces_waiters_and_releases_retired_instance()
     assert not pool.clients and not pool.connecting
 
 
+async def test_close_and_close_all_cancel_inflight_connect_futures():
+    pool = ManagedWebSocketPool()
+    pool.clients["inst-1"] = Mock(disconnect=AsyncMock())
+    first = asyncio.get_running_loop().create_future()
+    pool.connecting["inst-1"] = first
+    second = asyncio.get_running_loop().create_future()
+    pool.connecting["inst-2"] = second
+
+    await pool.close("inst-1")
+    assert first.cancelled()
+
+    await pool.close_all()
+    assert second.cancelled()
+
+
 async def test_retired_instance_cannot_publish_connection():
     pool = ManagedWebSocketPool()
     started, finish = asyncio.Event(), asyncio.Event()
