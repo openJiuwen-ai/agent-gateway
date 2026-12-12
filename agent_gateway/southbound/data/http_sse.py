@@ -67,7 +67,7 @@ _PUSH_TERMINATED_EVENT_TYPE = "gateway.push_terminated"
 _CANCELLED_RID_TTL_SECONDS = 2.0
 
 
-def _error_agent_response(envelope: E2AEnvelope, *, message: str, code: str) -> AgentResponse:
+def _error_agent_response(envelope: E2AEnvelope, message: str, code: str) -> AgentResponse:
     return AgentResponse(
         request_id=str(envelope.request_id or ""),
         channel_id=str(envelope.channel or "web"),
@@ -76,7 +76,7 @@ def _error_agent_response(envelope: E2AEnvelope, *, message: str, code: str) -> 
     )
 
 
-def _error_agent_chunk(envelope: E2AEnvelope, *, message: str, code: str) -> AgentResponseChunk:
+def _error_agent_chunk(envelope: E2AEnvelope, message: str, code: str) -> AgentResponseChunk:
     return AgentResponseChunk(
         request_id=str(envelope.request_id or ""),
         channel_id=str(envelope.channel or "web"),
@@ -367,8 +367,8 @@ class HttpSseConnection:
         logger.info("[HttpSseAgentServerClient] 已断开")
 
     async def _prepare_rest_call(
-        self, envelope: E2AEnvelope, *, base_url: str | None, is_stream: bool,
-    ) -> tuple[AssembledRestRequest | None, tuple[str, str] | None]:
+        self, envelope: E2AEnvelope, base_url: str | None, is_stream: bool,
+    ) -> AssembledRestRequest | tuple[str, str]:
         api_root = self._resolve_api_root(base_url)
         envelope.is_stream = is_stream
         try:
@@ -380,7 +380,7 @@ class HttpSseConnection:
                 envelope.request_id,
                 envelope.method,
             )
-            return None, (str(exc), "HTTP_METHOD_NOT_HANDLED")
+            return str(exc), "HTTP_METHOD_NOT_HANDLED"
         except RestAssemblyError as exc:
             logger.info(
                 "[E2A][out][http][%s] request_id=%s method=%s REST 组装失败: %s",
@@ -389,7 +389,7 @@ class HttpSseConnection:
                 envelope.method,
                 exc,
             )
-            return None, (str(exc), "BAD_REQUEST")
+            return str(exc), "BAD_REQUEST"
         logger.info(
             "[E2A][out][http][%s] request_id=%s method=%s %s %s rpc=%s",
             "stream" if is_stream else "unary",
@@ -399,7 +399,7 @@ class HttpSseConnection:
             assembled.url,
             assembled.used_rpc_fallback,
         )
-        return assembled, None
+        return assembled
 
     async def send_request(
         self,
@@ -408,10 +408,11 @@ class HttpSseConnection:
         base_url: str | None = None,
         timeout: float | None = None,
     ) -> AgentResponse:
-        assembled, error = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=False)
-        if error is not None or assembled is None:
-            message, code = error or ("REST assembly failed", "BAD_REQUEST")
+        prepared = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=False)
+        if isinstance(prepared, tuple):
+            message, code = prepared
             return _error_agent_response(envelope, message=message, code=code)
+        assembled = prepared
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
@@ -480,11 +481,12 @@ class HttpSseConnection:
     async def send_request_stream(
         self, envelope: E2AEnvelope, *, base_url: str | None = None
     ) -> AsyncIterator[AgentResponseChunk]:
-        assembled, error = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=True)
-        if error is not None or assembled is None:
-            message, code = error or ("REST assembly failed", "BAD_REQUEST")
+        prepared = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=True)
+        if isinstance(prepared, tuple):
+            message, code = prepared
             yield _error_agent_chunk(envelope, message=message, code=code)
             return
+        assembled = prepared
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
