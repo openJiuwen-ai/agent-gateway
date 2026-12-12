@@ -343,7 +343,7 @@ async def test_fetch_agent_unary_retries_with_new_request_id_on_duplicate() -> N
         channel_id="web",
     )
 
-    assert ok is True
+    assert ok is False
     assert payload == {"archived": 3}
     assert len(agent.request_ids) == 2
     assert agent.request_ids[0] != agent.request_ids[1]
@@ -585,7 +585,7 @@ async def test_fetch_agent_unary_forwards_reported_http_status() -> None:
 
 
 @pytest.mark.asyncio
-async def test_fetch_agent_unary_coerces_non_dict_payload() -> None:
+async def test_fetch_agent_unary_rejects_non_dict_success_payload() -> None:
     class ListPayloadClient:
         server_ready = True
 
@@ -604,9 +604,33 @@ async def test_fetch_agent_unary_coerces_non_dict_payload() -> None:
         user_id="u1",
         channel_id="web",
     )
+    assert ok is False
+    assert payload.get("error")
+    assert payload.get("code") == "BAD_REQUEST"
+
+    ok, payload = await fetch_agent_unary(
+        agent_client=ListPayloadClient(True, None),
+        req_method=ReqMethod.PROJECT_SESSIONS_ARCHIVE,
+        params={},
+        session_id=None,
+        user_id="u1",
+        channel_id="web",
+    )
     assert ok is True
     assert payload == {}
-    assert payload.get("items") is None
+
+
+    for bad in ("nope", 3, 1.5, True):
+        ok, payload = await fetch_agent_unary(
+            agent_client=ListPayloadClient(True, bad),
+            req_method=ReqMethod.PROJECT_SESSIONS_ARCHIVE,
+            params={},
+            session_id=None,
+            user_id="u1",
+            channel_id="web",
+        )
+        assert ok is False, bad
+        assert payload.get("code") == "BAD_REQUEST"
 
     ok, payload = await fetch_agent_unary(
         agent_client=ListPayloadClient(False, ["nope"]),

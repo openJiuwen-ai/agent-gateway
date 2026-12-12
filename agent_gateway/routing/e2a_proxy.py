@@ -314,6 +314,8 @@ async def fetch_agent_unary(
     需要消费 AgentServer 结果后自行决策的桥接场景（如 Git watch 快照计算）
     使用。目标 AgentServer 不可达/超时/失败时返回 ``(False, {error, code})``；
     失败 payload 自带整数 ``status`` 时一并转发。
+    成功路径要求 payload 为 JSON object：``None`` 归一为 ``{}``；
+    list/str/int 等非 object 视为协议违约，返回 ``(False, {error, code})``。
     """
     if _agent_unavailable(agent_client):
         return False, {
@@ -380,9 +382,27 @@ async def fetch_agent_unary(
             "code": SERVICE_UNAVAILABLE_CODE,
         }
 
-    # 协议约定 payload 为 JSON object。非 dict（list/str/int/None）一律归一为 {}，
-    # 成功与失败路径都能安全 .get()，避免调用方 AttributeError。
-    payload = dict(response.payload) if isinstance(response.payload, dict) else {}
+    # 协议约定 unary payload 为 JSON object。None 归一为 {}；
+    # 成功路径上的 list/str/int 是协议违约，必须显式失败，不能静默变成 (True, {})。
+    raw_payload = response.payload
+    if isinstance(raw_payload, dict):
+        payload = dict(raw_payload)
+    elif raw_payload is None or not response.ok:
+        payload = {}
+    else:
+        logger.warning(
+            "[%s] %s unary payload is not a JSON object (type=%s)",
+            label,
+            req_method.value,
+            type(raw_payload).__name__,
+        )
+        return False, {
+            "error": (
+                "protocol violation: expected JSON object payload, "
+                f"got {type(raw_payload).__name__}"
+            ),
+            "code": "BAD_REQUEST",
+        }
     if not response.ok:
         forwarded: dict[str, Any] = {
             "error": str(payload.get("error") or f"{req_method.value} failed"),
