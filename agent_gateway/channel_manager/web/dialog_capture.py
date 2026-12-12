@@ -56,7 +56,7 @@ def run_tk_dialog(*, picker_label: str, ask_fn: Callable[[Any, Any], _T]) -> _T:
 
         root = tk.Tk()
         root.withdraw()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         raise RuntimeError(f"{picker_label} unavailable: {exc}") from exc
 
     try:
