@@ -77,9 +77,10 @@ def _pointer_parts(pointer: str) -> list[str]:
 
 def _identity(layout: FileLayout, record: dict[str, Any]) -> dict[str, Any]:
     """从记录里抽出主键字段，用于判重。"""
-    if layout.key_fields:
-        return {field: record[field] for field in layout.key_fields if field in record}
-    return {}
+    missing = [field for field in layout.key_fields if field not in record]
+    if missing:
+        raise ValueError(f"missing primary key fields: {', '.join(missing)}")
+    return {field: record[field] for field in layout.key_fields}
 
 
 def _inject_map_key(layout: FileLayout, map_key: str, value: Any) -> dict[str, Any]:
@@ -535,7 +536,11 @@ class FilePersistentBackend:
                 path = self._resolve_file(file_layout, values)
             except StorageUnavailableError:
                 packed = self._read_files(file_layout, dict(key))
-                path = packed[0][0] if packed else None
+                path = next(
+                    (candidate for candidate, rows in packed
+                     if any(_matches(row, key) for row in rows)),
+                    None,
+                )
                 if path is None:
                     return None
 
@@ -545,6 +550,12 @@ class FilePersistentBackend:
                     if _matches(row, key):
                         updated = dict(row)
                         updated.update(updates)
+                        if any(field in updates and updated[field] != row.get(field)
+                               for field in file_layout.key_fields):
+                            identity = _identity(file_layout, updated)
+                            if any(_matches(other, identity) for pos, other in enumerate(records)
+                                   if pos != idx):
+                                raise DuplicateRecordError(f"duplicate {name} key {identity}")
                         records[idx] = updated
                         self._save_records(path, file_layout, records)
                         return dict(updated)
