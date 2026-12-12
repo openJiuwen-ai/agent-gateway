@@ -41,15 +41,14 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 
 | Module | Responsibility |
 | --- | --- |
-| `app_gateway.py` | Process entry point: startup orchestration, AgentServer connection and retries, channel config application, workspace lock, background task lifecycle |
-| `channel_manager/` | Channel registration, lazy loading, and message dispatch; `web/`, `tui/`, `im_platforms/`, `protocol/` (ACP, A2A, SSH, web proxy) |
-| `message_handler/` | Message normalization, command parsing, join/exit handling, evolution approval, and related logic |
-| `routing/` | AgentServer client, E2A forwarding, route binding, session mapping, and multi-instance routing |
-| `cron/` | Cron job store, scheduler, and command acknowledgement; jobs are executed by the AgentServer |
-| `heartbeat/`, `health_check/` | Periodic health checks and heartbeat, exposing Gateway / AgentServer state |
-| `im_pipeline/` | IM inbound/outbound adapters and media handling |
-| `extensions/` | Pluggable capabilities such as extension registration and authentication |
-| `embedded/` | Built-in runtime adapters: agent prewarming, attachments, sessions, HarmonyOS, and so on |
+| `app_gateway.py`, `startup/`, `application/`, `transport/` | Process entry point, composition root, staged startup/shutdown orchestration, and uvicorn listener management |
+| `channel_manager/`, `im_pipeline/`, `message_handler/` | Northbound channel registration and lazy loading (`web/`, `tui/`, `im_platforms/`, `protocol/`), IM inbound/outbound media pipeline, command and session handling |
+| `routing/`, `southbound/` | E2A forwarding, session and route bindings, southbound transport/orchestration (delegated / managed), and internal contracts |
+| `cron/`, `heartbeat/`, `health_check/`, `config_poll/`, `hooks/`, `runtime/` | Cron job persistence and scheduling, heartbeat and health checks, config polling, lifecycle hooks, and shared runtime models |
+| `storage/`, `storage_assembly/`, `config/` | Persistent / Ephemeral storage abstraction, edition-aware storage assembly, and configuration repositories |
+| `auth/`, `enterprise/` | Unified authentication gates and session credentials, enterprise control/data plane, and the `is_enterprise()` boundary |
+| `extensions/`, `extensions_v2/` | V1 profile extensions (AgentOS, ADX, and so on) and V2 extension runtime with WebUI host bridges |
+| `common/`, `resources/` | Stateless shared utilities (environment registry, config loading, logging, TLS, secret persistence) and packaged static resources |
 
 ## Startup sequence
 
