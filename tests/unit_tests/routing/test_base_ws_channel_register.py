@@ -58,6 +58,18 @@ async def test_evict_previous_still_unlinks_old_keys() -> None:
     await channel.unregister_ws(ws)
 
 
+async def test_unregister_clears_routing_buckets() -> None:
+    channel = Channel(None, None)
+    ws = FakeWs()
+    await channel.register_ws(ws, _key("s1"))
+    await channel.register_ws(ws, _key("s2"))
+
+    result = await channel.unregister_ws(ws)
+
+    assert result is None
+    assert channel._clients_by_key == {}
+
+
 class _RecordingWs(FakeWs):
     def __init__(self) -> None:
         self.sent: list[str] = []
