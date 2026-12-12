@@ -11,7 +11,6 @@ from e2a.acp.acp_tool_updates import is_reasoning_event
 from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.base import BaseChannel
-from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
 logger = logging.getLogger(__name__)
@@ -96,18 +95,41 @@ class _A2AAgentExecutor(_AgentExecutorBase):
         context_id = str(context.context_id or f"a2a_ctx_{uuid.uuid4().hex[:8]}")
         return new_task(task_id, context_id, TaskState.TASK_STATE_SUBMITTED)
 
+    async def _enqueue_thought_update(
+        self, event_queue: Any, *, task_id: str, context_id: str, response_msg: Message,
+    ) -> None:
+        if not self._channel.config.expose_reasoning:
+            return
+        thought_parts = self._channel.message_to_a2a_parts(response_msg, fallback_to_text=False)
+        if not thought_parts:
+            return
+        from a2a.types import Message as A2AMessage, Role, TaskState, TaskStatus, TaskStatusUpdateEvent
+
+        await event_queue.enqueue_event(
+            TaskStatusUpdateEvent(
+                task_id=task_id,
+                context_id=context_id,
+                status=TaskStatus(
+                    state=TaskState.TASK_STATE_WORKING,
+                    message=A2AMessage(
+                        message_id=f"{task_id}_thought_{uuid.uuid4().hex[:8]}",
+                        task_id=task_id,
+                        context_id=context_id,
+                        role=Role.ROLE_AGENT,
+                        parts=thought_parts,
+                    ),
+                ),
+            )
+        )
+
     async def execute(self, context: Any, event_queue: Any) -> None:
         from a2a.helpers import new_text_status_update_event
         from a2a.types import (
             Artifact,
-            Role,
             TaskArtifactUpdateEvent,
             TaskState,
             TaskStatus,
             TaskStatusUpdateEvent,
-        )
-        from a2a.types import (
-            Message as A2AMessage,
         )
 
         task = self._resolve_task(context)
@@ -159,28 +181,9 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                 # it is streamed as working-state status updates with thought
                 # metadata so callers can render or ignore it structurally.
                 if not is_terminal and is_reasoning:
-                    if self._channel.config.expose_reasoning:
-                        thought_parts = self._channel.message_to_a2a_parts(
-                            response_msg,
-                            fallback_to_text=False,
-                        )
-                        if thought_parts:
-                            await event_queue.enqueue_event(
-                                TaskStatusUpdateEvent(
-                                    task_id=task_id,
-                                    context_id=context_id,
-                                    status=TaskStatus(
-                                        state=TaskState.TASK_STATE_WORKING,
-                                        message=A2AMessage(
-                                            message_id=f"{task_id}_thought_{uuid.uuid4().hex[:8]}",
-                                            task_id=task_id,
-                                            context_id=context_id,
-                                            role=Role.ROLE_AGENT,
-                                            parts=thought_parts,
-                                        ),
-                                    ),
-                                )
-                            )
+                    await self._enqueue_thought_update(
+                        event_queue, task_id=task_id, context_id=context_id, response_msg=response_msg,
+                    )
                     continue
 
                 response_parts = self._collect_artifact_parts(
@@ -440,6 +443,31 @@ class A2AChannel(BaseChannel):
         self._pending.pop(str(request_id), None)
 
     @staticmethod
+    def _file_item_to_a2a_parts(file_item: dict[str, Any], idx: int) -> list[Any]:
+        from a2a.types import Part
+
+        file_name = str(file_item.get("filename") or file_item.get("name") or f"file_{idx}").strip()
+        media_type = str(file_item.get("media_type") or file_item.get("type") or "").strip()
+        url = str(file_item.get("url") or file_item.get("uri") or "").strip()
+        data = str(file_item.get("data") or "").strip()
+        raw = str(file_item.get("raw") or "").strip()
+
+        common_fields: dict[str, str] = {}
+        if file_name:
+            common_fields["filename"] = file_name
+        if media_type:
+            common_fields["media_type"] = media_type
+
+        file_parts: list[Any] = []
+        if url:
+            file_parts.append(Part(url=url, **common_fields))
+        if data:
+            file_parts.append(Part(data=data, **common_fields))
+        if raw:
+            file_parts.append(Part(raw=raw, **common_fields))
+        return file_parts
+
+    @staticmethod
     def message_to_text(msg: Message) -> str:
         payload = msg.payload if isinstance(msg.payload, dict) else {}
         if msg.type == "event" and msg.event_type == EventType.CHAT_ERROR:
@@ -502,23 +530,7 @@ class A2AChannel(BaseChannel):
         for idx, file_item in enumerate(files):
             if not isinstance(file_item, dict):
                 continue
-            file_name = str(file_item.get("filename") or file_item.get("name") or f"file_{idx}").strip()
-            media_type = str(file_item.get("media_type") or file_item.get("type") or "").strip()
-            url = str(file_item.get("url") or file_item.get("uri") or "").strip()
-            data = str(file_item.get("data") or "").strip()
-            raw = str(file_item.get("raw") or "").strip()
-
-            common_fields: dict[str, str] = {}
-            if file_name:
-                common_fields["filename"] = file_name
-            if media_type:
-                common_fields["media_type"] = media_type
-            if url:
-                parts.append(Part(url=url, **common_fields))
-            if data:
-                parts.append(Part(data=data, **common_fields))
-            if raw:
-                parts.append(Part(raw=raw, **common_fields))
+            parts.extend(A2AChannel._file_item_to_a2a_parts(file_item, idx))
 
         if parts:
             return parts

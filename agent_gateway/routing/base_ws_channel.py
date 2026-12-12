@@ -133,6 +133,16 @@ class BaseWsChannel(BaseWebChannel):
         """按物理连接 ID 反查 ws，供扩展运行时判断连接是否存活。"""
         return self._ws_by_id.get(ws_id)
 
+    def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> None:
+        """Remove ``ws`` from routing buckets."""
+        for rk, ws_list in list(self._clients_by_key.items()):
+            try:
+                ws_list.remove(ws)
+            except ValueError:
+                continue
+            if not ws_list:
+                del self._clients_by_key[rk]
+
     async def ensure_ws_id(self, ws: Any) -> str:
         """返回 ws 的物理连接 ID；未注册时补一个稳定 ID。
 
@@ -211,13 +221,7 @@ class BaseWsChannel(BaseWebChannel):
             # Web 普通请求（chat.send / history.get / session.create）不摘，
             # 让同一 ws 的多 session 在途流式输出互不干扰。
             if evict_previous:
-                for rk, ws_list in list(self._clients_by_key.items()):
-                    try:
-                        ws_list.remove(ws)
-                    except ValueError:
-                        continue
-                    if not ws_list:
-                        del self._clients_by_key[rk]
+                self._remove_ws_from_routing_buckets_locked(ws)
             bucket = self._clients_by_key.setdefault(routing_key, [])
             if ws not in bucket:
                 bucket.append(ws)
@@ -235,25 +239,17 @@ class BaseWsChannel(BaseWebChannel):
         """Routing keys ``ws`` is registered under (a snapshot; changes nothing)."""
         return [rk for rk, ws_list in self._clients_by_key.items() if ws in ws_list]
 
-    async def unregister_ws(self, ws: Any) -> list[RoutingKey]:
+    async def unregister_ws(self, ws: Any) -> None:
         """断连时扫描 _clients_by_key 摘除死 ws，并清理 ws_id 映射。
 
-        返回受影响的 RoutingKey 列表（供子类 on_disconnect 使用）。
+        只执行清理，不返回数据。
 
         收尾顺序（关键）：先 flush 残余帧 → 再 cancel writer + 清队列。
         若先取消 writer，队尾帧将永远送不出去（残留 bug）。ws 已断时 flush
         会快速失败退出，不会卡住。
         """
-        affected: list[RoutingKey] = []
         async with self._lock:
-            for rk, ws_list in list(self._clients_by_key.items()):
-                try:
-                    ws_list.remove(ws)
-                except ValueError:
-                    continue
-                affected.append(rk)
-                if not ws_list:
-                    del self._clients_by_key[rk]
+            affected = self._remove_ws_from_routing_buckets_locked(ws)
             # 清理 ws_id ↔ ws 映射
             ws_key = id(ws)
             ws_id = self._id_by_ws.pop(ws_key, None)
@@ -262,14 +258,7 @@ class BaseWsChannel(BaseWebChannel):
         # 在锁外 flush + 清理 writer（flush 要 await，避免长持锁）
         if ws_id:
             await self._drain_and_cleanup_writer(ws, ws_id)
-        if affected:
-            logger.info(
-                "[%s] ws unregistered: removed from %d routing keys ws_id=%s",
-                self.channel_id,
-                len(affected),
-                ws_id,
-            )
-        return affected
+        logger.info("[%s] ws unregistered ws_id=%s", self.channel_id, ws_id)
 
     async def routing_keys_for_ws(self, ws: Any) -> list[RoutingKey]:
         """Return the logical routes currently associated with a WebSocket."""

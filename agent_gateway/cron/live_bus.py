@@ -32,6 +32,9 @@ from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
 
+_BRIDGE_INITIAL_BACKOFF = 0.5
+_BRIDGE_MAX_BACKOFF = 8.0
+
 
 def _process_unique_suffix() -> str:
     """Per-pod / per-process id so Redis echo-skip cannot drop cross-replica frames.
@@ -539,6 +542,80 @@ class CronLiveBus:
             _origin, frame = decoded
             self._enqueue(queue, frame, sid=sid, replay_seen=replay_seen)
 
+    def _consume_redis_bridge_message(self, sid: str, raw: str) -> None:
+        decoded = _decode_wire(raw)
+        if decoded is None:
+            logger.debug("[CronLiveBus] skip undecodable redis frame session_id=%s head=%r", sid, (raw or "")[:120])
+            return
+        origin, frame = decoded
+        # Same process already delivered on publish; skip echo.
+        if origin and origin == self._origin:
+            return
+        self._fanout_local(sid, frame, mark_seen=True)
+
+    @staticmethod
+    async def _handle_redis_bridge_error(
+        sid: str, exc: BaseException, *, backoff: float, connect_fail_streak: int,
+    ) -> tuple[float, int]:
+        kind = _redis_timeout_kind(exc)
+        if kind == "idle":
+            # 读超时：频道安静（有界空闲探活），不当故障。
+            logger.debug("[CronLiveBus] redis bridge idle session_id=%s", sid)
+            await asyncio.sleep(0)
+            return _BRIDGE_INITIAL_BACKOFF, 0
+
+        if kind == "connect":
+            # 连接超时与读空闲同名，必须退避，避免空转砸 Redis。
+            connect_fail_streak += 1
+            if connect_fail_streak < 3:
+                logger.debug(
+                    "[CronLiveBus] redis bridge connect timeout "
+                    "session_id=%s streak=%s; retry in %.1fs",
+                    sid,
+                    connect_fail_streak,
+                    backoff,
+                )
+            else:
+                logger.warning(
+                    "[CronLiveBus] redis bridge error session_id=%s; retry in %.1fs",
+                    sid,
+                    backoff,
+                    exc_info=exc,
+                )
+        else:
+            connect_fail_streak = 0
+            logger.warning("[CronLiveBus] redis bridge error session_id=%s; retry in %.1fs", sid, backoff, exc_info=exc)
+        await asyncio.sleep(backoff)
+        return min(backoff * 2.0, _BRIDGE_MAX_BACKOFF), connect_fail_streak
+
+    async def _run_redis_bridge_loop(self, sid: str) -> None:
+        backoff = _BRIDGE_INITIAL_BACKOFF
+        connect_fail_streak = 0
+        logger.info("[CronLiveBus] redis bridge started session_id=%s origin=%s", sid, self._origin)
+        try:
+            while self._subscribers.get(sid):
+                client = _redis_client()
+                if client is None:
+                    await asyncio.sleep(1.0)
+                    continue
+                try:
+                    async for raw in client.subscribe(_channel_rel(sid)):
+                        if not self._subscribers.get(sid):
+                            return
+                        self._consume_redis_bridge_message(sid, raw)
+                    # Generator ended cleanly; retry while viewers remain.
+                    backoff = _BRIDGE_INITIAL_BACKOFF
+                    connect_fail_streak = 0
+                except Exception as exc:  # noqa: BLE001
+                    backoff, connect_fail_streak = await self._handle_redis_bridge_error(
+                        sid, exc, backoff=backoff, connect_fail_streak=connect_fail_streak,
+                    )
+        finally:
+            current = self._bridge_tasks.get(sid)
+            if current is asyncio.current_task():
+                self._bridge_tasks.pop(sid, None)
+            logger.info("[CronLiveBus] redis bridge stopped session_id=%s", sid)
+
     async def _ensure_redis_bridge(self, sid: str) -> None:
         existing = self._bridge_tasks.get(sid)
         if existing is not None and not existing.done():
@@ -550,95 +627,8 @@ class CronLiveBus:
                 sid,
             )
             return
-
-        async def _listen() -> None:
-            backoff = 0.5
-            connect_fail_streak = 0
-            logger.info(
-                "[CronLiveBus] redis bridge started session_id=%s origin=%s",
-                sid,
-                self._origin,
-            )
-            try:
-                while self._subscribers.get(sid):
-                    client = _redis_client()
-                    if client is None:
-                        await asyncio.sleep(1.0)
-                        continue
-                    try:
-                        async for raw in client.subscribe(_channel_rel(sid)):
-                            if not self._subscribers.get(sid):
-                                return
-                            decoded = _decode_wire(raw)
-                            if decoded is None:
-                                logger.debug(
-                                    "[CronLiveBus] skip undecodable redis frame session_id=%s head=%r",
-                                    sid,
-                                    (raw or "")[:120],
-                                )
-                                continue
-                            origin, frame = decoded
-                            # Same process already delivered on publish; skip echo.
-                            if origin and origin == self._origin:
-                                continue
-                            self._fanout_local(sid, frame, mark_seen=True)
-                        # Generator ended cleanly; retry while viewers remain.
-                        backoff = 0.5
-                        connect_fail_streak = 0
-                    except Exception as exc:  # noqa: BLE001
-                        kind = _redis_timeout_kind(exc)
-                        if kind == "idle":
-                            # 读超时：频道安静（有界空闲探活），不当故障。
-                            connect_fail_streak = 0
-                            logger.debug(
-                                "[CronLiveBus] redis bridge idle session_id=%s",
-                                sid,
-                            )
-                            await asyncio.sleep(0)
-                            backoff = 0.5
-                            continue
-                        if kind == "connect":
-                            # 连接超时与读空闲同名，必须退避，避免空转砸 Redis。
-                            connect_fail_streak += 1
-                            if connect_fail_streak < 3:
-                                logger.debug(
-                                    "[CronLiveBus] redis bridge connect timeout "
-                                    "session_id=%s streak=%s; retry in %.1fs",
-                                    sid,
-                                    connect_fail_streak,
-                                    backoff,
-                                )
-                            else:
-                                logger.warning(
-                                    "[CronLiveBus] redis bridge error session_id=%s; "
-                                    "retry in %.1fs",
-                                    sid,
-                                    backoff,
-                                    exc_info=True,
-                                )
-                            await asyncio.sleep(backoff)
-                            backoff = min(backoff * 2.0, 8.0)
-                            continue
-                        connect_fail_streak = 0
-                        logger.warning(
-                            "[CronLiveBus] redis bridge error session_id=%s; retry in %.1fs",
-                            sid,
-                            backoff,
-                            exc_info=True,
-                        )
-                        await asyncio.sleep(backoff)
-                        backoff = min(backoff * 2.0, 8.0)
-            finally:
-                current = self._bridge_tasks.get(sid)
-                if current is asyncio.current_task():
-                    self._bridge_tasks.pop(sid, None)
-                logger.info(
-                    "[CronLiveBus] redis bridge stopped session_id=%s",
-                    sid,
-                )
-
         self._bridge_tasks[sid] = asyncio.create_task(
-            _listen(),
+            self._run_redis_bridge_loop(sid),
             name=f"cron-live-bridge-{sid}",
         )
 
