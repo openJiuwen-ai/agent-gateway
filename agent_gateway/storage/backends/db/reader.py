@@ -88,14 +88,31 @@ def sort_by_order(rows: list[dict[str, Any]], order_by: str) -> list[dict[str, A
     if not field:
         return rows
 
-    def _key(row: dict[str, Any]) -> Any:
+    def _key(row: dict[str, Any]) -> tuple:
+        # SQL ORDER BY 内存兜底语义：NULL 视为最小（ASC 最前 / DESC 最后，与
+        # sqlite 原生一致）。数值、字符串、其余富类型各自分组，组间首元素必
+        # 不同而短路，任何混合形态都不会跨类型比较抛 TypeError。
         value = row.get(field)
         if value is None:
-            return 0
+            return (-1, 0)
+        if type(value) is int:
+            # 纯 int 短路保留原值：float() 对超过 2^53 的整数（64 位雪花 ID、
+            # 纳秒级时间戳）会丢失精度，相邻整数映射到同一个 key，稳定排序
+            # 退回输入顺序、静默错序（检视意见）。bool 是 int 子类但不属于
+            # 此分支（type 精确匹配），走 float 得 0.0/1.0，与 int/float 的
+            # 数值组互比精确且不引入 TypeError。
+            return (0, value)
         try:
-            return int(value)
-        except (TypeError, ValueError):
-            return value
+            # float 而非 int：int("50")/int(Decimal("1.2")) 会截断失序，
+            # int(float("inf")) 抛 OverflowError；float 对三者都保序且不抛
+            return (0, float(value))
+        except (TypeError, ValueError, OverflowError):
+            pass
+        if isinstance(value, str):
+            return (1, value)
+        # 其余富类型（datetime / date / uuid 等）按类型名分组，组内保留
+        # 原生比较：混时区 datetime 按时刻排序，不会被降级成字典序。
+        return (2, type(value).__name__, value)
 
     return sorted(rows, key=_key, reverse=reverse)
 
