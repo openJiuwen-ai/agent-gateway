@@ -19,7 +19,12 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from agent_gateway.channel_manager.web.dialog_capture import decode_dialog_stdout, run_dialog_capture, run_tk_dialog
+from agent_gateway.channel_manager.web.dialog_capture import (
+    decode_dialog_stdout,
+    run_dialog_capture,
+    run_osascript_dialog,
+    run_tk_dialog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -84,23 +89,8 @@ def _select_directory_macos(initial_dir: str) -> str | None:
         f'set chosenFolder to choose folder with prompt "{_DIALOG_TITLE}"\n'
         "POSIX path of chosenFolder"
     )
-    for script in (script_with_default, script_plain):
-        try:
-            completed = run_dialog_capture(["osascript", "-e", script])
-        except FileNotFoundError as exc:
-            raise RuntimeError("directory picker unavailable: osascript not found") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("directory picker timed out") from exc
-
-        if completed.returncode == 0:
-            return _normalize_selected(completed.stdout)
-        stderr = (completed.stderr or "").strip()
-        if "User canceled" in stderr or "-128" in stderr:
-            return None
-        if script is script_with_default:
-            continue
-        raise RuntimeError(f"directory picker unavailable: {stderr or 'osascript failed'}")
-    return None
+    stdout = run_osascript_dialog((script_with_default, script_plain), picker_label="directory picker")
+    return _normalize_selected(stdout)
 
 
 def _select_file_macos(initial_dir: str, title: str) -> str | None:
@@ -114,23 +104,8 @@ def _select_file_macos(initial_dir: str, title: str) -> str | None:
         f'set chosenFile to choose file with prompt "{title}"\n'
         "POSIX path of chosenFile"
     )
-    for script in (script_with_default, script_plain):
-        try:
-            completed = run_dialog_capture(["osascript", "-e", script])
-        except FileNotFoundError as exc:
-            raise RuntimeError("file picker unavailable: osascript not found") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("file picker timed out") from exc
-
-        if completed.returncode == 0:
-            return _normalize_selected(completed.stdout)
-        stderr = (completed.stderr or "").strip()
-        if "User canceled" in stderr or "-128" in stderr:
-            return None
-        if script is script_with_default:
-            continue
-        raise RuntimeError(f"file picker unavailable: {stderr or 'osascript failed'}")
-    return None
+    stdout = run_osascript_dialog((script_with_default, script_plain), picker_label="file picker")
+    return _normalize_selected(stdout)
 
 
 def _try_zenity(initial_dir: str) -> str | None:

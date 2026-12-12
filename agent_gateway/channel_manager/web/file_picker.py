@@ -25,7 +25,12 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_gateway.channel_manager.web.dialog_capture import decode_dialog_stdout, run_dialog_capture, run_tk_dialog
+from agent_gateway.channel_manager.web.dialog_capture import (
+    decode_dialog_stdout,
+    run_dialog_capture,
+    run_osascript_dialog,
+    run_tk_dialog,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -385,25 +390,12 @@ def _select_files_macos(*, initial_dir: str, allow_multiple: bool) -> list[str] 
         f"{body}"
     )
 
-    for script in (script_with_default, script_plain):
-        try:
-            completed = run_dialog_capture(["osascript", "-e", script])
-        except FileNotFoundError as exc:
-            raise RuntimeError("file picker unavailable: osascript not found") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("file picker timed out") from exc
-
-        if completed.returncode == 0:
-            lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
-            paths = _normalize_selected_paths(lines)
-            return paths or None
-        stderr = (completed.stderr or "").strip()
-        if "User canceled" in stderr or "-128" in stderr:
-            return None
-        if script is script_with_default:
-            continue
-        raise RuntimeError(f"file picker unavailable: {stderr or 'osascript failed'}")
-    return None
+    stdout = run_osascript_dialog((script_with_default, script_plain), picker_label="file picker")
+    if stdout is None:
+        return None
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    paths = _normalize_selected_paths(lines)
+    return paths or None
 
 
 def _zenity_file_filter() -> str:
