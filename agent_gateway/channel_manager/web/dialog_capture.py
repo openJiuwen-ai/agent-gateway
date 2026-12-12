@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from typing import Any, TypeVar
 
@@ -67,3 +67,28 @@ def run_tk_dialog(*, picker_label: str, ask_fn: Callable[[Any, Any], _T]) -> _T:
     finally:
         with suppress(Exception):
             root.destroy()
+
+
+def run_osascript_dialog(
+    scripts: Sequence[str], *, picker_label: str,
+    capture_fn: Callable[..., subprocess.CompletedProcess[str]] = run_dialog_capture,
+) -> str | None:
+    """Try AppleScript candidates in order and return None when canceled."""
+    total = len(scripts)
+    for index, script in enumerate(scripts):
+        try:
+            completed = capture_fn(["osascript", "-e", script])
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"{picker_label} unavailable: osascript not found") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{picker_label} timed out") from exc
+
+        if completed.returncode == 0:
+            return completed.stdout or ""
+        stderr = (completed.stderr or "").strip()
+        if "User canceled" in stderr or "-128" in stderr:
+            return None
+        if index + 1 < total:
+            continue
+        raise RuntimeError(f"{picker_label} unavailable: {stderr or 'osascript failed'}")
+    return None
