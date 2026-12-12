@@ -48,6 +48,13 @@ from agent_gateway.channel_manager.im_platforms.feishu.feishu_streaming_card imp
     FeishuCardKitClient,
     FeishuStreamingSession,
 )
+from agent_gateway.channel_manager.im_platforms.feishu.feishu_tool_progress import (
+    ToolProgressThrottle,
+    compose_progress_text,
+    format_tool_progress,
+    merge_stream_and_final,
+    strip_status_line,
+)
 from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
 from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.routing.keys import DeliveryTarget
@@ -467,6 +474,7 @@ class FeishuChannel(BaseChannel):
         self._cardkit_buffers: dict[str, str] = {}
         self._cardkit_lock = asyncio.Lock()
         self._cardkit_client: FeishuCardKitClient | None = None
+        self._tool_progress_throttle = ToolProgressThrottle()
         # 文件服务（延迟初始化）
         self._file_service: FeishuFileService | None = None
         # IM 附件落盘钩子（Phase 3）：由 Gateway 注入，经 E2A 落盘到目标 AgentServer。
@@ -896,6 +904,8 @@ class FeishuChannel(BaseChannel):
         self._cardkit_buffers.clear()
         self._card_contexts.clear()
         self._sent_file_paths_by_req.clear()
+        # AI 检视（12-09 00:13 轮 P3）：本 PR 新增的节流状态纳入 stop() 清理契约。
+        self._tool_progress_throttle.clear()
 
         if self._websocket_client and self._ws_thread_loop and self._ws_thread_loop.is_running():
             try:
@@ -2606,7 +2616,9 @@ class FeishuChannel(BaseChannel):
         }:
             return False
         if event_name in {"chat.tool_call", "chat.tool_result", "todo.updated"}:
-            return True
+            return await self._handle_tool_progress_event(
+                msg, event_name, payload, metadata, delivery
+            )
         if (
             event_name == "chat.interrupt_result"
             and payload.get("intent") in {"pause", "resume"}
@@ -2641,7 +2653,7 @@ class FeishuChannel(BaseChannel):
             session = self._cardkit_sessions[key]
             text = self._cardkit_buffers.get(key, "") + self._extract_message_content(msg)
             self._cardkit_buffers[key] = text
-            session.replace(self._filter_user_info_for_group(text, metadata))
+            session.replace(self._card_content_with_status(key, text, metadata))
             return True
 
         if event_name == "chat.final" and payload.get("is_complete") is False:
@@ -2652,7 +2664,7 @@ class FeishuChannel(BaseChannel):
                 self._cardkit_buffers.get(key, ""), self._extract_message_content(msg)
             )
             self._cardkit_buffers[key] = text
-            session.replace(self._filter_user_info_for_group(text, metadata))
+            session.replace(self._card_content_with_status(key, text, metadata))
             return True
 
         if event_name == "chat.final" and session is None:
@@ -2671,6 +2683,54 @@ class FeishuChannel(BaseChannel):
             session,
             self._filter_user_info_for_group(text, metadata),
         )
+
+    def _card_content_with_status(
+        self, key: str, body: str, metadata: dict[str, Any]
+    ) -> str:
+        """正文刷新时续接最近一条工具状态行（评审 12-09 09:50 #208224623）。
+
+        正文更新用缓冲正文整体覆盖卡片，若不续接，刚写入的「正在执行：x」会被
+        立刻抹掉，多步工具场景下卡片进度与实际执行脱节。
+        """
+        text = self._filter_user_info_for_group(body, metadata)
+        last = self._tool_progress_throttle.last_line(key)
+        return compose_progress_text(text, last) if last else text
+
+    async def _handle_tool_progress_event(
+        self,
+        msg: Message,
+        event_name: str,
+        payload: dict[str, Any],
+        metadata: dict[str, Any],
+        delivery: DeliveryTarget | None,
+    ) -> bool:
+        """把工具动作反映到当前卡片的状态行；无卡片或已节流时不做事。"""
+        if delivery is not None and delivery.chat_id:
+            receive_id = delivery.chat_id
+            id_type = delivery.id_type or "chat_id"
+        else:
+            receive_id, id_type = self._extract_receive_info(msg)
+        if not receive_id:
+            return True
+        key = f"{msg.id}\0{receive_id}\0{id_type}"
+        session = self._cardkit_sessions.get(key)
+        if session is None:
+            # 没有正在流式输出的卡片时不额外创建，避免为纯工具事件起白框。
+            return True
+        status = format_tool_progress(payload, event_name)
+        if not status:
+            return True
+        # 结束事件必须落地（哪怕与开始事件落在同一节流窗口内）；状态变化
+        # （已完成 → 下一次正在执行）同样必须落地，否则卡片停在误导性文案上。
+        if not self._tool_progress_throttle.allow(
+            key, force=event_name == "chat.tool_result", state=status, line=status
+        ):
+            return True
+        body = self._cardkit_buffers.get(key, "")
+        session.replace(
+            self._filter_user_info_for_group(compose_progress_text(body, status), metadata)
+        )
+        return True
 
     async def _start_cardkit_session(
         self,
@@ -2720,6 +2780,9 @@ class FeishuChannel(BaseChannel):
     ) -> bool:
         if session is None:
             return False
+        # 关闭前兜底剥离：即便上游把带状态行的文本当终帧传来，也不得落盘
+        # （评审 12-09 09:50 #208224615）。
+        final_text = strip_status_line(final_text or "")
         try:
             await session.finalize(final_text)
             return True
@@ -2735,6 +2798,7 @@ class FeishuChannel(BaseChannel):
         finally:
             self._cardkit_sessions.pop(key, None)
             self._cardkit_buffers.pop(key, None)
+            self._tool_progress_throttle.forget(key)
 
     def _detect_workspace_files(self, text: str) -> list[str]:
         """从文本中提取 workspace 下实际存在的文件路径。
@@ -2786,20 +2850,13 @@ class FeishuChannel(BaseChannel):
 
     @staticmethod
     def _merge_stream_and_final_content(stream_text: str, final_text: str) -> str:
-        """合并流式累积文本和 final 文本，优先保留信息更完整的一侧。"""
-        stream_text = stream_text or ""
-        final_text = final_text or ""
-        if not stream_text.strip():
-            return final_text
-        if not final_text.strip():
-            return stream_text
-        if stream_text == final_text:
-            return final_text
-        if final_text.startswith(stream_text):
-            return final_text
-        if stream_text.startswith(final_text):
-            return stream_text
-        return final_text if len(final_text) >= len(stream_text) else stream_text
+        """合并流式累积文本和 final 文本，优先保留信息更完整的一侧。
+
+        规则只有一份，在 ``merge_stream_and_final``：两侧都先剥掉工具状态行，流式侧
+        整段只有一条状态行时按正文为空处理，互为前缀取更长的一侧。会话侧与这里原来
+        各写一份，边界得两处同步，评审 12-11 21:13 要求收敛。
+        """
+        return merge_stream_and_final(stream_text, final_text)
 
     def _extract_receive_info(self, msg: Message) -> tuple[str, str]:
         """
