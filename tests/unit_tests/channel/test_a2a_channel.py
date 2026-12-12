@@ -170,6 +170,35 @@ def test_is_terminal_message_rules():
     assert A2AChannel.is_terminal_message(non_terminal) is False
 
 
+def test_message_to_a2a_parts_maps_file_parts():
+    pytest.importorskip("a2a.types")
+
+    file_msg = Message(
+        id="file-1",
+        type="event",
+        channel_id="a2a",
+        session_id="s1",
+        params={},
+        timestamp=time.time(),
+        ok=True,
+        payload={
+            "files": [
+                {
+                    "name": "doc.txt",
+                    "type": "text/plain",
+                    "uri": "https://example.com/doc.txt",
+                }
+            ]
+        },
+        event_type=EventType.CHAT_FINAL,
+    )
+    file_parts = A2AChannel.message_to_a2a_parts(file_msg, fallback_to_text=False)
+    assert len(file_parts) == 1
+    assert file_parts[0].url == "https://example.com/doc.txt"
+    assert file_parts[0].filename == "doc.txt"
+    assert file_parts[0].media_type == "text/plain"
+
+
 @pytest.mark.asyncio
 async def test_dispatch_a2a_request_requires_on_message_callback():
     channel = build_channel()

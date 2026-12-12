@@ -111,6 +111,50 @@ async def test_feishu_download_image_propagates_persist_error(monkeypatch, tmp_p
         await service.download_image("image_key", "message_id")
 
 
+@pytest.mark.asyncio
+async def test_dingtalk_download_methods_share_persist_metadata_and_propagate_error(tmp_path):
+    service = _dingtalk_service(tmp_path)
+    saved_calls: list[tuple[str, str]] = []
+
+    async def _ok_hook(content: bytes, category: str, filename: str):
+        saved_calls.append((category, filename))
+        return {"path": f"/ws/{category}/{filename}", "name": filename}
+
+    service.set_persist_hook(_ok_hook)
+    service._download_with_retry = AsyncMock(return_value=b"\x00\x01\x02\x03")
+
+    image = await service.download_image("code-img", "msg-1")
+    doc = await service.download_file("code-doc", "msg-1", original_name="report.pdf")
+    audio = await service.download_audio("code-aud", "msg-1")
+    video = await service.download_video("code-vid", "msg-1")
+
+    assert image == {
+        "path": "/ws/images/msg-1_code-img.png",
+        "name": "msg-1_code-img.png",
+        "size": 4,
+        "mime_type": "image/png",
+        "download_code": "code-img",
+        "file_category": "image",
+    }
+    assert doc == {
+        "path": "/ws/files/report.pdf",
+        "name": "report.pdf",
+        "size": 4,
+        "mime_type": "application/pdf",
+        "download_code": "code-doc",
+        "file_category": "file",
+    }
+    assert audio is not None and audio["file_category"] == "audio"
+    assert audio["name"].endswith(".mp3")
+    assert video is not None and video["file_category"] == "video"
+    assert video["name"].endswith(".mp4")
+    assert [cat for cat, _ in saved_calls] == ["images", "files", "audio", "video"]
+
+    service.set_persist_hook(_failing_hook)
+    with pytest.raises(AttachmentPersistError):
+        await service.download_audio("code-aud", "msg-2")
+
+
 # ── channel_manager._persist_hook 大小分流（Phase 2 传输取舍） ────────────────
 
 
@@ -308,3 +352,50 @@ async def test_agentos_attachment_never_falls_back_to_gateway_workspace():
     with pytest.raises(RuntimeError, match="authenticated AgentOS user_id"):
         await channel.hook(b"x", "images", "a.png")
 
+
+@pytest.mark.asyncio
+async def test_feishu_download_methods_share_persist_metadata(tmp_path):
+    service = _feishu_service(tmp_path)
+    saved_calls: list[tuple[str, str]] = []
+
+    async def _ok_hook(content: bytes, category: str, filename: str):
+        saved_calls.append((category, filename))
+        return {"path": f"/ws/{category}/{filename}", "name": filename}
+
+    service.set_persist_hook(_ok_hook)
+    service._download_with_retry = AsyncMock(return_value=b"\x00\x01\x02\x03")
+
+    doc = await service.download_file_resource("file_v3_1", "msg-1", {"file_name": "notes.txt"})
+    audio = await service.download_audio("file_v3_2", "msg-1")
+    media = await service.download_media("file_v3_3", "msg-1")
+
+    assert doc == {
+        "path": "/ws/files/msg-1_file_v3_1.txt",
+        "name": "notes.txt",
+        "size": 4,
+        "mime_type": "text/plain",
+        "file_key": "file_v3_1",
+        "file_category": "file",
+    }
+    assert audio is not None and audio["file_category"] == "audio"
+    assert audio["name"].endswith(".opus")
+    assert media is not None and media["file_category"] == "media"
+    assert media["name"].endswith(".mp4")
+    assert [cat for cat, _ in saved_calls] == ["files", "audio", "media"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_file_without_original_name_keeps_local_name(tmp_path):
+    service = _feishu_service(tmp_path)
+
+    async def _renaming_hook(_content: bytes, _category: str, filename: str):
+        return {"path": f"/ws/files/renamed-{filename}", "name": "renamed.txt"}
+
+    service.set_persist_hook(_renaming_hook)
+    service._download_with_retry = AsyncMock(return_value=b"\x00\x01\x02\x03")
+
+    doc = await service.download_file_resource("file_v3_4", "msg-1", None)
+
+    assert doc is not None
+    assert doc["name"] == "msg-1_file_v3_4"
+    assert doc["path"] == "/ws/files/renamed-msg-1_file_v3_4"

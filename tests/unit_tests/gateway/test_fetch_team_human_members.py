@@ -93,3 +93,43 @@ async def test_rpc_exception_returns_none() -> None:
     client.send_request = mock.AsyncMock(side_effect=RuntimeError("rpc down"))
 
     assert await h.fetch_team_human_members("feishu", "sess-1", "team-1") is None
+
+
+def _history_lines(records: list) -> list[str]:
+    return JoinExitHandlers.format_join_history_lines(records, "leader")
+
+
+def test_format_join_history_lines_renders_supported_records() -> None:
+    records = [
+        {
+            "event_type": "team.message",
+            "event": {"type": "team.message.broadcast", "from_member": "leader", "content": " hi "},
+        },
+        {
+            "event_type": "team.message",
+            "event": {"type": "team.message.direct", "from_member": "leader", "to_member": "w", "content": "go"},
+        },
+        {"event_type": "chat.final", "member_name": "leader", "content": "done"},
+        {"event_type": "chat.tool_result", "member_name": "leader", "tool_name": "search"},
+        "not-a-record",
+    ]
+
+    assert _history_lines(records) == [
+        "⏪ 📋 **加入前的团队历史消息**（4 条）",
+        "⏪ 📢 @leader @all：hi",
+        "⏪ 💬 @leader → @w：go",
+        "⏪ 🤖 @leader：done",
+        "⏪ 🛠️ @leader 工具调用：search",
+    ]
+
+
+def test_format_join_history_lines_drops_records_without_content() -> None:
+    records = [
+        {"event_type": "team.message", "event": {"type": "team.message.direct", "from_member": "leader"}},
+        {"event_type": "team.message", "event": "not-a-dict"},
+        {"event_type": "chat.final", "member_name": "leader", "content": "  "},
+        {"event_type": "chat.tool_call", "tool_call": {"name": ""}},
+        {"event_type": "team.member", "content": "state change"},
+    ]
+
+    assert _history_lines(records) == []
