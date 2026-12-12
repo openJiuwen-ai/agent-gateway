@@ -2127,3 +2127,45 @@ async def test_reasoning_and_todo_events_cancel_idle_finalize(monkeypatch):
         ),
         41,
     )
+
+
+@pytest.mark.asyncio
+async def test_gateway_interrupt_event_finishes_the_replaced_prompt(monkeypatch):
+    session_id = "sess-replaced"
+    fake_stdin = FakeStdin([
+        json_line({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "go"}]},
+        })
+        for request_id in (1, 2)
+    ])
+    fake_stdout = FakeStdout()
+    channel = AcpChannelHarness(AcpChannelConfig(enabled=True), DummyBus())
+    monkeypatch.setattr("sys.stdin", fake_stdin)
+    monkeypatch.setattr("agent_gateway.channel_manager.protocol.acp.acp_connect._ACP_STDOUT", fake_stdout)
+
+    forwarded = []
+
+    async def on_message(msg):
+        forwarded.append(msg.id)
+        if len(forwarded) == 2:
+            await channel.handle_gateway_frame_for_test({
+                "type": "event", "id": forwarded[0], "event": "chat.interrupt_result",
+                "payload": {"session_id": session_id, "intent": "cancel", "success": True},
+            })
+            await channel.handle_gateway_frame_for_test({
+                "type": "event", "id": forwarded[0], "event": "chat.delta",
+                "payload": {"session_id": session_id, "content": "late old text"},
+            })
+            await channel.handle_gateway_frame_for_test({
+                "type": "res", "id": forwarded[1], "ok": True, "payload": {},
+            })
+
+    channel.on_message(on_message)
+    await channel.start()
+    replies = fake_stdout.buffer.json_lines()
+    assert [(reply["id"], reply["result"]["stopReason"]) for reply in replies] == [
+        (1, "cancelled"), (2, "end_turn"),
+    ]
