@@ -118,3 +118,29 @@ def test_run_tk_dialog_converts_root_creation_failures_and_destroys_root(monkeyp
     assert result is True
     root.withdraw.assert_called_once_with()
     root.destroy.assert_called_once_with()
+
+
+def test_run_osascript_dialog_retries_plain_script_and_handles_cancel():
+    attempts: list[list[str]] = []
+    responses = iter(
+        [
+            subprocess.CompletedProcess(["osascript"], 1, stderr="invalid default location"),
+            subprocess.CompletedProcess(["osascript"], 0, stdout="/Users/test/docs\n"),
+        ]
+    )
+
+    def fake_capture(cmd):
+        attempts.append(cmd)
+        return next(responses)
+
+    out = dialog_capture.run_osascript_dialog(
+        ("script-default", "script-plain"), picker_label="directory picker", capture_fn=fake_capture,
+    )
+    assert out == "/Users/test/docs\n"
+    assert len(attempts) == 2
+
+    canceled = dialog_capture.run_osascript_dialog(
+        ("script-default", "script-plain"), picker_label="file picker",
+        capture_fn=lambda cmd: subprocess.CompletedProcess(cmd, 1, stderr="User canceled (-128)"),
+    )
+    assert canceled is None
