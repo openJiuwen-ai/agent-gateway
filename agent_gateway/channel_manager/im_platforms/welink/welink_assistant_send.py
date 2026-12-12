@@ -94,6 +94,31 @@ def build_group_frames(
     return message_id, frames
 
 
+def recv_assistant_frame(socket: Any, timeout: float) -> dict[str, Any] | None:
+    """Receive one JSON dict frame.
+
+    Returns ``None`` on timeout and an empty dict for an empty, unparseable or non-dict frame.
+    """
+    settimeout = getattr(socket, "settimeout", None)
+    if callable(settimeout):
+        settimeout(timeout)
+    try:
+        raw = socket.recv()
+    except Exception as exc:
+        if exc.__class__.__name__ in {"WebSocketTimeoutException", "TimeoutError"} or isinstance(exc, TimeoutError):
+            return None
+        raise
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8", errors="replace")
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
 def push_group_text(
     credential_id: str,
     secret: str,
@@ -158,22 +183,10 @@ def _read_control(socket: Any, timeout: float, *, accept: set[str], reject: set[
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         remaining = max(deadline - time.monotonic(), 0.1)
-        settimeout = getattr(socket, "settimeout", None)
-        if callable(settimeout):
-            settimeout(remaining)
-        try:
-            raw = socket.recv()
-        except Exception as exc:
-            if exc.__class__.__name__ in {"WebSocketTimeoutException", "TimeoutError"} or isinstance(exc, TimeoutError):
-                return None
-            raise
-        if not isinstance(raw, str) or not raw:
-            continue
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(payload, dict):
+        payload = recv_assistant_frame(socket, remaining)
+        if payload is None:
+            return None
+        if not payload:
             continue
         kind = str(payload.get("type") or "")
         if kind in accept or kind in reject:
