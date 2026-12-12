@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -180,8 +181,19 @@ class WhatsAppChannel(BaseChannel):
             env[str(key)] = str(value)
 
         try:
-            self._bridge_process = await asyncio.create_subprocess_shell(
-                command,
+            argv = shlex.split(command, posix=(os.name != "nt"))
+        except ValueError as exc:
+            logger.warning("WhatsApp bridge_command failed shell parsing: %s", exc)
+            self._bridge_process = None
+            return
+        if not argv:
+            logger.warning("WhatsApp bridge_command parsed to empty argument list")
+            self._bridge_process = None
+            return
+
+        try:
+            self._bridge_process = await asyncio.create_subprocess_exec(
+                *argv,
                 cwd=workdir,
                 env=env,
             )
