@@ -52,6 +52,15 @@ def _matches(row: dict[str, Any], key: dict[str, Any]) -> bool:
     return all(row.get(k) == v for k, v in key.items())
 
 
+def _json_records(items: list[Any], path: Path) -> list[dict[str, Any]]:
+    records = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            raise StorageUnavailableError(f"expected JSON record at index {index} in {path}")
+        records.append(item)
+    return records
+
+
 def _apply_order(rows: list[dict[str, Any]], order_by: str) -> list[dict[str, Any]]:
     """按 ``order_by``（``field`` / ``field DESC``）原地排序。"""
     if not order_by:
@@ -86,7 +95,7 @@ def _inject_map_key(layout: FileLayout, map_key: str, value: Any) -> dict[str, A
     """mapping 的 key 写回 record（如 channels.web → ``id=web``）。"""
     record = dict(value) if isinstance(value, dict) else {"value": value}
     if layout.key_fields:
-        record.setdefault(layout.key_fields[0], map_key)
+        record[layout.key_fields[0]] = map_key
     return record
 
 
@@ -243,21 +252,19 @@ class FilePersistentBackend:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         if isinstance(data, list):
-            return [dict(item) for item in data if isinstance(item, dict)]
+            return _json_records(data, path)
         doc_key = str(layout.json_document_key or "").strip()
         if isinstance(data, dict) and doc_key:
             wrapped = data.get(doc_key)
             if isinstance(wrapped, list):
-                return [dict(item) for item in wrapped if isinstance(item, dict)]
+                return _json_records(wrapped, path)
+            if doc_key in data:
+                raise StorageUnavailableError(
+                    f"expected JSON array for field {doc_key!r} in {path}"
+                )
             return []
         if isinstance(data, dict) and layout.shape == "map" and layout.key_fields:
-            field = layout.key_fields[0]
-            records: list[dict[str, Any]] = []
-            for map_key, value in data.items():
-                record = _inject_map_key(layout, str(map_key), value)
-                record[field] = str(map_key)
-                records.append(record)
-            return records
+            return [_inject_map_key(layout, str(key), value) for key, value in data.items()]
         return []
 
     def _dump_json(self, path: Path, layout: FileLayout, records: list[dict[str, Any]]) -> None:
@@ -342,7 +349,9 @@ class FilePersistentBackend:
             return []
         if layout.key_fields:
             if not isinstance(node, dict):
-                return []
+                raise StorageUnavailableError(
+                    f"expected YAML mapping at {layout.yaml_pointer or '/'} in {path}"
+                )
             return [
                 _inject_map_key(layout, str(map_key), value)
                 for map_key, value in node.items()
