@@ -210,6 +210,7 @@ class AgentOSAuthenticator(CredentialAuthenticator):
                     # Many rate limiters omit Retry-After. Fall back to the
                     # normal bounded backoff instead of rejecting immediately.
                     wait = jittered_delay(backoff)
+                    backoff *= _AUTH_BACKOFF_FACTOR
                 next_backoff = await self._sleep_retry_within_budget(
                     attempt=attempt, deadline=deadline, backoff=backoff, error="RATE_LIMITED", status=status,
                     wait_override=wait, allow_zero_delay=True,
