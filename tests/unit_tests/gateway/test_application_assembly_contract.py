@@ -335,6 +335,7 @@ async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch
 ) -> None:
     from agent_gateway.application import inbound
     from agent_gateway.application.inbound import MessagePreprocessor
+    from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_LOCAL
     from agent_gateway.common.protocol_methods import ReqMethod
 
     events = []
@@ -354,11 +355,19 @@ async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch
     monkeypatch.setattr(inbound, '_inject_session_work_mode', lambda value: events.append('work_mode'))
     processor = MessagePreprocessor()
     manager = SimpleNamespace(deliver_to_message_handler=deliver)
-    handler = processor.for_channel(manager, frozenset({'session.create'}), frozenset(), 'Web')
+    handler = processor.for_channel(
+        manager, frozenset({'session.create'}), frozenset(), 'Web',
+        local_methods=frozenset(),
+    )
     assert await handler(msg) is False
     assert events == ['refresh', 'normalize', 'work_mode', 'deliver']
     events.clear()
-    assert await processor.for_channel(manager, frozenset(), frozenset(), 'Web')(msg) is False
+    # 无转发表且显式声明「未知即本地」时，分类即停，不进入分类后管道。
+    strict = processor.for_channel(
+        manager, frozenset(), frozenset(), 'Web',
+        local_methods=frozenset(), unknown_method=UNKNOWN_METHOD_LOCAL,
+    )
+    assert await strict(msg) is False
     assert events == []
 
 

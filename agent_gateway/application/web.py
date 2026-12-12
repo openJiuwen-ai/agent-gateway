@@ -21,6 +21,7 @@ from e2a.message import (
     TOPIC_STARTERS_READY_EVENT, TOPIC_STARTERS_CONTROL_CHANGED_EVENT,
 )
 from agent_gateway.channel_manager.web.media import normalize_chat_media_attachments
+from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
 from agent_gateway.application.inbound import MessagePreprocessor
 
 logger = logging.getLogger("gateway")
@@ -168,6 +169,7 @@ def assemble_web(
         # 本地 handler 注册表即本地白名单：不在转发表内的已注册方法留在本地，
         # 其余未知方法默认透传给 AgentServer。视图是实时的，后注册方法同样生效。
         local_methods=web_channel.registered_methods(),
+        unknown_method=UNKNOWN_METHOD_FORWARD,
     )
     channel_manager.register_channel_with_inbound(web_channel, web_norm_and_forward)
 

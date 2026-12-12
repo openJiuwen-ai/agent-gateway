@@ -10,6 +10,7 @@ import os
 from typing import Any
 
 from agent_gateway.application.inbound import InboundQueue, MessagePreprocessor
+from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
 from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig, RouteConfig
 from agent_gateway.routing.route_binding import GatewayRouteBinding
 
@@ -36,6 +37,9 @@ def _build_route_config_map(bindings: list[GatewayRouteBinding]) -> dict[str, Ro
             channel_id=binding.channel_id,
             forward_methods=binding.forward_methods,
             forward_no_local_handler_methods=binding.forward_no_local_handler_methods,
+            # ACP/TUI 的方法集合归 AgentServer：未登记方法显式声明为透传，
+            # AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS 只作为全局回滚开关。
+            unknown_method=UNKNOWN_METHOD_FORWARD,
             inbound_interceptor=binding.inbound_interceptor,
             outbound_interceptor=binding.outbound_interceptor,
             cleanup_handler=binding.cleanup_handler,

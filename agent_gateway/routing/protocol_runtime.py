@@ -10,7 +10,6 @@ from copy import copy
 import inspect
 import json
 import logging
-import re
 import time
 import uuid as uuid_module
 from dataclasses import dataclass, field, replace
@@ -24,6 +23,8 @@ from agent_gateway.channel_manager.base import BaseWebChannel
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
     ROUTE_FORWARD_UNKNOWN,
+    UNKNOWN_METHOD_FORWARD,
+    UnknownMethodPolicy,
     route_req_method,
 )
 from agent_gateway.common.request_method import parse_request_method
@@ -33,13 +34,13 @@ from agent_gateway.common.ws_diagnostics import (
     describe_ws_peer,
     format_ws_diagnostics,
 )
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing.agent_request_timeout import (
     AGENT_SERVER_TIMEOUT_CODE,
     AGENT_SERVER_TIMEOUT_ERROR,
     coerce_client_timeout_ms,
     resolve_agent_request_timeout_seconds,
 )
-from agent_gateway.common.request_identity import normalize_routing_identity
 from agent_gateway.routing.outbound_policy import allows_session_less_broadcast
 from agent_gateway.routing.outbound_resolution import (
     REATTACH_GRACE_SECONDS,
@@ -49,6 +50,11 @@ from agent_gateway.routing.outbound_resolution import (
     log_outbound_resolution,
 )
 from agent_gateway.routing.session_sharing import RoutingTarget
+from agent_gateway.routing.tui_authenticator import (
+    SAFE_USER_ID_RE,
+    TuiDeclaredAuthenticator,
+    tui_routing_scope,
+)
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 
 if TYPE_CHECKING:
@@ -57,7 +63,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("gateway")
 
-_SAFE_USER_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 # Keep gateway idle-finalize fallback aligned with ACP channel default.
 _PROMPT_IDLE_FINALIZE_SECONDS = 3.0
 
@@ -87,6 +92,10 @@ _TUI_FOREGROUND_METHODS = frozenset({
     "session.create", "session.switch", "history.get", "chat.send", "chat.resume",
 })
 
+# TUI 连接身份/作用域门禁。只接 TUI 一个入口，按决策 2 的第一步零行为变化表达；
+# 放行日志用 DEBUG，避免每连接多一条 INFO（握手本身已有汇总日志）。
+_TUI_DECLARED_GATE = UnifiedGate(TuiDeclaredAuthenticator(), allow_level=logging.DEBUG)
+
 
 def _build_event_frame(msg) -> dict[str, Any]:
     event_name = "chat.final"
@@ -109,6 +118,8 @@ class RouteConfig:
     forward_methods: frozenset[str] = frozenset()
     forward_no_local_handler_methods: frozenset[str] = frozenset()
     local_handlers: dict[str, Callable[..., Awaitable[None]]] = field(default_factory=dict)
+    #: 未登记方法的显式策略；ACP/TUI 声明为透传，环境变量只做全局回滚。
+    unknown_method: UnknownMethodPolicy = UNKNOWN_METHOD_FORWARD
     inbound_interceptor: Callable[..., Awaitable[bool]] | None = None
     outbound_interceptor: Callable[..., Awaitable[bool]] | None = None
     cleanup_handler: Callable[..., Any] | None = None
@@ -126,8 +137,9 @@ def _forward_route_decision(route: RouteConfig, method: str) -> str | None:
     """ACP/TUI 通道的转发判定。
 
     这两个通道的方法集合归 AgentServer，网关只回答两个问题：这个方法是不是网关
-    自己要处理的、要不要拦截；其余方法一律当作不透明字符串传给上游。
-    未登记的方法按 ``AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS`` 决定是否透传。
+    自己要处理的、要不要拦截；其余方法由 ``RouteConfig.unknown_method`` 显式声明，
+    默认当作不透明字符串传给上游。``AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS`` 只作为
+    全局灰度/回滚开关。
     """
     if route.channel_id not in {"acp", "tui"}:
         return None
@@ -135,6 +147,7 @@ def _forward_route_decision(route: RouteConfig, method: str) -> str | None:
         method,
         forward_methods=route.forward_methods,
         local_methods=frozenset(route.local_handlers),
+        unknown_method=route.unknown_method,
     )
 
 
@@ -257,7 +270,7 @@ class ProtocolRuntime(BaseWebChannel):
         raw = get_header_value(headers, "X-User-Id")
         if raw is not None:
             text = str(raw).strip()
-            if text and _SAFE_USER_ID_RE.match(text):
+            if text and SAFE_USER_ID_RE.match(text):
                 return text
 
         raw_path = (
@@ -270,7 +283,7 @@ class ProtocolRuntime(BaseWebChannel):
             user_ids = qs.get("user_id", [])
             if user_ids:
                 candidate = str(user_ids[0]).strip()
-                if candidate and _SAFE_USER_ID_RE.match(candidate):
+                if candidate and SAFE_USER_ID_RE.match(candidate):
                     return candidate
         return None
 
@@ -1379,7 +1392,50 @@ class ProtocolRuntime(BaseWebChannel):
 
         self._clients.add(ws)
         iam_username = getattr(ws, "_gateway_iam_username", None)
-        ws_user_id = iam_username if isinstance(iam_username, str) else self._extract_ws_user_id(ws)
+        tui_identity = None
+        tui_headers = None
+        tui_query: dict[str, str] = {}
+        if route.channel_id == "tui":
+            # 握手事实快照：头与 query 只在握手时读取一次，连接钩子不得改写它们；
+            # 主体与作用域以门禁结论为准，钩子改写连接身份时再按最终主体重算。
+            tui_headers = (
+                getattr(getattr(ws, "request", None), "headers", None)
+                or getattr(ws, "request_headers", None)
+            )
+            tui_query = {
+                name: values[0]
+                for name, values in parse_qs(parsed.query).items()
+                if values
+            }
+            try:
+                tui_identity = await _TUI_DECLARED_GATE.decide(
+                    GateRequest(
+                        entry=GateEntry.WS_HANDSHAKE,
+                        channel="tui",
+                        path=raw_path,
+                        query=tui_query,
+                        headers=tui_headers,
+                        remote=remote,
+                        connection_user_id=iam_username if isinstance(iam_username, str) else None,
+                    )
+                )
+            except Exception:
+                # 门禁异常按既有语义原样上抛；这里只保证连接不滞留在 _clients。
+                self._clients.discard(ws)
+                raise
+            if not tui_identity.allowed or tui_identity.identity is None:
+                logger.warning(
+                    "[Gateway] TUI 握手被门禁拒绝 path=%s code=%s",
+                    request_path,
+                    tui_identity.code,
+                )
+                self._clients.discard(ws)
+                await ws.close(code=1008, reason="unauthorized")
+                return
+            ws_user_id = tui_identity.identity.user_id
+        else:
+            # ACP 等入口保持接入前口径，不经过 TUI 门禁。
+            ws_user_id = iam_username if isinstance(iam_username, str) else self._extract_ws_user_id(ws)
         setattr(ws, "_gateway_user_id", ws_user_id)
         setattr(ws, "_gateway_agent_type", "jiuwenswarm")
         uid_marker = "" if ws_user_id else " uid_empty=yes"
@@ -1439,14 +1495,14 @@ class ProtocolRuntime(BaseWebChannel):
                     reporter(ws)
 
             if route.channel_id == "tui":
-                # Routing scope: the authenticated user, then group/bot/gateway (headers over URL query).
-                headers = getattr(getattr(ws, "request", None), "headers", None) or getattr(ws, "request_headers", None)
-                query, fields = parse_qs(parsed.query), ("group_id", "bot_id", "gateway_id")
-                ws._web_routing = normalize_routing_identity(
-                    {"user_id": self._connection_user_id(ws)},
-                    {field: get_header_value(headers, "X-" + field.replace("_", "-").title()) for field in fields},
-                    {field: (query.get(field) or [""])[0] for field in fields},
-                )
+                # 作用域以门禁结论为准；连接钩子改写了连接身份时按最终主体重算，
+                # 保持接入前「钩子之后取最终身份」的口径。
+                identity = tui_identity.identity
+                final_user_id = self._connection_user_id(ws)
+                if final_user_id == (identity.user_id or None):
+                    ws._web_routing = dict(identity.scope)
+                else:
+                    ws._web_routing = tui_routing_scope(tui_headers, tui_query, final_user_id)
         except Exception:
             logger.warning(
                 "GatewayServer pre-ack connection setup failed: channel_id=%s path=%s",
