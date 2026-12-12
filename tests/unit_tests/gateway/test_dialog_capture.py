@@ -1,3 +1,4 @@
+import logging
 import subprocess
 import sys
 from unittest.mock import Mock
@@ -144,3 +145,43 @@ def test_run_osascript_dialog_retries_plain_script_and_handles_cancel():
         capture_fn=lambda cmd: subprocess.CompletedProcess(cmd, 1, stderr="User canceled (-128)"),
     )
     assert canceled is None
+
+
+def test_run_linux_dialog_backends_falls_back_and_aborts_on_timeout():
+    log = logging.getLogger("test.dialog_capture")
+    called: list[str] = []
+
+    def fail_zenity():
+        called.append("zenity")
+        raise RuntimeError("display missing")
+
+    def ok_tkinter():
+        called.append("tkinter")
+        return "/home/demo"
+
+    result = dialog_capture.run_linux_dialog_backends(
+        candidates=(
+            ("zenity", "zenity", fail_zenity),
+            ("kdialog", "kdialog", lambda: "/unused"),
+            ("tkinter", None, ok_tkinter),
+        ),
+        picker_label="directory picker",
+        fallback_hint="fallback hint",
+        log=log,
+        log_prefix="[picker] failed",
+        which_fn=lambda name: "/usr/bin/zenity" if name == "zenity" else None,
+    )
+    assert result == "/home/demo"
+    assert called == ["zenity", "tkinter"]
+
+    def timeout_backend():
+        raise subprocess.TimeoutExpired(["zenity"], 600.0)
+
+    with pytest.raises(RuntimeError, match="file picker timed out"):
+        dialog_capture.run_linux_dialog_backends(
+            candidates=(("zenity", None, timeout_backend),),
+            picker_label="file picker",
+            fallback_hint="fallback hint",
+            log=log,
+            log_prefix="[picker] failed",
+        )
