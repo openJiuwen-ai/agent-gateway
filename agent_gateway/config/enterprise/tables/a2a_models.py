@@ -84,7 +84,21 @@ A2A_OUTBOUND_DISPATCH_TABLE_DEF = TableDefinition(
     ],
 )
 
+A2A_OUTBOUND_CREDENTIAL_TABLE_DEF = TableDefinition(
+    table_name="a2a_outbound_credential",
+    columns=[
+        ColumnDefinition(
+            "id", "integer", primary_key=True, autoincrement=True, nullable=False
+        ),
+        ColumnDefinition("scope", "string", length=100, nullable=False),
+        ColumnDefinition("credential_ref", "string", length=128, nullable=False),
+        ColumnDefinition("envelope", "text", nullable=False),
+    ],
+    indexes=[IndexDefinition(["scope", "credential_ref"], unique=True)],
+)
+
 __all__ = (
+    "A2A_OUTBOUND_CREDENTIAL_TABLE_DEF",
     "A2A_OUTBOUND_DISPATCH_TABLE_DEF",
     "A2A_OUTBOUND_RUNTIME_STATE_TABLE_DEF",
     "A2A_OUTBOUND_USER_STATE_TABLE_DEF",

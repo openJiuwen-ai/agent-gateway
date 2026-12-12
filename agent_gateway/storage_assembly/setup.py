@@ -250,6 +250,11 @@ def _clear_config_repositories() -> None:
     clear_logging_config_repository()
     clear_memory_config_repository()
     clear_enterprise_record_repositories()
+    from agent_gateway.enterprise.capabilities.a2a_manager.outbound.db_credentials import (
+        clear_db_credentials,
+    )
+
+    clear_db_credentials()
     clear_persistent_store()
 
 
@@ -267,6 +272,8 @@ async def setup_gateway_storage_repositories(
     session_on = is_session_map_repository_enabled(cfg)
     repos_on = is_storage_repositories_enabled(cfg)
     if not session_on and not repos_on:
+        if is_enterprise() and os.getenv("GATEWAY_A2A_DB_CREDENTIALS") == "1":
+            raise StorageUnavailableError("A2A DB credentials require enterprise repositories")
         return None
     if cfg is None:
         from agent_gateway.common.config import get_config
@@ -287,6 +294,11 @@ async def setup_gateway_storage_repositories(
         _wire_config_repositories(store, cfg)
 
     if is_enterprise():
+        from agent_gateway.enterprise.capabilities.a2a_manager.outbound.db_credentials import (
+            configure_db_credentials,
+        )
+
+        await configure_db_credentials()
         from agent_gateway.config.enterprise.access import (
             set_enterprise_record_repositories,
         )
@@ -438,6 +450,11 @@ async def wire_enterprise_persistent_repositories_async(
     if not is_enterprise():
         return
     store = await ctx.persistent()
+    from agent_gateway.enterprise.capabilities.a2a_manager.outbound.db_credentials import (
+        configure_db_credentials,
+    )
+
+    await configure_db_credentials()
     from agent_gateway.config.enterprise.access import (
         set_enterprise_record_repositories,
     )

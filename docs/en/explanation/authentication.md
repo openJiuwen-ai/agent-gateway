@@ -219,3 +219,13 @@ See [CLI and environment](../reference/cli-and-environment.md) for the full comm
 - [Architecture](architecture.md)
 - [E2A protocol](../reference/e2a-protocol.md)
 - [Configure channels](../how-to/configure-channels.md)
+
+### Shared outbound A2A credentials (Enterprise)
+
+For Manager-owned templates, set GATEWAY_A2A_DB_CREDENTIALS=1. All replicas in one deployment need the same GATEWAY_A2A_CREDENTIAL_SCOPE, enterprise database and AES master key. Use a separate enterprise database for each Manager catalogue. Multiple replicas require MySQL or PostgreSQL. There is no local fallback on a database, key, or ciphertext failure.
+
+Before switching an existing deployment, back up its credentials and templates, and freeze changes on the Manager and all replicas. Run the following in a migration process with the new configuration and access to the original local credentials:
+
+    python -m agent_gateway.enterprise.capabilities.a2a_manager.outbound.migrate_db_credentials
+
+This previews the import. Proceed with --apply only when conflict and unavailable are both zero. Then preview again and require ready, conflict, and unavailable to all be zero before switching all replicas and restoring writes. The import reports counts and never overwrites conflicts. Once the database has newer changes, a rollback requires a write freeze and reconciliation before disabling database storage.
