@@ -14,14 +14,13 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 
 from agent_gateway.channel_manager.web.dialog_capture import (
     decode_dialog_stdout,
     run_dialog_capture,
+    run_linux_dialog_backends,
     run_osascript_dialog,
     run_tk_dialog,
 )
@@ -289,62 +288,36 @@ sys.exit(1)
 
 def _select_directory_linux(initial_dir: str) -> str | None:
     """Linux：依次尝试 zenity / kdialog / yad / tkinter 子进程。"""
-    backends: list[tuple[str, Callable[[str], str | None]]] = []
-    if shutil.which("zenity"):
-        backends.append(("zenity", _try_zenity))
-    if shutil.which("kdialog"):
-        backends.append(("kdialog", _try_kdialog))
-    if shutil.which("yad"):
-        backends.append(("yad", _try_yad))
-    # Ubuntu 桌面通常有 python3-tk；即使没有 zenity 也可弹窗
-    backends.append(("tkinter", _try_tkinter_subprocess))
-
-    errors: list[str] = []
-    for name, fn in backends:
-        try:
-            return fn(initial_dir)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("directory picker timed out") from exc
-        except Exception as exc:  # noqa: BLE001
-            msg = f"{name}: {exc}"
-            logger.warning("[directory_picker] linux backend failed: %s", msg)
-            errors.append(msg)
-            continue
-
-    detail = "; ".join(errors) if errors else "no backend available"
-    raise RuntimeError(
-        f"directory picker unavailable on Linux: {detail}; "
-        "fallback to typing an absolute path in the UI"
+    return run_linux_dialog_backends(
+        candidates=(
+            ("zenity", "zenity", lambda: _try_zenity(initial_dir)),
+            ("kdialog", "kdialog", lambda: _try_kdialog(initial_dir)),
+            ("yad", "yad", lambda: _try_yad(initial_dir)),
+            # Ubuntu 桌面通常有 python3-tk；即使没有 zenity 也可弹窗
+            ("tkinter", None, lambda: _try_tkinter_subprocess(initial_dir)),
+        ),
+        picker_label="directory picker",
+        fallback_hint="fallback to typing an absolute path in the UI",
+        log=logger,
+        log_prefix="[directory_picker] linux backend failed",
+        which_fn=shutil.which,
     )
 
 
 def _select_file_linux(initial_dir: str, title: str) -> str | None:
     """Try Linux native file picker backends in order."""
-    backends: list[tuple[str, Callable[[str, str], str | None]]] = []
-    if shutil.which("zenity"):
-        backends.append(("zenity", _try_zenity_file))
-    if shutil.which("kdialog"):
-        backends.append(("kdialog", _try_kdialog_file))
-    if shutil.which("yad"):
-        backends.append(("yad", _try_yad_file))
-    backends.append(("tkinter", _try_tkinter_file_subprocess))
-
-    errors: list[str] = []
-    for name, fn in backends:
-        try:
-            return fn(initial_dir, title)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("file picker timed out") from exc
-        except Exception as exc:  # noqa: BLE001
-            msg = f"{name}: {exc}"
-            logger.warning("[directory_picker] linux file backend failed: %s", msg)
-            errors.append(msg)
-            continue
-
-    detail = "; ".join(errors) if errors else "no backend available"
-    raise RuntimeError(
-        f"file picker unavailable on Linux: {detail}; "
-        "fallback to typing an absolute path in the UI"
+    return run_linux_dialog_backends(
+        candidates=(
+            ("zenity", "zenity", lambda: _try_zenity_file(initial_dir, title)),
+            ("kdialog", "kdialog", lambda: _try_kdialog_file(initial_dir, title)),
+            ("yad", "yad", lambda: _try_yad_file(initial_dir, title)),
+            ("tkinter", None, lambda: _try_tkinter_file_subprocess(initial_dir, title)),
+        ),
+        picker_label="file picker",
+        fallback_hint="fallback to typing an absolute path in the UI",
+        log=logger,
+        log_prefix="[directory_picker] linux file backend failed",
+        which_fn=shutil.which,
     )
 
 

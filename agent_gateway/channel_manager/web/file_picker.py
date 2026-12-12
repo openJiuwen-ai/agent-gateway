@@ -19,15 +19,14 @@ import logging
 import mimetypes
 import os
 import shutil
-import subprocess
 import sys
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from agent_gateway.channel_manager.web.dialog_capture import (
     decode_dialog_stdout,
     run_dialog_capture,
+    run_linux_dialog_backends,
     run_osascript_dialog,
     run_tk_dialog,
 )
@@ -547,31 +546,28 @@ sys.exit(0)
 
 
 def _select_files_linux(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
-    backends: list[tuple[str, Callable[..., list[str] | None]]] = []
-    if shutil.which("zenity"):
-        backends.append(("zenity", _try_zenity_files))
-    if shutil.which("kdialog"):
-        backends.append(("kdialog", _try_kdialog_files))
-    if shutil.which("yad"):
-        backends.append(("yad", _try_yad_files))
-    backends.append(("tkinter", _try_tkinter_subprocess_files))
-
-    errors: list[str] = []
-    for name, fn in backends:
-        try:
-            return fn(initial_dir=initial_dir, allow_multiple=allow_multiple)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("file picker timed out") from exc
-        except Exception as exc:  # noqa: BLE001
-            msg = f"{name}: {exc}"
-            logger.warning("[file_picker] linux backend failed: %s", msg)
-            errors.append(msg)
-            continue
-
-    detail = "; ".join(errors) if errors else "no backend available"
-    raise RuntimeError(
-        f"file picker unavailable on Linux: {detail}; "
-        "fallback to HTML file input"
+    return run_linux_dialog_backends(
+        candidates=(
+            ("zenity", "zenity", lambda: _try_zenity_files(initial_dir=initial_dir, allow_multiple=allow_multiple)),
+            (
+                "kdialog",
+                "kdialog",
+                lambda: _try_kdialog_files(initial_dir=initial_dir, allow_multiple=allow_multiple),
+            ),
+            ("yad", "yad", lambda: _try_yad_files(initial_dir=initial_dir, allow_multiple=allow_multiple)),
+            (
+                "tkinter",
+                None,
+                lambda: _try_tkinter_subprocess_files(
+                    initial_dir=initial_dir, allow_multiple=allow_multiple
+                ),
+            ),
+        ),
+        picker_label="file picker",
+        fallback_hint="fallback to HTML file input",
+        log=logger,
+        log_prefix="[file_picker] linux backend failed",
+        which_fn=shutil.which,
     )
 
 

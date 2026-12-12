@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import logging
+import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -92,3 +94,28 @@ def run_osascript_dialog(
             continue
         raise RuntimeError(f"{picker_label} unavailable: {stderr or 'osascript failed'}")
     return None
+
+
+def run_linux_dialog_backends(
+    *, candidates: Sequence[tuple[str, str | None, Callable[[], _T]]], picker_label: str, fallback_hint: str,
+    log: logging.Logger, log_prefix: str, which_fn: Callable[[str], str | None] = shutil.which,
+) -> _T:
+    """Run the first available Linux dialog backend, logging non-timeout failures."""
+    backends: list[tuple[str, Callable[[], _T]]] = [
+        (name, invoke)
+        for name, binary, invoke in candidates
+        if binary is None or which_fn(binary)
+    ]
+    errors: list[str] = []
+    for name, invoke in backends:
+        try:
+            return invoke()
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"{picker_label} timed out") from exc
+        except Exception as exc:  # noqa: BLE001
+            msg = f"{name}: {exc}"
+            log.warning("%s: %s", log_prefix, msg)
+            errors.append(msg)
+
+    detail = "; ".join(errors) if errors else "no backend available"
+    raise RuntimeError(f"{picker_label} unavailable on Linux: {detail}; {fallback_hint}")
