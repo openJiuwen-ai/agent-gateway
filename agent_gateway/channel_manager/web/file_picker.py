@@ -25,7 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_gateway.channel_manager.web.dialog_capture import run_dialog_capture
+from agent_gateway.channel_manager.web.dialog_capture import decode_dialog_stdout, run_dialog_capture
 
 logger = logging.getLogger(__name__)
 
@@ -451,12 +451,10 @@ def _try_zenity_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | 
         command.append("--multiple")
         command.append("--separator=\n")
     completed = run_dialog_capture(command)
-    if completed.returncode == 1:
+    stdout = decode_dialog_stdout(completed, failure_label="zenity failed")
+    if stdout is None:
         return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "zenity failed")
-    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    lines = [line for line in stdout.splitlines() if line.strip()]
     paths = _normalize_selected_paths(lines)
     return paths or None
 
@@ -469,13 +467,11 @@ def _try_kdialog_files(*, initial_dir: str, allow_multiple: bool) -> list[str] |
     patterns = " ".join(f"*{ext}" for ext in ATTACHMENT_DIALOG_EXTENSIONS)
     command.append(f"{patterns}|Allowed files")
     completed = run_dialog_capture(command)
-    if completed.returncode == 1:
+    stdout = decode_dialog_stdout(completed, failure_label="kdialog failed")
+    if stdout is None:
         return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "kdialog failed")
     # kdialog --multiple separates with spaces that may break paths; prefer newline if present.
-    raw = (completed.stdout or "").strip()
+    raw = stdout.strip()
     if "\n" in raw:
         candidates = raw.splitlines()
     else:
@@ -495,12 +491,10 @@ def _try_yad_files(*, initial_dir: str, allow_multiple: bool) -> list[str] | Non
     if allow_multiple:
         command.append("--multiple")
     completed = run_dialog_capture(command)
-    if completed.returncode == 1:
+    stdout = decode_dialog_stdout(completed, failure_label="yad failed")
+    if stdout is None:
         return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "yad failed")
-    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    lines = [line for line in stdout.splitlines() if line.strip()]
     # yad may separate with |
     if len(lines) == 1 and "|" in lines[0]:
         lines = [part for part in lines[0].split("|") if part.strip()]
@@ -580,12 +574,10 @@ sys.exit(0)
         # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
         env=env,
     )
-    if completed.returncode == 1:
+    stdout = decode_dialog_stdout(completed, failure_label="tkinter subprocess failed")
+    if stdout is None:
         return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "tkinter subprocess failed")
-    lines = [line for line in (completed.stdout or "").splitlines() if line.strip()]
+    lines = [line for line in stdout.splitlines() if line.strip()]
     paths = _normalize_selected_paths(lines)
     return paths or None
 
