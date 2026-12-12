@@ -53,7 +53,7 @@ def _get_cutoff_timestamp() -> float:
 
 def _rmtree(path: Path) -> None:
     import shutil
-    shutil.rmtree(path, ignore_errors=True)
+    shutil.rmtree(path)
 
 
 def cleanup_old_sessions() -> dict[str, int]:
