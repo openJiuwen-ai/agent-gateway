@@ -392,6 +392,24 @@ class CronSchedulerService:
     # 一趟从 push 到终态补发之间的最长耗时：执行超时在入库处钳在
     # CRON_MAX_TIMEOUT_SECONDS，补发排在这一趟结束之后。
     _CLAIM_PUSH_GRACE_SECONDS = CRON_MAX_TIMEOUT_SECONDS
+    # 已结束的运行记录至少留多久，从「到点」和「结束」里较晚的那个起算。
+    # 要长于 _MISSED_TRIGGER_WINDOW_SECONDS：单次任务刚过点时，reload 和 push 分支
+    # 还会把同一趟的 wake/push 再排一次，去重靠的正是这条记录。也要长于
+    # _CRASH_RECOVERY_GRACE_SECONDS：否则启动后不久跑完的一趟被回收后，会被
+    # reload 当成崩溃前漏跑的那一趟。
+    _FINISHED_RUN_RETENTION_SECONDS = 5 * 60.0
+    # 等人审批的运行记录从开跑起至少留多久。提问可能出现在开跑后的任何时候，之后
+    # 纸条（_permission_hold）再保留一个任务超时；这两段都不超过
+    # CRON_MAX_TIMEOUT_SECONDS，所以过了这个时长，这一轮的审批等待必然已经结束，
+    # 不会再有有效的纸条指向它。在此之前不能回收：_is_orphan_permission_hold 靠
+    # 这条记录分辨「还在等人」和「人已点完、纸条没擦掉」。
+    _AWAITING_APPROVAL_RETENTION_SECONDS = (
+        2 * CRON_MAX_TIMEOUT_SECONDS + _FINISHED_RUN_RETENTION_SECONDS
+    )
+    # 可以回收的状态：三种已结束的，外加始终没等到 wake 的 pending——wake 被闸门
+    # 拦下之后，到点的 push 仍会建一条 pending 记录。等人审批的另行计算保留期，
+    # 见 _AWAITING_APPROVAL_RETENTION_SECONDS。
+    _PRUNABLE_RUN_STATUSES = frozenset({"succeeded", "failed", "skipped", "pending"})
 
     def __init__(
         self,
@@ -1737,7 +1755,7 @@ class CronSchedulerService:
                 # 执行渠道路由保留 targets；单 agent 恒走内部 ``__cron__`` 渠道。
                 state.exec_channel_id = "__cron__"
             state.execution_session_allocated = True
-        self._runs[run_id] = state
+        self._remember_run(state)
         # 仅真实 session.create 过的才写 Redis；proactive.tick 的占位 cron_{ts}_{job}
         # 不是可订 live 的执行会话，写进去会让前端永久转圈。
         if state.execution_session_allocated and state.exec_session_id:
@@ -2087,6 +2105,73 @@ class CronSchedulerService:
         for run_id in stale:
             self._claimed_run_ids.pop(run_id, None)
 
+    def _remember_run(self, state: CronRunState) -> None:
+        """记下这一趟，并顺带回收已经不会再被用到的旧记录。"""
+        try:
+            self._prune_finished_runs()
+        except Exception:  # noqa: BLE001 - 回收只是附带动作，不能挡住这一趟的登记
+            logger.warning("[Cron] prune finished runs failed", exc_info=True)
+        self._runs[state.run_id] = state
+
+    def _prune_finished_runs(self) -> int:
+        """回收已经结束、且不会再被引用的运行记录，连同它留下的任务句柄。
+
+        每趟运行都会往 ``_runs`` 和 ``_run_tasks`` 各留一条，结果正文也挂在记录上，
+        而除了任务本身被删除之外，没有任何地方会删它们：任务每到点一次就多留
+        一条，进程跑得越久占得越多。登记新记录时顺带回收，两张表的大小就只取决于
+        还在进行和刚刚结束的运行。
+
+        一条记录要同时满足下面四条才回收：
+
+        - 状态已结束，或者始终没等到 wake（见 ``_PRUNABLE_RUN_STATUSES``）；
+        - 这一趟没有还在运行的任务；
+        - 事件堆里没有这一趟的事件：push / push_update 要靠记录取结果；
+        - 保留期已过，从到点时间和结束时间里较晚的那个起算
+          （``_FINISHED_RUN_RETENTION_SECONDS``）。
+
+        等人审批的运行（awaiting_approval）只有最后一条不同。审批暂停时这一轮
+        还没有结束，纸条和去重都靠这条记录，所以要等到审批等待必然已经结束，
+        也就是从开跑起过了 ``_AWAITING_APPROVAL_RETENTION_SECONDS`` 才回收。
+        """
+        now = self._now_fn()
+        retention = self._FINISHED_RUN_RETENTION_SECONDS
+        stale: list[str] = []
+        for run_id, state in self._runs.items():
+            push_ts = self._run_id_push_ts(run_id)
+            if push_ts is None:
+                continue
+            if state.status == "awaiting_approval":
+                # 提问可以发生在开跑后的任何时候，保留期从开跑起算。
+                keep_until = (
+                    max(push_ts, state.started_at or push_ts)
+                    + self._AWAITING_APPROVAL_RETENTION_SECONDS
+                )
+            elif state.status in self._PRUNABLE_RUN_STATUSES:
+                # 到点后还可以跑很久（结束后再补发结果），所以保留期不从到点起算，
+                # 而是从到点和结束里较晚的那个起算。
+                keep_until = max(push_ts, state.finished_at or push_ts) + retention
+            else:
+                continue
+            task = self._run_tasks.get(run_id)
+            if task is not None and not task.done():
+                continue
+            if now < keep_until:
+                continue
+            stale.append(run_id)
+        if not stale:
+            return 0
+        queued = {ev.run_id for _, _, ev in self._events}
+        pruned = 0
+        for run_id in stale:
+            if run_id in queued:
+                continue
+            del self._runs[run_id]
+            self._run_tasks.pop(run_id, None)
+            pruned += 1
+        if pruned:
+            logger.info("[Cron] pruned %d finished run record(s)", pruned)
+        return pruned
+
     def _push_allowed(self, run_id: str) -> bool:
         """没抢到这一趟的机器不推结果。个人版始终可以推。"""
         if not self._use_db_schedule():
@@ -2225,7 +2310,7 @@ class CronSchedulerService:
                     exec_user_id=str(job.user_id or "").strip() or None,
                     manually_triggered=manually_triggered,
                 )
-                self._runs[ev.run_id] = state
+                self._remember_run(state)
                 state.status = "running"
                 state.started_at = self._now_fn()
 
@@ -2470,7 +2555,7 @@ class CronSchedulerService:
                 timezone=job.timezone,
                 exec_user_id=str(job.user_id or "").strip() or None,
             )
-            self._runs[run_id] = state
+            self._remember_run(state)
 
         # 幂等保护：reload 可能对同一 run_id 重复排入 wake 事件。
         # 如果该 run 已完成（succeeded/failed）或已有结果文本，不再重复执行 agent。
@@ -3534,7 +3619,7 @@ class CronSchedulerService:
                 timezone=job.timezone,
                 exec_user_id=str(job.user_id or "").strip() or None,
             )
-            self._runs[run_id] = state
+            self._remember_run(state)
 
         if state.pushed_final:
             return
