@@ -11,8 +11,9 @@ import asyncio
 import hashlib
 import os
 import stat
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import httpx
 from loguru import logger
@@ -408,6 +409,46 @@ class DingTalkFileService:
 
         return None
 
+    async def _download_and_persist_media(
+        self,
+        *,
+        download_code: str,
+        message_id: str,
+        download_type: str,
+        persist_category: str,
+        file_category: str,
+        default_ext: str,
+        label: str,
+        original_name: str = "",
+    ) -> dict[str, Any] | None:
+        content = await self._download_with_retry(download_code, download_type)
+        if not content:
+            return None
+
+        if original_name:
+            ext = os.path.splitext(original_name)[1].lower()
+            filename = self._safe_filename(original_name)
+        else:
+            ext = detect_file_extension(content) or default_ext
+            safe_code = self._safe_filename(download_code[:20])
+            filename = f"{message_id}_{safe_code}{ext}"
+
+        try:
+            persisted = await self._persist_downloaded_file(content, persist_category, filename)
+            return {
+                "path": persisted["path"],
+                "name": persisted.get("name", filename),
+                "size": len(content),
+                "mime_type": get_mime_type(ext),
+                "download_code": download_code,
+                "file_category": file_category,
+            }
+        except AttachmentPersistError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[DingTalkFileService] 保存{label}失败: {e}")
+            return None
+
     async def download_image(self, download_code: str, message_id: str) -> dict | None:
         """下载图片文件。
 
@@ -418,37 +459,15 @@ class DingTalkFileService:
         Returns:
             文件信息字典，失败返回 None
         """
-        content = await self._download_with_retry(download_code, "image")
-        if not content:
-            return None
-
-        # 检测文件格式
-        ext = detect_file_extension(content)
-        if not ext:
-            ext = '.png'  # 默认 PNG
-
-        # 生成文件名
-        safe_code = self._safe_filename(download_code[:20])
-        filename = f"{message_id}_{safe_code}{ext}"
-
-        # 保存文件
-        try:
-            persisted = await self._persist_downloaded_file(content, "images", filename)
-            file_path = persisted["path"]
-
-            return {
-                "path": file_path,
-                "name": persisted.get("name", filename),
-                "size": len(content),
-                "mime_type": get_mime_type(ext),
-                "download_code": download_code,
-                "file_category": "image",
-            }
-        except AttachmentPersistError:
-            raise
-        except Exception as e:
-            logger.error(f"[DingTalkFileService] 保存图片失败: {e}")
-            return None
+        return await self._download_and_persist_media(
+            download_code=download_code,
+            message_id=message_id,
+            download_type="image",
+            persist_category="images",
+            file_category="image",
+            default_ext=".png",
+            label="图片",
+        )
 
     async def download_file(self, download_code: str, message_id: str, original_name: str = "") -> dict | None:
         """下载普通文件。
@@ -461,41 +480,16 @@ class DingTalkFileService:
         Returns:
             文件信息字典，失败返回 None
         """
-        content = await self._download_with_retry(download_code, "file")
-        if not content:
-            return None
-
-        # 确定扩展名
-        if original_name:
-            ext = os.path.splitext(original_name)[1].lower()
-        else:
-            ext = detect_file_extension(content) or '.bin'
-
-        # 生成文件名
-        safe_code = self._safe_filename(download_code[:20])
-        if original_name:
-            filename = self._safe_filename(original_name)
-        else:
-            filename = f"{message_id}_{safe_code}{ext}"
-
-        # 保存文件
-        try:
-            persisted = await self._persist_downloaded_file(content, "files", filename)
-            file_path = persisted["path"]
-
-            return {
-                "path": file_path,
-                "name": persisted.get("name", filename),
-                "size": len(content),
-                "mime_type": get_mime_type(ext),
-                "download_code": download_code,
-                "file_category": "file",
-            }
-        except AttachmentPersistError:
-            raise
-        except Exception as e:
-            logger.error(f"[DingTalkFileService] 保存文件失败: {e}")
-            return None
+        return await self._download_and_persist_media(
+            download_code=download_code,
+            message_id=message_id,
+            download_type="file",
+            persist_category="files",
+            file_category="file",
+            default_ext=".bin",
+            label="文件",
+            original_name=original_name,
+        )
 
     async def download_audio(self, download_code: str, message_id: str) -> dict | None:
         """下载音频文件。
@@ -507,37 +501,15 @@ class DingTalkFileService:
         Returns:
             文件信息字典，失败返回 None
         """
-        content = await self._download_with_retry(download_code, "voice")
-        if not content:
-            return None
-
-        # 检测文件格式
-        ext = detect_file_extension(content)
-        if not ext:
-            ext = '.mp3'  # 默认 MP3
-
-        # 生成文件名
-        safe_code = self._safe_filename(download_code[:20])
-        filename = f"{message_id}_{safe_code}{ext}"
-
-        # 保存文件
-        try:
-            persisted = await self._persist_downloaded_file(content, "audio", filename)
-            file_path = persisted["path"]
-
-            return {
-                "path": file_path,
-                "name": persisted.get("name", filename),
-                "size": len(content),
-                "mime_type": get_mime_type(ext),
-                "download_code": download_code,
-                "file_category": "audio",
-            }
-        except AttachmentPersistError:
-            raise
-        except Exception as e:
-            logger.error(f"[DingTalkFileService] 保存音频失败: {e}")
-            return None
+        return await self._download_and_persist_media(
+            download_code=download_code,
+            message_id=message_id,
+            download_type="voice",
+            persist_category="audio",
+            file_category="audio",
+            default_ext=".mp3",
+            label="音频",
+        )
 
     async def download_video(self, download_code: str, message_id: str) -> dict | None:
         """下载视频文件。
@@ -549,37 +521,15 @@ class DingTalkFileService:
         Returns:
             文件信息字典，失败返回 None
         """
-        content = await self._download_with_retry(download_code, "video")
-        if not content:
-            return None
-
-        # 检测文件格式
-        ext = detect_file_extension(content)
-        if not ext:
-            ext = '.mp4'  # 默认 MP4
-
-        # 生成文件名
-        safe_code = self._safe_filename(download_code[:20])
-        filename = f"{message_id}_{safe_code}{ext}"
-
-        # 保存文件
-        try:
-            persisted = await self._persist_downloaded_file(content, "video", filename)
-            file_path = persisted["path"]
-
-            return {
-                "path": file_path,
-                "name": persisted.get("name", filename),
-                "size": len(content),
-                "mime_type": get_mime_type(ext),
-                "download_code": download_code,
-                "file_category": "video",
-            }
-        except AttachmentPersistError:
-            raise
-        except Exception as e:
-            logger.error(f"[DingTalkFileService] 保存视频失败: {e}")
-            return None
+        return await self._download_and_persist_media(
+            download_code=download_code,
+            message_id=message_id,
+            download_type="video",
+            persist_category="video",
+            file_category="video",
+            default_ext=".mp4",
+            label="视频",
+        )
 
     async def upload_media(self, file_path: str, file_type: str) -> str | None:
         """上传媒体文件到钉钉。
