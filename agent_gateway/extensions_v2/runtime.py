@@ -370,6 +370,9 @@ class GatewayRuntime:
         from agent_gateway.extensions_v2.management import containers
         from agent_gateway.extensions_v2.management.install_state import ExtensionInstallState
 
+        if self.packages.startup_pending:
+            return []
+
         store = ExtensionInstallState.for_install_dir(self.config.install_dir)
 
         async def trigger(operation: str, package_id: str, version: str, container_id: str, container_version: str):

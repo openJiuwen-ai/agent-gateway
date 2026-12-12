@@ -29,7 +29,7 @@ from agent_gateway.extensions_v2.management.install_state import (
     ExtensionInstallRecord,
     ExtensionInstallState,
 )
-from agent_gateway.extensions_v2.manifest import DOMAIN_GATEWAY
+from agent_gateway.extensions_v2.manifest import DOMAIN_AGENT_SERVER, DOMAIN_GATEWAY
 
 logger = logging.getLogger(__name__)
 
@@ -64,23 +64,34 @@ def register_active_managed_roots(manager: Any) -> None:
         if not bundle.active:
             continue
         for member in bundle.member_records:
-            if member.domain != DOMAIN_GATEWAY or not member.active:
+            if member.domain not in {DOMAIN_GATEWAY, DOMAIN_AGENT_SERVER} or not member.active:
                 continue
             claim = store.active_instance(member.package_id)
-            if (
-                claim is None
-                or claim.kind != "bundle"
-                or claim.bundle_id != bundle.bundle_id
-                or claim.bundle_version != bundle.version
-                or claim.version != member.version
-            ):
+            if claim is None or claim.kind != "bundle":
+                continue
+            if claim.bundle_id != bundle.bundle_id or claim.bundle_version != bundle.version:
+                continue
+            if claim.version != member.version:
                 continue
             root = Path(member.root) if member.root else (
                 Path(manager.install_dir) / bundle.bundle_id / bundle.version
                 / "plugins" / member.package_id
             )
-            if root.is_dir():
-                register(member.package_id, member.version, root)
+            if not root.is_dir():
+                continue
+            # Whichever host starts first builds the order for both domains.
+            # Only the owner loads the member after the order is published.
+            register_member = (
+                register if member.domain == DOMAIN_GATEWAY else getattr(manager, "register_peer_startup_root", None)
+            )
+            if register_member is None:
+                continue
+            try:
+                manifest = load_manifest(root, require_domain=True)
+                if manifest.domain == member.domain and manifest.enable:
+                    register_member(member.package_id, member.version, root)
+            except Exception:  # noqa: BLE001 - isolate an invalid copy from the rest of startup
+                logger.warning("[GatewayExtensions] cannot register bundle member %s", member.package_id, exc_info=True)
 
 
 async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trigger) -> list[Any]:
@@ -649,7 +660,7 @@ def frontend_status(store: ExtensionInstallState, record: ExtensionBundleRecord 
         return "enabled"
     if failed and active == 0:
         return "failed"
-    if pending or standby or failed:
+    if any((active, pending, standby, failed)):
         return "partial"
     if installed == total:
         return "disabled"
