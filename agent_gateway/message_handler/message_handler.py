@@ -99,6 +99,11 @@ from agent_gateway.runtime.session_input import (
 )
 
 from agent_gateway.channel_manager.persistent_events import FeishuInboundEvent, InboundDisposition
+from agent_gateway.extensions_v2.business_models import (
+    BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizedMessages,
+    NormalizeInput, Rejected,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 
 logger = logging.getLogger(__name__)
 
@@ -5947,6 +5952,258 @@ class MessageHandler(ABC):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
+    def _message_normalize_context(self, msg: "Message"):
+        user_id = str(getattr(msg, "user_id", "") or "").strip()
+        return BusinessContext(
+            protocol=self._resolve_control_channel_type(msg) or "unknown",
+            phase="message_normalize",
+            session_id=msg.session_id,
+            principal_id=user_id or None,
+            provenance="authenticated" if user_id else "anonymous",
+        )
+
+    async def _normalize_chat_message(self, msg: "Message", is_session_input: bool):
+        from copy import deepcopy
+
+        params = deepcopy(dict(msg.params or {}))
+        value = NormalizeInput(
+            context=self._message_normalize_context(msg),
+            message=BusinessMessage(
+                text=params.get("query") or params.get("content") or "",
+                parts=tuple(params.get("attachments") or ()),
+                metadata=dict(msg.metadata or {}),
+            ),
+        )
+
+        native_params = {}
+
+        async def native(request: NormalizeInput):
+            candidate = replace(msg, params=deepcopy(params), metadata=dict(request.message.metadata))
+            candidate.params["query"] = request.message.text
+            if "content" in candidate.params:
+                candidate.params["content"] = request.message.text
+            candidate.params["attachments"] = deepcopy(list(request.message.parts))
+            if self._inbound_pipeline is not None:
+                try:
+                    should_forward = await self._inbound_pipeline.apply(candidate)
+                except Exception:
+                    logger.exception("Inbound pipeline error, fallback to forwarding")
+                else:
+                    if not should_forward:
+                        return Dropped("inbound_pipeline")
+            result = await self._enrich_chat_message(candidate, is_session_input)
+            if result is not None:
+                return result
+            # Preserve native resume/control parameters privately, not in the public payload.
+            candidate_params = dict(candidate.params or {})
+            message = BusinessMessage(
+                text=candidate_params.get("query") or candidate_params.get("content") or "",
+                parts=tuple(candidate_params.get("attachments") or ()),
+                metadata=dict(candidate.metadata or {}),
+            )
+            native_params[id(message)] = candidate_params
+            return NormalizedMessages((message,))
+
+        result = await invoke_business("gateway.message_normalize", value, native)
+        return result, params, native_params
+
+    async def _enrich_chat_message(self, msg: "Message", is_session_input: bool):
+        from agent_gateway.extensions_v2.business_models import DirectResponse
+
+        if msg.params and not is_session_input:
+            content = msg.params.get("query") or msg.params.get("content") or ""
+            attachments = msg.params.get("attachments")
+            if isinstance(content, str):
+                stripped = content.strip()
+                if stripped:
+                    parsed = parse_channel_control_text(stripped)
+                    if parsed.action is ParsedControlAction.REVIEW_BAD:
+                        return DirectResponse("非法指令，/review 参数过长或含有非法控制字符", "invalid_command")
+                    if parsed.action is ParsedControlAction.REVIEW_OK:
+                        language = await self._resolve_response_language(msg)
+                        content = build_review_prompt(parsed.pr_arg or "", language=language)
+                        msg.params["query"] = content
+                        if "content" in msg.params:
+                            msg.params["content"] = content
+                    elif parsed.action is ParsedControlAction.SECURITY_REVIEW_BAD:
+                        return DirectResponse("非法指令，/security-review 参数过长或含有非法控制字符", "invalid_command")
+                    elif parsed.action is ParsedControlAction.SECURITY_REVIEW_OK:
+                        cwd = msg.metadata.get("cwd") if isinstance(msg.metadata, dict) else None
+                        try:
+                            content = await self._build_security_review_prompt(msg, parsed.security_review_arg or "", cwd)
+                        except GitPreExecError as exc:
+                            return DirectResponse(f"/security-review 无法执行：{exc}", "command_failed")
+                        msg.params["query"] = content
+                        if "content" in msg.params:
+                            msg.params["content"] = content
+                cwd = msg.metadata.get("cwd") if isinstance(msg.metadata, dict) else None
+                enriched = content
+                if attachments:
+                    enriched = self._resolve_structured_attachments(content, attachments, cwd=cwd)
+                elif content and "@" in content:
+                    enriched = self.resolve_at_file_references(content, cwd=cwd)
+                agent_mentions = self.extract_agent_mentions(content)
+                if agent_mentions:
+                    agent_hint = "\n".join(
+                        f'用户表达了调用智能体 "{name}" 的意图。请按需调用该智能体，并向其传递所需的上下文。'
+                        for name in agent_mentions
+                    )
+                    enriched += "\n\n<system-reminder>\n" + agent_hint + "\n</system-reminder>"
+                if enriched != content:
+                    msg.params["query"] = enriched
+                    if "content" in msg.params:
+                        msg.params["content"] = enriched
+        return None
+
+    async def _consume_normalized_messages(self, msg: "Message", result, params: dict, native_params: dict) -> None:
+        acp_prompt = (
+            isinstance(msg.metadata, dict)
+            and isinstance(msg.metadata.get("acp"), dict)
+            and msg.metadata["acp"].get("method") == "session/prompt"
+        )
+        if acp_prompt and isinstance(result, Rejected):
+            from e2a.message import EventType, Message
+
+            rejection = result
+            operation = get_message_trace(msg)
+            if operation is not None:
+                operation.record_outcome("failed", reason=rejection.code)
+            await self.publish_robot_messages(Message(
+                id=msg.id, type="event", channel_id=msg.channel_id,
+                session_id=msg.session_id, params={}, timestamp=time.time(), ok=False,
+                payload={"error": rejection.message or rejection.code, "code": rejection.code},
+                event_type=EventType.CHAT_ERROR, metadata=msg.metadata,
+            ))
+            return
+        if isinstance(result, DirectResponse):
+            operation = get_message_trace(msg)
+            if operation is not None:
+                if result.reason is None:
+                    operation.record_outcome("success")
+                else:
+                    operation.record_outcome("failed", reason=result.reason)
+            if acp_prompt:
+                # Enqueue the visible answer before the idle status. ACP completes the
+                # prompt as soon as idle arrives, so a deferred notice would be lost.
+                await self.send_channel_notice(
+                    {"id": msg.id, "meta_data": msg.metadata}, msg.channel_id, msg.session_id, result.value,
+                )
+            else:
+                self._start_traced_notice(msg, result.value)
+        if acp_prompt and (
+            isinstance(result, (DirectResponse, Dropped))
+            or isinstance(result, NormalizedMessages) and not result.messages
+        ):
+            from e2a.message import EventType, Message
+
+            await self.publish_robot_messages(Message(
+                id=msg.id, type="event", channel_id=msg.channel_id,
+                session_id=msg.session_id, params={}, timestamp=time.time(), ok=True,
+                payload={"is_processing": False},
+                event_type=EventType.CHAT_PROCESSING_STATUS, metadata=msg.metadata,
+            ))
+        if isinstance(result, DirectResponse):
+            return
+        if isinstance(result, (Dropped, Rejected)):
+            operation = get_message_trace(msg)
+            if operation is not None:
+                operation.record_outcome(
+                    "failed" if isinstance(result, Rejected) else "success",
+                    reason=result.code if isinstance(result, Rejected) else result.reason,
+                )
+            if isinstance(result, Rejected):
+                error = RuntimeError(result.message or result.code)
+                error.code = result.code
+                await self.publish_robot_messages(
+                    self._build_error_out_message(msg, error)
+                )
+            return
+        if not isinstance(result, NormalizedMessages):
+            raise TypeError("invalid message normalization result")
+        operation = get_message_trace(msg)
+        if acp_prompt and len(result.messages) > 1:
+            from e2a.message import EventType, Message
+
+            await self.publish_robot_messages(Message(
+                id=msg.id, type="event", channel_id=msg.channel_id,
+                session_id=msg.session_id, params={}, timestamp=time.time(), ok=True,
+                payload={"normalized_request_ids": [
+                    f"{msg.id}:normalized:{index}" for index in range(len(result.messages))
+                ]},
+                event_type=EventType.CHAT_PROCESSING_STATUS, metadata=msg.metadata,
+            ))
+        fallback_params = next(iter(native_params.values())) if len(native_params) == 1 else params
+        for index, message in enumerate(result.messages):
+            child_params = dict(native_params.get(id(message), fallback_params))
+            child_params["query"] = message.text
+            if "content" in child_params:
+                child_params["content"] = message.text
+            child_params["attachments"] = list(message.parts)
+            child = replace(
+                msg,
+                id=msg.id if len(result.messages) == 1 else f"{msg.id}:normalized:{index}",
+                params=child_params,
+                metadata={**dict(message.metadata), **({"acp": msg.metadata["acp"]} if acp_prompt else {})},
+            )
+            retain_request_continuation(child, operation)
+            handed_off = False
+            try:
+                handed_off = await self._dispatch_agent_message(child, cancel_existing=index == 0)
+            finally:
+                if not handed_off:
+                    release_request_continuation(child)
+
+    async def _dispatch_agent_message(self, msg: "Message", *, cancel_existing: bool = True) -> bool:
+        if self._is_interrupt_evolution_approval_chat_send(msg):
+            if not self._is_current_pending_evolution_approval(
+                msg.session_id,
+                (msg.params or {}).get("request_id") if isinstance(msg.params, dict) else None,
+            ):
+                return False
+            original_msg = msg
+            msg = replace(msg, is_stream=True)
+            attach_message_trace(msg, get_message_trace(original_msg))
+            continuation = getattr(original_msg, "_gateway_trace_continuation", None)
+            if continuation is not None:
+                setattr(msg, "_gateway_trace_continuation", continuation)
+        agent_msg = await self._prepare_agent_dispatch_message(msg)
+        pre_hook_params = self._snapshot_hook_watch_params(agent_msg)
+        with trace_stage("preprocess.hook"):
+            await self._trigger_before_chat_request_hook(agent_msg)
+        await self._publish_hook_params_update_if_changed(agent_msg, pre_hook_params)
+        env = self.message_to_e2a(agent_msg)
+        stream_rid = env.request_id or msg.id
+        self._stream_user_ids[stream_rid] = str(env.user_id or "").strip()
+        try:
+            if env.is_stream:
+                if cancel_existing and self._should_cancel_existing_stream_before_chat_send(msg):
+                    await self._cancel_stream_tasks_for_channel(msg)
+                await self._start_stream_task(msg, env, stream_rid)
+            elif self._non_stream_rpc_may_run_parallel(env):
+                operation = get_message_trace(msg)
+                if operation is not None:
+                    operation.accepted = True
+                task = asyncio.create_task(
+                    self._process_non_stream_request(msg, env, complete_trace=True),
+                    name=f"gw-nonstr-{env.method or 'none'}-{stream_rid[:24]}",
+                )
+                if operation is not None:
+                    task.add_done_callback(
+                        lambda done, source=msg: (
+                            complete_request_trace(source, "cancelled") if done.cancelled() else None
+                        )
+                    )
+                task.add_done_callback(lambda done, queued_msg=msg: release_request_continuation(
+                    queued_msg, reason="task_cancelled" if done.cancelled() else "",
+                ))
+            else:
+                await self._start_non_stream_chat_task(msg, env)
+            return True
+        except Exception:
+            if stream_rid in self._stream_modes and stream_rid not in self._stream_tasks:
+                await self._pop_stream_tracking_and_broadcast([stream_rid])
+            raise
+
     async def _forward_loop(self) -> None:
         # This long-lived consumer must not inherit its creator's request.
         with bind_request_trace(None):
@@ -6322,136 +6579,10 @@ class MessageHandler(ABC):
 
                     continue
 
-                # ---- Inbound Pipeline（数字分身入站过滤）----
-                if self._inbound_pipeline is not None and msg.req_method == ReqMethod.CHAT_SEND:
-                    try:
-                        should_forward = await self._inbound_pipeline.apply(msg)
-                    except Exception:
-                        logger.exception("Inbound pipeline error, fallback to forwarding")
-                    else:
-                        if not should_forward:
-                            continue  # 不相关消息，跳过
-
-                # ---- Resolve @file references in chat.send content ----
-                if msg.req_method == ReqMethod.CHAT_SEND and msg.params and not is_session_input:
-                    content = msg.params.get("query") or msg.params.get("content") or ""
-                    attachments = msg.params.get("attachments")
-                    if isinstance(content, str):
-                        # ---- Resolve /review and /security-review slash commands (all channels) ----
-                        stripped = content.strip()
-                        if stripped:
-                            parsed = parse_channel_control_text(stripped)
-                            if parsed.action is ParsedControlAction.REVIEW_BAD:
-                                operation = get_message_trace(msg)
-                                if operation is not None:
-                                    operation.record_outcome("failed", reason="invalid_command")
-                                self._start_traced_notice(
-                                    msg, "非法指令，/review 参数过长或含有非法控制字符",
-                                )
-                                continue
-                            if parsed.action is ParsedControlAction.REVIEW_OK:
-                                pr_arg = parsed.pr_arg or ""
-                                language = await self._resolve_response_language(msg)
-                                review_prompt = build_review_prompt(pr_arg, language=language)
-                                msg.params = dict(msg.params)
-                                msg.params["query"] = review_prompt
-                                if "content" in msg.params:
-                                    msg.params["content"] = review_prompt
-                                content = review_prompt
-                                logger.debug(
-                                    "[MessageHandler] /review prompt injected for chat.send "
-                                    "channel=%s pr_arg=%s",
-                                    getattr(msg, "channel_id", ""),
-                                    pr_arg or "<none>",
-                                )
-                            elif parsed.action is ParsedControlAction.SECURITY_REVIEW_BAD:
-                                operation = get_message_trace(msg)
-                                if operation is not None:
-                                    operation.record_outcome("failed", reason="invalid_command")
-                                self._start_traced_notice(
-                                    msg, "非法指令，/security-review 参数过长或含有非法控制字符",
-                                )
-                                continue
-                            elif parsed.action is ParsedControlAction.SECURITY_REVIEW_OK:
-                                extra_arg = parsed.security_review_arg or ""
-                                cwd = (
-                                    msg.metadata.get("cwd")
-                                    if isinstance(msg.metadata, dict)
-                                    else None
-                                )
-                                try:
-                                    # 预执行只读 git 并内联输出；
-                                    # 失败则发 notice 中止，不转发给 Agent。
-                                    # git 与语言查询并发，避免 5s E2A 阻塞预执行。
-                                    security_prompt = await self._build_security_review_prompt(
-                                        msg, extra_arg, cwd,
-                                    )
-                                except GitPreExecError as exc:
-                                    operation = get_message_trace(msg)
-                                    if operation is not None:
-                                        operation.record_outcome("failed", reason="command_failed")
-                                    await self.send_channel_notice(
-                                        {"id": msg.id, "meta_data": msg.metadata},
-                                        msg.channel_id,
-                                        msg.session_id,
-                                        f"/security-review 无法执行：{exc}",
-                                    )
-                                    continue
-                                msg.params = dict(msg.params)
-                                msg.params["query"] = security_prompt
-                                if "content" in msg.params:
-                                    msg.params["content"] = security_prompt
-                                content = security_prompt
-                                logger.debug(
-                                    "[MessageHandler] /security-review prompt injected "
-                                    "for chat.send channel=%s extra_arg=%s",
-                                    getattr(msg, "channel_id", ""),
-                                    extra_arg or "<none>",
-                                )
-
-                        cwd = None
-                        if isinstance(msg.metadata, dict):
-                            cwd = msg.metadata.get("cwd")
-                        enriched = content
-                        if attachments:
-                            enriched = self._resolve_structured_attachments(
-                                content,
-                                attachments,
-                                cwd=cwd,
-                            )
-                        elif content and "@" in content:
-                            enriched = self.resolve_at_file_references(content, cwd=cwd)
-
-                        # ---- Resolve @agent-xxx mentions ----
-                        agent_mentions = self.extract_agent_mentions(content)
-                        if agent_mentions:
-                            hint_parts = []
-                            for agent_name in agent_mentions:
-                                hint_parts.append(
-                                    f"用户表达了调用智能体 \"{agent_name}\" 的意图。"
-                                    f"请按需调用该智能体，并向其传递所需的上下文。"
-                                )
-                            agent_hint = "\n".join(hint_parts)
-                            enriched = (
-                                enriched
-                                + "\n\n<system-reminder>\n"
-                                + agent_hint
-                                + "\n</system-reminder>"
-                            )
-                            logger.debug(
-                                "[MessageHandler] Agent mentions detected: %s",
-                                agent_mentions,
-                            )
-
-                        if enriched != content:
-                            msg.params = dict(msg.params)
-                            msg.params["query"] = enriched
-                            if "content" in msg.params:
-                                msg.params["content"] = enriched
-                            logger.debug(
-                                "[MessageHandler] attachments/agent-mentions resolved in chat.send: id=%s",
-                                msg.id,
-                            )
+                if msg.req_method == ReqMethod.CHAT_SEND:
+                    result, params, native_params = await self._normalize_chat_message(msg, is_session_input)
+                    await self._consume_normalized_messages(msg, result, params, native_params)
+                    continue
 
                 logger.debug(
                     "[MessageHandler] dispatch: request_id=%s channel=%s session_id=%s user_id=%s is_stream=%s",
@@ -6462,90 +6593,7 @@ class MessageHandler(ABC):
                     msg.is_stream,
                     extra={"session_id": msg.session_id} if msg.session_id else {},
                 )
-                if self._is_interrupt_evolution_approval_chat_send(msg):
-                    if self._is_current_pending_evolution_approval(
-                        msg.session_id,
-                        (msg.params or {}).get("request_id") if isinstance(msg.params, dict) else None,
-                    ):
-                        original_msg = msg
-                        msg = replace(msg, is_stream=True)
-                        attach_message_trace(msg, get_message_trace(original_msg))
-                    else:
-                        logger.info(
-                            "[MessageHandler] stale interrupt evolution approval chat.send ignored: "
-                            "session_id=%s request_id=%s",
-                            msg.session_id,
-                            (msg.params or {}).get("request_id") if isinstance(msg.params, dict) else None,
-                        )
-                        continue
-                agent_msg = await self._prepare_agent_dispatch_message(msg)
-                pre_hook_params = self._snapshot_hook_watch_params(agent_msg)
-                with trace_stage("preprocess.hook"):
-                    await self._trigger_before_chat_request_hook(agent_msg)
-                await self._publish_hook_params_update_if_changed(agent_msg, pre_hook_params)
-                env = self.message_to_e2a(agent_msg)
-                stream_rid = env.request_id or msg.id
-                # Keep this for both streaming and unary requests: cron tools
-                # can emit an asynchronous server_push on either transport.
-                self._stream_user_ids[stream_rid] = str(env.user_id or "").strip()
-                try:
-                    if env.is_stream:
-                        # 取消同一 channel 上已有的流式任务，避免会话孤岛
-                        # （例如 TUI 发送新消息时，旧 session 仍在后台空跑）
-                        if self._should_cancel_existing_stream_before_chat_send(msg):
-                            await self._cancel_stream_tasks_for_channel(msg)
-                        await self._start_stream_task(msg, env, stream_rid)
-                        handed_off = True
-                        # 不 await，让流式任务在后台运行，_forward_loop 继续处理下一个消息
-                    elif self._non_stream_rpc_may_run_parallel(env):
-                        # 非流式且非聊天：后台执行，避免慢 RPC（如 SkillNet）阻塞队列中的其它请求
-                        method_label = env.method or "none"
-                        operation = get_message_trace(msg)
-                        if operation is not None:
-                            operation.accepted = True
-                        task = asyncio.create_task(
-                            self._process_non_stream_request(msg, env, complete_trace=True),
-                            name=f"gw-nonstr-{method_label}-{stream_rid[:24]}",
-                        )
-                        if operation is not None:
-                            task.add_done_callback(
-                                lambda done, source=msg: (
-                                    complete_request_trace(source, "cancelled")
-                                    if done.cancelled() else None
-                                )
-                            )
-                        task.add_done_callback(lambda done, queued_msg=msg: release_request_continuation(
-                            queued_msg, reason="task_cancelled" if done.cancelled() else "",
-                        ))
-                        handed_off = True
-                        logger.debug(
-                            "[MessageHandler] 非流式 RPC 已后台执行: id=%s method=%s",
-                            msg.id,
-                            method_label,
-                        )
-                    else:
-                        await self._start_non_stream_chat_task(msg, env)
-                        handed_off = True
-                except Exception as e:
-                    outcome = "failed"
-                    logger.exception("AgentServer send_request failed for %s: %s", msg.id, e)
-                    # 流式任务启动在 tracking 写入后、process_stream 成功登记前
-                    # 抛异常（典型如 _send_processing_status / create_task 失败）时，
-                    # process_stream 自身的 finally 不会执行，残留的
-                    # _stream_modes / _stream_emits_processing_status 会让
-                    # has_active_streams() 永久误判、前端保存锁永久禁用。
-                    # 此处做防御性清理：stream_rid 的 tracking 已写入但任务未登记时清掉。
-                    if (
-                        stream_rid in self._stream_modes
-                        and stream_rid not in self._stream_tasks
-                    ):
-                        await self._pop_stream_tracking_and_broadcast([stream_rid])
-                    err_msg = self._build_error_out_message(msg, e)
-                    await self.publish_robot_messages(err_msg)
-                    logger.info(
-                            "[MessageHandler] 错误响应已写入 robot_messages: id=%s channel_id=%s",
-                        msg.id, msg.channel_id,
-                    )
+                handed_off = await self._dispatch_agent_message(msg)
             except asyncio.CancelledError:
                 outcome = "cancelled"
                 break

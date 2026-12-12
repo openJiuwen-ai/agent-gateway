@@ -10,7 +10,10 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-from ag_ui.core import RunAgentInput, RunErrorEvent, RunFinishedEvent, RunStartedEvent
+from ag_ui.core import (
+    RunAgentInput, RunErrorEvent, RunFinishedEvent, RunStartedEvent,
+    TextMessageContentEvent, TextMessageEndEvent, TextMessageStartEvent,
+)
 from ag_ui.encoder import EventEncoder
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -21,7 +24,7 @@ from agent_gateway.common.security.ws_origin import (
     is_allowed_browser_origin,
     is_origin_check_enabled,
 )
-from .adapter import prepare_input, validate_run
+from .adapter import assemble_input, input_message, normalize_input, validate_run
 from .backend import E2ABackend
 from .events import EXECUTION_STATUS, EventMapper, execution_state
 from .store import AGUIError, ThreadStore
@@ -149,12 +152,32 @@ def attach_ag_ui_routes(
             validate_run(run)
             db = get_store()
             thread = db.claim(principal, run.thread_id, run.run_id)
-            params, added = prepare_input(run, thread)
-            if thread["session_id"] is None:
-                thread["session_id"] = await backend.create(principal, thread["create_token"])
-                db.save(principal, run.thread_id, thread)
-            elif thread["messages"]:
-                _verify_history(thread, await backend.history(principal, thread["session_id"]))
+            from agent_gateway.extensions_v2.business_models import (
+                BusinessContext, DirectResponse, Dropped, NormalizeInput, Rejected,
+            )
+            from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+            context = BusinessContext(
+                "ag-ui", "message_normalize", principal_id=principal,
+                provenance="authenticated" if principal != ANONYMOUS_PRINCIPAL else "anonymous",
+            )
+
+            async def native(value):
+                return normalize_input(value.message, thread)
+
+            normalized = await invoke_business(
+                "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
+            )
+            terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
+            params = None
+            added = []
+            if not terminal_input:
+                params, added = assemble_input(run, thread, normalized)
+                if thread["session_id"] is None:
+                    thread["session_id"] = await backend.create(principal, thread["create_token"])
+                    db.save(principal, run.thread_id, thread)
+                elif thread["messages"]:
+                    _verify_history(thread, await backend.history(principal, thread["session_id"]))
         except BaseException as exc:
             if thread is not None and run is not None:
                 get_store().save(principal, run.thread_id, thread, release=True)
@@ -171,13 +194,44 @@ def attach_ag_ui_routes(
         async def events():
             nonlocal entered
             entered = True
-            mapper = EventMapper(run.thread_id, run.run_id, thread["request_id"], params["client_tools"])
+            mapper = EventMapper(
+                run.thread_id, run.run_id, thread["request_id"],
+                params["client_tools"] if params else [],
+            )
             accepted = False
             committed = False
             dispatched = False
             rejected = False
             try:
                 yield encoder.encode(RunStartedEvent(thread_id=run.thread_id, run_id=run.run_id, protocol_version="1.0"))
+                if terminal_input:
+                    if isinstance(normalized, Rejected):
+                        raise AGUIError(normalized.message or normalized.code, normalized.code)
+                    if isinstance(normalized, DirectResponse):
+                        value = normalized.value
+                        if not isinstance(value, str):
+                            raise AGUIError("direct response must be text", "NOT_SUPPORTED")
+                        if value:
+                            for event in (
+                                TextMessageStartEvent(message_id=thread["request_id"], role="assistant"),
+                                TextMessageContentEvent(message_id=thread["request_id"], delta=value),
+                                TextMessageEndEvent(message_id=thread["request_id"]),
+                            ):
+                                yield encoder.encode(event)
+                        # Record this run's input and the assistant turn so the next
+                        # client run can replay them as part of the synced history.
+                        for message in run.messages[len(thread["messages"]):]:
+                            ref = {"id": message.id, "role": message.role, "request_id": thread["request_id"]}
+                            if message.role == "tool":
+                                ref["tool_call_id"] = message.tool_call_id
+                            thread["messages"].append(ref)
+                        thread["messages"].append({
+                            "id": thread["request_id"], "role": "assistant",
+                            "request_id": thread["request_id"],
+                        })
+                        db.save(principal, run.thread_id, thread)
+                    yield encoder.encode(RunFinishedEvent(thread_id=run.thread_id, run_id=run.run_id))
+                    return
                 dispatched = True
                 async with asyncio.timeout(config.execution_timeout):
                     async with aclosing(backend.stream(principal, thread["session_id"], thread["request_id"], params)) as stream:
