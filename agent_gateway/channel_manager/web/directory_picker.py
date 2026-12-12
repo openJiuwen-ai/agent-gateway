@@ -19,7 +19,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from agent_gateway.channel_manager.web.dialog_capture import run_dialog_capture
+from agent_gateway.channel_manager.web.dialog_capture import decode_dialog_stdout, run_dialog_capture
 
 logger = logging.getLogger(__name__)
 
@@ -192,26 +192,14 @@ def _try_zenity(initial_dir: str) -> str | None:
             f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         ],
     )
-    # zenity: 0=ok, 1=cancel, 其他=错误
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "zenity failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="zenity failed"))
 
 
 def _try_kdialog(initial_dir: str) -> str | None:
     completed = run_dialog_capture(
         ["kdialog", "--getexistingdirectory", initial_dir, "--title", _DIALOG_TITLE],
     )
-    # kdialog: 0=ok, 1=cancel
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "kdialog failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="kdialog failed"))
 
 
 def _try_yad(initial_dir: str) -> str | None:
@@ -224,13 +212,7 @@ def _try_yad(initial_dir: str) -> str | None:
             f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         ],
     )
-    # yad 与 zenity 类似：0=ok, 1=cancel
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "yad failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="yad failed"))
 
 
 def _try_zenity_file(initial_dir: str, title: str) -> str | None:
@@ -242,24 +224,14 @@ def _try_zenity_file(initial_dir: str, title: str) -> str | None:
             f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         ],
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "zenity failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="zenity failed"))
 
 
 def _try_kdialog_file(initial_dir: str, title: str) -> str | None:
     completed = run_dialog_capture(
         ["kdialog", "--getopenfilename", initial_dir, "--title", title],
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "kdialog failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="kdialog failed"))
 
 
 def _try_yad_file(initial_dir: str, title: str) -> str | None:
@@ -271,12 +243,7 @@ def _try_yad_file(initial_dir: str, title: str) -> str | None:
             f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
         ],
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "yad failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="yad failed"))
 
 
 def _try_tkinter_subprocess(initial_dir: str) -> str | None:
@@ -336,12 +303,7 @@ sys.exit(1)
         # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
         env=env,
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "tkinter subprocess failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="tkinter subprocess failed"))
 
 
 def _try_tkinter_file_subprocess(initial_dir: str, title: str) -> str | None:
@@ -396,12 +358,7 @@ sys.exit(1)
         # PYTHONIOENCODING above makes the child encode its stdout as UTF-8.
         env=env,
     )
-    if completed.returncode == 1:
-        return None
-    if completed.returncode != 0:
-        stderr = (completed.stderr or "").strip()
-        raise RuntimeError(stderr or "tkinter subprocess failed")
-    return _normalize_selected(completed.stdout)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label="tkinter subprocess failed"))
 
 
 def _select_directory_linux(initial_dir: str) -> str | None:

@@ -30,3 +30,13 @@ def run_dialog_capture(
         timeout=timeout,
         env=env,
     )
+
+
+def decode_dialog_stdout(completed: subprocess.CompletedProcess[str], *, failure_label: str) -> str | None:
+    """Return dialog stdout when returncode is 0, None on cancel (1), else raise."""
+    if completed.returncode == 1:
+        return None
+    if completed.returncode != 0:
+        stderr = (completed.stderr or "").strip()
+        raise RuntimeError(stderr or failure_label)
+    return completed.stdout or ""
