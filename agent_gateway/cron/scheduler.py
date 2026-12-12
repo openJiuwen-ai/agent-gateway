@@ -163,6 +163,12 @@ def _now_utc_ts() -> float:
     return time.time()
 
 
+# 运行历史写入的短超时：写入是 best-effort 附属功能，数据库连接抖动或慢
+# 查询最多拖住调度这个秒数，超时后放弃本次写入（降级为空操作），不阻塞
+# 调度主链路；写入顺序保持同步先后，终态行不会被迟到的开跑行覆盖。
+_RUN_HISTORY_WRITE_TIMEOUT_SECONDS = 2.0
+
+
 def _login_model_auth_for_job(job: CronJob) -> dict[str, Any] | None:
     """登录免费模型的请求级凭据（``_model_auth`` 参数体）；未绑定或拿不到凭据返回 ``None``。
 
@@ -440,6 +446,9 @@ class CronSchedulerService:
         # 任务编号 -> (到期时间, 还在等的会话)。人还没点完时，到点不再开一轮。
         # 三份网关同时在跑，本机这份记不住别的机器上停住的题，所以再抄一份到 Redis。
         self._permission_hold: dict[str, tuple[float, str]] = {}
+        # 审批续跑终态回写为 fire-and-forget：asyncio 仅弱引用任务，
+        # 不持强引用可能被 GC 提前回收，导致该行永久停在待审批态。
+        self._notify_resumed_tasks: set[asyncio.Task] = set()
         from agent_gateway.extensions.agentos.workspace_affinity import (
             workspace_ownership_from_env,
         )
@@ -886,6 +895,19 @@ class CronSchedulerService:
             if state.status == "awaiting_approval":
                 state.status = "succeeded"
                 state.finished_at = self._now_fn()
+                # 审批续跑完成：运行历史该行仍是暂停时刻的 awaiting_approval，
+                # 这里补一次终态回写（best-effort，fire-and-forget，不阻塞释放）。
+                # 任务持强引用防 GC（asyncio 仅弱引用裸任务）。
+                resumed = state
+                try:
+                    task = asyncio.create_task(self._record_resumed_run_finished(resumed))
+                    # getattr 兜底：单测里裸构造的服务实例可能没跑过 __init__。
+                    resumed_tasks = getattr(self, "_notify_resumed_tasks", None)
+                    if resumed_tasks is not None:
+                        resumed_tasks.add(task)
+                        task.add_done_callback(resumed_tasks.discard)
+                except RuntimeError:  # noqa: BLE001
+                    pass
                 job_id = str(getattr(state, "job_id", "") or "").strip()
                 if job_id:
                     finished_job_ids.add(job_id)
@@ -896,6 +918,105 @@ class CronSchedulerService:
         for job_id in finished_job_ids:
             asyncio.create_task(self.clear_active_exec_session(job_id))
         self.release_permission_hold_for_session(sid)
+
+    async def _record_run_started(self, job: CronJob, state: CronRunState) -> None:
+        """运行开始：运行历史表落一行 running 记录（仅企业库调度形态，best-effort）。"""
+        if not self._use_db_schedule():
+            return
+        try:
+            from agent_gateway.cron import run_store
+
+            await asyncio.wait_for(
+                run_store.upsert_running_run(
+                    run_id=state.run_id,
+                    job_id=job.id,
+                    job_name=job.name,
+                    group_id=str(getattr(job, "group_id", None) or "").strip() or None,
+                    bot_id=str(getattr(job, "bot_id", None) or "").strip() or None,
+                    user_id=str(getattr(job, "user_id", None) or "").strip() or None,
+                    project_id=str(job.project_id or "").strip() or None,
+                    mode=str(state.exec_mode or job.mode or CRON_JOB_DEFAULT_MODE).strip() or None,
+                    fire_at=run_store.iso_to_db(state.push_at_iso),
+                    started_at=state.started_at,
+                    exec_session_id=state.exec_session_id or "",
+                ),
+                timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
+            )
+        except Exception:  # noqa: BLE001 — 含超时降级：写入失败/超时只记日志
+            logger.warning(
+                "[CronRun] record start failed job=%s run_id=%s",
+                job.id,
+                state.run_id,
+                exc_info=True,
+            )
+
+    async def _record_run_finished(
+        self,
+        job: CronJob,
+        state: CronRunState,
+        *,
+        cancelled_ghost: bool = False,
+    ) -> None:
+        """运行终态：回写状态/耗时/摘要/产物快照/工作空间目录（best-effort）。"""
+        if not self._use_db_schedule():
+            return
+        try:
+            from agent_gateway.cron import run_store
+
+            status = run_store.resolve_status(state.status, state.error)
+            # 任务已被删除时的取消（幽灵）：开跑落下的 running 行无归属
+            # 也无消费者，删除该行——否则会留下永不结束的 running 孤儿行。
+            if cancelled_ghost:
+                await asyncio.wait_for(
+                    run_store.delete_run(state.run_id),
+                    timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
+                )
+                return
+            await asyncio.wait_for(
+                run_store.finish_run(
+                    run_id=state.run_id,
+                    job_id=job.id,
+                    job_name=job.name,
+                    group_id=str(getattr(job, "group_id", None) or "").strip() or None,
+                    bot_id=str(getattr(job, "bot_id", None) or "").strip() or None,
+                    user_id=str(getattr(job, "user_id", None) or "").strip() or None,
+                    project_id=str(job.project_id or "").strip() or None,
+                    mode=str(state.exec_mode or job.mode or CRON_JOB_DEFAULT_MODE).strip() or None,
+                    fire_at=run_store.iso_to_db(state.push_at_iso),
+                    started_at=state.started_at,
+                    finished_at=state.finished_at,
+                    exec_session_id=state.exec_session_id or "",
+                    status=status,
+                    result_summary=state.result_text,
+                    file_items=state.file_items,
+                    error_text=state.error,
+                ),
+                timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
+            )
+        except Exception:  # noqa: BLE001 — 含超时降级：写入失败/超时只记日志
+            logger.warning(
+                "[CronRun] record finish failed job=%s run_id=%s",
+                job.id,
+                state.run_id,
+                exc_info=True,
+            )
+
+    async def _record_resumed_run_finished(self, state: CronRunState) -> None:
+        """审批续跑后的终态回写：用续跑结果覆盖 awaiting_approval 行。"""
+        if not self._use_db_schedule():
+            return
+        try:
+            job = await self._store.get_job(state.job_id)
+            if job is None:
+                return
+            await self._record_run_finished(job, state)
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[CronRun] record resumed finish failed job=%s run_id=%s",
+                state.job_id,
+                state.run_id,
+                exc_info=True,
+            )
 
     def is_session_processing(self, session_id: str, user_id: str | None = None) -> bool:
         """Return whether this owner's execution session has an active cron run."""
@@ -2530,6 +2651,7 @@ class CronSchedulerService:
         async def _run_agent() -> None:
             state.status = "running"
             state.started_at = self._now_fn()
+            await self._record_run_started(job, state)
             ok = False
             record_session = False
             is_cancelled_ghost = False
@@ -2579,6 +2701,20 @@ class CronSchedulerService:
                         state.exec_session_id,
                         ttl_seconds=int(max(60, resolve_cron_job_timeout_seconds(job))),
                     )
+                    # 开跑落行时会话可能尚未建立；此处会话已定，回填执行会话
+                    # ID，让进行中的运行行也能从历史页跳转（best-effort）。
+                    if self._use_db_schedule():
+                        try:
+                            from agent_gateway.cron import run_store as _rs
+
+                            await asyncio.wait_for(
+                                _rs.update_run_session(run_id, state.exec_session_id or ""),
+                                timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
+                            )
+                        except Exception:  # noqa: BLE001 — 与 _record_* 同款兜底（含超时降级），历史写入不冒泡
+                            logger.warning(
+                                "[CronRun] backfill exec session failed run_id=%s", run_id, exc_info=True,
+                            )
                 channel_id = state.exec_channel_id or channel_id
                 await self._notify_web_run(job, state, phase="started")
                 cron_meta = {
@@ -2799,6 +2935,9 @@ class CronSchedulerService:
                         scheduled_dt,
                         "push_update", job.id, run_id,
                     )
+                # 运行历史：终态回写（状态/耗时/摘要/产物快照/工作空间目录），
+                # best-effort，放在推送调度之后——写库不阻塞续聊路由窗口。
+                await self._record_run_finished(job, state, cancelled_ghost=is_cancelled_ghost)
 
         task = asyncio.create_task(_run_agent(), name=f"cron-run-{job.id}")
         self._run_tasks[run_id] = task
@@ -3136,6 +3275,8 @@ class CronSchedulerService:
             # 但任务实际仍在后台正常完成，结果回到 gateway 时已无人接收而被
             # 丢弃（用户反馈"超时但结果正常完成"的矛盾现象）。对齐 team 流式
             # 超时分支（_run_team_stream_job）主动发 CHAT_CANCEL，让后端真正停止。
+            # 运行历史按"超时"单列一态（区别于执行失败/中止）。
+            state.error = "timeout"
             await self._cancel_agent_session(state, reason="timeout")
             return f"[cron] 任务执行超时（>{timeout_min}min）", False
 
@@ -3262,6 +3403,8 @@ class CronSchedulerService:
                 timeout_seconds,
                 getattr(envelope, "request_id", ""),
             )
+            # 运行历史按"超时"单列一态（区别于执行失败/中止）。
+            state.error = "timeout"
             await self._cancel_agent_session(state, reason="timeout")
             self._publish_cron_execution_live(
                 state,
@@ -3926,6 +4069,20 @@ class CronSchedulerService:
         state = self._find_active_run_by_exec_session(session_id)
         if state is None:
             return
+        if event_name == "chat.file" and isinstance(payload, dict):
+            # 产物快照采集：终态时固化进运行历史表（去重与截断在 store 侧）。
+            # 本仓产物项带 download_token 走同源容器下载，浏览器可直接访问，
+            # 无需再做外链转换。
+            files = payload.get("files")
+            if isinstance(files, list) and files:
+                from agent_gateway.cron.run_store import MAX_ACCUMULATED_FILE_ITEMS
+
+                remaining = MAX_ACCUMULATED_FILE_ITEMS - len(state.file_items)
+                if remaining > 0:
+                    # 按剩余额度切片：单帧批量（如工具一次回传大量附件）也不越过上限。
+                    state.file_items.extend(
+                        f for f in files[:remaining] if isinstance(f, dict)
+                    )
         self._publish_cron_execution_live(state, event_name, payload)
 
     @staticmethod

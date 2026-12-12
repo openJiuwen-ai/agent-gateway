@@ -5713,6 +5713,57 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         except Exception as e:  # noqa: BLE001
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
+    async def _cron_job_runs(ws, req_id, params, session_id, user_id=None):
+        cc = _get_cron()
+        if cc is None:
+            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+            return
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+            return
+        try:
+            # 与其它 cron handler 一致：先做任务归属校验，防止跨用户按 job_id
+            # 读取他人运行历史（含产物下载 token）。企业版三元身份缺一时
+            # 控制层按 Cron023 抛 ValueError，须回 400 而不是让异常冒出去。
+            job = await _get_owned_cron_job(cc, job_id, user_id, params, ws=ws)
+        except ValueError as e:
+            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
+            return
+        except Exception as e:  # noqa: BLE001
+            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
+            return
+        if job is None:
+            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
+            return
+        try:
+            page = int(params.get("page") or 1)
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = int(params.get("page_size") or 20)
+        except (TypeError, ValueError):
+            page_size = 20
+        from agent_gateway.cron import run_store
+
+        raw = params if isinstance(params, dict) else {}
+        try:
+            payload = await run_store.list_runs(
+                job_id=job_id,
+                group_id=str(raw.get("group_id") or "").strip() or None,
+                bot_id=str(raw.get("bot_id") or "").strip() or None,
+                user_id=str(user_id or raw.get("user_id") or "").strip() or None,
+                page=page,
+                page_size=page_size,
+            )
+        except Exception as e:  # noqa: BLE001 — 读取失败如实回错，不伪装空历史
+            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
+            return
+        await channel.send_response(ws, req_id, ok=True, payload=payload)
+
     async def _forward_recommendation(ws, req_id, params, session_id, user_id=None, *, action: str):
         """Send a recommendation panel call to AgentServer and return its payload."""
         from agent_gateway.common.protocol_methods import ReqMethod
@@ -6243,6 +6294,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("cron.job.toggle", _cron_job_toggle)
     channel.register_method("cron.job.preview", _cron_job_preview)
     channel.register_method("cron.job.run_now", _cron_job_run_now)
+    channel.register_method("cron.job.runs", _cron_job_runs)
 
     # ---- 新 Heartbeat 任务(线程续跑) Web/RPC handlers ----
     # 与旧探活 health_check.* 严格区分;heartbeat.job.* 只服务新心跳任务。

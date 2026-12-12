@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any
 
@@ -617,5 +617,9 @@ class CronJob(_ProtocolCronJob):
         )
 
 
+@dataclass
 class CronRunState(_ProtocolCronRunState):
     """In-memory state for a single scheduled run (not persisted).（字段定义见协议包）"""
+
+    # 本趟运行中产物文件帧携带的文件项，终态时固化进运行历史表。
+    file_items: list = field(default_factory=list)
