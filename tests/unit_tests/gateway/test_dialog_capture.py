@@ -1,6 +1,8 @@
 import subprocess
 import sys
 
+import pytest
+
 from agent_gateway.channel_manager.web import dialog_capture
 
 
@@ -79,3 +81,19 @@ def test_picker_tkinter_wrappers_use_shared_capture(monkeypatch):
         assert kwargs["errors"] == "replace"
         assert kwargs["timeout"] == 600.0
         assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+
+
+def test_decode_dialog_stdout_handles_ok_cancel_and_error():
+    ok_proc = subprocess.CompletedProcess(["zenity"], 0, stdout="/tmp/demo\n")
+    assert dialog_capture.decode_dialog_stdout(ok_proc, failure_label="zenity failed") == "/tmp/demo\n"
+
+    cancel_proc = subprocess.CompletedProcess(["zenity"], 1, stdout="")
+    assert dialog_capture.decode_dialog_stdout(cancel_proc, failure_label="zenity failed") is None
+
+    err_proc = subprocess.CompletedProcess(["zenity"], 2, stderr="  boom  ")
+    with pytest.raises(RuntimeError, match="boom"):
+        dialog_capture.decode_dialog_stdout(err_proc, failure_label="zenity failed")
+
+    empty_err = subprocess.CompletedProcess(["zenity"], 2, stderr="   ")
+    with pytest.raises(RuntimeError, match="zenity failed"):
+        dialog_capture.decode_dialog_stdout(empty_err, failure_label="zenity failed")
