@@ -571,11 +571,16 @@ async def test_local_stub_list_instances_includes_instance_id() -> None:
         agent_type="opencode",
         sandbox_id="sbx-local",
         status=AgentStatus.READY,
-        metadata={"node": "10.0.0.1", "address": "10.0.0.8:1"},
+        metadata={
+            "node": "10.0.0.1",
+            "address": "10.0.0.8:1",
+            "image_info": {"framework_version": "v1.2.3"},
+        },
     )
     await client.register_agent(agent)
     rows = await client.list_instances(include_unhealthy=True)
     assert len(rows) == 1
     assert rows[0].instance_id == "sbx-local"
+    assert rows[0].framework_version == "v1.2.3"
     assert rows[0].user == "u1"
     await client.close()
