@@ -25,7 +25,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_gateway.channel_manager.web.dialog_capture import decode_dialog_stdout, run_dialog_capture
+from agent_gateway.channel_manager.web.dialog_capture import decode_dialog_stdout, run_dialog_capture, run_tk_dialog
 
 logger = logging.getLogger(__name__)
 
@@ -346,41 +346,13 @@ def describe_local_files(paths: list[str]) -> list[dict[str, Any]]:
 
 
 def _select_files_windows_tk(*, initial_dir: str, allow_multiple: bool) -> list[str] | None:
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"file picker unavailable: {exc}") from exc
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        try:
-            root.attributes("-topmost", True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            root.lift()
-            root.focus_force()
-        except Exception:  # noqa: BLE001
-            pass
-
-        kwargs = {
-            "parent": root,
-            "initialdir": initial_dir,
-            "title": _DIALOG_TITLE,
-            "filetypes": _tk_filetypes(),
-        }
+    def _ask(root: Any, filedialog: Any) -> Any:
+        kwargs = {"parent": root, "initialdir": initial_dir, "title": _DIALOG_TITLE, "filetypes": _tk_filetypes()}
         if allow_multiple:
-            selected = filedialog.askopenfilenames(**kwargs)
-        else:
-            selected = filedialog.askopenfilename(**kwargs)
-    finally:
-        try:
-            root.destroy()
-        except Exception:  # noqa: BLE001
-            pass
+            return filedialog.askopenfilenames(**kwargs)
+        return filedialog.askopenfilename(**kwargs)
 
+    selected = run_tk_dialog(picker_label="file picker", ask_fn=_ask)
     if not selected:
         return None
     paths = _normalize_selected_paths(selected)

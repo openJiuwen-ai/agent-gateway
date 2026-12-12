@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -97,3 +98,23 @@ def test_decode_dialog_stdout_handles_ok_cancel_and_error():
     empty_err = subprocess.CompletedProcess(["zenity"], 2, stderr="   ")
     with pytest.raises(RuntimeError, match="zenity failed"):
         dialog_capture.decode_dialog_stdout(empty_err, failure_label="zenity failed")
+
+
+def test_run_tk_dialog_converts_root_creation_failures_and_destroys_root(monkeypatch):
+    tkinter = pytest.importorskip("tkinter")
+
+    def fail_root():
+        raise tkinter.TclError("no display")
+
+    monkeypatch.setattr(tkinter, "Tk", fail_root)
+    with pytest.raises(RuntimeError, match="file picker unavailable: no display") as exc_info:
+        dialog_capture.run_tk_dialog(picker_label="file picker", ask_fn=lambda root, dialog: root)
+    assert isinstance(exc_info.value.__cause__, tkinter.TclError)
+
+    root = Mock()
+    monkeypatch.setattr(tkinter, "Tk", lambda: root)
+    result = dialog_capture.run_tk_dialog(picker_label="file picker", ask_fn=lambda item, dialog: item is root)
+
+    assert result is True
+    root.withdraw.assert_called_once_with()
+    root.destroy.assert_called_once_with()
