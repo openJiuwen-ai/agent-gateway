@@ -522,6 +522,17 @@ class FeishuChannel(BaseChannel):
         """
         from agent_gateway.routing.interaction_context import PendingInteraction
 
+        allow_from = [str(uid).strip() for uid in (self.config.allow_from or []) if str(uid).strip()]
+        if allow_from:
+            sender_id = str(inbound.user_id or "").strip()
+            if not sender_id or sender_id not in allow_from:
+                logger.warning(
+                    "[%s] Ignoring message from unauthorized user_id=%r (not in allow_from)",
+                    self.channel_id,
+                    sender_id,
+                )
+                return
+
         msg_id = f"{self.channel_id}:{inbound.message_id}"
         params = {"content": inbound.content, "query": inbound.content} if inbound.params is None else inbound.params
         _meta = inbound.metadata or {}
