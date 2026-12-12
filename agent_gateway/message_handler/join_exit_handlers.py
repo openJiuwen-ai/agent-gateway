@@ -73,6 +73,54 @@ _ALLOWED_WHEN_JOINED: frozenset[ParsedControlAction] = frozenset(
 )
 
 
+def _format_history_record_line(item: dict[str, Any], hist: str) -> str | None:
+    """Render one history record as a chat line, or ``None`` when it has no content to show."""
+    et = item.get("event_type", "")
+
+    if et == "team.message":
+        # team.message 记录内容全在 event 内层：顶层 content 恒为空，
+        # type/from_member/to_member/content 都在 event 里
+        inner = item.get("event")
+        if not isinstance(inner, dict):
+            return None
+        content = str(inner.get("content", "") or "").strip()
+        if not content:
+            return None
+        msg_type = inner.get("type", "")
+        from_member = str(inner.get("from_member", "") or "").strip()
+        to_member = str(inner.get("to_member", "") or "").strip()
+        if msg_type == "team.message.broadcast":
+            # 广播：谁 @all
+            who = f"@{from_member}" if from_member else ""
+            prefix = f"{hist}📢 {who} @all" if who else f"{hist}📢 @all"
+        else:
+            # p2p：谁 @谁（带 @ 结构，体现发给谁）
+            who = f"@{from_member}" if from_member else ""
+            target = f"@{to_member}" if to_member else "@你"
+            prefix = f"{hist}💬 {who} → {target}"
+        return f"{prefix}：{content}"
+    if et == "chat.final":
+        # teammate 流式输出：content/member_name 在顶层
+        content = str(item.get("content", "") or "").strip()
+        display_member = str(item.get("member_name", "") or "").strip()
+        who = f"@{display_member}" if display_member else ""
+        label = f"{hist}🤖 {who}" if who else f"{hist}🤖"
+        return f"{label}：{content}" if content else None
+    if et in ("chat.tool_call", "chat.tool_result"):
+        # tool_call 工具名在 tool_call.name；tool_result 工具名在顶层 tool_name
+        tool_call = item.get("tool_call")
+        tool_name = (
+            str(tool_call.get("name", "") or "").strip()
+            if isinstance(tool_call, dict)
+            else str(item.get("tool_name", "") or "").strip()
+        )
+        display_member = str(item.get("member_name", "") or "").strip()
+        who = f"@{display_member}" if display_member else ""
+        label = f"{hist}🛠️ {who}" if who else f"{hist}🛠️"
+        return f"{label} 工具调用：{tool_name}" if tool_name else None
+    return None
+
+
 def _join_err_team_not_exist(team_name: str) -> str:
     """/join 后缀匹配通过但 DB 查不到 member 的对外文案（统一"不存在"）。"""
     return (
@@ -513,50 +561,9 @@ class JoinExitHandlers:
         for item in records:
             if not isinstance(item, dict):
                 continue
-            et = item.get("event_type", "")
-
-            if et == "team.message":
-                # team.message 记录内容全在 event 内层：顶层 content 恒为空，
-                # type/from_member/to_member/content 都在 event 里
-                inner = item.get("event")
-                if not isinstance(inner, dict):
-                    continue
-                msg_type = inner.get("type", "")
-                from_member = str(inner.get("from_member", "") or "").strip()
-                to_member = str(inner.get("to_member", "") or "").strip()
-                content = str(inner.get("content", "") or "").strip()
-                if msg_type == "team.message.broadcast":
-                    # 广播：谁 @all
-                    who = f"@{from_member}" if from_member else ""
-                    prefix = f"{hist}📢 {who} @all" if who else f"{hist}📢 @all"
-                else:
-                    # p2p：谁 @谁（带 @ 结构，体现发给谁）
-                    who = f"@{from_member}" if from_member else ""
-                    target = f"@{to_member}" if to_member else "@你"
-                    prefix = f"{hist}💬 {who} → {target}"
-                if content:
-                    body.append(f"{prefix}：{content}")
-            elif et == "chat.final":
-                # teammate 流式输出：content/member_name 在顶层
-                content = str(item.get("content", "") or "").strip()
-                display_member = str(item.get("member_name", "") or "").strip()
-                who = f"@{display_member}" if display_member else ""
-                label = f"{hist}🤖 {who}" if who else f"{hist}🤖"
-                if content:
-                    body.append(f"{label}：{content}")
-            elif et in ("chat.tool_call", "chat.tool_result"):
-                # tool_call 工具名在 tool_call.name；tool_result 工具名在顶层 tool_name
-                tool_call = item.get("tool_call")
-                tool_name = (
-                    str(tool_call.get("name", "") or "").strip()
-                    if isinstance(tool_call, dict)
-                    else str(item.get("tool_name", "") or "").strip()
-                )
-                display_member = str(item.get("member_name", "") or "").strip()
-                who = f"@{display_member}" if display_member else ""
-                label = f"{hist}🛠️ {who}" if who else f"{hist}🛠️"
-                if tool_name:
-                    body.append(f"{label} 工具调用：{tool_name}")
+            rendered = _format_history_record_line(item, hist)
+            if rendered:
+                body.append(rendered)
 
         if not body:
             return []  # 无实际内容，不推送
