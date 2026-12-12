@@ -740,6 +740,80 @@ async def test_hide_commit_rejection_restores_original_enabled_jobs():
     assert "project" not in scheduler.hiding_projects
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("during_commit", [False, True])
+async def test_cancelled_project_hide_restores_jobs_only_before_commit(during_commit):
+    import asyncio
+
+    entered = asyncio.Event()
+    job = SimpleNamespace(id="daily", project_id="project", enabled=True)
+
+    async def wait_for_cancel(*args):
+        entered.set()
+        await asyncio.Future()
+
+    async def update(job_id, patch):
+        assert job_id == job.id
+        job.enabled = patch["enabled"]
+
+    store = SimpleNamespace(list_jobs=AsyncMock(return_value=[job]), update_job=update)
+    scheduler = _FakeScheduler(reload=AsyncMock(), stop_project_runs=AsyncMock(
+        side_effect=None if during_commit else wait_for_cancel,
+    ))
+    controller = CronController(store=store, scheduler=scheduler)
+    commit = AsyncMock(side_effect=wait_for_cancel)
+    task = asyncio.create_task(controller.hide_project_jobs("project", commit=commit))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=3)
+        assert not job.enabled
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert job.enabled is (not during_commit)
+    assert commit.await_count == int(during_commit)
+    assert "project" not in scheduler.hiding_projects
+
+
+@pytest.mark.asyncio
+async def test_second_cancellation_waits_for_all_jobs_to_be_restored():
+    import asyncio
+
+    stopping, restoring, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    jobs = {key: SimpleNamespace(id=key, project_id="project", enabled=True) for key in ("a", "b")}
+
+    async def stop(project_id):
+        stopping.set()
+        await asyncio.Future()
+
+    async def update(job_id, patch):
+        if patch["enabled"] and job_id == "a":
+            restoring.set()
+            await resume.wait()
+        jobs[job_id].enabled = patch["enabled"]
+
+    scheduler = _FakeScheduler(reload=AsyncMock(), stop_project_runs=stop)
+    store = SimpleNamespace(list_jobs=AsyncMock(return_value=list(jobs.values())), update_job=update)
+    controller = CronController(store=store, scheduler=scheduler)
+    task = asyncio.create_task(controller.hide_project_jobs("project"))
+    try:
+        await asyncio.wait_for(stopping.wait(), 3)
+        task.cancel()
+        await asyncio.wait_for(restoring.wait(), 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert "project" in scheduler.hiding_projects
+    finally:
+        resume.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+    assert task.cancelled()
+    assert all(job.enabled for job in jobs.values())
+    assert scheduler.reload.await_count == 2
+    assert "project" not in scheduler.hiding_projects
+
+
 def _owned_job(**overrides):
     fields = {
         "id": "job-1",
