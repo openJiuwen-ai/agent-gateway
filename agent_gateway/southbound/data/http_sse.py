@@ -369,7 +369,6 @@ class HttpSseConnection:
     async def _prepare_rest_call(
         self, envelope: E2AEnvelope, *, base_url: str | None, is_stream: bool,
     ) -> tuple[AssembledRestRequest | None, tuple[str, str] | None]:
-        mode = "stream" if is_stream else "unary"
         api_root = self._resolve_api_root(base_url)
         envelope.is_stream = is_stream
         try:
@@ -377,7 +376,7 @@ class HttpSseConnection:
         except HttpMethodNotHandled as exc:
             logger.info(
                 "[E2A][out][http][%s] request_id=%s method=%s 没有 HTTP 处理",
-                mode,
+                "stream" if is_stream else "unary",
                 envelope.request_id,
                 envelope.method,
             )
@@ -385,7 +384,7 @@ class HttpSseConnection:
         except RestAssemblyError as exc:
             logger.info(
                 "[E2A][out][http][%s] request_id=%s method=%s REST 组装失败: %s",
-                mode,
+                "stream" if is_stream else "unary",
                 envelope.request_id,
                 envelope.method,
                 exc,
@@ -393,7 +392,7 @@ class HttpSseConnection:
             return None, (str(exc), "BAD_REQUEST")
         logger.info(
             "[E2A][out][http][%s] request_id=%s method=%s %s %s rpc=%s",
-            mode,
+            "stream" if is_stream else "unary",
             str(envelope.request_id or ""),
             envelope.method,
             assembled.verb,
