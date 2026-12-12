@@ -160,6 +160,16 @@ class ChannelManager(ABC):
         # Channel 连接事件订阅回调列表
         self._channel_event_callbacks: list[Callable[[ChannelEvent], Awaitable[None]]] = []
 
+    def channel_wants_stream_keepalive(self, channel_id: str) -> bool:
+        """该通道是否希望收到 keepalive 保活帧（默认 False）。"""
+        if not channel_id:
+            return False
+        return any(
+            key.channel_id == channel_id
+            and bool(getattr(channel, "WANTS_STREAM_KEEPALIVE", False))
+            for key, channel in self._channels.items()
+        )
+
     async def inspect_feishu_group(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Read current membership only through the exact connected, bound Feishu application."""
         app_id, chat_id = payload.get("app_id"), payload.get("chat_id")

@@ -37,6 +37,10 @@ from agent_gateway.channel_manager.im_platforms.group_ack import (
     normalize_group_ack_text,
 )
 from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.feishu.feishu_silent_heartbeat import (
+    SilentHeartbeatTracker,
+    build_heartbeat_card,
+)
 from agent_gateway.channel_manager.im_platforms.feishu.feishu_file_service import (
     FeishuFileService,
     is_audio_file,
@@ -54,6 +58,9 @@ from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
 from agent_gateway.channel_manager.persistent_events import FeishuInboundEvent, InboundDisposition
+
+#: 静默心跳的退避参数只在 feishu_silent_heartbeat 定义一处（评审 #208253121：
+#: 渠道侧再存一份同值常量会让两条路径的退避行为静默分叉）。
 
 logger = logging.getLogger(__name__)
 _WORKSPACE_FILE_NAME_PATTERN = re.compile(
@@ -419,6 +426,10 @@ class FeishuChannel(BaseChannel):
     - 机器人功能已启用
     - 事件订阅已启用（im.message.receive_v1）
     """
+    #: 长静默期把 keepalive 转成受节流的可见心跳（见 !623 / issue #336），
+    #: 因此需要上游把保活帧投递进来。
+    WANTS_STREAM_KEEPALIVE = True
+
 
     name = "feishu"
     WS_CONNECT_WARNING_SECONDS = 15
@@ -471,6 +482,8 @@ class FeishuChannel(BaseChannel):
         self._file_service: FeishuFileService | None = None
         # IM 附件落盘钩子（Phase 3）：由 Gateway 注入，经 E2A 落盘到目标 AgentServer。
         self._file_persist_hook: Any = None
+        # 长静默期心跳：把 keepalive 转成受节流的可见提示。
+        self._silent_heartbeat = SilentHeartbeatTracker()
         # 按 request_id 记录已通过 chat.file 发送的文件路径，用于兜底去重。
         # key=request_id, value=(最近写入时间, 已发送文件绝对路径集合)。
         # req_id 由上游请求分配，chat.final 发完也不会回调“该请求结束”，
@@ -1358,6 +1371,10 @@ class FeishuChannel(BaseChannel):
                 f"group_progress:{request_id}",
             )
             self._sent_group_progress_requests.add(request_id)
+            # P3 意见：群进度提示也是用户可见投递，必须重置该请求的静默窗口，
+            # 否则用户刚看到「处理中」10s 后又收到一条心跳。
+            if request_id:
+                self._silent_heartbeat.mark_visible(request_id)
             logger.info(
                 "[FeishuChannel] 群进度提示已发送: request_id=%s chat_id=%s text=%s",
                 request_id,
@@ -2322,8 +2339,9 @@ class FeishuChannel(BaseChannel):
                 route_mention_member_ids = list(routing_target.mention_member_ids or [])
                 route_mention_all = routing_target.mention_all
 
-            # 跳过 keepalive 心跳消息 — 仅用于 WebSocket 连接保活，无需投递到飞书
+            # keepalive 本身不投递；但长时间静默时会转成一条可见心跳
             if event_name == "keepalive":
+                await self._maybe_send_silent_heartbeat(msg, route_delivery)
                 return
 
             # 跳过 reasoning 信息
@@ -2339,12 +2357,14 @@ class FeishuChannel(BaseChannel):
             if msg.event_type == EventType.CHAT_FILE:
                 if self.config.enable_file_upload and self._file_service:
                     await self._send_file_message(msg, delivery=route_delivery)
+                    self._mark_visible_output(msg)
                 return
 
             # 处理媒体消息
             if msg.event_type == EventType.CHAT_MEDIA:
                 if self.config.enable_file_upload and self._file_service:
                     await self._send_media_message(msg, delivery=route_delivery)
+                    self._mark_visible_output(msg)
                 return
 
             # 处理team message — V2: 传入 routing_target 以提取 mention_member_ids
@@ -2355,11 +2375,13 @@ class FeishuChannel(BaseChannel):
                     mention_member_ids=route_mention_member_ids,
                     mention_all=route_mention_all,
                 )
+                self._mark_visible_output(msg)
                 return
 
             # 处理用户询问消息（发送确认卡片）
             if msg.event_type == EventType.CHAT_ASK_USER_QUESTION:
                 await self._send_ask_user_question_card(msg)
+                self._mark_visible_output(msg)
                 return
 
             if streaming_enabled and await self._handle_cardkit_streaming_event(
@@ -2458,6 +2480,7 @@ class FeishuChannel(BaseChannel):
                         log_label=f"teammate_private:{member_name}",
                     )
                 )
+                self._mark_visible_output(msg)
                 return
 
             skills_card_content = self._build_skills_list_card_content(payload, event_name)
@@ -2466,6 +2489,7 @@ class FeishuChannel(BaseChannel):
                 if request_id and msg.event_type != EventType.HEALTH_CHECK_RELAY:
                     self._clear_group_progress_state(request_id)
                 await self._send_feishu_message(receive_id, id_type, skills_card_content, msg.id)
+                self._mark_visible_output(msg)
                 return
             if (
                 msg.event_type == EventType.HEALTH_CHECK_RELAY
@@ -2543,6 +2567,9 @@ class FeishuChannel(BaseChannel):
 
             card_content = self._build_card_content(content_str)
             await self._send_feishu_message(receive_id, id_type, card_content, msg.id)
+            # P3 意见：登记放在投递成功之后（与其余 6 处一致）——先登记后投递会
+            # 在主卡片发失败时白扣一个静默窗口。
+            self._mark_visible_output(msg)
 
             if msg.group_digital_avatar and self._should_send_interaction_ack(meta):
                 asyncio.create_task(self._send_interaction_ack(meta, content_str))
@@ -2625,15 +2652,24 @@ class FeishuChannel(BaseChannel):
         session = self._cardkit_sessions.get(key)
 
         if event_name == "chat.processing_status":
+            # 评审 #208253084：可见输出必须在事件真的落成卡片之后登记。此前无条件
+            # 先登记，team 模式（本就不建卡片）与起卡失败两条路径都会重置静默窗口，
+            # 于是「长时间只产 processing_status」的场景永远等不到心跳。
             if payload.get("is_processing") is False:
-                return await self._finalize_cardkit_session(key, session, "")
+                finalized = await self._finalize_cardkit_session(key, session, "")
+                if finalized:
+                    self._mark_visible_output(msg)
+                return finalized
             # team 模式信使流只产 processing_status 没 delta：lazy 不创建 session，
             # 等首个 chat.delta 抵达时再 lazy 创建。否则空卡片永不被 finalize → 白框。
             # mode 由 message_handler._send_processing_status 从 _stream_modes 透传，
             # 随消息在网关进程内流动，分进程/分布式部署同样可靠（不依赖会话磁盘）。
             if is_team_mode(metadata.get("mode")):
                 return True
-            return await self._start_cardkit_session(key, receive_id, id_type)
+            started = await self._start_cardkit_session(key, receive_id, id_type)
+            if started:
+                self._mark_visible_output(msg)
+            return started
 
         if event_name == "chat.delta":
             if not await self._start_cardkit_session(key, receive_id, id_type):
@@ -2642,6 +2678,7 @@ class FeishuChannel(BaseChannel):
             text = self._cardkit_buffers.get(key, "") + self._extract_message_content(msg)
             self._cardkit_buffers[key] = text
             session.replace(self._filter_user_info_for_group(text, metadata))
+            self._mark_visible_output(msg)
             return True
 
         if event_name == "chat.final" and payload.get("is_complete") is False:
@@ -2653,6 +2690,7 @@ class FeishuChannel(BaseChannel):
             )
             self._cardkit_buffers[key] = text
             session.replace(self._filter_user_info_for_group(text, metadata))
+            self._mark_visible_output(msg)
             return True
 
         if event_name == "chat.final" and session is None:
@@ -2666,6 +2704,7 @@ class FeishuChannel(BaseChannel):
         text = self._merge_stream_and_final_content(
             self._cardkit_buffers.get(key, ""), terminal_text
         )
+        self._mark_visible_output(msg)
         return await self._finalize_cardkit_session(
             key,
             session,
@@ -2735,6 +2774,11 @@ class FeishuChannel(BaseChannel):
         finally:
             self._cardkit_sessions.pop(key, None)
             self._cardkit_buffers.pop(key, None)
+            # 评审 #208253104：请求收尾时显式清理心跳状态。此前 forget 无调用点，
+            # 已结束请求的条目只能等 2h 空闲回收，与文档承诺不一致。
+            hb_request_id = key.partition("\0")[0]
+            if hb_request_id:
+                self._silent_heartbeat.forget(hb_request_id)
 
     def _detect_workspace_files(self, text: str) -> list[str]:
         """从文本中提取 workspace 下实际存在的文件路径。
@@ -2800,6 +2844,59 @@ class FeishuChannel(BaseChannel):
         if stream_text.startswith(final_text):
             return stream_text
         return final_text if len(final_text) >= len(stream_text) else stream_text
+
+    def _mark_visible_output(self, msg: Message) -> None:
+        """登记一次用户可见输出，重置该请求的静默窗口（P2 意见：登记面必须覆盖
+        文件/媒体/team/询问卡片/私有 teammate/skills 卡片/processing_status/
+        finalize 等提前 return 的可见分支，否则心跳会在用户刚看到内容后再打扰）。
+        """
+        request_id = str(getattr(msg, "id", "") or "").strip()
+        if request_id:
+            self._silent_heartbeat.mark_visible(request_id)
+
+    async def _maybe_send_silent_heartbeat(
+        self,
+        msg: Message,
+        route_delivery: "DeliveryTarget | None" = None,
+    ) -> None:
+        """同一请求长时间无可见输出时，把保活信号转成一条可见心跳。"""
+        request_id = str(msg.id or "").strip()
+        if not request_id:
+            return
+        # P2 意见：心跳投递必须与同函数其他可见输出同路由——有 routing_target 时
+        # 用其 delivery，否则会按 metadata 推出来的默认地址发到错误会话。
+        if route_delivery is not None and getattr(route_delivery, "chat_id", ""):
+            receive_id = route_delivery.chat_id
+            id_type = getattr(route_delivery, "id_type", None) or "chat_id"
+        else:
+            receive_id, id_type = self._extract_receive_info(msg)
+        if not receive_id:
+            # P3 意见：无接收方时不得先消费本窗口的心跳机会。
+            return
+        if not self._silent_heartbeat.should_emit(request_id):
+            return
+        minutes = self._silent_heartbeat.elapsed_minutes(request_id)
+        try:
+            await self._send_feishu_message(
+                receive_id,
+                id_type,
+                build_heartbeat_card(minutes),
+                msg.id,
+            )
+        except Exception:
+            # 两轮检视互斥后的折中：失败不整窗归还（否则每 10s 一轮重打），
+            # 但也不整窗丢弃——按 30s 退避后允许重试。
+            # AI 检视 12-09 00:54 轮 P3：退避不得无界——连续失败按 2 倍递增并封顶
+            # （见 tracker.release），成功一次即复位。
+            # 退避量由 tracker 自己按 DEFAULT_RETRY_BASE_SECONDS/MAX 计算（单一来源）。
+            self._silent_heartbeat.release(request_id)
+            logger.warning(
+                "[Feishu] 静默心跳发送失败: id=%s receive_id=%s",
+                msg.id, receive_id, exc_info=True,
+            )
+            return
+        self._silent_heartbeat.confirm(request_id)
+        logger.info("[Feishu] 静默心跳已发送: id=%s minutes=%s", msg.id, minutes)
 
     def _extract_receive_info(self, msg: Message) -> tuple[str, str]:
         """
