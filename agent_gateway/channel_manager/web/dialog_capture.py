@@ -4,7 +4,11 @@
 from __future__ import annotations
 
 import subprocess
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from typing import Any, TypeVar
+
+_T = TypeVar("_T")
 
 
 def run_dialog_capture(
@@ -40,3 +44,26 @@ def decode_dialog_stdout(completed: subprocess.CompletedProcess[str], *, failure
         stderr = (completed.stderr or "").strip()
         raise RuntimeError(stderr or failure_label)
     return completed.stdout or ""
+
+
+def run_tk_dialog(*, picker_label: str, ask_fn: Callable[[Any, Any], _T]) -> _T:
+    """Create a withdrawn topmost Tk root, invoke ask_fn(root, filedialog), destroy."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+
+        root = tk.Tk()
+        root.withdraw()
+    except Exception as exc:
+        raise RuntimeError(f"{picker_label} unavailable: {exc}") from exc
+
+    try:
+        with suppress(Exception):
+            root.attributes("-topmost", True)
+        with suppress(Exception):
+            root.lift()
+            root.focus_force()
+        return ask_fn(root, filedialog)
+    finally:
+        with suppress(Exception):
+            root.destroy()

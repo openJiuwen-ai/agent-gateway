@@ -19,7 +19,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from agent_gateway.channel_manager.web.dialog_capture import decode_dialog_stdout, run_dialog_capture
+from agent_gateway.channel_manager.web.dialog_capture import decode_dialog_stdout, run_dialog_capture, run_tk_dialog
 
 logger = logging.getLogger(__name__)
 
@@ -52,73 +52,24 @@ def _normalize_selected(selected: str | None) -> str | None:
 
 def _select_directory_windows_tk(initial_dir: str) -> str | None:
     """Windows：保留 tkinter 实现。"""
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"directory picker unavailable: {exc}") from exc
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        try:
-            root.attributes("-topmost", True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            root.lift()
-            root.focus_force()
-        except Exception:  # noqa: BLE001
-            pass
-
-        selected = filedialog.askdirectory(
-            parent=root,
-            initialdir=initial_dir,
-            mustexist=True,
-            title=_DIALOG_TITLE,
-        )
-    finally:
-        try:
-            root.destroy()
-        except Exception:  # noqa: BLE001
-            pass
-
+    selected = run_tk_dialog(
+        picker_label="directory picker",
+        ask_fn=lambda root, filedialog: filedialog.askdirectory(
+            parent=root, initialdir=initial_dir, mustexist=True, title=_DIALOG_TITLE,
+        ),
+    )
     return _normalize_selected(selected)
 
 
 def _select_file_windows_tk(initial_dir: str, title: str) -> str | None:
     """Open a native file picker on Windows."""
-    try:
-        import tkinter as tk
-        from tkinter import filedialog
-    except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"file picker unavailable: {exc}") from exc
-
-    root = tk.Tk()
-    root.withdraw()
-    try:
-        try:
-            root.attributes("-topmost", True)
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            root.lift()
-            root.focus_force()
-        except Exception:  # noqa: BLE001
-            pass
-
-        selected = filedialog.askopenfilename(
-            parent=root,
-            initialdir=initial_dir,
-            title=title,
+    selected = run_tk_dialog(
+        picker_label="file picker",
+        ask_fn=lambda root, filedialog: filedialog.askopenfilename(
+            parent=root, initialdir=initial_dir, title=title,
             filetypes=[("Executable files", "*.exe"), ("All files", "*.*")],
-        )
-    finally:
-        try:
-            root.destroy()
-        except Exception:  # noqa: BLE001
-            pass
-
+        ),
+    )
     return _normalize_selected(selected)
 
 
