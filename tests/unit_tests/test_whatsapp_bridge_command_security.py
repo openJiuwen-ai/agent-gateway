@@ -38,3 +38,28 @@ def test_start_bridge_process_uses_subprocess_exec_not_shell(tmp_path):
     call_args = mock_exec.await_args.args
     assert call_args == ("node", "bridge.js", "--port", "3001")
     assert ch._bridge_process is fake_proc
+
+
+def test_start_bridge_process_strips_quotes_on_windows_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr("os.name", "nt")
+    cfg = WhatsAppChannelConfig(
+        enabled=True,
+        auto_start_bridge=True,
+        bridge_command='"C:\\Program Files\\nodejs\\node.exe" "C:\\app\\bridge.js" --port 3001',
+        bridge_workdir=str(tmp_path),
+    )
+    ch = WhatsAppChannel(cfg, SimpleNamespace())
+    fake_proc = SimpleNamespace(pid=4243, returncode=None)
+    mock_exec = AsyncMock(return_value=fake_proc)
+
+    async def _run():
+        with patch("asyncio.create_subprocess_exec", mock_exec):
+            await ch._start_bridge_process()
+
+    asyncio.run(_run())
+    assert mock_exec.await_args.args == (
+        "C:\\Program Files\\nodejs\\node.exe",
+        "C:\\app\\bridge.js",
+        "--port",
+        "3001",
+    )

@@ -184,6 +184,11 @@ class WhatsAppChannel(BaseChannel):
             logger.warning("WhatsApp bridge_command failed shell parsing: %s", exc)
             self._bridge_process = None
             return
+        if os.name == "nt":
+            argv = [
+                arg[1:-1] if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"') else arg
+                for arg in argv
+            ]
         if not argv:
             logger.warning("WhatsApp bridge_command parsed to empty argument list")
             self._bridge_process = None
