@@ -69,11 +69,12 @@ _TRACESTATE_MEMBER = re.compile(
 _REQUEST_SPAN_NAME = "gw.session.message"
 
 
-# Control-plane RPCs that must never open a sampled trace: page bootstrap,
-# polling, listing, connection lifecycle. Everything else is user work and
-# stays sampled so real user turns are never silently dropped.
+# Mixed-purpose command.goal is classified by action before the root is sampled.
+_GOAL_EXECUTION_ACTIONS = ("set", "resume")
+_GOAL_ACTIONS = (*_GOAL_EXECUTION_ACTIONS, "get", "pause", "clear")
+
+# These methods are always control-plane, regardless of request parameters.
 CONTROL_PLANE_TRACE_METHODS = frozenset({
-    "command.goal",
     "command.status",
     "webui.connection.closed",
     "models.list",
@@ -173,8 +174,11 @@ def _create_request_sampler() -> object:
         def _must_stay_unsampled(name: str, attributes: dict | None) -> bool:
             if name != _REQUEST_SPAN_NAME:
                 return False
-            method = str((attributes or {}).get("method") or "")
-            return bool(method) and method in CONTROL_PLANE_TRACE_METHODS
+            attrs = attributes or {}
+            method = str(attrs.get("method") or "")
+            if method == "command.goal":
+                return attrs.get("goal.action") not in _GOAL_EXECUTION_ACTIONS
+            return method in CONTROL_PLANE_TRACE_METHODS
 
         def get_description(self) -> str:
             return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
@@ -686,6 +690,7 @@ def configure_gateway_telemetry(
 def start_request_trace(
     request_id: str, method: str, *, channel: str, connection_id: str,
     user_id: str = "", session_id: str = "", trace_context: dict | None = None,
+    goal_action: object = None,
 ) -> TraceOperation | None:
     """Continue this request's trace or start a root, unless disabled."""
     if not _runtime or not _runtime.tracer:
@@ -701,6 +706,11 @@ def start_request_trace(
             "connection_id": connection_id,
         }
         attrs["gateway.trace_source"] = source
+        # Head sampling happens at start_span; never attach free-form goal input.
+        if method == "command.goal" and isinstance(goal_action, str):
+            action = goal_action.strip().lower()
+            if action in _GOAL_ACTIONS:
+                attrs["goal.action"] = action
         if session_id:
             attrs["session_id"] = session_id
         safe_user_id = ""
@@ -1085,8 +1095,10 @@ def queue_request_trace(message: object) -> TraceOperation | None:
             if not method:
                 return None
             metadata = getattr(message, "metadata", None) or {}
+            params = getattr(message, "params", None) if method == "command.goal" else None
             return start_request_trace(
                 str(getattr(message, "id", "") or ""), method,
+                goal_action=params.get("action") if isinstance(params, dict) else None,
                 channel=str(getattr(message, "channel_id", "") or ""),
                 connection_id=str(metadata.get("ws_id", "") or ""),
                 session_id=str(getattr(message, "session_id", "") or ""),

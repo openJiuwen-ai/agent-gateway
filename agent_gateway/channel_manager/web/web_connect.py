@@ -2500,6 +2500,7 @@ class WebChannel(BaseWsChannel):
                     req_id, method, channel=self.channel_id, connection_id=str(id(ws)),
                     user_id=self._connection_user_id(ws) or "",
                     session_id=explicit_session if isinstance(explicit_session, str) else "",
+                    goal_action=params.get("action") if method == "command.goal" else None,
                     trace_context=(
                         data.get("trace_context") or _trace_context_from_ws(ws)
                     ),
