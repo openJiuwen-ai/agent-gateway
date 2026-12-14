@@ -29,7 +29,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from e2a.agent_models import AgentResponseChunk
+from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import Message, ReqMethod
 
 from agent_gateway.message_handler.message_handler import MessageHandler
@@ -237,7 +237,10 @@ async def test_team_second_round_false_passes_with_first_round_alive(gateway):
 async def test_pause_cancels_gateway_stream_consumers(gateway):
     handler, client = gateway
     handler._send_interrupt_to_agent = AsyncMock(
-        return_value=SimpleNamespace(ok=True, request_id="pause-req-1")
+        return_value=AgentResponse(request_id="pause-req-1", channel_id="web", ok=True, payload={
+            "event_type": "chat.interrupt_result", "intent": "pause", "success": True,
+            "work_stopped": True, "outcome": "parked", "resumable": True,
+        })
     )
 
     # A running round plus a PERSISTENT survivor from an earlier round.
@@ -287,7 +290,10 @@ async def test_pause_on_idle_session_broadcasts_false(gateway):
     """
     handler, client = gateway
     handler._send_interrupt_to_agent = AsyncMock(
-        return_value=SimpleNamespace(ok=True, request_id="pause-req-2")
+        return_value=AgentResponse(request_id="pause-req-2", channel_id="web", ok=True, payload={
+            "event_type": "chat.interrupt_result", "intent": "pause", "success": True,
+            "work_stopped": True, "outcome": "already_idle", "resumable": False,
+        })
     )
 
     pause_msg = Message(

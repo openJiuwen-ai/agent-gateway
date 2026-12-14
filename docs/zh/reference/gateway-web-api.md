@@ -263,7 +263,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | 完全透传 | 白名单转发 res（**含失败**——payload 整体保留，另把 error/message/code 提取到帧顶层，`web_connect.py:1166-1190`）；E2A 代理成功 res；`preserve_error_payload=True` 域（Git、harness.import/export、multimodal.*）的失败 res；全量白名单事件（§3.3 名单） | payload 原样，仅自动补 `session_id`/`request_id` |
 | 字段提取 | E2A 代理失败 res——只取 `error`（回退 `"<method> failed"`）与 `code`（回退 default_error_code），**其余失败 payload 字段丢弃**；白名单 res 失败的顶层 error 链 `payload.error` → `payload.message` | 外壳网关构造 |
 | 投影改造 | 裁剪档事件（`chat.delta`/`reasoning`/`final` 压成 `{session_id, content}`+白名单键，§3.3） | 内容经改造 |
-| 网关合成 | ack shell；本地 handler（cron/heartbeat/updater/config/task.asr/path）；帧级校验错误与 `INTERNAL_ERROR` 兜底；传输层错误；合成事件（cancel 的 `interrupt_result`+`processing_status`、cancelled_tools 转 `tool_result`、`chat.error` 投影 `AGENT_SERVER_*` 族、`connection.ack`、cron 占位推送） | 与 AgentServer 无关 |
+| 网关合成 | ack shell；本地 handler（cron/heartbeat/updater/config/task.asr/path）；帧级校验错误与 `INTERNAL_ERROR` 兜底；传输层错误；合成事件（cancel 缺少有效回执时的失败 `interrupt_result`、cancel 成功后的 `processing_status`、cancelled_tools 转 `tool_result`、`chat.error` 投影 `AGENT_SERVER_*` 族、`connection.ack`、cron 占位推送） | 外壳网关构造 |
 
 > ⚠️ 前端实践：需要读失败响应的**结构化字段**（如 Git 的 `detail`、装备安装的 `pending_connectors`、multimodal 的 `MM_CONFIRM_REQUIRED.affected_tools`）时，注意区分两类方法——Git/harness/multimodal 走 preserve_error_payload（payload 在），其余 E2A 代理域失败只有顶层 `error`/`code`。
 
@@ -445,9 +445,12 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 
 **各 intent 语义与取消生效点**（`message_handler.py:4554-4754`）：
 
-- **cancel**（默认）：网关 cancel 该 session 全部流任务并**等待 AgentServer 真实结果**后再转发 `chat.interrupt_result`（`agent_notify="await"`，`message_handler.py:5770-5777`——防亲和漂走时 killed=0 误导 UI），随后合成 `chat.processing_status{is_processing:false}`。向 AgentServer 发 `CHAT_CANCEL`：停掉 session 级流任务（`agent_ws_server.py:2835-2848`）→ Runtime 停止执行、取消 pending todos、暂停 ACTIVE Goal；AgentServer 回包中的 `cancelled_tools` 逐个转成 `chat.tool_result{status:"error"}` 补发前端（避免工具卡片悬转）。AgentServer 侧无 agent 时快速成功（"当前会话任务已终止"）；中断请求本身失败时回 `chat.interrupt_result{success:false, message:"任务终止失败: …"}`。
-- **pause / resume**：**不取消任何任务**。AgentServer 的 ReAct 循环在 checkpoint 阻塞/解除。回 `chat.interrupt_result{intent, success, message:"任务已暂停/已恢复/已完成", has_active_task?}`。**pause/resume 后网关不再补发合成 `chat.processing_status`**（服务端权威帧；resume 被服务端当空操作处理，issue 5762）；仅 supplement 合成 `true`、cancel 合成 `false`（`web_connect.py:1586-1602`）。
+- **cancel**（默认）会先向 AgentServer 发送 `CHAT_CANCEL`，等待停止结果，再转发 `chat.interrupt_result`。AgentServer 在传输成功的响应中通过 `chat.interrupt_result{success:true}` 确认后，网关才清理请求发出时捕获的旧流，并在 WebSocket 上合成 `chat.processing_status{is_processing:false}`。AgentServer 无 agent 时仍可返回幂等成功。Runtime 停止执行、取消 pending todos、暂停 ACTIVE Goal，回包中的 `cancelled_tools` 逐个转成 `chat.tool_result{status:"error"}` 补发前端。AgentServer 拒绝、请求异常、回执缺失或 `stop_confirmed:false` 时，网关回 `chat.interrupt_result{success:false}`，原流继续转发，网关保留会话的 busy 状态。
+- **pause / resume（单 Agent）**：AgentServer 在 checkpoint 挂起或恢复 ReAct 循环，网关保留原有内容流。客户端收到 `chat.interrupt_result` 后，处理状态仍由内容流更新。
+- **pause（Team）**：网关等待 AgentServer 的 `chat.interrupt_result`，保留 `work_stopped`、`resumable`、`outcome` 和 `message`。确认 `work_stopped:true` 后，网关才清理请求发出时捕获的旧流。兼容仅返回 `success:true` 的旧版本回执。暂停未获确认时，原流保持连接，后续仍可继续输出。`resumable:true` 表示可以在同一会话继续任务。
 - **supplement**（带 `new_input`）：① 取消旧流 → ② 发 `chat.interrupt_result{intent:"supplement"}` → ③ 同步向 AgentServer 发 `CHAT_CANCEL{intent:"supplement", new_input}` → ④ 网关合成**新的 chat.send**（`is_supplement:true`，新 request_id `req_<hex>_<原id>`）重新入队。演进审批进行中则排队并回"已加入队列，等待演进完成"。
+
+HTTP 接口 `POST /api/v1/chat/{session_id}/actions/interrupt` 收到匹配的 `chat.interrupt_result` 后以 HTTP 200 返回。客户端根据响应体的 `data.success` 判断停止是否成功。`data.success` 为 `false` 时，在途 SSE 继续传输原轮次输出。
 
 **可中断性**：流式输出、工具执行、模型生成均可中断；pause 只在 checkpoint 生效。
 
@@ -695,7 +698,7 @@ chat.final {content, session_id}                         # 终轮正文
 chat.processing_status {is_processing:false, is_complete:true}
 ```
 
-**终点三选一**：`chat.final`（成功）/ `chat.error`（失败）/ `chat.interrupt_result`（取消，随后合成 processing_status false）。`chat.ask_user_question` 不是终点——等待用户作答（§4.4）。
+**终点三选一**：`chat.final`（成功）/ `chat.error`（失败）/ `chat.interrupt_result{success:true}`（取消成功，随后合成 `processing_status false`）。取消失败时，原轮次继续输出。`chat.ask_user_question` 表示轮次仍在等待用户作答（§4.4）。
 
 #### 4.9.2 payload 关键字段
 
@@ -720,7 +723,7 @@ chat.processing_status {is_processing:false, is_complete:true}
 
 #### 4.9.5 完整性保证
 
-**正常或失败路径下，单轮流保证以 `chat.final`、`chat.error` 或 `chat.interrupt_result`（+processing_status false）之一收尾**。前端物理断连时尾部事件**不再丢弃**——回退 session 桶投给重连后的新连接（§3.4）。流帧合并（coalesce）只作用于相邻同类内容帧、不跨控制帧重排，不破坏该保证。
+**单轮流以 `chat.final`、`chat.error` 或成功的取消结果 `chat.interrupt_result{success:true}`（随后合成 `processing_status false`）之一收尾**。前端物理断连时，尾部事件回退到 session 桶投给重连后的新连接（§3.4）。流帧合并（coalesce）只作用于相邻同类内容帧、不跨控制帧重排，不破坏该保证。
 
 #### 4.9.6 流帧合并
 
@@ -728,7 +731,7 @@ chat.processing_status {is_processing:false, is_complete:true}
 
 #### 4.9.7 会话忙碌状态（busy）
 
-`chat.processing_status`（`is_processing`）与 `chat.interrupt_result`（pause/supplement/resume 视为忙碌、cancel 视为空闲）共同维护网关 busy 映射（`web_connect.py:1286-1326`）；供 `/ws/git` 写操作与 `project.remove` 预检查询。同 session 多流时仅最后一个流结束才发 processing_status false（`message_handler.py:5031-5039`）。
+`chat.processing_status` 的 `is_processing` 和中断结果共同维护网关 busy 映射，供 `/ws/git` 写操作与 `project.remove` 预检查询。pause/supplement/resume 成功时记为忙碌，cancel 成功时记为空闲，中断失败时沿用原状态。同 session 多流时仅最后一个流结束才发 `processing_status false`（`message_handler.py:5031-5039`）。
 
 ### 4.10 断线恢复
 
@@ -4345,7 +4348,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | `chat.tool_call` / `chat.tool_update` / `chat.tool_result` | 全量 | 工具调用生命周期 |
 | `chat.usage_metadata` / `chat.usage_summary` / `context.usage` | 全量 | 用量 |
 | `chat.error` | 全量 | 流式错误终点 `{error, code?, is_complete:true}` |
-| `chat.interrupt_result` | 全量 | 中断结果 `{intent, success, message, new_input?, merged_input?, paused_task?, has_active_task?}` |
+| `chat.interrupt_result` | 全量 | 中断结果 `{intent?, success, message?, error?, new_input?, merged_input?, paused_task?, has_active_task?}`，省略 `intent` 的取消回执按 `cancel` 处理 |
 | `chat.processing_status` | 全量 | 会话忙碌状态 `{is_processing, current_task?, is_complete?}` |
 | `chat.ask_user_question` | 全量 | 选择题/确认题 `{request_id, questions[{question, header, options[{label, description?, value?}], multi_select?}], source?, swarmflowMeta?}` |
 | `chat.subtask_update` / `chat.subagent_activity` | 全量 | 子任务/子 agent 进度 |
@@ -4512,7 +4515,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 ← { "type": "res", "id": "req_m0abd_2", "ok": true,
      "payload": { "accepted": true, "session_id": "sess_18f3ab2c_9d4e1f", "intent": "cancel" } }
 
-// cancel 等 AgentServer 真实结果后转发 interrupt_result，随后网关合成忙碌 false：
+// AgentServer 确认取消成功后，网关转发 interrupt_result，再合成忙碌 false。
 ← { "type": "event", "event": "chat.interrupt_result",
      "payload": { "event_type": "chat.interrupt_result", "session_id": "sess_18f3ab2c_9d4e1f",
                   "intent": "cancel", "success": true, "message": "任务已取消" } }

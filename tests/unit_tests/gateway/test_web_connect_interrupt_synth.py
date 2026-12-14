@@ -98,8 +98,24 @@ async def test_pause_and_resume_do_not_synthesize_processing_status(intent) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("busy", [False, True])
+async def test_team_pause_receipt_preserves_busy_state_owned_by_processing_frames(busy):
+    channel = _make_channel()
+    channel._session_busy[SESSION_ID] = busy
+    calls = await _capture_broadcast(channel)
+    result = _interrupt_result_msg("pause")
+    result.payload.update(work_stopped=True, resumable=True, outcome="parked")
+
+    await channel.send(result)
+
+    assert channel._session_busy[SESSION_ID] is busy
+    assert [frame["event"] for frame in calls] == ["chat.interrupt_result"]
+
+
+@pytest.mark.asyncio
 async def test_cancel_still_synthesizes_false() -> None:
     channel = _make_channel()
+    channel._session_busy[SESSION_ID] = True
     calls = await _capture_broadcast(channel)
 
     await channel.send(_interrupt_result_msg("cancel"))
@@ -107,6 +123,23 @@ async def test_cancel_still_synthesizes_false() -> None:
     synth = [c for c in calls if c.get("event") == "chat.processing_status"]
     assert len(synth) == 1
     assert synth[0]["payload"]["is_processing"] is False
+    assert channel._session_busy[SESSION_ID] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("ok", "success"), [(True, False), (False, True)])
+async def test_failed_cancel_keeps_session_busy_without_synthesizing_status(ok: bool, success: bool) -> None:
+    channel = _make_channel()
+    channel._session_busy[SESSION_ID] = True
+    calls = await _capture_broadcast(channel)
+    result = _interrupt_result_msg("cancel")
+    result.ok = ok
+    result.payload["success"] = success
+
+    await channel.send(result)
+
+    assert channel._session_busy[SESSION_ID] is True
+    assert [frame["event"] for frame in calls] == ["chat.interrupt_result"]
 
 
 @pytest.mark.asyncio

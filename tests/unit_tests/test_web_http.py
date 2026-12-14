@@ -1092,12 +1092,19 @@ def test_resolve_web_http_timeouts_defaults_and_env(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.parametrize("success", [True, False])
-def test_chat_interrupt(app_with_mock, success):
+@pytest.mark.parametrize("intent", ["cancel", "pause"])
+def test_chat_interrupt(app_with_mock, success, intent):
     app, dispatch = app_with_mock
     todos = [
         {"id": "done", "content": "done", "status": "completed"},
         {"id": "running", "content": "running", "status": "cancelled"},
     ]
+    pause_result = {
+        "work_stopped": success,
+        "resumable": success,
+        "outcome": "parked" if success else "pause_unconfirmed",
+        "message": "Team paused" if success else "Team pause could not be confirmed",
+    } if intent == "pause" else {}
 
     async def _disp(*args, **kwargs):
         rid = kwargs.get("request_id") or "r"
@@ -1110,7 +1117,7 @@ def test_chat_interrupt(app_with_mock, success):
                 "type": "event", "event": "chat.interrupt_result",
                 "payload": {
                     "request_id": "internal_interrupt_id", "session_id": "sess_1",
-                    "intent": "cancel", "success": success, "todos": todos,
+                    "intent": intent, "success": success, "todos": todos, **pause_result,
                 },
             })
 
@@ -1119,13 +1126,15 @@ def test_chat_interrupt(app_with_mock, success):
 
     dispatch.side_effect = _disp
     client = TestClient(app)
-    r = client.post("/api/v1/chat/sess_1/actions/interrupt", json={})
+    r = client.post("/api/v1/chat/sess_1/actions/interrupt", json={"intent": "pause"} if intent == "pause" else {})
     assert r.status_code == 200
     assert dispatch.await_args.kwargs["method"] == "chat.interrupt"
     assert r.json()["data"]["event_type"] == "chat.interrupt_result"
     assert r.json()["data"]["accepted"] is True
     assert r.json()["data"]["success"] is success
     assert r.json()["data"]["todos"] == todos
+    for key, value in pause_result.items():
+        assert r.json()["data"][key] == value
 
 
 @pytest.mark.parametrize("mismatched_session", [False, True])
