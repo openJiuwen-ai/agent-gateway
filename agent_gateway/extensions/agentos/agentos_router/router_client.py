@@ -41,11 +41,14 @@ from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed,
     AgentCreatingTimeout,
     AgentDeleted,
+    AgentFailure,
     AgentManager,
     AgentPreCreateError,
     AgentRebuildPending,
     AgentRuntime,
     AgentSandboxCleanupExhausted,
+    classify_failure,
+    format_failure,
     DELETE_REASON_CREATE_NOT_RUNNING,
     DELETE_REASON_DISCONNECT,
     DELETE_REASON_EXPLICIT,
@@ -534,6 +537,29 @@ def _web_port_from_runtime(runtime: AgentRuntime) -> int | None:
     return http_web_port_from_access_mode(_access_mode_from_image_metadata(meta))
 
 
+def _file_failure_code(exc: BaseException) -> tuple[str | None, int | None]:
+    """Recover the backend code hidden behind a create wrapper.
+
+    File-transfer callers already rely on the backend's stable code (for
+    example ADX ``SERVICE_UNAVAILABLE`` or ``instance_not_found``).  The
+    create path wraps those errors in ``AgentCreateFailed`` for the same
+    classification used by chat and web proxy, so walk the cause chain here
+    and keep the file API contract unchanged.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, AgentApiError):
+            code = getattr(current, "code", None)
+            if isinstance(code, str) and code:
+                if code == "NOT_FOUND":
+                    code = "instance_not_found"
+                return code, getattr(current, "status_code", None)
+        current = current.__cause__
+    return None, None
+
+
 def _third_agent_ssh_probe_port(ssh_relay: SshRelay | None) -> int:
     """Environment SSH 南向端口（默认 2222），无 web access_mode 时用作探针。"""
     if ssh_relay is not None:
@@ -819,6 +845,11 @@ class AgentOSRouterClient(AgentServerClient):
             fields["session_id"] = fields["session_id"] or str(
                 runtime.info.metadata.get("session_id") or ""
             )
+            failure = runtime.info.failure
+            if failure is not None:
+                fields["failure_code"] = failure.code
+                fields["attempts"] = failure.attempts
+                fields["retryable"] = str(failure.retryable).lower()
         if error:
             fields["error"] = error
         log_agentos(logger, level, event, **fields)
@@ -1377,7 +1408,32 @@ class AgentOSRouterClient(AgentServerClient):
                     metadata={"session_id": session_id} if session_id else None,
                     acquire=acquire,
                 )
-            except (ValueError, AgentCreatingTimeout, AgentCreateFailed, AgentDeleted) as exc:
+            except AgentCreateFailed as exc:
+                failure = exc.failure or classify_failure(exc)
+                code, status_code = _file_failure_code(exc)
+                if code is None:
+                    code = failure.code
+                    status_code = 503 if failure.retryable else 502
+                raise AgentOSFileTransferError(
+                    failure.message,
+                    code=code,
+                    status_code=status_code,
+                ) from exc
+            except AgentPreCreateError as exc:
+                failure = classify_failure(exc)
+                raise AgentOSFileTransferError(
+                    failure.message,
+                    code=failure.code,
+                    status_code=503,
+                ) from exc
+            except (AgentCreatingTimeout, AgentDeleted) as exc:
+                failure = classify_failure(exc)
+                raise AgentOSFileTransferError(
+                    failure.message,
+                    code=failure.code,
+                    status_code=503,
+                ) from exc
+            except ValueError as exc:
                 raise AgentOSFileTransferError(str(exc), code="INTERNAL_ERROR") from exc
         else:
             # Third-party agents: resolve existing runtime only (no create here).
@@ -1677,15 +1733,20 @@ class AgentOSRouterClient(AgentServerClient):
                 held = bool(acquire)
             except AgentRebuildPending:
                 raise
+            except AgentCreateFailed:
+                raise
             except (
-                ValueError,
-                AgentCreatingTimeout,
-                AgentCreateFailed,
-                AgentDeleted,
                 AgentPreCreateError,
+                AgentCreatingTimeout,
+                AgentDeleted,
                 AgentApiError,
                 RegistryError,
-            ):
+            ) as exc:
+                failure = classify_failure(exc)
+                raise AgentCreateFailed(
+                    format_failure(failure), failure=failure,
+                ) from exc
+            except ValueError:
                 return None
         if runtime is None or not runtime.is_ready():
             await self._release_web_hold(runtime, held)
@@ -3868,9 +3929,23 @@ class AgentOSRouterClient(AgentServerClient):
         self._fence_retired_instance(lifecycle, attempt.deterministic_id)
         lifecycle.attempt = None
         await self._request_sandbox_delete(lifecycle)
+        classified = classify_failure(
+            exc, attempts=attempt.uncertain_attempts, stage="create",
+        )
+        failure = AgentFailure(
+            code="SANDBOX_CREATE_UNCERTAIN",
+            message=(
+                "sandbox create stayed uncertain after "
+                f"{attempt.uncertain_attempts} attempts: {classified.message}"
+            ),
+            occurred_at=classified.occurred_at,
+            attempts=attempt.uncertain_attempts,
+            stage="create",
+            retryable=True,
+        )
         raise AgentCreateFailed(
-            "sandbox create stayed uncertain after "
-            f"{attempt.uncertain_attempts} attempts: {exc}"
+            format_failure(failure),
+            failure=failure,
         ) from exc
 
     async def _post_sandbox_attempt(

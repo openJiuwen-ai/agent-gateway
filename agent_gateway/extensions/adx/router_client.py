@@ -23,8 +23,11 @@ from agent_gateway.extensions.adx.errors import AdxRoutingError
 from agent_gateway.extensions.adx.file_client import AdxFileMixin
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed, AgentPreCreateError, AgentRuntime,
+    AgentFailure,
     AgentManager,
     BUILTIN_AGENT_TYPE,
+    classify_failure,
+    format_failure,
 )
 from agent_gateway.extensions.agentos.agentos_router.agentos_authenticator import (
     AgentOSAuthenticator,
@@ -190,7 +193,10 @@ class AdxRouterClient(AdxFileMixin, AgentOSRouterClient):
         try:
             runtime = await super()._resolve_agent(envelope, acquire=acquire, ws_ready=ws_ready, trace_id=trace_id)
         except AdxControlError as exc:
-            raise AgentCreateFailed(f"AGENT_CREATE_FAILED: {exc}") from exc
+            failure = classify_failure(exc)
+            raise AgentCreateFailed(
+                format_failure(failure), failure=failure,
+            ) from exc
         try:
             launch = self._control.config.builtin_launch or {}
             if 'network' in launch and runtime.info.agent_type == BUILTIN_AGENT_TYPE:
@@ -200,7 +206,18 @@ class AdxRouterClient(AdxFileMixin, AgentOSRouterClient):
             if acquire:
                 await asyncio.shield(self._release_after_network_failure(runtime))
             if isinstance(exc, AdxControlError):
-                raise AgentCreateFailed(f"AGENT_NETWORK_UPDATE_FAILED: {exc}") from exc
+                classified = classify_failure(exc, stage="network_update")
+                failure = AgentFailure(
+                    code="NETWORK_UPDATE_FAILED",
+                    message=classified.message,
+                    occurred_at=classified.occurred_at,
+                    attempts=classified.attempts,
+                    stage="network_update",
+                    retryable=classified.retryable,
+                )
+                raise AgentCreateFailed(
+                    format_failure(failure), failure=failure,
+                ) from exc
             raise
         return runtime
 

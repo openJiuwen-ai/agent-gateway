@@ -11,11 +11,19 @@ from typing import Any
 
 from e2a.models import E2AEnvelope
 
+from agent_gateway.extensions.agentos.agentos_router.backend import (
+    AgentApiError,
+    AgentCreateUncertainError,
+    AgentFailedError,
+    AgentGenerationMismatchError,
+    AgentTimeoutError,
+)
 from agent_gateway.extensions.agentos.agentos_router.logutil import (
     format_agentos,
     log_agentos,
 )
 from agent_gateway.extensions.agentos.agentos_router.models import (
+    AgentFailure,
     AgentInfo,
     AgentStatus,
     is_allowed_status_transition,
@@ -114,6 +122,10 @@ class AgentDeleted(RuntimeError):
 class AgentCreateFailed(RuntimeError):
     """Previous create failed; automatic retry is disabled to avoid double create."""
 
+    def __init__(self, message: str, *, failure: AgentFailure | None = None) -> None:
+        super().__init__(message)
+        self.failure = failure
+
 
 class AgentPreCreateError(ValueError):
     """Creator failed before any sandbox creation; safe to retry."""
@@ -133,6 +145,86 @@ class AgentSandboxCleanupExhausted(AgentRebuildPending):
 
 class AgentCreateInterrupted(asyncio.CancelledError):
     """The router can resume creation from its retained lifecycle state."""
+
+
+def _failure_message(exc: BaseException) -> str:
+    text = str(exc).strip() or type(exc).__name__
+    return text[:1000]
+
+
+def classify_failure(
+    exc: BaseException,
+    *,
+    stage: str = "create",
+    attempts: int = 1,
+) -> AgentFailure:
+    """Map a create failure to a stable category without changing its handling."""
+    if isinstance(exc, AgentCreateFailed) and exc.failure is not None:
+        return exc.failure
+
+    status = getattr(exc, "status_code", None)
+    name = type(exc).__name__
+    retryable = False
+
+    if isinstance(exc, AgentPreCreateError):
+        code = "PRE_CREATE_FAILED"
+        retryable = True
+    elif isinstance(exc, (AgentCreateInterrupted, asyncio.CancelledError)):
+        code = "CREATE_CANCELLED"
+        retryable = True
+    elif isinstance(exc, AgentCreateUncertainError):
+        code = "SANDBOX_CREATE_UNCERTAIN"
+        retryable = True
+    elif isinstance(exc, AgentCreatingTimeout):
+        code = "CREATE_TIMEOUT"
+        retryable = True
+    elif isinstance(exc, AgentTimeoutError):
+        code = "PLATFORM_TIMEOUT"
+        retryable = True
+    elif isinstance(exc, AgentFailedError):
+        code = "SANDBOX_START_FAILED"
+        retryable = True
+    elif isinstance(exc, AgentGenerationMismatchError):
+        code = "GENERATION_MISMATCH"
+        retryable = True
+    elif isinstance(exc, AgentApiError):
+        if status == 429:
+            code = "PLATFORM_RATE_LIMITED"
+            retryable = True
+        elif status == 408 or (isinstance(status, int) and status >= 500):
+            code = "PLATFORM_UNAVAILABLE"
+            retryable = True
+        elif isinstance(status, int) and 400 <= status < 500:
+            code = "PLATFORM_REJECTED"
+        else:
+            code = "PLATFORM_ERROR"
+    elif isinstance(exc, AgentDeleted):
+        code = "AGENT_DELETED"
+        retryable = True
+    elif isinstance(exc, AgentCreateFailed):
+        code = "CREATE_FAILED"
+    elif "Registry" in name:
+        code = "REGISTRY_UNAVAILABLE"
+        retryable = True
+    else:
+        code = "UNKNOWN"
+
+    return AgentFailure(
+        code=code,
+        message=_failure_message(exc),
+        occurred_at=time.time(),
+        attempts=max(1, int(attempts)),
+        stage=stage,
+        retryable=retryable,
+    )
+
+
+def format_failure(failure: AgentFailure, *, key_desc: str = "") -> str:
+    prefix = f"AGENT_CREATE_FAILED[{failure.code}]"
+    if key_desc:
+        prefix = f"{prefix} {key_desc}:"
+    flags = f"attempts={failure.attempts}, retryable={str(failure.retryable).lower()}"
+    return f"{prefix} {failure.message} ({flags})"
 
 
 @dataclass
@@ -187,6 +279,7 @@ class AgentRuntime:
         resolved.agent_type = base.agent_type
         resolved.status = AgentStatus.READY
         resolved.error = None
+        resolved.failure = None
         resolved.updated_at = time.time()
         return resolved
 
@@ -211,6 +304,7 @@ class AgentRuntime:
         ready = resolved.copy()
         ready.status = AgentStatus.READY
         ready.error = None
+        ready.failure = None
         ready.updated_at = time.time()
         self.info = ready
         if previous is not AgentStatus.READY:
@@ -221,12 +315,18 @@ class AgentRuntime:
         self.creating_event.set()
 
     def mark_failed(
-        self, exc: BaseException, *, reason: str = "create_failed",
+        self,
+        exc: BaseException,
+        *,
+        reason: str = "create_failed",
+        failure: AgentFailure | None = None,
     ) -> None:
         previous = self._check_transition(AgentStatus.FAILED, reason)
+        resolved_failure = failure or classify_failure(exc)
         failed = self.info.copy()
         failed.status = AgentStatus.FAILED
-        failed.error = str(exc)
+        failed.error = resolved_failure.message
+        failed.failure = resolved_failure
         failed.updated_at = time.time()
         self.info = failed
         if previous is not AgentStatus.FAILED:
@@ -401,6 +501,9 @@ class AgentManager:
 
     @staticmethod
     def _failed_message(runtime: AgentRuntime, key_desc: str) -> str:
+        failure = runtime.info.failure
+        if failure is not None:
+            return format_failure(failure, key_desc=key_desc)
         detail = str(runtime.info.error or "").strip() or "unknown error"
         return f"AGENT_CREATE_FAILED: {key_desc}: {detail}"
 
@@ -528,7 +631,8 @@ class AgentManager:
                         # still have provisioned a Environment sandbox; retrying
                         # here would spawn a second one.
                         raise AgentCreateFailed(
-                            self._failed_message(runtime, key_desc)
+                            self._failed_message(runtime, key_desc),
+                            failure=runtime.info.failure,
                         )
                     if not wait:
                         operation = current_request_trace()
@@ -582,7 +686,10 @@ class AgentManager:
             if runtime.is_deleted():
                 raise AgentDeleted(f"AGENT_DELETED: {key_desc}")
             if runtime.is_failed():
-                raise AgentCreateFailed(self._failed_message(runtime, key_desc))
+                raise AgentCreateFailed(
+                    self._failed_message(runtime, key_desc),
+                    failure=runtime.info.failure,
+                )
             if runtime.rebuild_pending is not None:
                 raise AgentRebuildPending(runtime.rebuild_pending)
 
@@ -831,7 +938,9 @@ class AgentManager:
         exc: BaseException,
         *,
         owner_runtime: AgentRuntime,
+        failure: AgentFailure | None = None,
     ) -> None:
+        resolved_failure = failure or classify_failure(exc)
         async with self._runtimes_lock:
             if self._runtimes.get(key) is not owner_runtime:
                 return
@@ -840,7 +949,9 @@ class AgentManager:
                 if isinstance(exc, asyncio.CancelledError)
                 else "create_failed"
             )
-            owner_runtime.mark_failed(exc, reason=reason)
+            owner_runtime.mark_failed(
+                exc, reason=reason, failure=resolved_failure,
+            )
         session_id = str(owner_runtime.info.metadata.get("session_id") or "")
         sandbox_id = str(owner_runtime.info.sandbox_id or "")
         fields = {
@@ -849,6 +960,9 @@ class AgentManager:
             "sandbox_id": sandbox_id,
             "agent_type": owner_runtime.info.agent_type,
             "error": type(exc).__name__,
+            "failure_code": resolved_failure.code,
+            "attempts": resolved_failure.attempts,
+            "retryable": str(resolved_failure.retryable).lower(),
             "key": AgentRuntime.format_key(key, self._key_fields),
         }
         if isinstance(exc, asyncio.CancelledError):
@@ -912,7 +1026,10 @@ class AgentManager:
             raise
         except asyncio.CancelledError as exc:
             await self._mark_creator_failed(
-                key, exc, owner_runtime=owner_runtime
+                key,
+                exc,
+                owner_runtime=owner_runtime,
+                failure=classify_failure(exc),
             )
             raise
         except AgentDeleted:
@@ -923,11 +1040,30 @@ class AgentManager:
                 rebuild_pending=str(exc) if isinstance(exc, AgentRebuildPending) else None,
             )
             raise
-        except Exception as exc:
+        except AgentCreateFailed as exc:
+            failure = exc.failure or classify_failure(exc)
             await self._mark_creator_failed(
-                key, exc, owner_runtime=owner_runtime
+                key,
+                exc,
+                owner_runtime=owner_runtime,
+                failure=failure,
             )
-            raise
+            raise AgentCreateFailed(
+                format_failure(failure, key_desc=key_desc),
+                failure=failure,
+            ) from exc
+        except Exception as exc:
+            failure = classify_failure(exc)
+            await self._mark_creator_failed(
+                key,
+                exc,
+                owner_runtime=owner_runtime,
+                failure=failure,
+            )
+            raise AgentCreateFailed(
+                format_failure(failure, key_desc=key_desc),
+                failure=failure,
+            ) from exc
         finally:
             if hasattr(owner_runtime, "_gateway_create_trace"):
                 delattr(owner_runtime, "_gateway_create_trace")
