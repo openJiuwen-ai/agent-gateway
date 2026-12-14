@@ -155,6 +155,8 @@ The same field **`method`** means different things by origin. It is **not** two 
 
 The gateway tracks in-flight ACP prompts by `sessionId`. Different sessions can run in parallel on one connection. A new prompt replaces earlier work in its own session, and `session/cancel` interrupts only the named session.
 
+`session/cancel` only affects an in-flight prompt owned by the calling connection. Cancellation from another connection is ignored, and a JSON-RPC request still receives `result: null`. A prompt's `stopReason: cancelled` acknowledges that the gateway has finished that prompt; the subsequent AgentServer interrupt is best-effort and does not guarantee that backend work has stopped.
+
 ---
 
 ## 4. `E2AEnvelope` field reference

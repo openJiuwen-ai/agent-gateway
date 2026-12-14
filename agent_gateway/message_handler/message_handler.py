@@ -1746,7 +1746,12 @@ class MessageHandler(ABC):
         return len(candidates)
 
     async def _notify_cancelled_acp_prompts(self, session_id: str, request_ids: list[str]) -> None:
-        """Finish each cancelled prompt by its own ID, before stream cleanup emits idle."""
+        """Finish each cancelled prompt by its own ID before stream cleanup emits idle.
+
+        This acknowledges local prompt cancellation, not AgentServer termination.
+        The subsequent AgentServer interrupt is best-effort: a failed interrupt
+        cannot revise a prompt that has already received its cancelled result.
+        """
         for rid in request_ids:
             if self._stream_channels.get(rid) == _ACP_CHANNEL_ID:
                 await self._send_interrupt_result_notification(
@@ -6175,8 +6180,9 @@ class MessageHandler(ABC):
                         )
 
                     elif intent == "cancel":
-                        # 必须 await AS interrupt：先推 success=True 会让 UI 以为已停，
-                        # 但亲和漂走时实际 killed=0；等真实结果再反馈（含 ws_id 寻址）。
+                        # Await AgentServer's actual result for the command response.
+                        # ACP prompts finish locally before that response; their
+                        # cancelled result does not confirm AgentServer termination.
                         await self._cancel_agent_work_for_session(
                             msg,
                             msg.session_id,

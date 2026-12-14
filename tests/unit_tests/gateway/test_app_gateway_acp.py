@@ -2593,6 +2593,10 @@ async def test_acp_jsonrpc_cancel_forwards_only_the_callers_session():
         await send(ws, session_id, "session/prompt", session_id, text=session_id)
 
     await send(other_ws, "foreign-cancel", "session/cancel", "session-a")
+    assert other_ws.sent_frames == [
+        {"jsonrpc": "2.0", "id": "foreign-cancel", "result": None},
+    ]
+    assert not any(msg.req_method == ReqMethod.CHAT_CANCEL for msg in seen)
     assert [ctx.session_id for ctx in server.get_acp_pending_request_contexts_for_test()] == [
         "session-a", "session-b",
     ]
@@ -2602,6 +2606,39 @@ async def test_acp_jsonrpc_cancel_forwards_only_the_callers_session():
     assert [msg.session_id for msg in cancels] == ["session-a"]
     assert [ctx.session_id for ctx in server.get_acp_pending_request_contexts_for_test()] == ["session-b"]
     assert {"jsonrpc": "2.0", "id": "session-a", "result": {"stopReason": "cancelled"}} in ws.sent_frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_during_dispatch", [False, True])
+async def test_acp_jsonrpc_cancel_finishes_prompt_once(interrupt_during_dispatch: bool) -> None:
+    server = build_server()
+    ws = FakeWebSocket()
+    prompts: list[Message] = []
+
+    async def on_message(msg: Message) -> None:
+        if msg.req_method == ReqMethod.CHAT_SEND:
+            prompts.append(msg)
+        elif msg.req_method == ReqMethod.CHAT_CANCEL and interrupt_during_dispatch:
+            prompt = prompts[0]
+            await server.send(Message(
+                id=prompt.id, type="event", channel_id="acp", session_id=prompt.session_id,
+                params={}, timestamp=time.time(), ok=True,
+                payload={"intent": "cancel", "success": True},
+                event_type=EventType.CHAT_INTERRUPT_RESULT,
+            ))
+
+    server.on_message(on_message)
+    for request_id, method in (("prompt", "session/prompt"), ("cancel", "session/cancel")):
+        await server.handle_raw_message_public(ws, json.dumps({
+            "jsonrpc": "2.0", "id": request_id, "method": method,
+            "params": {"sessionId": "session-a", "text": "go"},
+        }))
+
+    assert [frame for frame in ws.sent_frames if "result" in frame] == [
+        {"jsonrpc": "2.0", "id": "prompt", "result": {"stopReason": "cancelled"}},
+        {"jsonrpc": "2.0", "id": "cancel", "result": None},
+    ]
+    assert not server.get_acp_pending_request_contexts_for_test()
 
 
 @pytest.mark.asyncio
