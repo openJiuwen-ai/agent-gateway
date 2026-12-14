@@ -31,6 +31,10 @@ class GatewayWsClient:
         except Exception:  # noqa: BLE001 - 关闭失败不影响用例结论
             pass
 
+    def recv_frame(self, *, timeout: float) -> dict[str, Any]:
+        """Receive one frame, including events arriving after the final text."""
+        return json.loads(self._ws.recv(timeout=timeout))
+
     def request(
         self,
         method: str,
@@ -47,7 +51,7 @@ class GatewayWsClient:
         self._ws.send(json.dumps(frame))
         frames: list[dict[str, Any]] = []
         while True:
-            data = json.loads(self._ws.recv(timeout=timeout))
+            data = self.recv_frame(timeout=timeout)
             # 同一连接上可能残留上一条请求的 res（流式在终态事件提前返回）或
             # 服务端主动推送帧；按 id 过滤，避免把别的请求响应当成本次结果。
             if data.get("id") not in (None, rid):
