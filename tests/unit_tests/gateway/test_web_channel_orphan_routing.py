@@ -151,23 +151,26 @@ def _register_test_peer(
     channel._ws_by_id[peer._jiuwen_ws_id] = peer
 
 
-def _heartbeat_status_msg(
+def _heartbeat_msg(
+    event_type: EventType = EventType.CHAT_PROCESSING_STATUS,
     *,
     app_id: str | None = "app",
     user_id: str | None = None,
     routing: dict[str, str] | None = None,
+    payload: dict | None = None,
+    heartbeat: bool = True,
 ) -> Message:
+    metadata = {"ws_id": "original", "user_id": user_id, "routing": routing or {}}
+    if heartbeat:
+        metadata["automation"] = {"kind": "heartbeat", "job_id": "job", "run_id": "heartbeat-run"}
+    if payload is None:
+        payload = {"is_processing": False}
     return Message(
         id="heartbeat-run", type="event", channel_id="web", session_id="sess-1",
         app_id=app_id, params={}, timestamp=time.time(), ok=True,
-        event_type=EventType.CHAT_PROCESSING_STATUS,
-        payload={"event_type": "chat.processing_status", "is_processing": False},
-        metadata={
-            "ws_id": "original",
-            "user_id": user_id,
-            "routing": routing or {},
-            "automation": {"kind": "heartbeat", "job_id": "job", "run_id": "heartbeat-run"},
-        },
+        event_type=event_type,
+        payload={"event_type": event_type.value, **payload},
+        metadata=metadata,
     )
 
 
@@ -200,7 +203,7 @@ async def test_orphan_heartbeat_routes_to_one_matching_websocket(monkeypatch, ed
     _register_test_peer(channel, http_outbound, user_id=user_id, routing=routing)
 
     calls = await _capture_broadcast(channel)
-    await channel.send(_heartbeat_status_msg(user_id=user_id, routing=routing))
+    await channel.send(_heartbeat_msg(user_id=user_id, routing=routing))
 
     [(frame, peers)] = calls
     assert peers == {recipient}
@@ -213,7 +216,7 @@ async def test_heartbeat_deduplicates_route_keys_and_accepts_app_metadata(monkey
     recipient = _FakeWs("replacement")
     _register_test_peer(channel, recipient)
     _register_test_peer(channel, recipient, agent_id="another-agent")
-    msg = _heartbeat_status_msg(app_id=None)
+    msg = _heartbeat_msg(app_id=None)
     msg.metadata["app_id"] = "app"
     calls = await _capture_broadcast(channel)
 
@@ -238,7 +241,7 @@ async def test_orphan_heartbeat_drops_when_target_cannot_be_resolved(monkeypatch
         _register_test_peer(channel, _FakeWs(f"window-{index}"))
     calls = await _capture_broadcast(channel)
 
-    await channel.send(_heartbeat_status_msg(app_id=app_id))
+    await channel.send(_heartbeat_msg(app_id=app_id))
 
     assert calls == []
 
@@ -250,7 +253,7 @@ async def test_orphan_heartbeat_requires_complete_enterprise_identity(monkeypatc
     _register_test_peer(channel, _FakeWs("replacement"), user_id="owner", routing=routing)
     calls = await _capture_broadcast(channel)
 
-    await channel.send(_heartbeat_status_msg(user_id="owner", routing=routing))
+    await channel.send(_heartbeat_msg(user_id="owner", routing=routing))
 
     assert calls == []
 
@@ -263,7 +266,7 @@ async def test_live_heartbeat_keeps_its_original_target(monkeypatch) -> None:
     _register_test_peer(channel, _FakeWs("another-window"))
     calls = await _capture_broadcast(channel)
 
-    await channel.send(_heartbeat_status_msg())
+    await channel.send(_heartbeat_msg())
 
     [(_, peers)] = calls
     assert peers == {original}
@@ -280,6 +283,90 @@ async def test_orphan_ordinary_chat_cannot_use_heartbeat_fallback(monkeypatch) -
     await channel.send(msg)
 
     assert calls == []
+
+
+async def test_orphan_processing_status_requires_heartbeat_marker(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("replacement"))
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(heartbeat=False))
+
+    assert calls == []
+
+
+async def test_default_user_id_does_not_match_anonymous_websocket(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("anonymous"))
+    recipient = _FakeWs("default-user")
+    _register_test_peer(channel, recipient, user_id="default")
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(user_id="default"))
+
+    [(_, peers)] = calls
+    assert peers == {recipient}
+
+
+async def test_heartbeat_payload_user_id_does_not_authorize_fallback(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("claimed-user"), user_id="owner")
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(payload={"is_processing": False, "user_id": "owner"}))
+
+    assert calls == []
+
+
+async def test_orphan_heartbeat_prefers_a4p_rebound_over_unique_candidate(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("replacement"))
+    rebound = _FakeWs("authorizing-window")
+    channel._ws_by_id[rebound._jiuwen_ws_id] = rebound
+    channel.record_a4p_rebound("sess-1", rebound._jiuwen_ws_id)
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg())
+
+    [(_, peers)] = calls
+    assert peers == {rebound}
+
+
+async def test_orphan_heartbeat_prefers_reconnect_lineage_over_unique_candidate(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("replacement"))
+    successor = _FakeWs("reconnected-window")
+    # The existing lineage can route to this socket, but heartbeat fallback cannot.
+    _register_test_peer(channel, successor, app_id="other-app")
+    _bind_lineage(channel, "original", successor, "sess-1")
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg())
+
+    [(_, peers)] = calls
+    assert peers == {successor}
+
+
+@pytest.mark.parametrize("event_type", [EventType.CHAT_DELTA, EventType.CHAT_FINAL])
+async def test_orphan_heartbeat_routes_content_to_unique_candidate(monkeypatch, event_type) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    recipient = _FakeWs("replacement")
+    _register_test_peer(channel, recipient)
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(event_type, payload={"content": "heartbeat output"}))
+
+    [(frame, peers)] = calls
+    assert peers == {recipient}
+    assert frame["event"] == event_type.value
+    assert frame["payload"]["content"] == "heartbeat output"
+    assert frame["payload"]["metadata"]["automation"]["run_id"] == "heartbeat-run"
 
 
 async def test_orphan_stream_event_delivered_to_new_ws() -> None:
