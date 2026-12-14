@@ -1697,10 +1697,10 @@ def _async_handler(handler: Callable[..., Any], activation: _Activation) -> Call
             return await event_next(event)
         activation.enter(ops)
         try:
-            from agent_gateway.extensions_v2.business_models import BOUNDARIES
+            from agent_gateway.extensions_v2.business_models import EVENT_CONTRACTS
             from agent_gateway.extensions_v2.business_runtime import run_business_handler
 
-            if event.event_type in BOUNDARIES:
+            if event.event_type in EVENT_CONTRACTS:
                 return await run_business_handler(handler, activation, event, ops, event_next)
             result = handler(event, ops, event_next)
             if inspect.isawaitable(result):

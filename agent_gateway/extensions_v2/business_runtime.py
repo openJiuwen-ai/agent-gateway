@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agent_gateway.extensions_v2.business_models import (
-    BOUNDARIES, DirectResponse, NormalizeInput, NormalizedMessages, Rejected,
+    EVENT_CONTRACTS, DirectResponse, NormalizeInput, NormalizedMessages, Rejected,
 )
 
 
@@ -44,7 +44,7 @@ def validate_input(event_type: str, value: Any) -> bool:
     from agent_gateway.extensions_v2.business_models import BusinessContext, BusinessMessage
 
     return (
-        event_type in BOUNDARIES and isinstance(value, NormalizeInput)
+        event_type in EVENT_CONTRACTS and isinstance(value, NormalizeInput)
         and isinstance(value.context, BusinessContext) and isinstance(value.message, BusinessMessage)
         and isinstance(value.message.text, str) and isinstance(value.message.parts, tuple)
     )
@@ -53,7 +53,7 @@ def validate_input(event_type: str, value: Any) -> bool:
 def validate_result(event_type: str, value: Any) -> bool:
     from agent_gateway.extensions_v2.business_models import BusinessMessage
 
-    if not isinstance(value, BOUNDARIES[event_type][1]):
+    if not isinstance(value, EVENT_CONTRACTS[event_type][1]):
         return False
     if isinstance(value, DirectResponse):
         return isinstance(value.value, str) and (value.reason is None or isinstance(value.reason, str))
@@ -82,7 +82,7 @@ def register_business_events(bus: Any) -> None:
             raise TypeError("invalid native normalization result")
         return result
 
-    for event_type in BOUNDARIES:
+    for event_type in EVENT_CONTRACTS:
         bus.register_event_type(event_type, match_pattern_subset, core)
 
 
@@ -131,14 +131,14 @@ async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) 
         return Rejected("FORBIDDEN", "trusted context cannot be replaced")
     try:
         value = replace(deepcopy(current_value), **changes)
-        if not validate_input(event_type, value):
-            return Rejected("INVALID_ARGUMENT", "invalid normalization input")
-        result = await invocation.native(value)
-        if value.context != invocation.trusted_context:
-            return Rejected("FORBIDDEN", "trusted context cannot be modified")
-        return result if validate_result(event_type, result) else Rejected("INTERNAL_ERROR", "invalid normalization result")
-    except Exception:
-        return Rejected("INTERNAL_ERROR", "normalization operation failed")
+    except TypeError:
+        return Rejected("INVALID_ARGUMENT", "invalid normalization input")
+    if not validate_input(event_type, value):
+        return Rejected("INVALID_ARGUMENT", "invalid normalization input")
+    result = await invocation.native(value)
+    if value.context != invocation.trusted_context:
+        return Rejected("FORBIDDEN", "trusted context cannot be modified")
+    return result if validate_result(event_type, result) else Rejected("INTERNAL_ERROR", "invalid normalization result")
 
 
 async def run_business_handler(handler: Any, activation: Any, event: Any, ops: Any, event_next: Any) -> Any:

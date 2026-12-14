@@ -1,8 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
-import json
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -14,7 +12,6 @@ from agent_gateway.extensions_v2.business_models import (
 from agent_gateway.extensions_v2.business_runtime import (
     invoke_business, register_business_events, run_business_handler, execute_operation,
 )
-from agent_gateway.message_handler.message_handler import MessageHandler
 
 
 class Bus:
@@ -209,3 +206,22 @@ async def test_native_domain_error_propagates_through_handler():
 
     with pytest.raises(DomainError):
         await invoke_business('gateway.message_normalize', request(), native, runtime=runtime(handler))
+
+
+@pytest.mark.asyncio
+async def test_ops_native_domain_error_is_not_folded():
+    class DomainError(Exception):
+        code = 'HISTORY_MISMATCH'
+
+    async def handler(event, ops, next_handler):
+        try:
+            await execute_operation(ops, 'gateway.message_normalize', {})
+        except DomainError:
+            return Rejected('PROPAGATED', 'domain error escaped ops')
+        return Rejected('FOLDED', 'domain error was swallowed')
+
+    async def native(value):
+        raise DomainError('bad history')
+
+    result = await invoke_business('gateway.message_normalize', request(), native, runtime=runtime(handler))
+    assert result.code == 'PROPAGATED'

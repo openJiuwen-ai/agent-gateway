@@ -136,6 +136,7 @@ Gateway 过了提交点会先完成收尾再抛出取消，调用方收到的仍
 | 事件 | 输入 | 输出 | CORE 默认 |
 | --- | --- | --- | --- |
 | `gateway.request` | `GatewayRequestInput` | `GatewayRequestOutput` | 校验 method，`forward` |
+| `gateway.message_normalize` | `NormalizeInput` | `NormalizedMessages` / `Rejected` / `Dropped` / `DirectResponse` | 调用原生转换一次；扩展可接管、改写、丢弃或直接应答，受信上下文不可替换 |
 | `gateway.handshake` | `GatewayHandshakeInput` | `GatewayHandshakeOutput` | CORE 显式返回无意见：`handled=false`、`allow=true`，调用方沿用 V1 握手钩子 |
 | `gateway.connect` | `GatewayConnectInput` | `GatewayConnectOutput` | `allow`；处理器提供的 `context` 写入连接上下文，`welcome` 按连接下发一次（[S_12](S_12_gateway-transport-events-and-ops.md)） |
 | `gateway.response` | `GatewayResponseInput` | `GatewayResponseOutput` | `forward`；`replace` 为整帧替换，`drop` 丢弃（S_12） |

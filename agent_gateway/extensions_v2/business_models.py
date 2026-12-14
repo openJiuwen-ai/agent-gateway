@@ -56,6 +56,7 @@ class NormalizedMessages:
 
 
 EVENT_MESSAGE_NORMALIZE = "gateway.message_normalize"
-BOUNDARIES = {
+# Event type -> (input model, allowed result types) used by business event validation.
+EVENT_CONTRACTS = {
     EVENT_MESSAGE_NORMALIZE: (NormalizeInput, (NormalizedMessages, Rejected, Dropped, DirectResponse)),
 }
