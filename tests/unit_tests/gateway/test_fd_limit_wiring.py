@@ -23,7 +23,11 @@ def _set_runtime_profile(monkeypatch: pytest.MonkeyPatch, profile: str) -> None:
 
 @pytest.mark.parametrize(
     ("profile", "expected"),
-    [("agentos", ["raise", "log", "serve"]), ("", ["serve"]), ("desktop", ["serve"])],
+    [
+        ("agentos", ["raise", "log", "lock", "serve"]),
+        ("", ["lock", "serve"]),
+        ("desktop", ["lock", "serve"]),
+    ],
 )
 def test_main_handles_fd_limit_only_in_agentos_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, profile: str, expected: list[str],
@@ -39,6 +43,11 @@ def test_main_handles_fd_limit_only_in_agentos_runtime(
         order.append("serve")
         raise _StopBeforeServing
 
+    def workspace_lock(path: Path) -> nullcontext:
+        assert path == tmp_path
+        order.append("lock")
+        return nullcontext()
+
     monkeypatch.setenv("JIUWENSWARM_HOME", str(tmp_path))
     _set_runtime_profile(monkeypatch, profile)
     monkeypatch.setattr(sys, "argv", ["agent-gateway"])
@@ -49,7 +58,8 @@ def test_main_handles_fd_limit_only_in_agentos_runtime(
     monkeypatch.setattr(mcp_remote, "install", lambda: None)
     monkeypatch.setattr(app_gateway, "install_crash_exit_handler", lambda name: None)
     monkeypatch.setattr(app_gateway, "install_async_dump_handler", lambda name: None)
-    monkeypatch.setattr(lifecycle, "gateway_workspace_lock", lambda path: nullcontext())
+    monkeypatch.setattr(app_gateway, "get_user_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(lifecycle, "gateway_workspace_lock", workspace_lock)
     monkeypatch.setattr(app_gateway, "_run_with_shutdown_signals", stop_before_serving)
 
     with pytest.raises(_StopBeforeServing):
@@ -59,7 +69,7 @@ def test_main_handles_fd_limit_only_in_agentos_runtime(
 
 
 @pytest.mark.parametrize("agentos", [True, False])
-async def test_run_single_starts_fd_monitor_only_in_agentos_runtime(
+async def test_run_single_runs_fd_monitor_only_in_agentos_runtime(
     monkeypatch: pytest.MonkeyPatch, agentos: bool,
 ) -> None:
     from agent_gateway.application import single
@@ -67,12 +77,16 @@ async def test_run_single_starts_fd_monitor_only_in_agentos_runtime(
     from agent_gateway.cron import proactive_cron_sync
 
     _set_runtime_profile(monkeypatch, "agentos" if agentos else "")
-    started: list[str] = []
+    events: list[str] = []
 
     class FakeMonitor:
         async def run(self) -> None:
-            started.append("run")
-            await asyncio.Event().wait()
+            events.append("run")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                events.append("cancelled")
+                raise
 
     monkeypatch.setattr(single, "FdPressureMonitor", FakeMonitor)
     shutdown = asyncio.Event()
@@ -132,4 +146,4 @@ async def test_run_single_starts_fd_monitor_only_in_agentos_runtime(
         connect_with_retry=AsyncMock(),
     )
 
-    assert started == (["run"] if agentos else [])
+    assert events == (["run", "cancelled"] if agentos else [])

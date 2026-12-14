@@ -94,14 +94,17 @@ def test_kernel_nofile_ceiling_falls_back_when_unreadable(monkeypatch: pytest.Mo
     assert fd_limits._kernel_nofile_ceiling() == fd_limits._FINITE_NOFILE_CEILING
 
 
-def test_raise_nofile_soft_limit_reports_failure_instead_of_raising(fake_resource: SimpleNamespace) -> None:
-    fake_resource.fail = PermissionError("not allowed")
+@pytest.mark.parametrize("error", [PermissionError("not allowed"), RuntimeError("unexpected")])
+def test_raise_nofile_soft_limit_reports_failure_instead_of_raising(
+    fake_resource: SimpleNamespace, error: Exception,
+) -> None:
+    fake_resource.fail = error
 
     result = fd_limits.raise_nofile_soft_limit()
 
     assert result is not None
     assert (result.soft, result.hard, result.previous_soft) == (1024, 524288, None)
-    assert result.error is not None and "PermissionError" in result.error
+    assert result.error is not None and type(error).__name__ in result.error
 
 
 def test_raise_nofile_soft_limit_is_none_without_resource(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,7 +156,8 @@ def test_fd_usage_counts_the_process_fd_table() -> None:
 
     assert usage is not None
     assert usage.used > 0
-    assert usage.soft > usage.used
+    # A negative soft limit means unlimited, and usage may sit exactly at a finite one.
+    assert usage.soft < 0 or usage.soft >= usage.used
 
 
 def test_fd_pressure_monitor_warns_once_per_crossing(

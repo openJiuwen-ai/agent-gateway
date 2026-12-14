@@ -67,7 +67,7 @@ def raise_nofile_soft_limit() -> NofileLimit | None:
 
     try:
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - startup must not depend on this raise
         return NofileLimit(soft=0, hard=0, error=repr(exc))
 
     target = hard
@@ -78,7 +78,7 @@ def raise_nofile_soft_limit() -> NofileLimit | None:
         return NofileLimit(soft=soft, hard=hard)
     try:
         resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
-    except (OSError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001 - startup must not depend on this raise
         return NofileLimit(soft=soft, hard=hard, error=repr(exc))
     return NofileLimit(soft=target, hard=hard, previous_soft=soft)
 
@@ -161,7 +161,7 @@ class FdPressureMonitor:
             # An unlimited soft limit cannot be approached.
             return False
         over = usage.used > usage.soft * self._threshold
-        used_pct = 100.0 * usage.used / usage.soft if usage.soft > 0 else 0.0
+        used_pct = 100.0 * usage.used / usage.soft
         if over and not self._over_threshold:
             logger.warning(
                 "[App] fd usage high: used=%s soft=%s used_pct=%.1f%% threshold_pct=%.0f%% "
@@ -181,6 +181,7 @@ class FdPressureMonitor:
         while True:
             await asyncio.sleep(self._interval_seconds)
             try:
-                self.check()
+                # Counting descriptors reads the whole fd table; keep it off the event loop.
+                await asyncio.to_thread(self.check)
             except Exception:  # noqa: BLE001 - monitoring must never stop the loop
                 logger.exception("[App] fd usage check failed")
