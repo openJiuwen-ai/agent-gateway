@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "package_type": "extension",
+  "package": {
+    "id": "demo.normalize",
+    "version": "1.0.0",
+    "domain": "gateway"
+  },
+  "extensions": [
+    {
+      "id": "message_normalize",
+      "runtime": "backend",
+      "module": "message_normalize/extension.py"
+    }
+  ],
+  "display": {
+    "name": {
+      "zh": "消息归一化示例",
+      "en": "Message normalize demo"
+    }
+  }
+}
