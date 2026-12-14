@@ -6,9 +6,9 @@ from typing import TYPE_CHECKING, Any
 
 from agent_gateway.channel_manager.base import BaseChannel, ChannelMetadata
 from agent_gateway.channel_manager.channel_manager import ChannelManager
-from agent_gateway.channel_manager.web.web_connect import WebChannel
 
 if TYPE_CHECKING:
+    from agent_gateway.channel_manager.web.web_connect import WebChannel
     from agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect import (
         XiaoyiChannel, XiaoyiChannelConfig,
     )
@@ -65,7 +65,11 @@ def __getattr__(name: str) -> Any:
     initializing this package would load every SDK at process start even when
     none of these channels is enabled, so each export is resolved lazily.
     """
-    if name in ("XiaoyiChannel", "XiaoyiChannelConfig"):
+    if name == "WebChannel":
+        from agent_gateway.channel_manager.web.web_connect import WebChannel
+
+        exports = {"WebChannel": WebChannel}
+    elif name in ("XiaoyiChannel", "XiaoyiChannelConfig"):
         from agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_connect import (
             XiaoyiChannel, XiaoyiChannelConfig,
         )

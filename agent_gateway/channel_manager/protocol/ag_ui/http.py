@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import aclosing
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import anyio
 from ag_ui.core import (
-    RunAgentInput, RunErrorEvent, RunFinishedEvent, RunStartedEvent,
+    BaseEvent, RunAgentInput, RunErrorEvent, RunFinishedEvent, RunStartedEvent,
     TextMessageContentEvent, TextMessageEndEvent, TextMessageStartEvent,
 )
 from ag_ui.encoder import EventEncoder
@@ -24,6 +25,13 @@ from agent_gateway.common.security.ws_origin import (
     is_allowed_browser_origin,
     is_origin_check_enabled,
 )
+from agent_gateway.extensions_v2.business_models import (
+    AdmissionInput, Admitted, AnonymousPrincipal, BoundSession, BusinessContext,
+    DeliveryInput, DeliveryPlan, DirectResponse, Dropped, IdentityInput, NormalizeInput, ProjectInput,
+    ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected, ResolvedPrincipal,
+    SessionBindInput,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from .adapter import assemble_input, input_message, normalize_input, validate_run
 from .backend import E2ABackend
 from .events import EXECUTION_STATUS, EventMapper, execution_state
@@ -55,17 +63,30 @@ def _cors_headers(request: Request) -> dict[str, str]:
     return headers
 
 
-async def _principal(channel: Any, request: Request) -> str:
-    result = await channel.authenticate_handshake(
-        path=RUN_PATH, headers=request.headers,
-        remote=request.client.host if request.client else "", channel="web",
-    )
-    if result is None:
-        return ANONYMOUS_PRINCIPAL
-    identity = str(getattr(result, "user_id", "") or "").strip()
-    if not bool(getattr(result, "success", False)) or not identity:
-        raise AGUIError("Unauthorized", "UNAUTHORIZED", 401)
-    return identity
+def _checked(result: Any) -> Any:
+    if isinstance(result, Rejected):
+        status = 401 if result.code == "UNAUTHORIZED" else 500 if result.code == "INTERNAL_ERROR" else 403
+        raise AGUIError(result.message or result.code, result.code, status)
+    return result
+
+
+async def _principal(channel: Any, request: Request) -> Any:
+    async def native(value):
+        result = await channel.authenticate_handshake(
+            path=RUN_PATH, headers=request.headers,
+            remote=request.client.host if request.client else "", channel="web",
+        )
+        if result is None:
+            return AnonymousPrincipal()
+        identity = str(getattr(result, "user_id", "") or "").strip()
+        if not bool(getattr(result, "success", False)) or not identity:
+            return Rejected("UNAUTHORIZED", "Unauthorized")
+        return ResolvedPrincipal(identity, provenance="authenticated")
+
+    return _checked(await invoke_business(
+        "gateway.identity_resolve",
+        IdentityInput(BusinessContext("ag-ui", "http"), "ag-ui"), native,
+    ))
 
 
 async def _read_run(request: Request) -> RunAgentInput:
@@ -83,6 +104,10 @@ async def _read_run(request: Request) -> RunAgentInput:
 
 def _verify_history(thread: dict, records: list[dict]) -> None:
     for message in thread["messages"]:
+        # Locally answered turns never reach the host, so they cannot be checked
+        # against host history; the client still replays them on the next run.
+        if message.get("local"):
+            continue
         matched = any(
             (message["role"] in ("user", "assistant")
                 and record.get("request_id") == message["request_id"]
@@ -145,42 +170,82 @@ def attach_ag_ui_routes(
         thread = None
         run = None
         principal = ""
+        original_thread = None
         try:
             headers.update(_cors_headers(request))
-            principal = await _principal(channel, request)
+            identity = await _principal(channel, request)
+            principal = identity.principal_id if isinstance(identity, ResolvedPrincipal) else ANONYMOUS_PRINCIPAL
+            context = BusinessContext(
+                "ag-ui", "run", principal_id=principal,
+                tenant_id=identity.tenant_id if isinstance(identity, ResolvedPrincipal) else None,
+                provenance=identity.provenance if isinstance(identity, ResolvedPrincipal) else "anonymous",
+                attributes=identity.attributes,
+            )
+
+            async def admit(value):
+                return Admitted()
+
+            admission = _checked(await invoke_business(
+                "gateway.admission_decide", AdmissionInput(context, "run"), admit,
+            ))
+            context = replace(context, attributes={**context.attributes, **admission.attributes})
             run = await _read_run(request)
             validate_run(run)
             db = get_store()
-            thread = db.claim(principal, run.thread_id, run.run_id)
-            from agent_gateway.extensions_v2.business_models import (
-                BusinessContext, DirectResponse, Dropped, NormalizeInput, Rejected,
-            )
-            from agent_gateway.extensions_v2.business_runtime import invoke_business
-
-            context = BusinessContext(
-                "ag-ui", "message_normalize", principal_id=principal,
-                provenance="authenticated" if principal != ANONYMOUS_PRINCIPAL else "anonymous",
-            )
-
-            async def native(value):
-                return normalize_input(value.message, thread)
-
-            normalized = await invoke_business(
-                "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
-            )
-            terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
+            normalized = None
             params = None
             added = []
-            if not terminal_input:
-                params, added = assemble_input(run, thread, normalized)
+
+            async def normalize():
+                nonlocal normalized, params, added
+
+                async def native(value):
+                    return normalize_input(value.message, thread)
+
+                normalized = await invoke_business(
+                    "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
+                )
+                if not isinstance(normalized, (DirectResponse, Dropped, Rejected)):
+                    params, added = assemble_input(run, thread, normalized)
+
+            async def bind(value):
+                nonlocal thread, original_thread
+                thread = db.claim(principal, run.thread_id, run.run_id)
+                original_thread = deepcopy(thread)
+                created = thread["session_id"] is None and value.session_id is None
+                if value.session_id is not None:
+                    thread["session_id"] = value.session_id
+                await normalize()
+                if isinstance(normalized, (DirectResponse, Dropped, Rejected)):
+                    return BoundSession(thread["session_id"] or "")
                 if thread["session_id"] is None:
                     thread["session_id"] = await backend.create(principal, thread["create_token"])
-                    db.save(principal, run.thread_id, thread)
-                elif thread["messages"]:
-                    _verify_history(thread, await backend.history(principal, thread["session_id"]))
+                return BoundSession(thread["session_id"], created)
+
+            bound = _checked(await invoke_business(
+                "gateway.session_bind_decide",
+                SessionBindInput(context, "thread", metadata={"thread_id": run.thread_id, "run_id": run.run_id}), bind,
+            ))
+            if thread is None:
+                # A takeover owns its mapping; only the local execution claim is acquired here.
+                thread = db.claim(principal, run.thread_id, run.run_id)
+                original_thread = deepcopy(thread)
+            if normalized is None:
+                await normalize()
+            terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
+            if not terminal_input and not bound.session_id:
+                raise AGUIError("empty session binding", "INVALID_BINDING", 502)
+            if not terminal_input:
+                thread["session_id"] = bound.session_id
+                context = replace(context, session_id=bound.session_id)
+            if not terminal_input and thread["messages"]:
+                _verify_history(thread, await backend.history(principal, bound.session_id))
+            if terminal_input:
+                thread = original_thread
+            db.save(principal, run.thread_id, thread)
         except BaseException as exc:
             if thread is not None and run is not None:
-                get_store().save(principal, run.thread_id, thread, release=True)
+                get_store().save(principal, run.thread_id, original_thread, release=True)
             if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
                 raise
             if isinstance(exc, AGUIError):
@@ -190,20 +255,67 @@ def attach_ag_ui_routes(
 
         encoder = EventEncoder(accept=request.headers.get("accept"))
         entered = False
+        recipient = RecipientSpec("ag-ui", run.run_id, run.thread_id)
+
+        async def delivery(event, payload):
+            async def native(value):
+                return DeliveryPlan(value.targets)
+
+            plan = _checked(await invoke_business(
+                "gateway.delivery_decide",
+                DeliveryInput(context, event, payload, (recipient,)), native,
+            ))
+            if isinstance(plan, Dropped) or not plan.targets:
+                return False
+            if plan.targets != (recipient,):
+                raise AGUIError("AG-UI response cannot deliver to another recipient", "NOT_SUPPORTED", 502)
+            return True
+
+        async def project(mapper, payload):
+            if not await delivery(str(payload.get("event_type", "")), payload):
+                return mapper, []
+            async def native(value):
+                candidate = deepcopy(mapper)
+                return ProjectedFrames(tuple(
+                    ProtocolFrame(event.type, event) for event in candidate.consume(deepcopy(value.payload))
+                ))
+
+            result = _checked(await invoke_business(
+                "gateway.event_project",
+                ProjectInput(context, str(payload.get("event_type", "")), deepcopy(payload), recipient), native,
+            ))
+            if isinstance(result, Dropped):
+                return mapper, []
+            frames = []
+            for frame in result.frames:
+                if not isinstance(frame.payload, BaseEvent) or frame.event != frame.payload.type:
+                    raise AGUIError("invalid AG-UI projection", "INVALID_PROJECTION", 502)
+                event = frame.payload
+                encoder.encode(event)
+                frames.append(event)
+            if not frames:
+                return mapper, []
+            candidate = deepcopy(mapper)
+            candidate.accept_frames(frames, payload)
+            return candidate, frames
+
+        async def encode_output(event):
+            if await delivery(str(event.type), event):
+                return encoder.encode(event)
+            return None
 
         async def events():
             nonlocal entered
             entered = True
-            mapper = EventMapper(
-                run.thread_id, run.run_id, thread["request_id"],
-                params["client_tools"] if params else [],
-            )
+            mapper = EventMapper(run.thread_id, run.run_id, thread["request_id"], params["client_tools"] if params else [])
             accepted = False
             committed = False
             dispatched = False
             rejected = False
             try:
-                yield encoder.encode(RunStartedEvent(thread_id=run.thread_id, run_id=run.run_id, protocol_version="1.0"))
+                started = await encode_output(RunStartedEvent(thread_id=run.thread_id, run_id=run.run_id, protocol_version="1.0"))
+                if started is not None:
+                    yield started
                 if terminal_input:
                     if isinstance(normalized, Rejected):
                         raise AGUIError(normalized.message or normalized.code, normalized.code)
@@ -217,7 +329,9 @@ def attach_ag_ui_routes(
                                 TextMessageContentEvent(message_id=thread["request_id"], delta=value),
                                 TextMessageEndEvent(message_id=thread["request_id"]),
                             ):
-                                yield encoder.encode(event)
+                                encoded = await encode_output(event)
+                                if encoded is not None:
+                                    yield encoded
                     # DirectResponse 和 Dropped 都已消费本次输入：登记客户端已发送的
                     # 消息、清空待提交的工具批，避免下一次 run 因历史不同步或
                     # pending 残留而永久失败。
@@ -225,15 +339,18 @@ def attach_ag_ui_routes(
                         ref = {"id": message.id, "role": message.role, "request_id": thread["request_id"]}
                         if message.role == "tool":
                             ref["tool_call_id"] = message.tool_call_id
+                        ref["local"] = True
                         thread["messages"].append(ref)
                     if isinstance(normalized, DirectResponse):
                         thread["messages"].append({
                             "id": thread["request_id"], "role": "assistant",
-                            "request_id": thread["request_id"],
+                            "request_id": thread["request_id"], "local": True,
                         })
                     thread["pending"] = []
                     db.save(principal, run.thread_id, thread)
-                    yield encoder.encode(RunFinishedEvent(thread_id=run.thread_id, run_id=run.run_id))
+                    finished = await encode_output(RunFinishedEvent(thread_id=run.thread_id, run_id=run.run_id))
+                    if finished is not None:
+                        yield finished
                     return
                 dispatched = True
                 async with asyncio.timeout(config.execution_timeout):
@@ -259,7 +376,8 @@ def attach_ag_ui_routes(
                                 continue
                             if not accepted:
                                 raise AGUIError("host did not confirm input acceptance", "HOST_PROTOCOL_ERROR", 502)
-                            for event in mapper.consume(payload):
+                            mapper, projected = await project(mapper, payload)
+                            for event in projected:
                                 if isinstance(event, RunFinishedEvent):
                                     terminal = event
                                 else:
@@ -279,10 +397,13 @@ def attach_ag_ui_routes(
                 if isinstance(exc, TimeoutError):
                     exc = AGUIError("execution timed out", "EXECUTION_TIMEOUT", 504)
                 logger.warning("AG-UI execution failed request_id=%s code=%s", thread["request_id"], getattr(exc, "code", "INTERNAL_ERROR"))
-                yield encoder.encode(RunErrorEvent(
+                error = RunErrorEvent(
                     message=str(exc) if isinstance(exc, AGUIError) else "Gateway execution failed",
                     code=exc.code if isinstance(exc, AGUIError) else "INTERNAL_ERROR",
-                ))
+                )
+                encoded = await encode_output(error)
+                if encoded is not None:
+                    yield encoded
             finally:
                 # Shield cleanup from Starlette's disconnect cancellation scope.
                 # The persistent claim remains held if targeted cancel fails.

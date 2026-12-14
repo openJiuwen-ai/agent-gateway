@@ -4006,57 +4006,81 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         )
 
     async def _path_select_directory(ws, req_id, params, session_id, user_id=None):
-        """在 AgentServer 注入目录内选择项目目录（决策 D3：返回 AgentServer 侧绝对路径）。
+        """Select a directory through the replaceable southbound control boundary."""
+        from collections.abc import Mapping
+        from copy import deepcopy
 
-        经统一薄代理 E2A 转发目标 AgentServer（WorkspaceFileAdapter
-        PATH_SELECT_DIRECTORY，注入 workspace 内解析/校验，越界返回 BAD_REQUEST）。
-        """
         from e2a.message import ReqMethod
 
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        # A local single-user deployment historically opened a native picker in
-        # the Gateway process.  Keep that UI contract there; AgentOS cannot use
-        # a deployment-side picker because it would expose the wrong machine and
-        # user directory.
-        resolved_client = _resolve(agent_client)
-        if policies(resolved_client).native_file_picker:
-            if not isinstance(params, dict):
-                params = {}
-            initial_dir = params.get("initial_dir")
-            if initial_dir is not None and not isinstance(initial_dir, str):
-                await channel.send_response(
-                    ws, req_id, ok=False, error="initial_dir must be string", code="BAD_REQUEST",
-                )
-                return
-            from agent_gateway.channel_manager.web.directory_picker import (
-                select_directory_native,
-            )
-            try:
-                selected = await asyncio.to_thread(
-                    select_directory_native,
-                    initial_dir=initial_dir.strip() if isinstance(initial_dir, str) else None,
-                )
-            except Exception as exc:  # noqa: BLE001
-                await channel.send_response(ws, req_id, ok=False, error=str(exc), code="UNSUPPORTED")
-                return
-            await channel.send_response(
-                ws, req_id, ok=True,
-                payload={"path": selected, "cancelled": not bool(selected)},
-            )
-            return
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=resolved_client,
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PATH_SELECT_DIRECTORY,
-            label="path.select_directory",
+        from agent_gateway.common.request_identity import apply_routing_metadata
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, ControlInput, ControlValue, Rejected,
         )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+        from agent_gateway.routing.e2a_proxy import fetch_agent_unary
+
+        resolved_client = _resolve(agent_client)
+        native_picker = policies(resolved_client).native_file_picker
+        routing_metadata = deepcopy(apply_routing_metadata(None, getattr(ws, "_web_routing", None)))
+        context = BusinessContext(
+            protocol="web", phase="southbound_control", principal_id=user_id or None,
+            session_id=session_id or None,
+        )
+
+        async def native(value):
+            if value.context != context:
+                return Rejected("FORBIDDEN", "trusted context cannot be replaced")
+            if value.operation != "path.select_directory" or value.target is not None:
+                return Rejected("NOT_SUPPORTED", "unsupported native control operation or target")
+            if not isinstance(value.args, Mapping):
+                return Rejected("BAD_REQUEST", "invalid path.select_directory arguments")
+            args = dict(value.args)
+            initial_dir = args.get("initial_dir")
+            if initial_dir is not None and not isinstance(initial_dir, str):
+                return Rejected("BAD_REQUEST", "initial_dir must be string")
+            if native_picker:
+                from agent_gateway.channel_manager.web.directory_picker import select_directory_native
+
+                try:
+                    selected = await asyncio.to_thread(
+                        select_directory_native,
+                        initial_dir=initial_dir.strip() if isinstance(initial_dir, str) else None,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    return Rejected("UNSUPPORTED", str(exc))
+                return ControlValue({"path": selected, "cancelled": not bool(selected)})
+            if user_id:
+                args.pop("user_id", None)
+            ok, payload = await fetch_agent_unary(
+                agent_client=resolved_client,
+                req_method=ReqMethod.PATH_SELECT_DIRECTORY,
+                params=args,
+                session_id=session_id,
+                user_id=user_id,
+                channel_id=channel.channel_id,
+                label="path.select_directory",
+                metadata=deepcopy(routing_metadata),
+            )
+            if not ok:
+                return Rejected(payload["code"], payload["error"])
+            return ControlValue(payload)
+
+        try:
+            result = await invoke_business(
+                "gateway.southbound_control",
+                ControlInput(context, "path.select_directory", dict(params) if isinstance(params, dict) else {}),
+                native,
+            )
+        except Exception as exc:  # noqa: BLE001
+            result = Rejected("INTERNAL_ERROR", str(exc))
+        if isinstance(result, Rejected):
+            await channel.send_response(ws, req_id, ok=False, error=result.message, code=result.code)
+        elif isinstance(result, ControlValue):
+            await channel.send_response(ws, req_id, ok=True, payload=result.value)
+        else:
+            await channel.send_response(
+                ws, req_id, ok=False, error="invalid path.select_directory result", code="INTERNAL_ERROR",
+            )
 
     async def _path_select_files(ws, req_id, params, session_id, user_id=None):
         """枚举 AgentServer 注入目录下的可上传文件（决策 D3：返回 AgentServer 侧绝对路径）。

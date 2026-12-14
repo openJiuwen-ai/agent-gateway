@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from copy import deepcopy
 import os
 import re
 import secrets
@@ -60,6 +61,11 @@ from agent_gateway.common.mode_matrix import (
     is_team_mode,
 )
 from agent_gateway.common.cron_events import CRON_SESSION_STREAM_KEY
+from agent_gateway.extensions_v2.business_models import (
+    BoundSession, BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizeInput,
+    NormalizedMessages, Rejected, SessionBindInput,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.hooks.handler import GatewayHookHandler
 from agent_gateway.im_pipeline.session_input import (
     prepare_im_session_input,
@@ -99,11 +105,6 @@ from agent_gateway.runtime.session_input import (
 )
 
 from agent_gateway.channel_manager.persistent_events import FeishuInboundEvent, InboundDisposition
-from agent_gateway.extensions_v2.business_models import (
-    BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizedMessages,
-    NormalizeInput, Rejected,
-)
-from agent_gateway.extensions_v2.business_runtime import invoke_business
 
 logger = logging.getLogger(__name__)
 
@@ -1467,12 +1468,145 @@ class MessageHandler(ABC):
         self._channel_states[key] = state
         return state
 
+    def _message_business_context(self, msg: "Message", phase: str) -> BusinessContext:
+        identity = (msg.metadata or {}).get("gateway_identity")
+        if identity is None:
+            identity = {"principal_id": msg.user_id}
+        return BusinessContext(
+            protocol=self._resolve_control_channel_type(msg), phase=phase,
+            session_id=msg.session_id, principal_id=identity.get("principal_id"),
+            tenant_id=identity.get("tenant_id"), provenance=identity.get("provenance", "anonymous"),
+            attributes=dict(identity.get("attributes") or {}),
+        )
+
+    async def _decide_channel_session(
+        self, msg: "Message", intent: str, state: ChannelControlState | None = None,
+        *, persist_session: bool = False,
+    ) -> str:
+        value = SessionBindInput(
+            self._message_business_context(msg, "session_bind"),
+            intent, msg.session_id if intent == "alias" else None,
+            metadata={
+                "conversation_id": msg.session_id,
+                "params": dict(msg.params or {}), "metadata": dict(msg.metadata or {}),
+                "persist_session": persist_session,
+                "mode": state.mode.value if state else None,
+            },
+        )
+        candidate = deepcopy(msg)
+        binding_state = state
+        binding_key = None
+        alias_key = None
+        alias_locked = False
+        allocated = False
+        binding_input = value
+
+        def prepare_inbound(conversation_id):
+            nonlocal binding_state, binding_key
+            binding_key = self._get_channel_state_key(candidate.channel_id, conversation_id)
+            binding_state = self._channel_states.get(binding_key)
+            if binding_state is None:
+                binding_state = self._get_channel_default_state(candidate.channel_id)
+            identity_key = self._extract_identity_tuple(candidate)
+            if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
+                return self._session_map.find_session_id(*identity_key)
+            return binding_state.session_id
+
+        async def native(current: SessionBindInput):
+            nonlocal alias_key, alias_locked, allocated, binding_input
+            binding_input = current
+            candidate.session_id = current.session_id
+            candidate.params = dict(current.metadata.get("params") or {})
+            candidate.metadata = dict(current.metadata.get("metadata") or {})
+            if current.intent == "create":
+                mode = current.metadata.get("mode") or candidate.params.get("mode") or "agent"
+                create_state = ChannelControlState(mode=channel_mode_from_str(mode))
+                sid = current.session_id
+                if not sid:
+                    sid = await self._create_channel_session(
+                        candidate, create_state,
+                        persist_session=bool(current.metadata.get("persist_session")),
+                        commit_binding=False,
+                    )
+                return BoundSession(sid, created=not bool(current.session_id))
+            if current.intent == "alias":
+                external_id = str(candidate.session_id or "").strip()
+                alias_key = (str(candidate.channel_id or "").strip(), external_id)
+                await self._external_session_alias_lock.acquire()
+                alias_locked = True
+                sid = self._external_session_aliases.get(alias_key)
+                if sid is None:
+                    mode = channel_mode_from_str(str(candidate.params.get("mode") or "agent"))
+                    sid = await self._create_channel_session(
+                        candidate, ChannelControlState(mode=mode), commit_binding=False,
+                    )
+                candidate.metadata.setdefault("external_session_id", external_id)
+                candidate.session_id = sid
+            elif current.intent == "inbound":
+                sid = prepare_inbound(current.metadata.get("conversation_id"))
+                if current.session_id:
+                    sid = current.session_id
+                elif candidate.metadata.get("member_name"):
+                    sid = current.metadata.get("conversation_id")
+                    candidate.params["mode"] = "team"
+                else:
+                    candidate.params.setdefault("mode", binding_state.mode.value)
+                if not sid:
+                    sid = await self._create_channel_session(
+                        candidate, ChannelControlState(mode=binding_state.mode), commit_binding=False,
+                    )
+                    allocated = True
+                candidate.session_id = sid
+            else:
+                return Rejected("NOT_SUPPORTED", "Unknown channel binding intent")
+            return BoundSession(candidate.session_id or "")
+
+        try:
+            result = await invoke_business("gateway.session_bind_decide", value, native)
+            if isinstance(result, Rejected):
+                raise RuntimeError(result.message or result.code)
+            if not result.session_id:
+                raise RuntimeError("session binding returned empty session_id")
+            if binding_input.intent == "inbound" and binding_key is None:
+                prepare_inbound(binding_input.metadata.get("conversation_id"))
+            if binding_input.intent == "alias" and alias_key is None:
+                external_id = str(binding_input.session_id or "").strip()
+                alias_key = (str(candidate.channel_id or "").strip(), external_id)
+                await self._external_session_alias_lock.acquire()
+                alias_locked = True
+                candidate.metadata.setdefault("external_session_id", external_id)
+            # Remote allocations cannot be undone here. Publish local pointers only
+            # after the complete handler chain accepts the final binding.
+            if binding_state is not None:
+                binding_state.session_id = result.session_id
+            if binding_key is not None:
+                self._channel_states[binding_key] = binding_state
+                if allocated:
+                    self._channel_states.setdefault(self._resolve_control_channel_type(candidate), binding_state)
+            if alias_key is not None:
+                self._external_session_aliases[alias_key] = result.session_id
+            identity_key = self._extract_identity_tuple(candidate)
+            if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
+                self._session_map.set_session_id(*identity_key, result.session_id)
+            msg.params = candidate.params
+            msg.metadata = candidate.metadata
+            return result.session_id
+        finally:
+            if alias_locked:
+                self._external_session_alias_lock.release()
+
     async def _allocate_channel_session(
+        self, msg: "Message", state: ChannelControlState, *, persist_session: bool = False,
+    ) -> str:
+        return await self._decide_channel_session(msg, "create", state, persist_session=persist_session)
+
+    async def _create_channel_session(
         self,
         msg: "Message",
         state: ChannelControlState,
         *,
         persist_session: bool = False,
+        commit_binding: bool = True,
     ) -> str:
         """Allocate and persist a real AgentServer-owned session for a channel."""
         from e2a.gateway_normalize import e2a_from_agent_fields
@@ -1506,10 +1640,11 @@ class MessageHandler(ABC):
         sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
         if not sid:
             raise RuntimeError("session.create returned empty session_id")
-        state.session_id = sid
-        identity_key = self._extract_identity_tuple(msg)
-        if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
-            self._session_map.set_session_id(*identity_key, sid)
+        if commit_binding:
+            state.session_id = sid
+            identity_key = self._extract_identity_tuple(msg)
+            if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
+                self._session_map.set_session_id(*identity_key, sid)
         return sid
 
     def _remember_alloc_state_key(self, msg: "Message", channel_id: str) -> None:
@@ -1539,12 +1674,16 @@ class MessageHandler(ABC):
         state = self._channel_states.get(key) if key else None
         if state is None:
             state = self.get_or_create_channel_state(msg)
-        msg.session_id = await self._allocate_channel_session(msg, state)
+        msg.session_id = await self._create_channel_session(msg, state)
         # 兼容旧行为：同一次分配也留一份 channel 级状态（cancel/disconnect 的
         # mode 兜底按 channel_id 键读取）。
         self._channel_states.setdefault(channel_type, state)
 
     async def _resolve_external_channel_session(self, msg: "Message") -> None:
+        if str(msg.channel_id or "").strip() == "a2a" and msg.session_id:
+            msg.session_id = await self._decide_channel_session(msg, "alias")
+
+    async def _native_resolve_external_channel_session(self, msg: "Message") -> None:
         """Map A2A protocol IDs onto AgentServer-owned product Sessions.
 
         SSH is AgentOS relay-only and must not allocate a jiuwenswarm Session.
@@ -1565,7 +1704,7 @@ class MessageHandler(ABC):
                     # agent.fast / team.plan）会被原样解析成 ValueError 兜底为
                     # AGENT，丢失原有语义。
                     mode = channel_mode_from_str(raw_mode)
-                    resolved = await self._allocate_channel_session(
+                    resolved = await self._create_channel_session(
                         msg, ChannelControlState(mode=mode)
                     )
                     self._external_session_aliases[key] = resolved
@@ -1667,6 +1806,7 @@ class MessageHandler(ABC):
     def _pop_stream_tracking(self, rid: str) -> None:
         """Remove all per-request stream tracking entries for *rid*."""
         self._scheduler_stream_ids.discard(rid)
+        getattr(self, "_stream_run_ids", {}).pop(rid, None)
         self._stream_tasks.pop(rid, None)
         self._stream_channels.pop(rid, None)
         self._stream_sessions.pop(rid, None)
@@ -1912,28 +2052,152 @@ class MessageHandler(ABC):
                 msg.id, session_id, msg.channel_id, is_processing=False,
             )
 
-    async def _send_pause_and_govern_streams(
-        self,
-        env: "E2AEnvelope",
-        msg: "Message",
-        session_mode: str,
-    ) -> None:
-        """Forward a pause, then govern lingering stream consumers (issue 5448, G2).
+    def _snapshot_interrupt_work(self, session_id, channel_id=None, *, pause=False):
+        """Capture identities before dispatch; never rediscover victims after an ACK."""
+        streams = {}
+        for rid, task in list(self._stream_tasks.items()):
+            if self._stream_sessions.get(rid) != session_id or task.done():
+                continue
+            if channel_id is not None and self._stream_channels.get(rid) != channel_id:
+                continue
+            if rid in self._scheduler_stream_ids:
+                continue
+            if pause and (not ChannelMode.is_team_mode(self._stream_modes.get(rid, ""))
+                          or self._stream_team_ids.get(rid)):
+                continue
+            streams[rid] = (task, getattr(self, "_stream_run_ids", {}).get(rid),
+                            self._stream_emits_processing_status.get(rid, False))
+        unary = {}
+        if not pause:
+            for rid, task in list(self._non_stream_chat_tasks.items()):
+                message = self._non_stream_chat_messages.get(rid)
+                if message is None or message.session_id != session_id or task.done():
+                    continue
+                if channel_id is not None and message.channel_id != channel_id:
+                    continue
+                params = message.params if isinstance(message.params, dict) else {}
+                unary[rid] = (task, params.get("run_id"), False)
+        return streams, unary
 
-        Governance runs only after the AgentServer acknowledges the pause:
-        if the interrupt never took effect the round is still producing on
-        those streams, and cancelling its consumers would drop the output
-        mid-flight — the mirror image of issue 5448's split state.
-        """
-        resp = await self._send_interrupt_to_agent(env)
-        if resp is None or not resp.ok:
-            logger.warning(
-                "[MessageHandler] pause 治理跳过: AgentServer 未确认暂停, "
-                "session_id=%s ok=%s",
-                msg.session_id, getattr(resp, "ok", None),
+    async def _interrupt_and_govern(
+        self, env, *, snapshot, channel_id=None, session_id=None, metadata=None,
+        pause_message=None, session_mode="", publish_tools=True,
+    ):
+        """Use the final business result, not a native or optimistic wire ACK."""
+        from collections.abc import Mapping
+        from agent_gateway.extensions_v2.business_models import AlreadyTerminal, Cancelled
+        from agent_gateway.extensions_v2.business_runtime import _CANCEL_RECEIPT, _CancelReceipt
+
+        receipt = _CancelReceipt()
+        token = _CANCEL_RECEIPT.set(receipt)
+        try:
+            resp = await self._send_interrupt_to_agent(
+                env, channel_id=channel_id, session_id=session_id, metadata=metadata,
+                publish_tools=publish_tools,
             )
-            return
-        await self._cancel_streams_for_paused_session(msg, session_mode)
+        finally:
+            _CANCEL_RECEIPT.reset(token)
+        if resp is None:
+            return None
+        params = env.params if isinstance(env.params, dict) else {}
+        sid = session_id or getattr(env, "session_id", None)
+        requested_run = params.get("run_id")
+        requested_rid = params.get("target_request_id")
+        requested_team = params.get("target_team_id")
+        full_scope = not (requested_run or requested_rid or requested_team)
+        targets = None
+        if receipt.value is not None:
+            value, result = receipt.value, receipt.result
+            if value.context.session_id != sid:
+                return resp
+            if isinstance(result, Cancelled):
+                targets = result.targets
+            elif isinstance(result, AlreadyTerminal):
+                if result.run_id:
+                    targets = ({"run_id": result.run_id},)
+                elif not full_scope:
+                    targets = ({"run_id": requested_run, "request_id": requested_rid,
+                                "team_id": requested_team},)
+                else:
+                    return resp
+            else:
+                return resp
+        elif not resp.ok:
+            return resp
+
+        def matches(rid, run_id):
+            if requested_run and run_id != requested_run:
+                return False
+            if requested_rid and rid != requested_rid:
+                return False
+            if requested_team and self._stream_team_ids.get(rid) != requested_team:
+                return False
+            if targets is None:
+                return True
+            for target in targets:
+                if not isinstance(target, Mapping):
+                    continue
+                if target.get("session_id") not in (None, sid):
+                    continue
+                if target.get("session_id") != sid and not any(
+                    target.get(key) for key in ("run_id", "request_id", "target_request_id", "team_id")
+                ):
+                    continue
+                if target.get("run_id") and target["run_id"] != run_id:
+                    continue
+                target_rid = target.get("request_id") or target.get("target_request_id")
+                if target_rid and target_rid != rid:
+                    continue
+                if target.get("team_id") and target["team_id"] != self._stream_team_ids.get(rid):
+                    continue
+                return True
+            return False
+
+        streams, unary = snapshot
+        selected = []
+        emitted = False
+        for tracked, candidates in ((self._stream_tasks, streams), (self._non_stream_chat_tasks, unary)):
+            for rid, (task, run_id, emits) in candidates.items():
+                if tracked.get(rid) is task and matches(rid, run_id):
+                    selected.append((tracked, rid, task))
+                    emitted = emitted or emits
+        for _, _, task in selected:
+            task.cancel()
+        if selected:
+            await asyncio.gather(*(task for _, _, task in selected), return_exceptions=True)
+        # A consumer may already have finalized; do not pop a replacement task.
+        rids = [rid for tracked, rid, task in selected
+                if tracked is self._stream_tasks and tracked.get(rid) is task]
+        await self._pop_stream_tracking_and_broadcast(rids)
+        newer_work = any(rid not in self._scheduler_stream_ids and
+                         self._stream_sessions.get(rid) == sid and
+                         (rid not in streams or streams[rid][0] is not task)
+                         for rid, task in self._stream_tasks.items()) or any(
+            message.session_id == sid and
+            (rid not in unary or unary[rid][0] is not self._non_stream_chat_tasks.get(rid))
+            for rid, message in self._non_stream_chat_messages.items()
+        )
+        all_targets = targets is None or any(
+            isinstance(target, Mapping) and target.get("session_id") == sid
+            and not any(target.get(key) for key in ("run_id", "request_id", "target_request_id", "team_id"))
+            for target in targets
+        )
+        if pause_message is not None:
+            if full_scope and all_targets and not emitted and not newer_work and ChannelMode.is_team_mode(session_mode):
+                await self._send_processing_status(
+                    pause_message.id, sid, pause_message.channel_id, is_processing=False,
+                )
+        elif full_scope and all_targets and not newer_work:
+            self._clear_session_evolution_states(sid)
+            await self._finish_cancelled_cron_session_runs(env, resp)
+        return resp
+
+    async def _send_pause_and_govern_streams(self, env, msg, session_mode):
+        snapshot = self._snapshot_interrupt_work(msg.session_id, pause=True)
+        await self._interrupt_and_govern(
+            env, snapshot=snapshot, session_id=msg.session_id,
+            pause_message=msg, session_mode=session_mode,
+        )
 
     async def _cancel_agent_work_for_session(
         self,
@@ -1955,7 +2219,7 @@ class MessageHandler(ABC):
                 results returned by AgentServer. Control commands use this as an
                 internal cleanup step, so they suppress the intermediate result
                 and only publish their own command notice.
-            cancel_gateway_tasks: Whether to cancel in-flight gateway stream tasks.
+            cancel_gateway_tasks: Retained for caller compatibility; streams are governed only after acceptance.
             agent_notify: ``await`` blocks on AgentServer; ``fire_and_forget`` does not.
 
         Returns:
@@ -1966,44 +2230,10 @@ class MessageHandler(ABC):
         """
         from e2a.message import Message, ReqMethod
 
-        async def _cancel_tasks(tasks: list[asyncio.Task]) -> None:
-            if not tasks:
-                return
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        self._clear_session_evolution_states(old_sid)
-
-        # 收集需要取消的流式任务（先不取消）
-        tasks_to_cancel: list[asyncio.Task] = []
-        rids_cancelled: list[str] = []
-
-        for rid, task in list(self._stream_tasks.items()):
-            if self._stream_sessions.get(rid) != old_sid:
-                continue
-            if channel_id is not None and self._stream_channels.get(rid) != channel_id:
-                continue
-            # The scheduler settles its own consumer after the matching backend ACK.
-            if rid in self._scheduler_stream_ids:
-                continue
-            if not task.done():
-                rids_cancelled.append(rid)
-                tasks_to_cancel.append(task)
-
-        has_unary = any(
-            item.session_id == old_sid and (channel_id is None or item.channel_id == channel_id)
-            for item in self._non_stream_chat_messages.values()
-        )
-        if old_sid is None and not rids_cancelled and not has_unary:
-            return True
-
-        sid_for_agent = (old_sid or "").strip()
-        if not sid_for_agent:
-            await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
-            await _cancel_tasks(tasks_to_cancel)
-            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
-            return True
+        snapshot = self._snapshot_interrupt_work(old_sid, channel_id)
+        if not (old_sid or "").strip():
+            return not any(snapshot)
+        sid_for_agent = old_sid.strip()
 
         # 即使网关侧已无活跃流式拉取任务（例如 Agent 正在执行 shell/工具），也必须通知 AgentServer，
         # 否则仅断开 CLI WebSocket 无法停止已派发的工作。
@@ -2036,7 +2266,7 @@ class MessageHandler(ABC):
         # Preserve the same Runtime agent identity used by the original request.
         # This is required for code/work composition and project-scoped caches.
         if isinstance(msg.params, dict):
-            for key in ("work_mode", "project_dir"):
+            for key in ("work_mode", "project_dir", "run_id", "target_request_id", "target_team_id"):
                 value = msg.params.get(key)
                 if value is not None and str(value).strip():
                     cancel_params[key] = value
@@ -2066,11 +2296,6 @@ class MessageHandler(ABC):
         if cancel_source_value:
             env_interrupt.channel_context[E2A_INTERNAL_CANCEL_SOURCE_KEY] = cancel_source_value
 
-        if cancel_gateway_tasks:
-            await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
-            await _cancel_tasks(tasks_to_cancel)
-            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
-
         if agent_notify == "fire_and_forget":
             # Still forward cancelled_tools once AgentServer responds — otherwise
             # the UI keeps spinning until refresh (history was written, live push not).
@@ -2079,6 +2304,7 @@ class MessageHandler(ABC):
                 channel_id=msg.channel_id,
                 session_id=sid_for_agent,
                 metadata=cancel_metadata or None,
+                governance={"snapshot": snapshot},
             )
             self._fire_and_forget_tasks.add(task)
             task.add_done_callback(self._fire_and_forget_tasks.discard)
@@ -2097,28 +2323,18 @@ class MessageHandler(ABC):
                 )
             return True
 
-        try:
-            resp = await self._send_non_stream_agent_request(env_interrupt)
-        except Exception as exc:
-            logger.warning("[MessageHandler] AgentServer 中断请求失败: %s", exc)
-            if cancel_gateway_tasks:
-                pass  # gateway tasks already cancelled above
-            else:
-                await _cancel_tasks(tasks_to_cancel)
-                await self._pop_stream_tracking_and_broadcast(rids_cancelled)
+        resp = await self._interrupt_and_govern(
+            env_interrupt, snapshot=snapshot, channel_id=msg.channel_id,
+            session_id=sid_for_agent, metadata=cancel_metadata or None, publish_tools=False,
+        )
+        if resp is None:
             if publish_interrupt_result:
                 await self._send_interrupt_result_notification(
-                    msg.id, msg.channel_id, sid_for_agent, "cancel",
-                    message=f"任务终止失败: {exc}", success=False,
+                    msg.id, msg.channel_id, sid_for_agent, "cancel", success=False,
                     metadata=cancel_metadata or None,
                 )
             return False
 
-        if not cancel_gateway_tasks:
-            await _cancel_tasks(tasks_to_cancel)
-            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
-
-        await self._finish_cancelled_cron_session_runs(env_interrupt, resp)
         payload = resp.payload if isinstance(resp.payload, dict) else {}
         if payload.get("event_type") == "chat.interrupt_result":
             if not publish_interrupt_result:
@@ -5849,6 +6065,15 @@ class MessageHandler(ABC):
                         msg,
                         str(answer_request_id or ""),
                     )
+                if (
+                    isinstance(msg.metadata, dict)
+                    and isinstance(msg.metadata.get("acp"), dict)
+                    and msg.metadata["acp"].get("method") == "session/prompt"
+                ):
+                    await self._send_processing_status(
+                        msg.id, msg.session_id, msg.channel_id,
+                        is_processing=False, metadata=msg.metadata,
+                    )
                 self._notify_chat_completed(env, msg.session_id)
                 return resp
             except asyncio.CancelledError:
@@ -5952,22 +6177,12 @@ class MessageHandler(ABC):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _message_normalize_context(self, msg: "Message"):
-        user_id = str(getattr(msg, "user_id", "") or "").strip()
-        return BusinessContext(
-            protocol=self._resolve_control_channel_type(msg) or "unknown",
-            phase="message_normalize",
-            session_id=msg.session_id,
-            principal_id=user_id or None,
-            provenance="authenticated" if user_id else "anonymous",
-        )
-
     async def _normalize_chat_message(self, msg: "Message", is_session_input: bool):
         from copy import deepcopy
 
         params = deepcopy(dict(msg.params or {}))
         value = NormalizeInput(
-            context=self._message_normalize_context(msg),
+            context=self._message_business_context(msg, "message_normalize"),
             message=BusinessMessage(
                 text=params.get("query") or params.get("content") or "",
                 parts=tuple(params.get("attachments") or ()),
@@ -6261,8 +6476,11 @@ class MessageHandler(ABC):
 
                 # 将当前 Channel 的控制状态应用到消息上
                 await self._resolve_external_channel_session(msg)
-                self._apply_channel_state(msg)
-                await self._ensure_inbound_session(msg)
+                if self._resolve_control_channel_type(msg) in self._control_channel_types:
+                    if not (msg.metadata or {}).get("persist_session_first_task"):
+                        msg.session_id = await self._decide_channel_session(msg, "inbound")
+                else:
+                    self._apply_channel_state(msg)
 
                 # IM chat.send has no steer control. A message that arrives
                 # while this Session is processing joins that turn instead of
@@ -6765,7 +6983,12 @@ class MessageHandler(ABC):
                         and isinstance(payload, dict)
                         and payload.get("is_complete") is True
                     )
-                    if not owner_round_terminal and (
+                    acp_prompt = (
+                        isinstance(request_metadata, dict)
+                        and isinstance(request_metadata.get("acp"), dict)
+                        and request_metadata["acp"].get("method") == "session/prompt"
+                    )
+                    if not owner_round_terminal and not acp_prompt and (
                         self._session_has_streams_blocking_processing_false(
                             session_id, exclude_rid=rid
                         )
@@ -6921,8 +7144,14 @@ class MessageHandler(ABC):
             # arbitrary emit=False streams (e.g. history.get). Otherwise a short
             # permission-resume chat.send would clear is_processing while Goal
             # is still running; but history.get must not strand the spinner.
+            acp_prompt = (
+                isinstance(request_metadata, dict)
+                and isinstance(request_metadata.get("acp"), dict)
+                and request_metadata["acp"].get("method") == "session/prompt"
+            )
             session_blocks_processing_false = (
-                not stream_route and self._session_has_streams_blocking_processing_false(session_id)
+                not acp_prompt and not stream_route
+                and self._session_has_streams_blocking_processing_false(session_id)
             )
             _will_broadcast = (
                 emit_processing_status
@@ -6974,6 +7203,9 @@ class MessageHandler(ABC):
         """Register an existing consumer without starting a second execution."""
         rid = env.request_id
         route = self._expert_stream_route(env.params)
+        if not hasattr(self, "_stream_run_ids"):
+            self._stream_run_ids = {}
+        self._stream_run_ids[rid] = (env.params or {}).get("run_id")
         self._stream_team_ids[rid] = route.get("team_id", "")
         self._stream_emits_processing_status[rid] = emit_processing_status
         self._stream_methods[rid] = str(getattr(env.method, "value", env.method))
@@ -7080,6 +7312,7 @@ class MessageHandler(ABC):
     def _start_interrupt_task(
         self, env: "E2AEnvelope", *, channel_id: str | None = None,
         session_id: str | None = None, metadata: dict | None = None,
+        governance: dict | None = None,
     ) -> asyncio.Task:
         """Keep a derived request associated until its background task exits."""
         operation = current_request_trace()
@@ -7089,9 +7322,16 @@ class MessageHandler(ABC):
         else:
             operation = None
         try:
-            task = asyncio.create_task(self._send_interrupt_to_agent(
-                env, channel_id=channel_id, session_id=session_id, metadata=metadata,
-            ))
+            if governance is None:
+                work = self._send_interrupt_to_agent(
+                    env, channel_id=channel_id, session_id=session_id, metadata=metadata,
+                )
+            else:
+                work = self._interrupt_and_govern(
+                    env, snapshot=governance["snapshot"], channel_id=channel_id,
+                    session_id=session_id, metadata=metadata,
+                )
+            task = asyncio.create_task(work)
         except BaseException:
             if operation is not None:
                 operation.release_delivery(reason="task_start_failed")
@@ -7163,6 +7403,7 @@ class MessageHandler(ABC):
         channel_id: str | None = None,
         session_id: str | None = None,
         metadata: dict | None = None,
+        publish_tools: bool = True,
     ) -> "AgentResponse | None":
         """Fire-and-forget: 发送中断到 AgentServer，不阻塞转发循环.
 
@@ -7179,11 +7420,10 @@ class MessageHandler(ABC):
                 "[MessageHandler] AgentServer 中断响应: request_id=%s ok=%s",
                 resp.request_id, resp.ok,
             )
-            await self._finish_cancelled_cron_session_runs(env, resp)
             payload = resp.payload if isinstance(resp.payload, dict) else {}
             ch = (channel_id or getattr(env, "channel", None) or "").strip()
             sid = (session_id or getattr(env, "session_id", None) or "").strip()
-            if ch and sid and payload.get("cancelled_tools"):
+            if publish_tools and ch and sid and payload.get("cancelled_tools"):
                 await self._send_cancelled_tool_results(ch, sid, payload, metadata)
             return resp
         except Exception as e:

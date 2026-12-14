@@ -7,12 +7,15 @@ import logging
 import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing, asynccontextmanager
+from copy import deepcopy
+from dataclasses import replace
 from typing import Any
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
+from agent_gateway.extensions_v2.business_models import TargetSpec
 from agent_gateway.southbound.contracts import (
     ConnectionTarget,
     PushEvent,
@@ -25,7 +28,7 @@ from agent_gateway.southbound.control.local import (
     PersonalRecoveryControl,
     RestartAgentServer,
 )
-from agent_gateway.southbound.data.transport import StaticWebSocketTransport
+from agent_gateway.southbound.data.transport import AgentDataTransport, StaticWebSocketTransport
 from agent_gateway.southbound.data.websocket import RequestNotSentError
 from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
 from agent_gateway.southbound.orchestration.static.router import (
@@ -185,16 +188,111 @@ class StaticAgentClient(SouthboundAgentClient):
             raise RequestNotSentError("AgentServer unavailable during lifecycle recovery")
 
     @asynccontextmanager
-    async def _resolved_target(
-        self,
-        envelope: E2AEnvelope,
-    ) -> AsyncIterator[ConnectionTarget]:
+    async def _execution_transport(self, target: ConnectionTarget) -> AsyncIterator[AgentDataTransport]:
+        # A custom target must never reuse the configured socket.
+        if not isinstance(self._router, StaticRouter) or target == self._control.get_target():
+            yield self._transport
+            return
+        transport = AgentDataTransport()
+        try:
+            await transport.start()
+            yield transport
+        finally:
+            await transport.close()
+
+    async def _send_request_native(
+        self, envelope: E2AEnvelope, *, timeout: float | None = None, target_spec: TargetSpec | None = None,
+    ) -> AgentResponse:
+        from e2a.message import ReqMethod
+
+        if str(envelope.method or "") == ReqMethod.CHAT_CANCEL.value:
+            return await self._send_cancel_business(envelope, timeout=timeout, target_spec=target_spec)
+        return await self._send_fixed_request(envelope, timeout=timeout, target_spec=target_spec)
+
+    async def _send_cancel_business(self, envelope, *, timeout=None, target_spec=None):
+        from agent_gateway.extensions_v2.business_models import (
+            AlreadyTerminal, CancelInput, Cancelled, CancelNotFound, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        response = None
+        native_result = None
+
+        async def native(current):
+            nonlocal response, native_result
+            params = deepcopy(envelope.params)
+            params["reason"] = current.reason
+            if current.run_id is None:
+                params.pop("run_id", None)
+            else:
+                params["run_id"] = current.run_id
+            if "session_id" in params:
+                params["session_id"] = current.context.session_id
+            rewritten = replace(envelope, session_id=current.context.session_id, params=params)
+            response = await self._send_fixed_request(rewritten, timeout=timeout, target_spec=target_spec)
+            payload = response.payload if isinstance(response.payload, dict) else {}
+            if not response.ok or payload.get("success") is False:
+                native_result = Rejected(str(payload.get("code") or "CANCEL_REJECTED"),
+                                         str(payload.get("error") or "cancel rejected"))
+            elif payload.get("already_terminal"):
+                native_result = AlreadyTerminal(current.run_id)
+            elif payload.get("not_found"):
+                native_result = CancelNotFound(current.run_id)
+            else:
+                native_result = Cancelled(({"session_id": current.context.session_id,
+                                            "run_id": current.run_id},))
+            return native_result
+
+        from agent_gateway.extensions_v2.business_models import BusinessContext
+
+        result = await invoke_business(
+            "gateway.southbound_cancel",
+            CancelInput(BusinessContext(protocol="e2a", phase="southbound_cancel",
+                                        session_id=envelope.session_id),
+                        source="static_router", request_id=str(envelope.request_id or ""),
+                        run_id=envelope.params.get("run_id"), reason=str(envelope.params.get("reason") or "")),
+            native,
+        )
+        if isinstance(result, Rejected):
+            return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
+                                 ok=False, payload={"code": result.code, "error": result.message})
+        if result is native_result and response is not None:
+            return response
+        payload = {"event_type": "chat.interrupt_result", "success": True,
+                   "session_id": str(envelope.session_id or "")}
+        if isinstance(result, AlreadyTerminal):
+            payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            payload["not_found"] = True
+        elif isinstance(result, Cancelled):
+            payload["cancelled_runs"] = list(result.targets)
+        return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
+                             ok=True, payload=payload)
+
+    async def _send_fixed_request(
+        self, envelope: E2AEnvelope, *, timeout: float | None = None, target_spec: TargetSpec | None = None,
+    ) -> AgentResponse:
         self._check_recovery()
-        async with self._router.resolve(
-            RouteRequest(envelope, allow_create=False)
-        ) as route:
+        async with self._router.resolve(RouteRequest(envelope, allow_create=False, target_spec=target_spec)) as route:
             try:
-                yield route.targets[0]
+                async with self._execution_transport(route.targets[0]) as transport:
+                    result = await transport.send_request(route.targets[0], envelope, timeout=timeout)
+            except TransportError as exc:
+                if exc.__cause__ is not None:
+                    raise exc.__cause__
+                raise
+            return result.payload
+
+    async def _send_request_stream_native(
+        self, envelope: E2AEnvelope, *, target_spec: TargetSpec | None = None,
+    ) -> AsyncIterator[AgentResponseChunk]:
+        self._check_recovery()
+        async with self._router.resolve(RouteRequest(envelope, allow_create=False, target_spec=target_spec)) as route:
+            try:
+                async with self._execution_transport(route.targets[0]) as transport:
+                    async with aclosing(transport.send_request_stream(route.targets[0], envelope)) as stream:
+                        async for result in stream:
+                            yield result.payload
             except TransportError as exc:
                 if exc.__cause__ is not None:
                     raise exc.__cause__
@@ -241,23 +339,6 @@ class StaticAgentClient(SouthboundAgentClient):
             await handler(event.payload)
 
         self._transport.set_push_handler(receive)
-
-    async def send_request(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
-        async with self._resolved_target(envelope) as target:
-            result = await self._transport.send_request(
-                target,
-                envelope,
-                timeout=timeout,
-            )
-            return result.payload
-
-    async def send_request_stream(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
-        async with (
-            self._resolved_target(envelope) as target,
-            aclosing(self._transport.send_request_stream(target, envelope)) as stream,
-        ):
-            async for result in stream:
-                yield result.payload
 
 
 def build_static_client(

@@ -35,6 +35,27 @@ from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
+from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
+from agent_gateway.channel_manager.web.outbound import (
+    HttpJsonOutbound,
+    HttpSseOutbound,
+    bind_http_session,
+)
+
+from agent_gateway.extensions_v2.business_models import (
+    Admitted,
+    AdmissionInput,
+    AnonymousPrincipal,
+    BoundSession,
+    BusinessContext,
+    IdentityInput,
+    IdentityVerifyInput,
+    VerifiedEvidence,
+    Rejected,
+    ResolvedPrincipal,
+    SessionBindInput,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 
 logger = logging.getLogger(__name__)
 
@@ -250,40 +271,197 @@ async def dispatch_http_request(
     # run_id 在这里被拒，不再透传给 AgentServer。
     if method in SWARMFLOW_CONTROL_METHODS:
         validate_swarmflow_control_params(params)
-    session_id, params = bind_http_session(
-        method,
-        params,
-        header_session_id=read_header_value(hdrs, "X-Session-Id"),
-        bind_param=bind_session_param,
-    )
-    identity = user_plane_identity
-    if identity is None and user_plane_gates_method(method):
-        # 企业版用户面：先过平台会话认证、声明身份对账和实例准入。
-        verdict = await decide_user_plane_http(path=path, headers=headers, query=query, body=params)
-        if verdict is not None:
-            if not verdict.allowed:
-                return await _reject_http(
-                    channel,
-                    verdict,
-                    req_id=req_id,
-                    session_id=session_id,
-                    headers=hdrs,
-                    use_sse=use_sse,
-                )
-            identity = verdict.identity
-    if identity is None:
-        # 身份取值收在 TrustedHeaderAuthenticator 里。这个入口每个业务请求都会经过，
-        # 放行决策只记 DEBUG；is_enterprise 取本模块的名字，既有用例会替换它。
-        identity = (
-            await UnifiedGate(
-                TrustedHeaderAuthenticator(is_enterprise=is_enterprise), allow_level=logging.DEBUG
-            ).decide(
-                GateRequest(
-                    entry=GateEntry.HTTP_REQUEST, channel="web", headers=hdrs, remote=client_host
-                )
+    # Only binding-related business fields cross the extension boundary. Other
+    # parameters (including credentials) remain private to this invocation.
+    bind_keys = {"session_id", "user_id", "mode", "agent_id"}
+    private_params = {key: value for key, value in params.items() if key not in bind_keys}
+    requested_session_id = str(
+        params.get("session_id") or read_header_value(hdrs, "X-Session-Id") or ""
+    ).strip()
+
+    native_verdict = None
+    native_rejection = None
+    native_identity_contract = None
+
+    async def reject(result: Rejected, session_id: str) -> tuple[Any, str, str]:
+        if result is native_rejection:
+            return await _reject_http(
+                channel, native_verdict, req_id=req_id, session_id=session_id,
+                headers=hdrs, use_sse=use_sse,
             )
-        ).identity
-    trust_tenant_headers = bool(identity.extensions["trusted"])
+        outbound = (
+            HttpSseOutbound(headers=hdrs, session_id=session_id)
+            if use_sse else HttpJsonOutbound(headers=hdrs, session_id=session_id)
+        )
+        channel.register_request_outbound(outbound)
+        await outbound.reply(req_id, ok=False, error=result.message, code=result.code)
+        if use_sse:
+            await outbound.close()
+        return outbound, req_id, session_id
+
+    identity_input = IdentityInput(BusinessContext("web-http", "identity"), provider="web-http")
+    identity_hint = dict(identity_input.hint)
+
+    async def native_identity(value: IdentityInput) -> ResolvedPrincipal | AnonymousPrincipal | Rejected:
+        nonlocal native_verdict, native_rejection, native_identity_contract
+        if value.provider != identity_input.provider or value.hint != identity_hint:
+            return Rejected("NOT_SUPPORTED", "native HTTP identity does not support provider or hint changes")
+        identity = user_plane_identity
+        if identity is None and user_plane_gates_method(method):
+            native_verdict = await decide_user_plane_http(
+                path=path, headers=headers, query=query, body=params,
+            )
+            if native_verdict is not None:
+                if not native_verdict.allowed:
+                    native_rejection = Rejected(native_verdict.code, native_verdict.message)
+                    return native_rejection
+                identity = native_verdict.identity
+        if identity is None:
+            identity = (
+                await UnifiedGate(
+                    TrustedHeaderAuthenticator(is_enterprise=is_enterprise), allow_level=logging.DEBUG
+                ).decide(
+                    GateRequest(
+                        entry=GateEntry.HTTP_REQUEST, channel="web", headers=hdrs, remote=client_host
+                    )
+                )
+            ).identity
+        # Keep the native contract local; only business identity facts cross the
+        # extension boundary below.
+        native_identity_contract = identity
+        # Project only business identity facts; credentials stay in this invocation.
+        attributes = {
+            "user_id": identity.user_id,
+            "scope": dict(identity.scope),
+            "auth_method": identity.auth_method,
+            "trusted": bool(identity.extensions.get("trusted", False)),
+            "agent_identity": dict(identity.extensions.get("agent_identity", {})),
+            "groups": dict(identity.extensions.get("groups", {})),
+        }
+        if identity.user_id:
+            return ResolvedPrincipal(
+                identity.user_id, provenance=identity.identity_source or "native",
+                attributes=attributes,
+            )
+        return AnonymousPrincipal(attributes=attributes)
+
+    verified_identity = None
+
+    async def identity_verify(value: IdentityVerifyInput):
+        if value.provider != identity_input.provider:
+            return Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")
+        if value.credential_ref is not None:
+            return Rejected("FORBIDDEN", "credential reference does not belong to this invocation")
+        nonlocal verified_identity
+        if verified_identity is None:
+            verified_identity = await native_identity(identity_input)
+        if isinstance(verified_identity, Rejected):
+            return verified_identity
+        if not isinstance(verified_identity, ResolvedPrincipal):
+            return Rejected("UNAUTHENTICATED", "current request has no verified identity")
+        return VerifiedEvidence(
+            provider=value.provider, subject=verified_identity.principal_id,
+            claims=verified_identity.attributes, provenance=verified_identity.provenance,
+        )
+
+    async def resolve_identity(value):
+        if value.provider != identity_input.provider or value.hint != identity_hint:
+            return Rejected("NOT_SUPPORTED", "native HTTP identity does not support provider or hint changes")
+        if verified_identity is not None:
+            return verified_identity
+        return await native_identity(value)
+
+    principal = await invoke_business(
+        "gateway.identity_resolve",
+        identity_input,
+        resolve_identity,
+        services={"identity_verify": identity_verify},
+    )
+    if isinstance(principal, Rejected):
+        return await reject(principal, requested_session_id)
+    context = BusinessContext(
+        "web-http", "admission",
+        principal_id=principal.principal_id if isinstance(principal, ResolvedPrincipal) else None,
+        tenant_id=principal.tenant_id if isinstance(principal, ResolvedPrincipal) else None,
+        provenance=principal.provenance if isinstance(principal, ResolvedPrincipal) else "anonymous",
+        attributes=principal.attributes,
+    )
+
+    admission_input = AdmissionInput(context, intent=method)
+    admission_attributes = dict(admission_input.attributes)
+
+    async def native_admission(value: AdmissionInput) -> Admitted | Rejected:
+        if value.intent != admission_input.intent or value.attributes != admission_attributes:
+            return Rejected("NOT_SUPPORTED", "native HTTP admission does not support input changes")
+        # Native user-plane authentication and admission are one gate, run above once.
+        return Admitted()
+
+    admission = await invoke_business(
+        "gateway.admission_decide", admission_input, native_admission,
+    )
+    if isinstance(admission, Rejected):
+        return await reject(admission, requested_session_id)
+    identity = IdentityContract(
+        user_id=(
+            principal.principal_id if isinstance(principal, ResolvedPrincipal)
+            else principal.attributes.get("user_id")
+        ),
+        scope=principal.attributes.get("scope", {}),
+        auth_method=principal.attributes.get("auth_method", ""),
+        extensions={
+            "trusted": principal.attributes.get("trusted", False),
+            "agent_identity": principal.attributes.get("agent_identity", {}),
+            "groups": principal.attributes.get("groups", {}),
+        },
+    )
+
+    async def native_bind(value: SessionBindInput) -> BoundSession:
+        current_params = dict(private_params)
+        current_params.update(
+            (key, item) for key, item in value.metadata.get("params", {}).items() if key in bind_keys
+        )
+        # The current business input, not the original params/header, owns the id.
+        current_params.pop("session_id", None)
+        if value.session_id:
+            current_params["session_id"] = value.session_id
+        bound_id, bound_params = bind_http_session(
+            value.intent,
+            current_params,
+            header_session_id=value.session_id or "",
+            bind_param=bind_session_param,
+        )
+        # bind_http_session only shapes the envelope/params; it creates no mapping.
+        if "create_token" in bound_params:
+            private_params["create_token"] = bound_params["create_token"]
+        return BoundSession(
+            bound_id,
+            metadata={
+                "params": {key: item for key, item in bound_params.items() if key in bind_keys},
+            },
+        )
+
+    binding = await invoke_business(
+        "gateway.session_bind_decide",
+        SessionBindInput(
+            context=BusinessContext(
+                "web-http", "session_bind", principal_id=context.principal_id,
+                tenant_id=context.tenant_id, provenance=context.provenance,
+                attributes=context.attributes,
+            ),
+            intent=method,
+            session_id=requested_session_id or None,
+            metadata={"params": {key: value for key, value in params.items() if key in bind_keys}},
+        ),
+        native_bind,
+    )
+    if isinstance(binding, Rejected):
+        return await reject(binding, requested_session_id)
+    session_id = binding.session_id
+    params = dict(private_params)
+    params.update(
+        (key, value) for key, value in binding.metadata.get("params", {}).items() if key in bind_keys
+    )
+    trust_tenant_headers = bool(identity.extensions.get("trusted", False))
     user_id = identity.user_id
     channel_id_hdr = read_header_value(hdrs, "X-Channel-Id") or "web"
     app_id = read_header_value(hdrs, "X-App-Id") or "default"
@@ -300,6 +478,10 @@ async def dispatch_http_request(
 
     channel.register_request_outbound(outbound)
     _routing = dict(identity.scope)
+    _routing.pop("user_id", None)
+    if user_id:
+        _routing["user_id"] = user_id
+
     keycloak_publish = False
     if method == AUTH_MODE_METHOD:
         try:
@@ -315,12 +497,13 @@ async def dispatch_http_request(
             auth_mode = publish_auth_mode()
             keycloak_publish = auth_mode == "keycloak"
             authorization = owner = username = None
+            native_contract = native_identity_contract
             if keycloak_publish:
-                if identity.auth_method == AuthMethod.PLATFORM_SESSION:
+                if native_contract is not None and native_contract.auth_method == AuthMethod.PLATFORM_SESSION:
                     from agent_gateway.enterprise.user_plane_auth.user_plane_gate import CREDENTIAL_KEY
 
-                    authorization = identity.extensions.get(CREDENTIAL_KEY)
-                    owner = identity.user_id
+                    authorization = native_contract.extensions.get(CREDENTIAL_KEY)
+                    owner = native_contract.user_id
                 else:
                     from agent_gateway.enterprise.user_plane_auth.identity_center import platform_credential
 
@@ -442,19 +625,12 @@ async def dispatch_http_request(
                 exc_info=True,
             )
 
-    query: dict[str, list[str]] = {}
-    if trust_tenant_headers:
-        for hk, hv in (
-            ("user_id", user_id or ""),
-            ("group_id", read_header_value(hdrs, "X-Group-Id")),
-            ("bot_id", read_header_value(hdrs, "X-Bot-Id")),
-            ("gateway_id", read_header_value(hdrs, "X-Gateway-Id")),
-        ):
-            # 用户面的身份没有 gateway_id：它没有经过核对，不从请求头补进来。
-            if hk == "gateway_id" and identity.auth_method == AuthMethod.PLATFORM_SESSION:
-                continue
-            if hv:
-                query[hk] = [hv]
+    query: dict[str, list[str]] = {
+        key: [str(value)] for key, value in _routing.items()
+        if key in {"group_id", "bot_id", "gateway_id"} and value
+    }
+    if user_id and (trust_tenant_headers or identity.scope):
+        query["user_id"] = [user_id]
 
     ext = None if keycloak_publish else _build_http_ext(hdrs, query if trust_tenant_headers else {})
 

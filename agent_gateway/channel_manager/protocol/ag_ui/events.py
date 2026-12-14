@@ -38,6 +38,83 @@ class EventMapper:
         self.calls: list[dict[str, Any]] = []
         self.finished = False
         self.usage = None
+        self._tool_streams: dict[str, dict[str, Any]] = {}
+
+    def accept_frames(self, frames: list[BaseEvent], payload: dict[str, Any]) -> None:
+        """Reduce only the final public frames, using host facts for resumable tools."""
+        def invalid():
+            raise AGUIError("invalid AG-UI frame sequence or association", "INVALID_PROJECTION", 502)
+
+        for event in frames:
+            if self.finished:
+                invalid()
+            if isinstance(event, TextMessageStartEvent):
+                if self.started or self.calls or self._tool_streams or event.role != "assistant":
+                    invalid()
+                self.message_id = event.message_id
+                self.started = True
+            elif isinstance(event, TextMessageContentEvent):
+                if not self.started or self.ended or event.message_id != self.message_id:
+                    invalid()
+                self.text += event.delta
+            elif isinstance(event, TextMessageEndEvent):
+                if not self.started or self.ended or event.message_id != self.message_id:
+                    invalid()
+                self.ended = True
+            elif isinstance(event, ToolCallStartEvent):
+                if not self.started and not self.calls and not self._tool_streams:
+                    if not event.parent_message_id:
+                        invalid()
+                    self.message_id = event.parent_message_id
+                if (self.started and not self.ended
+                        or event.parent_message_id != self.message_id
+                        or event.tool_call_name not in self.tools
+                        or event.tool_call_id in self._tool_streams
+                        or any(call["id"] == event.tool_call_id for call in self.calls)):
+                    invalid()
+                if (payload.get("event_type") != "chat.client_tool_request"
+                        or payload.get("source") != "client_tool_interrupt"
+                        or payload.get("request_id") != event.tool_call_id
+                        or payload.get("tool_name") != event.tool_call_name
+                        or not isinstance(payload.get("interrupt_id"), str)
+                        or not payload["interrupt_id"].strip()
+                        or any(call["interrupt_id"] == payload["interrupt_id"] for call in self.calls)
+                        or any(call["interrupt_id"] == payload["interrupt_id"]
+                               for call in self._tool_streams.values())):
+                    invalid()
+                self._tool_streams[event.tool_call_id] = {
+                    "interrupt_id": payload["interrupt_id"], "arguments": "",
+                }
+            elif isinstance(event, ToolCallArgsEvent):
+                if event.tool_call_id not in self._tool_streams:
+                    invalid()
+                self._tool_streams[event.tool_call_id]["arguments"] += event.delta
+            elif isinstance(event, ToolCallEndEvent):
+                if event.tool_call_id not in self._tool_streams:
+                    invalid()
+                call = self._tool_streams.pop(event.tool_call_id)
+                try:
+                    arguments = json.loads(call["arguments"])
+                except ValueError:
+                    invalid()
+                if not isinstance(arguments, dict):
+                    invalid()
+                self.calls.append({"id": event.tool_call_id, "interrupt_id": call["interrupt_id"]})
+            elif isinstance(event, RunFinishedEvent):
+                if (event.thread_id != self.thread_id or event.run_id != self.run_id
+                        or self.started and not self.ended or self._tool_streams
+                        or not self.text and not self.calls):
+                    invalid()
+                outcome = event.outcome
+                if outcome is not None:
+                    if (outcome.type != "success"
+                            or outcome.pending_tool_call_ids
+                            and outcome.pending_tool_call_ids != [call["id"] for call in self.calls]):
+                        invalid()
+                self.usage = event.usage
+                self.finished = True
+            else:
+                invalid()
 
     def message_ref(self) -> dict[str, str] | None:
         if not self.started and not self.calls:

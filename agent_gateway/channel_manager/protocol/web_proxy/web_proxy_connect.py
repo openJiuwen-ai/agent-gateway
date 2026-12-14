@@ -34,6 +34,16 @@ import aiohttp
 from fastapi import Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
+from agent_gateway.extensions_v2.business_models import (
+    AdmissionInput,
+    Admitted,
+    AnonymousPrincipal,
+    BusinessContext,
+    IdentityInput,
+    Rejected,
+    ResolvedPrincipal,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.common.security.link_tls import server_tls_enabled
 from agent_gateway.extensions.auth.common import (
     extract_token_from_path_and_headers,
@@ -322,9 +332,9 @@ def _set_session_cookie(
 
 
 def _location_without_token(request: Request, user_id: str) -> str:
-    """Same path, token query keys removed. ``user_id`` stays when present."""
+    """Same path, token query keys removed and the final principal retained."""
     pairs = [
-        (key, value)
+        (key, user_id if key == "user_id" else value)
         for key, value in request.query_params.multi_items()
         if key not in _TOKEN_QUERY_KEYS
     ]
@@ -526,6 +536,82 @@ async def _authenticate_web_proxy(
     if not uid:
         raise WebProxyAuthError(400, "user_id is required", "BAD_REQUEST")
     return uid, token or None
+
+
+async def _resolve_web_proxy_identity(
+    channel: Any,
+    *,
+    path: str,
+    headers: Mapping[str, str],
+    remote: str,
+    query_user_id: str,
+    referer: str,
+    agent_type: str,
+    protocol: str,
+) -> tuple[str, str | None]:
+    session_token = None
+    native_error = None
+    attributes = {"agent_type": agent_type, "transport": protocol}
+
+    async def native_identity(_value: IdentityInput):
+        nonlocal session_token, native_error
+        try:
+            user_id, session_token = await _authenticate_web_proxy(
+                channel, path=path, headers=headers, remote=remote,
+                query_user_id=query_user_id, referer=referer,
+            )
+        except WebProxyAuthError as exc:
+            native_error = exc
+            return Rejected(exc.code, exc.error)
+        if not user_id:
+            return AnonymousPrincipal()
+        client = _auth_client_from_channel(channel)
+        authenticated = bool(
+            getattr(channel, "web_proxy_auth_enabled", True)
+            and client is not None and getattr(client, "auth_enabled", False)
+        )
+        return ResolvedPrincipal(
+            user_id, provenance="authenticated" if authenticated else "claimed",
+        )
+
+    principal = await invoke_business(
+        "gateway.identity_resolve",
+        IdentityInput(
+            BusinessContext("web-proxy", "identity", attributes=attributes),
+            "web-proxy",
+            hint={
+                "claimed_user_id": query_user_id,
+                "credential_present": bool(_extract_web_proxy_token(path, headers, referer)),
+                "refresh_credential_present": bool(_cookie_refresh_token(headers)),
+            },
+        ),
+        native_identity,
+    )
+    if isinstance(principal, Rejected):
+        if native_error is not None and principal == Rejected(native_error.code, native_error.error):
+            raise native_error
+        raise WebProxyAuthError(403, principal.message or "identity rejected", principal.code)
+    if isinstance(principal, AnonymousPrincipal) or not principal.principal_id.strip():
+        raise WebProxyAuthError(400, "user_id is required", "BAD_REQUEST")
+
+    async def native_admission(_value: AdmissionInput):
+        return Admitted()
+
+    admission = await invoke_business(
+        "gateway.admission_decide",
+        AdmissionInput(
+            BusinessContext(
+                "web-proxy", "admission", principal_id=principal.principal_id,
+                tenant_id=principal.tenant_id, provenance=principal.provenance,
+                attributes=attributes,
+            ),
+            "proxy",
+        ),
+        native_admission,
+    )
+    if isinstance(admission, Rejected):
+        raise WebProxyAuthError(403, admission.message or "admission rejected", admission.code)
+    return principal.principal_id, session_token
 
 
 def _same_peer(target: urllib.parse.SplitResult, current: Any) -> bool:

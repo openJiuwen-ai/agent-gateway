@@ -1159,6 +1159,13 @@ class WebChannel(BaseWsChannel):
         用户面的身份在握手被接受之前已经由平台会话认证得出，随连接带入；这里
         直接使用，并把连接身份记在连接上，供后续每条消息读取。
         """
+        if getattr(ws, "business_identity_override", False) is True:
+            from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
+
+            principal = ws.business_principal
+            user_id = principal.principal_id if isinstance(principal, ResolvedPrincipal) else None
+            setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, user_id)
+            return user_id, cls._routing_key_user_id(user_id, remote)
         bound = getattr(ws, "user_plane_identity", None)
         if bound is not None:
             setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, bound.user_id)
@@ -1880,21 +1887,13 @@ class WebChannel(BaseWsChannel):
                 if operation is not None and not operation.finished and operation.attempted_frames == before:
                     operation.record_outcome("incomplete", reason="client_route_miss")
 
-    async def _send_message(
+    async def _default_web_delivery(
         self,
         msg: Message,
         *,
         routing_target: RoutingTarget | None = None,
-    ) -> None:
-        """向客户端发送消息。
-
-        V2: 当 routing_target 非空时，按其 routing_keys 精确路由（_clients_by_key）。
-        否则回退到全量广播（向后兼容）。
-        """
-        msg = await self._apply_gateway_stream(msg)
-        if msg is None:
-            return
-        self._remember_a4p_route(msg)
+    ) -> set[Any]:
+        """Resolve the existing Web routing policy without writing transport frames."""
         _pl = getattr(msg, "payload", None) or {}
         _et = _pl.get("event_type", "") if isinstance(_pl, dict) else ""
         _has_fanout = bool((getattr(msg, "metadata", None) or {}).get("fan_out_targets"))
@@ -1907,9 +1906,6 @@ class WebChannel(BaseWsChannel):
                 getattr(msg, "id", ""), getattr(msg, "event_type", None), _et,
                 _has_fanout, routing_target is not None, len(self.clients),
             )
-        # Maintain the session busy state before any routing branch can return.
-        self._track_session_busy(msg)
-
         # 企业版团队直播只交给登记了这个 session 的浏览器订阅。
         # 没有订阅的网关丢掉，避免多台网关各画一遍。
         if outbound_policy.is_session_live(msg):
@@ -1918,17 +1914,7 @@ class WebChannel(BaseWsChannel):
                 for peer in self._peers_for_session(str(getattr(msg, "session_id", "") or ""))
                 if getattr(peer, "session_live", False) and not getattr(peer, "closed", False)
             }
-            if peers:
-                frame = self._serialize_frame(msg, None)
-                for peer in peers:
-                    self._enqueue_send(peer, frame)
-            else:
-                logger.debug(
-                    "[WebChannel] session live has no subscriber session_id=%s id=%s",
-                    getattr(msg, "session_id", ""),
-                    getattr(msg, "id", ""),
-                )
-            return
+            return peers
 
         # ── health_check relay：临时 session_id（health_check_{ts}_{suffix}）
         # 不匹配任何前端连接，
@@ -1947,29 +1933,15 @@ class WebChannel(BaseWsChannel):
                 ),
                 payload=msg.payload if isinstance(msg.payload, dict) else {},
             )
-            frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
-            clients = self.clients
-            for w in clients:
-                self._enqueue_send(w, frame)
-            logger.debug(
-                "[WebChannel] health_check.relay broadcast to %d client(s) id=%s",
-                len(clients), getattr(msg, "id", ""),
-            )
-            return
+            return self.clients
 
         if outbound_policy.is_cron_run_updated(msg):
-            frame = self._serialize_frame(msg, None)
-            for client in self.clients:
-                if not self._matches_cron_recipient(client, msg):
-                    continue
-                self._enqueue_send(client, frame)
-            return
+            return {client for client in self.clients if self._matches_cron_recipient(client, msg)}
 
         # ── 定时任务推 web：不绑定旧 session_id，以支持关闭 tab/换设备；但在
         # AgentOS 下必须按 job.user_id 限定接收者。空 user_id 是历史单用户任务，
         # 仍保持原有广播行为。
         if msg.event_type == EventType.CHAT_FINAL and outbound_policy.is_cron_push(msg):
-            frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
             cron_user_id = str(msg.payload.get("user_id") or "").strip()
             # 个人版没填用户是空串；历史误写成 ``default`` 的也当无主。
             # 按登录名过滤会对不上当前网页连接，结果只留在历史里，不刷新就看不到。
@@ -1982,20 +1954,7 @@ class WebChannel(BaseWsChannel):
                     ws for ws in self.clients
                     if self.connection_user_id(ws) == cron_user_id
                 ]
-            for w in clients:
-                self._enqueue_send(w, frame)
-            run_id = (msg.payload.get("cron") or {}).get("run_id", "")
-            if not clients and self.clients:
-                logger.warning(
-                    "[WebChannel] cron push matched 0/%d client(s) id=%s run_id=%s user_id=%r",
-                    len(self.clients), getattr(msg, "id", ""), run_id, cron_user_id,
-                )
-            else:
-                logger.debug(
-                    "[WebChannel] cron push broadcast to %d client(s) id=%s run_id=%s",
-                    len(clients), getattr(msg, "id", ""), run_id,
-                )
-            return
+            return set(clients)
 
         # ── 主动推荐系统通知推 web：与 cron 推送同理——后端主动推、无前端 session_id 绑定，
         # 按 session_id 路由会被当"无 session"丢弃（旧路径 580 行 if not msg.session_id 兜底丢弃）。
@@ -2003,15 +1962,7 @@ class WebChannel(BaseWsChannel):
         # "proactive_notification" 标记，据此广播给所有 web 客户端。前端 shouldHandleSessionEvent
         # 对无 session_id 的 payload 放行，作为普通 assistant 消息渲染。
         if outbound_policy.is_proactive_notification(msg):
-            frame = self._serialize_frame(msg, None)  # 返回 dict，由 writer 统一序列化
-            clients = self.clients
-            for w in clients:
-                self._enqueue_send(w, frame)
-            logger.debug(
-                "[WebChannel] proactive_notification broadcast to %d client(s) id=%s",
-                len(clients), getattr(msg, "id", ""),
-            )
-            return
+            return self.clients
 
         if outbound_policy.is_session_message_updated(msg):
             metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
@@ -2022,45 +1973,11 @@ class WebChannel(BaseWsChannel):
             anonymous_owner = metadata.get(SESSION_MESSAGE_ANONYMOUS_OWNER_METADATA_KEY)
             if owner_scope_id == "local" and not isinstance(anonymous_owner, bool):
                 return
-            clients = self._session_message_target_clients(
+            return self._session_message_target_clients(
                 msg.session_id, owner_scope_id, anonymous_owner
             )
-            await self._broadcast_to(self._serialize_frame(msg), clients)
-            return
 
         if msg.type == "res":
-            if isinstance(msg.payload, dict):
-                res_payload = {**msg.payload}
-            elif msg.payload is None:
-                res_payload = {}
-            else:
-                res_payload = {"content": str(msg.payload)}
-
-            frame: dict[str, Any] = {
-                "type": "res",
-                "id": msg.id,
-                "ok": bool(msg.ok),
-                "payload": res_payload,
-            }
-            if not msg.ok:
-                # Prefer explicit error; fall back to message (e.g. command.goal
-                # unary failures put the human-readable text in payload.message).
-                error_text = res_payload.get("error") or res_payload.get("message")
-                if isinstance(error_text, str) and error_text:
-                    frame["error"] = error_text
-                code_text = res_payload.get("code")
-                if isinstance(code_text, str) and code_text:
-                    frame["code"] = code_text
-
-            # 企业版 finalize 结果回写：审批单是安装结果的权威账本，仅在
-            # 门禁登记过本次请求时触发；失败只记日志，不影响响应投递。
-            # 注意：send() 是 WS 和 HTTP 的共用出口，WS peer 和
-            # HttpJsonOutbound/HttpSseOutbound 都会经过这里，回写不区分传输。
-            # 回写排到后台任务，Manager 抖动不阻塞本次响应投递。
-            schedule_pending_install_result(
-                msg.id, ok=bool(msg.ok), payload=res_payload
-            )
-
             ws_set: set[Any] = set()
             metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
             request_ws_id = str(metadata.get("ws_id") or "").strip()
@@ -2111,8 +2028,7 @@ class WebChannel(BaseWsChannel):
             self._log_outbound_resolution(msg, OutboundResolution(
                 OutboundOutcome.DELIVERED, level, "web", "resolved",
             ))
-            await self._broadcast_to(frame, ws_set)
-            return
+            return ws_set
 
         # ── V2 精确路由 ──
         if routing_target is not None:
@@ -2137,17 +2053,7 @@ class WebChannel(BaseWsChannel):
                         if not getattr(w, "closed", False):
                             ws_set.add(w)
             if ws_set:
-                frame_data = self._serialize_frame(msg, routing_target, member_names=member_names)
-                # V2 targeted delivery bypasses _broadcast_to(), so persist
-                # usage frames here as well for child agents/team members.
-                if frame_data.get("event") == "context.usage":
-                    await self._persist_frontend_context_usage(frame_data)
-                self._log_outbound_resolution(msg, OutboundResolution(
-                    OutboundOutcome.DELIVERED, TargetLevel.CONNECTION, "web", "routing-target",
-                ))
-                for w in ws_set:
-                    self._enqueue_send(w, frame_data)
-                return
+                return ws_set
             # V2 精确路由未命中 —— 回退到 session_id 路由
             logger.debug(
                 "[WebChannel] V2 routing miss: looked up %d routing_keys + ws_id=%s,"
@@ -2215,59 +2121,288 @@ class WebChannel(BaseWsChannel):
         self._log_outbound_resolution(msg, OutboundResolution(
             OutboundOutcome.DELIVERED, level, "web", "resolved",
         ))
-        all_clients = ws_set
+        return ws_set
 
-        # 确定事件名称
-        event_name = "chat.final"
-        if msg.event_type is not None:
-            event_name = msg.event_type.value
-        elif isinstance(msg.payload, dict):
-            payload_event_type = msg.payload.get("event_type")
-            if isinstance(payload_event_type, str) and payload_event_type.strip():
-                event_name = payload_event_type.strip()
-
-        payload = self._build_event_payload(msg, event_name)
-
-        # ── V2: 诊断日志 ──
-        if routing_target is not None:
-            logger.debug(
-                "[WebChannel] frame: id=%s event=%s intent=%s",
-                getattr(msg, "id", ""), event_name, routing_target.intent,
+    def _web_source_frames(self, msg: Message, routing_target: RoutingTarget | None) -> tuple[dict[str, Any], ...]:
+        """Project stateless Web frames only; stateful AG-UI lifecycles are not supported."""
+        if msg.type == "res":
+            payload = dict(msg.payload) if isinstance(msg.payload, dict) else (
+                {} if msg.payload is None else {"content": str(msg.payload)}
             )
+            frame = {"type": "res", "id": msg.id, "ok": bool(msg.ok), "payload": payload}
+            if not msg.ok:
+                error = payload.get("error") or payload.get("message")
+                if isinstance(error, str) and error:
+                    frame["error"] = error
+                if isinstance(payload.get("code"), str) and payload["code"]:
+                    frame["code"] = payload["code"]
+            return (frame,)
+        special = any((
+            outbound_policy.is_session_live(msg), outbound_policy.is_health_check_relay(msg),
+            outbound_policy.is_cron_run_updated(msg), outbound_policy.is_cron_push(msg),
+            outbound_policy.is_proactive_notification(msg), outbound_policy.is_session_message_updated(msg),
+        ))
+        if routing_target is not None or special:
+            return (self._serialize_frame(msg, routing_target),)
+        event = self._resolve_event_name(msg) or "chat.final"
+        payload = self._build_event_payload(msg, event)
         if getattr(msg, "agent_ref", None):
-            payload["agent_ref"] = msg.agent_ref if isinstance(msg.agent_ref, dict) else {
-                "mode": getattr(msg.agent_ref, "mode", ""),
-                "id": getattr(msg.agent_ref, "id", ""),
+            ref = msg.agent_ref
+            payload["agent_ref"] = ref if isinstance(ref, dict) else {
+                "mode": getattr(ref, "mode", ""), "id": getattr(ref, "id", ""),
             }
+        frames = ({"type": "event", "event": event, "payload": payload},)
+        if event == "chat.interrupt_result" and not str(payload.get("source") or "").startswith("org_"):
+            intent = payload.get("intent", "cancel")
+            if intent not in ("pause", "resume"):
+                frames += ({"type": "event", "event": "chat.processing_status", "payload": {
+                    "session_id": msg.session_id, "is_processing": intent == "supplement",
+                }},)
+        return frames
 
-        frame_data: dict[str, Any] = {
-            "type": "event",
-            "event": event_name,
-            "payload": payload,
-        }
-        await self._broadcast_to(frame_data, all_clients)
+    async def _send_message(self, msg: Message, *, routing_target: RoutingTarget | None = None) -> None:
+        from dataclasses import asdict
 
-        # interrupt_result 根据 intent 决定 is_processing 状态
-        # (busy 映射已在 send() 入口 _track_session_busy 统一维护,此处仅补发
-        #  合成的 processing_status 事件让前端同步状态)
-        # pause 不合成任何帧: 服务端在 pause_session_runtime 成功 park 后显式
-        # 广播 processing_status{is_processing:false, paused:true}, 此处合成
-        # true 会在服务端权威帧前后到达, 把帧式消费方的状态翻回 true.
-        # pause 失败时也不合成 false — 状态未变, 合成会误报.
-        # resume 同样不合成: AgentServer 把 resume 当空操作处理 (提示"直接
-        # 发送下一条消息即可继续"), 真正的 running 态由下一条消息的新流广播;
-        # 无条件合成 true 会在无活跃轮次时把前端翻回转圈, 直到下一次 pause
-        # 才能终结 (issue 5762 的二次 pause 场景).
-        if event_name == "chat.interrupt_result" and not str(payload.get("source") or "").startswith("org_"):
-            intent = payload.get("intent", "cancel") if isinstance(payload, dict) else "cancel"
-            if intent in ("pause", "resume"):
-                return
-            is_processing = intent == "supplement"
-            await self._broadcast_to({
-                "type": "event",
-                "event": "chat.processing_status",
-                "payload": {"session_id": msg.session_id, "is_processing": is_processing},
-            }, all_clients)
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, DeliveryInput, DeliveryPlan, RecipientSpec, Rejected,
+        )
+
+        if msg.type == "res":
+            payload = dict(msg.payload) if isinstance(msg.payload, dict) else (
+                {} if msg.payload is None else {"content": str(msg.payload)}
+            )
+            schedule_pending_install_result(msg.id, ok=bool(msg.ok), payload=payload)
+
+        # Cache only for this upstream send; never advance the stream once per peer.
+        stream_state = {}
+        # Resolve native recipients inside the default decision, never expose peers.
+        self._remember_a4p_route(msg)
+        self._track_session_busy(msg)
+        resolved: set[Any] | None = None
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+        origin = self._lookup_peer(str(metadata.get("ws_id") or ""))
+        candidates = self._peers_for_session(str(msg.session_id or ""))
+        if origin is not None:
+            candidates.add(origin)
+        if (not msg.session_id or outbound_policy.is_cron_run_updated(msg)
+                or outbound_policy.is_cron_push(msg) or outbound_policy.is_health_check_relay(msg)
+                or outbound_policy.is_proactive_notification(msg)):
+            candidates |= self.clients
+        rebound_id = self._a4p_rebound_ws.get(str(msg.session_id or ""))
+        rebound = self._lookup_peer(rebound_id) if rebound_id else None
+        if rebound is not None:
+            candidates.add(rebound)
+        if outbound_policy.is_session_message_updated(msg):
+            owner = str(metadata.get(SESSION_MESSAGE_OWNER_SCOPE_METADATA_KEY) or "").strip()
+            candidates &= self._session_message_target_clients(
+                msg.session_id, owner, metadata.get(SESSION_MESSAGE_ANONYMOUS_OWNER_METADATA_KEY),
+            )
+        if outbound_policy.is_cron_run_updated(msg) or metadata.get("cron_session_stream"):
+            candidates = {peer for peer in candidates if self._matches_cron_recipient(peer, msg)}
+        if outbound_policy.is_session_live(msg):
+            candidates = {peer for peer in candidates if getattr(peer, "session_live", False)}
+        if routing_target is not None:
+            for key in routing_target.routing_keys:
+                candidates.update(self._clients_by_key.get(key) or ())
+            delivery = routing_target.delivery
+            peer = self._lookup_peer(str(getattr(delivery, "ws_id", "") or ""))
+            if peer is not None:
+                candidates.add(peer)
+        candidates = {peer for peer in candidates if not getattr(peer, "closed", False)}
+        # The host connection identity, not payload identity, defines the scope.
+        principal = self.connection_user_id(origin) if origin is not None else None
+        if origin is not None and not outbound_policy.is_session_message_updated(msg):
+            origin_routing = getattr(origin, "_web_routing", None) or {}
+            candidates = {
+                peer for peer in candidates
+                if self.connection_user_id(peer) == principal
+                and (getattr(peer, "_web_routing", None) or {}).get("group_id") == origin_routing.get("group_id")
+                and (getattr(peer, "_web_routing", None) or {}).get("bot_id") == origin_routing.get("bot_id")
+            }
+        if msg.app_id:
+            candidates = {
+                peer for peer in candidates
+                if not any(peer in clients for clients in self._clients_by_key.values())
+                or any(key.app_id == msg.app_id and peer in clients
+                       for key, clients in self._clients_by_key.items())
+            }
+        groups: dict[tuple[Any, ...], set[Any]] = {}
+        for peer in candidates:
+            routing = getattr(peer, "_web_routing", None) or {}
+            scope = (self.connection_user_id(peer), routing.get("group_id"), routing.get("bot_id"))
+            groups.setdefault(scope, set()).add(peer)
+        for scope, peers in groups.items():
+            context = BusinessContext(
+                protocol="web", phase="outbound", principal_id=scope[0], tenant_id=scope[1],
+                session_id=msg.session_id, provenance="host",
+                attributes={"app_id": msg.app_id, "bot_id": scope[2]},
+            )
+            private = {uuid.uuid4().hex: peer for peer in peers}
+            specs = {token: RecipientSpec("web", token, msg.session_id) for token in private}
+            value = DeliveryInput(context, self._resolve_event_name(msg) or msg.type,
+                                  asdict(msg), tuple(specs.values()))
+
+            async def decide(current):
+                nonlocal resolved
+                if current.context != context:
+                    return Rejected("FORBIDDEN", "trusted context cannot be replaced")
+                if any(isinstance(self._resolve_web_recipient(target, private), Rejected)
+                       for target in current.targets):
+                    return Rejected("INVALID_ARGUMENT", "recipient cannot be resolved")
+                if current.targets != value.targets:
+                    return DeliveryPlan(current.targets)
+                if resolved is None:
+                    resolved = set(await self._default_web_delivery(msg, routing_target=routing_target) or ())
+                return DeliveryPlan(tuple(target for target in current.targets
+                                          if private[target.recipient_id] in resolved))
+
+            await self._execute_web_output(value, msg, decide, private, routing_target, stream_state)
+
+    def _resolve_web_recipient(self, target, private):
+        from agent_gateway.extensions_v2.business_models import RecipientSpec, Rejected
+
+        if not isinstance(target, RecipientSpec):
+            return Rejected("INVALID_ARGUMENT", "invalid recipient")
+        if target.protocol != "web":
+            return Rejected("NOT_SUPPORTED", "no output host for recipient protocol")
+        if target.recipient_id in private:
+            peers = {private[target.recipient_id]}
+        elif target.attributes.get("kind") == "session":
+            peers = self._peers_for_session(target.recipient_id)
+        elif target.attributes.get("kind") == "user":
+            peers = {peer for peer in self.clients if self.connection_user_id(peer) == target.recipient_id}
+        else:
+            peer = self._lookup_peer(target.recipient_id)
+            peers = {peer} if peer is not None else set()
+        peers = {peer for peer in peers if not getattr(peer, "closed", False)}
+        return peers if peers else Rejected("CONNECTION_NOT_FOUND", "no active recipient")
+
+    async def _execute_web_output(
+        self, value, msg, decide, private, routing_target=None, stream_state=None, notify_mode=False,
+    ):
+        from copy import copy, deepcopy
+        from dataclasses import asdict
+
+        from agent_gateway.extensions_v2.business_models import (
+            DeliveryPlan, DeliveryReceipt, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        if stream_state is None:
+            stream_state = {}
+        context = value.context
+
+        async def notify(current):
+            from collections.abc import Mapping
+            from dataclasses import replace
+
+            if not isinstance(current.event, str) or not current.event or not isinstance(current.payload, Mapping):
+                return Rejected("INVALID_ARGUMENT", "notify requires an event and business payload mapping")
+            if not isinstance(current.options, Mapping) or not isinstance(current.targets, tuple):
+                return Rejected("INVALID_ARGUMENT", "invalid notify targets or options")
+            output = Message(
+                id=uuid.uuid4().hex, type="event", channel_id="web", app_id=msg.app_id,
+                session_id=current.context.session_id, params={}, timestamp=time.time(), ok=True,
+                payload=deepcopy(dict(current.payload)),
+                event_type=None, metadata={"parent_trace": dict(current.context.attributes["parent_trace"])},
+            )
+            request = replace(current, payload=asdict(output))
+
+            async def select(changed):
+                if changed.context != request.context:
+                    return Rejected("FORBIDDEN", "trusted context cannot be replaced")
+                return DeliveryPlan(changed.targets)
+
+            return await self._execute_web_output(request, output, select, private, notify_mode=True)
+
+        services = {"notify": notify}
+        plan = await invoke_business("gateway.delivery_decide", value, decide, services=services)
+        if isinstance(plan, Rejected):
+            return plan
+        if isinstance(plan, Dropped):
+            return DeliveryReceipt()
+        if not isinstance(plan, DeliveryPlan):
+            return Rejected("INTERNAL_ERROR", "invalid delivery plan")
+        sent = 0
+        failures = []
+        seen = set()
+        for target in plan.targets:
+            peers = self._resolve_web_recipient(target, private)
+            if isinstance(peers, Rejected):
+                failures.append(peers)
+                continue
+            for peer in peers:
+                if peer in seen:
+                    continue
+                seen.add(peer)
+                source = ProjectInput(context, value.event, asdict(msg), target)
+
+                async def project(current):
+                    if current.context != context or current.recipient != target:
+                        return Rejected("FORBIDDEN", "trusted projection scope cannot be replaced")
+                    projected = Message(**current.payload)
+                    if notify_mode:
+                        return ProjectedFrames((ProtocolFrame(current.event, {
+                            "type": "event", "event": current.event, "payload": projected.payload,
+                        }),))
+                    return ProjectedFrames(tuple(ProtocolFrame(frame.get("event", "response"), frame)
+                                                 for frame in self._web_source_frames(projected, routing_target)))
+
+                result = await invoke_business("gateway.event_project", source, project, services=services)
+                if isinstance(result, Rejected):
+                    failures.append(result)
+                    continue
+                if not isinstance(result, ProjectedFrames):
+                    continue
+                for projected in result.frames:
+                    frame = projected.payload
+                    if not isinstance(frame, dict):
+                        failures.append(Rejected("INVALID_ARGUMENT", "Web projection requires a frame mapping"))
+                        continue
+                    if projected.event == "chat.delta":
+                        if "chunk" not in stream_state:
+                            baseline = deepcopy(msg.payload)
+                            chunk = copy(msg)
+                            chunk.payload = deepcopy(msg.payload)
+                            chunk.event_type = EventType.CHAT_DELTA
+                            chunk = await self._apply_gateway_stream(chunk)
+                            stream_state["chunk"] = chunk
+                            if chunk is not None:
+                                if not isinstance(baseline, dict) or not isinstance(chunk.payload, dict):
+                                    raise TypeError("Web stream patches require dict upstream and result payloads")
+                                stream_state["updates"] = deepcopy({
+                                    key: value for key, value in chunk.payload.items()
+                                    if key not in baseline or value != baseline[key]
+                                })
+                                stream_state["deleted"] = baseline.keys() - chunk.payload.keys()
+                        if stream_state["chunk"] is None:
+                            continue
+                        projected_payload = frame.get("payload")
+                        if not isinstance(projected_payload, dict):
+                            raise TypeError("Web stream patches require dict projected delta payloads")
+                        patched = deepcopy(projected_payload)
+                        for key in stream_state["deleted"]:
+                            patched.pop(key, None)
+                        patched.update(deepcopy(stream_state["updates"]))
+                        frame = {**frame, "payload": patched}
+                    try:
+                        frame = await self._apply_gateway_response(
+                            peer, frame, kind="response" if frame.get("type") == "res" else "event",
+                            request_id=str(frame.get("id") or msg.id),
+                        )
+                        if frame is not None:
+                            if any((outbound_policy.is_cron_run_updated(msg), outbound_policy.is_cron_push(msg),
+                                    outbound_policy.is_session_live(msg), outbound_policy.is_health_check_relay(msg),
+                                    outbound_policy.is_proactive_notification(msg))):
+                                if frame.get("event") == "context.usage":
+                                    await self._persist_frontend_context_usage(frame)
+                                self._enqueue_send(peer, frame)
+                            else:
+                                await self._broadcast_to(frame, {peer})
+                            sent += 1
+                    except Exception:
+                        failures.append(Rejected("DELIVERY_FAILED", "Web output failed"))
+        return DeliveryReceipt(sent, tuple(failures))
 
     def _session_message_target_clients(
         self,
@@ -2654,7 +2789,16 @@ class WebChannel(BaseWsChannel):
 
         from agent_gateway.enterprise import is_enterprise
 
-        if _user_plane is not None:
+        if getattr(ws, "business_identity_override", False) is True:
+            from agent_gateway.extensions.auth.identity import IdentityContract, IdentitySource
+
+            identity = IdentityContract(
+                user_id=connection_user_id,
+                scope={key: _flat_query[key] for key in ("group_id", "bot_id", "gateway_id") if _flat_query.get(key)},
+                identity_source=IdentitySource.EXTENSION if connection_user_id else None,
+                extensions={"display_trusted": False, "agent_identity": {}},
+            )
+        elif _user_plane is not None:
             identity = _user_plane
         else:
             identity = (
@@ -2670,6 +2814,7 @@ class WebChannel(BaseWsChannel):
                     )
                 )
             ).identity
+        setattr(ws, "connection_identity", identity)
         _routing = dict(identity.scope)
         setattr(ws, "_web_routing", _routing)
         # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，

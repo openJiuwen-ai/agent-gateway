@@ -11,7 +11,10 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
+from copy import deepcopy
 from dataclasses import dataclass
+from secrets import token_urlsafe
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -20,6 +23,8 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
+from agent_gateway.extensions_v2.business_models import AuthorizationInput, Authorized, BusinessContext, Rejected
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
@@ -506,11 +511,62 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={},
         )
 
-    async def send_request(
+    async def _authorize_business(self, envelope: E2AEnvelope) -> tuple[str, str, str] | None:
+        ctx = envelope.channel_context if isinstance(envelope.channel_context, dict) else {}
+        routing = web_routing_identity(ctx)
+        principal = routing.get("user_id") or envelope.user_id or None
+        context = BusinessContext(
+            protocol=str(envelope.channel or "web"),
+            phase="authorization",
+            principal_id=principal,
+            tenant_id=routing.get("group_id"),
+            session_id=envelope.session_id,
+            provenance="transport" if principal else "anonymous",
+            attributes={"routing": dict(routing)},
+        )
+        pending = AuthorizationInput(
+            context,
+            str(envelope.method or ""),
+            {"session_id": envelope.session_id, "params": deepcopy(envelope.params)},
+        )
+        expected = deepcopy(pending)
+        authorized_identity = None
+        native_called = False
+        native_error = None
+
+        async def native(current: AuthorizationInput) -> Authorized | Rejected:
+            nonlocal authorized_identity, native_called, native_error
+            if current != expected:
+                return Rejected("FORBIDDEN", "authorization does not match the pending action")
+            if not native_called:
+                native_called = True
+                try:
+                    authorized_identity = await self._authorize(envelope)
+                except BaseException as exc:
+                    native_error = exc
+                    raise
+            if native_error is not None:
+                raise native_error
+            return Authorized()
+
+        decision = await invoke_business("gateway.authorization_decide", pending, native)
+        if native_error is not None:
+            raise native_error
+        if isinstance(decision, Rejected):
+            raise FatalRouteError(decision.message, code=decision.code)
+        if (
+            pending != expected
+            or expected.action != str(envelope.method or "")
+            or expected.resource != {"session_id": envelope.session_id, "params": envelope.params}
+        ):
+            raise FatalRouteError("authorization does not match the pending action", code="FORBIDDEN")
+        return authorized_identity
+
+    async def _send_request_native(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
         self._ensure_connected()
-        authorized_identity = await self._authorize(envelope)
+        authorized_identity = await self._authorize_business(envelope)
         if envelope.method == "acp.tool_response":
             params = envelope.params or {}
             key = (
@@ -699,11 +755,11 @@ class DelegatedRouter(SouthboundAgentClient):
                     "[RuntimeRouted] session.create rebind failed: %s", exc,
                 )
 
-    async def send_request_stream(
+    async def _send_request_stream_native(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
         self._ensure_connected()
-        authorized_identity = await self._authorize(envelope)
+        authorized_identity = await self._authorize_business(envelope)
         if _is_heartbeat_envelope(envelope):
             yield AgentResponseChunk(
                 request_id=str(envelope.request_id or ""),
@@ -716,10 +772,9 @@ class DelegatedRouter(SouthboundAgentClient):
         self._prepare_envelope(envelope)
         if _is_routeless_envelope(envelope):
             base_url = _routeless_base_or_raise(str(envelope.method or ""))
-            async for chunk in self._http.send_request_stream(
-                envelope, base_url=base_url
-            ):
-                yield chunk
+            async with aclosing(self._http.send_request_stream(envelope, base_url=base_url)) as stream:
+                async for chunk in stream:
+                    yield chunk
             return
         session_id, group_id, bot_id, request_id, user_id = identity_from_envelope(
             envelope, authorized_identity=authorized_identity,
@@ -733,7 +788,7 @@ class DelegatedRouter(SouthboundAgentClient):
         )
         yielded = 0
         try:
-            async for chunk in self._stream_with_touch(
+            async with aclosing(self._stream_with_touch(
                 envelope,
                 base_url=base_url,
                 session_id=session_id,
@@ -741,9 +796,10 @@ class DelegatedRouter(SouthboundAgentClient):
                 group_id=group_id,
                 bot_id=bot_id,
                 user_id=user_id,
-            ):
-                yielded += 1
-                yield chunk
+            )) as stream:
+                async for chunk in stream:
+                    yielded += 1
+                    yield chunk
         except Exception as exc:
             if yielded or not _is_http_retryable(exc):
                 raise
@@ -775,7 +831,7 @@ class DelegatedRouter(SouthboundAgentClient):
                 request_id=uuid.uuid4().hex,
                 user_id=user_id,
             )
-            async for chunk in self._stream_with_touch(
+            async with aclosing(self._stream_with_touch(
                 envelope,
                 base_url=base_url,
                 session_id=session_id,
@@ -783,8 +839,9 @@ class DelegatedRouter(SouthboundAgentClient):
                 group_id=group_id,
                 bot_id=bot_id,
                 user_id=user_id,
-            ):
-                yield chunk
+            )) as stream:
+                async for chunk in stream:
+                    yield chunk
         finally:
             await self._touch_quiet(session_id, route_id)
 
@@ -816,23 +873,24 @@ class DelegatedRouter(SouthboundAgentClient):
                 key, route_id=route_id, base_url=base_url, task_name="runtime-stream-keepalive",
             )
         try:
-            async for chunk in self._http.send_request_stream(envelope, base_url=base_url):
-                payload = getattr(chunk, "payload", None)
-                if (
-                    isinstance(payload, dict)
-                    and payload.get("event_type") == "chat.processing_status_deferred"
-                ):
-                    # Team short stream: keep the same session slot occupied while
-                    # the background team producer continues (leader or members).
-                    self.hold_busy_session_affinity(
-                        session_id=session_id,
-                        route_id=route_id,
-                        base_url=base_url,
-                        group_id=group_id,
-                        bot_id=bot_id,
-                        user_id=user_id,
-                    )
-                yield chunk
+            async with aclosing(self._http.send_request_stream(envelope, base_url=base_url)) as stream:
+                async for chunk in stream:
+                    payload = getattr(chunk, "payload", None)
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("event_type") == "chat.processing_status_deferred"
+                    ):
+                        # Team short stream: keep the same session slot occupied while
+                        # the background team producer continues (leader or members).
+                        self.hold_busy_session_affinity(
+                            session_id=session_id,
+                            route_id=route_id,
+                            base_url=base_url,
+                            group_id=group_id,
+                            bot_id=bot_id,
+                            user_id=user_id,
+                        )
+                    yield chunk
         finally:
             streams.pop(stream_token, None)
             if not streams:
@@ -1038,6 +1096,82 @@ class DelegatedRouter(SouthboundAgentClient):
         user_id: str | None,
         timeout: float | None = None,
     ) -> AgentResponse:
+        from copy import deepcopy
+        from dataclasses import replace
+        from agent_gateway.extensions_v2.business_models import (
+            AlreadyTerminal, BusinessContext, CancelInput, Cancelled, CancelNotFound, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        response = None
+        native_result = None
+
+        async def execute_native(value):
+            nonlocal response
+            params = deepcopy(envelope.params)
+            if value.run_id is not None:
+                params["run_id"] = value.run_id
+            else:
+                params.pop("run_id", None)
+            params["reason"] = value.reason
+            if "session_id" in params:
+                params["session_id"] = value.context.session_id
+            current = replace(envelope, session_id=value.context.session_id, params=params)
+            try:
+                response = await self._send_interrupt_fanout_native(
+                    current, session_id=value.context.session_id or session_id,
+                    group_id=group_id, bot_id=bot_id, request_id=request_id,
+                    user_id=user_id, timeout=timeout,
+                )
+            except Exception as exc:
+                return Rejected("CANCEL_FAILED", str(exc))
+            payload = response.payload if isinstance(response.payload, dict) else {}
+            if not response.ok or payload.get("success") is False:
+                return Rejected(str(payload.get("code") or "CANCEL_REJECTED"), str(payload.get("error") or "cancel rejected"))
+            if payload.get("already_terminal"):
+                return AlreadyTerminal(value.run_id)
+            if payload.get("not_found"):
+                return CancelNotFound(value.run_id)
+            return Cancelled(({"session_id": current.session_id, "run_id": value.run_id},))
+
+        async def native(value):
+            nonlocal native_result
+            native_result = await execute_native(value)
+            return native_result
+
+        result = await invoke_business(
+            "gateway.southbound_cancel",
+            CancelInput(BusinessContext(protocol="e2a", phase="southbound_cancel", session_id=session_id),
+                        source="delegated_router", run_id=envelope.params.get("run_id"),
+                        request_id=str(envelope.request_id or request_id), reason=str(envelope.params.get("reason") or "")),
+            native,
+        )
+        if isinstance(result, Rejected):
+            return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
+                                 ok=False, payload={"code": result.code, "error": result.message})
+        if response is not None and result is native_result:
+            return response
+        payload = {"event_type": "chat.interrupt_result", "success": True, "session_id": session_id}
+        if isinstance(result, AlreadyTerminal):
+            payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            payload["not_found"] = True
+        elif isinstance(result, Cancelled):
+            payload["cancelled_runs"] = list(result.targets)
+        return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
+                             ok=True, payload=payload)
+
+    async def _send_interrupt_fanout_native(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        session_id: str,
+        group_id: str,
+        bot_id: str,
+        request_id: str,
+        user_id: str | None,
+        timeout: float | None = None,
+    ) -> AgentResponse:
         """先按 session route 打一枪，再对其它已连接 AgentServer 多播（幂等 no-op）。"""
         base_url, route_id = await self._route_with_retry(
             session_id=session_id,
@@ -1100,6 +1234,68 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={"event_type": "chat.interrupt_result", "success": True},
         )
 
+    async def _resolve_target_business(self, request: TargetRequest):
+        from agent_gateway.extensions_v2.business_models import ResolvedTarget, TargetInput, TargetRef, TargetSpec
+
+        value = TargetInput(
+            BusinessContext(
+                protocol="e2a", phase="southbound_target", session_id=request.session_id,
+                principal_id=request.user_id, tenant_id=request.group_id,
+                attributes={"bot_id": request.bot_id, "request_id": request.request_id},
+            ),
+            purpose="session.route",
+        )
+        expected_context = deepcopy(value.context)
+        registry = {}
+        active = True
+        native_error = None
+
+        async def native(current: TargetInput) -> ResolvedTarget | Rejected:
+            nonlocal native_error
+            if not active:
+                return Rejected("FORBIDDEN", "target invocation has ended")
+            if current.context != expected_context:
+                return Rejected("FORBIDDEN", "target routing scope cannot be replaced")
+            if current.purpose != value.purpose or not current.create:
+                return Rejected("NOT_SUPPORTED", "runtime only supports session route allocation")
+            spec = current.target
+            if spec is not None and spec != TargetSpec(transport=spec.transport):
+                return Rejected("NOT_SUPPORTED", "runtime does not support explicit targets or credentials")
+            if spec is not None and spec.transport not in (None, "http_sse"):
+                return Rejected("NOT_SUPPORTED", "runtime only supports HTTP SSE targets")
+            try:
+                resolved = await self._target_control.resolve_target(request)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            if not active:
+                return Rejected("FORBIDDEN", "target invocation has ended")
+            description = TargetSpec(
+                instance_id=resolved.target.instance_id, transport=resolved.target.transport.value,
+            )
+            reference = TargetRef(token_urlsafe(32))
+            registry[reference.token] = (description, resolved)
+            return ResolvedTarget(description, reference)
+
+        try:
+            result = await invoke_business("gateway.southbound_target", value, native)
+            if native_error is not None:
+                raise native_error
+            if isinstance(result, Rejected):
+                raise FatalRouteError(result.message, code=result.code)
+            if not isinstance(result, ResolvedTarget) or not isinstance(result.reference, TargetRef):
+                raise FatalRouteError("invalid target reference", code="INVALID_ARGUMENT")
+            registered = registry.pop(result.reference.token, None)
+            if registered is None:
+                raise FatalRouteError("target reference is not bound to this invocation", code="FORBIDDEN")
+            description, resolved = registered
+            if result.target != description:
+                raise FatalRouteError("target does not match its private reference", code="NOT_SUPPORTED")
+            return resolved
+        finally:
+            active = False
+            registry.clear()
+
     async def _route_with_retry(
         self,
         *,
@@ -1118,7 +1314,7 @@ class DelegatedRouter(SouthboundAgentClient):
             async with budget:
                 for attempt in range(1, self._route_attempts + 1):
                     try:
-                        result = await self._target_control.resolve_target(TargetRequest(
+                        result = await self._resolve_target_business(TargetRequest(
                             session_id=session_id,
                             group_id=group_id,
                             bot_id=bot_id,

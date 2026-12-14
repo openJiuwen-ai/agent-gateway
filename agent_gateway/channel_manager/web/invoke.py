@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+from contextvars import ContextVar
 from typing import Any
 
 from e2a.message import Message
@@ -22,6 +23,31 @@ from agent_gateway.common.request_identity import (
 from agent_gateway.enterprise import is_enterprise
 
 logger = logging.getLogger(__name__)
+_dispatch_context = ContextVar("web_dispatch_context", default=None)
+
+
+async def dispatch_changed_local_request(channel: Any, user_message: Message) -> bool:
+    context = _dispatch_context.get()
+    if context is not None and context[0] is channel and context[4] == user_message.id:
+        _, outbound, authorization, cluster_id, _, previous_method, handler_called = context
+    else:
+        previous_method = None
+        handler_called = False
+        lookup = getattr(channel, "_lookup_peer", None)
+        metadata = user_message.metadata if isinstance(user_message.metadata, dict) else {}
+        outbound = lookup(str(metadata.get("ws_id") or "")) if lookup is not None else None
+        authorization = None
+        cluster_id = None
+    if outbound is None:
+        return False
+    await dispatch_web_request(
+        channel, method=str(user_message.req_method), params=user_message.params,
+        request_id=user_message.id, outbound=outbound, session_id=user_message.session_id,
+        user_message=user_message, authorization=authorization, cluster_id=cluster_id,
+        skip_callback=True,
+        handler_before_called=handler_called and previous_method == str(user_message.req_method),
+    )
+    return True
 
 # These methods are handled inside Gateway and therefore do not pass through
 # AgentServer's E2A normalization. Local handlers only receive ``params``, so
@@ -144,6 +170,8 @@ async def dispatch_web_request(
     user_message: Message,
     authorization: str | None = None,
     cluster_id: str | None = None,
+    skip_callback: bool = False,
+    handler_before_called: bool = False,
 ) -> None:
     """Run HANDLER_BEFORE → on_message (or bus) → local handler / METHOD_NOT_FOUND.
 
@@ -230,8 +258,8 @@ async def dispatch_web_request(
             user_message.metadata,
             override=True,
         )
-    handler_already_called = False
-    if method in _HANDLER_BEFORE_CALLBACK_METHODS and handler is not None:
+    handler_already_called = handler_before_called
+    if not handler_already_called and method in _HANDLER_BEFORE_CALLBACK_METHODS and handler is not None:
         handler_already_called = await _invoke_handler(
             channel,
             outbound=outbound,
@@ -245,16 +273,24 @@ async def dispatch_web_request(
             return
 
     handled_by_callback = False
-    on_message_cb = _on_message_cb(channel)
-    if on_message_cb is not None:
-        result = on_message_cb(user_message)
-        if inspect.isawaitable(result):
-            result = await result
-        handled_by_callback = bool(result)
-    else:
-        bus = getattr(channel, "bus", None)
-        if bus is not None and hasattr(bus, "publish_user_messages"):
-            await bus.publish_user_messages(user_message)
+    if not skip_callback:
+        on_message_cb = _on_message_cb(channel)
+        if on_message_cb is not None:
+            token = _dispatch_context.set((
+                channel, outbound, authorization, cluster_id,
+                request_id, method, handler_already_called,
+            ))
+            try:
+                result = on_message_cb(user_message)
+                if inspect.isawaitable(result):
+                    result = await result
+                handled_by_callback = bool(result)
+            finally:
+                _dispatch_context.reset(token)
+        else:
+            bus = getattr(channel, "bus", None)
+            if bus is not None and hasattr(bus, "publish_user_messages"):
+                await bus.publish_user_messages(user_message)
 
     if handled_by_callback:
         return
