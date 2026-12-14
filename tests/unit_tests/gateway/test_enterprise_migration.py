@@ -50,9 +50,11 @@ def test_legacy_logs_and_checkpoints_migrate_once_without_replacing_new_data(mon
     paths._migrate_legacy_checkpoint_and_logs()
     assert (root / "profile/agent/.checkpoint/state").read_text() == "old state"
     assert (root / "logs/agent/old.log").read_text() == "old logs"
+    assert not legacy.exists()
     paths._migrate_legacy_checkpoint_and_logs()
-    assert legacy.samefile(root / "profile/agent/.checkpoint")
-    assert legacy.resolve() == root / "profile/agent/.checkpoint"
+    assert (root / "profile/agent/.checkpoint/state").read_text() == "old state"
+    assert not legacy.exists()
+    assert not paths._is_directory_link(root / ".checkpoint")
 
 
 def _write_file(path: Path, content: str) -> Path:
