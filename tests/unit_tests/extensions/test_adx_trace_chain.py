@@ -1,9 +1,17 @@
 """ADX create/wait/delete carry the caller business trace end to end."""
 
-import pytest
-import httpx
+import asyncio
+from dataclasses import replace
+from uuid import UUID
 
-from agent_gateway.extensions.adx.control_client import AdxControlClient
+import httpx
+import pytest
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+from agent_gateway import telemetry
+from agent_gateway.extensions.adx.control_client import AdxControlClient, AdxControlError, AdxCreateTimeout
+from agent_gateway.extensions.agentos.agentos_router.backend import AgentNotVisibleError
 from tests.unit_tests.extensions.test_adx_router import _config
 
 TRACE_HEX = "6a945399111141118111111111111111"
@@ -11,7 +19,7 @@ TRACEPARENT = f"00-{TRACE_HEX}-{'b' * 16}-01"
 
 
 @pytest.mark.asyncio
-async def test_create_and_delete_forward_trace(monkeypatch, tmp_path):
+async def test_create_and_delete_forward_trace(monkeypatch, tmp_path, exporter):
     config = _config(monkeypatch)
     created = False
     requests = []
@@ -45,24 +53,33 @@ async def test_create_and_delete_forward_trace(monkeypatch, tmp_path):
         request.headers["traceparent"].split("-") for request in requests
     ))
     assert all(request.headers["x-trace-id"] == TRACE_HEX for request in requests)
+    parents = {(f"{s.context.trace_id:032x}", f"{s.context.span_id:016x}"): s.name
+               for s in exporter.get_finished_spans()}
+    assert [parents[tuple(r.headers["traceparent"].split("-")[1:3])] for r in requests] == [
+        "adx.control.request", "adx.control.request", "adx.environment.wait", "adx.control.request",
+    ]
     # ADX replay identity stays independent of the business trace.
     assert creates[0].headers["x-request-id"].startswith("create-")
 
 
-@pytest.mark.asyncio
-async def test_adx_calls_own_a_client_span(monkeypatch, tmp_path):
-    """Inside a request, ADX gets a parent that this side really recorded."""
-    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-
-    from agent_gateway import telemetry
-
+@pytest.fixture
+async def exporter(monkeypatch):
     monkeypatch.setattr(telemetry, "_runtime", None)
+    monkeypatch.delenv("OTEL_ENABLED", raising=False)
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
     runtime = telemetry.configure_gateway_telemetry(
         {"telemetry": {"enabled": True, "exporter": "none"}})
-    exporter = InMemorySpanExporter()
-    runtime.provider.add_span_processor(SimpleSpanProcessor(exporter))
+    sink = InMemorySpanExporter()
+    runtime.provider.add_span_processor(SimpleSpanProcessor(sink))
+    try:
+        yield sink
+    finally:
+        await telemetry.shutdown_gateway_telemetry()
 
+
+@pytest.mark.asyncio
+async def test_adx_calls_own_a_client_span(monkeypatch, tmp_path, exporter):
+    """Inside a request, ADX gets a parent that this side really recorded."""
     config = _config(monkeypatch)
     created = False
     requests = []
@@ -101,3 +118,192 @@ async def test_adx_calls_own_a_client_span(monkeypatch, tmp_path):
     client_span = by_span_id[parts[2]]
     assert client_span.name == "adx.control.request"
     assert client_span.parent.span_id == request.span.get_span_context().span_id
+    # Creation preflight and readiness use the same GET but only the latter is aggregated.
+    assert [by_span_id[r.headers["traceparent"].split("-")[2]].name for r in requests] == [
+        "adx.control.request", "adx.control.request", "adx.environment.wait",
+    ]
+
+
+@pytest.mark.parametrize("method,explicit", [("chat.send", None), (None, None), (None, TRACE_HEX)])
+async def test_wait_reuses_one_real_parent_for_all_polls(monkeypatch, exporter, method, explicit):
+    config = _config(monkeypatch)
+    probes = replace(config.router.probes, wait_running_interval_seconds=0.001)
+    config = replace(config, router=replace(config.router, probes=probes))
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "GET" and request.url.path == "/api/instances"
+        assert request.url.params["instance_id"] == "test-alice"
+        status = "creating" if len(requests) < 4 else "running"
+        return httpx.Response(200, json=[{"id": "test-alice", "tenant_id": config.tenant, "status": status}])
+
+    client = AdxControlClient(config, transport=httpx.MockTransport(handle))
+    parent = telemetry.start_request_trace("r", method, channel="web", connection_id="c") if method else None
+    try:
+        with telemetry.bind_request_trace(parent):
+            result = await client.wait_until_running("test-alice", trace_id=explicit)
+            assert telemetry.current_request_trace() is parent
+    finally:
+        await client.close()
+        if parent:
+            parent.finish("success")
+
+    assert result["status"] == "running" and len(requests) == 4
+    spans = [s for s in exporter.get_finished_spans() if s.name.startswith("adx.")]
+    assert [s.name for s in spans] == ["adx.environment.wait"]
+    wait = spans[0]
+    assert wait.attributes["adx.poll.count"] == 4
+    assert wait.attributes["adx.poll.interval_ms"] == 1
+    assert wait.attributes["adx.final.status"] == "running"
+    assert wait.attributes["gateway.outcome"] == "success"
+    if parent:
+        assert wait.parent.span_id == parent.span.get_span_context().span_id
+        assert wait.context.trace_id == parent.span.get_span_context().trace_id
+    elif explicit:
+        assert wait.context.trace_id == int(explicit, 16)
+    for request in requests:
+        assert request.headers["traceparent"] == f"00-{wait.context.trace_id:032x}-{wait.context.span_id:016x}-01"
+        assert UUID(request.headers["x-trace-id"]).int == wait.context.trace_id
+
+
+@pytest.mark.parametrize("explicit", [None, TRACE_HEX])
+async def test_control_wait_stays_unsampled(monkeypatch, exporter, explicit):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json=[{"id": "test-alice", "tenant_id": "appliance", "status": "running"}])
+
+    client = AdxControlClient(_config(monkeypatch), transport=httpx.MockTransport(handle))
+    parent = telemetry.start_request_trace("r", "session.list", channel="web", connection_id="c")
+    try:
+        with telemetry.bind_request_trace(parent):
+            await client.wait_until_running("test-alice", trace_id=explicit)
+    finally:
+        await client.close()
+        parent.finish("success")
+    assert len(requests) == 1 and not exporter.get_finished_spans()
+    _, trace_id, _, flags = requests[0].headers["traceparent"].split("-")
+    assert trace_id == (explicit or parent.trace_id) and flags == "00"
+    assert UUID(requests[0].headers["x-trace-id"]).hex == trace_id
+
+
+@pytest.mark.parametrize("failure,expected,outcome", [
+    ("terminal", AdxControlError, "failed"), ("http", AdxControlError, "failed"),
+    ("timeout", AdxCreateTimeout, "timeout"), ("cancelled", asyncio.CancelledError, "cancelled"),
+])
+async def test_wait_finishes_on_early_exit(monkeypatch, exporter, failure, expected, outcome):
+    async def handle(request):
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "cancelled":
+            raise asyncio.CancelledError
+        if failure == "http":
+            return httpx.Response(503, json={"message": "private error"})
+        return httpx.Response(200, json=[{"id": "test-alice", "tenant_id": "appliance", "status": "failed"}])
+
+    config = replace(_config(monkeypatch), connect_timeout_seconds=0.05)
+    client = AdxControlClient(config, transport=httpx.MockTransport(handle))
+    try:
+        with pytest.raises(expected):
+            await client.wait_until_running("test-alice")
+    finally:
+        await client.close()
+    assert telemetry.current_request_trace() is None
+    wait, = exporter.get_finished_spans()
+    assert wait.name == "adx.environment.wait" and wait.attributes["adx.poll.count"] == 1
+    assert wait.attributes["gateway.outcome"] == outcome
+    assert wait.attributes["gateway.reason"] == ("cancelled" if failure == "cancelled" else expected.__name__)
+    if failure == "http":
+        assert wait.attributes["http.response.status_code"] == 503
+        assert "private error" not in str(wait.attributes)
+    elif failure == "terminal":
+        assert wait.attributes["adx.final.status"] == "failed"
+
+
+async def test_missing_replacement_is_a_visibility_timeout(monkeypatch, exporter):
+    config = replace(_config(monkeypatch), connect_timeout_seconds=0.05)
+    client = AdxControlClient(config, transport=httpx.MockTransport(lambda _: httpx.Response(404)))
+    try:
+        with pytest.raises(AgentNotVisibleError) as exc:
+            await client.wait_until_running("test-alice", expected_generation="ours")
+        assert isinstance(exc.value.__cause__, TimeoutError)
+    finally:
+        await client.close()
+    wait, = exporter.get_finished_spans()
+    assert wait.attributes["gateway.outcome"] == "timeout"
+    assert wait.attributes["gateway.reason"] == "AgentNotVisibleError"
+    assert wait.attributes["adx.final.status"] == "not_found"
+    assert wait.attributes["http.response.status_code"] == 404
+
+
+async def test_concurrent_polling_keeps_generation_checks_and_standalone_get(monkeypatch, exporter):
+    config = _config(monkeypatch)
+    probes = replace(config.router.probes, wait_running_interval_seconds=0.001)
+    config = replace(config, router=replace(config.router, probes=probes))
+    headers = {"a": [], "b": [], "standalone": [], "invoke": []}
+    first_poll = asyncio.Event()
+    release = asyncio.Event()
+
+    async def handle(request):
+        if request.method == "POST":
+            assert request.url.path == "/direct/a/invoke"
+            headers["invoke"].append(request.headers["traceparent"])
+            return httpx.Response(200, json={"exit_code": 0, "stdout": "ours"})
+        key = request.url.params["instance_id"]
+        headers[key].append(request.headers["traceparent"])
+        if key == "a" and len(headers[key]) == 1:
+            first_poll.set()
+            await release.wait()
+            return httpx.Response(404)
+        return httpx.Response(200, json=[{"id": key, "tenant_id": config.tenant, "status": "running"}])
+
+    client = AdxControlClient(config, transport=httpx.MockTransport(handle))
+    task = asyncio.create_task(client.wait_until_running("a", expected_generation="ours"))
+    try:
+        await asyncio.wait_for(first_poll.wait(), 1)
+        await client.wait_until_running("b")
+        await client.get_agent_info("standalone")
+        release.set()
+        assert (await task)["status"] == "running"
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await client.close()
+    spans = {s.context.span_id: s for s in exporter.get_finished_spans()}
+    assert len(spans) == 4
+    assert len(headers["a"]) == 2 and headers["a"][0] == headers["a"][1]
+    assert all(len(headers[key]) == 1 for key in ("b", "standalone", "invoke"))
+    owners = {key: spans[int(values[0].split("-")[2], 16)] for key, values in headers.items()}
+    assert owners["a"].name == owners["b"].name == "adx.environment.wait"
+    assert owners["a"].context.trace_id != owners["b"].context.trace_id
+    assert owners["a"].attributes["adx.poll.count"] == 2
+    assert owners["b"].attributes["adx.poll.count"] == 1
+    assert owners["a"].attributes["http.response.status_code"] == 200
+    assert owners["standalone"].name == "adx.control.request"
+    assert owners["invoke"].name == "adx.control.invoke"
+    assert owners["invoke"].parent.span_id == owners["a"].context.span_id
+    for key, owner in owners.items():
+        assert headers[key][0].split("-")[1] == format(owner.context.trace_id, "032x")
+
+
+async def test_disabled_wait_preserves_get_and_opaque_business_id(monkeypatch):
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    monkeypatch.setenv("OTEL_ENABLED", "false")
+    runtime = telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True}})
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        return httpx.Response(200, json=[{"id": "test-alice", "tenant_id": "appliance", "status": "running"}])
+
+    client = AdxControlClient(_config(monkeypatch), transport=httpx.MockTransport(handle))
+    try:
+        result = await client.wait_until_running("test-alice", trace_id="legacy-trace")
+    finally:
+        await client.close()
+    assert runtime.tracer is None and result["status"] == "running"
+    request, = calls
+    assert request.method == "GET" and request.headers["x-trace-id"] == "legacy-trace"
+    assert "traceparent" not in request.headers

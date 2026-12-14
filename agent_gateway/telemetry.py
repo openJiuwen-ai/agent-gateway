@@ -147,10 +147,9 @@ def _create_request_sampler() -> object:
         whose parent was never exported. An operator policy that records
         nothing stays untouched.
 
-        Southbound spans are deliberately left alone. Capping parentless ADX
-        roots looks like a cheap way to hide background polling, but sandbox
-        creation also runs detached, so the rule removed ADX spans from real
-        user traces while saving only a handful of traces per interval.
+        Detached southbound work (including sandbox creation) follows the
+        root policy. A wait pinned to a different business trace ID must not
+        upgrade the sampling decision of a still-active request.
         """
 
         def __init__(self, delegate: object) -> None:
@@ -172,6 +171,12 @@ def _create_request_sampler() -> object:
 
         @staticmethod
         def _must_stay_unsampled(name: str, attributes: dict | None) -> bool:
+            if name == "adx.environment.wait":
+                # ParentBased already covers ordinary children. An explicit ID
+                # can make this wait a root even inside an unsampled request.
+                owner = current_request_trace()
+                return (owner is not None and not owner.finished
+                        and not owner.span.get_span_context().trace_flags.sampled)
             if name != _REQUEST_SPAN_NAME:
                 return False
             attrs = attributes or {}
