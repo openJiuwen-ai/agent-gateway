@@ -810,9 +810,10 @@ async def test_unknown_create_reply_keeps_original_generation(monkeypatch, reply
     router._control.http = httpx.AsyncClient(transport=httpx.MockTransport(handle))
     await router.connect('')
     try:
+        # 结果未知的创建在当前请求内自动续建；续建仍复用同名同代，不新开实例。
         first = await router.send_request(_request())
-        assert not first.ok
-        assert 'AGENT_REBUILD_PENDING' in first.payload['error']
+        assert first.ok
+        assert len(api.creates) == 1
         second = await router.send_request(_request())
         assert second.ok
         assert len(api.creates) == 1

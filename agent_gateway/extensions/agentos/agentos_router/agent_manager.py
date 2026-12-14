@@ -136,6 +136,10 @@ class AgentRebuildPending(ValueError):
 
     retry_after_seconds = 5
 
+    def __init__(self, message: str, *, resume_same_attempt: bool = False) -> None:
+        super().__init__(message)
+        self.resume_same_attempt = resume_same_attempt
+
 
 class AgentSandboxCleanupExhausted(AgentRebuildPending):
     """The retired sandbox could not be deleted within the cleanup budget."""
