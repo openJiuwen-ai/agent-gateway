@@ -291,7 +291,12 @@ def main() -> None:
             "compatibility patch"
         )
 
+    from agent_gateway.common.fd_limits import log_nofile_limit, raise_nofile_soft_limit
     from agent_gateway.dotenv_early import get_parsed_dotenv
+
+    # systemd leaves RLIMIT_NOFILE at soft 1024 / hard 524288; raise it before
+    # any listener or client socket is opened.
+    log_nofile_limit(raise_nofile_soft_limit())
 
     parser = argparse.ArgumentParser(
         prog="agent-gateway",
