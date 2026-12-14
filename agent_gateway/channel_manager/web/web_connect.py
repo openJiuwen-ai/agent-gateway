@@ -874,6 +874,51 @@ class WebChannel(BaseWsChannel):
             for key, clients in self._clients_by_key.items()
         ) or getattr(peer, "_jiuwen_app_id", None) == msg.app_id
 
+    def _unique_heartbeat_recipient(self, msg: Message, metadata: dict[str, Any]) -> Any | None:
+        """Find a single identity-matched WebSocket for an orphaned heartbeat."""
+        from agent_gateway.enterprise import is_enterprise
+
+        automation = metadata.get("automation")
+        if msg.type != "event" or not isinstance(automation, dict) or automation.get("kind") != "heartbeat":
+            return None
+
+        app_id = msg.app_id or metadata.get("app_id")
+        if not msg.session_id or not app_id:
+            return None
+        user_id = str(metadata.get("user_id") or "").strip() or None
+        routing = metadata.get("routing", {})
+        if routing is None:
+            routing = {}
+        if not isinstance(routing, dict):
+            return None
+        group_id = routing.get("group_id") or None
+        bot_id = routing.get("bot_id") or None
+        if is_enterprise() and not (user_id and group_id and bot_id):
+            return None
+
+        # A socket can be registered under several routing keys for the same session.
+        session_peers = {
+            peer
+            for key, peers in self._clients_by_key.items()
+            if key.session_id == msg.session_id and key.app_id == app_id
+            for peer in peers
+        }
+        recipient = None
+        for peer in session_peers:
+            if getattr(peer, "closed", False) or getattr(peer, "is_http_outbound", False):
+                continue
+            if self.connection_user_id(peer) != user_id:
+                continue
+            peer_routing = getattr(peer, "_web_routing", None) or {}
+            if (peer_routing.get("group_id") or None) != group_id:
+                continue
+            if (peer_routing.get("bot_id") or None) != bot_id:
+                continue
+            if recipient is not None:
+                return None
+            recipient = peer
+        return recipient
+
     # ── 帧发送 API（公开给处理器使用）─────────────────────
 
     async def send_response(
@@ -2135,8 +2180,8 @@ class WebChannel(BaseWsChannel):
         # 普通 stream event（chat.delta/final/usage_summary 等）由 ChannelManager
         # 调 channel.send(msg)，不会携带 RoutingTarget；但原始 Web 请求注入的
         # metadata.ws_id 会经 _chunk_to_message 保留下来。发起连接已断开时，
-        # 只有同一主体、同一会话的重连后继连接可以继承在途输出；主体一致性
-        # 在重连接管时按连接身份校验，不再依赖响应 metadata.user_id。
+        # 在途输出优先由同一主体、同一会话的重连后继连接接管。
+        # 后台心跳在接管失败时允许定向投递给会话内唯一符合身份的连接。
         ws_set: set[Any] = set()
         metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
         request_ws_id = str(metadata.get("ws_id") or "").strip()
@@ -2149,6 +2194,10 @@ class WebChannel(BaseWsChannel):
                 # routing_target 非 None 时保留 team fan_out 的既有回退：team 是显式
                 # 多目标策略，V2 未命中后仍投会话桶，不受请求级孤儿丢弃影响。
                 peer = self._inherit_request_target(msg, request_ws_id)
+                if peer is None:
+                    peer = self._unique_heartbeat_recipient(msg, metadata)
+                    if peer is not None:
+                        level = TargetLevel.CONNECTION
                 if peer is None:
                     self._log_outbound_resolution(msg, OutboundResolution(
                         OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
