@@ -86,6 +86,10 @@ async def test_business_normalize_consumes_wire_input_and_final_result(tmp_path,
                 {"id": "u1", "role": "user", "request_id": message_id},
                 {"id": message_id, "role": "assistant", "request_id": message_id},
             ]
+            assert claim["pending"] == []
+        elif mode == "drop":
+            assert [(item["id"], item["role"]) for item in claim["messages"]] == [("u1", "user")]
+            assert claim["pending"] == []
         else:
             assert not claim["messages"]
         if mode == "reject":
@@ -95,6 +99,80 @@ async def test_business_normalize_consumes_wire_input_and_final_result(tmp_path,
         assert len(host.inputs) == 1
         params = host.inputs[0][3]
         assert params["query"] == {"native": "original", "rewrite": "rewritten", "multiple": "first\nsecond"}[mode]
+
+
+async def test_dropped_input_is_replayable_by_next_run(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import Dropped
+
+    app, host, _ = make_app(tmp_path)
+    calls = []
+
+    async def normalization(event, ops, next_handler):
+        calls.append(event)
+        if len(calls) == 1:
+            return Dropped("ignored")
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        first = decode(await http.post(RUN_PATH, json=body()))
+        assert first[-1]["type"] == "RUN_FINISHED"
+        second = decode(await http.post(RUN_PATH, json=body([user(), user("u2", "next")], "r2")))
+    assert second[-1]["type"] == "RUN_FINISHED"
+    assert len(host.inputs) == 1
+
+
+async def test_direct_response_clears_pending_tool_batch(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import DirectResponse
+
+    app, host, store = make_app(tmp_path)
+    host.behavior = "tools"
+    calls = []
+
+    async def normalization(event, ops, next_handler):
+        raw = event.event_input.message.metadata["run"]
+        if raw["messages"][-1]["role"] == "tool":
+            calls.append(raw)
+            return DirectResponse("done")
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    tools = [{"name": "set_value", "description": "Set", "parameters": {}}]
+    async with client(app) as http:
+        first = decode(await http.post(RUN_PATH, json=body(tools=tools)))
+        aid = next(item["parentMessageId"] for item in first if item["type"] == "TOOL_CALL_START")
+        old = [user(), {"id": aid, "role": "assistant", "toolCalls": [
+            {"id": "call1", "type": "function", "function": {"name": "set_value", "arguments": "{}"}},
+        ]}]
+        results = [{"id": "result1", "role": "tool", "toolCallId": "call1", "content": "ok"}]
+        host.behavior = "text"
+        second = decode(await http.post(RUN_PATH, json=body(old + results, "r2", tools=tools, state=None)))
+        assert second[-1]["type"] == "RUN_FINISHED"
+        message_id = next(item["messageId"] for item in second if item["type"] == "TEXT_MESSAGE_START")
+        claim = store.claim("alice", "thread", "check")
+        assert claim["pending"] == []
+        assert [(item["id"], item["role"]) for item in claim["messages"]] == [
+            ("u1", "user"), (aid, "assistant"), ("result1", "tool"), (message_id, "assistant"),
+        ]
+        store.save("alice", "thread", claim, release=True)
+    assert len(calls) == 1
+
+
+async def test_text_and_parts_override_match_generated_input(tmp_path, business_bus):
+    from openjiuwen.core.events import Event
+
+    app, host, _ = make_app(tmp_path)
+
+    async def normalization(event, ops, next_handler):
+        message = event.event_input.message
+        merged = replace(message, text="head", parts=({"type": "text", "text": " tail"},))
+        return await next_handler(Event(event.event_type, replace(event.event_input, message=merged)))
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert host.inputs[0][3]["query"] == "head tail"
 
 
 async def test_direct_response_is_replayable_by_next_run(tmp_path, business_bus):

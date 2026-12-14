@@ -99,7 +99,8 @@ def _authorize_target_connection(
 
 
 def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
-    """Publish ``ops.gateway.request`` and the read-only connection capabilities."""
+    """Publish ``ops.gateway.request``, ``ops.gateway.message_normalize`` and the
+    read-only connection capabilities."""
 
     async def gateway_request(
         ops_view: EventHandlerOps,
@@ -197,7 +198,7 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     return make_namespace_ops_build_handler(
         "gateway",
         {
-            "normalize": gateway_normalize,
+            "message_normalize": gateway_normalize,
             "request": gateway_request,
             "connections": gateway_connections,
             "identity": gateway_identity,

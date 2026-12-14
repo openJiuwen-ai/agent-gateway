@@ -48,6 +48,20 @@ async def test_native_normalizes_once_before_real_agent_consumer(gateway, monkey
     assert "planner" in client.calls[0].params["query"]
 
 
+async def test_dispatched_normalization_defers_request_trace_completion(gateway, monkeypatch):
+    handler, client = gateway
+    completed = []
+    monkeypatch.setattr(
+        module,
+        "complete_request_trace",
+        lambda target, outcome="success", **kwargs: completed.append(target),
+    )
+    original = message("trace")
+    await handler.publish_user_messages(original)
+    await receive(handler, "trace", event_type="chat.final")
+    assert all(target is not original for target in completed)
+
+
 @pytest.mark.parametrize("result", [Dropped("irrelevant"), Rejected("DENIED"), NormalizedMessages(())])
 async def test_terminal_results_never_send_agent(gateway, monkeypatch, result):
     handler, client = gateway

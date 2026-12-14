@@ -218,18 +218,21 @@ def attach_ag_ui_routes(
                                 TextMessageEndEvent(message_id=thread["request_id"]),
                             ):
                                 yield encoder.encode(event)
-                        # Record this run's input and the assistant turn so the next
-                        # client run can replay them as part of the synced history.
-                        for message in run.messages[len(thread["messages"]):]:
-                            ref = {"id": message.id, "role": message.role, "request_id": thread["request_id"]}
-                            if message.role == "tool":
-                                ref["tool_call_id"] = message.tool_call_id
-                            thread["messages"].append(ref)
+                    # DirectResponse 和 Dropped 都已消费本次输入：登记客户端已发送的
+                    # 消息、清空待提交的工具批，避免下一次 run 因历史不同步或
+                    # pending 残留而永久失败。
+                    for message in run.messages[len(thread["messages"]):]:
+                        ref = {"id": message.id, "role": message.role, "request_id": thread["request_id"]}
+                        if message.role == "tool":
+                            ref["tool_call_id"] = message.tool_call_id
+                        thread["messages"].append(ref)
+                    if isinstance(normalized, DirectResponse):
                         thread["messages"].append({
                             "id": thread["request_id"], "role": "assistant",
                             "request_id": thread["request_id"],
                         })
-                        db.save(principal, run.thread_id, thread)
+                    thread["pending"] = []
+                    db.save(principal, run.thread_id, thread)
                     yield encoder.encode(RunFinishedEvent(thread_id=run.thread_id, run_id=run.run_id))
                     return
                 dispatched = True

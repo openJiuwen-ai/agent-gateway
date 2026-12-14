@@ -6058,7 +6058,7 @@ class MessageHandler(ABC):
                         msg.params["content"] = enriched
         return None
 
-    async def _consume_normalized_messages(self, msg: "Message", result, params: dict, native_params: dict) -> None:
+    async def _consume_normalized_messages(self, msg: "Message", result, params: dict, native_params: dict) -> bool:
         acp_prompt = (
             isinstance(msg.metadata, dict)
             and isinstance(msg.metadata.get("acp"), dict)
@@ -6077,7 +6077,7 @@ class MessageHandler(ABC):
                 payload={"error": rejection.message or rejection.code, "code": rejection.code},
                 event_type=EventType.CHAT_ERROR, metadata=msg.metadata,
             ))
-            return
+            return False
         if isinstance(result, DirectResponse):
             operation = get_message_trace(msg)
             if operation is not None:
@@ -6106,7 +6106,7 @@ class MessageHandler(ABC):
                 event_type=EventType.CHAT_PROCESSING_STATUS, metadata=msg.metadata,
             ))
         if isinstance(result, DirectResponse):
-            return
+            return False
         if isinstance(result, (Dropped, Rejected)):
             operation = get_message_trace(msg)
             if operation is not None:
@@ -6120,7 +6120,7 @@ class MessageHandler(ABC):
                 await self.publish_robot_messages(
                     self._build_error_out_message(msg, error)
                 )
-            return
+            return False
         if not isinstance(result, NormalizedMessages):
             raise TypeError("invalid message normalization result")
         operation = get_message_trace(msg)
@@ -6136,6 +6136,7 @@ class MessageHandler(ABC):
                 event_type=EventType.CHAT_PROCESSING_STATUS, metadata=msg.metadata,
             ))
         fallback_params = next(iter(native_params.values())) if len(native_params) == 1 else params
+        handed_off_any = False
         for index, message in enumerate(result.messages):
             child_params = dict(native_params.get(id(message), fallback_params))
             child_params["query"] = message.text
@@ -6156,6 +6157,12 @@ class MessageHandler(ABC):
             finally:
                 if not handed_off:
                     release_request_continuation(child)
+            handed_off_any = handed_off or handed_off_any
+        if handed_off_any and getattr(msg, "_gateway_trace_continuation", None) is not None:
+            # 队列续跑消息的 continuation 持有只能由父循环释放；子消息是副本，
+            # 不能代替原消息收尾，否则该持有会一直悬挂。
+            return False
+        return handed_off_any
 
     async def _dispatch_agent_message(self, msg: "Message", *, cancel_existing: bool = True) -> bool:
         if self._is_interrupt_evolution_approval_chat_send(msg):
@@ -6585,7 +6592,7 @@ class MessageHandler(ABC):
 
                 if msg.req_method == ReqMethod.CHAT_SEND:
                     result, params, native_params = await self._normalize_chat_message(msg, is_session_input)
-                    await self._consume_normalized_messages(msg, result, params, native_params)
+                    handed_off = await self._consume_normalized_messages(msg, result, params, native_params)
                     continue
 
                 logger.debug(

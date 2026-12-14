@@ -47,12 +47,21 @@ def normalize_input(message: BusinessMessage, thread: dict[str, Any]) -> Normali
     """Convert AG-UI messages, preserving the complete pending-tool contract."""
     run = RunAgentInput.model_validate(message.metadata["run"])
     if run.messages and run.messages[-1].role == "user":
-        if message.text:
-            run.messages[-1].content = message.text
+        # 与 assemble_input 保持一致：text 在前、parts 随后拼接，避免同一个
+        # BusinessMessage 在原生路径和扩展接管路径下得到不同的用户文本。
+        overlay: str | list[dict[str, Any]] | None = None
+        if message.text and message.parts:
+            overlay = [{"type": "text", "text": message.text}, *message.parts]
         elif message.parts:
+            overlay = list(message.parts)
+        elif message.text:
+            overlay = message.text
+        if isinstance(overlay, str):
+            run.messages[-1].content = overlay
+        elif overlay is not None:
             raw = {**message.metadata["run"], "messages": [
                 *message.metadata["run"]["messages"][:-1],
-                {**message.metadata["run"]["messages"][-1], "content": list(message.parts)},
+                {**message.metadata["run"]["messages"][-1], "content": overlay},
             ]}
             run = RunAgentInput.model_validate(raw)
     validate_run(run)
