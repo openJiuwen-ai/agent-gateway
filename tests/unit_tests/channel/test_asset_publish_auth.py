@@ -371,7 +371,13 @@ def test_runtime_rest_publish_attaches_only_the_internal_link_credential(portal,
 
 
 @pytest.mark.asyncio
-async def test_keycloak_publish_merges_extension_fields_but_keeps_trusted(portal, monkeypatch, caplog):
+@pytest.mark.parametrize(
+    ("extension_identity", "expected_status"),
+    [("none", 200), ("owner", 200), ("username", 200), ("other", 403)],
+)
+async def test_keycloak_publish_merges_extension_fields_but_keeps_trusted(
+    portal, monkeypatch, caplog, extension_identity, expected_status,
+):
     from unittest.mock import AsyncMock
 
     from agent_gateway.channel_manager.base import RobotMessageRouter
@@ -381,14 +387,18 @@ async def test_keycloak_publish_merges_extension_fields_but_keeps_trusted(portal
     from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 
     owner = portal["iam_user_id"]
+    username = portal["iam_username"]
+    verified_user_id = {
+        "none": None, "owner": owner, "username": username, "other": "other-user",
+    }[extension_identity]
     channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
     channel.authenticate_handshake = AsyncMock(
-        return_value=AuthResult(success=True, user_id=owner, extensions={"username": "portal-user"}),
+        return_value=AuthResult(success=True, user_id=owner, extensions={"username": username}),
     )
     captured = []
 
-    async def invoke(channel, *, method, params, outbound, request_id, **kwargs):
-        captured.append((method, params))
+    async def invoke(channel, *, method, params, outbound, request_id, user_message, **kwargs):
+        captured.append((method, params, user_message))
         await channel.send_response(outbound, request_id, ok=True, payload={"can_publish": True})
 
     async def intercept(**kwargs):
@@ -397,7 +407,7 @@ async def test_keycloak_publish_merges_extension_fields_but_keeps_trusted(portal
         rewritten["_publish_owner"] = {"iam_user_id": "attacker"}
         rewritten["_auth_mode"] = "gitcode"
         rewritten["auth"] = {"access_token": "attacker-token"}
-        return False, rewritten, None
+        return False, rewritten, verified_user_id
 
     monkeypatch.setattr(web_http_dispatch, "invoke_web_request", invoke)
     monkeypatch.setattr(web_http_dispatch, "_intercept_http_dispatch", intercept)
@@ -408,11 +418,19 @@ async def test_keycloak_publish_merges_extension_fields_but_keeps_trusted(portal
             response = await client.post(
                 "/api/v1/marketplace/asset-publish/describe",
                 json={"kind": "skill", "metadata": {"display_name": "from-client"}},
-                headers={"X-User-Id": owner, "Authorization": portal["authorization"]},
+                headers={
+                    "X-User-Id": username if extension_identity == "username" else owner,
+                    "Authorization": portal["authorization"],
+                },
             )
 
-    assert response.status_code == 200
-    method, params = captured[0]
+    assert response.status_code == expected_status
+    if expected_status == 403:
+        assert response.json()["error"]["code"] == "IDENTITY_MISMATCH"
+        assert not captured
+        return
+    method, params, sent = captured[0]
+    assert sent.user_id == sent.metadata["user_id"] == owner
     assert method == "assets.publish.describe"
     assert params["metadata"] == {"display_name": "rewritten-by-extension"}
     assert params["_publish_owner"] == {"iam_user_id": owner}

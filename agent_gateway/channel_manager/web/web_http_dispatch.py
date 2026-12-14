@@ -202,6 +202,7 @@ async def dispatch_http_request(
     channel.register_request_outbound(outbound)
     _routing = dict(identity.scope)
     keycloak_publish = False
+    username = None
     if method == AUTH_MODE_METHOD:
         try:
             mode = publish_auth_mode()
@@ -215,7 +216,7 @@ async def dispatch_http_request(
         try:
             auth_mode = publish_auth_mode()
             keycloak_publish = auth_mode == "keycloak"
-            authorization = owner = username = None
+            authorization = owner = None
             if keycloak_publish:
                 authorization = _get_header(hdrs, "Authorization")
                 if not authorization:
@@ -299,11 +300,12 @@ async def dispatch_http_request(
         }
     else:
         params = intercepted_params
-    if keycloak_publish and verified_user_id and verified_user_id != user_id:
+    # Keycloak 发布允许用已认证的用户名核对身份，转发时始终使用 IAM ID。
+    if keycloak_publish and verified_user_id and verified_user_id not in {user_id, username}:
         code = "IDENTITY_MISMATCH"
         await channel.send_response(outbound, req_id, ok=False, code=code, error=code)
         return outbound, req_id, session_id
-    if verified_user_id:
+    if verified_user_id and not keycloak_publish:
         # 扩展已校验的身份同时是 metadata/路由身份的权威来源，避免同一次请求里
         # Message.user_id 与 metadata.user_id 出现两个不同值。
         user_id = verified_user_id
