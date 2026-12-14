@@ -8,8 +8,11 @@ instance runs out long before its real ceiling. Once ``EMFILE`` is hit every
 new socket or file fails with ``[Errno 24]``, and the northbound disconnects
 that causes arm the per-user delayed cleanup, which deletes sandboxes.
 
-The entrypoint raises the soft limit to the hard limit before serving, and a
-background monitor warns once usage crosses a fraction of the soft limit.
+The AgentOS appliance deployment (``JIUWENSWARM_RUNTIME_PROFILE=agentos``)
+starts the Gateway through such a unit, so its entrypoint raises the soft
+limit to the hard limit before serving, and a background monitor warns once
+usage crosses a fraction of the soft limit. Other deployments keep the limit
+they inherit.
 """
 
 from __future__ import annotations

@@ -13,6 +13,7 @@ import uuid as uuid_module
 from typing import Any
 
 from e2a.gateway_normalize import e2a_from_agent_fields
+from agent_gateway.common.agentos_runtime import is_agentos_runtime
 from agent_gateway.common.fd_limits import FdPressureMonitor
 from agent_gateway.common.protocol_methods import ReqMethod
 from agent_gateway.application.connection import (
@@ -331,9 +332,10 @@ async def run_single(
 
         channel_config_task = optional_channels.schedule_initial_configuration()
 
-        fd_monitor_task = asyncio.create_task(
-            FdPressureMonitor().run(), name="fd-pressure-monitor",
-        )
+        if is_agentos_runtime():
+            fd_monitor_task = asyncio.create_task(
+                FdPressureMonitor().run(), name="fd-pressure-monitor",
+            )
 
         tasks_to_wait = [
             task
