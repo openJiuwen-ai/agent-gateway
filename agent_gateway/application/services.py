@@ -333,6 +333,10 @@ async def assemble_services(
         message_handler=message_handler,
     )
     cron_scheduler.set_credential_access(credential_access)
+    # 不会再被用到的运行记录先写入归档存储，成功后才从内存移除；关闭归档时直接回收。
+    from agent_gateway.archive import create_archive_service
+
+    cron_scheduler.attach_archive(create_archive_service())
     cron_controller = CronController.get_instance(store=cron_store, scheduler=cron_scheduler)
     cron_controller.set_credential_access(credential_access)
     cron_controller.bind_agent_client(client)

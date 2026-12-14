@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 from zoneinfo import ZoneInfo
 
 from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
@@ -39,8 +39,51 @@ from agent_gateway.runtime.cron.models import CRON_MAX_TIMEOUT_SECONDS
 from agent_gateway.runtime.cron.store_base import CronJobStoreBackend
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 from agent_gateway.common.request_identity import apply_routing_metadata
+from agent_gateway.archive.types import ArchiveRecord
+
+if TYPE_CHECKING:
+    from agent_gateway.archive import RetentionArchive
 
 logger = logging.getLogger(__name__)
+
+# 运行记录写进归档的字段。计数器（live_seq、notification_revision）和本机目录路径
+# （exec_project_dir）对查阅历史没有用，不写。
+_RUN_ARCHIVE_FIELDS = (
+    "job_id",
+    "wake_at_iso",
+    "push_at_iso",
+    "job_name",
+    "targets",
+    "session_id",
+    "chat_type",
+    "timezone",
+    "exec_mode",
+    "exec_channel_id",
+    "exec_work_mode",
+    "exec_project_id",
+    "manually_triggered",
+    "execution_session_allocated",
+    "started_at",
+    "finished_at",
+    "pushed_final",
+    "placeholder_sent",
+    "exec_request_id",
+    "exec_execution_id",
+    "stream_error_seen",
+)
+_RUN_ARCHIVE_NAMESPACE = "cron.run"
+_ARCHIVE_BACKPRESSURE_ERROR = "archive backpressure: new runs are paused"
+
+
+def _run_delivery_state(state: CronRunState) -> str:
+    """这一趟的结果有没有经由网关推送出去。"""
+    if state.pushed_final:
+        return "delivered"
+    if not (state.result_text or state.error):
+        # 没有需要推送的结果，例如被跳过的运行。
+        return "not_needed"
+    # 有结果但不是网关推送的：可能由 AgentServer 直接推送，也可能没有送达。
+    return "unconfirmed"
 
 
 def _cron_routing_metadata(
@@ -442,6 +485,10 @@ class CronSchedulerService:
         self._lifecycle_owner_store = LifecycleOwners(_cron_lifecycle_source(store))
         self._runs: dict[str, CronRunState] = {}  # run_id -> state
         self._run_tasks: dict[str, asyncio.Task] = {}
+        # 接入归档组件之后，不会再被用到的运行记录先写入归档存储，成功后才从内存移除。
+        self._archive: RetentionArchive | None = None
+        # 归档存储写不进去、等待写盘的记录积压到预算上限时，暂不启动新的运行。
+        self._archive_backpressured = False
         # 企业版库表认领成功的 run_id -> 认领时间。推送时只放行这些，避免没抢到的机器也推结果。
         # run_id 形如 ``<job_id>:<fire_ts>``，一趟一生、不会复用；旧条目按保留期回收，
         # 否则每个任务每次到点都在这里留一条，进程跑得越久集合越大。
@@ -1164,6 +1211,8 @@ class CronSchedulerService:
                     exc,
                 )
             self._task = asyncio.create_task(self._loop(), name="cron-scheduler")
+            if self._archive is not None:
+                self._archive.start()
             if bool(getattr(self._store, "supports_watch", False)):
                 self._watch_task = asyncio.create_task(
                     self._watch_store(),
@@ -1213,10 +1262,15 @@ class CronSchedulerService:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("[Cron] store aclose failed: %s", exc)
         # best-effort cancel in-flight runs
-        for t in list(self._run_tasks.values()):
-            if not t.done():
-                t.cancel()
+        stopping = [task for task in self._run_tasks.values() if not task.done()]
+        for task in stopping:
+            task.cancel()
+        if self._archive is not None and stopping:
+            # 等被取消的运行写完收尾状态，这些记录才能在关停之前沉淀。
+            await asyncio.wait(stopping, timeout=2.0)
         self._run_tasks.clear()
+        if self._archive is not None:
+            await self._archive.stop()
         logger.info("[Cron] scheduler stopped")
 
     async def reload(self) -> None:
@@ -1325,7 +1379,9 @@ class CronSchedulerService:
                     self._cancel_agent_session(state),
                     name=f"cron-ghost-cancel-{state.job_id}",
                 )
-            self._runs.pop(rid, None)
+            if self._archive is None:
+                self._runs.pop(rid, None)
+            # 接入归档组件时记录先留着：等被取消的任务收尾之后，由归档组件取走。
 
         now = self._now_fn()
         use_db_schedule = self._use_db_schedule()
@@ -1703,6 +1759,8 @@ class CronSchedulerService:
             )
         ):
             raise ValueError("OPERATION_IN_PROGRESS: project execution is blocked")
+        if self._archive_backpressured:
+            raise ValueError("归档存储写入受阻，暂时不能启动新的运行，请稍后重试")
         now = datetime.now(tz=ZoneInfo(job.timezone))
         push_dt = now
         wake_dt = now
@@ -2133,24 +2191,17 @@ class CronSchedulerService:
         还没有结束，纸条和去重都靠这条记录，所以要等到审批等待必然已经结束，
         也就是从开跑起过了 ``_AWAITING_APPROVAL_RETENTION_SECONDS`` 才回收。
         """
+        if self._archive is not None:
+            # 接入归档组件之后，能不能沉淀由 archivable_runs 判定，记录写盘成功后才移除。
+            return 0
         now = self._now_fn()
-        retention = self._FINISHED_RUN_RETENTION_SECONDS
         stale: list[str] = []
         for run_id, state in self._runs.items():
             push_ts = self._run_id_push_ts(run_id)
             if push_ts is None:
                 continue
-            if state.status == "awaiting_approval":
-                # 提问可以发生在开跑后的任何时候，保留期从开跑起算。
-                keep_until = (
-                    max(push_ts, state.started_at or push_ts)
-                    + self._AWAITING_APPROVAL_RETENTION_SECONDS
-                )
-            elif state.status in self._PRUNABLE_RUN_STATUSES:
-                # 到点后还可以跑很久（结束后再补发结果），所以保留期不从到点起算，
-                # 而是从到点和结束里较晚的那个起算。
-                keep_until = max(push_ts, state.finished_at or push_ts) + retention
-            else:
+            keep_until = self._run_keep_until(state, push_ts)
+            if keep_until is None:
                 continue
             task = self._run_tasks.get(run_id)
             if task is not None and not task.done():
@@ -2171,6 +2222,133 @@ class CronSchedulerService:
         if pruned:
             logger.info("[Cron] pruned %d finished run record(s)", pruned)
         return pruned
+
+    def _run_keep_until(self, state: CronRunState, push_ts: float) -> float | None:
+        """这条运行记录至少保留到什么时候。返回 None 表示它还不属于可以回收的状态。"""
+        if state.status == "awaiting_approval":
+            # 提问可以发生在开跑后的任何时候，保留期从开跑起算。
+            return (
+                max(push_ts, state.started_at or push_ts)
+                + self._AWAITING_APPROVAL_RETENTION_SECONDS
+            )
+        if state.status in self._PRUNABLE_RUN_STATUSES:
+            # 到点后还可以跑很久（结束后再补发结果），所以保留期不从到点起算，
+            # 而是从到点和结束里较晚的那个起算。
+            return max(push_ts, state.finished_at or push_ts) + self._FINISHED_RUN_RETENTION_SECONDS
+        return None
+
+    def attach_archive(self, archive: RetentionArchive | None) -> None:
+        """接入归档组件：不会再被用到的运行记录先写入归档存储，成功后才从内存移除。
+
+        不接入时保持直接回收，见 ``_prune_finished_runs``。
+        """
+        from agent_gateway.cron.run_archive import CronRunArchiveSource
+
+        self._archive = archive
+        if archive is not None:
+            archive.register(CronRunArchiveSource(self))
+
+    def set_archive_backpressure(self, active: bool) -> None:
+        """归档存储暂时写不进去、等待写盘的记录积压到预算上限时，暂不启动新的运行。"""
+        if active != self._archive_backpressured:
+            logger.info(
+                "[Cron] new runs are %s: archive backpressure",
+                "paused" if active else "resumed",
+            )
+        self._archive_backpressured = active
+
+    def _skip_for_archive_backpressure(self, state: CronRunState) -> None:
+        state.status = "skipped"
+        state.error = _ARCHIVE_BACKPRESSURE_ERROR
+        state.finished_at = self._now_fn()
+
+    def archivable_runs(self, now: float, *, final: bool = False) -> list[tuple[str, str]]:
+        """列出可以沉淀的运行记录，以及沉淀它的原因。
+
+        条件与 ``_prune_finished_runs`` 相同。此外，任务已经不在存储里的记录在收尾之后
+        也可以沉淀。``final`` 为真表示进程即将退出，这时已结束的记录不再等待保留期。
+        """
+        queued = {ev.run_id for _, _, ev in self._events}
+        found: list[tuple[str, str]] = []
+        for run_id, state in self._runs.items():
+            if run_id in queued:
+                continue
+            task = self._run_tasks.get(run_id)
+            if task is not None and not task.done():
+                continue
+            if state.job_id not in self._jobs:
+                # 任务已经删除：这一趟不会再有推送，收尾之后就可以沉淀。
+                found.append((run_id, "job_removed"))
+                continue
+            push_ts = self._run_id_push_ts(run_id)
+            if push_ts is None:
+                continue
+            keep_until = self._run_keep_until(state, push_ts)
+            if keep_until is None:
+                continue
+            if state.status == "awaiting_approval":
+                # 还在等人审批的记录关停时也不沉淀，它这一轮还没有结束。
+                if not final and now >= keep_until:
+                    found.append((run_id, "awaiting_timeout"))
+            elif final:
+                found.append((run_id, "gateway_stopping"))
+            elif now >= keep_until:
+                found.append((run_id, "finished"))
+        return found
+
+    def build_run_archive_record(self, run_id: str, reason: str) -> ArchiveRecord | None:
+        """把一条运行记录转换成归档记录，只写排查问题时用得上的字段。"""
+        state = self._runs.get(run_id)
+        if state is None:
+            return None
+        payload: dict[str, Any] = {name: getattr(state, name) for name in _RUN_ARCHIVE_FIELDS}
+        job = self._jobs.get(state.job_id)
+        if job is not None:
+            # 任务还在时记下它的表达式，之后任务被修改或删除也不影响查阅。
+            payload["cron_expr"] = job.cron_expr
+        payload["archive_reason"] = reason
+        payload["delivery_state"] = _run_delivery_state(state)
+        return ArchiveRecord(
+            namespace=_RUN_ARCHIVE_NAMESPACE,
+            record_id=run_id,
+            status=state.status,
+            # 业务时间取这一趟结束的时间。
+            occurred_at=state.finished_at or state.started_at or self._run_id_push_ts(run_id) or 0.0,
+            payload=payload,
+            owner_user_id=state.exec_user_id or "",
+            owner_app_id=state.exec_app_id or "",
+            owner_group_id=state.exec_group_id or "",
+            owner_bot_id=state.exec_bot_id or "",
+            session_id=state.exec_session_id or "",
+            # 失败时正文是错误说明。
+            body_text=state.result_text or state.error,
+        )
+
+    def release_archived_run(self, run_id: str, content_hash: str) -> bool:
+        """归档记录已经写盘：内存里的运行记录内容没有变化、并且仍然可以沉淀时才移除。"""
+        state = self._runs.get(run_id)
+        archive = self._archive
+        if state is None or archive is None:
+            return False
+        # 平时和关停时给出的沉淀原因不同（关停时已结束的记录不再等保留期），两种都要核对。
+        for final in (False, True):
+            reason = next(
+                (
+                    item[1]
+                    for item in self.archivable_runs(self._now_fn(), final=final)
+                    if item[0] == run_id
+                ),
+                None,
+            )
+            if reason is None:
+                continue
+            record = self.build_run_archive_record(run_id, reason)
+            if record is not None and archive.hash_of(record) == content_hash:
+                del self._runs[run_id]
+                self._run_tasks.pop(run_id, None)
+                return True
+        # 写盘期间这一趟的内容变了，或者它又有待处理的事件、又开始运行了：先不移除。
+        return False
 
     def _push_allowed(self, run_id: str) -> bool:
         """没抢到这一趟的机器不推结果。个人版始终可以推。"""
@@ -2314,31 +2492,41 @@ class CronSchedulerService:
                 state.status = "running"
                 state.started_at = self._now_fn()
 
-                # Send proactive.tick request to AgentServer via WebSocket
-                envelope = e2a_from_agent_fields(
-                    request_id=f"proactive-tick-{ev.run_id}",
-                    channel_id="__cron__",
-                    session_id=f"cron_{job.id}",
-                    req_method=ReqMethod.PROACTIVE_TICK,
-                    params={"target_channel": job.targets or None},
-                    is_stream=False,
-                    timestamp=self._now_fn(),
-                    metadata={"cron": {"job_id": job.id, "run_id": ev.run_id}},
-                    user_id=str(job.user_id or "").strip() or None,
-                )
-                resp = await self._agent_client.send_request(envelope)
-
-                state.finished_at = self._now_fn()
-                if resp.ok:
-                    success = resp.payload.get("success", False) if resp.payload else False
-                    state.status = "succeeded" if success else "skipped"
-                    # 主 agent 在后台生成推荐；success 仅表示已经触发。
-                    state.result_text = "推荐已触发" if success else "本次未触发推荐（暂无合适内容、会话忙碌或未满足推荐条件）"
-                    logger.info("[Cron] proactive.tick completed job=%s success=%s", job.id, success)
+                if self._archive_backpressured:
+                    # 归档存储写不进去、等待写盘的记录已经积压到预算上限：这一趟不触发
+                    # 推荐，但下面的下一趟调度照常进行。
+                    self._skip_for_archive_backpressure(state)
+                    logger.info(
+                        "[Cron] proactive.tick skipped: archive backpressure job=%s run_id=%s",
+                        job.id,
+                        ev.run_id,
+                    )
                 else:
-                    state.status = "failed"
-                    state.error = resp.payload.get("error", "unknown") if resp.payload else "unknown"
-                    logger.warning("[Cron] proactive.tick failed job=%s: %s", job.id, state.error)
+                    # Send proactive.tick request to AgentServer via WebSocket
+                    envelope = e2a_from_agent_fields(
+                        request_id=f"proactive-tick-{ev.run_id}",
+                        channel_id="__cron__",
+                        session_id=f"cron_{job.id}",
+                        req_method=ReqMethod.PROACTIVE_TICK,
+                        params={"target_channel": job.targets or None},
+                        is_stream=False,
+                        timestamp=self._now_fn(),
+                        metadata={"cron": {"job_id": job.id, "run_id": ev.run_id}},
+                        user_id=str(job.user_id or "").strip() or None,
+                    )
+                    resp = await self._agent_client.send_request(envelope)
+
+                    state.finished_at = self._now_fn()
+                    if resp.ok:
+                        success = resp.payload.get("success", False) if resp.payload else False
+                        state.status = "succeeded" if success else "skipped"
+                        # 主 agent 在后台生成推荐；success 仅表示已经触发。
+                        state.result_text = "推荐已触发" if success else "本次未触发推荐（暂无合适内容、会话忙碌或未满足推荐条件）"
+                        logger.info("[Cron] proactive.tick completed job=%s success=%s", job.id, success)
+                    else:
+                        state.status = "failed"
+                        state.error = resp.payload.get("error", "unknown") if resp.payload else "unknown"
+                        logger.warning("[Cron] proactive.tick failed job=%s: %s", job.id, state.error)
             except Exception as exc:
                 state = self._runs.get(ev.run_id)
                 if state is not None:
@@ -2572,6 +2760,16 @@ class CronSchedulerService:
             )
             return
         if run_id in self._run_tasks and not self._run_tasks[run_id].done():
+            return
+
+        if self._archive_backpressured:
+            # 归档存储写不进去、等待写盘的记录已经积压到预算上限：这一趟先不启动。
+            self._skip_for_archive_backpressure(state)
+            logger.info(
+                "[Cron] _on_wake skipped: archive backpressure job=%s run_id=%s",
+                job.id,
+                run_id,
+            )
             return
 
         if await self._permission_hold_blocks_new_run(job.id):
