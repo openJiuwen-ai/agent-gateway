@@ -66,6 +66,7 @@ def test_register_http_routes_personal_skips_core(monkeypatch: pytest.MonkeyPatc
     )
     monkeypatch.setitem(sys.modules, share.__name__, share)
     ge = ModuleType("agent_gateway.enterprise")
+    ge.__path__ = [str(ROOT / "enterprise")]
     ge.is_enterprise = lambda: False  # type: ignore[attr-defined]
     ge.try_build_enterprise_plane = lambda: None  # type: ignore[attr-defined]
     ge.EnterprisePlaneError = type(  # type: ignore[attr-defined]
@@ -152,6 +153,7 @@ def test_register_http_routes_enterprise_mounts_core(monkeypatch: pytest.MonkeyP
             register_enterprise_file_routes(app, channel)
 
     ge = ModuleType("agent_gateway.enterprise")
+    ge.__path__ = [str(ROOT / "enterprise")]
     ge.is_enterprise = lambda: True  # type: ignore[attr-defined]
     ge.try_build_enterprise_plane = lambda: _FakePlane()  # type: ignore[attr-defined]
     ge.EnterprisePlaneError = type(  # type: ignore[attr-defined]

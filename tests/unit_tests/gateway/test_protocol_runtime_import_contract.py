@@ -103,8 +103,53 @@ assert not Path(os.environ['AGENTOS_GATEWAY_LOG_DIR']).exists()
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("module_name", ["business_models", "business_runtime", "assembly"])
+def test_business_modules_preserve_cold_import_boundary(tmp_path: Path, module_name: str) -> None:
+    script = f"import agent_gateway.extensions_v2.{module_name}\n" + """
+import asyncio
+import sys
+from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+from agent_gateway.extensions_v2.business_models import AdmissionInput, Admitted, BusinessContext
+from agent_gateway.extensions_v2.business_runtime import invoke_business
+assert get_gateway_runtime() is None
+async def native(value):
+    return Admitted()
+result = asyncio.run(invoke_business(
+    'gateway.admission_decide', AdmissionInput(BusinessContext('test', 'request'), 'connect'), native,
+))
+assert isinstance(result, Admitted)
+for module in ('openjiuwen.core.events', 'openai', 'mcp', 'agent_gateway.extensions_v2.runtime'):
+    assert module not in sys.modules, module
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=_isolated_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_extensions_package_preserves_lazy_public_exports() -> None:
+    import agent_gateway.extensions_v2 as extensions
+    from agent_gateway.extensions_v2 import assembly, config, models, runtime
+
+    modules = {"assembly": assembly, "config": config, "models": models, "runtime": runtime}
+    for name, module_name in extensions._LAZY_EXPORTS.items():
+        assert getattr(extensions, name) is getattr(modules[module_name], name)
+        assert name in dir(extensions)
+    exports = {}
+    exec("from agent_gateway.extensions_v2 import *", exports)
+    for name in extensions.__all__:
+        assert exports[name] is getattr(extensions, name)
+    with pytest.raises(AttributeError):
+        extensions.missing_export
+
+
 def test_channel_package_preserves_lazy_acp_exports(tmp_path: Path) -> None:
     script = """
+import sys
 import agent_gateway.channel_manager as channels
 from agent_gateway.channel_manager import AcpChannel, AcpChannelConfig
 from agent_gateway.channel_manager.protocol.acp.acp_connect import (
@@ -114,10 +159,16 @@ assert AcpChannel is DirectChannel
 assert AcpChannelConfig is DirectConfig
 assert channels.AcpChannel is DirectChannel
 assert channels.AcpChannelConfig is DirectConfig
+assert 'agent_gateway.channel_manager.web.web_connect' not in sys.modules
+assert 'fastapi' not in sys.modules
 exports = {}
 exec('from agent_gateway.channel_manager import *', exports)
+from agent_gateway.channel_manager.web.web_connect import WebChannel
+assert exports['WebChannel'] is WebChannel
 assert exports['AcpChannel'] is DirectChannel
 assert exports['AcpChannelConfig'] is DirectConfig
+for module in ('openai', 'mcp'):
+    assert module not in sys.modules, module
 try:
     channels.missing_export
 except AttributeError:

@@ -83,8 +83,8 @@ async def test_business_normalize_consumes_wire_input_and_final_result(tmp_path,
             assert [item["delta"] for item in events if item["type"] == "TEXT_MESSAGE_CONTENT"] == ["local answer"]
             message_id = next(item["messageId"] for item in events if item["type"] == "TEXT_MESSAGE_START")
             assert claim["messages"] == [
-                {"id": "u1", "role": "user", "request_id": message_id},
-                {"id": message_id, "role": "assistant", "request_id": message_id},
+                {"id": "u1", "role": "user", "request_id": message_id, "local": True},
+                {"id": message_id, "role": "assistant", "request_id": message_id, "local": True},
             ]
             assert claim["pending"] == []
         elif mode == "drop":

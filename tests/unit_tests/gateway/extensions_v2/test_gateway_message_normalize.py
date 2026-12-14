@@ -322,7 +322,7 @@ async def test_acp_cancel_clears_normalized_child_contexts():
     )
 
     ws = AsyncMock()
-    bridge = object.__new__(AcpGatewayBridge)
+    bridge = AcpGatewayBridge(None)
     bridge._request_ctx_by_request_id = {
         'parent': AcpGatewayRequestContext(jsonrpc_id='rpc-1', session_id='s', client_ws=ws),
         'child': AcpGatewayRequestContext(jsonrpc_id='rpc-1', session_id='s', client_ws=ws,

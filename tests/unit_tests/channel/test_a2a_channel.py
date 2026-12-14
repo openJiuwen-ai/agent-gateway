@@ -212,6 +212,27 @@ async def test_dispatch_a2a_request_requires_on_message_callback():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_dispatch_a2a_request_cleans_pending_when_handler_fails(cancelled):
+    import asyncio
+
+    channel = build_channel()
+
+    async def on_message(msg):
+        if cancelled:
+            raise asyncio.CancelledError()
+        raise RuntimeError("dispatch failed")
+
+    channel.on_message(on_message)
+    expected = asyncio.CancelledError if cancelled else RuntimeError
+    with pytest.raises(expected):
+        await channel.dispatch_a2a_request(
+            request_id="failed-dispatch", session_id="s1", query="hello",
+        )
+    assert "failed-dispatch" not in channel._pending
+
+
+@pytest.mark.asyncio
 async def test_dispatch_a2a_request_and_send_queue_roundtrip():
     channel = build_channel()
     seen = []
@@ -546,3 +567,112 @@ async def test_executor_terminal_reasoning_chunk_does_not_leak_into_artifact():
         if not isinstance(e, TaskArtifactUpdateEvent)
     ]
     assert TaskState.TASK_STATE_COMPLETED in final_states
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_kind", ["task", "artifact", "status"])
+async def test_project_real_sdk_events_roundtrip(monkeypatch, event_kind):
+    from a2a.types import Artifact, Part, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent
+    from google.protobuf.json_format import MessageToDict
+
+    from agent_gateway.channel_manager.protocol.a2a import a2a_connect
+
+    status = TaskStatus(state=TaskState.TASK_STATE_WORKING)
+    events = {
+        "task": Task(id="task-1", context_id="ctx-1", status=status),
+        "artifact": TaskArtifactUpdateEvent(
+            task_id="task-1", context_id="ctx-1",
+            artifact=Artifact(artifact_id="response", parts=[Part(text="answer", metadata={"source": "model"})]),
+        ),
+        "status": TaskStatusUpdateEvent(task_id="task-1", context_id="ctx-1", status=status),
+    }
+    event = events[event_kind]
+    seen = []
+
+    async def invoke(name, source, native):
+        seen.append((name, source))
+        return await native(source)
+
+    monkeypatch.setattr(a2a_connect, "invoke_business", invoke)
+    queue = _FakeEventQueue()
+    assert await _A2AAgentExecutor(build_channel())._emit(queue, event)
+    assert queue.events == [event]
+    assert queue.events[0] is not event
+    name, source = seen[0]
+    assert name == "gateway.event_project"
+    assert source.event == type(event).__name__
+    assert source.payload == MessageToDict(event, preserving_proto_field_name=True)
+    assert source.context.protocol == "a2a"
+    assert source.context.session_id == "ctx-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["replace", "drop", "reject", "wrong_task", "wrong_context", "unknown_event", "invalid_payload"])
+async def test_project_real_sdk_frames_and_terminal_lifecycle(monkeypatch, action):
+    from a2a.types import TaskState, TaskStatus, TaskStatusUpdateEvent
+
+    from agent_gateway.channel_manager.protocol.a2a import a2a_connect
+    from agent_gateway.extensions_v2.business_models import Dropped, ProjectedFrames, ProtocolFrame, Rejected
+
+    event = TaskStatusUpdateEvent(
+        task_id="task-1", context_id="ctx-1", status=TaskStatus(state=TaskState.TASK_STATE_COMPLETED),
+    )
+
+    async def invoke(name, source, native):
+        if action == "drop":
+            return Dropped("filtered")
+        if action == "reject":
+            return Rejected("FORBIDDEN", "blocked")
+        payload = dict(source.payload)
+        if action == "wrong_task":
+            payload["task_id"] = "other"
+        elif action == "wrong_context":
+            payload["context_id"] = "other"
+        elif action == "invalid_payload":
+            payload["unknown_field"] = True
+        elif action == "replace":
+            payload["metadata"] = {"projected": True}
+        name = "Unknown" if action == "unknown_event" else source.event
+        return ProjectedFrames((ProtocolFrame(name, payload),))
+
+    monkeypatch.setattr(a2a_connect, "invoke_business", invoke)
+    queue = _FakeEventQueue()
+    executor = _A2AAgentExecutor(build_channel())
+    if action in {"reject", "wrong_task", "wrong_context", "unknown_event", "invalid_payload"}:
+        from google.protobuf.json_format import ParseError
+
+        error_type = ParseError if action == "invalid_payload" else RuntimeError if action == "reject" else ValueError
+        with pytest.raises(error_type):
+            await executor._emit(queue, event, terminal=True)
+        assert not queue.events
+    else:
+        await executor._emit(queue, event, terminal=True)
+        assert len(queue.events) == 1
+        assert queue.events[0].status.state == TaskState.TASK_STATE_COMPLETED
+        if action == "replace":
+            assert dict(queue.events[0].metadata) == {"projected": True}
+        else:
+            assert queue.events[0] is event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject", [False, True])
+async def test_cancel_projection_always_closes_and_clears_pending(monkeypatch, reject):
+    from a2a.types import TaskState, TaskStatusUpdateEvent
+
+    from agent_gateway.channel_manager.protocol.a2a import a2a_connect
+    from agent_gateway.extensions_v2.business_models import Dropped, Rejected
+
+    async def invoke(name, source, native):
+        return Rejected("FORBIDDEN", "blocked") if reject else Dropped("filtered")
+
+    monkeypatch.setattr(a2a_connect, "invoke_business", invoke)
+    channel = build_channel()
+    channel._pending["task-1"] = object()
+    queue = _FakeEventQueue()
+    await _A2AAgentExecutor(channel).cancel(_FakeContext(), queue)
+    assert queue.closed
+    assert "task-1" not in channel._pending
+    assert len(queue.events) == 1
+    assert isinstance(queue.events[0], TaskStatusUpdateEvent)
+    assert queue.events[0].status.state == TaskState.TASK_STATE_CANCELED

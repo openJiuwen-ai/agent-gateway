@@ -34,6 +34,145 @@ from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.routing.keys import AgentRef, RoutingKey
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize("behavior", [
+    "next", "takeover", "reject", "ops", "bad_args", "forged", "cancel", "exception", "disabled",
+])
+async def test_path_select_directory_registered_control_boundary(monkeypatch, local, behavior):
+    from dataclasses import replace
+    from unittest.mock import Mock
+
+    from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+
+    from agent_gateway.channel_manager.web import directory_picker
+    from agent_gateway.extensions_v2 import assembly, business_runtime
+    from agent_gateway.extensions_v2.business_models import ControlInput, ControlValue, Rejected
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    bus = ExtensionEventBus()
+    business_runtime.register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=behavior != "disabled"), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    monkeypatch.setattr("agent_gateway.application.client_policies.select_web_handler_policies", lambda client: SimpleNamespace(
+        native_file_picker=local, restore_local_a4p_route=False,
+    ))
+    payload = {"path": None if behavior == "cancel" else "/selected", "cancelled": behavior == "cancel"}
+    picker = Mock(return_value=payload["path"])
+    send = AsyncMock(return_value=SimpleNamespace(ok=True, payload=payload))
+    if behavior == "exception":
+        picker.side_effect = RuntimeError("picker failed")
+        send.side_effect = RuntimeError("RPC failed")
+    monkeypatch.setattr(directory_picker, "select_directory_native", picker)
+    channel = _bind(agent_client=SimpleNamespace(server_ready=True, send_request=send))
+    ws = SimpleNamespace(_web_routing={"user_id": "trusted", "group_id": "group", "bot_id": "bot"})
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        value = event.event_input
+        seen.append(value)
+        assert isinstance(value, ControlInput)
+        assert value.context.principal_id == "trusted"
+        assert value.context.session_id == "session"
+        assert value.operation == "path.select_directory"
+        assert "send_request" not in repr(value)
+        assert "_web_routing" not in repr(value)
+        assert channel.responses == []
+        if behavior == "takeover":
+            return ControlValue({"path": "/extension", "cancelled": False})
+        if behavior == "reject":
+            return Rejected("FORBIDDEN", "denied")
+        if behavior == "ops":
+            for path in ("/first", "/second"):
+                result = await ops.gateway.control("path.select_directory", {"initial_dir": path})
+                assert isinstance(result, ControlValue)
+                assert channel.responses == []
+            return ControlValue({"path": "/final", "cancelled": False})
+        if behavior == "forged":
+            value = replace(value, context=replace(value.context, principal_id="forged"))
+        else:
+            value = replace(value, args={"initial_dir": 42 if behavior == "bad_args" else " /changed ",
+                                         "user_id": "forged"})
+        changed = Event(event.event_type, value)
+        result = await next_handler(changed)
+        if behavior == "forged":
+            assert await next_handler(changed) == result
+        else:
+            assert await next_handler(changed) is result
+        assert channel.responses == []
+        return result
+
+    async def guarded(event, ops, next_handler):
+        return await business_runtime.run_business_handler(handler, object(), event, ops, next_handler)
+
+    bus.register_event_handler("gateway.southbound_control", guarded, {})
+    await channel.methods["path.select_directory"](
+        ws, "select", {"initial_dir": "/original"}, "session", "trusted",
+    )
+    assert len(channel.responses) == 1
+    response = channel.responses[0]
+    assert len(seen) == (0 if behavior == "disabled" else 1)
+    count = 0 if behavior in ("takeover", "reject", "bad_args", "forged") else (2 if behavior == "ops" else 1)
+    assert picker.call_count == (count if local else 0)
+    assert send.await_count == (0 if local else count)
+    if count:
+        expected_dirs = ["/first", "/second"] if behavior == "ops" else [
+            "/original" if behavior == "disabled" else ("/changed" if local else " /changed ")
+        ]
+        if local:
+            assert [call.kwargs["initial_dir"] for call in picker.call_args_list] == expected_dirs
+        else:
+            envelopes = [call.args[0] for call in send.call_args_list]
+            assert [env.params["initial_dir"] for env in envelopes] == expected_dirs
+            for env in envelopes:
+                assert env.method == "path.select_directory"
+                assert env.user_id == "trusted"
+                assert env.session_id == "session"
+                assert "user_id" not in env.params
+                assert env.channel_context["routing"] == {"group_id": "group", "bot_id": "bot"}
+    if behavior in ("reject", "bad_args", "forged", "exception"):
+        assert response["ok"] is False
+        assert response["payload"] is None
+        assert response["code"] == {
+            "reject": "FORBIDDEN", "bad_args": "BAD_REQUEST", "forged": "FORBIDDEN",
+            "exception": "UNSUPPORTED" if local else "SERVICE_UNAVAILABLE",
+        }[behavior]
+    else:
+        assert response["ok"] is True
+        expected = {"path": "/extension", "cancelled": False} if behavior == "takeover" else (
+            {"path": "/final", "cancelled": False} if behavior == "ops" else payload
+        )
+        assert response["payload"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,code,error", [
+    ("unavailable", "SERVICE_UNAVAILABLE", "AgentServer is unavailable"),
+    ("rejected", "BAD_REQUEST", "outside workspace"),
+    ("empty", "BAD_REQUEST", "path.select_directory failed"),
+])
+async def test_path_select_directory_remote_error_semantics(monkeypatch, failure, code, error):
+    from agent_gateway.extensions_v2 import assembly
+
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    monkeypatch.setattr("agent_gateway.application.client_policies.select_web_handler_policies", lambda client: SimpleNamespace(
+        native_file_picker=False, restore_local_a4p_route=False,
+    ))
+    send = AsyncMock(return_value=SimpleNamespace(
+        ok=False, payload={"error": "outside workspace"} if failure == "rejected" else {},
+    ))
+    channel = _bind(agent_client=None if failure == "unavailable" else SimpleNamespace(
+        server_ready=True, send_request=send,
+    ))
+    await channel.methods["path.select_directory"](object(), "select", {}, "session", "trusted")
+    assert channel.responses == [{
+        "id": "select", "ok": False, "payload": None, "code": code, "error": error,
+    }]
+    assert send.await_count == (0 if failure == "unavailable" else 1)
+
+
 @pytest.fixture
 def channel_store(monkeypatch):
     saved = {}

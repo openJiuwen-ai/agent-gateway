@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 
+from dataclasses import dataclass
+
 import httpx
 import pytest
 
@@ -62,19 +64,25 @@ class _FakeHTTP:
         )()
 
 
+@dataclass(init=False)
 class _Envelope:
-    """够 identity_from_envelope 用的最小信封。"""
+    """Dataclass envelope double for routing and business dispatch."""
 
-    def __init__(self, method: str) -> None:
+    method: str
+    params: dict
+    is_stream: bool
+
+    def __init__(self, method: str, params: dict | None = None, is_stream: bool = False) -> None:
         self.method = method
-        self.params: dict = {}
+        self.channel = "web"
+        self.params = params or {}
         self.session_id = "S1"
         self.channel_context = {"routing": {"group_id": "g", "bot_id": "b"}, "user_id": "u"}
         self.user_id = "u"
         self.request_id = "RID"
         self.chat_id = None
         self.agent_ref = None
-        self.is_stream = False
+        self.is_stream = is_stream
         self.agent_id = None
 
 

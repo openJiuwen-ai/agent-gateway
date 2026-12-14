@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from dataclasses import replace
+from unittest.mock import AsyncMock, Mock
 from types import SimpleNamespace
 
 import httpx
@@ -16,6 +18,484 @@ from agent_gateway.channel_manager.protocol.ag_ui.http import AGUIConfig, ANONYM
 from agent_gateway.channel_manager.protocol.ag_ui.store import AGUIError, ThreadStore
 
 pytestmark = pytest.mark.asyncio
+
+
+@pytest.fixture
+async def business_bus(monkeypatch):
+    from openjiuwen.core.events import Event, ExtensionEventBus, OPS_BUILD_EVENT_TYPE
+    from agent_gateway.extensions_v2 import assembly
+    from agent_gateway.extensions_v2.business_runtime import register_business_events
+
+    bus = ExtensionEventBus()
+    register_business_events(bus)
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    return bus
+
+
+async def test_business_identity_takeover_and_binding_rewrite(tmp_path, monkeypatch, business_bus):
+    from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
+
+    app, host, store = make_app(tmp_path)
+    auth = AsyncMock(side_effect=AssertionError("identity native must not run"))
+    monkeypatch.setattr(Channel, "authenticate_handshake", auth)
+    claimed = Mock(wraps=store.claim)
+    monkeypatch.setattr(store, "claim", claimed)
+    seen = []
+
+    async def identity(event, ops, next_handler):
+        assert "Bearer" not in repr(event.event_input)
+        return ResolvedPrincipal("replacement", tenant_id="tenant", provenance="custom")
+
+    async def admission(event, ops, next_handler):
+        assert event.event_input.context.principal_id == "replacement"
+        assert event.event_input.context.tenant_id == "tenant"
+        assert event.event_input.context.provenance == "custom"
+        claimed.assert_not_called()
+        return await next_handler(event)
+
+    async def binding(event, ops, next_handler):
+        from openjiuwen.core.events import Event
+        value = replace(event.event_input, session_id="selected-session")
+        result = await next_handler(Event(event.event_type, value))
+        assert await next_handler(Event(event.event_type, value)) == result
+        seen.append(result)
+        return result
+
+    host.records["selected-session"] = []
+    business_bus.register_event_handler("gateway.identity_resolve", identity, {})
+    business_bus.register_event_handler("gateway.admission_decide", admission, {})
+    business_bus.register_event_handler("gateway.session_bind_decide", binding, {})
+    async with client(app) as http:
+        assert decode(await http.post(RUN_PATH, json=body()))[-1]["type"] == "RUN_FINISHED"
+    auth.assert_not_awaited()
+    assert claimed.call_count == 1
+    assert claimed.call_args.args[0] == "replacement"
+    assert not host.creates
+    assert host.inputs[0][:2] == ("replacement", "selected-session")
+    assert seen[0].session_id == "selected-session"
+
+
+@pytest.mark.parametrize("boundary", ["identity_resolve", "admission_decide", "session_bind_decide"])
+async def test_business_reject_before_claim(tmp_path, monkeypatch, business_bus, boundary):
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    app, host, store = make_app(tmp_path)
+    claimed = Mock(wraps=store.claim)
+    monkeypatch.setattr(store, "claim", claimed)
+
+    async def reject(event, ops, next_handler):
+        return Rejected("FORBIDDEN", "blocked")
+
+    business_bus.register_event_handler("gateway." + boundary, reject, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+    assert response.status_code == 403
+    assert response.json()["code"] == "FORBIDDEN"
+    claimed.assert_not_called()
+    assert not host.creates and not host.inputs
+
+
+async def test_business_session_direct_takeover(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import BoundSession
+
+    app, host, _ = make_app(tmp_path)
+    host.records["external"] = []
+
+    async def bind(event, ops, next_handler):
+        return BoundSession("external")
+
+    business_bus.register_event_handler("gateway.session_bind_decide", bind, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert not host.creates
+    assert host.inputs[0][1] == "external"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("outcome", ["reject", "raise", "rewrite"])
+async def test_business_binding_commits_only_final_result(tmp_path, business_bus, monkeypatch, existing, outcome):
+    from agent_gateway.extensions_v2.business_models import BoundSession, Rejected
+    from agent_gateway.channel_manager.protocol.ag_ui import http as agui_http
+
+    original_invoke = agui_http.invoke_business
+
+    async def invoke(name, value, native):
+        result = await original_invoke(name, value, native)
+        if outcome == "raise" and name == "gateway.session_bind_decide":
+            raise RuntimeError("binding boundary failed after next")
+        return result
+
+    monkeypatch.setattr(agui_http, "invoke_business", invoke)
+    app, host, store = make_app(tmp_path)
+    if existing:
+        saved = store.claim("alice", "thread", "seed")
+        saved["session_id"] = "original"
+        store.save("alice", "thread", saved, release=True)
+        host.records["original"] = []
+    host.records["replacement"] = []
+    candidate_ids = []
+
+    async def binding(event, ops, next_handler):
+        result = await next_handler(event)
+        candidate_ids.append(result.session_id)
+        with store._db() as db:
+            metadata, active = db.execute(
+                "SELECT metadata, active FROM ag_ui_threads WHERE principal='alice' AND thread_id='thread'"
+            ).fetchone()
+        assert json.loads(metadata)["session_id"] == ("original" if existing else None)
+        assert active
+        with pytest.raises(AGUIError, match="thread is executing"):
+            ThreadStore(store.path).claim("alice", "thread", "concurrent")
+        if outcome == "raise":
+            return result
+        if outcome == "reject":
+            return Rejected("FORBIDDEN", "blocked after next")
+        return BoundSession("replacement")
+
+    business_bus.register_event_handler("gateway.session_bind_decide", binding, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+        if outcome == "rewrite":
+            assert decode(response)[-1]["type"] == "RUN_FINISHED"
+            assert host.inputs[0][1] == "replacement"
+        else:
+            assert response.status_code == (500 if outcome == "raise" else 403)
+            assert not host.inputs
+        duplicate = await http.post(RUN_PATH, json=body())
+        assert duplicate.status_code == 409
+        assert duplicate.json()["code"] == "DUPLICATE_RUN"
+    snapshot = store.claim("alice", "thread", "inspect")
+    assert snapshot["session_id"] == ("replacement" if outcome == "rewrite" else "original" if existing else None)
+    assert not snapshot["blocked"]
+    store.save("alice", "thread", snapshot, release=True)
+    assert len(host.creates) == (0 if existing else 1)
+    assert candidate_ids == (["original"] if existing else ["internal-1"])
+
+
+@pytest.mark.parametrize("mode", ["drop", "empty", "reject", "direct", "replace", "wrap", "unchanged"])
+async def test_business_projection_terminal_final_state_and_release(tmp_path, business_bus, mode):
+    from ag_ui.core import RunFinishedEvent
+    from agent_gateway.extensions_v2.business_models import Dropped, ProjectedFrames, ProtocolFrame, Rejected
+
+    app, host, store = make_app(tmp_path)
+    seen = []
+
+    async def projection(event, ops, next_handler):
+        if event.event_input.event != "execution.status":
+            return await next_handler(event)
+        if mode == "direct":
+            return ProjectedFrames((ProtocolFrame("RUN_FINISHED", RunFinishedEvent(
+                thread_id="thread", run_id="r1",
+            )),))
+        result = await next_handler(event)
+        seen.append(result)
+        if mode == "replace":
+            return ProjectedFrames((ProtocolFrame("RUN_FINISHED", RunFinishedEvent(
+                thread_id="thread", run_id="r1",
+            )),))
+        if mode == "wrap":
+            return ProjectedFrames(tuple(ProtocolFrame(frame.event, frame.payload.model_copy(deep=True))
+                                         for frame in result.frames))
+        if mode == "drop":
+            return Dropped()
+        if mode == "empty":
+            return ProjectedFrames(())
+        if mode == "reject":
+            return Rejected("FORBIDDEN", "terminal rejected")
+        return result
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    if mode in {"unchanged", "direct", "replace", "wrap"}:
+        assert events[-1]["type"] == "RUN_FINISHED"
+        assert not host.cancelled
+    else:
+        assert events[-1]["type"] == "RUN_ERROR"
+        assert not any(event["type"] == "RUN_FINISHED" for event in events)
+        assert events[-1]["code"] == ("FORBIDDEN" if mode == "reject" else
+            "INVALID_PROJECTION" if mode == "direct" else "INCOMPLETE_EXECUTION")
+        assert len(host.cancelled) == 1
+    snapshot = store.claim("alice", "thread", "inspect") if mode in {"unchanged", "direct", "replace", "wrap"} else None
+    if snapshot is not None:
+        assert [message["role"] for message in snapshot["messages"]] == ["user", "assistant"]
+        store.save("alice", "thread", snapshot, release=True)
+    else:
+        with store._db() as db:
+            metadata, active = db.execute("SELECT metadata, active FROM ag_ui_threads").fetchone()
+        assert active is None
+        assert [message["role"] for message in json.loads(metadata)["messages"]] == ["user"]
+        assert json.loads(metadata)["blocked"]
+
+
+@pytest.mark.parametrize("mode", ["drop", "rewrite", "direct", "empty", "invalid", "reject"])
+async def test_business_projection_final_result_controls_mapper(tmp_path, business_bus, mode):
+    from ag_ui.core import TextMessageContentEvent
+    from agent_gateway.extensions_v2.business_models import Dropped, ProjectedFrames, ProtocolFrame, Rejected
+
+    app, host, _ = make_app(tmp_path)
+
+    async def projection(event, ops, next_handler):
+        from openjiuwen.core.events import Event
+        if event.event_input.event != "chat.delta":
+            return await next_handler(event)
+        if mode == "invalid":
+            return ProjectedFrames((ProtocolFrame("RUN_FINISHED", TextMessageContentEvent(
+                message_id="external", delta="custom",
+            )),))
+        if mode == "direct":
+            return ProjectedFrames((ProtocolFrame("TEXT_MESSAGE_CONTENT", TextMessageContentEvent(
+                message_id="external", delta="custom",
+            )),))
+        if mode == "rewrite":
+            value = replace(event.event_input, payload={"event_type": "chat.delta", "content": "he"})
+            return await next_handler(Event(event.event_type, value))
+        await next_handler(event)
+        if mode == "reject":
+            return Rejected("FORBIDDEN", "projection rejected")
+        return ProjectedFrames(()) if mode == "empty" else Dropped()
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    if mode in {"invalid", "direct", "reject"}:
+        assert events[-1]["type"] == "RUN_ERROR"
+        assert events[-1]["code"] == ("FORBIDDEN" if mode == "reject" else "INVALID_PROJECTION")
+        assert host.cancelled
+        return
+    assert events[-1]["type"] == "RUN_FINISHED"
+    starts = [event for event in events if event["type"] == "TEXT_MESSAGE_START"]
+    assert len(starts) == 1
+    contents = [event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"]
+    assert contents == (["he", "llo world"] if mode == "rewrite" else ["hello world"])
+    assert not host.cancelled
+
+
+@pytest.mark.parametrize("mode", ["direct", "replace", "wrap"])
+async def test_business_custom_text_frames_drive_final_state(tmp_path, business_bus, mode):
+    from ag_ui.core import TextMessageStartEvent, TextMessageContentEvent, TextMessageEndEvent
+    from agent_gateway.extensions_v2.business_models import ProjectedFrames, ProtocolFrame
+
+    app, host, store = make_app(tmp_path)
+
+    async def projection(event, ops, next_handler):
+        kind = event.event_input.event
+        if kind not in {"chat.delta", "chat.final"}:
+            return await next_handler(event)
+        native = await next_handler(event) if mode != "direct" else None
+        if kind == "chat.delta":
+            frames = [TextMessageStartEvent(message_id="custom", role="assistant"),
+                      TextMessageContentEvent(message_id="custom", delta="hello")]
+        else:
+            frames = [TextMessageContentEvent(message_id="custom", delta=" world"),
+                      TextMessageEndEvent(message_id="custom")]
+        if mode == "wrap":
+            assert native.frames
+            frames = [frame.payload.model_copy(deep=True) for frame in native.frames]
+            for frame in frames:
+                frame.message_id = "custom"
+        return ProjectedFrames(tuple(ProtocolFrame(frame.type, frame) for frame in frames))
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert {event["messageId"] for event in events if "messageId" in event} == {"custom"}
+    assert not host.cancelled
+    saved = store.claim("alice", "thread", "inspect")
+    assert saved["messages"][-1]["id"] == "custom"
+    store.save("alice", "thread", saved, release=True)
+
+
+@pytest.mark.parametrize("mode", ["direct", "replace", "wrap"])
+async def test_business_custom_tool_frames_drive_pending_state(tmp_path, business_bus, mode):
+    from ag_ui.core import ToolCallStartEvent, ToolCallArgsEvent, ToolCallEndEvent
+    from agent_gateway.extensions_v2.business_models import ProjectedFrames, ProtocolFrame
+
+    app, host, store = make_app(tmp_path)
+    host.behavior = "tools"
+
+    async def projection(event, ops, next_handler):
+        if event.event_input.event != "chat.client_tool_request":
+            return await next_handler(event)
+        native = await next_handler(event) if mode != "direct" else None
+        payload = event.event_input.payload
+        call_id = payload["request_id"]
+        frames = [ToolCallStartEvent(tool_call_id=call_id, tool_call_name="set_value",
+                                    parent_message_id=""),
+                  ToolCallArgsEvent(tool_call_id=call_id, delta='{"custom":true}'),
+                  ToolCallEndEvent(tool_call_id=call_id)]
+        if native is not None:
+            frames[0].parent_message_id = native.frames[0].payload.parent_message_id
+        else:
+            frames[0].parent_message_id = "custom-tool-message"
+        if mode == "wrap":
+            frames = [frame.payload.model_copy(deep=True) for frame in native.frames]
+        return ProjectedFrames(tuple(ProtocolFrame(frame.type, frame) for frame in frames))
+
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body(tools=[{"name": "set_value", "description": "set", "parameters": {}}])))
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert not host.cancelled
+    saved = store.claim("alice", "thread", "inspect")
+    assert saved["pending"] == [{"id": "call1", "interrupt_id": "interrupt1"},
+                                {"id": "call2", "interrupt_id": "interrupt2"}]
+    store.save("alice", "thread", saved, release=True)
+
+
+@pytest.mark.parametrize("failure", ["content", "end", "tool_args", "tool_end", "parent", "run", "after_run"])
+async def test_final_frame_reducer_rejects_invalid_associations(failure):
+    from ag_ui.core import (TextMessageStartEvent, TextMessageContentEvent, TextMessageEndEvent,
+                            ToolCallStartEvent, ToolCallArgsEvent, ToolCallEndEvent, RunFinishedEvent)
+
+    mapper = EventMapper("t", "r", "execution", [{"name": "set_value"}])
+    frames = {
+        "content": [TextMessageContentEvent(message_id="m", delta="bad")],
+        "end": [TextMessageEndEvent(message_id="m")],
+        "tool_args": [ToolCallArgsEvent(tool_call_id="unknown", delta="{}")],
+        "tool_end": [ToolCallEndEvent(tool_call_id="unknown")],
+        "parent": [TextMessageStartEvent(message_id="m", role="assistant"),
+                   TextMessageEndEvent(message_id="m"),
+                   ToolCallStartEvent(tool_call_id="call1", tool_call_name="set_value", parent_message_id="wrong")],
+        "run": [RunFinishedEvent(thread_id="other", run_id="r")],
+        "after_run": [TextMessageStartEvent(message_id="m", role="assistant"),
+                      TextMessageContentEvent(message_id="m", delta="ok"),
+                      TextMessageEndEvent(message_id="m"), RunFinishedEvent(thread_id="t", run_id="r"),
+                      TextMessageContentEvent(message_id="m", delta="late")],
+    }[failure]
+    with pytest.raises(AGUIError) as error:
+        mapper.accept_frames(frames, tool_request())
+    assert error.value.code == "INVALID_PROJECTION"
+
+
+@pytest.mark.parametrize("mode", ["drop", "empty"])
+async def test_business_delivery_has_real_consumer(tmp_path, business_bus, mode):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan, Dropped
+
+    app, _, _ = make_app(tmp_path)
+    projected = []
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.delta":
+            return Dropped() if mode == "drop" else DeliveryPlan(())
+        return await next_handler(event)
+
+    async def projection(event, ops, next_handler):
+        projected.append(event.event_input.event)
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert "chat.delta" not in projected
+    assert [event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"] == ["hello world"]
+    assert events[-1]["type"] == "RUN_FINISHED"
+
+
+
+@pytest.mark.parametrize("mode", ["native", "rewrite", "multiple", "direct", "drop", "reject", "empty"])
+async def test_business_normalize_consumes_wire_input_and_final_result(tmp_path, business_bus, mode):
+    from openjiuwen.core.events import Event
+    from agent_gateway.extensions_v2.business_models import (
+        BusinessMessage, DirectResponse, Dropped, NormalizedMessages, Rejected,
+    )
+
+    app, host, store = make_app(tmp_path)
+    wire = body([user(text=[{"type": "text", "text": "original"}])],
+                state={"value": 1}, context=[{"description": "desc", "value": "ctx"}],
+                forwardedProps={"session_id": "untrusted", "nested": {"v": 2}})
+    seen = []
+
+    async def normalization(event, ops, next_handler):
+        message = event.event_input.message
+        assert message.parts == ({"type": "text", "text": "original"},)
+        assert message.metadata["run"]["forwardedProps"] == wire["forwardedProps"]
+        assert message.metadata["run"]["state"] == wire["state"]
+        assert "create_token" not in repr(message)
+        seen.append(message)
+        if mode == "direct":
+            return DirectResponse("local answer")
+        if mode == "drop":
+            return Dropped("ignored")
+        if mode == "reject":
+            return Rejected("DENIED", "blocked")
+        if mode == "multiple":
+            return NormalizedMessages((BusinessMessage(text="first"), BusinessMessage(parts=({"type": "text", "text": "second"},))))
+        if mode == "empty":
+            return NormalizedMessages(())
+        if mode == "rewrite":
+            value = replace(event.event_input, message=replace(message, text="rewritten", parts=()))
+            result = await next_handler(Event(event.event_type, value))
+        else:
+            result = await next_handler(event)
+        assert result.messages[0].text == ("rewritten" if mode == "rewrite" else "original")
+        assert "query" not in result.messages[0].metadata
+        return result
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=wire)
+    assert len(seen) == 1
+    if mode == "empty":
+        assert response.status_code == 400
+        assert response.json()["code"] == "EMPTY_INPUT"
+        assert not host.inputs and not host.creates
+        return
+    events = decode(response)
+    assert events[-1]["type"] == ("RUN_ERROR" if mode == "reject" else "RUN_FINISHED")
+    if mode in ("direct", "drop", "reject"):
+        assert not host.inputs and not host.creates and not host.cancelled
+        if mode == "direct":
+            assert [item["delta"] for item in events if item["type"] == "TEXT_MESSAGE_CONTENT"] == ["local answer"]
+        if mode == "reject":
+            assert events[-1]["code"] == "DENIED"
+        claim = store.claim(ANONYMOUS_PRINCIPAL, "thread", "next")
+        assert not claim["messages"]
+        store.save(ANONYMOUS_PRINCIPAL, "thread", claim, release=True)
+    else:
+        assert len(host.inputs) == 1
+        params = host.inputs[0][3]
+        assert params["query"] == {"native": "original", "rewrite": "rewritten", "multiple": "first\nsecond"}[mode]
+        assert params["run_context"]["metadata"] == wire["forwardedProps"]
+        assert "session_id" not in params
+
+
+async def test_business_normalize_preserves_complete_tool_batch(tmp_path, business_bus):
+    app, host, _ = make_app(tmp_path)
+    host.behavior = "tools"
+    seen = []
+
+    async def normalization(event, ops, next_handler):
+        raw = event.event_input.message.metadata["run"]
+        result = await next_handler(event)
+        if raw["messages"][-1]["role"] == "tool":
+            seen.append(result)
+            assert "state" in raw and raw["state"] is None
+            assert result.messages[0].metadata["source"] == "client_tool_interrupt"
+            assert [part["interrupt_id"] for part in result.messages[0].parts] == ["interrupt1", "interrupt2"]
+        return result
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    tools = [{"name": "set_value", "description": "Set", "parameters": {}}]
+    async with client(app) as http:
+        first = decode(await http.post(RUN_PATH, json=body(tools=tools)))
+        aid = next(item["parentMessageId"] for item in first if item["type"] == "TOOL_CALL_START")
+        old = [user(), {"id": aid, "role": "assistant", "toolCalls": [
+            {"id": f"call{n}", "type": "function", "function": {"name": "set_value", "arguments": "{}"}}
+            for n in (1, 2)]}]
+        results = [{"id": f"result{n}", "role": "tool", "toolCallId": f"call{n}", "content": "ok"} for n in (1, 2)]
+        host.behavior = "text"
+        events = decode(await http.post(RUN_PATH, json=body(old + results, "r2", tools=tools, state=None)))
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert len(seen) == 1
+    assert len(host.inputs) == 2
+    assert host.inputs[-1][3]["source"] == "client_tool_interrupt"
+    assert host.inputs[-1][3]["run_context"]["state"] is None
 
 
 def user(identity="u1", text="hello"):

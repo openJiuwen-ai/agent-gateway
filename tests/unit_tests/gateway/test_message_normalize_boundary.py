@@ -40,7 +40,7 @@ async def test_native_normalizes_once_before_real_agent_consumer(gateway, monkey
     monkeypatch.setattr(module, "invoke_business", invoke)
     await handler.publish_user_messages(message("native", channel="feishu", attachments=[{"name": "a"}]))
     await receive(handler, "native", event_type="chat.final")
-    assert seen == ["gateway.message_normalize"]
+    assert seen == ["gateway.session_bind_decide", "gateway.message_normalize"]
     assert handler._inbound_pipeline.apply.await_count == 1
     assert len(client.calls) == 1
     assert "rewritten" in client.calls[0].params["query"]
