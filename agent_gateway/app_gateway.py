@@ -291,7 +291,14 @@ def main() -> None:
             "compatibility patch"
         )
 
+    from agent_gateway.common.agentos_runtime import is_agentos_runtime
+    from agent_gateway.common.fd_limits import log_nofile_limit, raise_nofile_soft_limit
     from agent_gateway.dotenv_early import get_parsed_dotenv
+
+    if is_agentos_runtime():
+        # Raise RLIMIT_NOFILE soft limit up to a bounded budget before opening
+        # listeners or downstream client pools.
+        log_nofile_limit(raise_nofile_soft_limit())
 
     parser = argparse.ArgumentParser(
         prog="agent-gateway",

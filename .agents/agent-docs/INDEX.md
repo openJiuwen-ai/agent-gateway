@@ -19,6 +19,7 @@ generated: true
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
+| [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
@@ -40,8 +41,11 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) | D | AgentOS Gateway 文件描述符容量预算与压力保护设计方案 | mingo007 | — |
 | [F_20261208_1020_remove_message_forward_wrapper](features/F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
 | [F_20261210_1525_unify_inbound_model_auth_preprocessing](features/F_20261210_1525_unify_inbound_model_auth_preprocessing.md) | F | 收敛入站消息 E2A_MODEL_AUTH_PARAM_KEY 剥离与预处理器成员结构 | mingo007 | 无独立 D：局部重构入站归一化与 MessagePreprocessor 成员结构，保持外部协议与 CredentialAccess 注入契约不变。 |
+| [F_20261215_0115_agentos-fd-pressure-governance](features/F_20261215_0115_agentos-fd-pressure-governance.md) | F | AgentOS Gateway 文件描述符容量预算与压力保护闭环实施归档 | 待确认 | [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) |
+| [S_02_fd_pressure_governance](specs/agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-channel_manager"></a>
 
@@ -51,7 +55,10 @@ generated: true
 |---|---|---|---|---|
 | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) | D | 企业版用户面认证与准入收进 Gateway 设计方案 | yechenzhen | — |
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
+| [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) | D | AgentOS Gateway 文件描述符容量预算与压力保护设计方案 | mingo007 | — |
+| [F_20261215_0115_agentos-fd-pressure-governance](features/F_20261215_0115_agentos-fd-pressure-governance.md) | F | AgentOS Gateway 文件描述符容量预算与压力保护闭环实施归档 | 待确认 | [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
+| [S_02_fd_pressure_governance](specs/agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 
@@ -84,6 +91,16 @@ generated: true
 | [B_20261208_0918_welink-bindings-edition-check-at-import](bugfix/channel_manager/web/B_20261208_0918_welink-bindings-edition-check-at-import.md) | B | WeLink 本地接口在并行单测中偶发被判为企业版而拒绝 | yechenzhen | 无独立 D：单模块的测试隔离缺陷修复，WeLink 本地接口的企业版判定规则没有变化，无独立设计。 |
 | [B_20261209_1436_enterprise_export_download](bugfix/channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+
+<a id="module-common"></a>
+
+## common
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) | D | AgentOS Gateway 文件描述符容量预算与压力保护设计方案 | mingo007 | — |
+| [F_20261215_0115_agentos-fd-pressure-governance](features/F_20261215_0115_agentos-fd-pressure-governance.md) | F | AgentOS Gateway 文件描述符容量预算与压力保护闭环实施归档 | 待确认 | [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) |
+| [S_02_fd_pressure_governance](specs/agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-cron"></a>
 
@@ -128,8 +145,11 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) | D | AgentOS Gateway 文件描述符容量预算与压力保护设计方案 | mingo007 | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
+| [F_20261215_0115_agentos-fd-pressure-governance](features/F_20261215_0115_agentos-fd-pressure-governance.md) | F | AgentOS Gateway 文件描述符容量预算与压力保护闭环实施归档 | 待确认 | [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) |
 | [S_01_workspace_placement](specs/agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
+| [S_02_fd_pressure_governance](specs/agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-extensions-runtime_management_extension"></a>
 
@@ -164,7 +184,10 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
+| [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) | D | AgentOS Gateway 文件描述符容量预算与压力保护设计方案 | mingo007 | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
+| [F_20261215_0115_agentos-fd-pressure-governance](features/F_20261215_0115_agentos-fd-pressure-governance.md) | F | AgentOS Gateway 文件描述符容量预算与压力保护闭环实施归档 | 待确认 | [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) |
+| [S_02_fd_pressure_governance](specs/agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-scripts-gateway_perf"></a>
 
@@ -197,8 +220,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261204-1625-agentos-instance-admission](designs/active/D-20261204-1625-agentos-instance-admission/design.md) | D | AgentOS 单节点实例上限生命周期准入设计方案 | ruiqiang2 | — |
+| [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) | D | AgentOS Gateway 文件描述符容量预算与压力保护设计方案 | mingo007 | — |
 | [F_20261204_1705_agentos-instance-admission](features/F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+| [F_20261215_0115_agentos-fd-pressure-governance](features/F_20261215_0115_agentos-fd-pressure-governance.md) | F | AgentOS Gateway 文件描述符容量预算与压力保护闭环实施归档 | 待确认 | [D-20261215-0034-agentos-fd-pressure-governance](designs/active/D-20261215-0034-agentos-fd-pressure-governance/design.md) |
 | [S_01_agentos-instance-admission](specs/southbound/S_01_agentos-instance-admission.md) | S | AgentOS 实例创建准入规约 | ruiqiang2 | — |
+| [S_02_fd_pressure_governance](specs/agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-unclassified"></a>
 

@@ -8,6 +8,10 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+from agent_gateway.common.fd_limits import (
+    is_fd_exhaustion_error,
+    record_fd_exhaustion,
+)
 from agent_gateway.common.retry import jittered_delay
 from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 from agent_gateway.extensions.auth.credential_authenticator import (
@@ -24,6 +28,8 @@ _AUTH_MAX_BUDGET_SECONDS = 8.0
 _AUTH_MAX_ATTEMPTS = 3
 _AUTH_BACKOFF_INITIAL_SECONDS = 0.2
 _AUTH_BACKOFF_FACTOR = 2.0
+_AUTH_HTTP_MAX_CONNECTIONS = 64
+_AUTH_HTTP_MAX_KEEPALIVE_CONNECTIONS = 16
 
 
 class AgentOSAuthenticator(CredentialAuthenticator):
@@ -55,8 +61,17 @@ class AgentOSAuthenticator(CredentialAuthenticator):
             )
         self._timeout = max(0.1, min(configured, _AUTH_MAX_BUDGET_SECONDS))
         self._auth_client = httpx.AsyncClient(
-            timeout=self._timeout, verify=ssl_context if ssl_context is not None else True,
+            timeout=self._timeout,
+            verify=ssl_context if ssl_context is not None else True,
+            limits=httpx.Limits(
+                max_connections=_AUTH_HTTP_MAX_CONNECTIONS,
+                max_keepalive_connections=_AUTH_HTTP_MAX_KEEPALIVE_CONNECTIONS,
+            ),
         )
+
+    async def aclose(self) -> None:
+        """Close the shared IAM HTTP connection pool on router shutdown."""
+        await self._auth_client.aclose()
 
     @staticmethod
     def _failure(error: str, code: str) -> AuthResult:
@@ -168,6 +183,10 @@ class AgentOSAuthenticator(CredentialAuthenticator):
                 self._log_retry(attempt=attempt, error=type(exc).__name__, final=True)
                 return self._failure(str(exc) or "登录服务响应超时", "IAM_UNAVAILABLE")
             except httpx.RequestError as exc:
+                if is_fd_exhaustion_error(exc):
+                    record_fd_exhaustion(exc, source="agentos.auth")
+                    self._log_retry(attempt=attempt, error=type(exc).__name__, final=True)
+                    return self._failure(str(exc), "IAM_UNAVAILABLE")
                 if attempt >= _AUTH_MAX_ATTEMPTS:
                     self._log_retry(attempt=attempt, error=type(exc).__name__, final=True)
                     return self._failure(str(exc), "IAM_UNAVAILABLE")
@@ -278,6 +297,8 @@ class AgentOSAuthenticator(CredentialAuthenticator):
                 timeout=self._timeout,
             )
         except httpx.RequestError as e:
+            if is_fd_exhaustion_error(e):
+                record_fd_exhaustion(e, source="agentos.auth_refresh")
             log_agentos(
                 logger,
                 logging.WARNING,

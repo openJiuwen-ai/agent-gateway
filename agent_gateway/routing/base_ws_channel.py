@@ -116,11 +116,29 @@ class BaseWsChannel(BaseWebChannel):
             trace_context=trace_context_from_headers(headers),
         )
 
-    def report_disconnect(self, ws: Any) -> None:
+    def report_disconnect(
+        self,
+        ws: Any,
+        *,
+        reason: str = "",
+        resource_pressure: bool = False,
+    ) -> None:
         """上报连接断开事件。"""
         if self._channel_event_reporter is None:
             return
         user_id = self._extract_ws_user_id(ws)
+        if reason or resource_pressure:
+            try:
+                self._channel_event_reporter(
+                    "disconnected",
+                    self.channel_id,
+                    user_id,
+                    reason=reason,
+                    resource_pressure=resource_pressure,
+                )
+                return
+            except TypeError:
+                pass
         self._channel_event_reporter("disconnected", self.channel_id, user_id)
 
     def _extract_ws_user_id(self, ws: Any) -> str:

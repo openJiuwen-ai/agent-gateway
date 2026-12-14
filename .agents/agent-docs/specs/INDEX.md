@@ -14,13 +14,33 @@ generated: true
 
 | 模块 |
 |---|
+| [application](#module-application) |
+| [channel_manager](#module-channel_manager) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
+| [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
+| [routing](#module-routing) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+
+<a id="module-application"></a>
+
+## application
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_fd_pressure_governance](agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
+
+<a id="module-channel_manager"></a>
+
+## channel_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_fd_pressure_governance](agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
@@ -37,6 +57,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+
+<a id="module-common"></a>
+
+## common
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_fd_pressure_governance](agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-cron"></a>
 
@@ -61,6 +89,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_workspace_placement](agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
+| [S_02_fd_pressure_governance](agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
 
 <a id="module-extensions-runtime_management_extension"></a>
 
@@ -70,6 +99,14 @@ generated: true
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 
+<a id="module-routing"></a>
+
+## routing
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_02_fd_pressure_governance](agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |
+
 <a id="module-southbound-orchestration"></a>
 
 ## southbound/orchestration
@@ -77,3 +114,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_agentos-instance-admission](southbound/S_01_agentos-instance-admission.md) | S | AgentOS 实例创建准入规约 | ruiqiang2 | — |
+| [S_02_fd_pressure_governance](agentos/S_02_fd_pressure_governance.md) | S | AgentOS 文件描述符容量预算与压力保护规约 | 待确认 | — |

@@ -24,6 +24,12 @@ from e2a.models import E2AEnvelope
 from e2a.message import ReqMethod
 
 from agent_gateway.channel_manager.base import ChannelType
+from agent_gateway.common.fd_limits import (
+    is_fd_exhaustion_error,
+    is_fd_pressure_active,
+    record_fd_exhaustion,
+    should_admit_background_work,
+)
 from agent_gateway.common.retry import jittered_delay
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.channel_manager.web.channel_sync import (
@@ -286,6 +292,9 @@ def _is_team_mode(params: Any) -> bool:
 
 def _is_ws_connect_retryable(exc: BaseException) -> bool:
     """冷启动期间 proxy/agentserver 未就绪的可重试错误."""
+    if is_fd_exhaustion_error(exc):
+        record_fd_exhaustion(exc, source="southbound.ws_connect")
+        return False
     status = getattr(exc, "status_code", None)
     if status in _WS_CONNECT_RETRYABLE_HTTP_STATUS:
         return True
@@ -404,6 +413,9 @@ def _is_agent_network_error(exc: BaseException) -> bool:
     业务层错误（ValueError、duplicate request_id 等非网络 RuntimeError）
     返回 False，交由原有路径处理。
     """
+    if is_fd_exhaustion_error(exc):
+        record_fd_exhaustion(exc, source="southbound.request")
+        return False
     if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError, OSError)):
         return True
     status = getattr(exc, "status_code", None)
@@ -952,6 +964,19 @@ class ManagedRouter(SouthboundAgentClient):
                 )
         elif event_type == "disconnected":
             count = self._agent_manager.decrement_user_connections(user_id)
+            under_resource_pressure = bool(
+                getattr(event, "resource_pressure", False)
+            ) or is_fd_pressure_active()
+            if under_resource_pressure:
+                _trace_cleanup_skip("disconnect_cleanup", user_id, "fd_pressure")
+                log_agentos(
+                    logger,
+                    logging.WARNING,
+                    "sandbox.cleanup.skip_fd_pressure",
+                    user_id=user_id,
+                    reason=str(getattr(event, "reason", "") or "fd_pressure"),
+                )
+                return
             # 配置的超时清理时长为0或者负数时，不触发清理机制
             if count <= 0 and self._disconnect_cleanup_timeout_seconds > 0:
                 # 连接数为 0：超时后尝试删除 jiuwenswarm agent
@@ -985,6 +1010,16 @@ class ManagedRouter(SouthboundAgentClient):
             # 二次检查：用户可能已重连（重连时上层也会 cancel 本任务）
             if self._agent_manager.get_user_connection_count(user_id) > 0:
                 _trace_cleanup_skip("disconnect_cleanup", user_id, "still_online")
+                return
+            if is_fd_pressure_active():
+                _trace_cleanup_skip("disconnect_cleanup", user_id, "fd_pressure")
+                log_agentos(
+                    logger,
+                    logging.WARNING,
+                    "sandbox.cleanup.skip_fd_pressure",
+                    user_id=user_id,
+                    reason="fd_pressure",
+                )
                 return
             try:
                 runtimes = await self._agent_manager.list_user_agents(user_id)
@@ -1092,6 +1127,14 @@ class ManagedRouter(SouthboundAgentClient):
         """Fire-and-forget builtin sandbox + instance WS warmup for one user."""
         if self._closed or not self._connect_warmup_enabled:
             return
+        if not should_admit_background_work():
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "warmup.skip.fd_pressure",
+                user_id=user_id,
+            )
+            return
         if "session_id" in self._agent_manager.key_fields:
             logger.info(
                 "[AgentOSRouter] skip connect warmup: session_id in "
@@ -1169,6 +1212,14 @@ class ManagedRouter(SouthboundAgentClient):
         """
         if self._closed:
             return
+        if not should_admit_background_work():
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "warmup.skip.fd_pressure",
+                user_id=user_id,
+            )
+            return
         agent_type = BUILTIN_AGENT_TYPE
         logger.info(
             "[AgentOSRouter] connect warmup start: user=%s agent_type=%s",
@@ -1195,6 +1246,8 @@ class ManagedRouter(SouthboundAgentClient):
                 # “连接在线”语义（连接数>0 期间清理本就不触发）。
                 await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
         except Exception as exc:
+            if is_fd_exhaustion_error(exc):
+                record_fd_exhaustion(exc, source="southbound.warmup")
             operation = current_request_trace()
             if operation is not None and operation.method == "gw.connect.warmup":
                 outcome = "timeout" if isinstance(exc, (TimeoutError, AgentTimeoutError)) else "failed"
@@ -1911,6 +1964,8 @@ class ManagedRouter(SouthboundAgentClient):
             return
 
         async def _on_ws_closed(exc: BaseException) -> None:
+            if is_fd_exhaustion_error(exc):
+                record_fd_exhaustion(exc, source="southbound.ws_closed")
             await self._handle_agent_ws_closed(client, user_id=user_id, session_id=session_id, agent_type=agent_type,
                                                instance_id=instance_id, reason=type(exc).__name__)
 
@@ -1956,6 +2011,19 @@ class ManagedRouter(SouthboundAgentClient):
         if self._disconnect_cleanup_timeout_seconds <= 0:
             # 与北向断连同一开关：<=0 关闭延迟清理路径
             return
+        if is_fd_pressure_active():
+            _trace_cleanup_skip("disconnect_cleanup", user_id, "fd_pressure", instance_id)
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "agent.ws.cleanup.skip_fd_pressure",
+                user_id=user_id,
+                session_id=session_id,
+                sandbox_id=instance_id,
+                agent_type=agent_type,
+                instance=instance_id,
+            )
+            return
         existing = self._pending_cleanups.get(user_id)
         if existing is not None and not existing.done():
             return
@@ -1986,6 +2054,11 @@ class ManagedRouter(SouthboundAgentClient):
     ) -> None:
         """Schedule one best-effort background reconnect for an online sandbox."""
         if self._closed or not instance_id or not self._uses_websocket(agent_type):
+            return
+        if not should_admit_background_work():
+            self._log_pre_reconnect_skip(
+                user_id, session_id, agent_type, instance_id, "fd_pressure",
+            )
             return
         existing = self._pre_reconnect_tasks.get(instance_id)
         if existing is not None and not existing.done():
@@ -2060,6 +2133,11 @@ class ManagedRouter(SouthboundAgentClient):
             async with self._pre_reconnect_semaphore:
                 if self._closed:
                     return
+                if not should_admit_background_work():
+                    self._log_pre_reconnect_skip(
+                        user_id, session_id, agent_type, instance_id, "fd_pressure",
+                    )
+                    return
                 if self._agent_manager.get_user_connection_count(user_id) <= 0:
                     self._log_pre_reconnect_skip(
                         user_id, session_id, agent_type, instance_id, "user_offline",
@@ -2096,6 +2174,8 @@ class ManagedRouter(SouthboundAgentClient):
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - background recovery is best-effort only
+            if is_fd_exhaustion_error(exc):
+                record_fd_exhaustion(exc, source="southbound.pre_reconnect")
             log_agentos(
                 logger,
                 logging.WARNING,
@@ -4965,6 +5045,21 @@ class ManagedRouter(SouthboundAgentClient):
         info = runtime.info
         session_id = str(info.metadata.get("session_id") or "")
         sandbox_id = str(info.sandbox_id or "")
+        if is_fd_exhaustion_error(exc):
+            record_fd_exhaustion(exc, source="southbound.instance_probe")
+            _trace_cleanup_skip("instance_unavailable", info.user_id, "fd_pressure", sandbox_id)
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "sandbox.cleanup.skip_fd_pressure",
+                user_id=info.user_id,
+                session_id=session_id,
+                sandbox_id=sandbox_id,
+                agent_type=info.agent_type,
+                instance=sandbox_id,
+                reason=type(exc).__name__,
+            )
+            return
         log_agentos(
             logger,
             logging.WARNING,

@@ -62,6 +62,12 @@ from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentSandboxCleanupExhausted,
     is_third_party_agent_type,
 )
+from agent_gateway.common.fd_limits import (
+    FD_RETRY_AFTER_SECONDS,
+    is_fd_admission_rejected,
+    is_fd_exhaustion_error,
+    record_fd_exhaustion,
+)
 from agent_gateway.telemetry import trace_operation
 from agent_gateway.trace_context import (
     trace_context_from_headers,
@@ -581,6 +587,17 @@ async def _handle_http_proxy(app: FastAPI, request: Request, *, tail: str) -> Re
     tail = (tail or "").strip("/")
     if not await _proxy_inbound_active(app, channel):
         return PlainTextResponse("not found", status_code=404)
+    if is_fd_admission_rejected():
+        logger.warning(
+            "[WebProxy] rejecting HTTP request under fd pressure: agent=%s method=%s",
+            agent_type,
+            request.method,
+        )
+        return PlainTextResponse(
+            "service temporarily unavailable: file descriptor pressure",
+            status_code=503,
+            headers={"Retry-After": str(FD_RETRY_AFTER_SECONDS)},
+        )
 
     prepared = await _prepare_http(channel, request, agent_type=agent_type, tail=tail)
     if isinstance(prepared, Response):
@@ -789,6 +806,13 @@ async def _proxy_http(
             )
             return PlainTextResponse("upstream timeout", status_code=504)
         except aiohttp.ClientError as exc:
+            if is_fd_exhaustion_error(exc):
+                record_fd_exhaustion(exc, source="web_proxy.http")
+                return PlainTextResponse(
+                    "service temporarily unavailable: file descriptor pressure",
+                    status_code=503,
+                    headers={"Retry-After": str(FD_RETRY_AFTER_SECONDS)},
+                )
             logger.warning(
                 "[WebProxy] HTTP proxy failed: agent=%s target_kind=%s "
                 "path_len=%d query_len=%d target_digest=%s",
@@ -800,6 +824,15 @@ async def _proxy_http(
             )
             logger.debug("[WebProxy] HTTP proxy error detail: %s", exc)
             return PlainTextResponse(f"upstream error: {exc}", status_code=502)
+        except OSError as exc:
+            if is_fd_exhaustion_error(exc):
+                record_fd_exhaustion(exc, source="web_proxy.http")
+                return PlainTextResponse(
+                    "service temporarily unavailable: file descriptor pressure",
+                    status_code=503,
+                    headers={"Retry-After": str(FD_RETRY_AFTER_SECONDS)},
+                )
+            raise
 
         method = request.method.upper()
         status = upstream_resp.status
@@ -872,6 +905,13 @@ async def _handle_ws_proxy(app: FastAPI, websocket: WebSocket, *, tail: str) -> 
     tail = (tail or "").strip("/")
     if not await _proxy_inbound_active(app, channel):
         await websocket.close(code=1008, reason="not found")
+        return
+    if is_fd_admission_rejected():
+        logger.warning(
+            "[WebProxy] rejecting WS handshake under fd pressure: agent=%s",
+            agent_type,
+        )
+        await websocket.close(code=1013, reason="server busy: fd pressure")
         return
     await _proxy_ws(channel, websocket, agent_type=agent_type, tail=tail)
 
@@ -960,7 +1000,10 @@ async def _proxy_ws(
             ws_upstream = await asyncio.wait_for(
                 ws_ctx.__aenter__(), timeout=_WS_HANDSHAKE_TIMEOUT_SECONDS
             )
-        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError) as exc:
+            fd_exhausted = is_fd_exhaustion_error(exc)
+            if fd_exhausted:
+                record_fd_exhaustion(exc, source="web_proxy.ws")
             logger.warning(
                 "[WebProxy] WS proxy failed: agent=%s target_kind=%s "
                 "path_len=%d query_len=%d target_digest=%s",
@@ -973,16 +1016,19 @@ async def _proxy_ws(
             logger.debug("[WebProxy] WS proxy error detail: %s", exc)
             if websocket.client_state.name != "DISCONNECTED":
                 try:
-                    await websocket.close(code=1011, reason="upstream websocket failed")
+                    await websocket.close(
+                        code=1013 if fd_exhausted else 1011,
+                        reason="server busy: fd pressure" if fd_exhausted else "upstream websocket failed",
+                    )
                 except Exception:
                     logger.debug("[WebProxy] close client websocket ignored", exc_info=True)
             return
-        await websocket.accept()
-        tasks = [
-            asyncio.create_task(_pump_starlette_to_upstream(websocket, ws_upstream)),
-            asyncio.create_task(_pump_upstream_to_starlette(ws_upstream, websocket)),
-        ]
         try:
+            await websocket.accept()
+            tasks = [
+                asyncio.create_task(_pump_starlette_to_upstream(websocket, ws_upstream)),
+                asyncio.create_task(_pump_upstream_to_starlette(ws_upstream, websocket)),
+            ]
             _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()

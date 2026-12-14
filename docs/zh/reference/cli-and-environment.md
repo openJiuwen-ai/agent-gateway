@@ -58,6 +58,7 @@ AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin�
 | `AGENT_GATEWAY_DATA_DIR` | 未设置 | 直接指定实例根目录，优先级高于 `AGENT_GATEWAY_HOME` |
 | `AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` | 未设置 | 内部标记；由桌面端等父进程设置，避免重复初始化工作区 |
 | `AGENT_GATEWAY_CONFIG_DIR` | 未设置 | Gateway 专用配置目录；文件名固定为 `config.yaml`，未设置时使用 `<config_dir>/config.yaml`，相对路径按配置目录解析；必须在 Gateway 进程启动前设置 |
+| `AGENT_GATEWAY_NOFILE_LIMIT` | `65536`（仅 `agentos` 运行时生效） | AgentOS 部署下启动期抬升 `RLIMIT_NOFILE` 软上限的目标上限（兼容 `AGENTOS_NOFILE_LIMIT`），不超过内核/进程硬上限；若父进程已设置更高的软上限则保持原值不回退 |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | 浏览器相关功能的 profile 名称 |
 
 ### 健康检查 / 心跳

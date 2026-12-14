@@ -937,6 +937,20 @@ class ProtocolRuntime(BaseWebChannel):
         """Reject failed IAM upgrades or bind the verified username to the TUI connection."""
         path, request_headers = extract_handshake_request(args)
         request_path = urlparse(path or "").path or (path or "")
+        from agent_gateway.channel_manager.base import BaseWebChannel
+        from agent_gateway.common.fd_limits import (
+            FD_RETRY_AFTER_SECONDS,
+            is_fd_admission_rejected,
+        )
+
+        if is_fd_admission_rejected():
+            logger.warning(
+                "GatewayServer 握手拒绝 path=%s reason=fd_pressure",
+                request_path,
+            )
+            return BaseWebChannel.service_unavailable_handshake_response(
+                args, retry_after=FD_RETRY_AFTER_SECONDS,
+            )
         route, _matched = self._resolve_route(request_path)
         if route is not None:
             self._bind_tui_ws_channel_handlers(route)
@@ -1281,12 +1295,23 @@ class ProtocolRuntime(BaseWebChannel):
         request_path: str,
         *,
         normal_close: bool,
+        disconnect_exc: BaseException | None = None,
     ) -> None:
         if normal_close:
             logger.info(
                 "[App] WebSocket connection closed (normal): channel=%s",
                 route.channel_id,
             )
+        from agent_gateway.common.fd_limits import (
+            is_fd_exhaustion_error,
+            is_fd_pressure_active,
+            record_fd_exhaustion,
+        )
+
+        fd_exhausted = is_fd_exhaustion_error(disconnect_exc)
+        if fd_exhausted:
+            record_fd_exhaustion(disconnect_exc, source=f"{route.channel_id}.disconnect")
+        under_fd_pressure = fd_exhausted or is_fd_pressure_active()
         self._clients.discard(ws)
         stale_request_keys = [
             key for key, client in self._request_to_client.items() if client is ws
@@ -1323,7 +1348,17 @@ class ProtocolRuntime(BaseWebChannel):
                 )
             reporter = getattr(route.ws_channel, "report_disconnect", None)
             if callable(reporter):
-                reporter(ws)
+                if under_fd_pressure:
+                    try:
+                        reporter(
+                            ws,
+                            reason="fd_pressure",
+                            resource_pressure=True,
+                        )
+                    except TypeError:
+                        reporter(ws)
+                else:
+                    reporter(ws)
         if route.disconnect_handler is not None:
             try:
                 # Pass stale request keys so the handler can recover session IDs
@@ -1450,14 +1485,16 @@ class ProtocolRuntime(BaseWebChannel):
                     {field: get_header_value(headers, "X-" + field.replace("_", "-").title()) for field in fields},
                     {field: (query.get(field) or [""])[0] for field in fields},
                 )
-        except Exception:
+        except Exception as exc:
             logger.warning(
                 "GatewayServer pre-ack connection setup failed: channel_id=%s path=%s",
                 route.channel_id,
                 request_path,
                 exc_info=True,
             )
-            await self._teardown_connection(route, ws, request_path, normal_close=False)
+            await self._teardown_connection(
+                route, ws, request_path, normal_close=False, disconnect_exc=exc,
+            )
             raise
 
         # connection.ack
@@ -1470,19 +1507,32 @@ class ProtocolRuntime(BaseWebChannel):
                     "transport": route.channel_id,
                 },
             }, ensure_ascii=False))
-        except Exception:
-            await self._teardown_connection(route, ws, request_path, normal_close=False)
+        except Exception as exc:
+            await self._teardown_connection(
+                route, ws, request_path, normal_close=False, disconnect_exc=exc,
+            )
             return
 
         normal_close = False
+        disconnect_exc: BaseException | None = None
         try:
             async for raw in ws:
                 await self._handle_raw_message(ws, raw, matched_path, route)
             normal_close = True
-        except ConnectionClosedError:
+        except ConnectionClosedError as exc:
+            disconnect_exc = exc
             logger.info("[App] WebSocket connection closed: channel=%s", route.channel_id)
+        except BaseException as exc:
+            disconnect_exc = exc
+            raise
         finally:
-            await self._teardown_connection(route, ws, request_path, normal_close=normal_close)
+            await self._teardown_connection(
+                route,
+                ws,
+                request_path,
+                normal_close=normal_close,
+                disconnect_exc=disconnect_exc,
+            )
 
     async def _handle_raw_message(self, ws: Any, raw: str, request_path: str, route: RouteConfig) -> None:
 

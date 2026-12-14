@@ -8,9 +8,15 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse, PlainTextResponse
 
+from agent_gateway.common.fd_limits import (
+    FD_RETRY_AFTER_SECONDS,
+    is_fd_admission_rejected,
+    is_fd_exhaustion_error,
+    record_fd_exhaustion,
+)
 from agent_gateway.common.security.ws_origin import (
     get_header_value,
     is_allowed_browser_origin,
@@ -31,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 _FORBIDDEN_ORIGIN_BODY = "Forbidden: Origin not allowed\n"
 _UNAUTHORIZED_BODY = "Unauthorized\n"
+_FD_PRESSURE_BODY = "Service Unavailable: file descriptor pressure\n"
+_FD_PRESSURE_HEALTH_PATHS = frozenset({"/health", "/api/v1/health"})
 _GIT_WS_PATH = "/ws/git"
 
 
@@ -62,6 +70,32 @@ def build_web_channel_app(channel: WebChannel) -> FastAPI:
     app.state.web_channel = channel
     plugin_registry = getattr(channel, "application_plugin_registry", None)
 
+    @app.middleware("http")
+    async def _fd_pressure_http_guard(request: Request, call_next):
+        path = request.url.path or ""
+        if path not in _FD_PRESSURE_HEALTH_PATHS and is_fd_admission_rejected():
+            logger.warning(
+                "[WebChannel] rejecting HTTP request under fd pressure: method=%s path=%s",
+                request.method,
+                path,
+            )
+            return PlainTextResponse(
+                _FD_PRESSURE_BODY,
+                status_code=503,
+                headers={"Retry-After": str(FD_RETRY_AFTER_SECONDS)},
+            )
+        try:
+            return await call_next(request)
+        except Exception as exc:
+            if is_fd_exhaustion_error(exc):
+                record_fd_exhaustion(exc, source="web.http")
+                return PlainTextResponse(
+                    _FD_PRESSURE_BODY,
+                    status_code=503,
+                    headers={"Retry-After": str(FD_RETRY_AFTER_SECONDS)},
+                )
+            raise
+
     register_http_routes(app, channel)
     mount_application_plugin_http_routes(app, plugin_registry)
 
@@ -83,6 +117,8 @@ def build_web_channel_app(channel: WebChannel) -> FastAPI:
 
         def _plugin_endpoint_factory(plugin_identifier, route_contribution):
             async def _plugin_endpoint(websocket: WebSocket) -> None:
+                if await _reject_fd_pressure_websocket(websocket):
+                    return
                 if route_contribution.check_origin and await _reject_disallowed_origin(websocket):
                     return
                 plugin = (
@@ -189,6 +225,8 @@ def register_http_routes(app: FastAPI, channel: WebChannel) -> None:
 
 
 async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) -> None:
+    if await _reject_fd_pressure_websocket(websocket):
+        return
     if await _reject_disallowed_origin(websocket):
         return
     denied, authenticated_user_id, verified_user_id = await _reject_unauthorized_handshake(channel, websocket)
@@ -213,7 +251,9 @@ async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) ->
     await adapter.accept()
     try:
         await channel.handle_connection(adapter, path=adapter.path)
-    except Exception:  # noqa: BLE001 — connection-level isolation
+    except Exception as exc:  # noqa: BLE001 — connection-level isolation
+        if is_fd_exhaustion_error(exc):
+            record_fd_exhaustion(exc, source="web.ws")
         logger.exception(
             "WebChannel WS handler crashed path=%s remote=%s",
             adapter.path,
@@ -221,6 +261,18 @@ async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) ->
         )
         if not adapter.closed:
             await adapter.close(code=1011, reason="internal error")
+
+
+async def _reject_fd_pressure_websocket(websocket: WebSocket) -> bool:
+    """Reject new WebSocket handshakes when critical FD pressure is active."""
+    if not is_fd_admission_rejected():
+        return False
+    logger.warning(
+        "WebChannel handshake rejected under fd pressure: path=%s",
+        websocket.url.path,
+    )
+    await websocket.close(code=1013, reason="server busy: fd pressure")
+    return True
 
 
 async def _decide_user_plane_handshake(

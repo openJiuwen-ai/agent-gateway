@@ -60,6 +60,7 @@ With origin checks off and no authentication configured, any webpage that can re
 | `AGENT_GATEWAY_DATA_DIR` | unset | Directly sets the instance root; takes priority over `AGENT_GATEWAY_HOME`. |
 | `AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` | unset | Internal marker; set by parent processes such as the desktop app to skip duplicate workspace initialization |
 | `AGENT_GATEWAY_CONFIG_DIR` | unset | Gateway-only config directory; the file name is always `config.yaml`, defaulting to `<config_dir>/config.yaml`; relative paths resolve against the config directory; must be set before the Gateway process starts. |
+| `AGENT_GATEWAY_NOFILE_LIMIT` | `65536` (`agentos` runtime only) | Target `RLIMIT_NOFILE` soft-limit ceiling raised at startup in AgentOS deployments (also accepts legacy `AGENTOS_NOFILE_LIMIT`), bounded by the process/kernel hard limit; preserves any higher inherited soft limit. |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | Profile name for browser-related features |
 
 ### Health check / heartbeat

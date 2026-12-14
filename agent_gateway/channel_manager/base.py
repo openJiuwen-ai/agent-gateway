@@ -23,6 +23,7 @@ if TYPE_CHECKING:
 # 连接钩子签名: (ws) -> None | Awaitable[None]
 ConnectHook = Callable[..., Any]
 _UNAUTHORIZED_BODY = b"Unauthorized\n"
+_SERVICE_UNAVAILABLE_BODY = b"Service Unavailable: file descriptor pressure\n"
 
 # 仅 Web/TUI 消费的运行时遥测事件。IM 渠道没有这些事件的呈现语义，而各渠道的
 # 通用内容提取会把任何带文本的 payload 当作正文发送，导致 chat.llm_call_end 在
@@ -332,3 +333,30 @@ class BaseWebChannel(BaseChannel):
             return Response(status.value, status.phrase, Headers(headers), _UNAUTHORIZED_BODY)
 
         return status, headers, _UNAUTHORIZED_BODY
+
+    @staticmethod
+    def service_unavailable_handshake_response(
+        process_request_args: tuple[Any, ...],
+        *,
+        retry_after: int = 5,
+    ) -> Any:
+        """Build a 503 response for legacy/new websockets process_request APIs."""
+        status = HTTPStatus.SERVICE_UNAVAILABLE
+        headers = [
+            ("Content-Type", "text/plain; charset=utf-8"),
+            ("Content-Length", str(len(_SERVICE_UNAVAILABLE_BODY))),
+            ("Retry-After", str(retry_after)),
+        ]
+
+        if process_request_args and not isinstance(process_request_args[0], str):
+            from websockets.datastructures import Headers
+            from websockets.http11 import Response
+
+            return Response(
+                status.value,
+                status.phrase,
+                Headers(headers),
+                _SERVICE_UNAVAILABLE_BODY,
+            )
+
+        return status, headers, _SERVICE_UNAVAILABLE_BODY

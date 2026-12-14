@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
+from agent_gateway.common.fd_limits import (
+    is_fd_exhaustion_error,
+    record_fd_exhaustion,
+)
 from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 
 logger = logging.getLogger(__name__)
@@ -44,6 +48,9 @@ _SSH_CONNECT_RETRYABLE_TEXT_TOKENS = (
 
 def _is_ssh_connect_retryable(exc: BaseException) -> bool:
     """冷启动期间 frontend/sshd 未就绪的可重试错误."""
+    if is_fd_exhaustion_error(exc):
+        record_fd_exhaustion(exc, source="southbound.ssh_connect")
+        return False
     if isinstance(exc, (ConnectionError, TimeoutError, asyncio.TimeoutError, OSError)):
         return True
     text = str(exc).lower()

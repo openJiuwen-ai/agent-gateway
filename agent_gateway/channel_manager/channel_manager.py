@@ -91,6 +91,8 @@ class ChannelEvent:
     channel_type: str  # "tui" | "web" | ...
     user_id: str
     trace_context: dict[str, str] = field(default_factory=dict)
+    reason: str = ""
+    resource_pressure: bool = False
 
 
 def _build_mention_target(names: list[str]) -> dict[str, Any]:
@@ -827,6 +829,9 @@ class ChannelManager(ABC):
         channel_type: str,
         user_id: str,
         trace_context: dict[str, str] | None = None,
+        *,
+        reason: str = "",
+        resource_pressure: bool = False,
     ) -> None:
         """上报 Channel 连接事件，通知所有订阅者。"""
         event = ChannelEvent(
@@ -837,6 +842,8 @@ class ChannelManager(ABC):
                 str(key): str(value)
                 for key, value in dict(trace_context or {}).items()
             },
+            reason=str(reason or ""),
+            resource_pressure=bool(resource_pressure),
         )
         for cb in self._channel_event_callbacks:
             asyncio.create_task(cb(event))

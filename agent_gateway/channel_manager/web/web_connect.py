@@ -2903,6 +2903,13 @@ class WebChannel(BaseWsChannel):
                 return
             exc = task.exception()
             if exc is not None:
+                from agent_gateway.common.fd_limits import (
+                    is_fd_exhaustion_error,
+                    record_fd_exhaustion,
+                )
+
+                if is_fd_exhaustion_error(exc):
+                    record_fd_exhaustion(exc, source="web.message")
                 logger.error(
                     "WebChannel message handler crashed: %s: %s",
                     type(exc).__name__,
@@ -2911,6 +2918,7 @@ class WebChannel(BaseWsChannel):
                 )
 
         setattr(ws, "_jiuwen_query", query)
+        disconnect_exc: BaseException | None = None
         try:
             inflight: set[Any] = set()
             async for raw in ws:
@@ -2926,6 +2934,7 @@ class WebChannel(BaseWsChannel):
                     for t in inflight:
                         t.cancel()
         except WebSocketConnectionClosed as e:  # pragma: no cover - 连接生命周期容错
+            disconnect_exc = e
             logger.info(
                 "WebChannel 连接关闭: %s",
                 format_ws_diagnostics(
@@ -2935,6 +2944,7 @@ class WebChannel(BaseWsChannel):
                 ),
             )
         except Exception as e:  # pragma: no cover - 连接生命周期容错
+            disconnect_exc = e
             logger.warning(
                 "WebChannel 连接异常: %s",
                 format_ws_diagnostics(
@@ -2944,10 +2954,27 @@ class WebChannel(BaseWsChannel):
                 ),
             )
         finally:
+            from agent_gateway.common.fd_limits import (
+                is_fd_exhaustion_error,
+                is_fd_pressure_active,
+                record_fd_exhaustion,
+            )
+
+            fd_exhausted = is_fd_exhaustion_error(disconnect_exc)
+            if fd_exhausted:
+                record_fd_exhaustion(disconnect_exc, source="web.disconnect")
+            under_fd_pressure = fd_exhausted or is_fd_pressure_active()
             await self.unregister_ws(ws)
 
             # 上报断连事件
-            self.report_disconnect(ws)
+            if under_fd_pressure:
+                self.report_disconnect(
+                    ws,
+                    reason="fd_pressure",
+                    resource_pressure=True,
+                )
+            else:
+                self.report_disconnect(ws)
 
             logger.info(
                 "WebChannel 连接清理完成: %s",

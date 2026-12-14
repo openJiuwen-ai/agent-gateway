@@ -13,6 +13,8 @@ import uuid as uuid_module
 from typing import Any
 
 from e2a.gateway_normalize import e2a_from_agent_fields
+from agent_gateway.common.agentos_runtime import is_agentos_runtime
+from agent_gateway.common.fd_limits import FdPressureMonitor
 from agent_gateway.common.protocol_methods import ReqMethod
 from agent_gateway.application.connection import (
     _stop_web_runtime,
@@ -174,6 +176,7 @@ async def run_single(
     )
     web_channel = web_task = tui_assembly = optional_channels = None
     protocol_runtime_task = prewarm_sync_task = prewarm_sync_debounce_task = None
+    fd_monitor_task = None
     config_updater = None
     restart_requested = False
     try:
@@ -329,6 +332,12 @@ async def run_single(
 
         channel_config_task = optional_channels.schedule_initial_configuration()
 
+        if is_agentos_runtime():
+            fd_monitor_task = asyncio.create_task(
+                FdPressureMonitor().run(),
+                name="fd-pressure-monitor",
+            )
+
         tasks_to_wait = [
             task
             for task in (protocol_runtime_task, web_task, channel_config_task)
@@ -357,6 +366,12 @@ async def run_single(
             prewarm_sync_task.cancel()
             try:
                 await prewarm_sync_task
+            except asyncio.CancelledError:
+                pass
+        if fd_monitor_task is not None:
+            fd_monitor_task.cancel()
+            try:
+                await fd_monitor_task
             except asyncio.CancelledError:
                 pass
         if optional_channels is not None:
