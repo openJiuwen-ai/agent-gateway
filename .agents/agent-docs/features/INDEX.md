@@ -15,6 +15,7 @@ generated: true
 | 模块 |
 |---|
 | [application](#module-application) |
+| [channel_manager](#module-channel_manager) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
@@ -36,6 +37,15 @@ generated: true
 |---|---|---|---|---|
 | [F_20261208_1020_remove_message_forward_wrapper](F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
 | [F_20261210_1525_unify_inbound_model_auth_preprocessing](F_20261210_1525_unify_inbound_model_auth_preprocessing.md) | F | 收敛入站消息 E2A_MODEL_AUTH_PARAM_KEY 剥离与预处理器成员结构 | mingo007 | 无独立 D：局部重构入站归一化与 MessagePreprocessor 成员结构，保持外部协议与 CredentialAccess 注入契约不变。 |
+| [F_20261211_2045_gateway_business_boundaries_remainder](F_20261211_2045_gateway_business_boundaries_remainder.md) | F | Gateway 业务边界事件补齐（normalize 之外 12 个事件） | GuoRen868 | 无独立 D：承接 `F_20261211_1715_gateway_message_normalize_event`，从同一 13 事件边界候选中补齐 normalize 之外的 12 个事件；未单独建立设计文档，契约以 business_models.py / business_runtime.py 为准。 |
+
+<a id="module-channel_manager"></a>
+
+## channel_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261211_2045_gateway_business_boundaries_remainder](F_20261211_2045_gateway_business_boundaries_remainder.md) | F | Gateway 业务边界事件补齐（normalize 之外 12 个事件） | GuoRen868 | 无独立 D：承接 `F_20261211_1715_gateway_message_normalize_event`，从同一 13 事件边界候选中补齐 normalize 之外的 12 个事件；未单独建立设计文档，契约以 business_models.py / business_runtime.py 为准。 |
 
 <a id="module-channel_manager-protocol-acp"></a>
 
@@ -102,6 +112,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
+| [F_20261211_2045_gateway_business_boundaries_remainder](F_20261211_2045_gateway_business_boundaries_remainder.md) | F | Gateway 业务边界事件补齐（normalize 之外 12 个事件） | GuoRen868 | 无独立 D：承接 `F_20261211_1715_gateway_message_normalize_event`，从同一 13 事件边界候选中补齐 normalize 之外的 12 个事件；未单独建立设计文档，契约以 business_models.py / business_runtime.py 为准。 |
 
 <a id="module-message_handler"></a>
 
@@ -110,6 +121,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
+| [F_20261211_2045_gateway_business_boundaries_remainder](F_20261211_2045_gateway_business_boundaries_remainder.md) | F | Gateway 业务边界事件补齐（normalize 之外 12 个事件） | GuoRen868 | 无独立 D：承接 `F_20261211_1715_gateway_message_normalize_event`，从同一 13 事件边界候选中补齐 normalize 之外的 12 个事件；未单独建立设计文档，契约以 business_models.py / business_runtime.py 为准。 |
 
 <a id="module-routing"></a>
 
@@ -118,6 +130,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_0931_agentos_workspace_affinity](F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
+| [F_20261211_2045_gateway_business_boundaries_remainder](F_20261211_2045_gateway_business_boundaries_remainder.md) | F | Gateway 业务边界事件补齐（normalize 之外 12 个事件） | GuoRen868 | 无独立 D：承接 `F_20261211_1715_gateway_message_normalize_event`，从同一 13 事件边界候选中补齐 normalize 之外的 12 个事件；未单独建立设计文档，契约以 business_models.py / business_runtime.py 为准。 |
 
 <a id="module-scripts-gateway_perf"></a>
 
@@ -134,3 +147,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1705_agentos-instance-admission](F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](../designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+| [F_20261211_2045_gateway_business_boundaries_remainder](F_20261211_2045_gateway_business_boundaries_remainder.md) | F | Gateway 业务边界事件补齐（normalize 之外 12 个事件） | GuoRen868 | 无独立 D：承接 `F_20261211_1715_gateway_message_normalize_event`，从同一 13 事件边界候选中补齐 normalize 之外的 12 个事件；未单独建立设计文档，契约以 business_models.py / business_runtime.py 为准。 |

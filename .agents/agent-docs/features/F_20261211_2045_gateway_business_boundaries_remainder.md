@@ -50,7 +50,7 @@ design_note: 承接 `F_20261211_1715_gateway_message_normalize_event`，从同�
 | 2026-12-14 入口与既有用例回归 | 同上 | `pytest tests/unit_tests/gateway/test_inbound_business_method_route.py tests/unit_tests/gateway/test_business_authorization.py tests/unit_tests/gateway/test_enterprise_files.py tests/unit_tests/gateway/test_agent_preparation_trace.py tests/unit_tests/gateway/extensions_v2/test_gateway_auth_points.py tests/unit_tests/gateway/extensions_v2/test_gateway_message_normalize.py tests/unit_tests/gateway/test_application_assembly_contract.py -q --no-cov` | 223 passed | 无 |
 | 2026-12-14 自定义 target 集成 | 同上 | `pytest tests/integration/gateway/test_business_custom_target_ws.py -q --no-cov` | 5 passed | 无 |
 | 2026-12-14 定向合并批次 | 同上 | 上述套件 + `test_message_handler_evolution.py`、`test_ag_ui.py`、`test_app_web_handlers.py`、`test_web_http_edition_mount.py`、`test_slack_channel.py`、`test_ssh_channel.py`、`test_web_proxy_channel.py`、`test_workspace_web_handlers.py`、`test_adx_streaming.py`、`test_agentos_router.py`、`test_runtime_unary_resend_and_retry_budget.py` 合并执行 | 1807 passed | 无 |
-| 2026-12-14 gateway + channel 全量单测 | 同上 | `pytest tests/unit_tests/gateway tests/unit_tests/channel -q --no-cov`，日志 `_gateway_boundary_evidence/gateway_channel_full3_20261214.log` | 全量结果运行中，完成后回填 | 待全量结果回填 |
+| 2026-12-14 gateway + channel 全量单测 | 同上 | `pytest tests/unit_tests/gateway tests/unit_tests/channel -q --no-cov`，日志 `_gateway_boundary_evidence/gateway_channel_full3_20261214.log` | `6868 passed, 20 skipped, 28 failed in 870.84s` | 28 项均为既有顺序/环境类：11 项 `channel/test_trajectory_http.py` + 1 项 `test_enterprise_user_plane_entries.py` 因进程内 origin 校验被开启而 403；2 项 dotenv 路径、6 项 mTLS 证书、1 项进程锁、1 项 CRLF、1 项 DingTalk 生命周期、1 项 cron 初始化、4 项 TUI 时序；单独或小批次复跑均通过 |
 
 ### 可见行为、副作用与证据有效范围
 
@@ -74,4 +74,5 @@ design_note: 承接 `F_20261211_1715_gateway_message_normalize_event`，从同�
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
 | --- | --- | --- | --- |
 | 全量套件 trajectory/用户面路由用例 | 顺序污染：`test_app_gateway_acp.py` 导入 `agent_gateway.app_gateway` 时写入 `JIUWENSWARM_ENABLE_ORIGIN_CHECK=1`，导致后续无 Origin 的 trajectory 请求被 403；基线 `bcca72ed1` 同样复现，单独执行或仅执行本文件均通过 | 与本改动无关；已用基线对照确认 | 由对应模块维护者修复顺序隔离（测试内清理该环境变量） |
-| DingTalk/dotenv/mTLS 等环境类用例 | 基线复现的环境/依赖问题 | 不阻塞本次范围 | 由环境或对应模块维护者处理 |
+| DingTalk/dotenv/mTLS/CRLF/锁/cron 等环境类用例 | 基线复现的环境/依赖问题 | 不阻塞本次范围 | 由环境或对应模块维护者处理 |
+| `test_tui_request_correlation.py` 4 项全量时序失败 | 全量负载下 `_session_bind_tasks` 计数竞态；单独执行、与 mtls/lifecycle/acp 批次复跑均通过；本次改动未修改 `session.switch` 路径 | 与本改动无关 | 由 TUI 模块补充确定性同步 |
