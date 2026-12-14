@@ -5982,7 +5982,10 @@ class MessageHandler(ABC):
             candidate.params["query"] = request.message.text
             if "content" in candidate.params:
                 candidate.params["content"] = request.message.text
-            candidate.params["attachments"] = deepcopy(list(request.message.parts))
+            # Keep the forwarded payload as the client sent it: add the key only
+            # when there are parts or the caller already had one.
+            if request.message.parts or "attachments" in candidate.params:
+                candidate.params["attachments"] = deepcopy(list(request.message.parts))
             if self._inbound_pipeline is not None:
                 try:
                     should_forward = await self._inbound_pipeline.apply(candidate)
@@ -6138,7 +6141,8 @@ class MessageHandler(ABC):
             child_params["query"] = message.text
             if "content" in child_params:
                 child_params["content"] = message.text
-            child_params["attachments"] = list(message.parts)
+            if message.parts or "attachments" in child_params:
+                child_params["attachments"] = list(message.parts)
             child = replace(
                 msg,
                 id=msg.id if len(result.messages) == 1 else f"{msg.id}:normalized:{index}",
