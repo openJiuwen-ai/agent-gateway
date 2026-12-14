@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -87,8 +89,6 @@ def test_filelock_3_uses_openjiuwen_native_locking(
 def test_filelock_sqlite_compatibility_for_limited_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from types import SimpleNamespace
-
     filelock_read_write = pytest.importorskip(
         "filelock._read_write",
         reason="filelock read/write backend is unavailable on this platform",
@@ -114,6 +114,82 @@ def test_filelock_sqlite_compatibility_for_limited_python(
     assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat()
     assert sqlite_module.SQLITE_LIMIT_LENGTH == 0
     assert LegacyConnection().setlimit(1, 2) is None
+
+
+def test_filelock_4_3_does_not_import_removed_private_sqlite_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.3.0")
+    real_import = builtins.__import__
+
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "filelock" and fromlist and "_read_write" in fromlist:
+            pytest.fail("filelock 4.3+ must not import the removed _read_write backend")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is True
+
+
+def test_filelock_4_3_adds_setlimit_compat_for_limited_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from filelock._sqlite import _connection as filelock_sqlite_connection
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    class LegacyConnection:
+        pass
+
+    class LegacyForkSafeConnection(LegacyConnection):
+        pass
+
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.3.0")
+    monkeypatch.setattr(
+        filelock_sqlite_connection,
+        "sqlite3",
+        SimpleNamespace(Connection=LegacyConnection),
+    )
+    monkeypatch.setattr(
+        filelock_sqlite_connection,
+        "ForkSafeConnection",
+        LegacyForkSafeConnection,
+    )
+
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is True
+    assert filelock_sqlite_connection.sqlite3.SQLITE_LIMIT_LENGTH == 0
+    assert LegacyForkSafeConnection().setlimit(1, 2) is None
+
+
+def test_filelock_4_3_adds_limit_constant_when_connection_has_setlimit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from filelock._sqlite import _connection as filelock_sqlite_connection
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    class LimitedConnection:
+        def setlimit(self, limit: int, value: int) -> int:
+            return limit + value
+
+    class LimitedForkSafeConnection(LimitedConnection):
+        pass
+
+    sqlite_module = SimpleNamespace(Connection=LimitedConnection)
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.3.0")
+    monkeypatch.setattr(filelock_sqlite_connection, "sqlite3", sqlite_module)
+    monkeypatch.setattr(
+        filelock_sqlite_connection,
+        "ForkSafeConnection",
+        LimitedForkSafeConnection,
+    )
+
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is True
+    assert sqlite_module.SQLITE_LIMIT_LENGTH == 0
+    assert LimitedForkSafeConnection().setlimit(1, 2) == 3
 
 
 @pytest.mark.asyncio
