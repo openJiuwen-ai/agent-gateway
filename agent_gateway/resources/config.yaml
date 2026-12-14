@@ -93,6 +93,28 @@ gateway:
     # 作业键前缀，与 EtcdCronJobStore 的默认值一致。
     etcd_prefix: /jiuwenswarm/cron/jobs/
 
+  # 内存数据归档：不会再被用到的记录（目前是定时任务的运行记录）先写入归档存储，
+  # 成功后才从内存移除。由 load_archive_settings 读取。
+  archive:
+    enabled: ${GATEWAY_ARCHIVE_ENABLED:-true}
+    # 存储后端，目前只有 file（JSON 文件，按天分文件）。配置成其他值时启动报错，不退回文件。
+    store_backend: ${GATEWAY_ARCHIVE_BACKEND:-file}
+    # 留空表示 <数据目录>/profile/gateway/archive
+    dir: ${GATEWAY_ARCHIVE_DIR:-}
+    # 每隔多少秒扫描一次可沉淀的记录。
+    scan_interval: 1
+    # 第一条记录入队后最多等多少秒凑成一批写入。
+    flush_interval: 0.5
+    batch_size: 64
+    # 单条记录的正文最多保存多少字节，超出部分截断。
+    body_max_bytes: 65536
+    file_max_bytes: 67108864
+    # 等待写盘的记录最多积压多少（条数、字节数），超出后暂停启动新的定时任务运行。
+    max_pending_records: 20000
+    max_pending_bytes: 134217728
+    # 归档占用超过这个字节数时告警，不会自动删除。
+    disk_soft_limit_bytes: 1073741824
+
   # AgentClient 配置 - Gateway 连接到 AgentServer 的方式
   # type: websocket（默认） | agentos_router（AgentOS 扩展）
   agent_client:
