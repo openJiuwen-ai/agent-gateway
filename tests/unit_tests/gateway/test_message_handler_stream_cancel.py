@@ -1569,3 +1569,126 @@ async def test_acp_session_interrupt_notifies_original_prompt_request():
     finally:
         survivor.cancel()
         await asyncio.gather(survivor, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["complete", "eof", "cancel"])
+async def test_web_chat_relays_agent_state_without_inferred_status(monkeypatch, ending):
+    started = asyncio.Event()
+
+    class WebClient(_FakeAgentClient):
+        @staticmethod
+        async def send_request_stream(env):
+            started.set()
+            if ending == "cancel":
+                await asyncio.Event().wait()
+            if ending == "complete":
+                for revision, processing in ((1, True), (4, False)):
+                    yield AgentResponseChunk(
+                        request_id=env.request_id, channel_id="web",
+                        payload={
+                            "event_type": "chat.processing_status",
+                            "is_processing": processing, "runtime_state_revision": revision,
+                        },
+                    )
+
+    handler = _TestMessageHandler.create_with_client(WebClient())
+    monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())
+    monkeypatch.setattr(handler, "_send_processing_status", AsyncMock())
+    monkeypatch.setattr(handler, "_broadcast_task_global_running", AsyncMock())
+    monkeypatch.setattr(handler, "publish_stream_chunk", AsyncMock(return_value=True))
+    msg = _chat_send_message(channel_id="web", session_id="web_test")
+    msg.metadata = {"method": "chat.send"}
+    if ending == "complete":
+        monkeypatch.setattr(handler, "_session_has_streams_blocking_processing_false", Mock(return_value=True))
+    env = e2a_from_agent_fields(
+        request_id=msg.id, channel_id="web", session_id=msg.session_id,
+        req_method=ReqMethod.CHAT_SEND, params=msg.params, metadata=msg.metadata, is_stream=True,
+    )
+    await handler._start_stream_task(msg, env, msg.id)
+    task = handler._stream_tasks[msg.id]
+    await asyncio.wait_for(started.wait(), timeout=1)
+    if ending == "cancel":
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    handler._send_processing_status.assert_not_awaited()
+    states = [call.args[0].payload for call in handler.publish_stream_chunk.await_args_list]
+    assert [s["runtime_state_revision"] for s in states] == ([1, 4] if ending == "complete" else [])
+    assert msg.id not in handler._stream_tasks
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat.send", "chat.user_answer", "chat.resume"])
+@pytest.mark.parametrize("in_metadata", [False, True])
+async def test_only_web_chat_send_relays_committed_idle_while_sibling_runs(monkeypatch, method, in_metadata):
+    class StatusClient(_FakeAgentClient):
+        @staticmethod
+        async def send_request_stream(env):
+            revision = {"runtime_state_revision": 4}
+            yield AgentResponseChunk(
+                request_id=env.request_id,
+                channel_id="web",
+                payload={
+                    "event_type": "chat.processing_status",
+                    "is_processing": False,
+                    **({} if in_metadata else revision),
+                },
+                metadata=revision if in_metadata else {},
+            )
+
+    handler = _TestMessageHandler.create_with_client(StatusClient())
+    monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())
+    monkeypatch.setattr(handler, "publish_stream_chunk", AsyncMock(return_value=True))
+    sibling = _seed_stream_task(handler, rid="main", channel_id="web", session_id="web_test")
+    handler._stream_emits_processing_status["main"] = True
+    env = e2a_from_agent_fields(
+        request_id="other", channel_id="web", session_id="web_test",
+        req_method=ReqMethod(method), params={}, metadata={"method": method}, is_stream=True,
+    )
+    try:
+        await handler.process_stream(
+            env, "web_test", {"method": method}, emit_processing_status=method == "chat.send",
+        )
+        assert handler.publish_stream_chunk.await_count == int(method == "chat.send")
+        assert not sibling.done()
+    finally:
+        sibling.cancel()
+        await asyncio.gather(sibling, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("client_type", "code"), [
+    (_DisconnectingStreamAgentClient, "AGENT_SERVER_CONNECTION_CLOSED"),
+    (_NoopStreamAgentClient, "AGENT_SERVER_ERROR"),
+])
+async def test_web_stream_failure_ends_only_the_request(monkeypatch, client_type, code):
+    from agent_gateway.channel_manager.web.outbound import HttpSseOutbound
+
+    handler = _TestMessageHandler.create_with_client(client_type())
+    monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())
+    monkeypatch.setattr(handler, "_broadcast_task_global_running", AsyncMock())
+    msg = _chat_send_message(channel_id="web", session_id="web_test")
+    msg.metadata = {"method": "chat.send", "ws_id": "ws-error", "transport": "web-http"}
+    env = e2a_from_agent_fields(
+        request_id=msg.id, channel_id="web", session_id=msg.session_id,
+        req_method=ReqMethod.CHAT_SEND, params=msg.params, metadata=msg.metadata, is_stream=True,
+    )
+    await handler._start_stream_task(msg, env, msg.id)
+    await asyncio.wait_for(handler._stream_tasks[msg.id], timeout=2)
+
+    [error] = await _drain_robot_messages(handler)
+    assert error.id == msg.id
+    assert error.session_id == msg.session_id
+    assert error.metadata["ws_id"] == "ws-error"
+    assert error.payload["event_type"] == "chat.error"
+    assert error.payload["code"] == code
+    assert error.payload["is_complete"] is True
+    assert msg.id not in handler._stream_tasks
+    assert handler._broadcast_task_global_running.await_count == 2
+
+    outbound = HttpSseOutbound(session_id=msg.session_id)
+    assert outbound.accept_frame({"type": "event", "event": error.payload["event_type"], "payload": error.payload})
+    frames = outbound.iter_sse_frames(msg.id)
+    assert (await anext(frames))["event"] == "chat.error"
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(frames), timeout=1)

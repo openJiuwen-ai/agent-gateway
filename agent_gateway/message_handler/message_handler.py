@@ -5128,6 +5128,12 @@ class MessageHandler(ABC):
         )
 
     @staticmethod
+    def _uses_agent_session_status(channel: str, metadata: dict[str, Any] | None) -> bool:
+        # Both WebSocket and HTTP ingress record the original method. Internal
+        # producers (cron, approval replies, etc.) can also use the Web channel.
+        return channel == "web" and isinstance(metadata, dict) and metadata.get("method") == "chat.send"
+
+    @staticmethod
     def _should_emit_processing_status_for_stream(msg: "Message") -> bool:
         from e2a.message import ReqMethod
         from agent_gateway.runtime.session_input import SessionInputMode
@@ -6552,6 +6558,7 @@ class MessageHandler(ABC):
         stream_app_id = self._stream_app_ids.get(rid, "")  # 提前捕获，_pop_stream_tracking 后会清除
         cancelled = False
         stream_route = self._expert_stream_route(env.params)
+        agent_session_status = not stream_route and self._uses_agent_session_status(channel_id, request_metadata)
         completion_notified = False
         request_error: BaseException | None = None
         has_processing_status_false = False
@@ -6622,13 +6629,17 @@ class MessageHandler(ABC):
                         and isinstance(payload, dict)
                         and payload.get("is_complete") is True
                     )
-                    if not owner_round_terminal and (
+                    # Only the Web chat owner reports committed state for the whole session.
+                    committed = agent_session_status and (
+                        type(payload.get("runtime_state_revision")) is int
+                        or type((chunk.metadata or {}).get("runtime_state_revision")) is int
+                    )
+                    if not committed and not owner_round_terminal and (
                         self._session_has_streams_blocking_processing_false(
                             session_id, exclude_rid=rid
                         )
                     ):
-                        # 这是单个请求的结束；同 session 仍有其他对话流时不能向前端
-                        # 宣告整个会话空闲；保留自动收尾，让最后一个流退出时发送权威 false。
+                        # One request ending cannot mark a sibling's session idle.
                         logger.info(
                             "[MessageHandler] withheld processing_status(false): "
                             "session_id=%s owner_rid=%s blocked_by=%s",
@@ -6681,6 +6692,15 @@ class MessageHandler(ABC):
                     payload.get("event_type") if isinstance(payload, dict) else None,
                     _has_fanout,
                 )
+            # An empty upstream response leaves the HTTP reply waiting forever.
+            # End this request with chat.error without declaring the session idle.
+            if (
+                _proc_count == 0
+                and agent_session_status
+                and emit_processing_status
+                and (request_metadata or {}).get("transport") == "web-http"
+            ):
+                raise RuntimeError("AgentServer closed the chat stream without a response")
             self._notify_chat_completed(env, session_id)
             completion_notified = True
             logger.info(
@@ -6770,21 +6790,13 @@ class MessageHandler(ABC):
             if session_id is not None and session_id not in self._stream_sessions.values():
                 # Fallback cleanup when stream exits unexpectedly without evolution end signal.
                 self._evolution_approval.clear_session_in_progress(session_id)
-            # 标注本 rid 退出后是否还会触发 task.global_running 广播。
-            # 若以下分支均不进入 _send_processing_status（其内部会广播），
-            # 则前端保存锁可能卡在最后一次广播值，仅靠重连自愈。
-            # cancelled 也会补发 is_processing=false（见下方），故不再排除 cancelled。
-            # Block false only while chat.send or command.goal remains — not
-            # arbitrary emit=False streams (e.g. history.get). Otherwise a short
-            # permission-resume chat.send would clear is_processing while Goal
-            # is still running; but history.get must not strand the spinner.
-            session_blocks_processing_false = (
-                not stream_route and self._session_has_streams_blocking_processing_false(session_id)
-            )
+            # EOF, cancellation and transport errors only end this request.
+            # Web chat relies on AgentServer revisions, even after a disconnect.
             _will_broadcast = (
-                emit_processing_status
+                not agent_session_status
+                and emit_processing_status
                 and not has_processing_status_false
-                and not session_blocks_processing_false
+                and (bool(stream_route) or not self._session_has_streams_blocking_processing_false(session_id))
             )
             logger.debug(
                 "[task.global_running] stream 退出: rid=%s cancelled=%s emit=%s "
@@ -6798,31 +6810,24 @@ class MessageHandler(ABC):
                 "[MessageHandler] Stream 任务状态已清理: request_id=%s",
                 rid,
             )
-            # 该 session 流式任务结束后，通知前端处理完成（is_processing=false）。
-            # 只有当 AgentServer 没有发送过 processing_status=false 时才补发。
-            # 注意：这里不再排除 cancelled 分支。stream 被 esc 取消（cancelled=True）时，
-            # AgentServer 的 interrupt_result 可能要等很久（如命中 agent 首次初始化的同步阻塞窗口，
-            # 事件循环读不出 cancel 消息），此时前端会一直转圈。主动补发一次 is_processing=false，
-            # 让 TUI 立刻停转圈，不等 AgentServer 回 interrupt_result。
-            # 守卫：同 session 还有 chat.send 或 command.goal 时不误发 false
-            # （避免权限同意短流在 Goal 仍跑时清前端；history.get 不挡）。
-            if emit_processing_status and not has_processing_status_false:
-                if not session_blocks_processing_false:
-                    await self._send_processing_status(
-                        rid, session_id, channel_id,
-                        is_processing=False, app_id=stream_app_id,
-                        team_id=stream_route.get("team_id", ""),
-                        metadata=(
-                            request_metadata
-                            if isinstance(request_metadata, dict)
-                            else None
-                        ),
-                    )
-                    logger.debug(
-                        "[MessageHandler] 该 session 流式任务已结束（cancelled=%s），已发送 is_processing=false: session_id=%s",
-                        cancelled,
-                        session_id,
-                    )
+            # Legacy channels such as TUI still settle on cancellation without
+            # waiting for interrupt_result, unless another owner is running.
+            if _will_broadcast:
+                await self._send_processing_status(
+                    rid, session_id, channel_id,
+                    is_processing=False, app_id=stream_app_id,
+                    team_id=stream_route.get("team_id", ""),
+                    metadata=(
+                        request_metadata
+                        if isinstance(request_metadata, dict)
+                        else None
+                    ),
+                )
+                logger.debug(
+                    "[MessageHandler] 该 session 流式任务已结束（cancelled=%s），已发送 is_processing=false: session_id=%s",
+                    cancelled,
+                    session_id,
+                )
 
     def _register_stream_consumer(
         self, env: "E2AEnvelope", session_id: str | None, task: asyncio.Task,
@@ -6915,7 +6920,10 @@ class MessageHandler(ABC):
             msg, reason="task_cancelled" if done.cancelled() else "",
         ))
         try:
-            if emit_processing_status:
+            if (emit_processing_status and not stream_route
+                    and self._uses_agent_session_status(msg.channel_id, msg.metadata)):
+                await self._broadcast_task_global_running()
+            elif emit_processing_status:
                 await self._send_processing_status(
                     stream_rid, msg.session_id, msg.channel_id, is_processing=True,
                     app_id=msg.app_id or "", team_id=stream_route.get("team_id", ""),
