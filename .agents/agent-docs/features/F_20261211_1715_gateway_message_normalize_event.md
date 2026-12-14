@@ -33,11 +33,14 @@ design_note: 从既有 13 事件边界候选中抽取单个事件纵切，未单
 - 消息主循环：抽出 `_normalize_chat_message` / `_consume_normalized_messages` / `_dispatch_agent_message`，非 CHAT_SEND 分支复用唯一派发实现。入站 pipeline 异常沿用基线降级转发（记录日志后继续），不因规范化引入可用性回归。
 - ACP：`DirectResponse` 先同步入队 final，再发送 idle 状态，避免 idle 提前 `end_turn` 导致本地提示丢失；`session/cancel` 递归清理多消息子上下文。
 - AG-UI：terminal 输入在 `events()` 中产生 RUN_STARTED→TEXT/RUN_ERROR→RUN_FINISHED；`DirectResponse` 同时把本次输入与 assistant 轮次写入线程历史，下一次 run 可正常续接；空输入沿用 `EMPTY_INPUT` 400。
+- AG-UI overlay：扩展改写后的 parts 在拼接前按 text-only 契约校验，非文本 part 直接 `NOT_SUPPORTED`（与 `assemble_input` 一致）；其余结构无法按 AG-UI schema 解析时返回 400 `BAD_REQUEST`，不再落到 500 内部错误。
 - 失败/拒绝语义：非 ACP `Rejected` 保留错误码；`DirectResponse` 增加可选 `reason`，恢复 `/review` 非法指令与 `/security-review` 无法执行的原有 outcome 语义，并校验响应文本类型。
 
 ## 与设计的偏差
 
 无独立设计，不适用。实现上保留协议入口原有文本转换，而非将转换延迟到 native 内，以保证事件输入即真实业务文本。
+
+- AG-UI 用户输入放宽：`text`-parts 形式的用户消息由基线拒绝改为接受并拼接为文本，`test_ag_ui.py` 相应移除旧的参数化拒绝行；非文本 parts 仍按原文拒绝。这是有意的输入放宽，不是纯重构。
 
 ## 实际执行与证据
 

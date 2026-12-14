@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ag_ui.core import RunAgentInput
+from pydantic import ValidationError
 
 from agent_gateway.extensions_v2.business_models import BusinessMessage, NormalizedMessages
 
@@ -43,17 +44,42 @@ def input_message(run: RunAgentInput) -> BusinessMessage:
     )
 
 
+def _validated_run(raw: Any) -> RunAgentInput:
+    """Parse a run payload, reporting malformed content as a client error.
+
+    The overlay path lets an extension rewrite the user message, so the raw
+    payload may no longer match the AG-UI schema.  Surfacing that as 400 keeps
+    a bad handler result from being reported as an internal gateway failure.
+    """
+    try:
+        return RunAgentInput.model_validate(raw)
+    except ValidationError as exc:
+        raise AGUIError("invalid run payload", "BAD_REQUEST") from exc
+
+
+def _text_parts(parts: tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
+    """Reject non-text parts before they are folded into the wire content.
+
+    Overlay input bypasses ``assemble_input``, so validate it against the same
+    text-only contract instead of letting unsupported parts reach the run.
+    """
+    for part in parts:
+        if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
+            raise AGUIError("only normalized text parts are supported", "NOT_SUPPORTED")
+    return list(parts)
+
+
 def normalize_input(message: BusinessMessage, thread: dict[str, Any]) -> NormalizedMessages:
     """Convert AG-UI messages, preserving the complete pending-tool contract."""
-    run = RunAgentInput.model_validate(message.metadata["run"])
+    run = _validated_run(message.metadata["run"])
     if run.messages and run.messages[-1].role == "user":
         # 与 assemble_input 保持一致：text 在前、parts 随后拼接，避免同一个
         # BusinessMessage 在原生路径和扩展接管路径下得到不同的用户文本。
         overlay: str | list[dict[str, Any]] | None = None
         if message.text and message.parts:
-            overlay = [{"type": "text", "text": message.text}, *message.parts]
+            overlay = [{"type": "text", "text": message.text}, *_text_parts(message.parts)]
         elif message.parts:
-            overlay = list(message.parts)
+            overlay = _text_parts(message.parts)
         elif message.text:
             overlay = message.text
         if isinstance(overlay, str):
@@ -63,7 +89,7 @@ def normalize_input(message: BusinessMessage, thread: dict[str, Any]) -> Normali
                 *message.metadata["run"]["messages"][:-1],
                 {**message.metadata["run"]["messages"][-1], "content": overlay},
             ]}
-            run = RunAgentInput.model_validate(raw)
+            run = _validated_run(raw)
     validate_run(run)
     synced = thread["messages"]
     if len(run.messages) < len(synced):

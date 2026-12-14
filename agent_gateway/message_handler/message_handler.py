@@ -6638,6 +6638,8 @@ class MessageHandler(ABC):
                     if operation is not None and not handed_off:
                         complete_request_trace(msg, outcome)
                     if not handed_off:
+                        # handed_off 为 True 表示 continuation 已交给派发/续跑路径；续跑消息
+                        # 是否回传 False 由 _consume_normalized_messages 决定，这里只在未交接时兜底释放。
                         release_request_continuation(msg, reason="task_cancelled" if outcome == "cancelled" else "")
                     trace_scope.__exit__(None, None, None)
 

@@ -175,6 +175,48 @@ async def test_text_and_parts_override_match_generated_input(tmp_path, business_
     assert host.inputs[0][3]["query"] == "head tail"
 
 
+async def test_text_and_multiple_parts_follow_text_first_wire_order(tmp_path, business_bus):
+    from openjiuwen.core.events import Event
+
+    app, host, _ = make_app(tmp_path)
+
+    async def normalization(event, ops, next_handler):
+        message = event.event_input.message
+        merged = replace(message, text="head", parts=(
+            {"type": "text", "text": " one"},
+            {"type": "text", "text": " two"},
+        ))
+        return await next_handler(Event(event.event_type, replace(event.event_input, message=merged)))
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert host.inputs[0][3]["query"] == "head one two"
+
+
+@pytest.mark.parametrize("parts", [
+    ({"type": "bogus"},),
+    ({"type": "image", "source": {"type": "url", "value": "https://example.invalid/x.png"}},),
+])
+async def test_non_text_extension_parts_are_rejected_with_not_supported(tmp_path, business_bus, parts):
+    from openjiuwen.core.events import Event
+
+    app, host, _ = make_app(tmp_path)
+
+    async def normalization(event, ops, next_handler):
+        message = event.event_input.message
+        merged = replace(message, text="", parts=parts)
+        return await next_handler(Event(event.event_type, replace(event.event_input, message=merged)))
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+    assert response.status_code == 400
+    assert response.json()["code"] == "NOT_SUPPORTED"
+    assert not host.inputs
+
+
 async def test_direct_response_is_replayable_by_next_run(tmp_path, business_bus):
     from agent_gateway.extensions_v2.business_models import DirectResponse
 
