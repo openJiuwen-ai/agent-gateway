@@ -28,6 +28,10 @@ from agent_gateway.extensions_v2.webui.schema import validate_target
 from agent_gateway.extensions_v2.webui.models import (
     RenderMode, RenderNode, RenderTarget, UiActionOutput, UiRenderInput,
 )
+from tests.unit_tests.gateway.extensions_v2._channel_stub import channel as _channel
+from tests.unit_tests.gateway.extensions_v2._settings_contributions import (
+    settings_items as _settings_items,
+)
 
 PACKAGE = "test.theme"
 SLOT = "application.settings"
@@ -38,36 +42,6 @@ TARGET = RenderTarget(session_id="", slot_id=SLOT, package_id=PACKAGE, instance_
                       connection_id="browser-1")
 
 
-def _settings_items(package_id: str, instance_key: str = "main") -> list[dict]:
-    """An S_18 settings menu with one application-scoped page (instance ``main`` by default)."""
-    menu, section = f"{package_id}::menu", f"{package_id}::section"
-    slot = {"type": "web.slot.contribution", "slot": "application.settings"}
-    return [
-        {**slot, "id": "menu", "kind": "menu", "location": {"after": "extensions"},
-         "title": {"zh": "主题", "en": "Theme"}, "icon": "image"},
-        {**slot, "id": "section", "kind": "section", "location": {"menu": menu}, "title": {"zh": "主题", "en": "Theme"}},
-        {**slot, "id": "main", "location": {"menu": menu, "section": section}, "renderer": {"kind": "webui-tree"},
-         "scope": "application", "instanceKey": instance_key},
-    ]
-
-
-def _channel():
-    responses, events, sockets = [], [], {}
-
-    async def ensure_ws_id(ws):
-        ws._jiuwen_ws_id = getattr(ws, "name", "browser-1")
-        sockets[ws._jiuwen_ws_id] = ws
-        return ws._jiuwen_ws_id
-
-    async def send_event(ws, event, payload):
-        events.append((ws._jiuwen_ws_id, event, payload))
-
-    async def send_response(ws, req_id, *, ok, payload=None, error=None, code=None):
-        responses.append({"ok": ok, "payload": payload, "error": error, "code": code})
-
-    return SimpleNamespace(channel_id="web", responses=responses, events=events, ensure_ws_id=ensure_ws_id,
-                           connection_user_id=lambda ws: None, ws_by_id=sockets.get,
-                           send_event=send_event, send_response=send_response)
 
 
 class ThemePackage:
@@ -120,7 +94,7 @@ class ThemePackage:
         match = {"target.package_id": PACKAGE}
         return LoadedPackage(
             package_id=PACKAGE, version="1.0.0", root=root, client={},
-            ui={"apiVersion": 1, "items": _settings_items(PACKAGE, self.instance_key)},
+            ui={"apiVersion": 1, "items": _settings_items(PACKAGE, instance_key=self.instance_key)},
             handlers=(HandlerDeclaration("ui.ready", self.ready, match, "ready"),
                       HandlerDeclaration("ui.change", self.change, match, "change"),
                       HandlerDeclaration("ui.click", self.click, match, "click")),

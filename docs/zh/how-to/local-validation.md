@@ -1,5 +1,7 @@
 # Gateway 本地功能验证指南
 
+如需测量吞吐和分向时延，使用独立的 [Gateway 转发压测](gateway-forwarding-perf.md)。
+
 在本地用 Mock AgentServer 模拟上下游接口，验证 `agent-gateway` 的基本功能（启动、下游连接、上游 WebSocket 往返）。
 
 - **下游（South）**：AgentServer WebSocket，本指南用 Mock 服务代替真实 AgentServer。

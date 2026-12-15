@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import traceback
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -444,3 +446,26 @@ def test_redis_bridge_connect_timeout_backs_off_and_warns(caplog) -> None:
     with caplog.at_level("DEBUG", logger="agent_gateway.cron.live_bus"):
         asyncio.run(_run())
     assert any("redis bridge error" in r.message for r in caplog.records)
+
+
+def test_redis_bridge_error_log_carries_the_handled_exception(monkeypatch, caplog) -> None:
+    """告警在独立协程里发出，堆栈必须显式传入，不能依赖调用方 except 的异常状态。"""
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    async def _run() -> list[BaseException]:
+        async def _no_sleep(_delay: float, result=None):
+            return result
+
+        monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+        failures = [RuntimeError("redis down"), RedisTimeoutError("Timeout connecting to server")]
+        await CronLiveBus._handle_redis_bridge_error("sid-1", failures[0], backoff=0.5, connect_fail_streak=0)
+        await CronLiveBus._handle_redis_bridge_error("sid-2", failures[1], backoff=0.5, connect_fail_streak=2)
+        return failures
+
+    with caplog.at_level("WARNING", logger="agent_gateway.cron.live_bus"):
+        failures = asyncio.run(_run())
+    records = [r for r in caplog.records if "redis bridge error" in r.message]
+    # 日志脱敏工厂会把堆栈渲染进 exc_text 并清空 exc_info，因此断言最终输出而不是 exc_info。
+    rendered = [logging.Formatter("%(message)s").format(record) for record in records]
+    expected = ["".join(traceback.format_exception_only(failure)).strip() for failure in failures]
+    assert [text.splitlines()[-1] for text in rendered] == expected

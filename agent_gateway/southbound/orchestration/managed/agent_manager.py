@@ -305,22 +305,22 @@ class AgentRuntime:
             )
         return previous
 
+    def _commit_status_transition(self, target: AgentStatus, reason: str, next_info: AgentInfo) -> None:
+        previous = self._check_transition(target, reason)
+        next_info.status = target
+        next_info.updated_at = time.time()
+        self.info = next_info
+        if previous is not target:
+            _log_state_event(self, previous, target, reason, event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO)
+        self.creating_event.set()
+
     def mark_ready(
         self, resolved: AgentInfo, *, reason: str = "create_ok",
     ) -> None:
-        previous = self._check_transition(AgentStatus.READY, reason)
         ready = resolved.copy()
-        ready.status = AgentStatus.READY
         ready.error = None
         ready.failure = None
-        ready.updated_at = time.time()
-        self.info = ready
-        if previous is not AgentStatus.READY:
-            _log_state_event(
-                self, previous, AgentStatus.READY, reason,
-                event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO,
-            )
-        self.creating_event.set()
+        self._commit_status_transition(AgentStatus.READY, reason, ready)
 
     def mark_failed(
         self,
@@ -329,34 +329,16 @@ class AgentRuntime:
         reason: str = "create_failed",
         failure: AgentFailure | None = None,
     ) -> None:
-        previous = self._check_transition(AgentStatus.FAILED, reason)
         resolved_failure = failure or classify_failure(exc)
         failed = self.info.copy()
-        failed.status = AgentStatus.FAILED
         failed.error = resolved_failure.message
         failed.failure = resolved_failure
-        failed.updated_at = time.time()
-        self.info = failed
-        if previous is not AgentStatus.FAILED:
-            _log_state_event(
-                self, previous, AgentStatus.FAILED, reason,
-                event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO,
-            )
-        self.creating_event.set()
+        self._commit_status_transition(AgentStatus.FAILED, reason, failed)
 
     def mark_deleted(self, *, reason: str = DELETE_REASON_UNSPECIFIED) -> None:
-        previous = self._check_transition(AgentStatus.DELETED, reason)
         deleted = self.info.copy()
-        deleted.status = AgentStatus.DELETED
         deleted.error = "agent deleted"
-        deleted.updated_at = time.time()
-        self.info = deleted
-        if previous is not AgentStatus.DELETED:
-            _log_state_event(
-                self, previous, AgentStatus.DELETED, reason,
-                event=AGENT_STATE_CHANGED_EVENT, level=logging.INFO,
-            )
-        self.creating_event.set()
+        self._commit_status_transition(AgentStatus.DELETED, reason, deleted)
 
     async def wait_until_settled(self, timeout: float) -> None:
         await asyncio.wait_for(self.creating_event.wait(), timeout=timeout)
@@ -565,6 +547,15 @@ class AgentManager:
         """Increment task holding under ``_runtimes_lock``."""
         runtime.task_count += 1
         runtime.touch()
+
+    def _get_matching_runtime_locked(self, key: AgentKey, expected_agent_id: str | None = None) -> AgentRuntime | None:
+        """Return the runtime for ``key`` when it is the ``expected_agent_id`` generation; ``None`` matches any."""
+        runtime = self._runtimes.get(key)
+        if runtime is None:
+            return None
+        if expected_agent_id is not None and runtime.info.agent_id != expected_agent_id:
+            return None
+        return runtime
 
     async def get_or_create_agent(
         self,
@@ -807,11 +798,8 @@ class AgentManager:
         """Detach and return a deleted snapshot if the generation still matches."""
         key = self._make_key(user_id, agent_type, key_values=key_values)
         async with self._runtimes_lock:
-            runtime = self._runtimes.get(key)
-            if runtime is None or (
-                expected_agent_id is not None
-                and runtime.info.agent_id != expected_agent_id
-            ):
+            runtime = self._get_matching_runtime_locked(key, expected_agent_id)
+            if runtime is None:
                 return None
             for other_key, other in self._shared_sandbox_runtimes_locked(
                 key, runtime, include_shared_sandbox,
@@ -837,11 +825,8 @@ class AgentManager:
         No-op when the runtime is already gone (e.g. explicitly deleted).
         """
         async with self._runtimes_lock:
-            runtime = self._runtimes.get(key)
-            if runtime is None or (
-                expected_agent_id is not None
-                and runtime.info.agent_id != expected_agent_id
-            ):
+            runtime = self._get_matching_runtime_locked(key, expected_agent_id)
+            if runtime is None:
                 return
             runtime.task_count = max(0, runtime.task_count - 1)
             runtime.touch()
@@ -866,11 +851,8 @@ class AgentManager:
         if timeout <= 0:
             return None
         async with self._runtimes_lock:
-            runtime = self._runtimes.get(key)
-            if runtime is None or (
-                expected_agent_id is not None
-                and runtime.info.agent_id != expected_agent_id
-            ):
+            runtime = self._get_matching_runtime_locked(key, expected_agent_id)
+            if runtime is None:
                 return None
             if include_shared_sandbox and "session_id" in self._key_fields:
                 user_index = self._key_fields.index("user_id")
@@ -941,10 +923,8 @@ class AgentManager:
         """Atomically remove a stale FAILED runtime and mark it DELETED."""
         threshold = max(0.0, float(stale_after_seconds))
         async with self._runtimes_lock:
-            runtime = self._runtimes.get(key)
+            runtime = self._get_matching_runtime_locked(key, expected_agent_id)
             if runtime is None or not runtime.is_failed():
-                return None
-            if expected_agent_id is not None and runtime.info.agent_id != expected_agent_id:
                 return None
             if runtime.task_count > 0:
                 return None
@@ -1062,18 +1042,6 @@ class AgentManager:
                 rebuild_pending=str(exc) if isinstance(exc, AgentRebuildPending) else None,
             )
             raise
-        except AgentCreateFailed as exc:
-            failure = exc.failure or classify_failure(exc)
-            await self._mark_creator_failed(
-                key,
-                exc,
-                owner_runtime=owner_runtime,
-                failure=failure,
-            )
-            raise AgentCreateFailed(
-                format_failure(failure, key_desc=key_desc),
-                failure=failure,
-            ) from exc
         except Exception as exc:
             failure = classify_failure(exc)
             await self._mark_creator_failed(

@@ -504,6 +504,13 @@ def test_browser_cannot_select_an_id_that_forces_ratio_sampling(monkeypatch):
     operation.finish("success")
 
 
+def test_ratio_sampler_rejects_malformed_arg(monkeypatch):
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", "parentbased_traceidratio")
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "not-a-number")
+    with pytest.raises(ValueError, match="OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1"):
+        telemetry._create_request_sampler()
+
+
 def test_unassociated_transport_masks_gateway_owner_and_restores_sdk_scope():
     from opentelemetry import context
 
@@ -689,7 +696,9 @@ def test_operation_parent_links_independent_root_and_scope_restoration(tracing):
                                           (asyncio.CancelledError(), "cancelled")])
 def test_operation_failure_keeps_exception_parent_and_log_volume(tracing, caplog, error, outcome):
     _, exporter = tracing
-    parent = telemetry.start_request_trace("r", "history.get", channel="web", connection_id="c")
+    # A conversation method keeps this span exported; control-plane spans are
+    # recorded but never exported, so the outcome assertion needs a real trace.
+    parent = telemetry.start_request_trace("r", "chat.send", channel="web", connection_id="c")
     with caplog.at_level(logging.INFO, logger="agent_gateway.telemetry"):
         caplog.clear()
         with telemetry.bind_request_trace(parent):

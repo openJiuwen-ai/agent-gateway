@@ -13,7 +13,7 @@ from e2a.gateway_normalize import message_to_e2a_or_fallback
 from e2a.message import Message, ReqMethod
 
 from e2a.agent_compat import e2a_to_agent_request
-from agent_gateway.im_pipeline.im_inbound import (
+from agent_gateway.im_pipeline.inbound import (
     IMConversationProcessor,
     IMInboundPipeline,
 )

@@ -124,6 +124,8 @@ async def test_gateway_ops_share_target_connection_authorization(
     ops = seed_builder.build()
 
     assert await ops.gateway.identity() == identities["ws-self"]
+    normalized = await ops.gateway.message_normalize()
+    assert getattr(normalized, "code", None) == "FORBIDDEN"
     assert await ops.gateway.identity("ws-peer") == identities["ws-peer"]
     assert await ops.gateway.identity("ws-other") == {
         "connection_id": "ws-other",

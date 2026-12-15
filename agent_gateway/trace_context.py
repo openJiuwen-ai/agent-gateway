@@ -50,6 +50,25 @@ def _traceparent_for(trace_id: str) -> str:
     return f"00-{trace_hex}-{span_id}-01"
 
 
+def _normalize_outbound_trace_flags(traceparent: str) -> str:
+    """Normalize trace-flags for outbound traceparent headers.
+
+    Strips all bits except the sampled bit (0x01). The OTel SDK also sets
+    ``0x02`` (random trace id, W3C Trace Context Level 2), which some
+    receivers (e.g. ADX) reject, causing them to discard the traceparent
+    and derive their own trace. This normalization is applied to all
+    outbound traceparent headers built by ``outbound_trace_headers``.
+    """
+    parts = traceparent.split("-")
+    if len(parts) != 4:
+        return traceparent
+    try:
+        flags = int(parts[3], 16)
+    except ValueError:
+        return traceparent
+    return "-".join((*parts[:3], format(flags & 0x01, "02x")))
+
+
 def trace_context_from_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
     """Collect caller trace headers, lower-cased; empty values are dropped."""
     if headers is None:
@@ -135,7 +154,7 @@ def outbound_trace_headers(
         parent = _traceparent_for(resolved)
         carrier.pop("tracestate", None)
     if parent:
-        carrier["traceparent"] = parent
+        carrier["traceparent"] = _normalize_outbound_trace_flags(parent)
     else:
         carrier.pop("traceparent", None)
         carrier.pop("tracestate", None)

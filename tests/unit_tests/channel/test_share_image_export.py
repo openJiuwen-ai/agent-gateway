@@ -85,7 +85,7 @@ def _cleanup_manager(manager: ShareImageExportManager) -> None:
 
 
 def test_share_image_module_cli_is_executable(tmp_path: Path) -> None:
-    root = Path(__file__).resolve().parents[4]
+    root = Path(__file__).resolve().parents[3]
     module = "agent_gateway.channel_manager.web.share_image_export"
     help_result = subprocess.run(
         [sys.executable, "-m", module, "--help"],

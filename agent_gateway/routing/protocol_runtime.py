@@ -97,7 +97,10 @@ def _build_event_frame(msg) -> dict[str, Any]:
         payload.setdefault("session_id", msg.session_id)
     else:
         payload = {"session_id": msg.session_id, "content": str(msg.payload or "")}
-    return {"type": "event", "event": event_name, "payload": payload}
+    frame = {"type": "event", "event": event_name, "payload": payload}
+    if msg.channel_id == "acp":
+        frame["id"] = msg.id
+    return frame
 
 
 @dataclass

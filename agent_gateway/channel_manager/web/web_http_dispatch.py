@@ -12,15 +12,6 @@ from typing import Any
 
 from e2a.message import Message
 
-from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
-from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
-from agent_gateway.common.protocol_ids import (
-    InvalidProtocolId,
-    validate_swarmflow_control_params,
-)
-from agent_gateway.common.protocol_methods import SWARMFLOW_CONTROL_METHODS
-from agent_gateway.enterprise import is_enterprise
-from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.channel_manager.web.asset_publish_auth import (
     AUTH_MODE_METHOD,
     PublishAuthError,
@@ -28,19 +19,22 @@ from agent_gateway.channel_manager.web.asset_publish_auth import (
     publish_auth_mode,
     verify_publish_identity,
 )
-from agent_gateway.common.request_method import ASSET_PUBLISH_CONTEXT_FIELDS, ASSET_PUBLISH_PATHS
+from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
+from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound, bind_http_session
 from agent_gateway.channel_manager.web.trusted_header_authenticator import (
     TrustedHeaderAuthenticator,
     routing_identity_from_headers,
 )
+from agent_gateway.common.protocol_ids import validate_swarmflow_control_params
+from agent_gateway.common.protocol_methods import SWARMFLOW_CONTROL_METHODS
+from agent_gateway.common.request_ext import attach_to_metadata as _ext_attach
+from agent_gateway.common.request_ext import build_ext_from_source as _ext_build
+from agent_gateway.common.request_identity import read_cookie_value, read_header_value, resolve_auth_session
+from agent_gateway.common.request_method import ASSET_PUBLISH_CONTEXT_FIELDS, ASSET_PUBLISH_PATHS
+from agent_gateway.enterprise import is_enterprise
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
-from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
-from agent_gateway.channel_manager.web.outbound import (
-    HttpJsonOutbound,
-    HttpSseOutbound,
-    bind_http_session,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -153,29 +147,8 @@ def _header_map(headers: Any) -> dict[str, str]:
     return out
 
 
-def _get_header(headers: dict[str, str], name: str) -> str:
-    want = name.lower()
-    for k, v in headers.items():
-        if k.lower() == want:
-            return str(v).strip()
-    return ""
-
-
-def _cookie_value(headers: dict[str, str], name: str) -> str:
-    raw = _get_header(headers, "cookie")
-    if not raw:
-        return ""
-    from agent_gateway.common.request_identity import strip_optional_quotes
-
-    for chunk in raw.split(";"):
-        key, _, value = chunk.strip().partition("=")
-        if key == name and value:
-            return strip_optional_quotes(value.strip())
-    return ""
-
-
 def _cluster_id_cookie(headers: dict[str, str]) -> str:
-    return _cookie_value(headers, "cluster_id")
+    return read_cookie_value(headers, "cluster_id")
 
 
 def _build_http_ext(
@@ -191,7 +164,7 @@ def _build_http_ext(
     # The enterprise login integration has one built-in credential field.
     # Other extension fields continue to use the existing allowlist.
     if is_enterprise():
-        user_token = _get_header(hdrs, "X-User-Token")
+        user_token = read_header_value(hdrs, "X-User-Token")
         if user_token:
             ext = dict(ext or {}, **{"X-User-Token": user_token})
     return ext
@@ -268,12 +241,10 @@ async def dispatch_http_request(
     """
     hdrs = _header_map(headers)
     params = dict(params or {})
-    from agent_gateway.common.request_identity import resolve_auth_session
-
     # 登录会话只用于凭据检索（见 application/inbound.py）。取值口径与 WS 握手一致，
     # 采信与否在门禁给出主体身份之后决定，见下方 ``if not user_id`` 分支。
     auth_session = resolve_auth_session(hdrs)
-    req_id = (request_id or _get_header(hdrs, "X-Request-Id") or uuid.uuid4().hex).strip()
+    req_id = (request_id or read_header_value(hdrs, "X-Request-Id") or uuid.uuid4().hex).strip()
     # SwarmFlow 控制入口在转发前先过 run_id 入站契约：与 WS 入口共用同一份
     # 校验（protocol_ids.validate_swarmflow_control_params），超长/错配的
     # run_id 在这里被拒，不再透传给 AgentServer。
@@ -282,7 +253,7 @@ async def dispatch_http_request(
     session_id, params = bind_http_session(
         method,
         params,
-        header_session_id=_get_header(hdrs, "X-Session-Id"),
+        header_session_id=read_header_value(hdrs, "X-Session-Id"),
         bind_param=bind_session_param,
     )
     identity = user_plane_identity
@@ -314,8 +285,8 @@ async def dispatch_http_request(
         ).identity
     trust_tenant_headers = bool(identity.extensions["trusted"])
     user_id = identity.user_id
-    channel_id_hdr = _get_header(hdrs, "X-Channel-Id") or "web"
-    app_id = _get_header(hdrs, "X-App-Id") or "default"
+    channel_id_hdr = read_header_value(hdrs, "X-Channel-Id") or "web"
+    app_id = read_header_value(hdrs, "X-App-Id") or "default"
 
     outbound: HttpJsonOutbound | HttpSseOutbound
     if use_sse:
@@ -355,7 +326,7 @@ async def dispatch_http_request(
 
                     authorization = platform_credential(hdrs)
                     owner, username = await verify_publish_identity(channel, authorization, client_host or "")
-                raw_user_id = _get_header(hdrs, "X-User-Id")
+                raw_user_id = read_header_value(hdrs, "X-User-Id")
                 if raw_user_id and raw_user_id not in {owner, username}:
                     raise PublishAuthError("IDENTITY_MISMATCH")
             params = await authorize_publish(
@@ -475,9 +446,9 @@ async def dispatch_http_request(
     if trust_tenant_headers:
         for hk, hv in (
             ("user_id", user_id or ""),
-            ("group_id", _get_header(hdrs, "X-Group-Id")),
-            ("bot_id", _get_header(hdrs, "X-Bot-Id")),
-            ("gateway_id", _get_header(hdrs, "X-Gateway-Id")),
+            ("group_id", read_header_value(hdrs, "X-Group-Id")),
+            ("bot_id", read_header_value(hdrs, "X-Bot-Id")),
+            ("gateway_id", read_header_value(hdrs, "X-Gateway-Id")),
         ):
             # 用户面的身份没有 gateway_id：它没有经过核对，不从请求头补进来。
             if hk == "gateway_id" and identity.auth_method == AuthMethod.PLATFORM_SESSION:
@@ -547,7 +518,7 @@ async def dispatch_http_request(
         outbound=outbound,
         session_id=session_id,
         user_message=user_message,
-        authorization=_get_header(hdrs, "authorization") or None,
+        authorization=read_header_value(hdrs, "authorization") or None,
         cluster_id=_cluster_id_cookie(hdrs) or None,
     )
     return outbound, req_id, session_id

@@ -29,6 +29,7 @@ from agent_gateway.extensions_v2.runtime import GatewayRuntime
 
 class FakeManager:
     install_dir = Path(".")
+    startup_pending = False
 
     def __init__(self, *, fail: bool = False) -> None:
         self.active: list[SimpleNamespace] = []
@@ -343,6 +344,14 @@ def test_frontend_status_and_projection_use_member_records(tmp_path: Path) -> No
     refreshed = _project_bundle(store, projection)
     assert refreshed["overallStatus"] == "partial"
     assert [member["status"] for member in refreshed["members"]] == ["active", "pending"]
+
+    # Resolving a conflict may deliberately leave just one member disabled.
+    active, pending = record.member_records
+    disabled = replace(pending, enabled=False, active=False, status="disabled")
+    store.upsert_bundle(replace(record, member_records=(active, disabled)))
+    containers.refresh_container_status(store, "demo.bundle", "2.0.0")
+    assert store.get_bundle("demo.bundle", "2.0.0").status == "partial"
+    assert _project_bundle(store, projection)["overallStatus"] == "partial"
 
 
 @pytest.mark.asyncio

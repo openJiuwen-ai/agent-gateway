@@ -21,6 +21,7 @@ This documentation covers installation, usage, reference, and design for Agent G
 | --- | --- |
 | [AG-UI integration guide (Chinese)](zh/AG-UI.md) | Gateway setup, sessions, and application tools |
 | [local-validation](en/how-to/local-validation.md) | Full local validation steps, expected output, and troubleshooting |
+| [gateway-forwarding-perf](en/how-to/gateway-forwarding-perf.md) | Forwarding performance benchmarks for personal, enterprise Runtime, and AgentOS scenarios |
 | [configure-channels](en/how-to/configure-channels.md) | Configure Feishu, DingTalk, WeCom, Telegram, Discord, Slack, and other IM channels |
 | [run-multiple-instances](en/how-to/run-multiple-instances.md) | Run multiple isolated Gateway + AgentServer instances on one host |
 
@@ -44,6 +45,7 @@ This documentation covers installation, usage, reference, and design for Agent G
 - [中文文档](README.md)
 - [快速开始](zh/tutorial/01-quick-start.md)
 - [本地功能验证](zh/how-to/local-validation.md)
+- [Gateway 转发性能压测](zh/how-to/gateway-forwarding-perf.md)
 - [配置渠道](zh/how-to/configure-channels.md)
 - [单机多实例](zh/how-to/run-multiple-instances.md)
 - [命令行与环境变量](zh/reference/cli-and-environment.md)

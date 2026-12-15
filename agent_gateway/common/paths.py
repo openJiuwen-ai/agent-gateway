@@ -319,7 +319,6 @@ def _link_legacy_path(legacy: Path, current: Path) -> bool:
 def _legacy_business_paths(root: Path, profile: Path) -> dict[Path, Path]:
     legacy_business_paths = {
         root / "agent": profile / "agent",
-        root / ".checkpoint": profile / "agent" / ".checkpoint",
         root / "gateway": profile / "gateway",
         root / "application_plugins": profile / "application_plugins",
         root / ".agent_teams": profile / ".agent_teams",
@@ -393,6 +392,10 @@ def _migrate_legacy_checkpoint_and_logs() -> None:
         _move_if_absent(legacy, current)
         if had_legacy:
             links_ok = _link_legacy_path(legacy, current) and links_ok
+
+    # 最早平铺布局的 checkpoint 直接位于数据根：只迁数据不建兼容链，
+    # 链接为回滚而建，回滚仅支持 0.2.9+（checkpoint 已不在数据根）。
+    _move_if_absent(root / ".checkpoint", profile / "agent" / ".checkpoint")
 
     # A retained legacy agent directory (e.g. conflicting logs) must still
     # expose checkpoint data that was successfully moved into profile.

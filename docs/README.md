@@ -21,6 +21,7 @@
 | --- | --- |
 | [AG-UI 接入指南](zh/AG-UI.md) | Gateway 侧配置、会话与应用工具闭环 |
 | [local-validation](zh/how-to/local-validation.md) | 完整的本地功能验证步骤、期望输出与排错 |
+| [gateway-forwarding-perf](zh/how-to/gateway-forwarding-perf.md) | 个人版、企业 Runtime 与 AgentOS 的转发性能压测与基线看护 |
 | [configure-channels](zh/how-to/configure-channels.md) | 配置飞书、钉钉、企业微信、Telegram、Discord、Slack 等 IM 渠道 |
 | [run-multiple-instances](zh/how-to/run-multiple-instances.md) | 在同一台机器上隔离运行多个 Gateway + AgentServer 实例 |
 
@@ -45,6 +46,7 @@
 - [English documentation](README_EN.md)
 - [Quick Start (EN)](en/tutorial/01-quick-start.md)
 - [Local validation (EN)](en/how-to/local-validation.md)
+- [Gateway forwarding performance (EN)](en/how-to/gateway-forwarding-perf.md)
 - [Configure channels (EN)](en/how-to/configure-channels.md)
 - [Run multiple instances (EN)](en/how-to/run-multiple-instances.md)
 - [CLI and environment (EN)](en/reference/cli-and-environment.md)

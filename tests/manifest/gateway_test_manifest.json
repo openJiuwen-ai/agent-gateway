@@ -239,7 +239,7 @@
  },
  {
   "source_path": "tests/unit/channel/test_acp_channel_envelope_path.py",
-  "target_path": "tests/unit/channel/test_acp_channel_envelope_path.py",
+  "target_path": "tests/unit_tests/channel/test_acp_channel_envelope_path.py",
   "category": "A",
   "owner": "gateway",
   "enterprise": false,
@@ -250,7 +250,7 @@
  },
  {
   "source_path": "tests/unit/channel/test_dingtalk_file.py",
-  "target_path": "tests/unit/channel/test_dingtalk_file.py",
+  "target_path": "tests/unit_tests/channel/test_dingtalk_file.py",
   "category": "B",
   "owner": "gateway",
   "enterprise": false,
@@ -263,7 +263,7 @@
  },
  {
   "source_path": "tests/unit/channel/test_wecom_file.py",
-  "target_path": "tests/unit/channel/test_wecom_file.py",
+  "target_path": "tests/unit_tests/channel/test_wecom_file.py",
   "category": "A",
   "owner": "gateway",
   "enterprise": false,
@@ -1326,7 +1326,7 @@
  },
  {
   "source_path": "tests/unit_tests/channels/web/test_share_image_export.py",
-  "target_path": "tests/unit_tests/channels/web/test_share_image_export.py",
+  "target_path": "tests/unit_tests/channel/test_share_image_export.py",
   "category": "F",
   "owner": "gateway",
   "enterprise": false,
@@ -1340,7 +1340,7 @@
  },
  {
   "source_path": "tests/unit_tests/channels/web/test_web_file_download.py",
-  "target_path": "tests/unit_tests/channels/web/test_web_file_download.py",
+  "target_path": "tests/unit_tests/channel/test_web_file_download.py",
   "category": "F",
   "owner": "gateway",
   "enterprise": false,

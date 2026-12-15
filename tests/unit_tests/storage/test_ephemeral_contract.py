@@ -1,11 +1,14 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 """KV and hash contracts plus Redis adapter behavior at the client boundary."""
 
+import ast
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+import agent_gateway.storage as storage_pkg
 from agent_gateway.storage import MemoryEphemeralBackend, RedisEphemeralBackend
 
 
@@ -123,3 +126,56 @@ async def test_memory_retains_bytes_even_with_a_ttl_argument():
     store = MemoryEphemeralBackend("cache")
     await store.set("key", b"\xff", ttl=1)
     assert await store.get("key") == b"\xff"
+
+
+def _import_targets(node: ast.AST, package_parts: tuple[str, ...]) -> list[str]:
+    if isinstance(node, ast.Import):
+        return [alias.name for alias in node.names]
+    if not isinstance(node, ast.ImportFrom):
+        return []
+
+    if node.level == 0:
+        if node.module == "agent_gateway":
+            return [f"agent_gateway.{alias.name}" for alias in node.names]
+        return [node.module] if node.module else []
+
+    base_parts = list(package_parts[: len(package_parts) - (node.level - 1)])
+    if node.module:
+        return [".".join([*base_parts, *node.module.split(".")])]
+    return [".".join([*base_parts, alias.name]) for alias in node.names]
+
+
+def test_import_targets_cover_relative_and_parent_module_forms():
+    relative_module = ast.parse("from ..routing.keys import RoutingKey").body[0]
+    relative_parent = ast.parse("from .. import routing").body[0]
+    absolute_parent = ast.parse("from agent_gateway import routing").body[0]
+
+    package = ("agent_gateway", "storage")
+    assert _import_targets(relative_module, package) == ["agent_gateway.routing.keys"]
+    assert _import_targets(relative_parent, package) == ["agent_gateway.routing"]
+    assert _import_targets(absolute_parent, package) == ["agent_gateway.routing"]
+
+
+def test_storage_package_does_not_import_upper_routing_or_channel_layers():
+    storage_root = Path(storage_pkg.__file__).resolve().parent
+    forbidden_prefixes = (
+        "agent_gateway.routing",
+        "agent_gateway.channel_manager",
+        "agent_gateway.message_handler",
+        "agent_gateway.application",
+    )
+    violations: list[str] = []
+    for py_file in sorted(storage_root.rglob("*.py")):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        rel_path = py_file.relative_to(storage_root)
+        package_parts = ("agent_gateway", "storage", *rel_path.with_suffix("").parts[:-1])
+        for node in ast.walk(tree):
+            for target in _import_targets(node, package_parts):
+                forbidden = any(
+                    target == prefix or target.startswith(f"{prefix}.")
+                    for prefix in forbidden_prefixes
+                )
+                if forbidden:
+                    rel = rel_path.as_posix()
+                    violations.append(f"{rel}:{node.lineno} -> {target}")
+    assert violations == []

@@ -21,7 +21,7 @@ from agent_gateway.im_pipeline import (
     load_react_model_raw_config,
     resolve_im_model_settings,
 )
-from agent_gateway.im_pipeline.im_session_input import prepare_im_session_input
+from agent_gateway.im_pipeline.session_input import prepare_im_session_input
 from agent_gateway.message_handler.command_parser.slash_command import (
     CONTROL_MESSAGE_TEXTS,
 )

@@ -356,11 +356,30 @@ class AcpGatewayBridge:
                 return True
             if method == "session/cancel":
                 session_id = str(params.get("sessionId") or "").strip()
-                if session_id:
-                    request_id = self._active_prompt_request_by_session.pop(session_id, None)
-                    if request_id is not None:
-                        ctx = self._request_ctx_by_request_id.pop(request_id, None)
-                        if ctx is not None:
+                if not session_id:
+                    raise ValueError("sessionId is required")
+                request_id = self._active_prompt_request_by_session.get(session_id)
+                if request_id is not None:
+                    ctx = self._request_ctx_by_request_id.get(request_id)
+                    if ctx is not None and ctx.client_ws is ws:
+                        await self._dispatch_message(
+                            Message(
+                                id=f"acp_cancel_{uuid.uuid4().hex[:12]}",
+                                type="req",
+                                channel_id=self._channel_id,
+                                session_id=session_id,
+                                params={"session_id": session_id},
+                                timestamp=time.time(),
+                                ok=True,
+                                req_method=ReqMethod.CHAT_CANCEL,
+                                is_stream=False,
+                                metadata=build_message_metadata(
+                                    extra={"acp": {"jsonrpc_id": rpc_id, "method": method}}
+                                ),
+                            )
+                        )
+                        if self._request_ctx_by_request_id.get(request_id) is ctx:
+                            self._clear_request_context(request_id, session_id)
                             await self._send_raw_jsonrpc_result(
                                 ws,
                                 ctx.jsonrpc_id,
@@ -486,6 +505,15 @@ class AcpGatewayBridge:
                 str(payload.get("error") or payload.get("content") or "Agent error"),
             )
             self._clear_request_context(str(msg.id), ctx.session_id)
+            return True
+
+        if msg.type == "event" and msg.event_type == EventType.CHAT_INTERRUPT_RESULT:
+            self._clear_request_context(str(msg.id), ctx.session_id)
+            await self._send_raw_jsonrpc_result(
+                ws,
+                ctx.jsonrpc_id,
+                build_acp_prompt_result(stop_reason="cancelled", user_message_id=ctx.user_message_id),
+            )
             return True
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_PROCESSING_STATUS:
@@ -1794,10 +1822,12 @@ class AcpChannel(BaseChannel):
         event_name = str(data.get("event") or "").strip()
         payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
         session_id = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
-        request_id = self._active_prompt_request_by_session.get(session_id)
-        if not request_id:
+        request_id = str(data.get("id") or "").strip() or self._active_prompt_request_by_session.get(session_id)
+        ctx = self._request_ctx.get(request_id)
+        if ctx is None:
             return None
 
+        session_id = ctx.session_id
         event_type = self._parse_event_type(event_name)
         if event_type is None:
             return None

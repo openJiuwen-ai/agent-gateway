@@ -50,7 +50,18 @@ async def install_gateway_extensions(
             return _ASSEMBLY
         try:
             settings = config if isinstance(config, GatewayExtensionConfig) else load_gateway_config(config)
+            if settings.report_path is not None:
+                from agent_gateway.common.extension_workspace import prepare_copied_extension_workspace
+
+                await asyncio.to_thread(
+                    prepare_copied_extension_workspace, settings.install_dir, settings.report_path,
+                )
             if not settings.enabled:
+                if settings.report_path is not None:
+                    from openjiuwen.core.extension.conflicts import ConflictDiagnostics
+                    from agent_gateway.extensions_v2.manifest import DOMAIN_GATEWAY
+
+                    ConflictDiagnostics(settings.report_path).set_startup_pending(DOMAIN_GATEWAY, False)
                 logger.info("[GatewayExtensions] disabled by configuration")
                 return None
             assembly = _build_assembly(channel, settings)

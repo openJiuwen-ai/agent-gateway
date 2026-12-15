@@ -426,7 +426,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     from agent_gateway.message_handler import message_handler
     from agent_gateway.channel_manager import channel_manager
     from agent_gateway.channel_manager.persistent_output import resolve_output_file
-    from agent_gateway.im_pipeline import im_inbound, im_outbound
+    from agent_gateway.im_pipeline import inbound as im_inbound, outbound as im_outbound
     from agent_gateway.common import model_migration
     from agent_gateway.enterprise.team import abandoned_hold
 
