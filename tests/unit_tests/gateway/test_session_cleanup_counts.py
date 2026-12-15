@@ -6,7 +6,7 @@ from pathlib import Path
 from agent_gateway import cleanup
 
 
-def test_session_cleanup_reports_failed_removal_and_keeps_scanning(tmp_path, monkeypatch):
+def test_session_cleanup_reports_failed_removal_and_keeps_scanning(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(cleanup, "get_agent_sessions_dir", lambda: tmp_path)
     monkeypatch.setattr(cleanup, "_get_cleanup_period_days", lambda: 1)
     monkeypatch.setattr(cleanup, "_get_cutoff_timestamp", lambda: 1000)
@@ -28,6 +28,7 @@ def test_session_cleanup_reports_failed_removal_and_keeps_scanning(tmp_path, mon
     with monkeypatch.context() as failure:
         failure.setattr(os, "rmdir", deny_busy)
         assert cleanup.cleanup_old_sessions() == {"removed": 1, "errors": 1}
+    assert any("busy" in record.getMessage() and record.exc_info for record in caplog.records)
     assert busy.is_dir()
     assert not expired.exists()
     assert (recent / "history").read_text(encoding="utf-8") == "conversation"
