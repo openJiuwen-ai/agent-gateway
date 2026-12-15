@@ -16,6 +16,7 @@ from e2a.message import ReqMethod
 from e2a import Message
 
 from agent_gateway.message_handler.message_handler import ChannelMode, MessageHandler
+from agent_gateway.message_handler import web_status_recovery as recovery
 from agent_gateway.routing.session_sharing import SubRole
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
 
@@ -1569,3 +1570,244 @@ async def test_acp_session_interrupt_notifies_original_prompt_request():
     finally:
         survivor.cancel()
         await asyncio.gather(survivor, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["complete", "eof", "cancel"])
+async def test_web_chat_relays_agent_state_without_inferred_status(monkeypatch, ending):
+    started = asyncio.Event()
+
+    class WebClient(_FakeAgentClient):
+        @staticmethod
+        async def send_request_stream(env):
+            started.set()
+            if ending == "cancel":
+                await asyncio.Event().wait()
+            if ending == "complete":
+                for revision, processing in ((1, True), (4, False)):
+                    yield AgentResponseChunk(
+                        request_id=env.request_id, channel_id="web",
+                        payload={
+                            "event_type": "chat.processing_status",
+                            "is_processing": processing, "runtime_state_revision": revision,
+                        },
+                    )
+
+    handler = _TestMessageHandler.create_with_client(WebClient())
+    monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())
+    monkeypatch.setattr(handler, "_send_processing_status", AsyncMock())
+    monkeypatch.setattr(handler, "_broadcast_task_global_running", AsyncMock())
+    monkeypatch.setattr(handler, "publish_stream_chunk", AsyncMock(return_value=True))
+    msg = _chat_send_message(channel_id="web", session_id="web_test")
+    msg.metadata = {"method": "chat.send"}
+    if ending == "complete":
+        monkeypatch.setattr(handler, "_session_has_streams_blocking_processing_false", Mock(return_value=True))
+    env = e2a_from_agent_fields(
+        request_id=msg.id, channel_id="web", session_id=msg.session_id,
+        req_method=ReqMethod.CHAT_SEND, params=msg.params, metadata=msg.metadata, is_stream=True,
+    )
+    await handler._start_stream_task(msg, env, msg.id)
+    task = handler._stream_tasks[msg.id]
+    await asyncio.wait_for(started.wait(), timeout=1)
+    if ending == "cancel":
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    handler._send_processing_status.assert_not_awaited()
+    states = [call.args[0].payload for call in handler.publish_stream_chunk.await_args_list]
+    assert [s["runtime_state_revision"] for s in states] == ([1, 4] if ending == "complete" else [])
+    assert msg.id not in handler._stream_tasks
+    assert not handler._web_status.active and not handler._web_status.pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["chat.send", "chat.user_answer", "chat.resume"])
+@pytest.mark.parametrize("in_metadata", [False, True])
+async def test_only_web_chat_send_relays_committed_idle_while_sibling_runs(monkeypatch, method, in_metadata):
+    class StatusClient(_FakeAgentClient):
+        @staticmethod
+        async def send_request_stream(env):
+            revision = {"runtime_state_revision": 4}
+            yield AgentResponseChunk(
+                request_id=env.request_id,
+                channel_id="web",
+                payload={
+                    "event_type": "chat.processing_status",
+                    "is_processing": False,
+                    **({} if in_metadata else revision),
+                },
+                metadata=revision if in_metadata else {},
+            )
+
+    handler = _TestMessageHandler.create_with_client(StatusClient())
+    monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())
+    monkeypatch.setattr(handler, "publish_stream_chunk", AsyncMock(return_value=True))
+    sibling = _seed_stream_task(handler, rid="main", channel_id="web", session_id="web_test")
+    handler._stream_emits_processing_status["main"] = True
+    env = e2a_from_agent_fields(
+        request_id="other", channel_id="web", session_id="web_test",
+        req_method=ReqMethod(method), params={}, metadata={"method": method}, is_stream=True,
+    )
+    try:
+        await handler.process_stream(
+            env, "web_test", {"method": method}, emit_processing_status=method == "chat.send",
+        )
+        assert handler.publish_stream_chunk.await_count == int(method == "chat.send")
+        assert not sibling.done()
+    finally:
+        sibling.cancel()
+        await asyncio.gather(sibling, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("client_type", "code"), [
+    (_DisconnectingStreamAgentClient, "AGENT_SERVER_CONNECTION_CLOSED"),
+    (_NoopStreamAgentClient, "AGENT_SERVER_ERROR"),
+])
+async def test_web_stream_failure_ends_only_the_request(monkeypatch, client_type, code):
+    from agent_gateway.channel_manager.web.outbound import HttpSseOutbound
+
+    handler = _TestMessageHandler.create_with_client(client_type())
+    monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())
+    monkeypatch.setattr(handler, "_broadcast_task_global_running", AsyncMock())
+    msg = _chat_send_message(channel_id="web", session_id="web_test")
+    msg.metadata = {"method": "chat.send", "ws_id": "ws-error", "transport": "web-http"}
+    env = e2a_from_agent_fields(
+        request_id=msg.id, channel_id="web", session_id=msg.session_id,
+        req_method=ReqMethod.CHAT_SEND, params=msg.params, metadata=msg.metadata, is_stream=True,
+    )
+    await handler._start_stream_task(msg, env, msg.id)
+    await asyncio.wait_for(handler._stream_tasks[msg.id], timeout=2)
+
+    [error] = await _drain_robot_messages(handler)
+    assert error.id == msg.id
+    assert error.session_id == msg.session_id
+    assert error.metadata["ws_id"] == "ws-error"
+    assert error.payload["event_type"] == "chat.error"
+    assert error.payload["code"] == code
+    assert error.payload["is_complete"] is True
+    assert msg.id not in handler._stream_tasks
+    assert handler._broadcast_task_global_running.await_count == 2
+
+    outbound = HttpSseOutbound(session_id=msg.session_id)
+    assert outbound.accept_frame({"type": "event", "event": error.payload["event_type"], "payload": error.payload})
+    frames = outbound.iter_sse_frames(msg.id)
+    assert (await anext(frames))["event"] == "chat.error"
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(anext(frames), timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["eof", "cancel", "disconnect"])
+async def test_web_busy_recovers_only_newer_agent_idle(monkeypatch, ending):
+    from e2a.wire_codec import encode_agent_chunk_for_wire
+
+    started = asyncio.Event()
+    msg = _chat_send_message(channel_id="web", session_id="web_lost")
+    msg.app_id = "app-1"
+    msg.metadata = {
+        "method": "chat.send", "ws_id": "ws-1", "routing": {"bot_id": "bot-1", "group_id": "org-1"},
+        "query": "message must not enter the recovery request",
+    }
+    if ending == "disconnect":
+        msg.metadata["transport"] = "web-http"
+
+    async def stream(env):
+        chunk = AgentResponseChunk(
+            request_id=env.request_id, channel_id="web",
+            payload={"event_type": "chat.processing_status", "is_processing": True},
+            metadata={"runtime_state_revision": 7},
+        )
+        if ending == "cancel":
+            wire = encode_agent_chunk_for_wire(chunk, response_id=msg.id, sequence=0)
+            wire["session_id"] = msg.session_id
+            await handler._handle_agent_server_push(wire)
+            started.set()
+            await asyncio.Event().wait()
+        else:
+            yield chunk
+            started.set()
+            if ending == "disconnect":
+                raise RuntimeError("AgentServer WebSocket connection closed")
+
+    query = AsyncMock(side_effect=[
+        ConnectionError("reconnecting"),
+        SimpleNamespace(ok=True, payload={"runtime": {"revision": 7, "is_processing": False}}),
+        SimpleNamespace(ok=True, payload={"runtime": {"revision": 11, "is_processing": False}}),
+    ])
+    handler = _TestMessageHandler.create_with_client(SimpleNamespace(send_request_stream=stream, send_request=query))
+    monkeypatch.setattr(recovery, "_RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())
+    monkeypatch.setattr(handler, "_broadcast_task_global_running", AsyncMock())
+    env = e2a_from_agent_fields(
+        request_id=msg.id, channel_id="web", user_id="alice", session_id=msg.session_id,
+        req_method=ReqMethod.CHAT_SEND, params=msg.params, metadata=msg.metadata, is_stream=True,
+    )
+    await handler._start_stream_task(msg, env, msg.id)
+    task = handler._stream_tasks[msg.id]
+    await asyncio.wait_for(started.wait(), 1)
+    if ending == "cancel":
+        task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    await asyncio.gather(*handler._web_status.pending)
+    assert not handler._web_status.active and not handler._web_status.pending
+    assert msg.id not in handler._stream_processing_finished
+    assert query.await_count == 3
+    queries = [call.args[0] for call in query.await_args_list]
+    assert len({msg.id, *(q.request_id for q in queries)}) == 4
+    for q in queries:
+        assert q.method == "session.get_metadata" and q.session_id == msg.session_id
+        assert q.user_id == "alice" and q.channel_context["routing"]["bot_id"] == "bot-1"
+        assert "query" not in q.channel_context and q.params == {"session_id": msg.session_id}
+    messages = await _drain_robot_messages(handler)
+    idle = [m for m in messages if m.payload.get("is_processing") is False]
+    assert [m.metadata.get("delivery_scope") for m in idle] == (
+        [None, "session_live"] if ending == "disconnect" else [None]
+    )
+    for m in idle:
+        assert m.app_id == "app-1" and m.metadata["ws_id"] == "ws-1"
+        assert m.payload["runtime_state_revision"] == 11 and m.payload["is_complete"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["stale", "invalid", "other", "late_push", "timeout"])
+async def test_web_recovery_never_guesses_idle(monkeypatch, case):
+    watcher = recovery.WebStatusRecovery()
+    watcher.active["req"] = recovery.WebChatStatus("sid", "", 7, True)
+    env = SimpleNamespace(request_id="req", user_id="alice", channel_context={})
+
+    async def query(_env):
+        runtime = {"revision": 10, "is_processing": False}
+        if case == "late_push":
+            watcher.observe("req", "sid", {"runtime_state_revision": 11, "is_processing": False}, None)
+        elif case == "timeout":
+            await asyncio.Event().wait()
+        elif case == "stale" and handler.agent_client.send_request.await_count == 1:
+            runtime = {"revision": 11, "is_processing": True}
+        elif case == "invalid":
+            runtime["recovery_pending"] = True
+        elif case == "other":
+            runtime["session_id"] = "other"
+        return SimpleNamespace(ok=True, payload={"runtime": runtime})
+
+    handler = SimpleNamespace(agent_client=SimpleNamespace(send_request=AsyncMock(side_effect=query)),
+                              publish_robot_messages=AsyncMock())
+    monkeypatch.setattr(recovery, "_RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setattr(recovery, "_QUERY_TIMEOUT", 0.05)
+    watcher.finish(handler, env, {})
+    await asyncio.wait_for(asyncio.gather(*watcher.pending), 1)
+    assert handler.agent_client.send_request.await_count == (1 if case == "late_push" else 3)
+    handler.publish_robot_messages.assert_not_awaited()
+    assert not watcher.active and not watcher.pending
+
+
+@pytest.mark.asyncio
+async def test_recovery_has_no_backlog_and_stops_before_first_query(monkeypatch):
+    watcher = recovery.WebStatusRecovery()
+    monkeypatch.setattr(recovery, "_MAX_RECOVERIES", 2)
+    for index in range(3):
+        rid = str(index)
+        watcher.active[rid] = recovery.WebChatStatus("sid", "", 7, True)
+        watcher.finish(Mock(), SimpleNamespace(request_id=rid, user_id="alice", channel_context={}), {})
+    assert set(watcher.active) == {"0", "1"} and len(watcher.pending) == 2
+    await watcher.stop()
+    assert not watcher.active and not watcher.pending
