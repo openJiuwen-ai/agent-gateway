@@ -4,6 +4,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
+import secrets
 from collections.abc import Mapping
 from typing import Any
 
@@ -20,6 +24,8 @@ from agent_gateway.extensions_v2.models import (
     GatewayRequestInput,
 )
 from agent_gateway.extensions_v2.webui.call_context import trusted_connection
+
+logger = logging.getLogger(__name__)
 
 
 def _current_runtime() -> Any | None:
@@ -101,6 +107,172 @@ def _authorize_target_connection(
 def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     """Publish ``ops.gateway.request``, ``ops.gateway.message_normalize`` and the
     read-only connection capabilities."""
+
+    # Cursors are opaque, short-lived tokens signed by this process. Another
+    # gateway worker rejects them as INVALID_CURSOR because it holds no key.
+    cursor_key = secrets.token_bytes(32)
+
+    async def resource_query(ops_view, kind, query=None, cursor=None):
+        from agent_gateway.extensions_v2 import business_models as bm
+        from agent_gateway.extensions_v2.business_runtime import _HANDLER_OWNER, current_invocation
+
+        query = bm.ResourceQuery() if query is None else query
+        if not isinstance(query, bm.ResourceQuery):
+            return bm.Rejected("INVALID_ARGUMENT", "expected ResourceQuery")
+        if type(query.limit) is not int or not 1 <= query.limit <= 1000:
+            return bm.Rejected("INVALID_ARGUMENT", "limit must be between 1 and 1000")
+        connection_id = getattr(query, "connection_id", None)
+        session_id = getattr(query, "session_id", None)
+        instance_id = getattr(query, "instance_id", None)
+        protocol_filter = getattr(query, "protocol", None)
+        for value in (connection_id, session_id, instance_id, protocol_filter):
+            if value is not None and (not isinstance(value, str) or not value):
+                return bm.Rejected("INVALID_ARGUMENT", "query filters must be nonempty text")
+        allowed = {
+            "connections": {"connection_id", "session_id"},
+            "sessions": {"connection_id", "session_id"},
+            "recipients": {"connection_id", "session_id", "protocol"},
+            "targets": {"instance_id"},
+        }[kind]
+        if any(value is not None and name not in allowed
+               for name, value in (
+                   ("connection_id", connection_id),
+                   ("session_id", session_id),
+                   ("instance_id", instance_id),
+                   ("protocol", protocol_filter),
+               )):
+            return bm.Rejected("NOT_SUPPORTED", "filter has no host resource fact")
+        invocation = current_invocation()
+        if invocation is not None:
+            if not invocation.active:
+                return bm.Rejected("FORBIDDEN", "business invocation has ended")
+            binding = invocation.bindings.get(ops_view)
+            if binding is None:
+                return bm.Rejected("FORBIDDEN", "handler is no longer active")
+            activation, value = binding
+            if getattr(activation, "_released", False):
+                return bm.Rejected("INACTIVE_PACKAGE")
+            if _HANDLER_OWNER.get() != (activation, ops_view) or value.context != invocation.trusted_context:
+                return bm.Rejected("FORBIDDEN")
+            if invocation.event_type == "gateway.identity_resolve":
+                return bm.Rejected("FORBIDDEN", "identity has not been established")
+        runtime = _current_runtime()
+        if runtime is None:
+            return bm.Rejected("UNAVAILABLE")
+        scope, error = _caller_scope(ops_view, runtime)
+        if scope is None:
+            return bm.Rejected(error)
+        source_id, identity = scope
+        owner = identity["user_id"]
+        rows = []
+        try:
+            if kind == "targets":
+                from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+
+                client = getattr(runtime.channel, "agent_client", None)
+                if not isinstance(client, ManagedRouter):
+                    return bm.Rejected("NOT_SUPPORTED", "no managed target catalog is bound")
+                if identity.get("identity_source") != "verified":
+                    return bm.Rejected("FORBIDDEN")
+                for record in await client._agent_manager.list_user_agents(owner):
+                    info = record.info
+                    if info.user_id != owner or not info.sandbox_id:
+                        continue
+                    if instance_id is not None and info.sandbox_id != instance_id:
+                        continue
+                    rows.append(bm.TargetResourceView(info.sandbox_id, info.agent_type, info.status.value))
+                page_type = bm.TargetPage
+            else:
+                channel = runtime.channel
+                if not isinstance(getattr(channel, "clients", None), (set, frozenset, list, tuple)):
+                    return bm.Rejected("NOT_SUPPORTED", "no connection catalog is bound")
+                connections = []
+                sessions = {}
+                for view in runtime.connection_views(owner):
+                    cid = None
+                    try:
+                        cid = view["connection_id"]
+                        if not _may_operate(source_id, identity, cid, runtime.connection_identity(cid)):
+                            continue
+                        if connection_id is not None and cid != connection_id:
+                            continue
+                        ws = runtime._connection_by_id(cid)
+                        keys_for = getattr(channel, "routing_keys_for", None)
+                        if callable(keys_for):
+                            sids = {key.session_id for key in keys_for(ws) if key.session_id}
+                        else:
+                            sids = set()
+                        if view.get("session_id"):
+                            sids.add(view["session_id"])
+                        if session_id is not None and session_id not in sids:
+                            continue
+                        connections.append(bm.ConnectionResourceView(
+                            cid, view.get("session_id"), view.get("app_id"),
+                            view.get("agent_mode"), view.get("agent_id"),
+                        ))
+                        for sid in sids:
+                            if session_id is None or sid == session_id:
+                                sessions.setdefault(sid, set()).add(cid)
+                    except Exception:
+                        logger.warning("failed to read gateway connection %s", cid, exc_info=True)
+                        continue
+                if kind == "connections":
+                    rows = connections
+                    page_type = bm.ConnectionPage
+                elif kind == "sessions":
+                    rows = [bm.SessionResourceView(sid, tuple(sorted(cids))) for sid, cids in sessions.items()]
+                    page_type = bm.SessionPage
+                else:
+                    protocol = getattr(channel, "channel_id", None)
+                    if not isinstance(protocol, str) or not protocol:
+                        return bm.Rejected("NOT_SUPPORTED", "no recipient protocol fact is bound")
+                    if protocol_filter is None or protocol_filter == protocol:
+                        for view in connections:
+                            bound = [sid for sid, cids in sessions.items() if view.connection_id in cids]
+                            for sid in sorted(bound) if bound else [None]:
+                                rows.append(bm.RecipientResourceView(protocol, view.connection_id, sid))
+                    page_type = bm.RecipientPage
+        except Exception:
+            logger.warning("failed to read gateway resource catalog", exc_info=True)
+            return bm.Rejected("UNAVAILABLE", "resource catalog could not be read")
+        rows.sort(key=repr)
+        caller = runtime.caller_for(ops_view)
+        fingerprint = hashlib.sha256(repr((
+            kind, connection_id, session_id, instance_id, protocol_filter,
+            source_id, identity.get("identity_source"), owner,
+            id(getattr(caller, "activation", ops_view)), rows,
+        )).encode()).hexdigest()
+        offset = 0
+        if cursor is not None:
+            if not isinstance(cursor, str):
+                return bm.Rejected("INVALID_CURSOR")
+            parts = cursor.split(":")
+            if (len(parts) != 2 or not parts[0].isascii() or not parts[0].isdigit()
+                    or len(parts[0]) > 10 or len(parts[1]) != 64
+                    or any(char not in "0123456789abcdef" for char in parts[1])):
+                return bm.Rejected("INVALID_CURSOR")
+            offset = int(parts[0])
+            expected = hmac.new(cursor_key, f"{fingerprint}:{offset}".encode(), "sha256").hexdigest()
+            if not hmac.compare_digest(parts[1], expected) or not 0 < offset < len(rows):
+                return bm.Rejected("INVALID_CURSOR", "cursor is unknown or stale")
+        end = offset + query.limit
+        next_cursor = None
+        if end < len(rows):
+            signature = hmac.new(cursor_key, f"{fingerprint}:{end}".encode(), "sha256").hexdigest()
+            next_cursor = f"{end}:{signature}"
+        return page_type(tuple(rows[offset:end]), next_cursor)
+
+    async def connections(ops_view, query=None, cursor=None):
+        return await resource_query(ops_view, "connections", query, cursor)
+
+    async def sessions(ops_view, query=None, cursor=None):
+        return await resource_query(ops_view, "sessions", query, cursor)
+
+    async def recipients(ops_view, query=None, cursor=None):
+        return await resource_query(ops_view, "recipients", query, cursor)
+
+    async def targets(ops_view, query=None, cursor=None):
+        return await resource_query(ops_view, "targets", query, cursor)
 
     async def gateway_request(
         ops_view: EventHandlerOps,
@@ -201,6 +373,10 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
             "message_normalize": gateway_normalize,
             "request": gateway_request,
             "connections": gateway_connections,
+            "query_connections": connections,
+            "sessions": sessions,
+            "recipients": recipients,
+            "targets": targets,
             "identity": gateway_identity,
             "send": gateway_send,
             "close": gateway_close,
