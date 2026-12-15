@@ -494,3 +494,11 @@ Gateway 消费仅用于结束传输的 `is_complete: true` 标记，不将其发
 
 - [返回文档首页](../../README.md)
 - [返回项目首页](../../../README.zh.md)
+
+## 定时执行预算与运行身份
+
+调度器在分配本次执行的 session 后，把任务实际 `timeout_seconds`、`job_id`、`run_id` 和 `timezone` 同时写入 `params.cron` 与 `channel_context.cron`。WS 保留该上下文；REST/SSE 映射为 `X-Cron-Meta`，AgentServer 重建为请求 `metadata.cron`。任务外层超时仍由 Gateway 管理，AgentServer 可以采用更严格的服务端预算。
+
+需要 AgentServer 执行检查点隔离等状态变更时，两端配置相同的 `JIUWENSWARM_CRON_RUN_SECRET`，并在 AgentServer 显式启用 cron_guard。Gateway 使用既有 v1 契约：`HMAC-SHA256(secret, "cron-run|<run_id>|<job_id>|<session_id>")`，以十六进制 `run_token` 传递。它绑定本次运行与执行会话，不签署任意预算，也不替代链路鉴权。不要在日志中输出共享密钥。AgentServer 自定义密钥环境变量名时，仍需把同一密钥配置到 Gateway 的此默认变量。
+
+未配置密钥时不发送 token；AgentServer 仅可收紧预算，不应把该运行视为已验证身份或据此修改检查点。普通用户在定时会话中的后续消息不由本调度入口签名。

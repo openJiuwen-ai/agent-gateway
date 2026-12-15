@@ -67,6 +67,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261204_1115_etcd_watch_reload_retry](cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
 | [B_20261204_1517_workspace_result_push_retry](cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
+| [B_20261215_1125_scheduled_run_identity](cron/B_20261215_1125_scheduled_run_identity.md) | B | 定时执行透传真实任务预算与会话绑定身份 | alan_cheng | 无独立 D：修复既有 Swarm cron_guard v1 契约的生产方缺口，用户已授权跨仓修复，不新增公开协议。 |
 
 <a id="module-enterprise-user_plane_auth"></a>
 
