@@ -100,3 +100,56 @@ def test_bool_still_numeric_group_with_float_semantics():
     """bool（int 子类但不走纯 int 短路）与 int/float 同数值组比较正常。"""
     rows = [{"id": 1, "v": True}, {"id": 2, "v": 3}, {"id": 3, "v": 0.5}]
     assert _ids(sort_by_order(rows, "v")) == [3, 1, 2]
+
+
+def test_large_integer_strings_and_high_precision_decimals_ordered_exactly():
+    """数值字符串与 Decimal 不得经 float() 丢精度（检视意见）。
+
+    float() 把 2^53 以上整数串与高精度小数映射成相同 key，稳定排序退回
+    输入顺序、静默错序；转 Decimal 后精确比较。
+    """
+    from decimal import Decimal
+
+    base = 2 ** 53  # 9007199254740992，超过即无法精确表示为 float
+    rows = [
+        {"id": 1, "v": str(base + 1)},
+        {"id": 2, "v": str(base)},
+        {"id": 3, "v": str(base + 2)},
+    ]
+    assert _ids(sort_by_order(rows, "v")) == [2, 1, 3]
+    assert _ids(sort_by_order(rows, "v DESC")) == [3, 1, 2]
+
+    rows2 = [
+        {"id": 1, "v": Decimal("1.0000000000000000002")},
+        {"id": 2, "v": Decimal("1.0000000000000000001")},
+    ]
+    assert _ids(sort_by_order(rows2, "v")) == [2, 1]
+
+
+def test_mixed_int_string_decimal_exact_order():
+    """int / 数值串 / Decimal 混排在数值组内按精确数值序比较。"""
+    from decimal import Decimal
+
+    rows = [
+        {"id": 1, "v": "9007199254740993"},
+        {"id": 2, "v": 9007199254740992},
+        {"id": 3, "v": Decimal("9007199254740992.5")},
+    ]
+    assert _ids(sort_by_order(rows, "v")) == [2, 3, 1]
+
+
+def test_naive_and_aware_datetimes_do_not_crash():
+    """同一列混入 naive 与 aware datetime 不再抛 TypeError（检视意见）。
+
+    aware 归一为 UTC naive 后与 naive 原生可比较；降级顺序确定且稳定。
+    """
+    from datetime import datetime, timezone
+
+    naive_10 = datetime(2026, 1, 15, 10, 0)
+    aware_09 = datetime(2026, 1, 15, 9, 0, tzinfo=timezone.utc)
+    aware_11 = datetime(2026, 1, 15, 11, 0, tzinfo=timezone.utc)
+
+    rows = [{"id": 1, "ts": naive_10}, {"id": 2, "ts": aware_09}, {"id": 3, "ts": aware_11}]
+    # 修复前：naive 与 aware 比较抛 TypeError
+    assert _ids(sort_by_order(rows, "ts")) == [2, 1, 3]
+    assert _ids(sort_by_order(rows, "ts DESC")) == [3, 1, 2]

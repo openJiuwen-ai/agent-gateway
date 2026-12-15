@@ -12,11 +12,34 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from agent_gateway.common.utils import logger
 
 _SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class _ComparableValue:
+    """富类型组内的比较包装：优先原生比较，不可比较时退化为字符串序。
+
+    同一列混入 naive 与 aware datetime（或其他不可比较对象）时，sorted 会抛
+    TypeError；字符串序是确定且稳定的降级（检视意见）。aware datetime 先
+    归一为 UTC naive，使同一列内的时刻排序保持正确。
+    """
+
+    __slots__ = ("value",)
+
+    def __init__(self, value: Any) -> None:
+        if isinstance(value, datetime) and value.tzinfo is not None:
+            value = value.astimezone(timezone.utc).replace(tzinfo=None)
+        self.value = value
+
+    def __lt__(self, other: "_ComparableValue") -> bool:
+        try:
+            return bool(self.value < other.value)
+        except TypeError:
+            return str(self.value) < str(other.value)
 
 # foundation ``list_records`` 默认 limit=100；此处分页拉取全表行。
 # _PAGE_SIZE：单页行数；_TOTAL_LIMIT：安全上限，防止异常大表撑爆内存。
@@ -95,24 +118,26 @@ def sort_by_order(rows: list[dict[str, Any]], order_by: str) -> list[dict[str, A
         value = row.get(field)
         if value is None:
             return (-1, 0)
-        if type(value) is int:
-            # 纯 int 短路保留原值：float() 对超过 2^53 的整数（64 位雪花 ID、
-            # 纳秒级时间戳）会丢失精度，相邻整数映射到同一个 key，稳定排序
-            # 退回输入顺序、静默错序（检视意见）。bool 是 int 子类但不属于
-            # 此分支（type 精确匹配），走 float 得 0.0/1.0，与 int/float 的
-            # 数值组互比精确且不引入 TypeError。
-            return (0, value)
-        try:
-            # float 而非 int：int("50")/int(Decimal("1.2")) 会截断失序，
-            # int(float("inf")) 抛 OverflowError；float 对三者都保序且不抛
+        # 数值组内的 key 全部精确：int / Decimal 保留原值，数值串转 Decimal，
+        # 避免 float() 对超过 2^53 的整数（雪花 ID、纳秒时间戳）或高精度小数
+        # 丢精度导致相邻值同 key、稳定排序静默错序（检视意见）。int↔float↔
+        # Decimal 在 Python 中精确互比，不引入 TypeError。
+        if isinstance(value, bool):
+            # bool 是 int 子类：保持数值组语义（False/True → 0.0/1.0）
             return (0, float(value))
-        except (TypeError, ValueError, OverflowError):
-            pass
+        if type(value) is int:
+            return (0, value)
+        if isinstance(value, (float, Decimal)):
+            return (0, value)
         if isinstance(value, str):
-            return (1, value)
+            try:
+                return (0, Decimal(value))
+            except (InvalidOperation, ValueError):
+                return (1, value)
         # 其余富类型（datetime / date / uuid 等）按类型名分组，组内保留
-        # 原生比较：混时区 datetime 按时刻排序，不会被降级成字典序。
-        return (2, type(value).__name__, value)
+        # 原生比较；naive/aware datetime 等不可比较形态退化为字符串序，
+        # 任何混合形态都不再抛 TypeError（检视意见）。
+        return (2, type(value).__name__, _ComparableValue(value))
 
     return sorted(rows, key=_key, reverse=reverse)
 
