@@ -44,6 +44,23 @@ logger = logging.getLogger(__name__)
 # 列表/调度等批量路径查询"项目准入"闸门时的最大并发数。
 _GATE_QUERY_CONCURRENCY = 8
 
+# 任务删除时通知清理的后台任务强引用（asyncio 仅弱引用裸任务）。
+_delete_notify_tasks: set[asyncio.Task[None]] = set()
+
+
+async def _safe_delete_job_notifications(job_id: str) -> None:
+    """任务删除后清理其完成通知（best-effort）。"""
+    try:
+        from agent_gateway.notifications.store import delete_notifications_for_job
+
+        await delete_notifications_for_job(job_id=job_id)
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "[Notify] delete notifications for job failed job=%s",
+            job_id,
+            exc_info=True,
+        )
+
 
 def _login_credential_ref_from_session(auth_session: str) -> str:
     """从服务端登录会话取华为账号身份，派生登录免费模型的凭据句柄绑定。
@@ -1072,6 +1089,11 @@ class CronController:
         deleted = await self._store.delete_job(job_id, force=force)
         if deleted:
             await self._scheduler.reload()
+            # 任务删除联动清理其完成通知：通知的跳转入口系于任务，
+            # 任务没了通知即成孤儿（best-effort，不阻塞删除返回）。
+            task = asyncio.create_task(_safe_delete_job_notifications(job_id))
+            _delete_notify_tasks.add(task)
+            task.add_done_callback(_delete_notify_tasks.discard)
         return deleted
 
     async def toggle_job(

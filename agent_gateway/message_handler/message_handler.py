@@ -5018,6 +5018,62 @@ class MessageHandler(ABC):
         self._maybe_release_team_busy_affinity(session_id, payload)
         return True
 
+    async def _notify_session_turn_finished(
+        self,
+        session_id: str | None,
+        request_id: str,
+        result: str,
+        request_metadata: Any,
+    ) -> None:
+        """会话轮完成通知（best-effort）：仅 web 归属人可见，定时任务轮由调度器侧负责。
+
+        定时任务判定用请求 metadata 的 cron 标记（wire 层注入
+        ``_jiuwenswarm_cron_owner_user_id``）。非 team 模式下 exec 会话
+        id 不带 ``cron_`` 前缀，前缀判据会漏判导致同一任务在铃铛出现
+        两条通知（网关 session_turn 一条 + 调度器 cron_run 一条，幂等键不同）。
+        """
+        sid = str(session_id or "").strip()
+        rid = str(request_id or "").strip()
+        if not sid or not rid:
+            return
+        meta = request_metadata if isinstance(request_metadata, dict) else {}
+        cron_owner = str(
+            meta.get("_jiuwenswarm_cron_owner_user_id") or ""
+        ).strip()
+        if cron_owner or meta.get(CRON_SESSION_STREAM_KEY) or sid.startswith("cron_"):
+            return
+        routing = meta.get("routing") if isinstance(meta.get("routing"), dict) else {}
+        owner = str(
+            routing.get("user_id") or meta.get("user_id") or ""
+        ).strip()
+        if not owner:
+            return
+        label = {
+            "completed": "已完成",
+            "aborted": "已中止",
+            "failed": "执行失败",
+            "awaiting_approval": "等待确认",
+        }.get(result, "已完成")
+        title = f"会话任务{label}"
+        try:
+            from agent_gateway.notifications import store as notification_store
+
+            await notification_store.record_notification(
+                user_id=owner,
+                source="session_turn",
+                result=result,
+                title=title,
+                session_id=sid,
+                request_id=rid,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[Notify] session turn notify failed session=%s request=%s",
+                sid,
+                rid,
+                exc_info=True,
+            )
+
     def _maybe_release_team_busy_affinity(
         self,
         session_id: str | None,
@@ -6568,6 +6624,8 @@ class MessageHandler(ABC):
         has_processing_status_false = False
         track_cron_resume = self._is_permission_resume(env, session_id)
         saw_another_pause = False
+        saw_chat_error = False
+        awaiting_user_input_pause = False
         forwarded_processing_false = False
         _proc_count = 0
         logger.debug(
@@ -6681,6 +6739,24 @@ class MessageHandler(ABC):
                         if payload.get("is_processing") is False and owns_status:
                             has_processing_status_false = True
                             forwarded_processing_false = True
+                            # 完成通知：AgentServer 权威收口信号（best-effort）。
+                            await self._notify_session_turn_finished(
+                                session_id, rid,
+                                "failed" if saw_chat_error else "completed",
+                                request_metadata,
+                            )
+                    elif event_type == "chat.invocation_paused" or payload.get(
+                        "awaiting_user_input"
+                    ):
+                        if not awaiting_user_input_pause:
+                            awaiting_user_input_pause = True
+                            # 等待确认通知（best-effort）：轮次暂停等用户回复。
+                            await self._notify_session_turn_finished(
+                                session_id, f"{rid}:waiting", "awaiting_approval",
+                                request_metadata,
+                            )
+                    elif event_type == "chat.error":
+                        saw_chat_error = True
                     elif event_type == "chat.processing_status_deferred":
                         # Internal placeholder from the cluster-mode
                         # follow-up short stream: the real round-complete
@@ -6838,6 +6914,13 @@ class MessageHandler(ABC):
                     "[MessageHandler] 该 session 流式任务已结束（cancelled=%s），已发送 is_processing=false: session_id=%s",
                     cancelled,
                     session_id,
+                )
+                # 完成通知：网关兜底收口信号（best-effort）。
+                await self._notify_session_turn_finished(
+                    session_id,
+                    rid,
+                    "aborted" if cancelled else ("failed" if saw_chat_error else "completed"),
+                    request_metadata,
                 )
 
     def _register_stream_consumer(

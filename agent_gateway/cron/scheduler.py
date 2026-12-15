@@ -1810,6 +1810,52 @@ class CronSchedulerService:
             raise RuntimeError("cron session.create returned empty session_id")
         return session_id
 
+    async def _notify_run_finished(
+        self,
+        job: CronJob,
+        state: CronRunState,
+        status: str,
+        artifacts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """任务终态/等待确认通知（best-effort，归属人为任务创建者）。"""
+        owner = str(getattr(job, "user_id", None) or "").strip()
+        if not owner or not (state.exec_session_id or "").strip():
+            return
+        waiting = status == "awaiting_approval"
+        label = {
+            "succeeded": "已完成",
+            "failed": "执行失败",
+            "skipped": "已跳过",
+            "awaiting_approval": "等待确认",
+        }.get(status, "已完成")
+        try:
+            from agent_gateway.notifications import store as notification_store
+
+            await notification_store.record_notification(
+                user_id=owner,
+                source="cron_run",
+                result="failed" if status in ("failed", "skipped") else (
+                    "awaiting_approval" if waiting else "completed"
+                ),
+                title=f"定时任务「{job.name}」{label}",
+                session_id=state.exec_session_id or "",
+                request_id=state.run_id,
+                run_id=state.run_id,
+                job_id=job.id,
+                job_name=job.name,
+                artifacts=artifacts,
+                # 身份三元组随任务路由：跨租户同名用户的通知互不可见。
+                group_id=getattr(job, "group_id", None),
+                bot_id=getattr(job, "bot_id", None),
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[Notify] cron run notify failed job=%s run_id=%s",
+                job.id,
+                state.run_id,
+                exc_info=True,
+            )
+
     async def _notify_web_run(
         self, job: CronJob, state: CronRunState, *, phase: str, notify: bool = False,
     ) -> None:
@@ -2784,6 +2830,10 @@ class CronSchedulerService:
                     await self._notify_web_run(
                         job, state, phase="paused" if state.status == "awaiting_approval" else "finished",
                     )
+                    # 完成通知：写给任务创建者（仅 owner 可见）；等待确认与终态
+                    # 各自成一条（request_id 以 run_id 区分，幂等不叠）。
+                    if state.status in ("succeeded", "failed", "skipped", "awaiting_approval"):
+                        await self._notify_run_finished(job, state, state.status)
                 if not state.pushed_final and state.result_text and not cancelled_lifecycle:
                     logger.info(
                         "[Cron] scheduling push_update after agent finished "

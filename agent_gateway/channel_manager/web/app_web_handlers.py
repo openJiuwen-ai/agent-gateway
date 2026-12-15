@@ -5382,6 +5382,91 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                     jobs = filtered
         await channel.send_response(ws, req_id, ok=True, payload={"jobs": jobs})
 
+    async def _notification_list(ws, req_id, params, session_id, user_id=None):
+        """读当前用户通知。连接级身份权威优先；无连接身份时（REST）才取 params。"""
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        user_id = str(user_id or params.get("user_id") or "").strip()
+        if not user_id:
+            await channel.send_response(ws, req_id, ok=False, error="user_id is required", code="BAD_REQUEST")
+            return
+        routing = getattr(ws, "_web_routing", None)
+        group_id = str((routing or {}).get("group_id") or params.get("group_id") or "").strip() or None
+        bot_id = str((routing or {}).get("bot_id") or params.get("bot_id") or "").strip() or None
+        since = str(params.get("since") or "").strip()
+        unread_raw = params.get("unread_only")
+        unread_only = unread_raw is True or str(unread_raw or "").strip().lower() in ("1", "true", "yes", "on")
+        try:
+            limit = int(params.get("limit") or 20)
+        except (TypeError, ValueError):
+            limit = 20
+        from agent_gateway.notifications.store import list_notifications
+
+        payload = await list_notifications(
+            user_id=user_id,
+            since=since,
+            unread_only=unread_only,
+            limit=limit,
+            group_id=group_id,
+            bot_id=bot_id,
+        )
+        await channel.send_response(ws, req_id, ok=True, payload=payload)
+
+    async def _notification_read(ws, req_id, params, session_id, user_id=None):
+        """标记通知已读：body.ids（nid 列表）或 body.all。"""
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        user_id = str(user_id or params.get("user_id") or "").strip()
+        if not user_id:
+            await channel.send_response(ws, req_id, ok=False, error="user_id is required", code="BAD_REQUEST")
+            return
+        routing = getattr(ws, "_web_routing", None)
+        group_id = str((routing or {}).get("group_id") or params.get("group_id") or "").strip() or None
+        bot_id = str((routing or {}).get("bot_id") or params.get("bot_id") or "").strip() or None
+        raw_ids = params.get("ids")
+        ids = [str(x).strip() for x in raw_ids if str(x or "").strip()] if isinstance(raw_ids, list) else []
+        mark_all = params.get("all") is True or (
+            str(params.get("all") or "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        if not ids and not mark_all:
+            await channel.send_response(ws, req_id, ok=False, error="ids or all is required", code="BAD_REQUEST")
+            return
+        from agent_gateway.notifications.store import mark_read
+
+        marked = await mark_read(
+            user_id=user_id, ids=ids, mark_all=mark_all, group_id=group_id, bot_id=bot_id,
+        )
+        await channel.send_response(ws, req_id, ok=True, payload={"marked": marked})
+
+    async def _notification_delete(ws, req_id, params, session_id, user_id=None):
+        """删除通知：body.ids（nid 列表）或 body.all（一键清空）。"""
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        user_id = str(user_id or params.get("user_id") or "").strip()
+        if not user_id:
+            await channel.send_response(ws, req_id, ok=False, error="user_id is required", code="BAD_REQUEST")
+            return
+        routing = getattr(ws, "_web_routing", None)
+        group_id = str((routing or {}).get("group_id") or params.get("group_id") or "").strip() or None
+        bot_id = str((routing or {}).get("bot_id") or params.get("bot_id") or "").strip() or None
+        raw_ids = params.get("ids")
+        ids = [str(x).strip() for x in raw_ids if str(x or "").strip()] if isinstance(raw_ids, list) else []
+        delete_all = params.get("all") is True or (
+            str(params.get("all") or "").strip().lower() in ("1", "true", "yes", "on")
+        )
+        if not ids and not delete_all:
+            await channel.send_response(ws, req_id, ok=False, error="ids or all is required", code="BAD_REQUEST")
+            return
+        from agent_gateway.notifications.store import delete_notifications
+
+        deleted = await delete_notifications(
+            user_id=user_id, ids=ids, delete_all=delete_all, group_id=group_id, bot_id=bot_id,
+        )
+        await channel.send_response(ws, req_id, ok=True, payload={"deleted": deleted})
+
     async def _cron_job_meta(ws, req_id, params, session_id):
         cc = _get_cron()
         if cc is None:
@@ -6234,6 +6319,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("channel.wechat.set_conf", _channel_wechat_set_conf)
     channel.register_method("channel.wechat.get_login_ui", _channel_wechat_get_login_ui)
     channel.register_method("channel.wechat.unbind", _channel_wechat_unbind)
+    channel.register_method("notification.list", _notification_list)
+    channel.register_method("notification.read", _notification_read)
+    channel.register_method("notification.delete", _notification_delete)
     channel.register_method("cron.job.list", _cron_job_list)
     channel.register_method("cron.job.meta", _cron_job_meta)
     channel.register_method("cron.job.get", _cron_job_get)
