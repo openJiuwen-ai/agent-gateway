@@ -19,6 +19,7 @@ generated: true
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
+| [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
@@ -85,6 +86,14 @@ generated: true
 | [B_20261209_1436_enterprise_export_download](bugfix/channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 
+<a id="module-common"></a>
+
+## common
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
+
 <a id="module-cron"></a>
 
 ## cron
@@ -94,6 +103,7 @@ generated: true
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [B_20261204_1115_etcd_watch_reload_retry](bugfix/cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
 | [B_20261204_1517_workspace_result_push_retry](bugfix/cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
+| [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [S_01_workspace_placement](specs/agentos/S_01_workspace_placement.md) | S | 一体机 workspace 归属规约 | Yoggaboomin | — |
 
 <a id="module-enterprise"></a>
