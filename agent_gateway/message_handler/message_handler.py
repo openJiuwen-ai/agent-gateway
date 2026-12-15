@@ -87,6 +87,7 @@ from agent_gateway.message_handler.prompts.security_review_prompt import (
     _run_security_review_git,
     build_security_review_prompt,
 )
+from agent_gateway.message_handler.web_status_recovery import WebChatStatus, WebStatusRecovery
 from agent_gateway.routing.agent_request_timeout import (
     send_agent_request_with_timeout,
 )
@@ -446,6 +447,7 @@ class MessageHandler(ABC):
         self._stream_team_ids: dict[str, str] = {}  # request_id -> targeted expert
         self._stream_metadata: dict[str, dict[str, Any] | None] = {}  # request_id -> request metadata
         self._stream_processing_finished: set[str] = set()
+        self._web_status = WebStatusRecovery()
         # AgentServer server_push frames only carry request_id. Keep the
         # authenticated owner so cron mutations and reverse E2A stay routed.
         self._stream_user_ids: dict[str, str] = {}
@@ -4253,6 +4255,8 @@ class MessageHandler(ABC):
         self._mirror_cron_live_file_push(out)
         await self.publish_robot_messages(out)
         if isinstance(chunk.payload, dict):
+            if chunk.channel_id == "web" and chunk.payload.get("event_type") == "chat.processing_status":
+                self._web_status.observe(rid, session_id, chunk.payload, wmd)
             self._maybe_release_team_busy_affinity(session_id, chunk.payload)
         logger.debug(
             "[MessageHandler] server_push 已写入 robot_messages: request_id=%s channel_id=%s app_id=%s",
@@ -6571,6 +6575,9 @@ class MessageHandler(ABC):
             rid, channel_id, session_id,
             extra={"session_id": session_id} if session_id else {},
         )
+        tracked_session = session_id if agent_session_status and emit_processing_status else None
+        if tracked_session:
+            self._web_status.active[rid] = WebChatStatus(tracked_session, stream_app_id)
         try:
             with trace_stage("preprocess.login_owner"):
                 await self._apply_session_login_owner(env)
@@ -6669,6 +6676,8 @@ class MessageHandler(ABC):
                     ):
                         saw_another_pause = True
                     if event_type == "chat.processing_status":
+                        if tracked_session and owns_status:
+                            self._web_status.observe(rid, session_id, payload, chunk.metadata)
                         if payload.get("is_processing") is False and owns_status:
                             has_processing_status_false = True
                             forwarded_processing_false = True
@@ -6749,6 +6758,8 @@ class MessageHandler(ABC):
                     env, session_id, request_metadata, exc,
                 )
         finally:
+            if tracked_session:
+                self._web_status.finish(self, env, request_metadata)
             if self._cron_permission_resume_settled(
                 tracking=track_cron_resume,
                 cancelled=cancelled,
@@ -6791,7 +6802,7 @@ class MessageHandler(ABC):
                 # Fallback cleanup when stream exits unexpectedly without evolution end signal.
                 self._evolution_approval.clear_session_in_progress(session_id)
             # EOF, cancellation and transport errors only end this request.
-            # Web chat relies on AgentServer revisions, even after a disconnect.
+            # Web chat recovers missing revisions independently of stream cleanup.
             _will_broadcast = (
                 not agent_session_status
                 and emit_processing_status
@@ -7377,6 +7388,7 @@ class MessageHandler(ABC):
             self._runtime_wake_handler = None
             self._previous_runtime_wake_handler = None
 
+        await self._web_status.stop()
         # 取消所有流式任务
         for rid, task in list(self._stream_tasks.items()):
             if not task.done():

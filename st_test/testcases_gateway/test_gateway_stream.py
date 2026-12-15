@@ -43,7 +43,10 @@ def test_chat_send_relays_agent_status_after_final(gateway_ws, stub_agent_server
         {"event_type": "chat.final", "content": "hello"},
         {"event_type": "chat.processing_status", "is_processing": False, "runtime_state_revision": 11},
     ))
+    _assert_status_after_final(gateway_ws, rid, session_id)
 
+
+def _assert_status_after_final(gateway_ws, rid: str, session_id: str) -> None:
     frames = gateway_ws.request(
         "chat.send", {"content": "hello", "session_id": session_id}, rid=rid, is_stream=True,
     )
@@ -63,3 +66,22 @@ def test_chat_send_relays_agent_status_after_final(gateway_ws, stub_agent_server
         (True, 7), (False, 11),
     ]
     assert all(state["session_id"] == session_id and state["request_id"] == rid for state in states)
+
+
+def test_missing_web_terminal_recovers_agent_revision(gateway_ws, stub_agent_server, monkeypatch) -> None:
+    from testcases_gateway import stub_agent_server as agent
+
+    rid, sid = "st-stream-lost", "st-session-lost"
+    monkeypatch.setitem(stub_agent_server.stream_payloads, rid, (
+        {"event_type": "chat.processing_status", "is_processing": True, "runtime_state_revision": 7},
+        {"event_type": "chat.final", "content": "done"},
+    ))
+    monkeypatch.setitem(agent._UNARY_PAYLOADS, "session.get_metadata", {
+        "session_id": sid, "runtime": {"revision": 11, "is_processing": False},
+    })
+    _assert_status_after_final(gateway_ws, rid, sid)
+    [query] = [
+        req for req in stub_agent_server.requests
+        if req.get("method") == "session.get_metadata" and req.get("session_id") == sid
+    ]
+    assert query["request_id"] != rid and not query["is_stream"]
