@@ -122,7 +122,7 @@ def cron_team_round_has_active_members(state: dict[str, Any]) -> bool:
     return bool(active_members) if isinstance(active_members, dict) else False
 
 
-def _round_has_in_flight_work(state: dict[str, Any]) -> bool:
+def cron_team_round_has_in_flight_work(state: dict[str, Any]) -> bool:
     return (
         "running" in state.get("workflow_statuses", {}).values()
         or cron_team_round_has_open_tasks(state)
@@ -201,7 +201,7 @@ def cron_team_round_should_end(
     chunk_complete: bool = False,
 ) -> bool:
     """Check the whole round regardless of whether the current chunk ends a stream."""
-    if state.get("waiting_user") or _round_has_in_flight_work(state):
+    if state.get("waiting_user") or cron_team_round_has_in_flight_work(state):
         return False
     if state.get("workflow_completed") and state.get("leader_final_after_workflow"):
         return True
@@ -227,7 +227,7 @@ def _apply_team_task_event(state: dict[str, Any], nested: dict[str, Any]) -> Non
         (".completed", ".cancelled", ".failed", ".verified")
     ):
         open_tasks.pop(task_id, None)
-    elif task_type.endswith(".created"):
+    elif task_type.endswith((".created", ".started", ".claimed")):
         state["tasks_ever_created"] = True
         open_tasks[task_id] = True
         _invalidate_round_final(state)
@@ -294,7 +294,7 @@ def apply_cron_team_round_event(state: dict[str, Any], event: dict[str, Any]) ->
             and not is_cron_leader_placeholder_text(content)
         ):
             state["leader_text"] = content.strip()
-            if _round_has_in_flight_work(state):
+            if cron_team_round_has_in_flight_work(state):
                 return
             if state.get("workflow_completed"):
                 state["leader_final_after_workflow"] = True

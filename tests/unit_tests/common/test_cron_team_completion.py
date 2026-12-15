@@ -72,13 +72,34 @@ def test_new_work_invalidates_previous_workflow_final(start: dict[str, Any], fin
     assert cron_team_round_should_end(state)
 
 
-def test_paused_workflow_is_not_blocked_by_its_mirrored_tasks_and_members() -> None:
+@pytest.mark.parametrize("task_type", ["team.task.started", "team.task.claimed"])
+def test_resumed_task_requires_completion_and_a_new_summary(task_type: str) -> None:
+    state = new_cron_team_round_state()
+    apply_cron_team_round_event(state, _workflow("greeting", "completed"))
+    apply_cron_team_round_event(state, {"event_type": "chat.final", "content": "Greeting ready."})
+    for event in (
+        {
+            "event_type": "team.task",
+            "event": {"type": task_type, "task_id": "slides", "status": "in_progress"},
+        },
+        {"event_type": "chat.final", "content": "Slides still running."},
+        {"event_type": "team.task", "event": {"type": "team.task.completed", "task_id": "slides"}},
+    ):
+        apply_cron_team_round_event(state, event)
+        assert not cron_team_round_should_end(state)
+
+    apply_cron_team_round_event(state, {"event_type": "chat.final", "content": "Greeting and slides ready."})
+    assert cron_team_round_should_end(state)
+
+
+@pytest.mark.parametrize("task_type", ["team.task.created", "team.task.started", "team.task.claimed"])
+def test_paused_workflow_is_not_blocked_by_its_mirrored_tasks_and_members(task_type: str) -> None:
     state = new_cron_team_round_state()
     for event in (
         _workflow("slides", "running"),
         {
             "event_type": "team.task",
-            "event": {"type": "team.task.created", "task_id": "phase", "workflow_run_id": "slides"},
+            "event": {"type": task_type, "task_id": "phase", "workflow_run_id": "slides"},
         },
         {
             "event_type": "team.member",
