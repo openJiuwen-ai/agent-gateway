@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
 from abc import ABC
 from dataclasses import dataclass, replace
@@ -5065,6 +5066,9 @@ class MessageHandler(ABC):
                 title=title,
                 session_id=sid,
                 request_id=rid,
+                # 身份三元组随路由：跨租户同名用户的通知互不可见。
+                group_id=str(routing.get("group_id") or "").strip() or None,
+                bot_id=str(routing.get("bot_id") or "").strip() or None,
             )
         except Exception:  # noqa: BLE001
             logger.warning(
@@ -6915,11 +6919,16 @@ class MessageHandler(ABC):
                     cancelled,
                     session_id,
                 )
-                # 完成通知：网关兜底收口信号（best-effort）。
+                # 完成通知：网关兜底收口信号（best-effort）。流自身抛异常
+                # （非 chat.error 协议事件）时 finally 里 exc_info 非空，
+                # 不能报「已完成」。
+                stream_exc = sys.exc_info()[0] is not None
                 await self._notify_session_turn_finished(
                     session_id,
                     rid,
-                    "aborted" if cancelled else ("failed" if saw_chat_error else "completed"),
+                    "aborted" if cancelled else (
+                        "failed" if (saw_chat_error or stream_exc) else "completed"
+                    ),
                     request_metadata,
                 )
 

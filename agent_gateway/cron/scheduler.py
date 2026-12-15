@@ -2831,8 +2831,10 @@ class CronSchedulerService:
                         job, state, phase="paused" if state.status == "awaiting_approval" else "finished",
                     )
                     # 完成通知：写给任务创建者（仅 owner 可见）；等待确认与终态
-                    # 各自成一条（request_id 以 run_id 区分，幂等不叠）。
-                    if state.status in ("succeeded", "failed", "skipped", "awaiting_approval"):
+                    # 各自成一条（request_id 以 run_id 区分，幂等不叠）。取消
+                    # 生命周期（网关关闭/项目归档/任务删除）会把 status 置
+                    # failed，但那不是执行失败，不落通知。
+                    if not cancelled_lifecycle and state.status in ("succeeded", "failed", "skipped", "awaiting_approval"):
                         await self._notify_run_finished(job, state, state.status)
                 if not state.pushed_final and state.result_text and not cancelled_lifecycle:
                     logger.info(

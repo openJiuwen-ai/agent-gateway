@@ -5383,17 +5383,22 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"jobs": jobs})
 
     async def _notification_list(ws, req_id, params, session_id, user_id=None):
-        """读当前用户通知。连接级身份权威优先；无连接身份时（REST）才取 params。"""
+        """读当前用户通知。身份以连接/路由（鉴权门）为准，不取 params。"""
         if not isinstance(params, dict):
             await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
             return
-        user_id = str(user_id or params.get("user_id") or "").strip()
-        if not user_id:
+        # 身份权威链：连接侧用户 > HTTP/WS 路由身份（鉴权门注入 _web_routing）。
+        # params.user_id 是客户端可控值，不作为身份来源，防跨用户读写删。
+        routing = getattr(ws, "_web_routing", None)
+        routing = routing if isinstance(routing, dict) else {}
+        uid = str(user_id or "").strip() or str(routing.get("user_id") or "").strip()
+        if not uid:
             await channel.send_response(ws, req_id, ok=False, error="user_id is required", code="BAD_REQUEST")
             return
-        routing = getattr(ws, "_web_routing", None)
-        group_id = str((routing or {}).get("group_id") or params.get("group_id") or "").strip() or None
-        bot_id = str((routing or {}).get("bot_id") or params.get("bot_id") or "").strip() or None
+        user_id = uid
+        # 组/机器人以路由身份为准（同 _fill_cron_tenant_ids 语义），params 仅兜底收窄。
+        group_id = str(routing.get("group_id") or params.get("group_id") or "").strip() or None
+        bot_id = str(routing.get("bot_id") or params.get("bot_id") or "").strip() or None
         since = str(params.get("since") or "").strip()
         unread_raw = params.get("unread_only")
         unread_only = unread_raw is True or str(unread_raw or "").strip().lower() in ("1", "true", "yes", "on")
@@ -5401,6 +5406,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             limit = int(params.get("limit") or 20)
         except (TypeError, ValueError):
             limit = 20
+        # 上下界钳制：存储层有同款钳制，入口先挡异常值穿透。
+        limit = min(50, max(1, limit))
         from agent_gateway.notifications.store import list_notifications
 
         payload = await list_notifications(
@@ -5418,13 +5425,18 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         if not isinstance(params, dict):
             await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
             return
-        user_id = str(user_id or params.get("user_id") or "").strip()
-        if not user_id:
+        # 身份权威链：连接侧用户 > HTTP/WS 路由身份（鉴权门注入 _web_routing）。
+        # params.user_id 是客户端可控值，不作为身份来源，防跨用户读写删。
+        routing = getattr(ws, "_web_routing", None)
+        routing = routing if isinstance(routing, dict) else {}
+        uid = str(user_id or "").strip() or str(routing.get("user_id") or "").strip()
+        if not uid:
             await channel.send_response(ws, req_id, ok=False, error="user_id is required", code="BAD_REQUEST")
             return
-        routing = getattr(ws, "_web_routing", None)
-        group_id = str((routing or {}).get("group_id") or params.get("group_id") or "").strip() or None
-        bot_id = str((routing or {}).get("bot_id") or params.get("bot_id") or "").strip() or None
+        user_id = uid
+        # 组/机器人以路由身份为准（同 _fill_cron_tenant_ids 语义），params 仅兜底收窄。
+        group_id = str(routing.get("group_id") or params.get("group_id") or "").strip() or None
+        bot_id = str(routing.get("bot_id") or params.get("bot_id") or "").strip() or None
         raw_ids = params.get("ids")
         ids = [str(x).strip() for x in raw_ids if str(x or "").strip()] if isinstance(raw_ids, list) else []
         mark_all = params.get("all") is True or (
@@ -5445,13 +5457,18 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         if not isinstance(params, dict):
             await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
             return
-        user_id = str(user_id or params.get("user_id") or "").strip()
-        if not user_id:
+        # 身份权威链：连接侧用户 > HTTP/WS 路由身份（鉴权门注入 _web_routing）。
+        # params.user_id 是客户端可控值，不作为身份来源，防跨用户读写删。
+        routing = getattr(ws, "_web_routing", None)
+        routing = routing if isinstance(routing, dict) else {}
+        uid = str(user_id or "").strip() or str(routing.get("user_id") or "").strip()
+        if not uid:
             await channel.send_response(ws, req_id, ok=False, error="user_id is required", code="BAD_REQUEST")
             return
-        routing = getattr(ws, "_web_routing", None)
-        group_id = str((routing or {}).get("group_id") or params.get("group_id") or "").strip() or None
-        bot_id = str((routing or {}).get("bot_id") or params.get("bot_id") or "").strip() or None
+        user_id = uid
+        # 组/机器人以路由身份为准（同 _fill_cron_tenant_ids 语义），params 仅兜底收窄。
+        group_id = str(routing.get("group_id") or params.get("group_id") or "").strip() or None
+        bot_id = str(routing.get("bot_id") or params.get("bot_id") or "").strip() or None
         raw_ids = params.get("ids")
         ids = [str(x).strip() for x in raw_ids if str(x or "").strip()] if isinstance(raw_ids, list) else []
         delete_all = params.get("all") is True or (

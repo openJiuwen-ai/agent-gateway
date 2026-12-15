@@ -56,13 +56,14 @@ def _normalize_identity_value(value):
 
 
 def _scope_matches(row, group_id, bot_id):
-    """行身份非空须与查询相等；空=通配。"""
+    """行身份非空须与查询相等；空=通配。查询无身份只看通配行。"""
     q_group = _normalize_identity_value(group_id)
     q_bot = _normalize_identity_value(bot_id)
-    if not q_group and not q_bot:
-        return True
     r_group = _normalize_identity_value(row.get("group_id"))
     r_bot = _normalize_identity_value(row.get("bot_id"))
+    if not q_group and not q_bot:
+        # 查询无身份：只看通配行（行身份非空属于具体租户，跨租户不可见）。
+        return not r_group and not r_bot
     if r_group and q_group and r_group != q_group:
         return False
     if r_bot and q_bot and r_bot != q_bot:
@@ -75,16 +76,12 @@ def _scoped_rows(
     group_id: str | None,
     bot_id: str | None,
 ) -> list[dict[str, Any]]:
-    """按平台身份口径过滤行（行身份为空通配；查询无身份退化为不过滤）。
+    """按平台身份口径过滤行（行身份为空通配；查询无身份只看通配行）。
 
     语义与会话侧身份过滤一致：跨租户同名用户互不可见，
     身份缺失的行任何同名查询可见。
     """
-    q_group = _normalize_identity_value(group_id)
-    q_bot = _normalize_identity_value(bot_id)
-    if not q_group and not q_bot:
-        return rows
-    return [row for row in rows if _scope_matches(row, q_group, q_bot)]
+    return [row for row in rows if _scope_matches(row, group_id, bot_id)]
 
 
 def _retention_days() -> int:
