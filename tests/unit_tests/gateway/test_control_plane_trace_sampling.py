@@ -1,5 +1,7 @@
 """Control-plane RPCs must not open sampled traces."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from agent_gateway import telemetry
@@ -7,7 +9,6 @@ from agent_gateway.telemetry import CONTROL_PLANE_TRACE_METHODS
 
 CONVERSATION_METHODS = ("chat.send", "chat.resume", "chat.user_answer",
                         "chat.interrupt", "chat.swarmflow_reply")
-
 
 
 @pytest.fixture(autouse=True)
@@ -48,25 +49,69 @@ def test_control_plane_methods_are_not_sampled(monkeypatch, method):
     operation.finish("success")
 
 
-def test_control_plane_context_still_reaches_downstream(monkeypatch):
-    """An unsampled operation must still inject a usable, unsampled traceparent."""
+@pytest.mark.parametrize("action,expected", [
+    ("set", True), ("resume", True), (" RESUME ", True),
+    ("get", False), ("pause", False), ("clear", False), ("status", False),
+    (None, False), ("", False), ("untrusted-text", False), (["set"], False), ({}, False),
+])
+def test_queued_goal_classified_before_sampling(monkeypatch, action, expected):
+    _enable_trace(monkeypatch)
+    params = {"objective": "private objective"}
+    if action is not None:
+        params["action"] = action
+    message = SimpleNamespace(type="req", id="goal-1", channel_id="tui", req_method="command.goal",
+                              params=params, is_stream=not expected)
+    operation = telemetry.queue_request_trace(message)
+    assert operation is not None
+    try:
+        assert operation.span.get_span_context().trace_flags.sampled is expected
+        assert operation.span.is_recording()
+        attrs = operation.span.attributes
+        assert attrs["method"] == "command.goal"
+        assert "private objective" not in str(attrs) and "untrusted-text" not in str(attrs)
+        if expected:
+            assert attrs["goal.action"] == action.strip().lower()
+        assert telemetry.queue_request_trace(message) is operation
+        assert params.get("action") == action
+    finally:
+        operation.finish("success")
+
+
+@pytest.mark.parametrize("sampler", ["always_off", "parentbased_traceidratio"])
+def test_goal_execution_respects_disabled_or_zero_sampling(monkeypatch, sampler):
+    monkeypatch.delenv("OTEL_ENABLED", raising=False)
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER", sampler)
+    monkeypatch.setenv("OTEL_TRACES_SAMPLER_ARG", "0")
+    telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
+    operation = telemetry.start_request_trace(
+        "goal-1", "command.goal", channel="web", connection_id="conn", goal_action="set",
+        trace_context={"traceparent": f"00-{'1' * 32}-{'2' * 16}-01"},
+    )
+    assert operation is not None
+    assert not operation.span.get_span_context().trace_flags.sampled
+    operation.finish("success")
+
+
+@pytest.mark.parametrize("action,sampled", [("get", False), ("set", True), ("resume", True), (None, False)])
+def test_goal_sampling_reaches_downstream(monkeypatch, action, sampled):
+    """All goal actions propagate the real parent, including unsampled queries."""
     from agent_gateway.telemetry import inject_request_trace
     from e2a.gateway_normalize import e2a_from_agent_fields
 
     _enable_trace(monkeypatch)
     operation = telemetry.start_request_trace(
-        "req-1", "command.goal", channel="web", connection_id="conn")
+        "req-1", "command.goal", channel="web", connection_id="conn", goal_action=action)
     envelope = e2a_from_agent_fields(
-        request_id="req-1", channel_id="web", req_method="command.goal", params={})
+        request_id="req-1", channel_id="web", req_method="command.goal", params={"action": action})
     with telemetry.bind_request_trace(operation):
         inject_request_trace(envelope)
     operation.finish("success")
 
-    assert envelope.traceparent, "control-plane calls must still carry a parent"
     version, trace_id, span_id, flags = envelope.traceparent.split("-")
     assert version == "00"
-    assert trace_id == format(operation.span.get_span_context().trace_id, "032x")
-    assert int(flags, 16) & 0x01 == 0, "sampled bit must be clear for control-plane"
+    assert trace_id == operation.trace_id
+    assert int(span_id, 16) == operation.span.get_span_context().span_id
+    assert bool(int(flags, 16) & 1) is sampled
 
 
 def test_plane_sampler_ignores_non_request_spans(monkeypatch):

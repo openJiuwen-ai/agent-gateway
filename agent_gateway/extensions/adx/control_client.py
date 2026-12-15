@@ -27,7 +27,7 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     AgentGenerationMismatchError, AgentFailedError, AgentCreateUncertainError,
     TRACE_ID_HEADER, bind_southbound_trace_id,
 )
-from agent_gateway.telemetry import trace_operation
+from agent_gateway.telemetry import TraceOperation, current_request_trace, trace_operation
 from agent_gateway.trace_context import outbound_trace_headers, resolve_trace_id
 
 
@@ -113,12 +113,12 @@ class AdxControlClient:
     async def _request(self, method: str, path: str, *, body: dict | None = None,
                        request_id: str | None = None, operation_id: str | None = None, params: dict | None = None,
                        missing_ok: bool = False, trace_id: str | None = None) -> Any:
-        # Own a client span so ADX sees a parent that really exists on this side.
-        # No ``root``: inherit the current Gateway span when one is bound, so the
-        # ADX call stays inside the caller's trace; only background work falls
-        # back to its own root.
+        # Detached callers may already have resolved a business ID before this
+        # span exists. Pin its root so the wire parent is this actual span.
+        detached = trace_id and current_request_trace() is None
         with trace_operation(
             'adx.control.request',
+            trace_context={'x-trace-id': trace_id} if detached else None,
             attributes={'http.request.method': method, 'adx.path': path},
         ) as operation:
             if operation is not None:
@@ -184,10 +184,17 @@ class AdxControlClient:
                 raise AdxControlError('Invalid ADX response envelope') from exc
         return value
 
-    async def _lookup(self, instance: str, *, trace_id: str | None = None) -> dict | None:
+    async def _lookup(self, instance: str, *, trace_id: str | None = None,
+                      wait_op: TraceOperation | None = None) -> dict | None:
         observed_delete = self._deletes.get(instance)
-        value = await self._request('GET', '/api/instances', params={'instance_id': instance},
-                                    missing_ok=True, trace_id=trace_id)
+        # Only readiness polls share a span. Other callers use this same endpoint
+        # to check ownership, deletion or reuse and need an independent request.
+        params = {'instance_id': instance}
+        if wait_op is None:
+            value = await self._request('GET', '/api/instances', params=params, missing_ok=True, trace_id=trace_id)
+        else:
+            value = await self._request_impl('GET', '/api/instances', params=params, missing_ok=True,
+                                             trace_id=trace_id, operation=wait_op)
         if value is None or value == []:
             self._network_applied.pop(instance, None)
             if observed_delete is not None:
@@ -204,9 +211,10 @@ class AdxControlClient:
             raise AdxControlError('ADX Environment identity or tenant mismatch', code='CONFLICT')
         return entry
 
-    async def get_agent_info(self, instance_id: str, *, trace_id: str | None = None) -> dict:
+    async def get_agent_info(self, instance_id: str, *, trace_id: str | None = None,
+                             wait_op: TraceOperation | None = None) -> dict:
         trace_id = _resolve_trace_id(trace_id)
-        value = await self._lookup(instance_id, trace_id=trace_id)
+        value = await self._lookup(instance_id, trace_id=trace_id, wait_op=wait_op)
         if value is None:
             raise AdxEnvironmentNotFoundError('ADX Environment not found', code='NOT_FOUND')
         return value
@@ -240,14 +248,31 @@ class AdxControlClient:
         trace_id = _resolve_trace_id(trace_id)
         loop = asyncio.get_running_loop()
         expires = deadline if deadline is not None else loop.time() + self.config.connect_timeout_seconds
+        # Pin detached waits to the same business trace used by the HTTP headers.
+        with trace_operation(
+            'adx.environment.wait', trace_context={'x-trace-id': trace_id},
+            attributes={'adx.poll.interval_ms': self.config.router.probes.wait_running_interval_seconds * 1000},
+        ) as wait_op:
+            return await self._poll_until_running(
+                instance_id, trace_id=trace_id, expires=expires, expected_generation=expected_generation,
+                confirmed_runtime_id=confirmed_runtime_id, wait_op=wait_op,
+            )
+
+    async def _poll_until_running(self, instance_id: str, *, trace_id: str, expires: float,
+                                  expected_generation: str | None, confirmed_runtime_id: str | None,
+                                  wait_op: TraceOperation | None) -> dict:
         observed = False
         generation_pending = False
+        poll_count = 0
+        status = 'unknown'
         try:
             async with asyncio.timeout_at(expires):
                 while True:
+                    poll_count += 1
                     try:
-                        value = await self.get_agent_info(instance_id, trace_id=trace_id)
+                        value = await self.get_agent_info(instance_id, trace_id=trace_id, wait_op=wait_op)
                     except AdxEnvironmentNotFoundError:
+                        status = 'not_found'
                         if expected_generation is None:
                             raise
                         await self._wait_before_next_status_poll(expires)
@@ -294,10 +319,17 @@ class AdxControlClient:
                     await self._wait_before_next_status_poll(expires)
         except TimeoutError as exc:
             if expected_generation is not None and not observed:
+                # The translated error name alone does not indicate a timeout.
+                if wait_op is not None:
+                    wait_op.record_outcome('timeout', reason=AgentNotVisibleError.__name__)
                 raise AgentNotVisibleError('ADX replacement Environment is not visible yet') from exc
             if generation_pending:
                 raise AdxCreateTimeout('Timed out confirming the ADX Environment generation') from exc
             raise AdxCreateTimeout('Timed out waiting for the ADX Environment to become available') from exc
+        finally:
+            if wait_op is not None:
+                wait_op.set_attribute('adx.poll.count', poll_count)
+                wait_op.set_attribute('adx.final.status', status if isinstance(status, str) and status else 'unknown')
 
     def resolve_runtime_class(self, runtime_spec: dict, *, builtin: bool) -> str:
         """Keep deployment defaults for builtin agents and honor custom launch specs."""
