@@ -1510,8 +1510,13 @@ class XiaoyiChannel(BaseChannel):
 
         for part in parts:
             kind = part.get("kind")
-            if kind == "text" and part.get("text"):
-                text += part.get("text", "")
+            if kind == "text":
+                part_text = part.get("text")
+                if not isinstance(part_text, str) or not part_text:
+                    # 非字符串真值（数字/列表）拼接 text += part_text 抛 TypeError，
+                    # 与本次修复的崩溃-重连死循环同源；视为缺失跳过（检视意见）
+                    continue
+                text += part_text
             elif kind == "file" and part.get("file"):
                 file_info = part["file"]
                 if not isinstance(file_info, dict):
@@ -2360,14 +2365,14 @@ class XiaoyiChannel(BaseChannel):
 
                 # 格式 1: 直接格式 (events[].intentName)
                 if event.get("intentName"):
-                    intent_name = event.get("intentName", "")
+                    intent_name = _as_str_id(event.get("intentName"))
                     outputs = _as_dict(event.get("outputs"))
                     status = event.get("status", "success")
 
                 # 格式 2: UploadExeResult 包装格式 (header.name + payload)
                 elif _as_dict(event.get("header")).get("name") == "UploadExeResult":
                     payload = _as_dict(event.get("payload"))
-                    intent_name = payload.get("intentName", "")
+                    intent_name = _as_str_id(payload.get("intentName"))
                     outputs = _as_dict(payload.get("outputs"))
                     # UploadExeResult 格式默认 status 为 success
                     status = payload.get("status", "success") or "success"

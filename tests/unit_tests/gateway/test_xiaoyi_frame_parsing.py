@@ -273,3 +273,51 @@ def test_extract_data_event_with_non_string_ids():
     assert event is not None
     assert event.session_id == ""
     assert event.task_id == ""
+
+
+@pytest.mark.asyncio
+async def test_message_stream_with_non_string_text_part_does_not_crash():
+    """检视意见：text 字段为非字符串真值（数字/列表）时不得抛 TypeError。
+
+    {"kind": "text", "text": 123} 修复前 text += part.get("text") 拼接非 str
+    崩溃，打穿整条 WS 连接；修复后视为缺失跳过，后续文本 part 照常拼接。
+    """
+    channel = _channel()
+    channel.bus.route_user_message = AsyncMock()
+    await channel._handle_message_stream({
+        "method": "message/stream",
+        "sessionId": "phys-1",
+        "params": {
+            "sessionId": "logical-1",
+            "id": "task-1",
+            "message": {"parts": [
+                {"kind": "text", "text": 123},                 # 非字符串真值
+                {"kind": "text", "text": ["x", "y"]},          # 列表
+                {"kind": "text", "text": "正常文本"},
+            ]},
+        },
+    })
+    _cancel_timeout_tasks(channel)
+    routed: Message = channel.bus.route_user_message.await_args.args[0]
+    assert routed.params["query"] == "正常文本"
+
+
+def test_extract_data_event_with_non_string_intent_name_returns_none():
+    """检视意见：intentName 非字符串真值（list/dict）进入 DataEvent 后
+    _handle_data_event 的 handlers.get(intent_name) 抛 unhashable TypeError。"""
+    channel = _channel()
+    # 直接格式：intentName 为 dict
+    assert channel._extract_data_event({
+        "sessionId": "s",
+        "params": {"id": "t", "message": {"parts": [{"kind": "data", "data": {
+            "events": [{"intentName": {"bad": 1}, "outputs": {}}]
+        }}]}},
+    }) is None
+    # UploadExeResult 包装格式：intentName 为 list
+    assert channel._extract_data_event({
+        "sessionId": "s",
+        "params": {"id": "t", "message": {"parts": [{"kind": "data", "data": {
+            "events": [{"header": {"name": "UploadExeResult"},
+                        "payload": {"intentName": ["a", "b"], "outputs": {}}}]
+        }}]}},
+    }) is None
