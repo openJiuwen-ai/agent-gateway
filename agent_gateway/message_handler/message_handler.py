@@ -5060,15 +5060,35 @@ class MessageHandler(ABC):
         session_title = ""
         try:
             from agent_gateway.common.external_providers import provider
+            from agent_gateway.common.request_identity import apply_routing_metadata
             from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
 
+            # 会话读取须带路由三元组：企业版 AgentServer 的身份门要求
+            # group/bot（缺省回 SERVICE_UNAVAILABLE——routing identity is
+            # required），经 metadata 透传（同 _cron_ack_route_metadata 通道）。
+            route_ids = {
+                "user_id": owner,
+                "group_id": str(routing.get("group_id") or "").strip(),
+                "bot_id": str(routing.get("bot_id") or "").strip(),
+            }
+            route_ids = {k: v for k, v in route_ids.items() if v}
             meta = await provider(
                 PROVIDER_DOMAIN_SESSION_METADATA
-            ).get_session_metadata_async(sid, user_id=owner)
+            ).get_session_metadata_async(
+                sid,
+                enable_writeback=False,
+                user_id=owner,
+                metadata=apply_routing_metadata({}, route_ids) if route_ids else None,
+            )
             if isinstance(meta, dict):
                 session_title = str(meta.get("title") or "").strip()
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning(
+                "[Notify] session title lookup failed session=%s owner=%s",
+                sid,
+                owner,
+                exc_info=True,
+            )
         title = (
             f"会话「{session_title}」{label}" if session_title else f"会话任务{label}"
         )
