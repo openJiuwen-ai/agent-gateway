@@ -98,6 +98,23 @@ async def test_pause_and_resume_do_not_synthesize_processing_status(intent) -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("success", [True, False])
+@pytest.mark.parametrize("busy", [True, False])
+async def test_team_pause_result_does_not_change_web_busy_state(success, busy) -> None:
+    channel = _make_channel()
+    channel._session_busy[SESSION_ID] = busy
+    calls = await _capture_broadcast(channel)
+    message = _interrupt_result_msg("pause")
+    message.metadata = {"mode": "team.work.normal"}
+    message.payload["success"] = success
+
+    await channel.send(message)
+
+    assert channel._session_busy[SESSION_ID] is busy
+    assert [frame["event"] for frame in calls] == ["chat.interrupt_result"]
+
+
+@pytest.mark.asyncio
 async def test_cancel_still_synthesizes_false() -> None:
     channel = _make_channel()
     calls = await _capture_broadcast(channel)

@@ -578,6 +578,31 @@ def test_http_sse_unregister_on_cancel():
 
 
 @pytest.mark.asyncio
+async def test_pause_drains_full_reply_queue_and_preserves_unrelated_http_peers():
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    channel = WebChannel(WebChannelConfig(host="127.0.0.1", port=0), RobotMessageRouter())
+    original = HttpSseOutbound(session_id="session", maxsize=1)
+    live = HttpSseOutbound(session_id="session")
+    live.session_live = True
+    other = HttpSseOutbound(session_id="other")
+    response = HttpJsonOutbound(session_id="session")
+    original.emit("chat.delta", {"delta": "queued"})
+    try:
+        for peer in (original, live, other, response):
+            outbound_id = channel.register_request_outbound(peer)
+            await channel.finish_chat_sse(outbound_id, "session")
+        async with asyncio.timeout(1):
+            frames = [frame async for frame in original.iter_sse_frames("old-round")]
+        assert [frame["payload"]["delta"] for frame in frames] == ["queued"]
+        assert original.closed and not (live.closed or other.closed or response.closed)
+    finally:
+        await channel.delivery.clear()
+
+
+@pytest.mark.asyncio
 async def test_session_peer_lookup_prunes_closed_http_outbounds():
     from agent_gateway.channel_manager.web.web_delivery_registry import WebDeliveryRegistry
 

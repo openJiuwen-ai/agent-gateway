@@ -472,6 +472,25 @@ Gateway 消费仅用于结束传输的 `is_complete: true` 标记，不将其发
 
 ---
 
+### 团队暂停的受理与结果
+
+Web `chat.interrupt` 的 `accepted=true` 只表示请求已受理。普通团队会话的暂停结果由
+Gateway 在收到 AgentServer 回包后通过 `chat.interrupt_result` 通知。Gateway 仅在外层
+`ok=true`、暂停结果 `success=true`，且 `work_stopped` 存在时为 `true` 的情况下，清理发起
+暂停时记录的目标流。旧版回包可省略 `event_type`、`intent` 和 `work_stopped`。类型标记
+为 `null` 时按缺省处理；非空的 `event_type` 或 `intent` 必须分别为 `chat.interrupt_result` 或 `pause`。
+带 `target_request_id` 的定向请求、定向停止结果（带有 `target_request_id` 或 `stop_confirmed`）
+及仅撤销排队请求的回包（`queued=true`）不确认团队暂停。拒绝、超时和无法确认的回包不触发撤流。
+未确认暂停时，回执明确返回 `work_stopped=false` 和 `resumable=false`，避免客户端冻结仍在运行的任务。
+成功时保留服务端的 `outcome`、`has_active_task` 和 `resumable`；旧版回包缺少任务状态时，
+仅按清理时仍在运行且与快照匹配的执行流推断，旁观订阅和只读流不计入。定向停止仅在目标 ID 一致且服务端确认时报告成功，
+回执包含 `target_request_id` 和 `stop_confirmed`，不改变团队的暂停状态。
+
+同一会话随后发起取消、恢复、再次暂停或新一轮执行后，即使新轮已经结束，网关也不再发布旧暂停的会话级结果或空闲事件。
+发起旧暂停的 HTTP 请求仍会收到不含 `event_type` 的最终响应，避免客户端重放过期事件。
+确认暂停时，网关单独结束被清理请求的 SSE 回复，保留新轮回复和会话直播订阅。
+仅当暂停仍是最新操作且会话没有其他执行任务时，网关才补发 `chat.processing_status` 空闲通知。
+
 ## 13. 安全建议
 
 - 优先 `credential_ref` / `api_key_ref`，由网关换票；日志勿完整打印 `bearer_token`。
