@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -192,6 +193,7 @@ def test_status_reports_the_campaign_state(client):
     body = client.get("/api/v1/auth/status").json()
     assert body["enabled"] is True and body["state"] == "active"
     assert body["accountCenterUrl"] == account_kit.DEFAULT_ACCOUNT_CENTER_URL
+    assert "errorStatus" not in body and "errorCode" not in body
 
 
 def test_status_reports_a_finished_campaign(client):
@@ -200,6 +202,72 @@ def test_status_reports_a_finished_campaign(client):
     remote_config.set_config_for_test(remote_config.parse_config({"is_effective": False}))
     body = client.get("/api/v1/auth/status").json()
     assert body["enabled"] is False and body["state"] == "ended"
+    assert "errorStatus" not in body and "errorCode" not in body
+
+
+@pytest.mark.parametrize(
+    ("side_effect", "expected_status", "expected_code"),
+    [
+        (requests.exceptions.ConnectionError("network down"), 0, "network_error"),
+        (requests.exceptions.Timeout("timed out"), 0, "network_error"),
+        (requests.exceptions.SSLError("cert verify failed"), 526, "ssl_error"),
+        (SimpleNamespace(status_code=503, json=lambda: {}), 503, "http_503"),
+        (SimpleNamespace(status_code=403, json=lambda: {}), 403, "http_403"),
+        (
+            SimpleNamespace(status_code=200, json=lambda: (_ for _ in ()).throw(ValueError("bad json"))),
+            None,
+            "invalid_config",
+        ),
+    ],
+)
+def test_status_forwards_remote_config_error_details(
+    client, monkeypatch, side_effect, expected_status, expected_code,
+):
+    from agent_gateway.auth import remote_config
+
+    remote_config.set_config_for_test(None)
+
+    def _fake_request(*args, **kwargs):
+        if isinstance(side_effect, Exception):
+            raise side_effect
+        return side_effect
+
+    monkeypatch.setattr(remote_config, "requests_request", _fake_request)
+
+    body = client.get("/api/v1/auth/status").json()
+    assert body["enabled"] is False
+    assert body["state"] == "unavailable"
+    assert body["errorCode"] == expected_code
+    if expected_status is None:
+        assert "errorStatus" not in body
+    else:
+        assert body["errorStatus"] == expected_status
+
+
+def test_status_clears_remote_config_error_after_recovery(client, monkeypatch):
+    from agent_gateway.auth import remote_config
+
+    remote_config.set_config_for_test(None)
+    monkeypatch.setattr(
+        remote_config,
+        "requests_request",
+        lambda *args, **kwargs: (_ for _ in ()).throw(requests.exceptions.ConnectionError("offline")),
+    )
+    failed = client.get("/api/v1/auth/status").json()
+    assert failed["state"] == "unavailable"
+    assert failed["errorStatus"] == 0
+    assert failed["errorCode"] == "network_error"
+
+    remote_config.set_config_for_test(None)
+    monkeypatch.setattr(
+        remote_config,
+        "requests_request",
+        lambda *args, **kwargs: SimpleNamespace(status_code=200, json=lambda: {"is_effective": True}),
+    )
+    recovered = client.get("/api/v1/auth/status").json()
+    assert recovered["state"] == "active"
+    assert "errorStatus" not in recovered
+    assert "errorCode" not in recovered
 
 
 def test_wrong_claim_token_is_rejected_without_burning_the_login(client):
