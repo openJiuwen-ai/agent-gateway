@@ -209,7 +209,7 @@ class GatewayRuntime:
         self.browser.splash_preferences.load()
         self.browser.appearance_order.load()
         await self.bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
-        if self.config.report_path is not None:
+        if self.config.report_path is not None or self.packages.prepared_packages.prepared:
             await self.packages.init(host_version=_host_version())
             from agent_gateway.extensions_v2.management import containers
 
@@ -224,7 +224,8 @@ class GatewayRuntime:
                 )
             # Recovery loads members through the same sync path as install, but
             # must not delay the channel becoming available.
-            self.request_member_sync()
+            if self.config.report_path is not None:
+                self.request_member_sync()
         else:
             for package in load_gateway_packages(self.config.install_dir):
                 try:

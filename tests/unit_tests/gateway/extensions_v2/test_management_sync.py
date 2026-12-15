@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from agent_gateway.channel_manager.web import extension_package_handlers as handlers
@@ -572,6 +574,64 @@ async def test_query_for_gateway_package_fails_when_local_state_is_unavailable(m
 
     assert channel.responses[0]["ok"] is False
     assert channel.responses[0]["code"] == "SERVICE_UNAVAILABLE"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search,locale", [("", "zh"), ("demo.gateway", "en"), ("builtin.only", "zh")])
+async def test_query_reports_only_ordinary_copy_of_reserved_gateway_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, search: str, locale: str,
+) -> None:
+    from types import SimpleNamespace
+
+    from e2a.message import ReqMethod
+
+    from agent_gateway.extensions_v2 import assembly
+    from agent_gateway.extensions_v2.management.install_state import ExtensionInstallRecord, ExtensionInstallState
+
+    package_id = "demo.gateway"
+    store = tmp_path / "extension_pkgs"
+    root = store / package_id / "1.0.0"
+    root.mkdir(parents=True)
+    (root / "manifest.json").write_text("{}", encoding="utf-8")
+    state = ExtensionInstallState.for_install_dir(store)
+    state.upsert(ExtensionInstallRecord(
+        package_id, root.name, "user", domain="gateway", install_path=str(root), active=True, status="active",
+    ))
+    manager = _FakeManager({"active": [], "installed_packages": [], "installed": []})
+    manager.prepared_packages = SimpleNamespace(reserved={package_id, "builtin.only"})
+    config = SimpleNamespace(enabled=True, install_dir=store, dependency_timeout=300.0)
+    runtime = SimpleNamespace(config=config, packages=manager)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    remote = {
+        "packages": [{"package_id": package_id, "domain": "gateway", "status": "failed"}],
+        "active": [{"package_id": package_id, "domain": "gateway", "root": "/builtin/copy"}],
+        "published": {package_id: ["builtin"]}, "package_ids": [package_id],
+    }
+    channel = _FakeChannel()
+
+    async def forward(*, transform_payload, **kwargs) -> None:
+        payload = transform_payload({"state": remote})
+        await channel.send_response(None, "query", ok=True, payload=payload)
+
+    monkeypatch.setattr(handlers, "proxy_unary_request", forward)
+    handlers.register_extension_package_handlers(channel, lambda: object())
+    params = {"package_id": search, "locale": locale} if search else {"locale": locale}
+    await channel.methods[ReqMethod.EXTENSIONS_V2_QUERY.value](None, "query", params, None, None)
+    result = channel.responses[0]["payload"]["state"]
+
+    assert result["active"] == result["package_ids"] == []
+    assert result["published"] == {}
+    if search == "builtin.only":
+        assert result["installed"] == result["packages"] == []
+    else:
+        assert result["installed"] == [str(root)]
+        assert result["installed_packages"][0]["install_path"] == str(root)
+        row, = result["packages"]
+        assert row["package_id"] == package_id and row["status"] == "failed"
+        assert row["active_version"] is None
+        message = "已被内置" if locale == "zh" else "built-in system plugin"
+        assert message in row["reason"]["message"]
+    assert state.get(package_id).status == "active"
 
 
 def test_query_preserves_unknown_state_fields() -> None:

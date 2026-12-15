@@ -24,6 +24,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,11 +34,12 @@ from openjiuwen.core.events import PackageInstallOutcome
 from openjiuwen.core.extension.conflicts import ConflictDiagnostics, StartupConflictPendingError
 
 from agent_gateway.common.extension_conflicts import ConflictChoiceError, conflict_failure_message
+from agent_gateway.common.extension_packages import PreparedPackages, collision_message
 from agent_gateway.extensions_v2.management.install_state import (
     ExtensionInstallRecord,
     ExtensionInstallState,
 )
-from agent_gateway.extensions_v2.manifest import DOMAIN_AGENT_SERVER, DOMAIN_GATEWAY
+from agent_gateway.extensions_v2.manifest import DOMAIN_AGENT_SERVER, DOMAIN_GATEWAY, has_manifest
 from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
 _SYNC_METHODS = frozenset(
@@ -344,7 +346,8 @@ async def _forward_query_with_local_state(
             return
         try:
             snapshot = await runtime.packages.conflict_snapshot(locale)
-            cancelled = ConflictDiagnostics(runtime.config.report_path).cancelled_operations()
+            diagnostics = _conflict_diagnostics(runtime)
+            cancelled = diagnostics.cancelled_operations()
         except Exception:  # Keep diagnostics failures out of the generic RPC error response.
             logger.warning("[GatewayExtensions] conflict query failed", exc_info=True)
             await channel.send_response(ws, req_id, ok=False, error=conflict_failure_message(locale, query=True))
@@ -371,6 +374,7 @@ async def _forward_query_with_local_state(
     if manager is not None:
         state, records = await asyncio.to_thread(
             _read_local_query_state, manager, install_dir, package_id,
+            "en" if params.get("locale") == "en" else "zh",
         )
     if manager is not None and package_id is not None:
         try:
@@ -417,6 +421,14 @@ async def _forward_query_with_local_state(
     )
 
 
+def _conflict_diagnostics(runtime: Any) -> ConflictDiagnostics:
+    """Reuse the runtime's ledger selection, including hosts with a standalone report."""
+    policy = getattr(runtime.packages, "prepared_packages", None)
+    if isinstance(policy, PreparedPackages) and policy.prepared:
+        return policy.diagnostics(runtime.config.report_path)
+    return ConflictDiagnostics(runtime.config.report_path)
+
+
 async def _resolve_gateway_conflict(
     channel: Any, ws: Any, req_id: str, params: dict[str, Any],
 ) -> bool:
@@ -450,7 +462,7 @@ async def _gateway_conflict_result(
 ) -> dict[str, Any] | None:
     """Only an explicit handoff to AgentServer returns None."""
     manager = runtime.packages
-    diagnostics = ConflictDiagnostics(runtime.config.report_path)
+    diagnostics = _conflict_diagnostics(runtime)
     if params.get("conflict_action") == "uninstall":
         # The selected copy can be a standalone package and a member with
         # the same id/version can still be running. Use the scoped issue,
@@ -899,6 +911,7 @@ def _read_local_query_state(
     manager: Any,
     install_dir: Path | None,
     package_id: str | None,
+    locale: str = "zh",
 ) -> tuple[dict[str, Any] | None, dict[str, ExtensionInstallRecord]]:
     """Read this host's snapshot and install records off the event loop.
 
@@ -914,12 +927,36 @@ def _read_local_query_state(
     records: dict[str, ExtensionInstallRecord] = {}
     if install_dir is not None:
         try:
-            records = _preferred_records(
-                ExtensionInstallState.for_install_dir(install_dir).packages()
-            )
+            packages = ExtensionInstallState.for_install_dir(install_dir).packages()
+            records = _preferred_records(packages)
+            policy = getattr(manager, "prepared_packages", None)
+            if policy is not None and policy.reserved:
+                for row in packages:
+                    if row.package_id not in policy.reserved or (package_id and row.package_id != package_id):
+                        continue
+                    if _add_ordinary_copy(state, install_dir, row):
+                        records[row.package_id] = replace(
+                            row, active=False, status="failed", error=collision_message(row.package_id, locale),
+                        )
         except Exception:  # noqa: BLE001 - records only refine the reported status
             logger.warning("[GatewayExtensions] install records unavailable", exc_info=True)
     return state, records
+
+
+def _add_ordinary_copy(state: dict[str, Any], install_dir: Path, row: ExtensionInstallRecord) -> bool:
+    """Show a masked user copy without exposing the built-in instance with the same ID."""
+    if row.domain != DOMAIN_GATEWAY or not row.install_path:
+        return False
+    root = Path(row.install_path).resolve()
+    if root.parent.parent != install_dir.resolve() or root.parent.name != row.package_id or root.name != row.version:
+        return False
+    if not has_manifest(root):
+        return False
+    state["installed"].append(str(root))
+    state["installed_packages"].append({
+        "package_id": row.package_id, "version": row.version, "domain": DOMAIN_GATEWAY, "install_path": str(root),
+    })
+    return True
 
 
 def _merge_query_states(

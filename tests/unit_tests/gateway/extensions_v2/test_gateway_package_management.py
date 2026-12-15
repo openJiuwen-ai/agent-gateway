@@ -17,6 +17,7 @@ import pytest
 
 from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension import ExtensionFailure
+from openjiuwen.core.extension.schema.manifest import Manifest
 
 from agent_gateway.extensions_v2 import assembly
 from agent_gateway.extensions_v2.config import GatewayExtensionConfig
@@ -1996,3 +1997,279 @@ async def test_sync_releases_a_copy_deleted_while_loaded(tmp_path):
         assert record is not None and record.active is False and record.status == "disabled"
     finally:
         await manager.close()
+
+
+@pytest.mark.parametrize("with_report", [True, False])
+async def test_prepared_builtin_is_loaded_but_not_exposed_to_package_management(
+    tmp_path: Path, with_report: bool,
+) -> None:
+    from agent_gateway.common.extension_packages import BuiltinPackageError
+
+    package_id = "demo.gateway"
+    local = _installed_package(tmp_path, package_id, "gateway")
+    store = local.parent.parent
+    target = tmp_path / "builtin_extension_pkgs" / package_id / local.name
+    target.parent.mkdir(parents=True)
+    local.rename(target)
+    path = target / "manifest.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "enable": False}))
+    original = path.read_bytes()
+    _installed_package(tmp_path, package_id, "gateway")
+    state = ExtensionInstallState.for_install_dir(store)
+    state.shared.update(lambda data: data.update(
+        schema_version=2, builtin_install_dir=str(target.parent.parent),
+        builtins=[{
+            "package_id": package_id, "version": target.name, "domain": "gateway", "install_path": str(target),
+        }],
+        packages=[], conflicts={"domains": {}}, last_active_version={}, extra_field="keep",
+    ))
+    runtime = GatewayRuntime(channel=Channel(), config=GatewayExtensionConfig(
+        install_dir=store, report_path=_report_path(tmp_path) if with_report else None,
+        recovery_data_dir=tmp_path / "extension",
+    ))
+    try:
+        await runtime.start()
+        assert runtime.active_record(package_id).root == target
+        await runtime.sync_container_members()
+        assert runtime.active_record(package_id).root == target
+        assert runtime.packages.query()["package_ids"] == []
+        assert runtime.packages.query(package_id)["installed"] == []
+        with pytest.raises(BuiltinPackageError):
+            await runtime.packages.set_enabled(package_id, False)
+        with pytest.raises(BuiltinPackageError):
+            await runtime.packages.uninstall(package_id)
+        assert state.shared.read()["extra_field"] == "keep"
+        assert not _report_path(tmp_path).with_name("extension_install_report-conflicts.json").exists()
+        assert path.read_bytes() == original
+        assert local.is_dir()
+    finally:
+        await runtime.shutdown()
+
+
+async def test_prepared_gateway_uses_switch_without_rewriting_manifest(tmp_path):
+    root = _installed_package(tmp_path, "demo.gateway", "gateway")
+    store = root.parent.parent
+    state = ExtensionInstallState.for_install_dir(store)
+    state.shared.update(lambda data: data.update(
+        schema_version=2, packages=[], conflicts={"domains": {}}, last_active_version={}, builtin_conflicts=[],
+    ))
+    state.upsert(ExtensionInstallRecord(
+        "demo.gateway", root.name, "user", domain="gateway", install_path=str(root),
+        active=False, enabled=False, status="disabled",
+    ))
+    path = root / "manifest.json"
+    original = path.read_bytes()
+    runtime = GatewayRuntime(channel=Channel(), config=GatewayExtensionConfig(
+        install_dir=store, report_path=_report_path(tmp_path), recovery_data_dir=tmp_path / "extension",
+    ))
+    try:
+        await runtime.start()
+        assert runtime.active_record("demo.gateway") is None
+        assert (await runtime.packages.set_enabled("demo.gateway", True)).status == "SUCCESS"
+        assert state.get("demo.gateway").enabled
+        assert (await runtime.packages.set_enabled("demo.gateway", False)).status == "SUCCESS"
+        assert not state.get("demo.gateway").enabled
+        assert state.shared.read()["last_active_version"]["demo.gateway"] == root.name
+        assert path.read_bytes() == original
+    finally:
+        await runtime.shutdown()
+
+
+def _prepared_store(tmp_path: Path) -> ExtensionInstallState:
+    state = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    state.shared.update(lambda data: data.update(
+        schema_version=2, packages=[], conflicts={"domains": {}}, last_active_version={}, builtin_conflicts=[],
+    ))
+    return state
+
+
+@pytest.mark.parametrize("operation", ["enable", "install", "upgrade"])
+async def test_prepared_write_failure_releases_only_the_new_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str,
+) -> None:
+    state = _prepared_store(tmp_path)
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    package_id = "demo.gateway"
+    target = "0.2.0"
+    save = manager.prepared_packages.set_enabled
+
+    def fail_target(root: Path, manifest: Manifest, enabled: bool) -> None:
+        if enabled and manifest.version == target:
+            raise PermissionError("install state is read-only")
+        save(root, manifest, enabled)
+
+    try:
+        if operation == "upgrade":
+            assert (await manager.install([_package_zip(tmp_path)]))[0].status == "SUCCESS"
+        archive = _package_zip(tmp_path, version=target)
+        if operation == "enable":
+            assert (await manager.install([archive]))[0].status == "SUCCESS"
+            assert (await manager.set_enabled(package_id, False)).status == "SUCCESS"
+        with monkeypatch.context() as patch:
+            patch.setattr(manager.prepared_packages, "set_enabled", fail_target)
+            if operation == "enable":
+                report = await manager.set_enabled(package_id, True)
+            else:
+                report = (await manager.install([archive]))[0]
+
+        assert report.status == "FAILED"
+        assert runtime.user_handler_count == int(operation == "upgrade")
+        active = runtime.active_record(package_id)
+        if operation == "upgrade":
+            assert active.version == "0.1.0"
+            assert state.get(package_id, "0.1.0").enabled
+        else:
+            assert active is None
+        assert (manager.install_dir / package_id / target).is_dir() == (operation == "enable")
+        if operation == "enable":
+            assert not state.get(package_id, target).enabled
+            assert (await manager.set_enabled(package_id, True)).status == "SUCCESS"
+        else:
+            assert state.get(package_id, target) is None
+            assert (await manager.install([archive]))[0].status == "SUCCESS"
+        assert runtime.active_record(package_id).version == target
+        assert runtime.user_handler_count == 1
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+def test_installed_packages_distinguish_missing_from_unreadable_state(tmp_path: Path) -> None:
+    state = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    assert state.packages() == []
+    state.path.mkdir(parents=True, exist_ok=True)
+    with pytest.raises(OSError):
+        state.packages()
+    assert state.path.is_dir()
+
+
+@pytest.mark.parametrize("damaged", ["{", "[]"])
+async def test_corrupt_install_state_does_not_release_live_handlers(tmp_path: Path, damaged: str) -> None:
+    from agent_gateway.extensions_v2.management import containers
+
+    state = _prepared_store(tmp_path)
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime)
+    try:
+        assert (await manager.install([_package_zip(tmp_path)]))[0].status == "SUCCESS"
+        active = runtime.active_record("demo.gateway")
+        original = state.path.read_bytes()
+        state.path.write_text(damaged, encoding="utf-8")
+        try:
+            with pytest.raises(ValueError):
+                await containers.sync_members(manager, state, pytest.fail)
+            assert state.path.read_text(encoding="utf-8") == damaged
+            assert runtime.active_record("demo.gateway") == active
+            assert runtime.user_handler_count == 1
+        finally:
+            state.path.write_bytes(original)
+    finally:
+        await manager.close()
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("provider_ready", [False, True])
+async def test_runtime_enable_checks_builtin_dependency_report(tmp_path: Path, provider_ready: bool) -> None:
+    state = _prepared_store(tmp_path)
+    consumer = _installed_package(tmp_path, "consumer.gateway", "gateway")
+    provider = _installed_package(tmp_path / "builtin", "provider.gateway", "gateway")
+    if not provider_ready:
+        (provider / "extension.py").write_text(BAD_ENTRY, encoding="utf-8")
+    _requires(consumer, provider.parent.name)
+    state.shared.update(lambda data: data.update(
+        builtin_install_dir=str(provider.parent.parent),
+        builtins=[{
+            "package_id": provider.parent.name, "version": provider.name,
+            "domain": "gateway", "install_path": str(provider),
+        }],
+    ))
+    state.upsert(ExtensionInstallRecord(
+        consumer.parent.name, consumer.name, "user", domain="gateway", install_path=str(consumer),
+        active=False, enabled=False, status="disabled",
+    ))
+    runtime = GatewayRuntime(channel=Channel(), config=GatewayExtensionConfig(
+        install_dir=consumer.parent.parent, report_path=_report_path(tmp_path), recovery_data_dir=tmp_path / "extension",
+    ))
+    try:
+        await runtime.start()
+        await runtime.sync_container_members()
+        assert runtime.is_active_package(provider.parent.name) is provider_ready
+        assert not runtime.is_active_package(consumer.parent.name)
+        state.mark(consumer.parent.name, active=True, enabled=True, status="pending")
+        await runtime.sync_container_members()
+        record = state.get(consumer.parent.name)
+        assert runtime.is_active_package(consumer.parent.name) is provider_ready
+        assert record.status == ("active" if provider_ready else "failed")
+        assert record.enabled
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_prepared_start_without_report_uses_the_saved_switch(tmp_path: Path, enabled: bool) -> None:
+    root = _installed_package(tmp_path, "demo.gateway", "gateway")
+    path = root / "manifest.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "enable": not enabled}), encoding="utf-8")
+    original = path.read_bytes()
+    state = _prepared_store(tmp_path)
+    if enabled:
+        # The selected older version must survive discovery of a newer copy.
+        _package_zip(tmp_path, version="0.2.0")
+        (tmp_path / "src" / "demo.gateway" / "0.2.0").rename(root.parent / "0.2.0")
+    state.upsert(ExtensionInstallRecord(
+        "demo.gateway", root.name, "user", domain="gateway", install_path=str(root),
+        active=enabled, enabled=enabled, status="active" if enabled else "disabled",
+    ))
+    runtime = await _runtime(tmp_path)
+    try:
+        assert runtime.is_active_package("demo.gateway") is enabled
+        assert await runtime.packages.load_installed() == []
+        if enabled:
+            assert runtime.active_record("demo.gateway").root == root
+        assert path.read_bytes() == original
+        assert not _report_path(tmp_path).exists()
+    finally:
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("migrated", [True, False])
+@pytest.mark.parametrize("with_report", [True, False])
+async def test_uploaded_package_switch_depends_on_workspace_migration(
+    tmp_path: Path, migrated: bool, with_report: bool,
+) -> None:
+    if migrated:
+        _prepared_store(tmp_path)
+    runtime = await _runtime(tmp_path)
+    manager = await _reported_manager(tmp_path, runtime) if with_report else runtime.packages
+    try:
+        report = (await manager.install([_package_zip(tmp_path, enable=False)]))[0]
+        assert report.status == "SUCCESS"
+        assert runtime.is_active_package("demo.gateway") is migrated
+        assert runtime.user_handler_count == int(migrated)
+        root = manager.gateway_installed("demo.gateway")[0].root
+        if migrated and not with_report:
+            assert (await manager.set_enabled("demo.gateway", False)).status == "SUCCESS"
+            assert (await manager.set_enabled("demo.gateway", True)).status == "SUCCESS"
+            assert (await manager.reload("demo.gateway")).status == "SUCCESS"
+        assert json.loads((root / "manifest.json").read_text(encoding="utf-8"))["enable"] is False
+    finally:
+        if with_report:
+            await manager.close()
+        await runtime.shutdown()
+
+
+@pytest.mark.parametrize("provider", ["ready", "failed", "agentserver"])
+async def test_prepared_start_without_report_requires_a_running_local_provider(tmp_path: Path, provider: str) -> None:
+    _prepared_store(tmp_path)
+    domain = "agentserver" if provider == "agentserver" else "gateway"
+    root = _installed_package(tmp_path, "demo.provider", domain)
+    if provider == "failed":
+        (root / "extension.py").write_text(BAD_ENTRY, encoding="utf-8")
+    _requires(_installed_package(tmp_path, "demo.consumer", "gateway"), "demo.provider")
+    runtime = await _runtime(tmp_path)
+    try:
+        assert runtime.is_active_package("demo.provider") is (provider == "ready")
+        assert runtime.is_active_package("demo.consumer") is (provider == "ready")
+    finally:
+        await runtime.shutdown()

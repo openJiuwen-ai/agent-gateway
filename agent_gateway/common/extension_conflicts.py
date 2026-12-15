@@ -15,6 +15,8 @@ from openjiuwen.core.extension.errors import ExtensionFailure
 from openjiuwen.core.extension.manifest import load_manifest
 from openjiuwen.core.extension.package_manager import PackageManager
 from openjiuwen.core.extension.schema.manifest import Manifest
+
+from agent_gateway.common.extension_packages import PreparedPackages, bundle_blocked
 from openjiuwen.core.extension.versions import parse_version
 
 
@@ -47,11 +49,13 @@ def select_conflict_packages(
 ) -> ConflictSelection:
     """Resolve the startup snapshot, shared ledger and explicit operations without rescanning disk."""
     install_dir = manager.store.resolve()
+    policy = manager.switches if isinstance(manager.switches, PreparedPackages) else None
+    reserved = policy.reserved if policy else frozenset()
     roots = set(accepted)
     effective: dict[str, Path] = {}
     inactive: set[Path] = set()
     for record in packages:
-        if record.domain not in {"agentserver", "gateway"}:
+        if record.package_id in reserved or record.domain not in {"agentserver", "gateway"}:
             continue
         expected = install_dir / record.package_id / record.version
         root = Path(record.install_path or expected).resolve()
@@ -67,6 +71,8 @@ def select_conflict_packages(
             else:
                 inactive.add(root)
     for bundle in bundles:
+        if bundle_blocked(bundle, reserved):
+            continue
         container = bundle_version_dir(install_dir, bundle.bundle_id, bundle.version)
         for member in bundle.member_records:
             root = Path(member.root or container / "plugins" / member.package_id).resolve()
@@ -85,6 +91,8 @@ def select_conflict_packages(
         effective[record.package_id] = root
         inactive.discard(root)
 
+    if policy and starting:
+        roots = set(policy.selected(tuple(roots)))
     candidates: set[Path] = set()
     pending: dict[str, str] = {}
     if not starting:
@@ -102,12 +110,12 @@ def select_conflict_packages(
     replacing: set[str] = set()
     for root in [*sorted(candidates), *sorted(roots - candidates)]:
         try:
-            manifest = load_manifest(root, require_domain=True)
+            manifest = manager.read_manifest(root, require_domain=True)
             manager.validate_manifest(manifest, match_domain=False)
         except ExtensionFailure:
             continue
         key = manifest.package_id
-        if manifest.is_bundle:
+        if manifest.is_bundle or (key in reserved and not manager.is_read_only(key)):
             continue
         installed_copy = root not in candidates and root.parent.parent == install_dir
         if installed_copy and (key != root.parent.name or manifest.version != root.name):
@@ -118,6 +126,9 @@ def select_conflict_packages(
                 continue
             manifest = replace(manifest, enable=True)
         elif root in candidates:
+            if policy and root in extra_roots and root.parent.parent == install_dir:
+                # An explicit install of an existing copy requests activation, even if currently off.
+                manifest = replace(manifest, enable=policy.install_enabled(root, manifest))
             if not manifest.enable and key in effective:
                 continue
             replacing.add(key)
