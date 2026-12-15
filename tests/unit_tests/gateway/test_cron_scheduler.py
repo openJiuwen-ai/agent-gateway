@@ -2335,6 +2335,47 @@ class TestTeamModeWake:
         assert svc.runs[run_id].result_text == "Greeting and slides ready."
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("timeout", [False, True], ids=["eof", "timeout"])
+    @pytest.mark.parametrize("interim_reply", [False, True], ids=["workflow-only", "leader-reply"])
+    async def test_team_stream_fails_with_unfinished_workflow(
+        self, tmp_path: Path, timeout: bool, interim_reply: bool,
+    ) -> None:
+        store = CronJobStore(path=tmp_path / "cron_jobs.json")
+        job = _make_job(mode="team", session_id="user-session-1", targets="tui", timeout_seconds=1)
+        payloads = [
+            {"event_type": "workflow.updated", "workflow": {"id": "slides", "status": "running"}},
+            {
+                "event_type": "workflow.updated",
+                "workflow": {"id": "greeting", "status": "completed", "summary": "Greeting ready."},
+            },
+        ]
+        if interim_reply:
+            payloads.append({"event_type": "chat.final", "content": "Slides still running."})
+
+        class IncompleteStreamClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                for payload in payloads:
+                    yield AgentResponseChunk(
+                        request_id=envelope.request_id or "",
+                        channel_id=envelope.channel or "",
+                        payload=payload,
+                        is_complete=False,
+                    )
+                if timeout:
+                    await asyncio.Event().wait()
+
+        handler = FakeMessageHandler()
+        svc = _make_scheduler(store, handler, agent_client=IncompleteStreamClient())
+        run_id = f"{job.id}:incomplete"
+        await svc.on_wake(job, run_id)
+        await svc.run_tasks[run_id]
+
+        state = svc.runs[run_id]
+        assert state.status == "failed"
+        assert ("超时" if timeout else "提前结束") in state.result_text
+        assert len(handler.cancel_calls) == 1
+
+    @pytest.mark.asyncio
     async def test_team_timeout_uses_workflow_result_when_available(self, tmp_path):
         store = CronJobStore(path=tmp_path / "cron_jobs.json")
         job = _make_job(
@@ -2652,9 +2693,11 @@ class TestCronTeamStreamHelpers:
     @staticmethod
     def test_timeout_ignores_placeholder_when_workflow_completed():
         text, ok = _CronSchedulerTeamTestApi.resolve_cron_team_timeout_result(
-            leader_text="最终报告即将生成，请稍候。",
-            workflow_text="integrator outcome summary",
-            workflow_completed=True,
+            round_state={
+                "leader_text": "最终报告即将生成，请稍候。",
+                "workflow_text": "integrator outcome summary",
+                "workflow_completed": True,
+            },
             timeout_min=10,
         )
         assert ok is True

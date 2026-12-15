@@ -5,7 +5,7 @@ type: B
 author: Yoggaboomin
 author_email: yutao131@huawei.com
 modules: [agent_gateway/common, agent_gateway/cron]
-files: [agent_gateway/common/cron_team_completion.py, tests/unit_tests/common/test_cron_team_completion.py, tests/unit_tests/gateway/test_cron_scheduler.py]
+files: [agent_gateway/common/cron_team_completion.py, agent_gateway/cron/scheduler.py, tests/unit_tests/common/test_cron_team_completion.py, tests/unit_tests/gateway/test_cron_scheduler.py]
 designs: []
 design_note: 在已有轮次完成判定中区分并行工作流，沿用现有事件协议。
 ---
@@ -19,3 +19,7 @@ design_note: 在已有轮次完成判定中区分并行工作流，沿用现有�
 在 Gateway `86a1358ea` 和 JiuwenSwarm `3151c16078` 上用 Python 3.11 回放。修复前，`test_team_stream_waits_for_parallel_workflow_summary` 只得到祝福，`test_interactive_round_stays_active_until_parallel_workflows_and_summary_finish` 在幻灯片的下一条进度之前收到空闲通知。修复后，调度器返回两项工作的总结，交互轮收到最后的总结后只释放一次。状态测试还覆盖暂停恢复、失败、停止和分片结束。
 
 跨仓验证在 JiuwenSwarm 隔离环境执行 `uv pip install --no-deps -e ../agent-gateway`，再用 `.venv/bin/python -m pytest --asyncio-mode=auto` 运行上述交互回归。正式更新依赖后须在锁定版本上复验。此次未连接真实模型或浏览器。
+
+检视回放还发现两个遗漏。跨轮恢复的独立任务可能只发出 `team.task.started` 或 `team.task.claimed`，现在两者都登记任务并取消旧总结的结束资格。调度器原本在超时时仅检查是否有过工作流完成，流耗尽时则直接使用已有文本。现在这两条路径和正常收尾共用在途工作判定：仍有工作时标记失败并取消剩余执行；工作已结束但缺少队长总结时保留原有结果兜底。
+
+在 `ee61055ef` 上补测恢复任务、超时和提前断流，修复前 6 例失败；修复后 Gateway 轮次与调度器测试 215 例通过，JiuwenSwarm 轮次、团队交互和 Web 定时任务取消测试 353 例通过。用 `TeamMonitorHandler` 和 `TeamManager` 分别回放两类恢复事件，均在任务结束且收到新总结后只通知一次空闲。
