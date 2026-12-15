@@ -19,7 +19,7 @@ from agent_gateway.enterprise.db.database import Database
 @pytest.fixture
 async def engine(tmp_path, monkeypatch):
     url = URL.create("sqlite+aiosqlite", database=str(tmp_path / "claims.db"))
-    engine = create_async_engine(url)
+    engine = create_async_engine(url, connect_args={"timeout": 30})
     db = SimpleNamespace(ensure_ready=AsyncMock(return_value=SimpleNamespace(get_engine=lambda: engine)))
     monkeypatch.setattr(Database, "current", staticmethod(lambda: db))
     try:
