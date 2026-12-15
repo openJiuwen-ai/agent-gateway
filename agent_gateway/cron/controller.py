@@ -577,6 +577,10 @@ class CronController:
             # Once the remote commit starts, cancellation cannot tell us whether
             # the project was hidden. Do not reactivate jobs on an unknown outcome.
             if isinstance(exc, asyncio.CancelledError) and commit_started:
+                logging.getLogger(__name__).warning(
+                    "Project %s hide cancelled during remote commit; outcome unknown, jobs remain disabled",
+                    project_id,
+                )
                 raise
             # A rejected AgentServer commit must not leave visible-project jobs
             # disabled. Restore only jobs that were enabled before this attempt.
@@ -587,7 +591,7 @@ class CronController:
                     await self._scheduler.reload()
 
             restoration = asyncio.create_task(restore_jobs())
-            cancelled = None
+            cancelled = exc if isinstance(exc, asyncio.CancelledError) else None
             try:
                 while not restoration.done():
                     try:
@@ -600,6 +604,8 @@ class CronController:
                     "failed to restore cron jobs after project remove failure: %s",
                     project_id,
                 )
+                if cancelled is not None:
+                    raise cancelled
                 raise
             if cancelled is not None:
                 raise cancelled

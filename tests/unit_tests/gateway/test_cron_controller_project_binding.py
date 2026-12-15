@@ -776,7 +776,8 @@ async def test_cancelled_project_hide_restores_jobs_only_before_commit(during_co
 
 
 @pytest.mark.asyncio
-async def test_second_cancellation_waits_for_all_jobs_to_be_restored():
+@pytest.mark.parametrize("restore_fails", [False, True])
+async def test_second_cancellation_waits_for_all_jobs_to_be_restored(restore_fails, caplog):
     import asyncio
 
     stopping, restoring, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -790,6 +791,8 @@ async def test_second_cancellation_waits_for_all_jobs_to_be_restored():
         if patch["enabled"] and job_id == "a":
             restoring.set()
             await resume.wait()
+            if restore_fails:
+                raise OSError("restore unavailable")
         jobs[job_id].enabled = patch["enabled"]
 
     scheduler = _FakeScheduler(reload=AsyncMock(), stop_project_runs=stop)
@@ -809,9 +812,12 @@ async def test_second_cancellation_waits_for_all_jobs_to_be_restored():
             task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     assert task.cancelled()
+    assert "project" not in scheduler.hiding_projects
+    if restore_fails:
+        assert "restore unavailable" in caplog.text
+        return
     assert all(job.enabled for job in jobs.values())
     assert scheduler.reload.await_count == 2
-    assert "project" not in scheduler.hiding_projects
 
 
 def _owned_job(**overrides):
