@@ -570,8 +570,16 @@ only the target streams recorded when sending the pause, and only if `ok` and th
 is treated as missing; non-null values must be `chat.interrupt_result` or `pause`, respectively.
 A targeted request or stop result (marked by `target_request_id` or `stop_confirmed`) or a reply
 that only confirms cancellation of queued work (`queued=true`) does not confirm a Team pause.
-Rejected, timed-out, or unconfirmed pauses do not close streams. A late pause result does not mark
-the session idle while newer work is running.
+Rejected, timed-out, or unconfirmed pauses leave streams open and explicitly return
+`work_stopped=false` and `resumable=false` so clients keep showing live work. A confirmed pause
+preserves the server's `outcome`, `has_active_task`, and `resumable` fields. For legacy replies
+without task state, only matching streams still running at cleanup count as active. A targeted
+stop reports success only when the server confirms the matching target. Its receipt includes
+`target_request_id` and `stop_confirmed` and does not change the team's pause state.
+
+While newer work is running, the Gateway suppresses the earlier pause's session-level success
+and idle events. The originating HTTP request still receives a final response without `event_type`
+so clients do not replay it as a pause event for the current round.
 
 ## 13. Security notes
 

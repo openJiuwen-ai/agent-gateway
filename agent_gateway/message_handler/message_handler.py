@@ -1777,8 +1777,8 @@ class MessageHandler(ABC):
 
     async def _cancel_streams_for_paused_session(
         self, session_id: str | None, snapshot: dict[str, asyncio.Task],
-    ) -> bool:
-        """Release the paused team's old consumers, which may never receive a terminal frame."""
+    ) -> tuple[bool, bool]:
+        """Return whether a live consumer was cancelled and whether it emits status."""
         victims = {
             rid: task for rid, task in snapshot.items()
             if self._stream_tasks.get(rid) is task and not task.done()
@@ -1796,7 +1796,7 @@ class MessageHandler(ABC):
             await self._pop_stream_tracking_and_broadcast([
                 rid for rid, task in victims.items() if self._stream_tasks.get(rid) is task
             ])
-        return emits_processing_status
+        return bool(victims), emits_processing_status
 
     async def _send_pause_and_govern_streams(
         self,
@@ -1809,26 +1809,40 @@ class MessageHandler(ABC):
         resp = await self._send_interrupt_to_agent(env)
         payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
         params = env.params if isinstance(env.params, dict) else {}
-        is_pause_result = (
-            resp is not None and resp.ok is True
-            and payload.get("event_type") in (None, "chat.interrupt_result")
-            and payload.get("intent") in (None, "pause")
-            and payload.get("queued") is not True
-            and "stop_confirmed" not in payload
-            and not payload.get("target_request_id")
-            and not params.get("target_request_id")
-        )
-        success = (
-            is_pause_result and payload.get("success") is True
-            and payload.get("work_stopped", True) is True
-        )
-        message = None
-        if is_pause_result and (success or payload.get("success") is False):
-            message = payload.get("message")
-        if not isinstance(message, str) or not message.strip():
-            message = None
         metadata = dict(msg.metadata) if isinstance(msg.metadata, dict) else {}
         metadata["mode"] = session_mode
+        target = params.get("target_request_id")
+        response_ok = resp is not None and resp.ok is True
+        is_interrupt_result = (
+            payload.get("event_type") in (None, "chat.interrupt_result")
+            and payload.get("intent") in (None, "pause")
+            and payload.get("queued") is not True
+        )
+        if target:
+            confirmed = (
+                response_ok and is_interrupt_result and isinstance(target, str) and bool(target.strip())
+                and payload.get("target_request_id") == target
+                and payload.get("success") is True and payload.get("stop_confirmed") is True
+            )
+            await self._send_interrupt_result_notification(
+                msg.id, msg.channel_id, msg.session_id, "pause", metadata=metadata,
+                message="指定请求已停止" if confirmed else "未确认指定请求停止",
+                success=confirmed, work_stopped=False, resumable=False,
+                target_request_id=target if isinstance(target, str) else None,
+            )
+            return
+        is_pause_result = (
+            is_interrupt_result and "stop_confirmed" not in payload and not payload.get("target_request_id")
+        )
+        success = (
+            response_ok and is_pause_result and payload.get("success") is True
+            and payload.get("work_stopped", True) is True
+        )
+        reported = is_pause_result and (success or payload.get("success") is False)
+        message = payload.get("message") if reported else None
+        if not isinstance(message, str) or not message.strip():
+            message = None
+        outcome = payload.get("outcome") if reported else None
         if not success:
             logger.warning(
                 "[MessageHandler] pause 治理跳过: AgentServer 未确认暂停, "
@@ -1839,27 +1853,33 @@ class MessageHandler(ABC):
             await self._send_interrupt_result_notification(
                 msg.id, msg.channel_id, msg.session_id, "pause",
                 message=message or "未确认暂停", success=False, metadata=metadata,
+                work_stopped=False, resumable=False, outcome=outcome,
             )
             return
 
-        emits_processing_status = await self._cancel_streams_for_paused_session(msg.session_id, snapshot)
+        had_live_streams, emits_processing_status = await self._cancel_streams_for_paused_session(
+            msg.session_id, snapshot,
+        )
 
         def session_still_idle() -> bool:
             return not self._session_has_streams_blocking_processing_false(msg.session_id)
 
-        if not session_still_idle():
-            return
-        if not emits_processing_status:
+        if not emits_processing_status and session_still_idle():
             await self._send_processing_status(
                 msg.id, msg.session_id, msg.channel_id, is_processing=False,
                 app_id=msg.app_id or "", metadata=metadata, should_publish=session_still_idle,
             )
-        has_active_task = payload.get("has_active_task", payload.get("resumable"))
+        resumable = payload.get("resumable")
+        has_active_task = payload.get("has_active_task")
         if not isinstance(has_active_task, bool):
-            has_active_task = False if payload.get("outcome") == "already_idle" else bool(snapshot)
+            has_active_task = resumable
+        if not isinstance(has_active_task, bool):
+            has_active_task = outcome != "already_idle" and had_live_streams
         await self._send_interrupt_result_notification(
             msg.id, msg.channel_id, msg.session_id, "pause", message=message,
             success=True, has_active_task=has_active_task, metadata=metadata,
+            work_stopped=True, resumable=resumable if isinstance(resumable, bool) else has_active_task,
+            outcome=outcome,
             should_publish=session_still_idle,
         )
 
@@ -3473,8 +3493,8 @@ class MessageHandler(ABC):
 
     async def publish_robot_messages(
         self, msg: "Message", *, should_publish: Callable[[], bool] | None = None,
-    ) -> None:
-        """Queue an Agent response after checking any delivery guard following outbound routing."""
+    ) -> bool:
+        """Return whether the response passed the post-routing guard and was queued."""
         # Outbound Pipeline（数字分身出站路由）— 在入队前运行
         if self._outbound_pipeline is not None:
             try:
@@ -3482,7 +3502,7 @@ class MessageHandler(ABC):
             except Exception:
                 logger.exception("Outbound pipeline error, message queued without routing")
         if should_publish is not None and not should_publish():
-            return
+            return False
         self._attach_derived_response_owner(msg)
         msg = queue_response_trace(msg)
         if getattr(self, "_trace_dispatch_stopped", False):
@@ -3492,6 +3512,7 @@ class MessageHandler(ABC):
         except BaseException:
             release_response_trace(msg, reason="queue_failed")
             raise
+        return True
 
     def publish_robot_messages_nowait(self, msg: "Message") -> None:
         """将 Agent 响应放入 robot_messages 队列（同步）."""
@@ -7075,12 +7096,18 @@ class MessageHandler(ABC):
         has_active_task: bool | None = None,
         metadata: dict | None = None,
         *,
+        work_stopped: bool | None = None,
+        resumable: bool | None = None,
+        outcome: str | None = None,
+        target_request_id: str | None = None,
         should_publish: Callable[[], bool] | None = None,
     ) -> None:
         """发送 interrupt_result 事件到前端（pause / resume / cancel 等）.
 
         ``metadata`` 应带上发起停止的 web 连接 ``ws_id``：cron session 往往没有
         挂着的 WebSocket，只按 session_id 投递会被 ``has no connected ws`` 丢掉。
+        A superseded HTTP pause still needs a unary receipt without an event type:
+        Web clients replay typed responses as session events.
         """
         from e2a.message import EventType, Message
 
@@ -7110,6 +7137,15 @@ class MessageHandler(ABC):
         }
         if has_active_task is not None:
             payload_dict["has_active_task"] = has_active_task
+        if work_stopped is not None:
+            payload_dict["work_stopped"] = work_stopped
+        if resumable is not None:
+            payload_dict["resumable"] = resumable
+        if isinstance(outcome, str) and outcome:
+            payload_dict["outcome"] = outcome
+        if target_request_id:
+            payload_dict["target_request_id"] = target_request_id
+            payload_dict["stop_confirmed"] = success
         notify_meta = dict(metadata) if isinstance(metadata, dict) else None
         notify_msg = Message(
             id=request_id,
@@ -7125,8 +7161,15 @@ class MessageHandler(ABC):
         )
         if should_publish is None:
             await self.publish_robot_messages(notify_msg)
-        else:
-            await self.publish_robot_messages(notify_msg, should_publish=should_publish)
+        elif not await self.publish_robot_messages(notify_msg, should_publish=should_publish):
+            if not notify_meta or notify_meta.get("transport") != "web-http" or not notify_meta.get("ws_id"):
+                return
+            receipt = dict(payload_dict, session_id=session_id)
+            receipt.pop("event_type", None)
+            await self.publish_robot_messages(replace(
+                notify_msg, type="res", event_type=None, payload=receipt,
+                metadata={"ws_id": notify_meta["ws_id"], "transport": "web-http"},
+            ))
         logger.debug(
             "[MessageHandler] 已发送 interrupt_result 通知: intent=%s request_id=%s "
             "success=%s ws_id=%s",

@@ -485,7 +485,13 @@ Gateway 在收到 AgentServer 回包后通过 `chat.interrupt_result` 通知。G
 为 `null` 时按缺省处理；非空的 `event_type` 或 `intent` 必须分别为 `chat.interrupt_result` 或 `pause`。
 带 `target_request_id` 的定向请求、定向停止结果（带有 `target_request_id` 或 `stop_confirmed`）
 及仅撤销排队请求的回包（`queued=true`）不确认团队暂停。拒绝、超时和无法确认的回包不触发撤流。
-后发任务仍在运行时，旧暂停结果不将会话标为空闲。
+未确认暂停时，回执明确返回 `work_stopped=false` 和 `resumable=false`，避免客户端冻结仍在运行的任务。
+成功时保留服务端的 `outcome`、`has_active_task` 和 `resumable`；旧版回包缺少任务状态时，
+仅按清理时仍在运行且与快照匹配的流推断。定向停止仅在目标 ID 一致且服务端确认时报告成功，
+回执包含 `target_request_id` 和 `stop_confirmed`，不改变团队的暂停状态。
+
+后发任务仍在运行时，网关不发送旧暂停的会话级成功或空闲事件。发起暂停的 HTTP 请求仍会收到
+对应的最终响应，响应不含 `event_type`，避免客户端将其重放为当前轮次的暂停事件。
 
 ## 13. 安全建议
 

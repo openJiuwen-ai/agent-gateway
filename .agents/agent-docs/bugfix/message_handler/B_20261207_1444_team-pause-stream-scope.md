@@ -39,3 +39,10 @@ design_note: 按任务中已确认的修复方案落实，沿用现有暂停事�
 - 修复后暂停流定向测试 26 项通过；出站阻塞用例增加放行后新轮 `chat.delta` 到达前端队列的断言。覆盖暂停、取消、链路追踪、AgentClient 和本地 WebSocket 的 7 个测试文件组合运行，292 项通过。
 - 补充显式 `null` 类型标记的兼容用例后，暂停流和消息链路追踪组合重跑 63 项通过。
 - 本次修订未重新执行完整 Swarm wheel 长稳；此前停止的 226 场景结果属于 PR 原候选 `9fd86b252`，不作为本修订验证证据。
+
+## PR 检视修订（2026-12-15）
+
+- Web 在缺少 `work_stopped` 时按已停止处理。未确认暂停时显式返回 `work_stopped=false` 和 `resumable=false`，在 `ok=true/false` 的结构化拒绝中保留业务原因。旧版成功回包按实际清理的活跃任务判断是否可续跑；已确认的定向停止只报告匹配的请求。
+- HTTP `chat.interrupt` 在 `accepted` 后等待最终结果。新轮在暂停确认前或出站处理期间启动时，旧暂停成功只给原 HTTP 请求发送无 `event_type` 的 `res`，避免超时和前端重放；WebSocket 仍抑制过期的会话状态。
+- 修复前复现回执缺字段、自然结束误报暂停、两种时序的 HTTP 等待超时。同步 `86a1358ea` 锁定依赖后，暂停流、Web 中断、消息追踪、流取消、Web HTTP、AgentClient 和真实 WebSocket 定向回归共 388 项通过。
+- 扩展运行 `tests/integration/gateway/test_gateway_message_trace.py` 时 29 项失败、8 项通过；同环境下未修改的 `86a1358ea` 独立运行结果相同。控制面请求包含 `models.list` 等不采样方法，相关用例仍要求导出根 span。未改动追踪策略，未重跑 Swarm 整包长稳。

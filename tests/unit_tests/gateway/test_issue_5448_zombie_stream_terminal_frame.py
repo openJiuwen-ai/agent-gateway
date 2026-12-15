@@ -32,6 +32,10 @@ import pytest
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import Message, ReqMethod
 
+from agent_gateway.channel_manager.base import RobotMessageRouter
+from agent_gateway.channel_manager.web.app_web_handlers import WebHandlersBindParams, _register_web_handlers
+from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+from agent_gateway.channel_manager.web.web_http_dispatch import dispatch_http_request
 from agent_gateway.message_handler.message_handler import MessageHandler
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
 
@@ -129,6 +133,11 @@ async def _drain_frontend(handler: MessageHandler, window: float) -> list[dict]:
                 "success": payload.get("success"),
                 "message": payload.get("message"),
                 "has_active_task": payload.get("has_active_task"),
+                "work_stopped": payload.get("work_stopped"),
+                "resumable": payload.get("resumable"),
+                "outcome": payload.get("outcome"),
+                "target_request_id": payload.get("target_request_id"),
+                "stop_confirmed": payload.get("stop_confirmed"),
             })
     except (asyncio.TimeoutError, TimeoutError):
         return frames
@@ -209,6 +218,28 @@ async def test_unconfirmed_pause_keeps_stream_and_reports_failure(gateway, respo
     assert len(results) == 1
     assert results[0]["success"] is False
     assert results[0]["message"] == message
+    assert results[0]["work_stopped"] is False
+    assert results[0]["resumable"] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ok", [True, False])
+async def test_round_fence_refusal_keeps_reason_without_settling_web(gateway, ok):
+    handler, _ = gateway
+    response = _pause_response(
+        success=False, message="轮次不匹配", outcome="round_fence_refused", work_stopped=False, resumable=False,
+    )
+    response.ok = ok
+    handler._send_interrupt_to_agent = AsyncMock(return_value=response)
+    pause = _team_pause_message()
+    await handler._start_pause_task(handler.message_to_e2a(pause), pause, TEAM_MODE)
+
+    frames = await _drain_frontend(handler, 0.1)
+    result, = [frame for frame in frames if frame["event_type"] == "chat.interrupt_result"]
+    assert result["outcome"] == "round_fence_refused"
+    assert result["message"] == "轮次不匹配"
+    assert result["success"] is result["work_stopped"] is result["resumable"] is False
+    assert not _processing_false_frames(frames)
 
 
 @pytest.mark.asyncio
@@ -235,13 +266,42 @@ async def test_legacy_team_pause_success_releases_old_stream(gateway, result_tag
     assert _processing_false_frames(frames)
     results = [frame for frame in frames if frame["event_type"] == "chat.interrupt_result"]
     assert len(results) == 1 and results[0]["success"] is True
+    assert results[0]["has_active_task"] is True
+    assert results[0]["resumable"] is True
 
 
 @pytest.mark.asyncio
-async def test_targeted_stop_result_does_not_confirm_team_pause(gateway):
+async def test_legacy_pause_after_natural_completion_reports_finished(gateway):
     handler, client = gateway
+    await _start_stream(handler, "old-round")
+    assert await asyncio.wait_for(client.started.get(), 2) == "old-round"
+    old_task = handler._stream_tasks["old-round"]
+
+    async def finish_before_reply(_env):
+        client.release.set()
+        await asyncio.wait_for(old_task, 2)
+        return _pause_response()
+
+    handler._send_interrupt_to_agent = finish_before_reply
+    pause = _team_pause_message()
+    await handler._start_pause_task(handler.message_to_e2a(pause), pause, TEAM_MODE)
+
+    frames = await _drain_frontend(handler, 0.1)
+    result, = [frame for frame in frames if frame["event_type"] == "chat.interrupt_result"]
+    assert result["has_active_task"] is False
+    assert result["resumable"] is False
+    assert result["message"] == "任务已完成"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", [None, "other-round", "old-round"])
+async def test_targeted_stop_result_does_not_confirm_team_pause(gateway, target):
+    handler, client = gateway
+    payload = {"success": True}
+    if target:
+        payload.update(stop_confirmed=True, target_request_id=target, event_type="chat.interrupt_result")
     handler._send_interrupt_to_agent = AsyncMock(return_value=AgentResponse(
-        request_id="pause", channel_id="web", ok=True, payload={"success": True},
+        request_id="pause", channel_id="web", ok=True, payload=payload,
     ))
     await _start_stream(handler, "old-round")
     assert await asyncio.wait_for(client.started.get(), 2) == "old-round"
@@ -255,7 +315,14 @@ async def test_targeted_stop_result_does_not_confirm_team_pause(gateway):
     assert handler._stream_tasks["old-round"] is old_task
     assert not _processing_false_frames(frames)
     results = [frame for frame in frames if frame["event_type"] == "chat.interrupt_result"]
-    assert len(results) == 1 and results[0]["success"] is False
+    assert len(results) == 1
+    assert results[0]["work_stopped"] is False
+    assert results[0]["resumable"] is False
+    assert results[0]["success"] is (target == "old-round")
+    if target == "old-round":
+        assert results[0]["stop_confirmed"] is True
+        assert results[0]["target_request_id"] == target
+        assert results[0]["message"] == "指定请求已停止"
 
 
 @pytest.mark.asyncio
@@ -298,6 +365,59 @@ async def test_pause_ack_only_closes_streams_registered_before_request(gateway, 
     assert any(frame["rid"] == new_rid and frame["event_type"] == "chat.delta" for frame in frames)
     assert not any(frame["event_type"] == "chat.interrupt_result" for frame in frames)
     assert not _processing_false_frames(frames)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start_new_round", ["before_ack", "during_publish", None])
+async def test_http_pause_settles_original_request_without_freezing_new_round(gateway, start_new_round):
+    handler, client = gateway
+    channel = WebChannel(WebChannelConfig(host="127.0.0.1", port=0), RobotMessageRouter())
+    _register_web_handlers(WebHandlersBindParams(channel=channel, message_handler=handler))
+    channel.on_message(handler.publish_user_messages)
+
+    async def begin_round():
+        await _start_stream(handler, "new-round")
+        assert await asyncio.wait_for(client.started.get(), 2) == "new-round"
+
+    async def send_interrupt(_env):
+        if start_new_round == "before_ack":
+            await begin_round()
+        return _pause_response(work_stopped=True, resumable=True, outcome="parked", has_active_task=True)
+
+    async def apply_outbound(message):
+        if start_new_round == "during_publish" and message.payload.get("event_type") == "chat.interrupt_result":
+            await begin_round()
+
+    handler._send_interrupt_to_agent = send_interrupt
+    handler.set_outbound_pipeline(SimpleNamespace(apply=apply_outbound))
+    peer, request_id, _ = await dispatch_http_request(
+        channel, method="chat.interrupt", request_id="pause", is_stream=True,
+        params={"session_id": SESSION_ID, "mode": TEAM_MODE, "intent": "pause"},
+    )
+    try:
+        async with asyncio.timeout(2):
+            while True:
+                frame = await handler.consume_robot_messages(timeout=None)
+                await channel.send(frame)
+                if frame.type == "res" or frame.payload.get("event_type") == "chat.interrupt_result":
+                    break
+            answer = await peer.wait_response(request_id, timeout=1, result_event="chat.interrupt_result")
+        assert answer["ok"] is True, answer
+        assert answer["id"] == request_id
+        result = answer["payload"]
+        assert result["session_id"] == SESSION_ID
+        assert result["success"] is True
+        assert result["outcome"] == "parked"
+        if start_new_round:
+            assert not handler._stream_tasks["new-round"].done()
+            assert "event_type" not in result
+        else:
+            assert result["event_type"] == "chat.interrupt_result"
+            assert result["work_stopped"] is True
+            assert result["resumable"] is True
+            assert result["has_active_task"] is True
+    finally:
+        await channel.unregister_request_outbound(peer)
 
 
 @pytest.mark.asyncio
@@ -506,6 +626,9 @@ async def test_pause_on_idle_session_broadcasts_false(gateway):
     assert len(results) == 1
     assert results[0]["success"] is True
     assert results[0]["has_active_task"] is False
+    assert results[0]["work_stopped"] is True
+    assert results[0]["resumable"] is False
+    assert results[0]["outcome"] == "already_idle"
 
 
 @pytest.mark.asyncio
