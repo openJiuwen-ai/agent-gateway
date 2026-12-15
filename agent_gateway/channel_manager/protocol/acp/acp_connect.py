@@ -437,12 +437,39 @@ class AcpGatewayBridge:
 
         child_ids = payload.get("normalized_request_ids")
         if msg.event_type == EventType.CHAT_PROCESSING_STATUS and isinstance(child_ids, list):
-            ctx.child_request_ids = set(child_ids)
+            parent_id = str(getattr(msg, "id", ""))
+            prefix = f"{parent_id}:normalized:"
+            accepted: set[str] = set()
             for child_id in child_ids:
+                if not isinstance(child_id, str) or not child_id.startswith(prefix):
+                    logger.warning(
+                        "ACP ignored normalized child id outside gateway ownership: parent=%s child=%r",
+                        parent_id, child_id,
+                    )
+                    continue
+                suffix = child_id[len(prefix):]
+                if not suffix.isdigit() or child_id in accepted:
+                    logger.warning(
+                        "ACP ignored malformed or duplicate normalized child id: parent=%s child=%r",
+                        parent_id, child_id,
+                    )
+                    continue
+                bound = self._request_ctx_by_request_id.get(child_id)
+                if bound is not None and bound.parent_request_id != parent_id:
+                    logger.warning(
+                        "ACP ignored normalized child id already bound: parent=%s child=%s",
+                        parent_id, child_id,
+                    )
+                    continue
+                accepted.add(child_id)
+            ctx.child_request_ids = accepted
+            for child_id in accepted:
+                if child_id in self._request_ctx_by_request_id:
+                    continue
                 self._request_ctx_by_request_id[child_id] = AcpGatewayRequestContext(
                     jsonrpc_id=ctx.jsonrpc_id, session_id=ctx.session_id,
                     user_message_id=ctx.user_message_id, client_ws=ctx.client_ws,
-                    parent_request_id=str(msg.id),
+                    parent_request_id=parent_id,
                 )
             return True
 
@@ -509,6 +536,13 @@ class AcpGatewayBridge:
                 await self._complete_prompt(str(msg.id), ws)
                 return True
             _cancel_idle_finalize_task(ctx)
+            if ctx.parent_request_id:
+                # 同 session 可能还有兄弟子流，子请求不会收到 is_processing=false；
+                # 子流已 final，直接完成，避免父请求永久等待该子请求。
+                if self._session_has_pending_client_rpcs(session_id or ctx.session_id):
+                    ctx.pending_stop_reason = "end_turn"
+                    return True
+                await self._complete_prompt(str(msg.id), ws)
             return True
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_ERROR:
@@ -524,11 +558,15 @@ class AcpGatewayBridge:
             return True
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_INTERRUPT_RESULT:
-            self._clear_request_context(str(msg.id), ctx.session_id)
+            # 多消息子请求共享父 JSON-RPC id：按父上下文收尾，保证只回一次结果。
+            target_id, target_ctx = self._prompt_target(str(msg.id))
+            self._clear_request_context(target_id, target_ctx.session_id)
             await self._send_raw_jsonrpc_result(
                 ws,
-                ctx.jsonrpc_id,
-                build_acp_prompt_result(stop_reason="cancelled", user_message_id=ctx.user_message_id),
+                target_ctx.jsonrpc_id,
+                build_acp_prompt_result(
+                    stop_reason="cancelled", user_message_id=target_ctx.user_message_id,
+                ),
             )
             return True
 
@@ -702,6 +740,8 @@ class AcpGatewayBridge:
         if ctx.parent_request_id:
             parent_id = ctx.parent_request_id
             parent = self._request_ctx_by_request_id.get(parent_id)
+            if ctx.idle_finalize_task is asyncio.current_task():
+                ctx.idle_finalize_task = None
             self._clear_request_context(request_id, ctx.session_id)
             if parent is None:
                 return

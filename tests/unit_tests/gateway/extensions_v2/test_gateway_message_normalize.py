@@ -13,6 +13,7 @@ from agent_gateway.extensions_v2.business_models import (
 from agent_gateway.extensions_v2.business_runtime import (
     invoke_business, register_business_events, run_business_handler, execute_operation,
 )
+from agent_gateway.message_handler.message_handler import MessageHandler
 
 
 class Bus:
@@ -357,3 +358,61 @@ async def test_acp_cancel_clears_normalized_child_contexts():
     assert 's' not in bridge._active_prompt_request_by_session
     bridge._dispatch_message.assert_awaited_once()
     assert bridge._dispatch_message.await_args.args[0].req_method == ReqMethod.CHAT_CANCEL
+
+
+@pytest.mark.asyncio
+async def test_acp_child_interrupt_completes_parent_only_once():
+    from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpGatewayBridge
+    from e2a.message import EventType, Message
+
+    ws = AsyncMock()
+    bridge = AcpGatewayBridge(on_message_cb=AsyncMock(return_value=True))
+    assert await bridge.handle_jsonrpc_request(ws, {
+        'jsonrpc': '2.0', 'id': 'rpc-1', 'method': 'session/prompt',
+        'params': {'sessionId': 's', 'prompt': [{'type': 'text', 'text': 'hi'}]},
+    })
+    parent_id = next(iter(bridge._request_ctx_by_request_id))
+    child_ids = [f'{parent_id}:normalized:0', f'{parent_id}:normalized:1']
+    status = Message(id=parent_id, type='event', channel_id='acp', session_id='s', params={},
+                     timestamp=0, ok=True, event_type=EventType.CHAT_PROCESSING_STATUS,
+                     payload={'normalized_request_ids': child_ids})
+    assert await bridge.send_message(status, ws)
+    for child_id in child_ids:
+        interrupt = Message(id=child_id, type='event', channel_id='acp', session_id='s', params={},
+                            timestamp=0, ok=True, event_type=EventType.CHAT_INTERRUPT_RESULT,
+                            payload={'is_processing': False})
+        await bridge.send_message(interrupt, ws)
+    results = [
+        json.loads(call.args[0]) for call in ws.send.await_args_list
+        if 'result' in json.loads(call.args[0])
+    ]
+    assert len(results) == 1
+    assert results[0]['id'] == 'rpc-1'
+    assert bridge._request_ctx_by_request_id == {}
+
+
+@pytest.mark.asyncio
+async def test_acp_child_final_without_idle_completes_parent():
+    from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpGatewayBridge
+    from e2a.message import EventType, Message
+
+    ws = AsyncMock()
+    bridge = AcpGatewayBridge(on_message_cb=AsyncMock(return_value=True))
+    assert await bridge.handle_jsonrpc_request(ws, {
+        'jsonrpc': '2.0', 'id': 'rpc-1', 'method': 'session/prompt',
+        'params': {'sessionId': 's', 'prompt': [{'type': 'text', 'text': 'hi'}]},
+    })
+    parent_id = next(iter(bridge._request_ctx_by_request_id))
+    child_ids = [f'{parent_id}:normalized:0', f'{parent_id}:normalized:1']
+    status = Message(id=parent_id, type='event', channel_id='acp', session_id='s', params={},
+                     timestamp=0, ok=True, event_type=EventType.CHAT_PROCESSING_STATUS,
+                     payload={'normalized_request_ids': child_ids})
+    assert await bridge.send_message(status, ws)
+    for child_id in child_ids:
+        final = Message(id=child_id, type='event', channel_id='acp', session_id='s', params={},
+                        timestamp=0, ok=True, event_type=EventType.CHAT_FINAL,
+                        payload={'content': child_id, 'is_complete': True})
+        assert await bridge.send_message(final, ws)
+    frames = [json.loads(call.args[0]) for call in ws.send.await_args_list]
+    assert any(frame.get('id') == 'rpc-1' and 'result' in frame for frame in frames)
+    assert bridge._request_ctx_by_request_id == {}

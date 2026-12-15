@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from agent_gateway import telemetry
 from agent_gateway.extensions_v2.business_models import (
     BusinessMessage, DirectResponse, Dropped, NormalizedMessages, Rejected,
 )
@@ -50,6 +51,11 @@ async def test_native_normalizes_once_before_real_agent_consumer(gateway, monkey
 
 async def test_dispatched_normalization_defers_request_trace_completion(gateway, monkeypatch):
     handler, client = gateway
+    # Request trace completion only exists when telemetry is active; enable it so
+    # the assertion observes the completion target instead of an empty list.
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    monkeypatch.delenv("OTEL_ENABLED", raising=False)
+    telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
     completed = []
     monkeypatch.setattr(
         module,
@@ -59,6 +65,11 @@ async def test_dispatched_normalization_defers_request_trace_completion(gateway,
     original = message("trace")
     await handler.publish_user_messages(original)
     await receive(handler, "trace", event_type="chat.final")
+    for _ in range(100):
+        if completed:
+            break
+        await asyncio.sleep(0.01)
+    assert completed
     assert all(target is not original for target in completed)
 
 

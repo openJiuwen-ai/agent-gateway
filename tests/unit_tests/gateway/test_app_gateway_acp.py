@@ -9,6 +9,10 @@ import pytest
 from websockets.exceptions import ConnectionClosedError
 from e2a.message import EventType, Message, ReqMethod
 
+from agent_gateway.channel_manager.protocol.acp.acp_connect import (
+    AcpGatewayBridge,
+    AcpGatewayRequestContext,
+)
 from agent_gateway.app_gateway import (
     GatewayServer,
     GatewayServerConfig,
@@ -2681,3 +2685,48 @@ async def test_raw_acp_interrupt_finishes_only_the_replaced_prompt():
         for frame in ws.sent_frames
     )
     assert not server.get_acp_pending_request_contexts_for_test()
+
+
+def _acp_processing_status(parent_id: str, child_ids: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=parent_id,
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"normalized_request_ids": child_ids},
+        session_id="s1",
+    )
+
+
+async def test_acp_normalized_child_ids_must_belong_to_parent():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=1, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+
+    await bridge.send_message(_acp_processing_status("acp-1", [
+        "acp-1:normalized:0",
+        "acp-1:normalized:1",
+        "other:normalized:0",
+        "acp-1:normalized:x",
+        7,
+        "acp-1:normalized:0",
+    ]), None)
+
+    assert parent.child_request_ids == {"acp-1:normalized:0", "acp-1:normalized:1"}
+    assert set(bridge._request_ctx_by_request_id) == {
+        "acp-1", "acp-1:normalized:0", "acp-1:normalized:1",
+    }
+    assert bridge._request_ctx_by_request_id["acp-1:normalized:1"].parent_request_id == "acp-1"
+
+
+async def test_acp_normalized_child_id_conflict_keeps_existing_owner():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=1, session_id="s1")
+    other = AcpGatewayRequestContext(jsonrpc_id=2, session_id="s2", parent_request_id="other")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    bridge._request_ctx_by_request_id["acp-1:normalized:0"] = other
+
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+
+    assert parent.child_request_ids == set()
+    assert bridge._request_ctx_by_request_id["acp-1:normalized:0"] is other
+    assert other.parent_request_id == "other"

@@ -5930,7 +5930,9 @@ class MessageHandler(ABC):
                 parts=tuple(candidate_params.get("attachments") or ()),
                 metadata=dict(candidate.metadata or {}),
             )
-            native_params[id(message)] = candidate_params
+            # 以对象 id 关联原生入参；同时持有消息引用，避免对象回收后 id 被
+            # 扩展新建的 BusinessMessage 复用而误命中旧条目。
+            native_params[id(message)] = (candidate_params, message)
             return NormalizedMessages((message,))
 
         result = await invoke_business("gateway.message_normalize", value, native)
@@ -6061,10 +6063,11 @@ class MessageHandler(ABC):
                 ]},
                 event_type=EventType.CHAT_PROCESSING_STATUS, metadata=msg.metadata,
             ))
-        fallback_params = next(iter(native_params.values())) if len(native_params) == 1 else params
+        fallback_params = next(iter(native_params.values()))[0] if len(native_params) == 1 else params
         handed_off_any = False
         for index, message in enumerate(result.messages):
-            child_params = dict(native_params.get(id(message), fallback_params))
+            matched = native_params.get(id(message))
+            child_params = dict(matched[0] if matched else fallback_params)
             child_params["query"] = message.text
             if "content" in child_params:
                 child_params["content"] = message.text
@@ -6074,7 +6077,11 @@ class MessageHandler(ABC):
                 msg,
                 id=msg.id if len(result.messages) == 1 else f"{msg.id}:normalized:{index}",
                 params=child_params,
-                metadata={**dict(message.metadata), **({"acp": msg.metadata["acp"]} if acp_prompt else {})},
+                metadata={
+                    **dict(msg.metadata or {}),
+                    **dict(message.metadata or {}),
+                    **({"acp": msg.metadata["acp"]} if acp_prompt and msg.metadata and "acp" in msg.metadata else {}),
+                },
             )
             retain_request_continuation(child, operation)
             handed_off = False
