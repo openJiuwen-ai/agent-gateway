@@ -397,6 +397,8 @@ class HttpSseOutbound(_HttpOutboundBase):
         last_frame_at = loop.time()
         ping = max(float(keepalive), 0.5)
         while True:
+            if self.closed and self._frames.empty():
+                return
             now = loop.time()
             remaining = (deadline - now) if deadline is not None else None
             if remaining is not None and remaining <= 0:

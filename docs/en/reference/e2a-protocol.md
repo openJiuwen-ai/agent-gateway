@@ -573,13 +573,16 @@ that only confirms cancellation of queued work (`queued=true`) does not confirm 
 Rejected, timed-out, or unconfirmed pauses leave streams open and explicitly return
 `work_stopped=false` and `resumable=false` so clients keep showing live work. A confirmed pause
 preserves the server's `outcome`, `has_active_task`, and `resumable` fields. For legacy replies
-without task state, only matching streams still running at cleanup count as active. A targeted
+without task state, only matching execution streams still running at cleanup count as active.
+Observation-only subscriptions and read-only streams do not count. A targeted
 stop reports success only when the server confirms the matching target. Its receipt includes
 `target_request_id` and `stop_confirmed` and does not change the team's pause state.
 
-While newer work is running, the Gateway suppresses the earlier pause's session-level success
-and idle events. The originating HTTP request still receives a final response without `event_type`
-so clients do not replay it as a pause event for the current round.
+A later cancel, resume, pause, or new turn in the same session supersedes the earlier pause's
+session-level result and idle events, even if the new turn has already finished. The originating
+HTTP request still receives a final response without `event_type` to prevent client replay.
+On a confirmed pause, the Gateway ends only the affected SSE replies. New replies and live
+session subscriptions remain open. AgentServer supplies the Web session's processing state.
 
 ## 13. Security notes
 

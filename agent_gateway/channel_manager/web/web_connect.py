@@ -36,7 +36,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     new_web_proxy_client_session,
 )
 from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
-from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
+from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
 from agent_gateway.channel_manager.web.trusted_header_authenticator import TrustedHeaderAuthenticator
 from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.common.paths import get_logs_dir
@@ -709,6 +709,12 @@ class WebChannel(BaseWsChannel):
 
     async def unregister_request_outbound(self, outbound: Any) -> None:
         await self.delivery.unregister(outbound)
+
+    async def finish_chat_sse(self, outbound_id: str, session_id: str) -> None:
+        """End a paused HTTP reply without publishing session state to sibling clients."""
+        peer = self.delivery.lookup(outbound_id)
+        if isinstance(peer, HttpSseOutbound) and not peer.session_live and peer.session_id == session_id:
+            await self.unregister_request_outbound(peer)
 
     # ── 请求级关联与重连谱系 ──────────────────────────────
 

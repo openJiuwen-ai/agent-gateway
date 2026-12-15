@@ -447,6 +447,8 @@ class MessageHandler(ABC):
         self._stream_team_ids: dict[str, str] = {}  # request_id -> targeted expert
         self._stream_metadata: dict[str, dict[str, Any] | None] = {}  # request_id -> request metadata
         self._stream_processing_finished: set[str] = set()
+        self._pending_team_pauses: dict[str, asyncio.Task] = {}
+        self._pausing_consumers: set[asyncio.Task] = set()
         self._web_status = WebStatusRecovery()
         # AgentServer server_push frames only carry request_id. Keep the
         # authenticated owner so cron mutations and reverse E2A stay routed.
@@ -1779,26 +1781,42 @@ class MessageHandler(ABC):
 
     async def _cancel_streams_for_paused_session(
         self, session_id: str | None, snapshot: dict[str, asyncio.Task],
-    ) -> tuple[bool, bool]:
-        """Return whether a live consumer was cancelled and whether it emits status."""
+    ) -> bool:
+        """Distinguish active work from observation-only consumers during cleanup."""
         victims = {
             rid: task for rid, task in snapshot.items()
             if self._stream_tasks.get(rid) is task and not task.done()
         }
-        emits_processing_status = any(self._stream_emits_processing_status.get(rid) for rid in victims)
+        had_active_work = any(self._stream_owns_session_work(rid) for rid in victims)
+        sse_ids: list[str] = []
+        for rid in victims:
+            metadata = self._stream_metadata.get(rid) or {}
+            outbound_id = metadata.get("ws_id")
+            if (self._stream_channels.get(rid) == "web" and metadata.get("transport") == "web-http"
+                    and isinstance(outbound_id, str) and outbound_id):
+                sse_ids.append(outbound_id)
         if victims:
             logger.info(
                 "[MessageHandler] pause 治理同 session 流式任务: session_id=%s "
                 "cancelled_rids=%s 当前并发=%d",
                 session_id, list(victims), len(self._stream_tasks),
             )
-            for task in victims.values():
-                task.cancel()
-            await asyncio.gather(*victims.values(), return_exceptions=True)
+            self._pausing_consumers.update(victims.values())
+            try:
+                for task in victims.values():
+                    task.cancel()
+                await asyncio.gather(*victims.values(), return_exceptions=True)
+            finally:
+                self._pausing_consumers.difference_update(victims.values())
             await self._pop_stream_tracking_and_broadcast([
                 rid for rid, task in victims.items() if self._stream_tasks.get(rid) is task
             ])
-        return bool(victims), emits_processing_status
+        if sse_ids and session_id:
+            channel = self._resolve_web_channel()
+            if channel is not None:
+                for outbound_id in sse_ids:
+                    await channel.finish_chat_sse(outbound_id, session_id)
+        return had_active_work
 
     async def _send_pause_and_govern_streams(
         self,
@@ -1808,6 +1826,11 @@ class MessageHandler(ABC):
         snapshot: dict[str, asyncio.Task],
     ) -> None:
         """Confirm the Team pause before touching its stream consumers or UI state."""
+        pause_task = asyncio.current_task()
+
+        def is_current() -> bool:
+            return not msg.session_id or self._pending_team_pauses.get(msg.session_id) is pause_task
+
         resp = await self._send_interrupt_to_agent(env)
         payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
         params = env.params if isinstance(env.params, dict) else {}
@@ -1856,17 +1879,19 @@ class MessageHandler(ABC):
                 msg.id, msg.channel_id, msg.session_id, "pause",
                 message=message or "未确认暂停", success=False, metadata=metadata,
                 work_stopped=False, resumable=False, outcome=outcome,
+                should_publish=is_current,
             )
             return
 
-        had_live_streams, emits_processing_status = await self._cancel_streams_for_paused_session(
+        had_active_work = await self._cancel_streams_for_paused_session(
             msg.session_id, snapshot,
         )
 
         def session_still_idle() -> bool:
-            return not self._session_has_streams_blocking_processing_false(msg.session_id)
+            return is_current() and not self._session_has_streams_blocking_processing_false(msg.session_id)
 
-        if not emits_processing_status and session_still_idle():
+        web_interrupt = msg.channel_id == "web" and metadata.get("method") in ("chat.interrupt", "chat.cancel")
+        if not web_interrupt and session_still_idle():
             await self._send_processing_status(
                 msg.id, msg.session_id, msg.channel_id, is_processing=False,
                 app_id=msg.app_id or "", metadata=metadata, should_publish=session_still_idle,
@@ -1876,7 +1901,7 @@ class MessageHandler(ABC):
         if not isinstance(has_active_task, bool):
             has_active_task = resumable
         if not isinstance(has_active_task, bool):
-            has_active_task = outcome != "already_idle" and had_live_streams
+            has_active_task = outcome != "already_idle" and had_active_work
         await self._send_interrupt_result_notification(
             msg.id, msg.channel_id, msg.session_id, "pause", message=message,
             success=True, has_active_task=has_active_task, metadata=metadata,
@@ -5201,6 +5226,14 @@ class MessageHandler(ABC):
             return False
         return True
 
+    def _stream_owns_session_work(self, rid: str) -> bool:
+        from e2a.message import ReqMethod
+
+        return not self._stream_team_ids.get(rid) and (
+            self._stream_emits_processing_status.get(rid, True)
+            or self._stream_methods.get(rid) == ReqMethod.COMMAND_GOAL.value
+        )
+
     def _session_has_streams_blocking_processing_false(
         self, session_id: str | None, *, exclude_rid: str | None = None
     ) -> bool:
@@ -5213,25 +5246,15 @@ class MessageHandler(ABC):
         ``history.get`` 等短只读流不计入，否则 chat 结束时若并发拉历史，会永远
         等不到 false（这些流自身 emit=False，退出时也不会补发）。
         """
-        from e2a.message import ReqMethod
-
         if any(
             msg.session_id == session_id and not self._expert_stream_route(msg.params)
             for msg in self._non_stream_chat_messages.values()
         ):
             return True
-        for active_rid, sid in self._stream_sessions.items():
-            if active_rid == exclude_rid:
-                continue
-            if sid != session_id:
-                continue
-            if self._stream_team_ids.get(active_rid):
-                continue
-            if self._stream_emits_processing_status.get(active_rid, True):
-                return True
-            if self._stream_methods.get(active_rid) == ReqMethod.COMMAND_GOAL.value:
-                return True
-        return False
+        return any(
+            sid == session_id and rid != exclude_rid and self._stream_owns_session_work(rid)
+            for rid, sid in self._stream_sessions.items()
+        )
 
     @staticmethod
     def _expert_stream_route(params: dict[str, Any] | None) -> dict[str, str]:
@@ -5886,6 +5909,8 @@ class MessageHandler(ABC):
             msg.params.get("mode", "plan") if isinstance(msg.params, dict) else "plan"
         )
         self._non_stream_chat_messages[rid] = msg
+        if msg.session_id and not self._expert_stream_route(msg.params):
+            self._pending_team_pauses.pop(msg.session_id, None)
         operation = get_message_trace(msg)
         if operation is not None:
             operation.accepted = True
@@ -6079,6 +6104,8 @@ class MessageHandler(ABC):
                         raw_attachments if isinstance(raw_attachments, list) else None
                     )
                     intent = (msg.params or {}).get("intent", "cancel")
+                    if msg.session_id and not params.get("target_request_id") and intent in ("cancel", "resume"):
+                        self._pending_team_pauses.pop(msg.session_id, None)
 
                     if has_new_input:
                         if self._evolution_approval.should_queue_supplement(msg.session_id):
@@ -6838,6 +6865,7 @@ class MessageHandler(ABC):
             _will_broadcast = (
                 owns_tracking
                 and not agent_session_status
+                and asyncio.current_task() not in self._pausing_consumers
                 and emit_processing_status
                 and not has_processing_status_false
                 and (bool(stream_route) or not self._session_has_streams_blocking_processing_false(session_id))
@@ -6887,6 +6915,8 @@ class MessageHandler(ABC):
         self._stream_team_ids[rid] = route.get("team_id", "")
         self._stream_emits_processing_status[rid] = emit_processing_status
         self._stream_methods[rid] = str(getattr(env.method, "value", env.method))
+        if session_id and self._stream_owns_session_work(rid):
+            self._pending_team_pauses.pop(session_id, None)
         self._stream_modes[rid] = (env.params or {}).get("mode", "plan")
         self._stream_tasks[rid] = task
         self._stream_channels[rid] = env.channel
@@ -7039,6 +7069,15 @@ class MessageHandler(ABC):
             if operation is not None:
                 operation.release_delivery(reason="task_start_failed")
             raise
+        session_id = msg.session_id
+        if session_id and ChannelMode.is_team_mode(session_mode) and not (env.params or {}).get("target_request_id"):
+            self._pending_team_pauses[session_id] = task
+
+            def release_pause(done: asyncio.Task) -> None:
+                if self._pending_team_pauses.get(session_id) is done:
+                    self._pending_team_pauses.pop(session_id)
+
+            task.add_done_callback(release_pause)
         if operation is not None:
             task.add_done_callback(lambda done: operation.release_delivery(
                 reason="task_cancelled" if done.cancelled() else "",

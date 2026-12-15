@@ -8,9 +8,11 @@ modules: [agent_gateway/message_handler, agent_gateway/channel_manager/web]
 files:
   - agent_gateway/message_handler/message_handler.py
   - agent_gateway/channel_manager/web/web_connect.py
+  - agent_gateway/channel_manager/web/outbound.py
   - tests/unit_tests/gateway/test_issue_5448_zombie_stream_terminal_frame.py
   - tests/unit_tests/gateway/test_message_trace_pipeline.py
   - tests/unit_tests/gateway/test_web_connect_interrupt_synth.py
+  - tests/unit_tests/test_web_http.py
   - docs/zh/reference/e2a-protocol.md
   - docs/en/reference/e2a-protocol.md
 designs: []
@@ -46,3 +48,10 @@ design_note: 按任务中已确认的修复方案落实，沿用现有暂停事�
 - HTTP `chat.interrupt` 在 `accepted` 后等待最终结果。新轮在暂停确认前或出站处理期间启动时，旧暂停成功只给原 HTTP 请求发送无 `event_type` 的 `res`，避免超时和前端重放；WebSocket 仍抑制过期的会话状态。
 - 修复前复现回执缺字段、自然结束误报暂停、两种时序的 HTTP 等待超时。同步 `86a1358ea` 锁定依赖后，暂停流、Web 中断、消息追踪、流取消、Web HTTP、AgentClient 和真实 WebSocket 定向回归共 388 项通过。
 - 扩展运行 `tests/integration/gateway/test_gateway_message_trace.py` 时 29 项失败、8 项通过；同环境下未修改的 `86a1358ea` 独立运行结果相同。控制面请求包含 `models.list` 等不采样方法，相关用例仍要求导出根 span。未改动追踪策略，未重跑 Swarm 整包长稳。
+
+## PR 行评复查与 develop 同步（2026-12-15）
+
+- 合入 `af0e32700` 后沿用 !888 的 Web 权威状态恢复逻辑。双 SSE 复现旧请求一直等待、新轮正常收到 `chat.delta`。确认暂停后按原 HTTP 请求的连接 ID 和会话关闭回复队列，队列已满时排空后退出；不向新轮发送空闲或错误事件，不关闭直播订阅。
+- 复现取消、恢复或新一轮执行结束后旧暂停仍报告可续跑。仅跟踪各会话最新的待确认暂停，后续操作使旧回执过期。已确认的旧快照仍按任务身份清理，旧版通道由暂停请求统一判断是否补发空闲，防止恢复后旧流退出再次置闲。
+- 仅剩 `attach_only` 时旧回包不再推断有活跃执行。双窗口同属 Web 渠道，不同 `ws_id` 的同会话流均被清理，保留原渠道与专家边界。
+- 定向运行暂停流、Web 中断、追踪、流取消、Web HTTP、AgentClient 和真实 WebSocket 用例，415 项通过。未重跑 Swarm 整包长稳。
