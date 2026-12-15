@@ -381,6 +381,11 @@ class _Event:
     run_id: str
 
 
+def _notify_artifacts(state: "CronRunState") -> list[dict[str, Any]]:
+    """完成通知携带的产物列表（运行期 chat.file 累计，条数供铃铛展示）。"""
+    return list(getattr(state, "_notify_files", None) or [])
+
+
 class CronSchedulerService:
     """Async scheduler that wakes agent and pushes results to channels."""
 
@@ -1839,7 +1844,9 @@ class CronSchedulerService:
                 ),
                 title=f"定时任务「{job.name}」{label}",
                 session_id=state.exec_session_id or "",
-                request_id=state.run_id,
+                # 等待确认与续跑后的终态是两条独立生命周期事件，
+                # 幂等键以后缀区分，避免终态通知被去重吞掉。
+                request_id=f"{state.run_id}:waiting" if waiting else state.run_id,
                 run_id=state.run_id,
                 job_id=job.id,
                 job_name=job.name,
@@ -2835,7 +2842,9 @@ class CronSchedulerService:
                     # 生命周期（网关关闭/项目归档/任务删除）会把 status 置
                     # failed，但那不是执行失败，不落通知。
                     if not cancelled_lifecycle and state.status in ("succeeded", "failed", "skipped", "awaiting_approval"):
-                        await self._notify_run_finished(job, state, state.status)
+                        await self._notify_run_finished(
+                            job, state, state.status, _notify_artifacts(state),
+                        )
                 if not state.pushed_final and state.result_text and not cancelled_lifecycle:
                     logger.info(
                         "[Cron] scheduling push_update after agent finished "
@@ -3997,6 +4006,24 @@ class CronSchedulerService:
             name not in _CRON_LIVE_MIRROR_EVENTS and not name.startswith(("team.", "workflow."))
         ):
             return
+        if name == "chat.file":
+            # 完成通知的产物条数来源：send_file 走旁路推送，读流里看不到，
+            # 在镜像处累计（CronRunState 字段在协议包定义，这里用挂载属性）。
+            items = getattr(state, "_notify_files", None)
+            if items is None:
+                items = []
+                setattr(state, "_notify_files", items)
+            items.append(
+                {
+                    "file": str(
+                        payload.get("file_name")
+                        or payload.get("name")
+                        or payload.get("path")
+                        or payload.get("file")
+                        or ""
+                    ).strip()
+                }
+            )
         sid = str(getattr(state, "exec_session_id", "") or "").strip()
         if not sid or (
             state.exec_channel_id != "web" and not sid.startswith(("cron_", "__cron__"))

@@ -5055,7 +5055,23 @@ class MessageHandler(ABC):
             "failed": "执行失败",
             "awaiting_approval": "等待确认",
         }.get(result, "已完成")
-        title = f"会话任务{label}"
+        # 标题带会话名（与定时任务通知同风格）；取不到时退回通用标题。
+        # 按归属人查：会话详情做行身份匹配，无身份会按 guest 匹配查不到。
+        session_title = ""
+        try:
+            from agent_gateway.common.external_providers import provider
+            from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
+
+            meta = await provider(
+                PROVIDER_DOMAIN_SESSION_METADATA
+            ).get_session_metadata_async(sid, user_id=owner)
+            if isinstance(meta, dict):
+                session_title = str(meta.get("title") or "").strip()
+        except Exception:  # noqa: BLE001
+            pass
+        title = (
+            f"会话「{session_title}」{label}" if session_title else f"会话任务{label}"
+        )
         try:
             from agent_gateway.notifications import store as notification_store
 
