@@ -64,3 +64,36 @@ def test_retry_after_registry_error_keeps_updated_destination_jobs(stores):
 
     assert read(destination) == {"jobs": [{"id": "updated-after-import"}]}
     assert read(owners(destination)) == {"owners": ["restored"]}
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_agent_fallback_preserves_original_bytes_and_unknown_fields(stores, encoding):
+    _, agent, destination = stores
+    jobs = {"jobs": [{"id": "digest", "name": "早报", "custom": 42}], "version": 2}
+    registry = {"owners": ["digest"], "extension": True}
+    for source, payload in (
+        (agent, jobs),
+        (owners(agent), registry),
+    ):
+        source.write_bytes(json.dumps(payload, ensure_ascii=False, indent=2).encode(encoding))
+    originals = (agent.read_bytes(), owners(agent).read_bytes())
+
+    file_migration.migrate_legacy_cron_files(destination)
+
+    assert (destination.read_bytes(), owners(destination).read_bytes()) == originals
+    assert (agent.read_bytes(), owners(agent).read_bytes()) == originals
+
+
+@pytest.mark.parametrize("invalid", [[], {}, {"jobs": None}, {"jobs": {}}])
+def test_invalid_jobs_leave_both_destinations_unpublished(stores, invalid):
+    previous, agent, destination = stores
+    write(previous, invalid)
+    write(agent, {"jobs": [{"id": "stale"}]})
+    original = previous.read_bytes()
+
+    with pytest.raises(ValueError, match="Invalid legacy cron data"):
+        file_migration.migrate_legacy_cron_files(destination)
+
+    assert not destination.exists()
+    assert not owners(destination).exists()
+    assert previous.read_bytes() == original
