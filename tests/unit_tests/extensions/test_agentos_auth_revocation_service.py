@@ -249,9 +249,10 @@ async def test_the_gate_stays_closed_while_etcd_has_not_confirmed_the_watch(
     await subscription.start()
     await _stream_of(store)
 
-    await _until(lambda: subscription.state is SubscriptionState.PAUSED)
-
-    assert "did not confirm the watch" in subscription.reason
+    await _until(
+        lambda: subscription.state is SubscriptionState.PAUSED
+        and "did not confirm the watch" in subscription.reason
+    )
     assert revoked == []
 
 
@@ -377,8 +378,10 @@ async def test_a_malformed_mark_pauses_instead_of_being_skipped(
 
     stream.push(WatchPut(key=_key("alice"), value=b"not-a-uuid", mod_revision=6, revision=6))
 
-    await _until(lambda: subscription.state is SubscriptionState.PAUSED)
-    assert "DeletedUserMarkError" in subscription.reason
+    await _until(
+        lambda: subscription.state is SubscriptionState.PAUSED
+        and "DeletedUserMarkError" in subscription.reason
+    )
     assert not subscription.is_ready
     assert revoked == []
     await _until(lambda: len(store.streams) == 2)  # A new round starts on its own.
@@ -396,8 +399,10 @@ async def test_a_failing_revoke_handler_pauses_the_subscription(make_subscriptio
 
     stream.push(_put("alice"))
 
-    await _until(lambda: subscription.state is SubscriptionState.PAUSED)
-    assert "connection index unavailable" in subscription.reason
+    await _until(
+        lambda: subscription.state is SubscriptionState.PAUSED
+        and "connection index unavailable" in subscription.reason
+    )
     assert subscription.is_revoked(ALICE)
 
 
@@ -428,7 +433,8 @@ async def test_a_stream_that_ends_pauses_the_subscription_which_then_starts_a_ne
     assert [(state, epoch) for state, epoch, _reason in states] == [
         (SubscriptionState.SYNCING, 1),
         (SubscriptionState.READY, 1),
-        (SubscriptionState.PAUSED, 1),
+        (SubscriptionState.PAUSED, 1),  # The round ends closed before cleanup starts.
+        (SubscriptionState.PAUSED, 1),  # The reconnect delay leaves it paused.
         (SubscriptionState.SYNCING, 2),
         (SubscriptionState.READY, 2),
     ]
@@ -450,8 +456,10 @@ async def test_a_compacted_watch_pauses_and_starts_over_from_a_fresh_snapshot(
         )
     )
 
-    await _until(lambda: subscription.state is SubscriptionState.PAUSED)
-    assert "compacted" in subscription.reason
+    await _until(
+        lambda: subscription.state is SubscriptionState.PAUSED
+        and "compacted" in subscription.reason
+    )
     await _until(lambda: len(store.streams) == 2)
     assert store.snapshot_calls == 2
     assert store.start_revisions == [6, 41]
@@ -481,9 +489,10 @@ async def test_a_silent_stream_pauses_the_subscription(make_subscription: Any) -
     await _bring_ready(subscription, store)
 
     store.answer_progress = False
-    await _until(lambda: subscription.state is SubscriptionState.PAUSED)
-
-    assert "no verifiable progress" in subscription.reason
+    await _until(
+        lambda: subscription.state is SubscriptionState.PAUSED
+        and "no verifiable progress" in subscription.reason
+    )
     assert subscription.unready_since is not None
     assert SubscriptionState.READY not in [state for state, _epoch, _reason in states[-1:]]
 
@@ -544,8 +553,10 @@ async def test_a_slow_revoke_handler_does_not_delay_stall_detection(
         store.answer_progress = False
         stream.push(_put("alice"))  # Leaves the handler blocked inside the apply loop.
 
-        await _until(lambda: subscription.state is SubscriptionState.PAUSED)
-        assert "no verifiable progress" in subscription.reason
+        await _until(
+            lambda: subscription.state is SubscriptionState.PAUSED
+            and "no verifiable progress" in subscription.reason
+        )
     finally:
         release.set()
 
@@ -603,8 +614,10 @@ async def test_the_gate_opens_only_after_progress_is_applied(make_subscription: 
     await asyncio.sleep(0.1)
     assert not subscription.is_ready
 
-    await _until(lambda: subscription.state is SubscriptionState.PAUSED)
-    assert "no verifiable progress" in subscription.reason
+    await _until(
+        lambda: subscription.state is SubscriptionState.PAUSED
+        and "no verifiable progress" in subscription.reason
+    )
 
 
 # ── Lifecycle ─────────────────────────────────────────────────────────────────
@@ -666,14 +679,15 @@ async def test_stop_closes_the_gate_even_when_a_callback_ignores_cancellation(
     await subscription.start()
     stream = await _bring_ready(subscription, store)
     stream.push(_put("alice"))
+    try:
+        await subscription.stop()
 
-    await subscription.stop()
-
-    assert subscription.state is SubscriptionState.PAUSED
-    assert subscription.reason == "stopped"
-    assert not await subscription.wait_until_ready(0.05)
-    released.set()  # Let the lingering round end instead of leaking past the test.
-    await asyncio.sleep(0.05)
+        assert subscription.state is SubscriptionState.PAUSED
+        assert subscription.reason == "stopped"
+        assert not await subscription.wait_until_ready(0.05)
+    finally:
+        released.set()  # Let the lingering round end instead of leaking past the test.
+        await asyncio.sleep(0.05)
 
 
 async def test_messages_that_pile_up_behind_a_stuck_handler_pause_the_subscription(
@@ -691,10 +705,100 @@ async def test_messages_that_pile_up_behind_a_stuck_handler_pause_the_subscripti
     try:
         stream.push(_put("alice"), _put("bob", BOB, revision=7))
 
-        await _until(lambda: subscription.state is SubscriptionState.PAUSED)
-        assert "waited" in subscription.reason
+        await _until(
+            lambda: subscription.state is SubscriptionState.PAUSED
+            and "waited" in subscription.reason
+        )
     finally:
         released.set()
+
+async def test_lookups_and_references_agree_on_uuid_case(make_subscription: Any) -> None:
+    # A mark is stored lower-cased; callers may pass any case.
+    store = FakeStore(notifications=[_mark_value(ALICE)])
+    subscription = make_subscription(store, mark_retention_seconds=0.05)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    assert subscription.is_revoked(ALICE.upper())  # Lookup agrees on case.
+    subscription.retain_user(ALICE.upper())  # A handshake under the upper-case form.
+    stream.push(WatchDeleted(key=_key("alice"), mod_revision=6, revision=6))
+    await _until(lambda: subscription.applied_revision == 6)
+    await asyncio.sleep(0.05)
+    assert subscription.is_revoked(ALICE)  # The reference holds under the other case.
+
+    subscription.release_user(ALICE.upper())  # The paired release ends the reference.
+    await _until(lambda: not subscription.is_revoked(ALICE))
+
+
+async def test_a_stuck_revoke_during_the_snapshot_pauses_the_subscription(
+    make_subscription: Any,
+) -> None:
+    store = FakeStore(notifications=[_mark_value()])
+    released = asyncio.Event()
+
+    async def stuck_revoke(mark: DeletedUserMark) -> None:
+        await released.wait()
+
+    subscription = make_subscription(store, on_revoke=stuck_revoke)
+    try:
+        await subscription.start()
+
+        await _until(lambda: subscription.reason != "not started" and subscription.state is SubscriptionState.PAUSED)
+        # Either the snapshot marks' wait times out, or the watch that has not
+        # been confirmed yet does: both mean the watchdog covers this phase.
+        assert (
+            "waited" in subscription.reason
+            or "did not confirm the watch" in subscription.reason
+        )
+        assert subscription.epoch == 1
+    finally:
+        released.set()
+
+
+async def test_a_round_that_fails_closes_the_gate_before_the_callback_finishes(
+    make_subscription: Any,
+) -> None:
+    # A callback that swallows cancellation must not keep READY in place.
+    store = FakeStore()
+    released = asyncio.Event()
+
+    async def swallowing_revoke(mark: DeletedUserMark) -> None:
+        while not released.is_set():
+            try:
+                await released.wait()
+            except asyncio.CancelledError:
+                continue
+
+    subscription = make_subscription(store, on_revoke=swallowing_revoke)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+    try:
+        store.answer_progress = False
+        await _until(lambda: subscription.state is SubscriptionState.PAUSED)
+        # The gate closed on the first sign of the stall, while the applier
+        # may still be inside the callback; READY is gone for good.
+        assert not subscription.is_ready
+        assert subscription.unready_since is not None
+    finally:
+        released.set()
+
+
+async def test_a_queue_that_keeps_busy_is_not_mistaken_for_stalled(
+    make_subscription: Any,
+) -> None:
+    # Every message is applied well within the timeout; only the oldest
+    # unapplied wait may trigger a stall, and here none accumulates.
+    store = FakeStore()
+    subscription = make_subscription(store)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    for revision in range(6, 14):
+        stream.push(_put(f"alice-{revision}", revision=revision))
+        await _until(lambda: subscription.applied_revision == revision)
+
+    await asyncio.sleep(0.3)  # Several ticks of the watchdog pass.
+    assert subscription.is_ready  # Busy, not stalled.
 
 
 async def test_reconnects_start_from_the_shortest_delay(

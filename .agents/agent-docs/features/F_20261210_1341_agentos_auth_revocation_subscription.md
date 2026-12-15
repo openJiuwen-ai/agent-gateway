@@ -61,6 +61,11 @@ design_note: null
 17. **UUID 大小写归一。** 标记值里的 UUID 统一转小写后作为匹配键，`is_revoked` 按小写比较；username 只作审计与同名隔离，不参与匹配。
 18. **`EtcdRevocationStore` 传入 `kv_client` 时校验端点一致。** 两参数指向不同集群时立即抛 `ValueError`，而不是静默忽略 `endpoints`（检视意见）。
 19. **非 200 应答读错误体失败也按 `EtcdError` 处理。** 读错误体的传输异常被转换进错误消息，响应照常关闭、换下一个端点，不再泄漏 session（检视意见）。
+20. **UUID 大小写在所有查询入口归一。** `is_revoked`/`retain_user`/`release_user` 统一经小写归一后进入失效标记表，与 `parse_deleted_user_mark` 的存储形式一致，避免大写入参漏判或引用计数残留（12-15 检视意见）。
+21. **快照应用阶段也受看门狗约束。** 快照标记的搬移应用挪进 applier worker（`_apply_snapshot_then_loop`），快照条目带到达时间戳，`on_revoke` 卡住时同样触发消息等待超时（12-15 检视意见）。
+22. **本轮失败先同步关闸再清理。** `_subscribe` 的收尾先 `_enter(PAUSED, "round ended")`，随后有界（5 秒）取消并收集 workers；回调吞掉取消不再保持 READY（12-15 检视意见，fail-open 修复）。
+23. **消息等待按“最老未应用”计。** `_pending_arrivals` 为每条到达消息记一个时间戳，应用一条弹一条，看门狗只看最老未应用的等待，持续忙的队列不会被误判停滞（12-15 检视意见）。
+24. **`stop` 的 reason 不被迟到的收尾覆盖。** 停止超时路径最后再以 `stopped` 记一次原因；`_run` 的 finally 在任务已被 `stop` 接管时不再覆盖。
 
 ## 与设计的偏差
 
@@ -75,6 +80,7 @@ design_note: null
 | 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 / 记录链接 | 实际结果 | 未覆盖项 / 失败原因 |
 | --- | --- | --- | --- | --- |
 | 2026-12-15 / 契约修订后的用例 | 分支 `feature/user-revocation-subscription`，基于 develop `3208ebb8c`；Python 3.11.14、aiohttp 3.14.5、httpx 0.28.1；etcd 为替身 | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_event.py tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py tests/unit_tests/extensions/test_agentos_auth_revocation_service.py tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py --no-cov` | 通过 111 项：标记解析 27 项，Watch 流 35 项，订阅 43 项，回环 HTTP 6 项 | 真实 etcd 未执行 |
+| 2026-12-15 / 检视修复回归 | 同上，检视对象为 12-15 17:31–17:33 的四条行内意见（UUID 大小写、快照阶段看门狗、收尾 fail-open、忙队列误判） | 修复后复跑同一命令；稳定性以 service+watch 两文件连跑 8 轮 | 通过 115 项（新增 4 项：大小写一致性、快照卡住、失败先关闸、忙队列不误判）；8 轮 72 项全部通过，无挂起 | 无 |
 | 2026-12-10 / 初版用例（旧 JSON 契约） | 基于 develop `c34250de2` | 同一条命令 | 通过 125 项（52/30/37/6），契约修订后缩减重写 | 旧契约的用例随契约一并替换 |
 | 2026-12-10 / 稳定性 | 初版 | 同一条命令连续运行 20 轮；自检修复后对订阅、Watch 与回环用例再连跑 10 轮 | 每轮通过，没有挂起 | 无 |
 | 2026-12-10 / 全量单元测试 | 初版，基于 develop `c34250de2` | `.venv/bin/python -m pytest tests/unit_tests tests/auth tests/unit -q --no-cov -p no:cacheprovider` | 变基后通过 8381 项，跳过 17 项，失败 0 项 | 无 |

@@ -233,8 +233,8 @@ class RevocationSubscription:
         self._watch_id: int | None = None
         self._last_verified_at = 0.0
         self._last_progress_request = 0.0
-        #: When the oldest message that has arrived but is not applied yet arrived.
-        self._pending_since: float | None = None
+        #: Arrival stamps of every message that has arrived but is not applied yet.
+        self._pending_arrivals: list[float] = []
         self._created = asyncio.Event()
         self._barrier_armed = False
         self._barrier_passed = asyncio.Event()
@@ -271,7 +271,7 @@ class RevocationSubscription:
 
     def is_revoked(self, user_id: str) -> bool:
         """Whether *user_id* is known to be revoked. Never true for a valid account."""
-        return user_id in self._accounts
+        return _canonical_user_id(user_id) in self._accounts
 
     def retain_user(self, user_id: str) -> None:
         """Keep the revocation mark of *user_id* until ``release_user`` is called as often.
@@ -279,11 +279,11 @@ class RevocationSubscription:
         A handshake or connection that starts before a revocation is published
         holds a reference, so the mark cannot be dropped underneath it.
         """
-        self._accounts.retain(user_id)
+        self._accounts.retain(_canonical_user_id(user_id))
 
     def release_user(self, user_id: str) -> None:
         """Give up a reference taken by ``retain_user``."""
-        self._accounts.release(user_id, self._clock())
+        self._accounts.release(_canonical_user_id(user_id), self._clock())
 
     async def start(self) -> None:
         """Begin subscribing in the background; the gate stays closed until the first round completes."""
@@ -310,6 +310,9 @@ class RevocationSubscription:
         # Nothing can end a coroutine that ignores cancellation, such as a
         # caller's ``calibrate``. Report it instead of holding up shutdown; the
         # subscription cannot start again until that callback has returned.
+        # The round's own cleanup may have set another paused reason while this
+        # stop was waiting; the caller learns why it stopped from this reason.
+        self._enter(SubscriptionState.PAUSED, _STOPPED)
         logger.warning("[Revocation] subscription did not stop within %gs", _STOP_TIMEOUT_SECONDS)
 
     async def wait_until_ready(self, timeout: float | None = None) -> bool:
@@ -339,8 +342,13 @@ class RevocationSubscription:
                 failures = 0 if self._served else failures + 1
                 await asyncio.sleep(self._reconnect_delay(failures))
         finally:
+            stopped_by_caller = self._task is not asyncio.current_task()
             if self._task is asyncio.current_task():
                 self._task = None
+            if stopped_by_caller:
+                # ``stop`` already closed the gate with its own reason; a
+                # lingering worker ending late must not overwrite it.
+                return
             self._enter(SubscriptionState.PAUSED, _STOPPED)
 
     def _reconnect_delay(self, failures: int) -> float:
@@ -360,12 +368,10 @@ class RevocationSubscription:
         self._created.clear()
         self._barrier_armed = False
         self._barrier_passed.clear()
-        self._pending_since = None
+        self._pending_arrivals = []
         self._accounts.forget_absent_notifications(
             snapshot_revision, {kv.key for kv in snapshot.kvs}, self._clock()
         )
-        for kv in snapshot.kvs:
-            await self._apply(kv.key, kv.value, kv.mod_revision)
         log_agentos(
             logger,
             logging.INFO,
@@ -375,11 +381,17 @@ class RevocationSubscription:
             marks=len(snapshot.kvs),
         )
 
+        # The watchdog times this snapshot-application step like every other:
+        # an ``on_revoke`` that never returns here must not park the
+        # subscription in ``syncing`` forever. (PR1 had no worker to see it.)
         async with self._store.open_watch(
             self._prefix, start_revision=snapshot_revision + 1
         ) as stream:
             queue: asyncio.Queue[WatchMessage | _StreamEnded | _ArmBarrier] = asyncio.Queue()
-            applier = asyncio.create_task(self._apply_loop(stream, queue), name="agentos-revocation-apply")
+            applier = asyncio.create_task(
+                self._apply_snapshot_then_loop(snapshot.kvs, stream, queue),
+                name="agentos-revocation-apply",
+            )
             reader = asyncio.create_task(self._read_loop(stream, queue), name="agentos-revocation-read")
             watchdog = asyncio.create_task(self._watch_loop(stream), name="agentos-revocation-liveness")
             workers = (applier, reader, watchdog)
@@ -391,9 +403,34 @@ class RevocationSubscription:
                 self._served = True
                 await self._race(workers, asyncio.get_running_loop().create_future())
             finally:
-                for worker in workers:
-                    worker.cancel()
-                await asyncio.gather(*workers, return_exceptions=True)
+                # Close the gate before the cleanup that follows: a callback
+                # that swallows cancellation must not keep the round's READY
+                # state in place while its stream is already dead.
+                self._enter(SubscriptionState.PAUSED, "round ended")
+                await self._end_workers(workers)
+
+    async def _end_workers(self, workers: Sequence[asyncio.Task[None]]) -> None:
+        """Cancel and collect the round's workers within a bounded wait."""
+        for worker in workers:
+            worker.cancel()
+        done, lingering = await asyncio.wait(set(workers), timeout=_STOP_TIMEOUT_SECONDS)
+        if lingering:
+            logger.warning(
+                "[Revocation] %d worker(s) did not stop within %gs",
+                len(lingering), _STOP_TIMEOUT_SECONDS,
+            )
+
+    async def _apply_snapshot_then_loop(
+        self, snapshot: Sequence[Any], stream: RevocationWatchStream, queue: asyncio.Queue[Any]
+    ) -> None:
+        """Apply the snapshot's marks, then keep applying messages in stream order."""
+        # Arrival stamps make the watchdog's message-timeout check cover this
+        # phase too: the snapshot's marks count as the first arrivals.
+        self._pending_arrivals = [self._clock()] * len(list(snapshot))
+        for kv in snapshot:
+            await self._apply(kv.key, kv.value, kv.mod_revision)
+            self._applied_revision = max(self._applied_revision, kv.mod_revision)
+        await self._apply_loop(stream, queue)
 
     async def _race(self, workers: Sequence[asyncio.Task[None]], step: Awaitable[Any]) -> Any:
         """Await *step* while the round's *workers* run; the first failure among them wins.
@@ -445,8 +482,7 @@ class RevocationSubscription:
                 # whether or not the applier has got to it yet.
                 now = self._clock()
                 self._last_verified_at = now
-                if self._pending_since is None:
-                    self._pending_since = now
+                self._pending_arrivals.append(now)
                 await queue.put(message)
         except asyncio.CancelledError:
             raise
@@ -464,6 +500,7 @@ class RevocationSubscription:
         while True:
             item = await queue.get()
             if isinstance(item, _StreamEnded):
+                self._pop_pending()
                 raise item.error
             if isinstance(item, _ArmBarrier):
                 stream.request_progress()
@@ -484,8 +521,17 @@ class RevocationSubscription:
                 # The notification was cleaned up; the account stays revoked.
                 self._applied_revision = max(self._applied_revision, item.revision)
                 self._accounts.notification_deleted(item.key)
-            if queue.empty():
-                self._pending_since = None
+            self._pop_pending()
+
+    def _pop_pending(self) -> None:
+        """Record that one arrived item has been dealt with.
+
+        Watch messages carry one arrival stamp each, so the wait of the oldest
+        unapplied message is what the watchdog sees: a queue that keeps busy
+        does not look stalled, and one that stalls behind ``on_revoke`` does.
+        """
+        if self._pending_arrivals:
+            self._pending_arrivals.pop(0)
 
     async def _watch_loop(self, stream: RevocationWatchStream) -> None:
         """Ask for progress at a fixed interval; fail when the stream stays silent or its messages pile up.
@@ -509,11 +555,14 @@ class RevocationSubscription:
                 raise EtcdWatchStalled(
                     f"no verifiable progress on the watch stream for {silent_for:.1f}s"
                 )
-            waiting = self._pending_since
-            if waiting is not None and now - waiting > self._progress_timeout_seconds:
-                # The stream is alive, but ``on_revoke`` has stopped returning:
-                # the accounts named by the messages behind it are still served.
-                raise EtcdWatchStalled(f"watch messages have waited {now - waiting:.1f}s to be applied")
+            if self._pending_arrivals:
+                waiting = self._pending_arrivals[0]
+                if now - waiting > self._progress_timeout_seconds:
+                    # The stream is alive, but ``on_revoke`` has stopped returning:
+                    # the accounts named by the messages behind it are still served.
+                    raise EtcdWatchStalled(
+                        f"watch messages have waited {now - waiting:.1f}s to be applied"
+                    )
             # etcd answers a progress request only for a watcher it has created.
             due = now - self._last_progress_request >= self._progress_interval_seconds
             if self._watch_id is not None and due:
@@ -588,6 +637,16 @@ class RevocationSubscription:
 
 def _describe(error: BaseException) -> str:
     return f"{type(error).__name__}: {error}"[:200]
+
+
+def _canonical_user_id(user_id: str) -> str:
+    """Marks store their UUID lower-cased; every lookup uses the same form.
+
+    A caller that passes the id in any other case would otherwise miss the
+    mark (``is_revoked`` false for a deleted account) or leak a reference
+    (``retain`` one case, ``release`` the other).
+    """
+    return str(user_id).strip().lower()
 
 
 __all__ = [
