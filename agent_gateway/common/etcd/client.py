@@ -9,6 +9,7 @@ import base64
 import json
 import logging
 import ssl
+import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
@@ -20,9 +21,29 @@ from agent_gateway.common.security.link_tls import ClientTLS, LinkTLSError
 
 logger = logging.getLogger(__name__)
 
+#: etcd answers an idle watcher with event-less progress notifications, but only
+#: every ``--experimental-watch-progress-notify-interval`` (etcd default: 10m).
+#: The read timeout bounds how long we accept *zero bytes*, so it MUST stay above
+#: that server interval: with a 60s timeout a perfectly healthy idle watch would
+#: be torn down every minute. Keep this above the etcd default of 600s.
+_WATCH_PROGRESS_NOTIFY = True
+_WATCH_READ_TIMEOUT = 900.0
+#: Periodic reconcile must outlast the read timeout, otherwise a silent stream
+#: would be recycled by the timeout before reconcile is ever reached.
+_WATCH_RECONCILE_SECONDS = 1800.0
+
 
 class EtcdError(RuntimeError):
     """etcd request failed."""
+
+
+class EtcdWatchReconciled(EtcdError):
+    """The watch stream ended on purpose for a periodic full re-read.
+
+    Not a failure: the connection looked healthy, we just want the caller's
+    reconnect path to re-range the whole prefix. Callers must treat this as a
+    normal recycle -- reset their backoff and do not log it as an error.
+    """
 
 
 class EtcdCasError(EtcdError):
@@ -251,8 +272,25 @@ class EtcdJsonClient:
         prefix: bytes,
         *,
         start_revision: int | None = None,
+        read_timeout_seconds: float | None = None,
+        reconcile_seconds: float | None = None,
     ) -> AsyncIterator[list[EtcdKv]]:
-        """Yield batches of changed kvs until the stream dies."""
+        """Yield batches of changed kvs until the stream dies.
+
+        ``read_timeout_seconds`` bounds the silence between *any* two reads.
+        With ``progress_notify`` enabled etcd answers an idle watcher with
+        event-less responses, so a healthy connection keeps producing bytes and
+        a silent one is a dead peer rather than an idle one. It defaults to
+        :data:`_WATCH_READ_TIMEOUT`; pass ``0`` to disable it entirely.
+
+        ``reconcile_seconds`` ends the stream periodically even when it looks
+        healthy, so the caller's reconnect path re-ranges the whole prefix.
+        This covers the second kind of "false alive": bytes keep flowing but
+        change events are no longer delivered, which no read timeout can see.
+        It defaults to :data:`_WATCH_RECONCILE_SECONDS`; pass ``0`` to disable
+        it. When it fires, :class:`EtcdWatchReconciled` is raised -- callers
+        must treat that as a normal recycle, not a failure.
+        """
         if not self._endpoints:
             raise EtcdError("etcd endpoints are empty")
         client = await self._http()
@@ -260,10 +298,17 @@ class EtcdJsonClient:
             "create_request": {
                 "key": _b64(prefix),
                 "range_end": _b64(prefix_range_end(prefix)),
+                "progress_notify": _WATCH_PROGRESS_NOTIFY,
             }
         }
         if start_revision is not None and int(start_revision) > 0:
             body["create_request"]["start_revision"] = str(int(start_revision))
+        read_timeout = (
+            _WATCH_READ_TIMEOUT if read_timeout_seconds is None else read_timeout_seconds
+        )
+        reconcile_after = (
+            _WATCH_RECONCILE_SECONDS if reconcile_seconds is None else reconcile_seconds
+        )
         last_error: Exception | None = None
         for _ in range(max(1, len(self._endpoints))):
             base = self._next_base()
@@ -273,13 +318,25 @@ class EtcdJsonClient:
                     "POST",
                     url,
                     json=body,
-                    timeout=None,
+                    timeout=httpx.Timeout(None, read=read_timeout) if read_timeout else None,
                 ) as resp:
                     if resp.status_code >= 400:
                         raise EtcdError(f"{url}: HTTP {resp.status_code}")
+                    deadline = (
+                        time.monotonic() + reconcile_after if reconcile_after else None
+                    )
                     async for events in _iter_watch_events(resp):
-                        yield events
+                        if deadline is not None and time.monotonic() >= deadline:
+                            # Deliberate recycle, not a failure: raise a dedicated
+                            # signal so callers can skip backoff and error logs.
+                            # Must not be swallowed by the endpoint loop below.
+                            logger.info("[etcd] watch reconcile interval reached endpoint=%s", base)
+                            raise EtcdWatchReconciled("etcd watch reconcile interval reached")
+                        if events:
+                            yield events
                 return
+            except EtcdWatchReconciled:
+                raise
             except (httpx.HTTPError, EtcdError, json.JSONDecodeError) as exc:
                 last_error = exc
                 logger.warning("[etcd] watch failed endpoint=%s error=%s", base, exc)
@@ -288,6 +345,12 @@ class EtcdJsonClient:
 
 
 async def _iter_watch_events(resp: httpx.Response) -> AsyncIterator[list[EtcdKv]]:
+    """Yield one batch per decoded watch response, progress ones included.
+
+    Progress notifications carry no events, so the caller receives an empty
+    batch for them. Surfacing them (rather than filtering them out) is what
+    lets the periodic reconcile deadline advance on an idle-but-healthy stream.
+    """
     decoder = json.JSONDecoder()
     buf = ""
     async for chunk in resp.aiter_text():
@@ -299,9 +362,7 @@ async def _iter_watch_events(resp: httpx.Response) -> AsyncIterator[list[EtcdKv]
             except json.JSONDecodeError:
                 break
             buf = buf[idx:].lstrip()
-            events = _extract_watch_kvs(obj)
-            if events:
-                yield events
+            yield _extract_watch_kvs(obj)
 
 
 def _extract_watch_kvs(obj: Any) -> list[EtcdKv]:

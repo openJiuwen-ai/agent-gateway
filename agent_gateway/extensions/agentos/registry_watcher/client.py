@@ -14,7 +14,11 @@ import ssl
 from functools import partial
 from typing import Awaitable, Callable
 
-from agent_gateway.common.etcd.client import EtcdJsonClient, prefix_range_end
+from agent_gateway.common.etcd.client import (
+    EtcdJsonClient,
+    EtcdWatchReconciled,
+    prefix_range_end,
+)
 from agent_gateway.extensions.agentos.registry_watcher import registry_prefix
 from agent_gateway.extensions.agentos.registry_watcher.decode import decode_record
 
@@ -104,6 +108,10 @@ class RegistryWatcherClient:
                     desired, _ = await self._fetch_with_revision()
                     await on_change(dict(desired))
                 raise RuntimeError("etcd watch stream ended")
+            except EtcdWatchReconciled:
+                # Periodic full re-read, not a failure: reconnect immediately
+                # without backoff or an error log.
+                delay = _CONNECT_INITIAL_DELAY
             except Exception as exc:  # noqa: BLE001 - keep the watcher alive
                 logger.warning(
                     "[RegistryWatcher] watch/connect retry in %.1fs: %s", delay, exc

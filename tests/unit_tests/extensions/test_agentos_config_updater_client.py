@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
@@ -286,3 +287,42 @@ async def test_watch_loop_uses_latest_exact_event_in_batch():
         await task
 
 
+
+
+async def test_watch_loop_treats_reconcile_as_normal_recycle(monkeypatch, caplog):
+    """A periodic reconcile must not look like a failure to the caller."""
+    from agent_gateway.common.etcd.client import EtcdWatchReconciled
+
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.config_updater.client._CONNECT_INITIAL_DELAY",
+        0.01,
+    )
+    fake = FakeEtcd()
+    seen: list[int] = []
+    reconciles = {"n": 0}
+
+    async def on_event(fetched):
+        seen.append(fetched.mod_revision)
+
+    async def watch_prefix(prefix, *, start_revision=None):
+        reconciles["n"] += 1
+        if reconciles["n"] > 2:
+            # Hold the stream open so the test can settle; the yield stays
+            # reachable inside the loop, so this is a real async generator.
+            while True:
+                await asyncio.sleep(3600)
+                yield []
+        raise EtcdWatchReconciled("reconcile")
+
+    monkeypatch.setattr(fake, "watch_prefix", watch_prefix)
+
+    with caplog.at_level(logging.WARNING):
+        task = asyncio.create_task(_client(fake).watch_loop(on_event))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert reconciles["n"] >= 2, "reconcile did not trigger a reconnect"
+    retry_warnings = [r for r in caplog.records if "retry in" in r.getMessage()]
+    assert not retry_warnings, f"reconcile logged as failure: {retry_warnings}"
