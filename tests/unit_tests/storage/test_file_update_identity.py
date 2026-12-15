@@ -23,6 +23,13 @@ async def test_renaming_to_existing_key_preserves_both_records(tmp_path, fmt, sh
     second = {"id": "two", "value": "occupied"}
     await store.create("rows", first)
     await store.create("rows", second)
+    if shape == "map":
+        await store.create("rows", {"id": "2"})
+        with pytest.raises(DuplicateRecordError):
+            await store.create("rows", {"id": 2})
+        with pytest.raises(DuplicateRecordError):
+            await store.update("rows", {"id": "one"}, {"id": 2})
+        assert await store.get("rows", {"id": "2"}) == {"id": "2"}
     before = path.read_bytes()
 
     with pytest.raises(DuplicateRecordError):

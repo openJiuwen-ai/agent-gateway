@@ -80,6 +80,9 @@ def _identity(layout: FileLayout, record: dict[str, Any]) -> dict[str, Any]:
     missing = [field for field in layout.key_fields if field not in record]
     if missing:
         raise ValueError(f"missing primary key fields: {', '.join(missing)}")
+    if layout.shape == "map" and len(layout.key_fields) == 1:
+        field = layout.key_fields[0]
+        return {field: str(record[field])}
     return {field: record[field] for field in layout.key_fields}
 
 
@@ -526,7 +529,11 @@ class FilePersistentBackend:
         key: dict[str, Any],
         updates: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """按主键浅合并 ``updates``；找不到记录返回 None。不删字段。"""
+        """按主键浅合并 ``updates``；找不到记录返回 None。不删字段。
+
+        分区定位使用合并后的路径参数，不跨分区迁移记录。修改主键时，
+        若历史记录仍缺少复合主键字段则抛出 ValueError，重复键抛出 DuplicateRecordError。
+        """
         _, file_layout = self._layout(name)
         updates = _without_expected_revision(updates)
         values = {**dict(key), **dict(updates)}
