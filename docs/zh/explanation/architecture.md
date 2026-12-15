@@ -99,6 +99,7 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 
 ## 关键设计决策
 
+- **团队轮次与工作流分别收尾**：同一轮可并行执行多个 SwarmFlow 工作流。Gateway 和 AgentServer 按 `workflow.id` 跟踪运行状态。只要还有工作流运行、团队任务未完成、成员在忙或队长工具未返回，队长的 `chat.final` 就只是一段回复。所有工作结束后，新的队长总结才可用于推断整轮完成。显式的 `team.completed` 仍可结束轮次。
 - **单条下游连接 + request id 多路复用**：所有客户端共享一条到 AgentServer 的 WebSocket，避免每个客户端建立独立下游连接；响应与流式分片按 request id 解复用。
 - **频道惰性加载**：只有 `channels` 中出现的频道才会初始化，未配置的频道不引入依赖、不占用连接。
 - **会话与项目路由状态在 Gateway**：客户端重连或切换频道时，Gateway 保留会话、项目、工作模式与频道绑定。

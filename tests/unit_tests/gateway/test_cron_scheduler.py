@@ -2311,6 +2311,35 @@ class TestTeamModeWake:
         assert len(handler.cancel_calls) == 1
 
     @pytest.mark.asyncio
+    async def test_team_stream_waits_for_parallel_workflow_summary(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "cron_jobs.json")
+        job = _make_job(mode="team", session_id="user-session-1", targets="tui")
+
+        class ParallelStreamClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                for payload in (
+                    {"event_type": "workflow.updated", "workflow": {"id": "greeting", "status": "running"}},
+                    {"event_type": "workflow.updated", "workflow": {"id": "slides", "status": "running"}},
+                    {"event_type": "workflow.updated", "workflow": {"id": "greeting", "status": "completed"}},
+                    {"event_type": "chat.final", "content": "Greeting ready."},
+                    {"event_type": "workflow.updated", "workflow": {"id": "slides", "status": "completed"}},
+                    {"event_type": "chat.final", "content": "Greeting and slides ready."},
+                ):
+                    yield AgentResponseChunk(
+                        request_id=envelope.request_id or "",
+                        channel_id=envelope.channel or "",
+                        payload=payload,
+                        is_complete=False,
+                    )
+
+        svc = _make_scheduler(store, FakeMessageHandler(), agent_client=ParallelStreamClient())
+        run_id = f"{job.id}:parallel"
+        await svc.on_wake(job, run_id)
+        await svc.run_tasks[run_id]
+        assert svc.runs[run_id].status == "succeeded"
+        assert svc.runs[run_id].result_text == "Greeting and slides ready."
+
+    @pytest.mark.asyncio
     async def test_team_timeout_uses_workflow_result_when_available(self, tmp_path):
         store = CronJobStore(path=tmp_path / "cron_jobs.json")
         job = _make_job(

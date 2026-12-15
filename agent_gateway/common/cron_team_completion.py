@@ -94,6 +94,7 @@ def new_cron_team_round_state() -> dict[str, Any]:
     return {
         "workflow_started": False,
         "workflow_completed": False,
+        "workflow_statuses": {},
         "leader_final_after_workflow": False,
         "leader_final_seen": False,
         "team_round_completed": False,
@@ -121,6 +122,20 @@ def cron_team_round_has_active_members(state: dict[str, Any]) -> bool:
     return bool(active_members) if isinstance(active_members, dict) else False
 
 
+def _round_has_in_flight_work(state: dict[str, Any]) -> bool:
+    return (
+        "running" in state.get("workflow_statuses", {}).values()
+        or cron_team_round_has_open_tasks(state)
+        or cron_team_round_has_active_members(state)
+        or cron_team_round_has_open_tool_calls(state)
+    )
+
+
+def _invalidate_round_final(state: dict[str, Any]) -> None:
+    state["leader_final_seen"] = False
+    state["leader_final_after_workflow"] = False
+
+
 def cron_team_round_has_result_text(state: dict[str, Any]) -> bool:
     leader = str(state.get("leader_text") or "").strip()
     workflow = str(state.get("workflow_text") or "").strip()
@@ -132,9 +147,6 @@ def _harness_round_can_end(state: dict[str, Any]) -> bool:
     return (
         not state.get("workflow_started")
         and not state.get("workflow_completed")
-        and not cron_team_round_has_open_tasks(state)
-        and not cron_team_round_has_active_members(state)
-        and not cron_team_round_has_open_tool_calls(state)
         and state.get("leader_final_seen")
         and bool(leader)
         and not is_cron_leader_placeholder_text(leader)
@@ -188,24 +200,9 @@ def cron_team_round_should_end(
     *,
     chunk_complete: bool = False,
 ) -> bool:
-    # Set only on the enterprise path while a question or permission card is open.
-    if state.get("waiting_user"):
+    """Check the whole round regardless of whether the current chunk ends a stream."""
+    if state.get("waiting_user") or _round_has_in_flight_work(state):
         return False
-    # A leader tool call is real in-flight work: the round cannot be over while
-    # one is still running (#5410 / GitHub #8675). Design mode hits this with
-    # ``designer_graph_autorun``, whose six serial director-chain calls run for
-    # minutes after the leader's "I'll build the graph now" final.
-    if cron_team_round_has_open_tool_calls(state):
-        return False
-    if chunk_complete:
-        if state.get("workflow_completed") and state.get("leader_final_after_workflow"):
-            return True
-        if state.get("team_round_completed") and cron_team_round_has_result_text(state):
-            leader = str(state.get("leader_text") or "").strip()
-            if leader and is_cron_leader_placeholder_text(leader):
-                return False
-            return True
-        return _harness_round_can_end(state)
     if state.get("workflow_completed") and state.get("leader_final_after_workflow"):
         return True
     if state.get("team_round_completed") and cron_team_round_has_result_text(state):
@@ -225,14 +222,15 @@ def _apply_team_task_event(state: dict[str, Any], nested: dict[str, Any]) -> Non
     if not isinstance(open_tasks, dict):
         open_tasks = {}
         state["open_team_tasks"] = open_tasks
-    if task_type.endswith(".created"):
+    status = str(nested.get("status") or "").strip().lower()
+    if status in {"completed", "cancelled", "failed"} or task_type.endswith(
+        (".completed", ".cancelled", ".failed", ".verified")
+    ):
+        open_tasks.pop(task_id, None)
+    elif task_type.endswith(".created"):
         state["tasks_ever_created"] = True
         open_tasks[task_id] = True
-        # Leader may emit an interim chat.final before task.created events land.
-        # Clear the harness completion latch so cron waits for the post-delegation final.
-        state["leader_final_seen"] = False
-    elif task_type.endswith(".completed"):
-        open_tasks.pop(task_id, None)
+        _invalidate_round_final(state)
 
 
 def _apply_team_member_event(state: dict[str, Any], nested: dict[str, Any]) -> None:
@@ -249,7 +247,8 @@ def _apply_team_member_event(state: dict[str, Any], nested: dict[str, Any]) -> N
         state["active_team_members"] = active_members
     if new_status in {"busy", "working", "starting"}:
         active_members[member_id] = True
-    elif new_status in {"ready", "idle", "stopped"}:
+        _invalidate_round_final(state)
+    elif new_status in {"ready", "idle", "paused", "stopped", "shut_down", "dormant", "error"}:
         active_members.pop(member_id, None)
 
 
@@ -274,6 +273,12 @@ def apply_cron_team_round_event(state: dict[str, Any], event: dict[str, Any]) ->
         if isinstance(workflow, dict):
             state["workflow_started"] = True
             status = str(workflow.get("status") or "").strip().lower()
+            if status in {"running", "paused", "completed", "failed", "stopped"}:
+                run_id = str(workflow.get("id") or "").strip()
+                statuses = state.setdefault("workflow_statuses", {})
+                if statuses.get(run_id) != status:
+                    statuses[run_id] = status
+                    _invalidate_round_final(state)
             if status == "completed":
                 state["workflow_completed"] = True
             workflow_text = _extract_workflow_summary(event)
@@ -289,13 +294,11 @@ def apply_cron_team_round_event(state: dict[str, Any], event: dict[str, Any]) ->
             and not is_cron_leader_placeholder_text(content)
         ):
             state["leader_text"] = content.strip()
+            if _round_has_in_flight_work(state):
+                return
             if state.get("workflow_completed"):
                 state["leader_final_after_workflow"] = True
-            elif (
-                not cron_team_round_has_open_tasks(state)
-                and not cron_team_round_has_active_members(state)
-                and not cron_team_round_has_open_tool_calls(state)
-            ):
+            else:
                 state["leader_final_seen"] = True
     elif event_type == "chat.tool_call":
         if not _is_leader_tool_event(event):
@@ -312,7 +315,7 @@ def apply_cron_team_round_event(state: dict[str, Any], event: dict[str, Any]) ->
         # ("I'll build the graph now"), not the round result: drop the harness
         # completion latch so the round keeps reporting processing until the
         # tool returns and the leader writes its post-tool final.
-        state["leader_final_seen"] = False
+        _invalidate_round_final(state)
     elif event_type in ("chat.tool_result", "chat.tool_update"):
         if not _is_leader_tool_event(event):
             return
@@ -333,11 +336,11 @@ def apply_cron_team_round_event(state: dict[str, Any], event: dict[str, Any]) ->
             open_calls.clear()
     elif event_type == "team.task":
         nested = event.get("event")
-        if isinstance(nested, dict):
+        if isinstance(nested, dict) and not nested.get("workflow_run_id"):
             _apply_team_task_event(state, nested)
     elif event_type == "team.member":
         nested = event.get("event")
-        if isinstance(nested, dict):
+        if isinstance(nested, dict) and not nested.get("workflow_run_id"):
             _apply_team_member_event(state, nested)
     elif event_type == "team.completed":
         state["team_round_completed"] = True
@@ -347,6 +350,8 @@ def apply_cron_team_round_event(state: dict[str, Any], event: dict[str, Any]) ->
         # so a leaked entry here would otherwise block the round indefinitely.
         state["open_leader_tool_calls"] = {}
         state["open_team_tasks"] = {}
+        state["active_team_members"] = {}
+        state["workflow_statuses"] = {}
     elif event_type in ("chat.error", "team.error"):
         # team.error 由团队运行时直接抛出，不保证经 gateway 归一化成 chat.error，
         # 与 chat.error 同为「本轮终端失败」信号，必须一并识别：否则轮次状态里
@@ -358,3 +363,4 @@ def apply_cron_team_round_event(state: dict[str, Any], event: dict[str, Any]) ->
         state["open_team_tasks"] = {}
         state["active_team_members"] = {}
         state["open_leader_tool_calls"] = {}
+        state["workflow_statuses"] = {}

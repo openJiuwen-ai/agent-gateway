@@ -103,6 +103,7 @@ personal/enterprise, plain A2A under enterprise) keep an explicit state. See the
 
 ## Key design decisions
 
+- **Team rounds and workflows finish separately**: a round can run several SwarmFlow workflows in parallel. The Gateway and AgentServer track each run by `workflow.id`. A leader's `chat.final` cannot end the round while a workflow is running, a team task is open, a member is busy, or a leader tool call is pending. Once that work settles, a new leader summary can end the round. Explicit `team.completed` events still take precedence.
 - **One downstream connection + request-id multiplexing**: all clients share one AgentServer WebSocket instead of opening a downstream connection per client; responses and stream chunks are demultiplexed by request id.
 - **Lazy channel loading**: only channels present under `channels` are initialized; unconfigured channels pull in no dependencies and hold no connections.
 - **Routing state lives in the gateway**: on reconnect or channel switch, the gateway preserves session, project, work mode, and channel bindings.
