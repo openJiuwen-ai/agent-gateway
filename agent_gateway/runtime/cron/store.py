@@ -308,6 +308,10 @@ class FileCronJobStore:
             data = self._read_json_unlocked(strict=True)
             changed = False
             for job in data.get("jobs", []):
+                # 与 update_job/delete_job/_upsert_job 一致：跳过损坏的非 dict 元素，
+                # 避免文件数据异常时抛 AttributeError，而不是按既定语义继续处理。
+                if not isinstance(job, dict):
+                    continue
                 if job.get("project_id") == project_id and job.get("enabled", True):
                     job["enabled"] = False
                     changed = True
@@ -408,6 +412,7 @@ __all__ = [
     "FileCronJobStore",
     "CronJobStore",
     "CronJob",
+    "CronStoreDataError",
     "_PROACTIVE_TICK_MODE",
     "_ProactiveJobProtected",
 ]
