@@ -49,7 +49,12 @@ def _poll_interval(value: object) -> float:
     interval = float(value)
     if not math.isfinite(interval):
         raise ValueError("config poll interval must be finite")
-    return max(1.0, interval)
+    if interval < 1.0:
+        logger.warning("[ConfigPoll] poll interval %ss clamped to 1.0s", interval)
+        return 1.0
+    if interval > 86400:
+        logger.warning("[ConfigPoll] poll interval %ss exceeds one day", interval)
+    return interval
 
 
 def config_poll_interval_seconds() -> float:

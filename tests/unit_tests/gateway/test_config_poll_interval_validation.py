@@ -6,6 +6,12 @@ import pytest
 from agent_gateway.config_poll import scheduler
 
 
+@pytest.mark.parametrize(("value", "effective"), [(0.5, 1.0), (1e300, 1e300)])
+def test_unusual_interval_warns_with_original_value(monkeypatch, caplog, value, effective):
+    assert scheduler._poll_interval(value) == effective
+    assert str(value) in caplog.text
+
+
 @pytest.mark.parametrize("value", ["1e999", "-inf", "nan"])
 def test_nonfinite_environment_interval_rejected_before_start(monkeypatch, value):
     monkeypatch.setenv("GATEWAY_CONFIG_POLL_INTERVAL_SECONDS", value)
