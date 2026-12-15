@@ -10,7 +10,9 @@ from agent_gateway.cron.cron_json_convert import main
 
 
 def convert(source, destination, target):
+    original = source.read_bytes()
     assert main(["--input", str(source), "--output", str(destination), "--to", target]) == 0
+    assert source.read_bytes() == original
     return json.loads(destination.read_text(encoding="utf-8"))
 
 
