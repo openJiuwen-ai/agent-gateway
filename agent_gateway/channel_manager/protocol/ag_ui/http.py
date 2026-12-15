@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import aclosing
+from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import anyio
 from ag_ui.core import (
-    RunAgentInput, RunErrorEvent, RunFinishedEvent, RunStartedEvent,
+    BaseEvent, RunAgentInput, RunErrorEvent, RunFinishedEvent, RunStartedEvent,
     TextMessageContentEvent, TextMessageEndEvent, TextMessageStartEvent,
 )
 from ag_ui.encoder import EventEncoder
@@ -23,6 +24,9 @@ from agent_gateway.common.paths import get_user_workspace_dir
 from agent_gateway.common.security.ws_origin import (
     is_allowed_browser_origin,
     is_origin_check_enabled,
+)
+from agent_gateway.extensions_v2.business_models import (
+    ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec,
 )
 from .adapter import assemble_input, input_message, normalize_input, validate_run
 from .backend import E2ABackend
@@ -207,6 +211,40 @@ def attach_ag_ui_routes(
 
         encoder = EventEncoder(accept=request.headers.get("accept"))
         entered = False
+        recipient = RecipientSpec("ag-ui", run.run_id, run.thread_id)
+        projection_context = BusinessContext(
+            "ag-ui", "event_project", principal_id=principal,
+            provenance="authenticated" if principal != ANONYMOUS_PRINCIPAL else "anonymous",
+        )
+
+        async def project(mapper, payload):
+            async def native(value):
+                candidate = deepcopy(mapper)
+                return ProjectedFrames(tuple(
+                    ProtocolFrame(event.type, event) for event in candidate.consume(deepcopy(value.payload))
+                ))
+
+            result = await invoke_business(
+                "gateway.event_project",
+                ProjectInput(projection_context, str(payload.get("event_type", "")), deepcopy(payload), recipient),
+                native,
+            )
+            if isinstance(result, Rejected):
+                raise AGUIError(result.message or result.code, result.code)
+            if isinstance(result, Dropped):
+                return mapper, []
+            frames = []
+            for frame in result.frames:
+                if not isinstance(frame.payload, BaseEvent) or frame.event != frame.payload.type:
+                    raise AGUIError("invalid AG-UI projection", "INVALID_PROJECTION", 502)
+                event = frame.payload
+                encoder.encode(event)
+                frames.append(event)
+            if not frames:
+                return mapper, []
+            candidate = deepcopy(mapper)
+            candidate.accept_frames(frames, payload)
+            return candidate, frames
 
         async def events():
             nonlocal entered
@@ -282,7 +320,8 @@ def attach_ag_ui_routes(
                                 continue
                             if not accepted:
                                 raise AGUIError("host did not confirm input acceptance", "HOST_PROTOCOL_ERROR", 502)
-                            for event in mapper.consume(payload):
+                            mapper, projected = await project(mapper, payload)
+                            for event in projected:
                                 if isinstance(event, RunFinishedEvent):
                                     terminal = event
                                 else:

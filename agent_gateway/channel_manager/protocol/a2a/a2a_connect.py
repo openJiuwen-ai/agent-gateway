@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -11,6 +12,10 @@ from e2a.acp.acp_tool_updates import is_reasoning_event
 from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.base import BaseChannel
+from agent_gateway.extensions_v2.business_models import (
+    BusinessContext, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.routing.session_sharing import RoutingTarget
 
 logger = logging.getLogger(__name__)
@@ -110,7 +115,8 @@ class _A2AAgentExecutor(_AgentExecutorBase):
             return
         from a2a.types import Message as A2AMessage, Role, TaskState, TaskStatus, TaskStatusUpdateEvent
 
-        await event_queue.enqueue_event(
+        await self._emit(
+            event_queue,
             TaskStatusUpdateEvent(
                 task_id=task_id,
                 context_id=context_id,
@@ -124,8 +130,60 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                         parts=thought_parts,
                     ),
                 ),
-            )
+            ),
         )
+
+    async def _emit(self, event_queue: Any, event: Any, *, terminal: bool = False) -> bool:
+        from a2a.types import Task, TaskArtifactUpdateEvent, TaskStatusUpdateEvent
+        from google.protobuf.json_format import MessageToDict, ParseDict
+
+        task_id = str(event.id if isinstance(event, Task) else event.task_id)
+        context_id = str(event.context_id)
+        context = BusinessContext(protocol="a2a", phase="event_project", session_id=context_id)
+        recipient = RecipientSpec("a2a", task_id, context_id)
+        event_name = type(event).__name__
+        source = ProjectInput(context, event_name, MessageToDict(event, preserving_proto_field_name=True), recipient)
+        frame_types = {item.__name__: item for item in (Task, TaskArtifactUpdateEvent, TaskStatusUpdateEvent)}
+
+        async def native(value):
+            if value.recipient != recipient:
+                return Rejected("FORBIDDEN", "recipient outside A2A scope")
+            if value.event not in frame_types:
+                return Rejected("NOT_SUPPORTED", "unsupported A2A event")
+            return ProjectedFrames((ProtocolFrame(value.event, deepcopy(value.payload)),))
+
+        result = await invoke_business("gateway.event_project", source, native)
+        if isinstance(result, Rejected):
+            raise RuntimeError("A2A event projection rejected: " + result.code)
+        events = []
+        if not isinstance(result, Dropped):
+            for frame in result.frames:
+                if frame.event not in frame_types:
+                    raise ValueError("unsupported A2A projected frame")
+                projected = ParseDict(frame.payload, frame_types[frame.event]())
+                projected_id = projected.id if isinstance(projected, Task) else projected.task_id
+                if str(projected_id) != task_id or str(projected.context_id) != context_id:
+                    raise ValueError("A2A projected frame outside task scope")
+                events.append(projected)
+        for projected in events:
+            await event_queue.enqueue_event(projected)
+        # Task termination is transport lifecycle, not suppressible business content.
+        if terminal:
+            from a2a.types import TaskState
+
+            terminal_states = {
+                TaskState.TASK_STATE_COMPLETED,
+                TaskState.TASK_STATE_FAILED,
+                TaskState.TASK_STATE_CANCELED,
+                TaskState.TASK_STATE_REJECTED,
+            }
+            if not any(
+                isinstance(projected, TaskStatusUpdateEvent)
+                and projected.status.state in terminal_states
+                for projected in events
+            ):
+                await event_queue.enqueue_event(event)
+        return bool(events)
 
     async def execute(self, context: Any, event_queue: Any) -> None:
         from a2a.helpers import new_text_status_update_event
@@ -146,21 +204,23 @@ class _A2AAgentExecutor(_AgentExecutorBase):
         if not query:
             query = str(context.get_user_input() or "").strip()
         if not query:
-            await event_queue.enqueue_event(task)
-            await event_queue.enqueue_event(
+            await self._emit(event_queue, task)
+            await self._emit(
+                event_queue,
                 new_text_status_update_event(
                     task_id,
                     context_id,
                     TaskState.TASK_STATE_FAILED,
                     "empty query",
-                )
+                ),
+                terminal=True,
             )
             await event_queue.close()
             return
 
         try:
-            await event_queue.enqueue_event(task)
-            await event_queue.enqueue_event(
+            await self._emit(event_queue, task)
+            await self._emit(event_queue,
                 new_text_status_update_event(
                     task_id,
                     context_id,
@@ -193,13 +253,15 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                         self._channel.config.request_timeout_sec,
                         request_id,
                     )
-                    await event_queue.enqueue_event(
+                    await self._emit(
+                        event_queue,
                         new_text_status_update_event(
                             task_id,
                             context_id,
                             TaskState.TASK_STATE_FAILED,
                             f"request timed out after {self._channel.config.request_timeout_sec:g}s without messages",
-                        )
+                        ),
+                        terminal=True,
                     )
                     await self._channel.cancel_upstream_request(
                         request_id=request_id,
@@ -224,7 +286,7 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                     response_msg, is_terminal=is_terminal, is_reasoning=is_reasoning,
                 )
                 if response_parts:
-                    await event_queue.enqueue_event(
+                    artifact_started = await self._emit(event_queue,
                         TaskArtifactUpdateEvent(
                             task_id=task_id,
                             context_id=context_id,
@@ -237,8 +299,7 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                             append=artifact_started,
                             last_chunk=is_terminal,
                         )
-                    )
-                    artifact_started = True
+                    ) or artifact_started
                 if is_terminal:
                     if response_msg.event_type == EventType.CHAT_ERROR:
                         final_state = TaskState.TASK_STATE_FAILED
@@ -246,23 +307,27 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                         final_state = TaskState.TASK_STATE_CANCELED
                     else:
                         final_state = TaskState.TASK_STATE_COMPLETED
-                    await event_queue.enqueue_event(
+                    await self._emit(event_queue,
                         TaskStatusUpdateEvent(
                             task_id=task_id,
                             context_id=context_id,
                             status=TaskStatus(state=final_state),
-                        )
+                        ),
+                        terminal=True,
                     )
                     break
         except Exception as exc:  # noqa: BLE001
             logger.exception("[A2AChannel] execution failed: request_id=%s err=%s", request_id, exc)
-            await event_queue.enqueue_event(
-                TaskStatusUpdateEvent(
-                    task_id=task_id,
-                    context_id=context_id,
-                    status=TaskStatus(state=TaskState.TASK_STATE_FAILED),
-                )
+            failed = TaskStatusUpdateEvent(
+                task_id=task_id,
+                context_id=context_id,
+                status=TaskStatus(state=TaskState.TASK_STATE_FAILED),
             )
+            try:
+                await self._emit(event_queue, failed, terminal=True)
+            except Exception:  # noqa: BLE001
+                logger.exception("[A2AChannel] failed to emit terminal failure event: request_id=%s", request_id)
+                await event_queue.enqueue_event(failed)
         finally:
             self._channel.clear_pending_request(request_id)
             await event_queue.close()
@@ -273,15 +338,22 @@ class _A2AAgentExecutor(_AgentExecutorBase):
         task = context.current_task or self._resolve_task(context)
         task_id = str(context.task_id or task.id)
         context_id = str(context.context_id or task.context_id)
-        await event_queue.enqueue_event(task)
-        await event_queue.enqueue_event(
-            TaskStatusUpdateEvent(
-                task_id=task_id,
-                context_id=context_id,
-                status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
-            )
+        terminal_event = TaskStatusUpdateEvent(
+            task_id=task_id,
+            context_id=context_id,
+            status=TaskStatus(state=TaskState.TASK_STATE_CANCELED),
         )
-        await event_queue.close(immediate=True)
+        try:
+            await self._emit(event_queue, task)
+            await self._emit(event_queue, terminal_event, terminal=True)
+        except Exception:  # noqa: BLE001
+            logger.exception("[A2AChannel] cancel failed: task_id=%s", task_id)
+            try:
+                await event_queue.enqueue_event(terminal_event)
+            except Exception:  # noqa: BLE001
+                logger.exception("[A2AChannel] failed to enqueue cancel terminal event: task_id=%s", task_id)
+        finally:
+            await event_queue.close(immediate=True)
 
     def _collect_artifact_parts(self, response_msg: Message, *, is_terminal: bool, is_reasoning: bool) -> list[Any]:
         # A terminal reasoning chunk still closes the task but must not leak
