@@ -2299,6 +2299,256 @@ async def _ready_creator(agent_info: AgentInfo) -> AgentInfo:
     return agent_info
 
 
+def _pre_reconnect_client(monkeypatch, manager=None, **kwargs):
+    """Build a router with deterministic zero pre-reconnect delay."""
+    resolved_manager = manager if manager is not None else AgentManager()
+    yuanrong = FakeControlClient()
+    client = _router_client(yuanrong, FakeRegistryClient(), resolved_manager, **kwargs)
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client.random.uniform",
+        lambda _low, _high: 0.0,
+    )
+    return client, yuanrong, resolved_manager
+
+
+async def _ready_pre_reconnect_runtime(
+    manager, user_id="u1", *, sandbox_id="fake-sbx", session_id="",
+    online=True, agent_port=None,
+):
+    """Create one READY runtime and optionally mark its user online."""
+    async def creator(agent_info: AgentInfo) -> AgentInfo:
+        agent_info.sandbox_id = sandbox_id
+        agent_info.status = AgentStatus.READY
+        if agent_port is not None:
+            agent_info.metadata["agent_port"] = agent_port
+        return agent_info
+
+    runtime = await manager.get_or_create_agent(
+        user_id, "jiuwenswarm",
+        key_values={"session_id": session_id} if session_id else None,
+        creator=creator,
+    )
+    if online:
+        manager.increment_user_connections(user_id)
+    return runtime
+
+
+async def _close_agent_ws(
+    client, *, user_id="u1", session_id="", instance_id="fake-sbx",
+    agent_type="jiuwenswarm",
+):
+    await client._handle_agent_ws_closed(
+        object(), user_id=user_id, session_id=session_id,
+        agent_type=agent_type, instance_id=instance_id, reason="test",
+    )
+
+
+@pytest.mark.asyncio
+async def test_pre_reconnect_uses_real_ws_path_when_cleanup_disabled(monkeypatch) -> None:
+    client, yuanrong, manager = _pre_reconnect_client(
+        monkeypatch, disconnect_cleanup_timeout_seconds=0,
+    )
+    runtime = await _ready_pre_reconnect_runtime(manager, agent_port=18092)
+    # get_or_create_agent 返回分离快照，task_count / last_active_at 按值拷贝；
+    # 断言快照等于恒真，必须取 manager 中存活的 runtime 才能守住
+    # “预重连不占 task_count、不刷新空闲时钟”。
+    live = manager._runtimes[runtime.key]
+    assert live is not runtime
+    assert live.task_count == 0
+    last_active_at = live.last_active_at
+    try:
+        await _close_agent_ws(client)
+        task = client._pre_reconnect_tasks.get("fake-sbx")
+        assert task is not None
+        await asyncio.wait_for(task, 2)
+
+        assert yuanrong.wait_running_calls == ["fake-sbx"]
+        assert len(yuanrong.ws_connect_uris) == 1
+        assert live.task_count == 0
+        assert live.last_active_at == last_active_at
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offline_after_schedule", [False, True])
+async def test_pre_reconnect_skips_offline_user(monkeypatch, offline_after_schedule) -> None:
+    client, _, manager = _pre_reconnect_client(
+        monkeypatch, disconnect_cleanup_timeout_seconds=0,
+    )
+    await _ready_pre_reconnect_runtime(manager, online=offline_after_schedule)
+    reconnect = AsyncMock()
+    monkeypatch.setattr(client, "_get_ws_client", reconnect)
+    try:
+        await _close_agent_ws(client)
+        task = client._pre_reconnect_tasks.get("fake-sbx")
+        if offline_after_schedule:
+            assert task is not None
+            manager.decrement_user_connections("u1")
+            await asyncio.wait_for(task, 2)
+        else:
+            assert task is None
+        reconnect.assert_not_awaited()
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pre_reconnect_skips_generation_change(monkeypatch) -> None:
+    client, _, manager = _pre_reconnect_client(monkeypatch)
+    runtime = await _ready_pre_reconnect_runtime(manager)
+    reconnect = AsyncMock()
+    monkeypatch.setattr(client, "_get_ws_client", reconnect)
+    try:
+        await _close_agent_ws(client)
+        task = client._pre_reconnect_tasks.get("fake-sbx")
+        assert task is not None
+        manager._runtimes[runtime.key].info.agent_id = "replacement-agent"
+        await asyncio.wait_for(task, 2)
+
+        reconnect.assert_not_awaited()
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pre_reconnect_deduplicates_the_same_instance(monkeypatch) -> None:
+    client, _, manager = _pre_reconnect_client(monkeypatch)
+    await _ready_pre_reconnect_runtime(manager)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def reconnect(_runtime):
+        started.set()
+        await release.wait()
+
+    reconnect_mock = AsyncMock(side_effect=reconnect)
+    monkeypatch.setattr(client, "_get_ws_client", reconnect_mock)
+    try:
+        await _close_agent_ws(client)
+        await _close_agent_ws(client)
+        tasks = list(client._pre_reconnect_tasks.values())
+        assert len(tasks) == 1
+        await asyncio.wait_for(started.wait(), 2)
+        release.set()
+        await asyncio.wait_for(tasks[0], 2)
+
+        reconnect_mock.assert_awaited_once()
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pre_reconnect_limits_global_concurrency(monkeypatch) -> None:
+    client, _, manager = _pre_reconnect_client(monkeypatch)
+    users = [f"u{index}" for index in range(1, 6)]
+    for user_id in users:
+        await _ready_pre_reconnect_runtime(
+            manager, user_id, sandbox_id=f"sbx-{user_id}",
+        )
+
+    active = 0
+    max_active = 0
+    four_started, release = asyncio.Event(), asyncio.Event()
+
+    async def reconnect(_runtime):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        if active == 4:
+            four_started.set()
+        await release.wait()
+        active -= 1
+
+    monkeypatch.setattr(client, "_get_ws_client", AsyncMock(side_effect=reconnect))
+    try:
+        for user_id in users:
+            await _close_agent_ws(
+                client, user_id=user_id, instance_id=f"sbx-{user_id}",
+            )
+        tasks = list(client._pre_reconnect_tasks.values())
+        assert len(tasks) == 5
+        await asyncio.wait_for(four_started.wait(), 2)
+        assert max_active == 4
+        release.set()
+        await asyncio.gather(*tasks)
+        assert max_active == 4
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pre_reconnect_failure_does_not_delete_or_retry(monkeypatch) -> None:
+    client, yuanrong, manager = _pre_reconnect_client(monkeypatch)
+    await _ready_pre_reconnect_runtime(manager)
+    reconnect = AsyncMock(side_effect=RuntimeError("boom"))
+    monkeypatch.setattr(client, "_get_ws_client", reconnect)
+    try:
+        await _close_agent_ws(client)
+        task = client._pre_reconnect_tasks.get("fake-sbx")
+        assert task is not None
+        await asyncio.wait_for(task, 2)
+
+        assert task.result() is None
+        reconnect.assert_awaited_once()
+        assert yuanrong.delete_calls == []
+        assert await manager.get_agent("u1", "jiuwenswarm") is not None
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pre_reconnect_uses_session_key(monkeypatch) -> None:
+    manager = AgentManager(key_fields=("user_id", "agent_type", "session_id"))
+    client, _, _ = _pre_reconnect_client(monkeypatch, manager)
+    runtime = await _ready_pre_reconnect_runtime(manager, session_id="session-1")
+    reconnect = AsyncMock(return_value=SimpleNamespace())
+    monkeypatch.setattr(client, "_get_ws_client", reconnect)
+    try:
+        await _close_agent_ws(client, session_id="session-1")
+        task = client._pre_reconnect_tasks.get("fake-sbx")
+        assert task is not None
+        await asyncio.wait_for(task, 2)
+
+        assert reconnect.await_args.args[0].key == runtime.key
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pre_reconnect_schedule_failure_does_not_escape_disconnect(monkeypatch) -> None:
+    manager = AgentManager(key_fields=("user_id", "agent_type", "session_id"))
+    client, _, _ = _pre_reconnect_client(monkeypatch, manager)
+    manager.increment_user_connections("u1")
+    try:
+        await _close_agent_ws(client)
+
+        assert not client._pre_reconnect_tasks
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_pre_reconnect_is_cancelled_on_shutdown(monkeypatch) -> None:
+    client, _, manager = _pre_reconnect_client(monkeypatch)
+    await _ready_pre_reconnect_runtime(manager)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def reconnect(_runtime):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(client, "_get_ws_client", AsyncMock(side_effect=reconnect))
+    await _close_agent_ws(client)
+    task = client._pre_reconnect_tasks.get("fake-sbx")
+    assert task is not None
+    await asyncio.wait_for(started.wait(), 2)
+
+    await client.shutdown()
+
+    assert task.cancelled()
+    assert not client._pre_reconnect_tasks
+
+
 @pytest.mark.asyncio
 async def test_delayed_cleanup_uses_configured_timeout() -> None:
     """The wait must follow ``disconnect_cleanup_timeout_seconds``,
