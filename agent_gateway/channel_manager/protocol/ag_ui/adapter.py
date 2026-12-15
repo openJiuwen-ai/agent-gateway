@@ -69,7 +69,12 @@ def _text_parts(parts: tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
     return list(parts)
 
 
-def normalize_input(message: BusinessMessage, thread: dict[str, Any]) -> NormalizedMessages:
+def normalize_input(
+    message: BusinessMessage,
+    thread: dict[str, Any],
+    *,
+    allow_partial_pending: bool = False,
+) -> NormalizedMessages:
     """Convert AG-UI messages, preserving the complete pending-tool contract."""
     run = _validated_run(message.metadata["run"])
     if run.messages and run.messages[-1].role == "user":
@@ -115,7 +120,13 @@ def normalize_input(message: BusinessMessage, thread: dict[str, Any]) -> Normali
                         "UNSUPPORTED_MIXED_INPUT")
     pending = {call["id"] for call in thread["pending"]}
     result_ids = [message.tool_call_id for message in tail]
-    if len(result_ids) != len(set(result_ids)) or set(result_ids) != pending:
+    duplicates = len(result_ids) != len(set(result_ids))
+    # A terminal short circuit consumes the input without running the agent, so
+    # a subset of the pending batch is acceptable; native runs still need it all.
+    covers_pending = set(result_ids) == pending or (
+        allow_partial_pending and set(result_ids) <= pending
+    )
+    if duplicates or not covers_pending:
         raise AGUIError("tool results must match the entire pending batch", "TOOL_RESULTS_MISMATCH", 409)
     if pending and "state" not in run.model_fields_set:
         raise AGUIError("tool results require the current application state")

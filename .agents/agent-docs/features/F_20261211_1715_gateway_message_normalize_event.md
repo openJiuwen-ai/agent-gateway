@@ -31,8 +31,8 @@ design_note: 从既有 13 事件边界候选中抽取单个事件纵切，未单
 - core-handler 封装：`business_models.py` 定义 frozen dataclass 与 `EVENT_CONTRACTS`，`business_runtime.py` 提供 `Invocation`、`register_business_events`、`invoke_business`、`execute_operation`、`run_business_handler`。`invoke_business` 在未启用扩展时直接执行 native；启用后经 `ExtensionEventBus` 触发，并对非法输入/结果映射为 `Rejected`。
 - 异常策略：native/core 抛出的域异常（如 AG-UI `AGUIError` 的 409）不再被插件 handler 包装成 `INTERNAL_ERROR`，由传输层按原状态码处理；仅插件自身异常映射为 typed 拒绝。
 - 消息主循环：抽出 `_normalize_chat_message` / `_consume_normalized_messages` / `_dispatch_agent_message`，非 CHAT_SEND 分支复用唯一派发实现。入站 pipeline 异常沿用基线降级转发（记录日志后继续），不因规范化引入可用性回归。
-- ACP：`DirectResponse` 先同步入队 final，再发送 idle 状态，避免 idle 提前 `end_turn` 导致本地提示丢失；`session/cancel` 递归清理多消息子上下文。
-- AG-UI：terminal 输入在 `events()` 中产生 RUN_STARTED→TEXT/RUN_ERROR→RUN_FINISHED；`DirectResponse` 同时把本次输入与 assistant 轮次写入线程历史，下一次 run 可正常续接；空输入沿用 `EMPTY_INPUT` 400。
+- ACP：`DirectResponse` 先同步入队 final，再发送 idle 状态，避免 idle 提前 `end_turn` 导致本地提示丢失；子流收到 final 即完成自身子上下文，父请求在最后一个子请求完成时统一回结果；`session/cancel` 递归清理多消息子上下文，中断结果按父请求去重。
+- AG-UI：terminal 输入先按原生规则执行 `normalize_input` 校验，再在 `events()` 中产生 RUN_STARTED→TEXT/RUN_ERROR→RUN_FINISHED；`DirectResponse` 把本次输入与 assistant 轮次以 local 标记写入线程历史，供客户端历史对齐但不参与宿主历史核对，下一次 native run 可正常续接；空输入沿用 `EMPTY_INPUT` 400。
 - AG-UI overlay：扩展改写后的 parts 在拼接前按 text-only 契约校验，非文本 part 直接 `NOT_SUPPORTED`（与 `assemble_input` 一致）；其余结构无法按 AG-UI schema 解析时返回 400 `BAD_REQUEST`，不再落到 500 内部错误。
 - 失败/拒绝语义：非 ACP `Rejected` 保留错误码；`DirectResponse` 增加可选 `reason`，恢复 `/review` 非法指令与 `/security-review` 无法执行的原有 outcome 语义，并校验响应文本类型。
 

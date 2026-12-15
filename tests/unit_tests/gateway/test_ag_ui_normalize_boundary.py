@@ -83,8 +83,8 @@ async def test_business_normalize_consumes_wire_input_and_final_result(tmp_path,
             assert [item["delta"] for item in events if item["type"] == "TEXT_MESSAGE_CONTENT"] == ["local answer"]
             message_id = next(item["messageId"] for item in events if item["type"] == "TEXT_MESSAGE_START")
             assert claim["messages"] == [
-                {"id": "u1", "role": "user", "request_id": message_id},
-                {"id": message_id, "role": "assistant", "request_id": message_id},
+                {"id": "u1", "role": "user", "request_id": message_id, "local": True},
+                {"id": message_id, "role": "assistant", "request_id": message_id, "local": True},
             ]
             assert claim["pending"] == []
         elif mode == "drop":
@@ -239,8 +239,32 @@ async def test_direct_response_is_replayable_by_next_run(tmp_path, business_bus)
             user("u2", "next"),
         ]
         second = decode(await http.post(RUN_PATH, json=body(messages, "r2")))
+        host_message_id = next(item["messageId"] for item in second if item["type"] == "TEXT_MESSAGE_START")
+        third = decode(await http.post(RUN_PATH, json=body(
+            [*messages, {"id": host_message_id, "role": "assistant", "content": "hello world"},
+             user("u3", "third")], "r3",
+        )))
     assert second[-1]["type"] == "RUN_FINISHED"
-    assert len(host.inputs) == 1
+    assert third[-1]["type"] == "RUN_FINISHED"
+    assert len(host.inputs) == 2
+
+
+async def test_direct_response_still_validates_client_history(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import DirectResponse
+
+    app, host, _ = make_app(tmp_path)
+
+    async def normalization(event, ops, next_handler):
+        return DirectResponse("local answer")
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body([
+            user(), {"id": "stale", "role": "assistant", "content": "not sent"}, user("u2", "next"),
+        ]))
+    assert response.status_code == 400
+    assert response.json()["code"] == "BAD_REQUEST"
+    assert not host.inputs
 
 
 async def test_business_normalize_preserves_complete_tool_batch(tmp_path, business_bus):
@@ -274,3 +298,21 @@ async def test_business_normalize_preserves_complete_tool_batch(tmp_path, busine
     assert len(host.inputs) == 2
     assert host.inputs[-1][3]["source"] == "client_tool_interrupt"
     assert host.inputs[-1][3]["run_context"]["state"] is None
+
+
+async def test_direct_normalized_messages_still_validates_client_history(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import BusinessMessage, NormalizedMessages
+
+    app, host, _ = make_app(tmp_path)
+
+    async def normalization(event, ops, next_handler):
+        return NormalizedMessages((BusinessMessage(text="original"),))
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body([
+            user(), {"id": "stale", "role": "assistant", "content": "not sent"}, user("u2", "next"),
+        ]))
+    assert response.status_code == 400
+    assert response.json()["code"] == "BAD_REQUEST"
+    assert not host.inputs

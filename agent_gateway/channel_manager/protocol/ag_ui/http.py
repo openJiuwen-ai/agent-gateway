@@ -83,6 +83,9 @@ async def _read_run(request: Request) -> RunAgentInput:
 
 def _verify_history(thread: dict, records: list[dict]) -> None:
     for message in thread["messages"]:
+        if message.get("local"):
+            # 扩展短路产生的输入/回复没有下发宿主，不能要求宿主历史中出现。
+            continue
         matched = any(
             (message["role"] in ("user", "assistant")
                 and record.get("request_id") == message["request_id"]
@@ -169,6 +172,14 @@ def attach_ag_ui_routes(
                 "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
             )
             terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
+            if terminal_input:
+                # 扩展短路同样要执行原生入参校验，避免畸形或过期输入被当作已消费写入 thread。
+                # 短路不执行宿主工具，允许只提交待办批的一部分。
+                normalize_input(input_message(run), thread, allow_partial_pending=True)
+            else:
+                # 扩展直接返回 NormalizedMessages 时不会经过 native，必须在这里对原始
+                # 请求再校验一次，避免过期、缺条或错序的历史被直接交给宿主。
+                normalize_input(input_message(run), thread)
             params = None
             added = []
             if not terminal_input:
@@ -222,14 +233,17 @@ def attach_ag_ui_routes(
                     # 消息、清空待提交的工具批，避免下一次 run 因历史不同步或
                     # pending 残留而永久失败。
                     for message in run.messages[len(thread["messages"]):]:
-                        ref = {"id": message.id, "role": message.role, "request_id": thread["request_id"]}
+                        ref = {
+                            "id": message.id, "role": message.role,
+                            "request_id": thread["request_id"], "local": True,
+                        }
                         if message.role == "tool":
                             ref["tool_call_id"] = message.tool_call_id
                         thread["messages"].append(ref)
                     if isinstance(normalized, DirectResponse):
                         thread["messages"].append({
                             "id": thread["request_id"], "role": "assistant",
-                            "request_id": thread["request_id"],
+                            "request_id": thread["request_id"], "local": True,
                         })
                     thread["pending"] = []
                     db.save(principal, run.thread_id, thread)
