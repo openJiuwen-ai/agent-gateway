@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
+﻿# Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
 from __future__ import annotations
 
@@ -2143,20 +2143,12 @@ class ManagedRouter(SouthboundAgentClient):
         # chat.interrupt（含断连延迟 cancel）不得冷启动沙箱：没有就绪的
         # builtin 实例时直接视为成功 no-op，避免与断连清理竞态重建出孤儿沙箱。
         if self._is_cancel_method(envelope):
-            runtime = await self._agent_manager.get_agent(
-                self._extract_user_id(envelope),
-                self._extract_agent_type(envelope),
-                key_values={"session_id": envelope.session_id},
-                acquire=True,
-            )
-            if runtime is None or not runtime.is_ready():
-                return self._cancel_noop_response(envelope)
-        else:
-            try:
-                runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
-            except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
-                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
-                return self._routing_error_response(envelope, str(exc))
+            return await self._send_cancel_business(envelope, timeout=timeout)
+        try:
+            runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
+        except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
+            self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+            return self._routing_error_response(envelope, str(exc))
         try:
             runtime.attach_to_envelope(envelope)
             if not self._uses_websocket(runtime.info.agent_type):
@@ -5428,6 +5420,93 @@ class ManagedRouter(SouthboundAgentClient):
             return AgentRuntime.normalize_agent_type(raw)
         except ValueError as exc:
             raise UnsupportedAgentType(str(exc)) from exc
+
+    async def _send_cancel_native(self, value, envelope: E2AEnvelope, *, timeout: float | None = None):
+        from copy import deepcopy
+        from dataclasses import replace
+        from agent_gateway.extensions_v2.business_models import AlreadyTerminal, Cancelled, CancelNotFound, Rejected
+
+        params = deepcopy(envelope.params)
+        if value.run_id is not None:
+            params["run_id"] = value.run_id
+        else:
+            params.pop("run_id", None)
+        params["reason"] = value.reason
+        if "session_id" in params:
+            params["session_id"] = value.context.session_id
+        current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value,
+                          session_id=value.context.session_id, params=params)
+        runtime = await self._agent_manager.get_agent(
+            self._extract_user_id(current), self._extract_agent_type(current),
+            key_values={"session_id": current.session_id}, acquire=True,
+        )
+        if runtime is None:
+            return CancelNotFound(value.run_id), None
+        if not runtime.is_ready():
+            return AlreadyTerminal(value.run_id), None
+        try:
+            runtime.attach_to_envelope(current)
+            if not self._uses_websocket(runtime.info.agent_type):
+                return Rejected("NOT_SUPPORTED", "agent does not use websocket"), None
+            ws_client = await self._get_ws_client(runtime)
+            await self._sync_channel_config_for_runtime(runtime, ws_client)
+            self._log_route("route.unary", current, runtime)
+            response = await ws_client.send_request(current, timeout=timeout)
+            payload = response.payload if isinstance(response.payload, dict) else {}
+            if not response.ok or payload.get("success") is False:
+                return Rejected(str(payload.get("code") or "CANCEL_REJECTED"), str(payload.get("error") or "cancel rejected")), response
+            if payload.get("already_terminal"):
+                return AlreadyTerminal(value.run_id), response
+            if payload.get("not_found"):
+                return CancelNotFound(value.run_id), response
+            return Cancelled(({"session_id": current.session_id, "run_id": value.run_id},)), response
+        except Exception as exc:
+            if isinstance(exc, AgentApiError):
+                await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
+            elif _is_agent_network_error(exc):
+                await self._cleanup_agent_on_network_failure(runtime, reason=type(exc).__name__)
+            return Rejected("CANCEL_FAILED", str(exc)), None
+        finally:
+            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+
+    async def _send_cancel_business(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
+        from agent_gateway.extensions_v2.business_models import (
+            AlreadyTerminal, BusinessContext, CancelInput, Cancelled, CancelNotFound, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        response = None
+        native_result = None
+
+        async def native(value):
+            nonlocal response, native_result
+            native_result, response = await self._send_cancel_native(value, envelope, timeout=timeout)
+            return native_result
+
+        result = await invoke_business(
+            "gateway.southbound_cancel",
+            CancelInput(BusinessContext(protocol="e2a", phase="southbound_cancel", session_id=envelope.session_id),
+                        source="managed_router", run_id=envelope.params.get("run_id"),
+                        request_id=str(envelope.request_id or ""), reason=str(envelope.params.get("reason") or "")),
+            native,
+        )
+        if isinstance(result, Rejected):
+            return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
+                                 ok=False, payload={"code": result.code, "error": result.message})
+        if response is not None and result is native_result:
+            return response
+        reply = self._cancel_noop_response(envelope)
+        if result is native_result:
+            # 没有就绪实例或实例尚未就绪：原生取消没有可发出的请求，保持原有的
+            # no-op 成功响应，不额外通告 already_terminal/not_found。
+            return reply
+        if isinstance(result, AlreadyTerminal):
+            reply.payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            reply.payload["not_found"] = True
+        elif isinstance(result, Cancelled):
+            reply.payload["cancelled_runs"] = list(result.targets)
+        return reply
 
     @staticmethod
     def _is_cancel_method(envelope: E2AEnvelope) -> bool:
