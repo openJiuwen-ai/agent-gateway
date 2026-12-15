@@ -3,7 +3,7 @@
 """Common client capabilities and deployment assembly."""
 
 import ssl
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from copy import deepcopy
 from dataclasses import replace
 from typing import Any
@@ -15,6 +15,8 @@ from agent_gateway.agent_client_mode import resolve_agent_server_client
 from agent_gateway.common.client.agent_client import AgentServerClient
 from agent_gateway.extensions_v2.business_models import (
     BusinessContext,
+    ControlApplied,
+    ControlInput,
     DispatchInput,
     EventStreamResult,
     Rejected,
@@ -61,10 +63,53 @@ class SouthboundAgentClient(AgentServerClient):
             timeout=timeout,
         )
 
+    async def _execute_control_native(
+        self, envelope: E2AEnvelope, value: ControlInput, *, timeout: float | None,
+    ) -> ControlApplied | Rejected:
+        if value.operation != "browser.runtime_restart" or value.target is not None:
+            return Rejected("NOT_SUPPORTED", "unsupported native control operation or target")
+        if "relay_session" in value.args:
+            return Rejected("FORBIDDEN", "transport resources cannot be supplied by business handlers")
+        current = replace(envelope, method=value.operation, params=deepcopy(dict(value.args)))
+        response = await self._send_request_native(current, timeout=timeout)
+        return ControlApplied({
+            "ok": response.ok, "payload": response.payload, "metadata": response.metadata,
+        })
+
+    def _control_operation(
+        self, envelope: E2AEnvelope, value: DispatchInput,
+    ) -> tuple[ControlInput, Callable[[ControlInput], Awaitable[ControlApplied | Rejected]]]:
+        async def native(control: ControlInput) -> ControlApplied | Rejected:
+            return await self._execute_control_native(envelope, control, timeout=value.timeout)
+
+        return ControlInput(value.context, "browser.runtime_restart"), native
+
     async def _execute_unary_business(
         self, envelope: E2AEnvelope, *, timeout: float | None,
     ) -> AgentResponse:
-        return await self._send_request_native(envelope, timeout=timeout)
+        if envelope.method != "browser.runtime_restart":
+            return await self._send_request_native(envelope, timeout=timeout)
+
+        async def native(value: ControlInput) -> ControlApplied | Rejected:
+            return await self._execute_control_native(envelope, value, timeout=timeout)
+
+        context = self._dispatch_input(envelope, mode="unary", timeout=timeout).context
+        result = await invoke_business(
+            "gateway.southbound_control",
+            ControlInput(context, envelope.method, deepcopy(dict(envelope.params or {}))), native,
+        )
+        if isinstance(result, ControlApplied):
+            return AgentResponse(
+                request_id=envelope.request_id, channel_id=envelope.channel,
+                ok=bool(result.state.get("ok", True)), payload=result.state.get("payload"),
+                metadata=result.state.get("metadata"), agent_ref=envelope.agent_ref,
+            )
+        if not isinstance(result, Rejected):
+            result = Rejected("INVALID_ARGUMENT", "unsupported control result")
+        return AgentResponse(
+            request_id=envelope.request_id, channel_id=envelope.channel, ok=False,
+            payload={"code": result.code, "error": result.message},
+        )
 
     async def _execute_dispatch_native(
         self, envelope: E2AEnvelope, value: DispatchInput,
@@ -98,6 +143,7 @@ class SouthboundAgentClient(AgentServerClient):
 
         result = await invoke_business(
             "gateway.southbound_dispatch", value, native,
+            operations={"gateway.southbound_control": self._control_operation(envelope, value)},
         )
         if isinstance(result, UnaryResult):
             return result.value
@@ -119,6 +165,7 @@ class SouthboundAgentClient(AgentServerClient):
 
         result = await invoke_business(
             "gateway.southbound_dispatch", value, native,
+            operations={"gateway.southbound_control": self._control_operation(envelope, value)},
         )
         if isinstance(result, EventStreamResult):
             try:

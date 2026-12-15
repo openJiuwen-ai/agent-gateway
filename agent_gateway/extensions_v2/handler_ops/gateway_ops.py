@@ -195,6 +195,17 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         changes = {} if message is None else {"message": message}
         return await execute_operation(ops_view, EVENT_MESSAGE_NORMALIZE, changes)
 
+    async def control(
+        ops_view: EventHandlerOps, operation: str, params: Mapping[str, Any] | None = None,
+        target: Any = None,
+    ) -> object:
+        from agent_gateway.extensions_v2.business_runtime import execute_operation
+
+        changes: dict[str, Any] = {"operation": operation, "args": params or {}}
+        if target is not None:
+            changes["target"] = target
+        return await execute_operation(ops_view, "gateway.southbound_control", changes)
+
     return make_namespace_ops_build_handler(
         "gateway",
         {
@@ -204,5 +215,6 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
             "identity": gateway_identity,
             "send": gateway_send,
             "close": gateway_close,
+            "control": control,
         },
     )
