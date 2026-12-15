@@ -22,18 +22,22 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from e2a.message import ReqMethod
 from openjiuwen.core.events import PackageInstallOutcome
+from openjiuwen.core.extension.conflicts import ConflictDiagnostics, StartupConflictPendingError
 
+from agent_gateway.common.extension_conflicts import ConflictChoiceError, conflict_failure_message
 from agent_gateway.extensions_v2.management.install_state import (
     ExtensionInstallRecord,
     ExtensionInstallState,
 )
-from agent_gateway.extensions_v2.manifest import DOMAIN_GATEWAY
+from agent_gateway.extensions_v2.manifest import DOMAIN_AGENT_SERVER, DOMAIN_GATEWAY
 from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
 _SYNC_METHODS = frozenset(
@@ -60,6 +64,18 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
             session_id: str | None,
             user_id: str | None = None,
         ) -> None:
+            inspecting = method == ReqMethod.EXTENSIONS_V2_IMPORT and params.get("inspect") is True
+            if method in (ReqMethod.EXTENSIONS_V2_IMPORT, ReqMethod.EXTENSIONS_V2_INSTALL) and not inspecting:
+                from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+                runtime = get_gateway_runtime()
+                if runtime is not None:
+                    try:
+                        runtime.packages.ensure_install_allowed()
+                    except StartupConflictPendingError as exc:
+                        locale = "en" if params.get("locale") == "en" else "zh"
+                        await channel.send_response(ws, req_id, ok=False, error=exc.message(locale))
+                        return
             # Install/import (and enabling a container) may return pending
             # members; load this domain while the AgentServer works, then once
             # more before the response is sent.
@@ -87,6 +103,9 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
                     user_id=user_id,
                 )
                 return
+            if method == ReqMethod.EXTENSIONS_V2_SET_ENABLED and params.get("issue_id"):
+                if await _resolve_gateway_conflict(channel, ws, req_id, params):
+                    return
             if method == ReqMethod.EXTENSIONS_V2_CATALOG:
                 await _forward_catalog_with_local_state(
                     channel=channel,
@@ -136,6 +155,9 @@ def register_extension_package_handlers(channel: Any, resolve_client: Callable[[
 
 
 _SYNC_POLL_SECONDS = 0.5
+# Runtime enable waits for one actual loader acknowledgement only. The shared
+# report's longer dependency window is reserved for cross-process startup.
+_ENABLE_ACK_TIMEOUT = 30.0
 
 
 async def _sync_gateway_members() -> None:
@@ -159,7 +181,8 @@ async def _sync_after_management(ok: bool, payload: dict[str, Any]) -> None:
     the Gateway must also release anything it loaded from the temporary claims.
     """
 
-    del ok, payload
+    if ok and payload.get("pending_conflict"):
+        return
     await _sync_gateway_members()
 
 
@@ -236,6 +259,10 @@ def _gateway_package_state(package_id: str) -> _PackageState:
         for entry in (Path(runtime.config.install_dir) / package_id).iterdir():
             if entry.is_dir() and not entry.is_symlink() and not entry.name.startswith("."):
                 versions.add(entry.name)
+    except FileNotFoundError:
+        # A cancelled candidate never had an installed directory. The last
+        # installed copy can also disappear between the before/after checks.
+        pass
     except OSError:
         logger.warning("[GatewayExtensions] could not read the installed %s versions", package_id, exc_info=True)
     return loaded, managed, frozenset(versions)
@@ -310,9 +337,25 @@ async def _forward_query_with_local_state(
     from agent_gateway.extensions_v2.assembly import get_gateway_runtime
 
     runtime = get_gateway_runtime()
+    if params.get("conflicts") is True and runtime is not None and runtime.config.report_path is not None:
+        locale = params.get("locale", "zh")
+        if locale not in ("zh", "en") or set(params) - {"conflicts", "locale"}:
+            await channel.send_response(ws, req_id, ok=False, error="Invalid conflict query", code="INVALID_PARAMS")
+            return
+        try:
+            snapshot = await runtime.packages.conflict_snapshot(locale)
+            cancelled = ConflictDiagnostics(runtime.config.report_path).cancelled_operations()
+        except Exception:  # Keep diagnostics failures out of the generic RPC error response.
+            logger.warning("[GatewayExtensions] conflict query failed", exc_info=True)
+            await channel.send_response(ws, req_id, ok=False, error=conflict_failure_message(locale, query=True))
+            return
+        await channel.send_response(ws, req_id, ok=True, payload={
+            "conflicts": snapshot, "cancelled_operations": cancelled,
+        })
+        return
     manager = None
     install_dir: Path | None = None
-    if runtime is not None and runtime.config.enabled:
+    if runtime is not None and runtime.config.enabled and params.get("conflicts") is not True:
         try:
             manager = runtime.packages
         except Exception:  # noqa: BLE001 - the AgentServer response stays authoritative
@@ -374,6 +417,70 @@ async def _forward_query_with_local_state(
     )
 
 
+async def _resolve_gateway_conflict(
+    channel: Any, ws: Any, req_id: str, params: dict[str, Any],
+) -> bool:
+    """Handle a selected Gateway package locally; forward AgentServer choices."""
+    from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+    runtime = get_gateway_runtime()
+    if runtime is None or runtime.config.report_path is None:
+        return False
+    package_id = params.get("package_id")
+    issue_id = params.get("issue_id")
+    if not isinstance(package_id, str) or not isinstance(issue_id, str):
+        return False
+    locale = params.get("locale", "zh")
+    try:
+        result = await _gateway_conflict_result(runtime, params, package_id, issue_id, locale)
+    except ConflictChoiceError as exc:
+        await channel.send_response(ws, req_id, ok=False, error=str(exc))
+    except Exception:  # Includes failures while establishing which host owns the selected copy.
+        logger.warning("[GatewayExtensions] conflict resolution failed", exc_info=True)
+        await channel.send_response(ws, req_id, ok=False, error=conflict_failure_message(locale, query=False))
+    else:
+        if result is None:
+            return False
+        await channel.send_response(ws, req_id, ok=True, payload=result)
+    return True
+
+
+async def _gateway_conflict_result(
+    runtime: Any, params: dict[str, Any], package_id: str, issue_id: str, locale: str,
+) -> dict[str, Any] | None:
+    """Only an explicit handoff to AgentServer returns None."""
+    manager = runtime.packages
+    diagnostics = ConflictDiagnostics(runtime.config.report_path)
+    if params.get("conflict_action") == "uninstall":
+        # The selected copy can be a standalone package and a member with
+        # the same id/version can still be running. Use the scoped issue,
+        # never the presence of an unrelated bundle in the installation log.
+        if any(issue.issue_id == issue_id and package_id in issue.bundles for issue in diagnostics.issues()):
+            return None
+    # An AgentServer installation may stage a new version of a Gateway-owned
+    # id. Its candidate, rather than the old installed copy, owns the choice.
+    startup_pending = getattr(manager, "startup_pending", False)
+    if not startup_pending and any(
+        candidate_id == package_id for candidate_id, _ in diagnostics.candidates(DOMAIN_AGENT_SERVER)
+    ):
+        return None
+    staged = () if startup_pending else diagnostics.candidates(DOMAIN_GATEWAY)
+    pending_enable = diagnostics.pending_enables().get(DOMAIN_GATEWAY, {})
+    gateway_choice = pending_enable.get("package_id") == package_id or any(
+        candidate_id == package_id for candidate_id, _ in staged
+    )
+    if not gateway_choice:
+        gateway_choice = await manager.get_package_domain(package_id) == DOMAIN_GATEWAY
+    if not gateway_choice:
+        return None
+    if params.get("enable") is not False or locale not in ("zh", "en"):
+        raise ConflictChoiceError("Invalid conflict selection." if locale == "en" else "冲突处理选项无效。")
+    action = params.get("conflict_action", "disable")
+    if action not in ("disable", "uninstall"):
+        raise ConflictChoiceError("Invalid conflict action." if locale == "en" else "冲突处理方式无效。")
+    return await manager.resolve_conflict(issue_id, package_id, locale, action=action)
+
+
 def _merge_remote_query(
     local_state: Mapping[str, Any] | None,
     records: Mapping[str, ExtensionInstallRecord],
@@ -417,7 +524,7 @@ async def _forward_catalog_with_local_state(
     runtime = get_gateway_runtime()
     manager = None
     install_dir: Path | None = None
-    if runtime is not None and runtime.config.enabled and params.get("scope") == "mine":
+    if runtime is not None and runtime.config.enabled and _catalog_is_mine(params):
         try:
             manager = runtime.packages
         except Exception:  # noqa: BLE001 - the AgentServer response stays authoritative
@@ -444,7 +551,7 @@ async def _forward_catalog_with_local_state(
         timeout_seconds=_request_timeout(),
         drop_params=("session_id",),
         preserve_error_payload=True,
-        transform_payload=_merge_remote_catalog(snapshot) if snapshot is not None else None,
+        transform_payload=_merge_remote_catalog(snapshot, params) if snapshot is not None else None,
     )
 
 
@@ -453,7 +560,19 @@ _CatalogSnapshot = tuple[
     dict[str, ExtensionInstallRecord],
     dict[str, dict[str, str]],
     set[Path],
+    dict[str, dict[str, Any]],
 ]
+
+
+def _preferred_records(packages: list[ExtensionInstallRecord]) -> dict[str, ExtensionInstallRecord]:
+    """Aggregate one record per package, preferring the loaded version."""
+
+    records: dict[str, ExtensionInstallRecord] = {}
+    for record in packages:
+        chosen = records.get(record.package_id)
+        if chosen is None or (record.active and not chosen.active):
+            records[record.package_id] = record
+    return records
 
 
 def _read_local_catalog_snapshot(
@@ -468,13 +587,13 @@ def _read_local_catalog_snapshot(
         state = manager.query(None)
     except Exception:  # noqa: BLE001 - a local snapshot must not fail the catalog
         logger.warning("[GatewayExtensions] local package query failed", exc_info=True)
-        return {}, {}, {}, set()
+        return {}, {}, {}, set(), {}
     records: dict[str, ExtensionInstallRecord] = {}
     member_roots: set[Path] = set()
     if install_dir is not None:
         try:
             store = ExtensionInstallState.for_install_dir(install_dir)
-            records = {record.package_id: record for record in store.packages()}
+            records = _preferred_records(store.packages())
             # Bundle members are projected inside their container by the
             # AgentServer; never append them as standalone cards here.
             member_roots = {
@@ -486,20 +605,29 @@ def _read_local_catalog_snapshot(
         except Exception:  # noqa: BLE001 - records only refine the reported status
             logger.warning("[GatewayExtensions] install records unavailable", exc_info=True)
     displays: dict[str, dict[str, str]] = {}
-    for item in _mapping_rows(state.get("installed_packages")):
+    meta: dict[str, dict[str, Any]] = {}
+    paths: dict[str, Path] = {}
+    # Cards show the loaded version, so read its manifest first; installed rows
+    # are path-sorted and would otherwise pin meta to the oldest version copy.
+    for item in (*_mapping_rows(state.get("active")), *_mapping_rows(state.get("installed_packages"))):
         package_id = str(item.get("package_id") or "")
-        install_path = item.get("install_path")
-        if not package_id or not install_path:
-            continue
+        root = item.get("install_path") or item.get("root")
+        if package_id and root:
+            paths.setdefault(package_id, Path(str(root)))
+    for package_id, root in paths.items():
         try:
-            document = read_manifest_document(Path(str(install_path)))
+            document = read_manifest_document(root)
         except Exception:  # noqa: BLE001 - the package id remains a usable label
             logger.warning("[GatewayExtensions] manifest unreadable for %s", package_id, exc_info=True)
             continue
         display = document.get("display")
         name = display.get("name") if isinstance(display, Mapping) else None
         displays[package_id] = _localized_text(name, package_id)
-    return state, records, displays, member_roots
+        meta[package_id] = {
+            "category": _display_category(display),
+            "update_time": _manifest_update_time(document, root),
+        }
+    return state, records, displays, member_roots, meta
 
 
 def _localized_text(value: Any, fallback: str) -> dict[str, str]:
@@ -514,32 +642,154 @@ def _localized_text(value: Any, fallback: str) -> dict[str, str]:
     return {"zh": fallback, "en": fallback}
 
 
+def _card_source(origin: str) -> str:
+    """Map the shared install origin to the public catalogue source enum."""
+
+    if origin == "hub":
+        return "hub"
+    if origin == "preset":
+        return "builtin"
+    return "local"
+
+
+def _display_category(display: Any) -> str:
+    """Read the optional display category from a manifest display block."""
+
+    value = display.get("category") if isinstance(display, Mapping) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _manifest_update_time(document: Mapping[str, Any], root: Path) -> int:
+    """Manifest content time, else the manifest file mtime, in Unix milliseconds."""
+
+    parsed = _update_time_value(document.get("update_time"))
+    if parsed:
+        return parsed
+    try:
+        return (root / "manifest.json").stat().st_mtime_ns // 1_000_000
+    except OSError:
+        return 0
+
+
+def _update_time_value(value: Any) -> int:
+    """Normalize a manifest timestamp to Unix milliseconds, matching the AgentServer."""
+
+    if isinstance(value, bool) or value is None:
+        return 0
+    if isinstance(value, (int, float)):
+        return _normalize_time_value(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        # Numeric strings follow the numeric magnitude rules; ISO strings do not.
+        try:
+            return _normalize_time_value(int(text))
+        except ValueError:
+            try:
+                return _normalize_time_value(float(text))
+            except ValueError:
+                pass
+        try:
+            return int(datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp() * 1000)
+        except ValueError:
+            return 0
+    return 0
+
+
+def _normalize_time_value(value: int | float) -> int:
+    """Normalize seconds, milliseconds or nanoseconds to Unix milliseconds."""
+
+    # json.load accepts NaN/Infinity; int() would raise and fail the whole catalogue.
+    if isinstance(value, float) and not math.isfinite(value):
+        return 0
+    number = int(value)
+    if number <= 0:
+        return 0
+    if number < 10**12:
+        return number * 1000
+    if number > 10**15:
+        return number // 1_000_000
+    return number
+
+
+_CATALOG_FILTER_KEYS = ("page", "page_size", "sort_by", "order", "installed")
+
+
+def _catalog_request_is_filtered(params: Mapping[str, Any]) -> bool:
+    """Whether the AgentServer's filtered or paged answer is authoritative."""
+
+    for key in _CATALOG_FILTER_KEYS:
+        if params.get(key) is not None:
+            return True
+    source = params.get("source")
+    if isinstance(source, (list, tuple, set)):
+        if any(str(item).strip() for item in source):
+            return True
+    elif isinstance(source, str) and source.strip():
+        return True
+    category = params.get("category")
+    if isinstance(category, str) and category.strip().lower() not in {"", "all"}:
+        return True
+    query = params.get("query")
+    return isinstance(query, str) and bool(query.strip())
+
+
+def _catalog_is_mine(params: Mapping[str, Any]) -> bool:
+    """Resolve ``scope`` and the 2.0 ``filter`` alias to the personal catalogue."""
+
+    for key in ("scope", "filter"):
+        value = str(params.get(key) or "").strip().lower()
+        if value:
+            return value in {"mine", "local"}
+    return False
+
+
 def _merge_remote_catalog(
     snapshot: _CatalogSnapshot,
+    params: Mapping[str, Any] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Build the successful-response projection that appends this host's cards."""
+    """Build the successful-response projection that appends this host's cards.
 
-    local_state, records, displays, member_roots = snapshot
+    Filtered or paged catalogues are answered by the AgentServer alone: it already
+    lists Gateway packages from the shared install records.
+    """
+
+    local_state, records, displays, member_roots, meta = snapshot
+    filtered = _catalog_request_is_filtered(params or {})
 
     def merge(payload: dict[str, Any]) -> dict[str, Any]:
+        if filtered:
+            return payload
         packages = payload.get("packages")
         if packages is None:
             packages = []
         if not isinstance(packages, list):
             return payload
+        items = payload.get("items")
+        aliases = [packages]
+        if isinstance(items, list):
+            aliases.append(items)
         existing = {
             str(item.get("id") or item.get("packageId") or "")
-            for item in packages
+            for alias in aliases
+            for item in alias
             if isinstance(item, Mapping)
         }
         added = [
             card
-            for card in _gateway_catalog_cards(local_state, records, displays, member_roots)
+            for card in _gateway_catalog_cards(local_state, records, displays, member_roots, meta)
             if card["id"] not in existing
         ]
         if not added:
             return payload
-        return {**payload, "packages": [*packages, *added]}
+        merged = {**payload, "packages": [*packages, *added]}
+        if isinstance(items, list):
+            merged["items"] = [*items, *added]
+        total = payload.get("total")
+        if isinstance(total, int) and not isinstance(total, bool):
+            merged["total"] = total + len(added)
+        return merged
 
     return merge
 
@@ -549,9 +799,11 @@ def _gateway_catalog_cards(
     records: Mapping[str, ExtensionInstallRecord],
     displays: Mapping[str, Mapping[str, str]],
     member_roots: set[Path] | None = None,
+    meta: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Project installed Gateway packages into the AgentServer card shape."""
 
+    meta = meta or {}
     active = {
         str(item.get("package_id")): item
         for item in _mapping_rows(state.get("active"))
@@ -577,19 +829,27 @@ def _gateway_catalog_cards(
         else:
             enabled = False
         name = displays.get(package_id) or _localized_text(None, package_id)
+        origin = record.origin if record is not None else "user"
+        detail = meta.get(package_id) or {}
+        update_time = int(getattr(record, "update_time", 0) or 0) if record is not None else 0
+        if update_time <= 0:
+            value = detail.get("update_time")
+            update_time = value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
         cards.append({
             "id": package_id,
             "packageId": package_id,
-            "assetId": "",
+            "assetId": record.asset_id if record is not None else "",
             "version": version,
             "installedVersion": version,
             "versions": [version] if version else [],
             "displayName": dict(name),
             "displayDescription": {"zh": "", "en": ""},
             "tags": [],
+            "category": str(detail.get("category") or ""),
+            "update_time": update_time,
             "avatar": None,
-            "source": "local",
-            "origin": "user",
+            "source": _card_source(origin),
+            "origin": origin,
             "kind": "plugin",
             "membersCount": 1,
             "overallStatus": "enabled" if enabled else "disabled",
@@ -654,10 +914,9 @@ def _read_local_query_state(
     records: dict[str, ExtensionInstallRecord] = {}
     if install_dir is not None:
         try:
-            records = {
-                record.package_id: record
-                for record in ExtensionInstallState.for_install_dir(install_dir).packages()
-            }
+            records = _preferred_records(
+                ExtensionInstallState.for_install_dir(install_dir).packages()
+            )
         except Exception:  # noqa: BLE001 - records only refine the reported status
             logger.warning("[GatewayExtensions] install records unavailable", exc_info=True)
     return state, records
@@ -854,7 +1113,9 @@ def _standalone_enable_reply(
 
     runtime = get_gateway_runtime()
     package_id = params.get("package_id")
-    if runtime is None or not runtime.config.enabled or not isinstance(package_id, str) or params.get("version"):
+    if runtime is None or not runtime.config.enabled:
+        return None
+    if not isinstance(package_id, str) or params.get("version"):
         return None
     store = ExtensionInstallState.for_install_dir(runtime.config.install_dir)
     if store.get_bundle(package_id) is not None:
@@ -862,9 +1123,14 @@ def _standalone_enable_reply(
     target = store.get(package_id)
     if target is None or target.domain != DOMAIN_GATEWAY:
         return None
-    deadline = asyncio.get_running_loop().time() + float(runtime.config.dependency_timeout)
+    timeout = min(_ENABLE_ACK_TIMEOUT, float(runtime.config.dependency_timeout))
+    deadline = asyncio.get_running_loop().time() + timeout
 
     async def complete(payload: dict[str, Any]) -> dict[str, Any]:
+        # Preflight did not publish a claim. No Gateway load can finish
+        # before the user acts, so do not enter either synchronization path.
+        if payload.get("pending_conflict"):
+            return payload
         # A standalone enable always has one report. Preserve upstream errors.
         reports = payload.get("reports")
         if isinstance(reports, list) and len(reports) == 1:
@@ -902,7 +1168,8 @@ async def _standalone_enable_error(
         if record is not None and record.status == "failed":
             cause = record.error or (outcome.error if outcome is not None else "")
             return {"code": "EXTENSION_LOAD_FAILED", "message": cause or "package did not load"}
-        if record is None or not record.active or not record.enabled or record.status not in {"pending", "active"}:
+        selected = record is not None and record.active and record.enabled
+        if not selected or record.status not in {"pending", "active"}:
             return {"code": "EXTENSION_LOAD_FAILED", "message": "Package is no longer selected for enablement"}
         if outcome is not None:
             if outcome.status == "failed":

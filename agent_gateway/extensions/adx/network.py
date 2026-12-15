@@ -82,6 +82,13 @@ def _grant(value, *, allow_private=False):
     return rule
 
 
+def _append_granted_origin(policy, value, *, allow_private=False):
+    rule = _grant(value, allow_private=allow_private)
+    policy['traffic']['rules'].append(rule)
+    if rule.get('domain'):
+        policy['dns']['rules'].append({'action': 'allow', 'pattern': rule['domain']})
+
+
 def tool_policy(targets, *, profile='N2', blocked_cidrs=()):
     """N0 closes business egress; N1 grants origins; N2 permits public egress."""
     profile = network_profile(profile)
@@ -98,10 +105,7 @@ def tool_policy(targets, *, profile='N2', blocked_cidrs=()):
         policy['traffic']['rules'].append({'action': 'deny', 'direction': 'egress',
             'protocol': 'any', 'cidr': cidr, 'priority': 200})
     for target in targets:
-        rule = _grant(target, allow_private=True)
-        policy['traffic']['rules'].append(rule)
-        if rule.get('domain'):
-            policy['dns']['rules'].append({'action': 'allow', 'pattern': rule['domain']})
+        _append_granted_origin(policy, target, allow_private=True)
     return policy
 
 
@@ -116,10 +120,7 @@ def agent_policy(context, models, allowed_internal_origins, *, profile='N2', blo
         return policy
     internal = {_origin(value) for value in allowed_internal_origins}
     for value in models:
-        rule = _grant(value, allow_private=_origin(value) in internal)
-        policy['traffic']['rules'].append(rule)
-        if rule.get('domain'):
-            policy['dns']['rules'].append({'action': 'allow', 'pattern': rule['domain']})
+        _append_granted_origin(policy, value, allow_private=_origin(value) in internal)
     return policy
 
 
@@ -221,24 +222,35 @@ def _file_version(path: Path) -> tuple[int, ...] | None:
 @lru_cache(maxsize=128)
 def _read_model_origins(config_file, env_file, config_version, env_version):
     from dotenv import dotenv_values
-    environment = {k: v for k, v in dotenv_values(env_file, interpolate=False).items() if v is not None}
+    environment = {
+        k: v
+        for k, v in dotenv_values(env_file, interpolate=False).items()
+        if v is not None
+    }
+
     def resolve(value):
         return re.sub(r"\$\{([A-Za-z_][A-Za-z_0-9]*)(?::-([^}]*))?\}",
                       lambda m: environment.get(m[1]) or m[2] or "", value)
+
     origins = set()
+
+    def add_origin(raw_url):
+        url = raw_url.strip()
+        if url:
+            _origin(url)
+            origins.add(url)
+
     def visit(value):
         if isinstance(value, dict):
             for key, child in value.items():
                 if key in ("api_base", "base_url") and isinstance(child, str):
-                    url = resolve(child).strip()
-                    if url:
-                        _origin(url)
-                        origins.add(url)
+                    add_origin(resolve(child))
                 elif isinstance(child, (dict, list)):
                     visit(child)
         elif isinstance(value, list):
             for child in value:
                 visit(child)
+
     document = yaml.safe_load(config_file.read_text()) or {}
     for key in ("model", "models"):
         visit(document.get(key))
@@ -248,8 +260,5 @@ def _read_model_origins(config_file, env_file, config_version, env_version):
     # Match get_default_models' environment fallback without mutating the
     # Gateway process environment shared by concurrent users.
     if not models.get("defaults") and not isinstance(models.get("default"), dict):
-        fallback = environment.get("API_BASE", "").strip()
-        if fallback:
-            _origin(fallback)
-            origins.add(fallback)
+        add_origin(environment.get("API_BASE", ""))
     return tuple(sorted(origins))

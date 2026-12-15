@@ -18,12 +18,16 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
-
 from e2a.message import ReqMethod
-from agent_gateway.channel_manager.web.trajectory_http import (
+from fastapi import FastAPI, Request
+from fastapi.responses import Response
+
+from agent_gateway.channel_manager.web.web_http_proxy import (
+    NO_STORE_HEADERS,
     TRAJECTORY_API_PREFIX,
+    error_response,
+    error_status,
+    json_response,
     validate_http_origin,
 )
 
@@ -33,49 +37,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DIAGNOSIS_CHANNEL_ID = "web"
-_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 _MAX_BODY_BYTES = 64 * 1024
-_UNAVAILABLE_CODES = frozenset(
-    {
-        "SERVICE_UNAVAILABLE",
-        "RUNTIME_WARMING",
-        "RUNTIME_DRAINING",
-        "RUNTIME_FAILED",
-        "RUNTIME_QUEUE_FULL",
-        "REQUEST_CANCELLED",
-    },
-)
-_TIMEOUT_CODE = "AGENT_SERVER_TIMEOUT"
 
 DiagnosisFetch = Callable[[ReqMethod, str, dict[str, Any]], Awaitable[tuple[bool, dict[str, Any]]]]
 
 
 class _BadRequest(Exception):
     """Request rejected at the Gateway before it is forwarded."""
-
-
-def _json(content: Any, status_code: int = 200) -> JSONResponse:
-    return JSONResponse(content=content, status_code=status_code, headers=_NO_STORE_HEADERS)
-
-
-def _error(error: str, code: str, status_code: int) -> JSONResponse:
-    return _json({"error": error, "code": code}, status_code)
-
-
-def error_status(code: str, reported_status: Any = None) -> int:
-    """Return the HTTP status carried on an AgentServer error payload.
-
-    Diagnosis errors include ``status``. Transport failures that never reach
-    the diagnosis service are mapped from ``code``. Anything else is 500.
-    """
-    if isinstance(reported_status, int) and not isinstance(reported_status, bool) and 100 <= reported_status <= 599:
-        return reported_status
-    if code in _UNAVAILABLE_CODES:
-        return 503
-    if code == _TIMEOUT_CODE:
-        return 504
-    logger.warning("[diagnosis] error payload has no usable status, using 500: code=%s", code)
-    return 500
 
 
 async def _read_json_object(request: Request) -> dict[str, Any]:
@@ -154,20 +122,25 @@ def attach_diagnosis_routes(
                 params["request"] = await _read_json_object(request)
             ok, payload = await forward(method, session_id, params)
         except _BadRequest as exc:
-            return _error(str(exc), "BAD_REQUEST", 400)
+            return error_response(str(exc), "BAD_REQUEST", 400)
         except Exception:
             logger.exception("[diagnosis] proxy failed: method=%s session_id=%s", method.value, session_id)
-            return _error("diagnosis request failed", "INTERNAL_ERROR", 500)
+            return error_response("diagnosis request failed", "INTERNAL_ERROR", 500)
         if not ok:
             code = str(payload.get("code") or "INTERNAL_ERROR")
-            return _error(
+            return error_response(
                 str(payload.get("error") or "diagnosis request failed"),
                 code,
-                error_status(code, payload.get("status")),
+                error_status(
+                    code,
+                    payload.get("status"),
+                    log_logger=logger,
+                    log_label="diagnosis",
+                ),
             )
         if success_status == 204:
-            return Response(status_code=204, headers=_NO_STORE_HEADERS)
-        return _json(payload, success_status)
+            return Response(status_code=204, headers=NO_STORE_HEADERS)
+        return json_response(payload, success_status)
 
     @app.post(base)
     async def run_diagnosis(session_id: str, request: Request) -> Response:
@@ -215,5 +188,4 @@ def attach_diagnosis_routes(
 __all__ = [
     "attach_diagnosis_routes",
     "build_diagnosis_fetch",
-    "error_status",
 ]

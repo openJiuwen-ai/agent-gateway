@@ -9,9 +9,16 @@ from unittest.mock import AsyncMock
 import pytest
 
 from agent_gateway.common import extension_cli
-from agent_gateway.extensions_v2.webui.models import RenderNode, RenderTarget, UiRenderInput
+from agent_gateway.extensions_v2.webui.models import (
+    RenderNode,
+    RenderTarget,
+    UiRenderInput,
+)
 from agent_gateway.extensions_v2.webui.presentation_control import PresentationControl
-from agent_gateway.extensions_v2.webui.registry import ActiveRenderRegistry, RenderInstance
+from agent_gateway.extensions_v2.webui.registry import (
+    ActiveRenderRegistry,
+    RenderInstance,
+)
 
 
 def setup_control(timeout=0.1):
@@ -35,6 +42,59 @@ def test_query_only_returns_candidate_identity_and_title():
     control, _, _, _, _ = setup_control()
     candidate = control.query({})["payload"]["candidates"][0]
     assert set(candidate) == {"connection_id", "package_id", "instance_key", "revision", "title"}
+
+
+def test_retire_instance_and_package_reserve_monotonic_clear_revisions():
+    registry = ActiveRenderRegistry()
+    first = RenderTarget(
+        "",
+        "application.presentation",
+        "test.forms",
+        "bee",
+        "application",
+        "window-1",
+    )
+    second = RenderTarget(
+        "",
+        "application.presentation",
+        "test.forms",
+        "ant",
+        "application",
+        "window-1",
+    )
+    for target in (first, second):
+        record = RenderInstance(target, revision=0)
+        registry._instances[target.key] = record
+        registry.commit(
+            record,
+            UiRenderInput(
+                target,
+                RenderNode("ApplicationSurface", {"title": "Demo"}),
+            ),
+        )
+
+    retired_one = registry.retire_instance(first, "closed")
+    assert retired_one is not None
+    assert retired_one.revision == 2
+    assert retired_one.reason == "closed"
+    assert not registry.contains(first)
+
+    retired_pkg = registry.retire_package("test.forms")
+    assert len(retired_pkg) == 1
+    assert retired_pkg[0].target == second
+    assert retired_pkg[0].revision == 2
+    assert retired_pkg[0].reason == "released"
+
+    next_record = RenderInstance(first, revision=0)
+    registry._instances[first.key] = next_record
+    frame = registry.commit(
+        next_record,
+        UiRenderInput(
+            first,
+            RenderNode("ApplicationSurface", {"title": "Next"}),
+        ),
+    )
+    assert frame.revision == 3
 
 
 @pytest.mark.asyncio

@@ -28,16 +28,6 @@ class UnavailableCatalogStub(StubAgentServer):
         return super()._unary_wire(envelope, request_id, method)
 
 
-def _wait_for_method(stub_agent_server, method: str, timeout: float = 5.0) -> dict:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        for envelope in stub_agent_server.requests:
-            if envelope.get("method") == method:
-                return envelope
-        time.sleep(0.05)
-    raise AssertionError(f"AgentServer 未收到 {method} 请求")
-
-
 def _wait_for_cron_ready(gateway) -> None:
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:

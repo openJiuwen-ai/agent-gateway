@@ -9,7 +9,6 @@ checks cover the contract an extension author actually sees.
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 from openjiuwen.core.events import Event, SessionContext
 
@@ -19,58 +18,24 @@ from agent_gateway.extensions_v2.models import (
     GatewayRequestInput,
 )
 from agent_gateway.extensions_v2.runtime import GatewayRuntime
+from tests.unit_tests.gateway.extensions_v2._gateway_runtime_stubs import (
+    FakeChannel,
+    FakeOutbound,
+    make_ws as _ws,
+)
 
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures" / "gateway_auth_demo"
 DEMO_TOKEN = "demo-token"
 
 
-class FakeChannel:
-    channel_id = "web"
-
-    def __init__(self) -> None:
-        self.responses: list[dict] = []
-
-    async def ensure_ws_id(self, ws) -> str:
-        if not getattr(ws, "_jiuwen_ws_id", ""):
-            ws._jiuwen_ws_id = "ws-demo"
-        return ws._jiuwen_ws_id
-
-    def connection_user_id(self, ws):
-        return getattr(ws, "_user", None)
-
-    def routing_identity(self, ws):
-        return dict(getattr(ws, "_web_routing", {}) or {})
-
-    async def send_response(self, ws, req_id, *, ok, payload=None, error=None, code=None):
-        self.responses.append(
-            {"id": req_id, "ok": ok, "payload": payload or {}, "error": error, "code": code}
-        )
-
-
-class FakeOutbound:
-    def __init__(self) -> None:
-        self.frames: list[dict] = []
-        self._jiuwen_ws_id = "http-1"
-
-    def accept_frame(self, frame: dict) -> None:
-        self.frames.append(frame)
-
-
 async def _runtime(tmp_path) -> tuple[GatewayRuntime, FakeChannel]:
-    channel = FakeChannel()
+    channel = FakeChannel(ws_id="ws-demo")
     runtime = GatewayRuntime(
         channel=channel,
         config=GatewayExtensionConfig(install_dir=FIXTURES, data_dir=tmp_path / "data"),
     )
     await runtime.start()
     return runtime, channel
-
-
-def _ws(user: str | None = None) -> SimpleNamespace:
-    ws = SimpleNamespace(closed=False)
-    if user is not None:
-        ws._user = user
-    return ws
 
 
 # ── package A: demo.ws.auth ────────────────────────────────────────────────

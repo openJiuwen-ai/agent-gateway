@@ -16,7 +16,9 @@ from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send imp
     AssistantSendError,
     build_auth_protocol,
     build_group_frames,
+    close_assistant_socket,
     push_group_text,
+    recv_assistant_frame,
 )
 from agent_gateway.channel_manager.im_platforms.welink import welink_cli as welink_cli_module
 from agent_gateway.channel_manager.im_platforms.welink.welink_cli import (
@@ -89,6 +91,33 @@ def test_push_stops_when_the_assistant_slot_is_taken() -> None:
     assert socket.closed is True
 
 
+def test_recv_assistant_frame_handles_bytes_and_timeouts() -> None:
+    class _BytesAndTimeoutSocket:
+        def __init__(self) -> None:
+            self._items: list[object] = [b"not-json", json.dumps({"type": "register_ok"}).encode("utf-8")]
+
+        def settimeout(self, _value: float) -> None:
+            return None
+
+        def recv(self) -> object:
+            if not self._items:
+                raise TimeoutError("idle")
+            return self._items.pop(0)
+
+    socket = _BytesAndTimeoutSocket()
+    assert recv_assistant_frame(socket, 0.1) == {}
+    assert recv_assistant_frame(socket, 0.1) == {"type": "register_ok"}
+    assert recv_assistant_frame(socket, 0.1) is None
+
+
+def test_recv_assistant_frame_returns_empty_dict_for_malformed_frames() -> None:
+    socket = _Socket(["not-json", "", json.dumps(["not", "a", "dict"])])
+    assert recv_assistant_frame(socket, 0.1) == {}
+    assert recv_assistant_frame(socket, 0.1) == {}
+    assert recv_assistant_frame(socket, 0.1) == {}
+    assert recv_assistant_frame(socket, 0.1) is None
+
+
 def test_personal_cli_refuses_every_send_command(tmp_path) -> None:
     def fail_if_started(*_args, **_kwargs):
         raise AssertionError("personal welink-cli must not start")
@@ -120,6 +149,20 @@ def test_channel_refuses_to_send_with_the_personal_account(tmp_path) -> None:
     missing = asyncio.run(channel.send_group_text(chat_id="1023", text="你好", idempotency_key="k1"))
     assert missing["error_code"] == "WELINK_ASSISTANT_NOT_CONFIGURED"
 
+
+
+def test_close_assistant_socket_tolerates_missing_socket_and_close_failures() -> None:
+    class _FailingCloseSocket(_Socket):
+        def close(self) -> None:
+            raise OSError("already closed")
+
+    close_assistant_socket(None)
+    close_assistant_socket(object())
+    close_assistant_socket(_FailingCloseSocket([]))
+
+    socket = _Socket([])
+    close_assistant_socket(socket)
+    assert socket.closed is True
 
 
 class _QueuedSocket:

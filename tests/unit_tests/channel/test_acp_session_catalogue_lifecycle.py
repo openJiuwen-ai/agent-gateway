@@ -17,6 +17,7 @@ from agent_gateway.channel_manager.protocol.acp.acp_connect import (
     AcpChannelConfig,
     AcpGatewayBridge,
 )
+from tests.unit_tests.channel._acp_stdio import FakeStdout
 
 
 class _DummyBus:
@@ -31,26 +32,6 @@ class _FakeWebSocket:
 
     async def send(self, data: str) -> None:
         self.sent_frames.append(json.loads(data))
-
-
-class _FakeStdoutBuffer:
-    def __init__(self) -> None:
-        self.parts: list[bytes] = []
-
-    def write(self, data: bytes) -> None:
-        self.parts.append(data)
-
-    def flush(self) -> None:
-        return None
-
-    def json_lines(self) -> list[dict]:
-        raw = b"".join(self.parts).decode("utf-8")
-        return [json.loads(line) for line in raw.splitlines() if line.strip()]
-
-
-class _FakeStdout:
-    def __init__(self) -> None:
-        self.buffer = _FakeStdoutBuffer()
 
 
 async def _request(
@@ -131,7 +112,7 @@ async def test_bridge_prompt_after_disconnect_rebinds_the_session():
 
 @pytest.mark.asyncio
 async def test_channel_stop_releases_known_sessions_and_active_prompts(monkeypatch):
-    fake_stdout = _FakeStdout()
+    fake_stdout = FakeStdout()
     monkeypatch.setattr(acp_connect, "_ACP_STDOUT", fake_stdout)
     channel = AcpChannel(AcpChannelConfig(enabled=True), _DummyBus())
 

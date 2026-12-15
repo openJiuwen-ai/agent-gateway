@@ -10,7 +10,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpGatewayBridge
-from agent_gateway.common.request_identity import build_message_metadata, resolve_auth_session
+from agent_gateway.common.request_identity import (
+    build_message_metadata,
+    parse_cookie_value,
+    read_cookie_value,
+    read_header_value,
+    resolve_auth_session,
+)
 from tests.unit_tests.gateway.test_app_gateway_acp import FakeWebSocket, build_server
 
 
@@ -96,6 +102,53 @@ def test_auth_session_none_does_not_add_key() -> None:
 )
 def test_resolve_auth_session_source_priority(headers, query, expected) -> None:
     assert resolve_auth_session(headers, query) == expected
+
+
+def test_shared_header_and_cookie_readers_normalize_case_and_paired_quotes() -> None:
+    from agent_gateway.channel_manager.web import trusted_header_authenticator as trusted_mod
+    from agent_gateway.channel_manager.web import web_connect, web_http_dispatch
+
+    headers = {
+        "X-Request-Id": "  req-42  ",
+        "X-User-Id": "  alice  ",
+        "Cookie": 'empty=""; cluster_id="cluster_a"; token="a"b"; repeated=""xy""',
+    }
+    assert read_header_value(headers, "x-request-id") == "req-42"
+    assert read_header_value(None, "x-request-id") == ""
+    assert trusted_mod.header_user_id(headers) == "alice"
+
+    assert read_cookie_value(headers, "empty") == ""
+    assert read_cookie_value(headers, "cluster_id") == "cluster_a"
+    assert read_cookie_value(headers, "token") == 'a"b'
+    assert read_cookie_value(headers, "repeated") == '"xy"'
+    assert web_http_dispatch._cluster_id_cookie(headers) == "cluster_a"
+
+    ws = SimpleNamespace(request_headers=headers)
+    assert web_connect._ws_cluster_id(ws) == "cluster_a"
+    assert parse_cookie_value("", "cluster_id") == ""
+
+
+def test_ws_headers_reads_unique_target_when_other_header_repeats() -> None:
+    """websockets.Headers.items() 在任意头重复时会报错，目标头需按名称读取。"""
+    from websockets.datastructures import Headers as WsHeaders
+
+    from agent_gateway.channel_manager.web import web_connect
+
+    ws_headers = WsHeaders(
+        [
+            ("X-Forwarded-For", "10.0.0.1"),
+            ("X-Forwarded-For", "10.0.0.2"),
+            ("Authorization", "  Bearer ws-token  "),
+            ("Cookie", "first=1"),
+            ("Cookie", 'cluster_id="cluster_b"; jiuwenswarm_auth="ws-sess"'),
+        ]
+    )
+    ws = SimpleNamespace(request_headers=ws_headers)
+
+    assert read_header_value(ws_headers, "authorization") == "Bearer ws-token"
+    assert web_connect._ws_authorization(ws) == "Bearer ws-token"
+    assert web_connect._ws_cluster_id(ws) == "cluster_b"
+    assert resolve_auth_session(ws_headers) == "ws-sess"
 
 
 def test_header_container_error_keeps_debug_trace(caplog: pytest.LogCaptureFixture) -> None:

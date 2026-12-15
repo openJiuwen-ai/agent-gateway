@@ -11,16 +11,26 @@ from __future__ import annotations
 import logging
 
 import pytest
+from starlette.datastructures import Headers
 
+import agent_gateway.extensions.agentos.agentos_router.iam_token_authenticator as iam_module
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.extensions.agentos.agentos_router.iam_token_authenticator import (
     IamTokenAuthenticator,
 )
-import agent_gateway.extensions.agentos.agentos_router.iam_token_authenticator as iam_module
-from agent_gateway.channel_manager.base import ChannelType
+from agent_gateway.extensions.auth.common import header_values
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
-from agent_gateway.extensions.auth.gate import GateEntry, GateOutcome, GateRequest, UnifiedGate
+from agent_gateway.extensions.auth.gate import (
+    GateEntry,
+    GateOutcome,
+    GateRequest,
+    UnifiedGate,
+)
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentitySource
-from tests.unit_tests.extensions.test_agentos_router import FakeAdxControlClient, _router_client
+from tests.unit_tests.extensions.test_agentos_router import (
+    FakeAdxControlClient,
+    _router_client,
+)
 
 _LOGGER = logging.getLogger("agent_gateway.extensions.agentos.agentos_router.router_client")
 _IAM_USER_ID = "d8e63255-9dfd-4aa0-8b59-2b9096442154"
@@ -233,3 +243,34 @@ class TestDeclaredIdentityChannels:
         assert ChannelType.WEB.value == "web"
         assert ChannelType.CLI.value == "tui"
         assert iam_module._DECLARED_IDENTITY_CHANNELS == frozenset({"web", "tui"})
+
+    def test_header_values_supports_starlette_websockets_and_mappings(self):
+        starlette_headers = Headers(
+            scope={
+                "type": "http",
+                "headers": [(b"x-user-id", b"alice"), (b"x-user-id", b"bob")],
+            }
+        )
+        assert header_values(starlette_headers, "X-User-Id") == ["alice", "bob"]
+
+        class _WsHeaders:
+            def get_all(self, key: str) -> list[str]:
+                return ["alice", "carol"] if key.lower() == "x-user-id" else []
+
+        assert header_values(_WsHeaders(), "x-user-id") == ["alice", "carol"]
+        assert header_values({"X-User-Id": "alice", "Other": "1"}, "x-user-id") == ["alice"]
+        assert header_values(None, "x-user-id") == []
+
+    @pytest.mark.asyncio
+    async def test_repeated_declared_x_user_id_header_is_rejected_as_ambiguous(self):
+        repeated = Headers(
+            scope={
+                "type": "http",
+                "headers": [(b"x-user-id", b"alice"), (b"x-user-id", b"alice")],
+            }
+        )
+        decision = await _authenticator(_Iam()).authenticate_http(
+            _request(path="/ws?token=t", headers=repeated)
+        )
+        assert decision.outcome is GateOutcome.DENY
+        assert decision.code == "AMBIGUOUS_USER_ID"

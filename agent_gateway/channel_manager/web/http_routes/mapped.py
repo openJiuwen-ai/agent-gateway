@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
+from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 
 
 @dataclass(frozen=True)
@@ -799,6 +800,30 @@ _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True,
         bind_session_param=True,
     ),
+    # SwarmFlow 运行控制（详情面板任务进度的暂停/恢复/停止）：企业 HTTP 传输的
+    # 北向入口，缺行时前端请求 404，控制到不了 AgentServer。南向 rest_map 已有
+    # 同 method 三行（gateway→AgentServer 组装），北向必须成对提供。
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/pause", "swarmflow.pause",
+        "sessions", "暂停 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/resume", "swarmflow.resume",
+        "sessions", "恢复暂停的 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/stop", "swarmflow.stop",
+        "sessions", "停止 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
     # 不挂 status / select_model：那是个人版「话题专用模型」设置（含 api_key 回显），
     # 企业版模型走 Manager 模板 template_id；个人版仍走 WebSocket 同名 RPC。
     WebHttpMappedRoute(
@@ -1011,9 +1036,36 @@ _MCP_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True, query_keys=_TENANT_QUERY,
     ),
     WebHttpMappedRoute(
+        "POST", "/mcp/actions/import-local", "mcp.import_local",
+        "mcp", "导入本地 MCP 包",
+        accept_body=True, query_keys=_TENANT_QUERY,
+    ),
+    WebHttpMappedRoute(
         "POST", "/mcp/actions/save-credentials", "mcp.save_credentials",
         "mcp", "保存 MCP 凭证",
         accept_body=True, query_keys=_TENANT_QUERY,
+    ),
+)
+
+# 统一资产导入导出（专家/专家团/技能等）：包体经 /file-api/assets/upload-temp
+# 上传、/file-api/download 短效链接下载；此处只挂控制面 RPC。
+# HTTP 北向仅企业版挂载（mapped_routes_for_edition + _ENTERPRISE_HTTP_ONLY_ASSET_METHODS）；
+# 与 ENTERPRISE_TEAM_CONTROL_METHODS 分离（资产传输方法不进 team 控制面集合）。
+# assets.stage_local 有意不挂：HTTP 北向不暴露本机路径暂存。
+_ENTERPRISE_HTTP_ONLY_ASSET_METHODS = frozenset({
+    "assets.export",
+    "assets.import",
+})
+_ASSET_TRANSFER_ROUTES: tuple[WebHttpMappedRoute, ...] = (
+    WebHttpMappedRoute(
+        "POST", "/assets/export", "assets.export",
+        "assets", "导出资产包（返回短效 download_url）",
+        accept_body=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/assets/import", "assets.import",
+        "assets", "从受控暂存导入资产包",
+        accept_body=True,
     ),
 )
 
@@ -1025,6 +1077,7 @@ WORKSPACE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *_MCP_ROUTES,
     *_HARNESS_ROUTES,
     *WORKSPACE_FILE_ROUTES,
+    *_ASSET_TRANSFER_ROUTES,
 )
 
 _TEAM_ROUTES: tuple[WebHttpMappedRoute, ...] = (
@@ -1117,21 +1170,41 @@ _TEAM_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     ),
 )
 
+_ASSET_PUBLISH_ROUTES: tuple[WebHttpMappedRoute, ...] = (
+    WebHttpMappedRoute("GET", "/marketplace/auth-mode", "marketplace.auth_mode", "marketplace", "发布鉴权模式"),
+    *(
+        WebHttpMappedRoute(
+            "POST", ASSET_PUBLISH_PATHS[method], method, "marketplace", summary, accept_body=True,
+        )
+        for method, summary in (
+            ("assets.publish.describe", "读取发布信息"),
+            ("assets.publish.prepare", "准备发布包"),
+            ("assets.publish.commit", "提交发布"),
+            ("assets.publish.status", "查询发布状态"),
+            ("assets.publish.records", "查询发布记录"),
+            ("assets.publish.local_status", "查询本地发布状态"),
+        )
+    ),
+)
+
+
 # All table-driven routes. Core chat/session routes stay hand-written in web_http_routes.py.
 MAPPED_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *SETTINGS_ROUTES,
     *WORKSPACE_ROUTES,
     *_TEAM_ROUTES,
+    *_ASSET_PUBLISH_ROUTES,
 )
 
 
 def mapped_routes_for_edition(*, enterprise: bool) -> tuple[WebHttpMappedRoute, ...]:
     routes = MAPPED_ROUTES
     if not enterprise:
+        hidden = ENTERPRISE_TEAM_CONTROL_METHODS | _ENTERPRISE_HTTP_ONLY_ASSET_METHODS
         return tuple(
             route
             for route in routes
-            if route.rpc_method not in ENTERPRISE_TEAM_CONTROL_METHODS
+            if route.rpc_method not in hidden
         )
     from agent_gateway.enterprise.capabilities.experts.http_routes import northbound_routes
 

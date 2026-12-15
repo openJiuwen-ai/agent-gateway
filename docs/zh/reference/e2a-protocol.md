@@ -130,6 +130,10 @@ TUI 连接从握手请求头（`X-Group-Id`、`X-Bot-Id`、`X-Gateway-Id`，优�
 | `method` | JSON-RPC method | 抽象操作（绑定层映射） | 见 **§2** |
 | 扩展 | `_meta` | `metadata` | 网关用规范化字段；`a2a_metadata` / `acp_meta` 仅互操作 |
 
+ACP 按 `sessionId` 管理在途提示。同一连接上的不同会话可以并行。新提示只替换同一会话的旧提示，`session/cancel` 只中断指定会话。
+
+`session/cancel` 仅作用于当前连接拥有的在途提示；其他连接发起的取消不执行，JSON-RPC 请求仍返回 `result: null`。提示的 `stopReason: cancelled` 确认网关已结束该提示；随后对 AgentServer 的中断是尽力而为，不保证后端工作已停止。
+
 ---
 
 ## 4. `E2AEnvelope` 字段表

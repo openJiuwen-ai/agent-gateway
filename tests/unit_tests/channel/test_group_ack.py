@@ -22,6 +22,7 @@ def test_normalize_group_ack_removes_wrapping_quotes(text: str) -> None:
 def test_normalize_group_ack_rejects_narration_and_target_name() -> None:
     assert normalize_group_ack_text("小王", "已提醒小王参加会议") == ""
     assert normalize_group_ack_text("小王", "收到，我会参加会议\n补充说明") == "收到，我会参加会议"
+    assert normalize_group_ack_text("小王", "收到，我会\t参加会议\r\n补充说明") == "收到，我会 参加会议"
 
 
 def test_build_group_ack_prompt_keeps_platform_context() -> None:

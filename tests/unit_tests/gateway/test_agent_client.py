@@ -17,6 +17,7 @@ from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
 from agent_gateway.routing import agent_client
 from agent_gateway.routing.agent_client import (
     AgentServerUnaryTimeout,
+    DuplicateRequestIdError,
     WebSocketAgentServerClient,
 )
 
@@ -796,3 +797,56 @@ async def test_send_request_timeout_keeps_cancel_guard_for_reused_request_id(cap
         target_logger.removeHandler(caplog.handler)
         receiver.cancel()
         await receiver
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_duplicate_request_id_rejected_before_wire_send(stream):
+    client = AgentClientHarness()
+    ws = FakeWebSocket()
+    client.set_ws_for_test(ws)
+    client.set_server_ready_for_test(True)
+    existing_queue: asyncio.Queue = asyncio.Queue()
+    client.set_message_queue_for_test("rid-dup", existing_queue)
+
+    envelope = e2a_from_agent_fields(
+        request_id="rid-dup",
+        channel_id="acp",
+        session_id="sess-dup",
+        params={"message": "hello"},
+        is_stream=not stream,
+    )
+
+    with pytest.raises(DuplicateRequestIdError) as exc_info:
+        if stream:
+            async for _ in client.send_request_stream(envelope):
+                pass
+        else:
+            await client.send_request(envelope, timeout=0.1)
+
+    assert exc_info.value.request_id == "rid-dup"
+    assert envelope.is_stream is stream
+    assert ws.sent_payloads == []
+    assert client.get_message_queue_for_test("rid-dup") is existing_queue
+
+
+@pytest.mark.asyncio
+async def test_invalid_unary_timeout_is_rejected_after_connection_check_without_registering_queue():
+    def envelope(request_id: str):
+        return e2a_from_agent_fields(
+            request_id=request_id, channel_id="acp", session_id="sess-timeout", params={"message": "hello"}
+        )
+
+    offline = AgentClientHarness()
+    with pytest.raises(RuntimeError, match="未连接 AgentServer"):
+        await offline.send_request(envelope("rid-timeout-offline"), timeout="soon")  # type: ignore[arg-type]
+    assert not offline.has_message_queue_for_test("rid-timeout-offline")
+
+    ws = FakeWebSocket()
+    online = AgentClientHarness()
+    online.set_ws_for_test(ws)
+    online.set_server_ready_for_test(True)
+    with pytest.raises(ValueError):
+        await online.send_request(envelope("rid-timeout-online"), timeout="soon")  # type: ignore[arg-type]
+    assert ws.sent_payloads == []
+    assert not online.has_message_queue_for_test("rid-timeout-online")

@@ -8,15 +8,11 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.channel_manager import ChannelManager
-from agent_gateway.channel_manager.web.web_connect import (
-    WebChannel,
-    WebChannelConfig,
-)
 from agent_gateway.message_handler import message_handler as message_handler_module
 from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.routing.keys import ChannelKey
+from tests.unit_tests.channel._web_channel_factory import make_web_channel
 
 
 def test_message_handler_user_queue_is_bounded_and_reports_full():
@@ -179,7 +175,7 @@ async def test_robot_nowait_publish_defers_when_queue_full(monkeypatch):
 
 
 async def test_web_channel_reject_inbound_without_peer_returns_false(caplog):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     msg = SimpleNamespace(
         id="req-1",
         channel_id="web",
@@ -194,7 +190,7 @@ async def test_web_channel_reject_inbound_without_peer_returns_false(caplog):
 
 
 async def test_web_channel_reject_inbound_sends_busy_response(monkeypatch):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     ws = SimpleNamespace(closed=False)
     channel._ws_by_id["ws-1"] = ws
     enqueued: list[tuple[object, dict]] = []

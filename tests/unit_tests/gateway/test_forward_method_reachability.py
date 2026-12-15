@@ -24,6 +24,10 @@ _SUBPROCESS_TIMEOUT_SECONDS = 180.0
 # 协议包尚未发布、gateway 侧也没有补齐的方法。键是方法名，值是「为何还在名单里」。
 # skills.source.* / skills.update* / mcp.sources.providers 已在 protocol_methods 登记，勿再列入。
 _KNOWN_UNREACHABLE: dict[str, str] = {
+    "mcp.import_local": (
+        "协议包尚未发布该成员；AgentServer 已注册 POST /mcp/actions/import-local，"
+        "Gateway 经入站动态登记转发"
+    ),
     "session.assets.remove": "协议包未发布该成员，当前无调用方",
     "skills.enterprise.install": "企业技能仓方法待协议包发布",
     "skills.enterprise.list": "企业技能仓方法待协议包发布",

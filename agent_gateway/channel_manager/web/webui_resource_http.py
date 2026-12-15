@@ -33,6 +33,7 @@ _RESOURCE_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Content-Security-Policy": "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads",
 }
+_RESOURCE_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 def attach_webui_resource_routes(app: FastAPI, channel: WebChannel) -> None:
@@ -42,7 +43,7 @@ def attach_webui_resource_routes(app: FastAPI, channel: WebChannel) -> None:
         try:
             user_id, session_id, connection_id = decode_resource_route(route)
             resource_path(path)
-            if re.fullmatch(r"[A-Za-z0-9_-]{43}", resource_id) is None:
+            if _RESOURCE_ID_PATTERN.fullmatch(resource_id) is None:
                 raise ValueError("Invalid resource ID")
         except ValueError:
             return Response(status_code=404, headers=_RESOURCE_HEADERS)

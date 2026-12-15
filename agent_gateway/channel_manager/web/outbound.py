@@ -157,6 +157,7 @@ class _HttpOutboundBase:
     """Shared fields for JSON / SSE HTTP outbounds."""
 
     is_http_outbound = True
+    _frames: asyncio.Queue[dict[str, Any] | None]
 
     def __init__(
         self,
@@ -223,7 +224,13 @@ class _HttpOutboundBase:
             self.accept_frame(frame)
 
     async def close(self) -> None:
+        if self.closed:
+            return
         self.closed = True
+        try:
+            self._frames.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
 
 
 class HttpJsonOutbound(_HttpOutboundBase):
@@ -328,16 +335,6 @@ class HttpJsonOutbound(_HttpOutboundBase):
                         "code": payload.get("code") or "INTERNAL_ERROR",
                         "payload": payload,
                     }
-
-    async def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            self._frames.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
-
 
 class HttpSseOutbound(_HttpOutboundBase):
     """Queue outbound frames for SSE / history aggregation consumers."""
@@ -445,12 +442,3 @@ class HttpSseOutbound(_HttpOutboundBase):
                 yield frame
                 if _is_sse_end_frame(frame, req_id):
                     return
-
-    async def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            self._frames.put_nowait(None)
-        except asyncio.QueueFull:
-            pass

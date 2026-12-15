@@ -54,11 +54,12 @@ class TestAgentOSAuthenticatorInit:
         assert isinstance(auth, CredentialAuthenticator)
 
 
-class TestAuthenticateToken:
+@pytest.fixture
+def auth() -> AgentOSAuthenticator:
+    return AgentOSAuthenticator(auth_service_url="http://test-auth:8000")
 
-    @pytest.fixture
-    def auth(self):
-        return AgentOSAuthenticator(auth_service_url="http://test-auth:8000")
+
+class TestAuthenticateToken:
 
     # ── 空 token 场景 ──
 
@@ -85,10 +86,6 @@ class TestAuthenticateToken:
         assert result.error == "缺少 token"
 
 class TestAuthenticate:
-
-    @pytest.fixture
-    def auth(self):
-        return AgentOSAuthenticator(auth_service_url="http://test-auth:8000")
 
     @pytest.mark.asyncio
     async def test_no_credentials(self, auth):
@@ -231,6 +228,32 @@ class TestAuthRetryBehavior:
         assert result.success is False
         assert result.extensions.get("error_code") == "IAM_UNAVAILABLE"
         assert calls["n"] == 1
+
+    @pytest.mark.asyncio
+    async def test_429_without_retry_after_doubles_backoff(self, monkeypatch):
+        """429 且无 Retry-After 时，fallback 退避基数每次翻倍。"""
+        bases: list[float] = []
+
+        def record_delay(base):
+            bases.append(base)
+            return 0.001
+
+        monkeypatch.setattr(auth_module, "jittered_delay", record_delay)
+        calls = {"n": 0}
+
+        def handler(request):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                return httpx.Response(429)
+            return _valid_response()
+
+        async with _auth_with_transport(handler) as auth:
+            result = await auth._authenticate_token("token")
+
+        initial = auth_module._AUTH_BACKOFF_INITIAL_SECONDS
+        assert result.success is True
+        assert calls["n"] == 3
+        assert bases == [initial, initial * auth_module._AUTH_BACKOFF_FACTOR]
 
     @pytest.mark.asyncio
     async def test_network_retry_gives_up_when_backoff_exceeds_budget(self, monkeypatch):

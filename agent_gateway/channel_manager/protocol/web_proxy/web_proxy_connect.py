@@ -58,7 +58,9 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "te",
         "trailers",
         "upgrade",
-        # IAM credentials must not leak into the agent container.
+        # IAM credentials must not leak into the agent container. ``cookie``
+        # is dropped here, then ``_forward_headers`` re-adds what survives
+        # ``_filter_iam_cookies`` (see ``_IAM_COOKIE_NAMES``).
         "authorization",
         "x-auth",
         "cookie",
@@ -82,10 +84,13 @@ _TOKEN_QUERY_KEYS = frozenset({"access_token", "token"})
 _WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "*"})
 _HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
-# IAM cookies that must NOT reach the agent container.
-_IAM_COOKIE_NAMES = frozenset(
-    {WEB_PROXY_COOKIE_NAME, WEB_PROXY_USER_COOKIE, "refresh_token"}
-)
+# IAM cookies stripped before the request reaches the agent container.
+# ``access_token`` is deliberately kept so 3rd-party agents can call
+# IAM-protected services (e.g. the DSH knowledge-base service); it is a
+# user-level bearer token the container can replay while valid — accepted.
+# ``refresh_token``/``user_id`` stay stripped: no token renewal, no claiming
+# another user's workspace.
+_IAM_COOKIE_NAMES = frozenset({WEB_PROXY_USER_COOKIE, "refresh_token"})
 
 # Browser query keys never forwarded upstream: the resolver-owned route
 # selectors (``instance``/``tenant_id``/``port``) plus IAM/session params the
@@ -634,7 +639,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _filter_iam_cookies(cookie_header: str) -> str:
-    """Drop IAM cookies; keep the agent's own session cookies."""
+    """Drop the IAM cookies in ``_IAM_COOKIE_NAMES``; keep the rest."""
     kept: list[str] = []
     for chunk in (cookie_header or "").split(";"):
         name = chunk.split("=", 1)[0].strip()

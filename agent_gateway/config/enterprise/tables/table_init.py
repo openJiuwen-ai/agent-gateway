@@ -3,8 +3,11 @@
 
 """企业版 Gateway 本地库表初始化。
 
-文档同步（强制）：新增/修改本包 ``TableDefinition`` 或本文件时，必须同步更新
-**agent-runtime** 仓权威文档
+表结构演进冻结：禁止改已有列/索引/约束，不提供版本升级兼容迁移；
+后续只允许启用 ``reserve*`` 或新增整表（含 Team 库表同策）。
+
+文档同步（强制）：启用预留字段、新增表或改本包 ``TableDefinition`` / 本文件时，
+必须同步更新 **agent-runtime** 仓权威文档
 ``docs/jiuwenswarm-ee/zh/开发文档/设计文档/企业版数据库表结构.md``
 （版本记录 + 对应表字段表「使用说明」；``reserve*`` 未启用写「未使用」）。
 """
@@ -23,6 +26,7 @@ from .application_config_models import (
     AUDIT_LOG_CONFIG_TABLE_DEF,
     CHANNEL_CONFIG_TABLE_DEF,
     CLUSTER_IDENTITY_TABLE_DEF,
+    CONTENT_MASKING_CONFIG_TABLE_DEF,
     CRON_POLICY_TABLE_DEF,
     LOG_MASKING_RULE_TABLE_DEF,
     LOGGING_CONFIG_TABLE_DEF,
@@ -88,6 +92,7 @@ ALL_TABLE_DEFINITIONS: tuple[TableDefinition, ...] = (
     CHANNEL_CONFIG_TABLE_DEF,
     LOG_MASKING_RULE_TABLE_DEF,
     LOGGING_CONFIG_TABLE_DEF,
+    CONTENT_MASKING_CONFIG_TABLE_DEF,
     TASK_MEMORY_CONFIG_TABLE_DEF,
     MEMORY_CONFIG_TABLE_DEF,
     AUDIT_LOG_CONFIG_TABLE_DEF,

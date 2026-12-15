@@ -10,7 +10,6 @@ import asyncio
 import logging
 import ssl
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, Awaitable, Callable
 
 import yaml
@@ -20,6 +19,7 @@ from agent_gateway.common.etcd.client import (
     EtcdKv,
     EtcdWatchReconciled,
 )
+from agent_gateway.extensions.agentos.client_lifecycle import EtcdClientLifecycle
 from agent_gateway.extensions.agentos.config_updater import CONFIG_SYNC_KEY
 from agent_gateway.extensions.agentos.config_updater.merge import extract_section
 
@@ -39,7 +39,7 @@ class FetchResult:
     mod_revision: int
 
 
-class ConfigUpdaterClient:
+class ConfigUpdaterClient(EtcdClientLifecycle):
     """Pull and watch one etcd key; decode the gateway section.
 
     Inputs are constructor-injected; this class never reads ``config.yaml``
@@ -55,29 +55,13 @@ class ConfigUpdaterClient:
         etcd_client_factory: Callable[..., EtcdJsonClient] | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
-        self._endpoints = [
-            str(item).strip() for item in etcd_endpoints if str(item).strip()
-        ]
+        super().__init__(
+            etcd_endpoints=etcd_endpoints,
+            fetch_timeout_seconds=fetch_timeout_seconds,
+            etcd_client_factory=etcd_client_factory,
+            ssl_context=ssl_context,
+        )
         self._key = key
-        self._timeout = float(fetch_timeout_seconds)
-        self._factory = etcd_client_factory or partial(EtcdJsonClient, ssl_context=ssl_context)
-        self._client: EtcdJsonClient | None = None
-
-    @property
-    def enabled(self) -> bool:
-        """False when no endpoint is configured; the caller then skips watching."""
-        return bool(self._endpoints)
-
-    def _ensure_client(self) -> EtcdJsonClient:
-        if self._client is None:
-            self._client = self._factory(self._endpoints, timeout=self._timeout)
-        return self._client
-
-    async def aclose(self) -> None:
-        client = self._client
-        self._client = None
-        if client is not None:
-            await client.aclose()
 
     async def fetch_once(self) -> FetchResult | None:
         """Read the key once; ``None`` when absent. Transport errors propagate."""

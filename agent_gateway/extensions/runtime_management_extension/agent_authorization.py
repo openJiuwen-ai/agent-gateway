@@ -59,10 +59,8 @@ SESSION_CLEANUP_METHODS = frozenset({
     "session.delete",
 })
 
-# 需要经过资源准入的方法全集。
-_ADMITTED_METHODS = CHAT_METHODS | READ_ONLY_METHODS | SESSION_CLEANUP_METHODS
-# 同一业务族的新方法默认按写操作准入，避免新增写入口绕过过期检查。
-_RESOURCE_METHOD_PREFIXES = ("session.", "chat.", "history.", "command.", "team.")
+# 按业务前缀划定资源准入范围，未显式分类的方法默认按写操作处理。
+_RESOURCE_METHOD_PREFIXES = ("session.", "chat.", "history.", "command.", "team.", "assets.publish.")
 
 AGENT_RESOURCE = "agent"
 _DENIED = ("Agent access denied", "FORBIDDEN")
@@ -131,7 +129,7 @@ class AgentAdmissionAuthorizer:
         # E2AEnvelope.method 的协议类型为 str | None；无方法的信封不做资源准入。
         if not method:
             return AuthorizationDecision.not_applicable("method_missing")
-        if method not in _ADMITTED_METHODS and not method.startswith(_RESOURCE_METHOD_PREFIXES):
+        if not method.startswith(_RESOURCE_METHOD_PREFIXES):
             return AuthorizationDecision.not_applicable("method_out_of_scope")
         identity: dict[str, str] = dict(request.scope)
         # 聊天入口必须三身份齐全；非聊天入口可能只有团队/用户上下文，

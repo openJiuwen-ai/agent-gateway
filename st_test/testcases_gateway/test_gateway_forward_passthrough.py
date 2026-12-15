@@ -45,9 +45,6 @@ SPECIAL_METHODS = (
     "history.get",
 )
 
-# 文档声明"强制流式"的方法（其余方法透传客户端顶层 is_stream）。
-STREAM_FORCED = frozenset({"chat.send", "history.get"})
-
 STREAM_REQUIRED = ("personal_context.context.stream_graph", "personal_context.context.stream_tree")
 
 
@@ -404,6 +401,7 @@ def test_unreachable_forward_methods() -> None:
     """白名单中无协议枚举成员的方法，运行期通过动态登记转发（不再帧级拒绝）。"""
     _, _, unreachable = _forward_registry()
     expected = {
+        "mcp.import_local",
         "session.assets.remove",
         "skills.enterprise.install",
         "skills.enterprise.list",

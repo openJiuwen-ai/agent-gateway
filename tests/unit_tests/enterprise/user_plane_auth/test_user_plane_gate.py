@@ -33,6 +33,8 @@ from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract,
 _SESSION = {"user_id": "u-alice", "orgs": [{"group_id": "org-a"}, {"group_id": "org-b"}]}
 _GRANTED = [GrantRow("user", "u-alice", "allow", True, None)]
 _BOT = {"X-Bot-Id": "bot-1"}
+# 身份中心对不属于任何组织的用户的答复。
+_NO_ORGANIZATION = {"user_id": "u-alice", "orgs": [{"group_id": "__none__", "display_name": "无组织"}]}
 
 
 class _SessionService:
@@ -157,6 +159,25 @@ class TestDeclaredScope:
         verdict = await gate.decide(
             _facts(headers={"Authorization": "Bearer t", "X-Group-Id": "org-zz", **_BOT})
         )
+
+        assert (verdict.allowed, verdict.status, verdict.code) == (False, 403, "GROUP_NOT_MEMBER")
+
+    @pytest.mark.asyncio
+    async def test_a_user_without_organizations_may_declare_the_placeholder_organization(self) -> None:
+        gate, _, grants = _gate(_SessionService(httpx.Response(200, json=_NO_ORGANIZATION)))
+
+        verdict = await gate.decide(
+            _facts(headers={"Authorization": "Bearer t", "X-Group-Id": "__none__", **_BOT})
+        )
+
+        assert verdict.allowed is True
+        assert grants.calls == [("u-alice", [])]
+
+    @pytest.mark.asyncio
+    async def test_a_user_without_organizations_may_not_declare_an_organization(self) -> None:
+        gate, _, _ = _gate(_SessionService(httpx.Response(200, json=_NO_ORGANIZATION)))
+
+        verdict = await gate.decide(_facts(headers={"Authorization": "Bearer t", "X-Group-Id": "org-a", **_BOT}))
 
         assert (verdict.allowed, verdict.status, verdict.code) == (False, 403, "GROUP_NOT_MEMBER")
 
@@ -428,6 +449,23 @@ class TestRecheck:
         session.response = httpx.Response(200, json={"user_id": "u-alice", "orgs": []})
 
         assert (await gate.recheck(bound)).allowed is True
+
+    @pytest.mark.asyncio
+    async def test_the_placeholder_organization_is_confirmed_like_any_other(self) -> None:
+        gate, _, _ = _gate(_SessionService(httpx.Response(200, json=_NO_ORGANIZATION)))
+        bound = await self._bound(gate, headers={"Authorization": "Bearer t", "X-Group-Id": "__none__", **_BOT})
+
+        assert (await gate.recheck(bound)).allowed is True
+
+    @pytest.mark.asyncio
+    async def test_the_placeholder_organization_is_refused_once_the_user_joins_one(self) -> None:
+        gate, session, _ = _gate(_SessionService(httpx.Response(200, json=_NO_ORGANIZATION)))
+        bound = await self._bound(gate, headers={"Authorization": "Bearer t", "X-Group-Id": "__none__", **_BOT})
+        session.response = httpx.Response(200, json={"user_id": "u-alice", "orgs": [{"group_id": "org-a"}]})
+
+        verdict = await gate.recheck(bound)
+
+        assert (verdict.allowed, verdict.status, verdict.code) == (False, 403, "GROUP_NOT_MEMBER")
 
     @pytest.mark.asyncio
     async def test_a_different_user_for_the_same_credential_is_refused(self) -> None:

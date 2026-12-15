@@ -8,8 +8,8 @@ from agent_gateway.enterprise.plane import load_gateway_link_profile
 from agent_gateway.extensions.runtime_management_extension.agent_authorization import authorize_agent
 from agent_gateway.extensions.runtime_management_extension.invoke_ids import apply_invoke_ids_to_envelope
 from agent_gateway.extensions.runtime_management_extension.pod_http_client import HttpSseAgentServerClient
-from agent_gateway.southbound.orchestration import delegated_router
-from agent_gateway.southbound.orchestration.delegated_router import DelegatedRouter
+from agent_gateway.southbound.orchestration.delegated import router as delegated_router
+from agent_gateway.southbound.orchestration.delegated.router import DelegatedRouter
 
 
 class RuntimeRoutedAgentClient(DelegatedRouter):

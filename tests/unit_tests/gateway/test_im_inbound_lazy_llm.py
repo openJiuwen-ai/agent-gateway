@@ -16,8 +16,14 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from agent_gateway.im_pipeline import im_inbound
-from agent_gateway.im_pipeline.im_inbound import IMConversationProcessor
+from agent_gateway.im_pipeline import (
+    IMAdapterRegistry,
+    inbound as im_inbound,
+    load_react_model_raw_config,
+    resolve_im_model_settings,
+)
+from agent_gateway.im_pipeline.inbound import IMConversationProcessor
+from agent_gateway.im_pipeline.outbound import IMOutboundPipeline
 
 
 class _Config(dict):
@@ -50,7 +56,7 @@ def test_import_keeps_llm_sdk_unloaded(tmp_path):
     result = subprocess.run(
         [sys.executable, '-c', '''
 import importlib, sys
-importlib.import_module('agent_gateway.im_pipeline.im_inbound')
+importlib.import_module('agent_gateway.im_pipeline.inbound')
 for module in ('openai', 'mcp'):
     assert module not in sys.modules, module
 '''], env=env, capture_output=True, text=True, timeout=25,
@@ -135,3 +141,37 @@ def test_ensure_llm_loads_types_synchronously_when_not_preloaded(monkeypatch):
 
     assert loads == [threading.main_thread()]
     assert processor._llm_types == (_FakeModel, _Config, _Config)
+
+
+def test_shared_im_model_settings_strip_chat_completions_and_share_adapter_registry(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "agent_gateway.common.config.get_config",
+        lambda: {
+            "react": {
+                "model_name": "qwen-max",
+                "model_client_config": {
+                    "api_key": " sk-test ",
+                    "api_base": "https://api.example.com/v1/chat/completions",
+                    "client_provider": "OpenAI",
+                },
+            }
+        },
+    )
+    model_name, mcc, mco = load_react_model_raw_config()
+    settings = resolve_im_model_settings(
+        model_name=model_name,
+        model_client_raw=mcc,
+        model_config_raw=mco,
+    )
+    assert settings.model_name == "qwen-max"
+    assert settings.api_key == "sk-test"
+    assert settings.api_base == "https://api.example.com/v1"
+
+    outbound = IMOutboundPipeline()
+    assert isinstance(outbound, IMAdapterRegistry)
+    adapter = _Adapter()
+    outbound.register_adapter("feishu", adapter)  # type: ignore[arg-type]
+    outbound.unregister_adapter("feishu")
+    outbound.unregister_adapter("feishu")

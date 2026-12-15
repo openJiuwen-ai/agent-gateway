@@ -18,7 +18,7 @@ python scripts/check_no_jiuwenswarm_import.py --update-baseline <json> # 更新�
 ## 上游钉住与跨仓改动
 
 - `[tool.uv.sources]` 以 git+rev 钉住上游：`openjiuwen` → agent-core，
-  `openjiuwen-e2a` → agent-protocol（subdirectory openjiuwen-e2a）。具体 rev 以 pyproject.toml 为准。
+  `openjiuwen-e2a` → agent-protocol（subdirectory e2a-python-sdk）。具体 rev 以 pyproject.toml 为准。
 - wheel 元数据只写版本区间，实际 rev 由母仓 jiuwenswarm 钉住（pyproject 内有注释说明）。
 
 ## 消费点分布

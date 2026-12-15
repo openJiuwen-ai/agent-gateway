@@ -50,6 +50,15 @@ def test_mapped_routes_for_edition_strips_a2a_ingress(mapped_mod: ModuleType) ->
     assert any(r.path == "/agent-templates" for r in enterprise)
 
 
+def test_personal_edition_hides_asset_transfer_http(mapped_mod: ModuleType) -> None:
+    personal = {r.rpc_method for r in mapped_mod.mapped_routes_for_edition(enterprise=False)}
+    enterprise = {r.rpc_method for r in mapped_mod.mapped_routes_for_edition(enterprise=True)}
+    assert "assets.export" not in personal
+    assert "assets.import" not in personal
+    assert "assets.export" in enterprise
+    assert "assets.import" in enterprise
+
+
 def test_register_http_routes_personal_skips_core(monkeypatch: pytest.MonkeyPatch) -> None:
     share = ModuleType("agent_gateway.channel_manager.web.personal_share_api")
     share.register_personal_share_routes = lambda app, channel: app.add_api_route(

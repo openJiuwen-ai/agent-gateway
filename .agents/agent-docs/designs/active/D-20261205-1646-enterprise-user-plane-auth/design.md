@@ -8,7 +8,7 @@ author: yechenzhen
 author_email: yechenzhen1@huawei.com
 reviewers: [yechenzhen]
 created: 2026-12-05
-updated: 2026-12-05
+updated: 2026-12-09
 domain: security
 modules: [enterprise, channel_manager, extensions]
 tags: [auth, enterprise, user-plane]
@@ -209,7 +209,7 @@ Gateway 新增一个企业版包 `agent_gateway/enterprise/user_plane_auth/`，�
 
 | 关键方法签名 | 职责与调用条件 | 参数与返回值说明 | 异常与副作用 |
 | --- | --- | --- | --- |
-| `async authenticate_http(request: GateRequest) -> GateDecision` | 处理 HTTP 请求或 WS 握手时调用 | `request.headers` 是原始请求头。没有凭据时返回拒绝；身份中心返回 401 或 403 时返回拒绝并在 `extensions["status"]` 中带上状态码；通过时返回的身份中 `user_id` 取响应值，`extensions["groups"]` 是组织列表 | 身份中心不可用时抛出 `IdentityCenterUnavailable` |
+| `async authenticate_http(request: GateRequest) -> GateDecision` | 处理 HTTP 请求或 WS 握手时调用 | `request.headers` 是原始请求头。没有凭据时返回拒绝；身份中心返回 401 或 403 时返回拒绝并在 `extensions["status"]` 中带上状态码；通过时返回的身份中 `user_id` 取响应值，`extensions["groups"]` 是组织归属核对用的组织列表；用户不属于任何组织时只有占位组织 `__none__` | 身份中心不可用时抛出 `IdentityCenterUnavailable` |
 | `async authenticate_frame(request: GateRequest) -> GateDecision` | WS 上行消息复核时调用 | 凭据取自 `request.connection_user_id` 以外的连接状态，由 `UserPlaneGate` 传入 | 同上 |
 
 ##### `IdentityCenterClient`
@@ -237,7 +237,7 @@ Gateway 新增一个企业版包 `agent_gateway/enterprise/user_plane_auth/`，�
 
 | 关键方法签名 | 职责与调用条件 | 参数与返回值说明 | 异常与副作用 |
 | --- | --- | --- | --- |
-| `async evaluate(request: AuthorizationRequest) -> AuthorizationDecision` | 每次实例准入判定调用一次 | `request.principal` 是认证得出的身份，组织列表取自 `extensions["groups"]`。有允许的授权时返回允许；否则返回拒绝 | 数据不可用时返回 `Outcome.ERROR` |
+| `async evaluate(request: AuthorizationRequest) -> AuthorizationDecision` | 每次实例准入判定调用一次 | `request.principal` 是认证得出的身份，组织列表取自 `extensions["groups"]`；占位组织 `__none__` 不参与授权查询。有允许的授权时返回允许；否则返回拒绝 | 数据不可用时返回 `Outcome.ERROR` |
 
 ##### `UserPlaneGate`
 
@@ -272,7 +272,7 @@ Gateway 新增一个企业版包 `agent_gateway/enterprise/user_plane_auth/`，�
 | 字段 | 类型、必填与默认值 | 约束 | 语义与作用域 |
 | --- | --- | --- | --- |
 | `user_id` | 字符串，必填 | 非空 | 已认证的用户标识 |
-| `orgs` | 列表，必填 | 每项含 `group_id`，可含 `display_name` | 用户当前所属的组织；`group_id` 为 `__none__` 的项不计入 |
+| `orgs` | 列表，必填 | 每项含 `group_id`，可含 `display_name` | 用户当前所属的组织；`group_id` 为 `__none__` 的项不计入组织。用户没有任何组织时，组织归属核对使用占位组织 `__none__`，与 user-backend 相同 |
 
 ### 5.4 配置与能力控制
 
@@ -399,6 +399,7 @@ WS 连接上每条上行消息都会触发一次身份中心调用和一次授�
 | --- | --- | --- | --- | --- |
 | 2026-12-05 | yechenzhen | 方案整体、决定记录第 1 到 10 项 | 确认按此实施 | 用户在工作会话中先确认二期实现计划的全部事项，随后确认实例授权先直接读 Manager 库视图；设计记录据此编写 |
 | 2026-12-05 | 待用户确认（开发阶段提出） | 实现位置的调整 | 待确认 | 开发时发现两处需要调整，已按调整后的方案实现，等待用户确认：WS 握手的检查移到握手被接受之前（D-04）；用户面场景改为按“企业版且 runtime 模式”判定（D-01） |
+| 2026-12-09 | yechenzhen | 无组织用户的组织归属 | 确认按 user-backend 的规则修正 | 二期实现把 `__none__` 过滤后，没有为无组织用户保留占位组织，这类用户声明 `group_id=__none__` 时被拒绝。用户确认修复；修复记录见 bugfix `B_20261209_1710_user-plane-no-organization-admission` |
 
 ## 11. 参考与交接
 

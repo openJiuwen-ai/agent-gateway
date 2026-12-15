@@ -17,6 +17,7 @@ import pytest
 
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
+    persist_downloaded_attachment,
 )
 
 
@@ -32,18 +33,68 @@ def _feishu_service(tmp_path) -> object:
     )
 
 
+def _dingtalk_service(tmp_path) -> object:
+    from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_file_service import (
+        DingTalkFileService,
+    )
+
+    return DingTalkFileService(
+        client_id="robot-1",
+        get_token_func=AsyncMock(return_value="token"),
+        http_client=MagicMock(),
+        api_base="https://api.dingtalk.com",
+        oapi_base="https://oapi.dingtalk.com",
+        workspace_dir=str(tmp_path),
+    )
+
+
+def _wecom_service(tmp_path) -> object:
+    from agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service import (
+        WecomFileService,
+    )
+
+    return WecomFileService(
+        ws_client=MagicMock(),
+        workspace_dir=str(tmp_path),
+    )
+
+
 async def _failing_hook(_content, _category, _filename):
     raise RuntimeError("AgentServer is unavailable")
 
 
 @pytest.mark.asyncio
-async def test_persist_hook_failure_raises_attachment_persist_error(tmp_path):
-    """三平台（feishu/dingtalk/wecom）统一：hook 失败抛 AttachmentPersistError，
-    不回落本地写盘、不返回 None（决策 D6）。以 feishu 为代表验证共享语义。"""
-    service = _feishu_service(tmp_path)
-    service.set_persist_hook(_failing_hook)
-    with pytest.raises(AttachmentPersistError):
+@pytest.mark.parametrize(
+    "factory",
+    [_feishu_service, _dingtalk_service, _wecom_service],
+)
+async def test_persist_hook_failure_raises_attachment_persist_error(tmp_path, factory):
+    """三平台（feishu/dingtalk/wecom）统一：未注入或 hook 失败抛 AttachmentPersistError。"""
+    service = factory(tmp_path)
+    with pytest.raises(AttachmentPersistError, match="未注入"):
         await service._persist_downloaded_file(b"content", "images", "a.png")
+
+    service.set_persist_hook(_failing_hook)
+    with pytest.raises(AttachmentPersistError, match="AgentServer is unavailable"):
+        await service._persist_downloaded_file(b"content", "images", "a.png")
+
+
+@pytest.mark.asyncio
+async def test_persist_downloaded_attachment_preserves_error_and_returns_payload():
+    async def _ok_hook(content: bytes, category: str, filename: str) -> dict[str, object]:
+        return {"path": f"/ws/{category}/{filename}", "size": len(content)}
+
+    saved = await persist_downloaded_attachment(_ok_hook, b"abc", "files", "doc.txt")
+    assert saved == {"path": "/ws/files/doc.txt", "size": 3}
+
+    sentinel = AttachmentPersistError("already wrapped")
+
+    async def _wrapped_hook(_content: bytes, _category: str, _filename: str) -> dict[str, object]:
+        raise sentinel
+
+    with pytest.raises(AttachmentPersistError) as exc_info:
+        await persist_downloaded_attachment(_wrapped_hook, b"abc", "files", "doc.txt")
+    assert exc_info.value is sentinel
 
 
 @pytest.mark.asyncio
@@ -58,6 +109,50 @@ async def test_feishu_download_image_propagates_persist_error(monkeypatch, tmp_p
 
     with pytest.raises(AttachmentPersistError):
         await service.download_image("image_key", "message_id")
+
+
+@pytest.mark.asyncio
+async def test_dingtalk_download_methods_share_persist_metadata_and_propagate_error(tmp_path):
+    service = _dingtalk_service(tmp_path)
+    saved_calls: list[tuple[str, str]] = []
+
+    async def _ok_hook(content: bytes, category: str, filename: str):
+        saved_calls.append((category, filename))
+        return {"path": f"/ws/{category}/{filename}", "name": filename}
+
+    service.set_persist_hook(_ok_hook)
+    service._download_with_retry = AsyncMock(return_value=b"\x00\x01\x02\x03")
+
+    image = await service.download_image("code-img", "msg-1")
+    doc = await service.download_file("code-doc", "msg-1", original_name="report.pdf")
+    audio = await service.download_audio("code-aud", "msg-1")
+    video = await service.download_video("code-vid", "msg-1")
+
+    assert image == {
+        "path": "/ws/images/msg-1_code-img.png",
+        "name": "msg-1_code-img.png",
+        "size": 4,
+        "mime_type": "image/png",
+        "download_code": "code-img",
+        "file_category": "image",
+    }
+    assert doc == {
+        "path": "/ws/files/report.pdf",
+        "name": "report.pdf",
+        "size": 4,
+        "mime_type": "application/pdf",
+        "download_code": "code-doc",
+        "file_category": "file",
+    }
+    assert audio is not None and audio["file_category"] == "audio"
+    assert audio["name"].endswith(".mp3")
+    assert video is not None and video["file_category"] == "video"
+    assert video["name"].endswith(".mp4")
+    assert [cat for cat, _ in saved_calls] == ["images", "files", "audio", "video"]
+
+    service.set_persist_hook(_failing_hook)
+    with pytest.raises(AttachmentPersistError):
+        await service.download_audio("code-aud", "msg-2")
 
 
 # ── channel_manager._persist_hook 大小分流（Phase 2 传输取舍） ────────────────
@@ -102,6 +197,7 @@ async def test_persist_hook_large_attachment_uses_e2a_chunks(monkeypatch, persis
     import base64 as _b64
 
     from e2a.message import ReqMethod
+
     from agent_gateway.routing.agent_http_bridge import (
         _E2A_UPLOAD_CHUNK_BYTES,
         E2A_PAYLOAD_MAX_BYTES,
@@ -256,3 +352,50 @@ async def test_agentos_attachment_never_falls_back_to_gateway_workspace():
     with pytest.raises(RuntimeError, match="authenticated AgentOS user_id"):
         await channel.hook(b"x", "images", "a.png")
 
+
+@pytest.mark.asyncio
+async def test_feishu_download_methods_share_persist_metadata(tmp_path):
+    service = _feishu_service(tmp_path)
+    saved_calls: list[tuple[str, str]] = []
+
+    async def _ok_hook(content: bytes, category: str, filename: str):
+        saved_calls.append((category, filename))
+        return {"path": f"/ws/{category}/{filename}", "name": filename}
+
+    service.set_persist_hook(_ok_hook)
+    service._download_with_retry = AsyncMock(return_value=b"\x00\x01\x02\x03")
+
+    doc = await service.download_file_resource("file_v3_1", "msg-1", {"file_name": "notes.txt"})
+    audio = await service.download_audio("file_v3_2", "msg-1")
+    media = await service.download_media("file_v3_3", "msg-1")
+
+    assert doc == {
+        "path": "/ws/files/msg-1_file_v3_1.txt",
+        "name": "notes.txt",
+        "size": 4,
+        "mime_type": "text/plain",
+        "file_key": "file_v3_1",
+        "file_category": "file",
+    }
+    assert audio is not None and audio["file_category"] == "audio"
+    assert audio["name"].endswith(".opus")
+    assert media is not None and media["file_category"] == "media"
+    assert media["name"].endswith(".mp4")
+    assert [cat for cat, _ in saved_calls] == ["files", "audio", "media"]
+
+
+@pytest.mark.asyncio
+async def test_feishu_file_without_original_name_keeps_local_name(tmp_path):
+    service = _feishu_service(tmp_path)
+
+    async def _renaming_hook(_content: bytes, _category: str, filename: str):
+        return {"path": f"/ws/files/renamed-{filename}", "name": "renamed.txt"}
+
+    service.set_persist_hook(_renaming_hook)
+    service._download_with_retry = AsyncMock(return_value=b"\x00\x01\x02\x03")
+
+    doc = await service.download_file_resource("file_v3_4", "msg-1", None)
+
+    assert doc is not None
+    assert doc["name"] == "msg-1_file_v3_4"
+    assert doc["path"] == "/ws/files/renamed-msg-1_file_v3_4"

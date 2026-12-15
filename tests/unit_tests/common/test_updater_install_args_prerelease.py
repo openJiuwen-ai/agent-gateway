@@ -10,22 +10,16 @@ an explicit ``package==target`` also makes both tools accept pre-release
 targets without ``--pre`` / ``--prerelease allow``.
 """
 
-from agent_gateway.common.upgrade_executor import PipExecutor
-
-
-def _noop_callback(_: dict) -> None:
-    return None
+from tests._support.updater_harness import build_install_args
 
 
 def _build(monkeypatch, latest_version: str, uv_cmd: str | None):
-    monkeypatch.setattr(
-        PipExecutor, "_resolve_uv_command", staticmethod(lambda: uv_cmd)
-    )
-    executor = PipExecutor(
+    return build_install_args(
+        monkeypatch,
         {"pypi_mirror": "", "latest_version": latest_version},
-        _noop_callback,
+        target_version=latest_version,
+        uv_cmd=uv_cmd,
     )
-    return executor._build_install_args("workswarm", 20, latest_version)
 
 
 def test_pip_pins_prerelease_target(monkeypatch):

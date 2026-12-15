@@ -10,6 +10,7 @@ from typing import Any, Callable
 from agent_gateway.common.browser_settings import resolve_jev_connection
 
 DEFAULT_MOA_INTERVAL = 3
+_NON_NEGATIVE_INTEGER_PATTERN = re.compile(r"[0-9]+")
 
 # Paths are relative to experimental; the old top-level moa section is archival.
 MOA_CONFIG_SPECS = {
@@ -57,7 +58,11 @@ def flatten_moa_for_config_panel(
             result[key] = "true" if value is True else "false"
         else:
             text = str(value).strip() if isinstance(value, (int, str)) else ""
-            result[key] = text if re.fullmatch(r"[0-9]+", text) and text.lstrip("0") else str(default)
+            result[key] = (
+                text
+                if _NON_NEGATIVE_INTEGER_PATTERN.fullmatch(text) and text.lstrip("0")
+                else str(default)
+            )
     return result
 
 
@@ -73,7 +78,7 @@ def build_moa_config_from_frontend(
         value = params.get(key, _nested(candidate, path, default))
         if key == "moa_verifier_interval":
             text = str(value if value is not None else "").strip()
-            if not re.fullmatch(r"[0-9]+", text) or int(text) < 1:
+            if not _NON_NEGATIVE_INTEGER_PATTERN.fullmatch(text) or int(text) < 1:
                 raise ValueError("moa_verifier_interval must be a positive integer")
             value = int(text)
         elif isinstance(default, bool):

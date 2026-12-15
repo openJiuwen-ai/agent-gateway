@@ -17,12 +17,11 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Mapping
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, KeysView, Mapping
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, KeysView
-from weakref import WeakKeyDictionary, WeakSet
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
+from weakref import WeakKeyDictionary, WeakSet
 
 import aiohttp
 from e2a.message import EventType, Message, Mode, ReqMethod
@@ -33,28 +32,25 @@ from agent_gateway.channel_manager.base import (
     ConnectHook,
     RobotMessageRouter,
 )
-from agent_gateway.channel_manager.web.trusted_header_authenticator import (
-    TrustedHeaderAuthenticator,
-)
-from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
-from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
-from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     new_web_proxy_client_session,
 )
-from agent_gateway.enterprise.capabilities.skill_upload.guard import (
-    schedule_pending_install_result,
-)
+from agent_gateway.channel_manager.web import trusted_header_authenticator as _trusted
+from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
+from agent_gateway.channel_manager.web.trusted_header_authenticator import TrustedHeaderAuthenticator
 from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.common.paths import get_logs_dir
+from agent_gateway.common.protocol_compat import ensure_req_method
 from agent_gateway.common.protocol_ids import (
     InvalidProtocolId,
     validate_session_id,
-    validate_workflow_run_id,
+    validate_swarmflow_control_params,
 )
-from agent_gateway.common.security.ws_origin import (
-    get_header_value,
+from agent_gateway.common.protocol_methods import (
+    SWARMFLOW_CONTROL_METHODS,
+    is_dynamic_req_method_denied,
 )
+from agent_gateway.common.request_identity import read_cookie_value, read_header_value, resolve_auth_session
 from agent_gateway.common.session_ids import make_session_id
 from agent_gateway.common.session_message import (
     SESSION_MESSAGE_ANONYMOUS_OWNER_METADATA_KEY,
@@ -65,7 +61,8 @@ from agent_gateway.common.ws_diagnostics import (
     describe_ws_peer,
     format_ws_diagnostics,
 )
-from agent_gateway.trace_context import trace_context_from_headers
+from agent_gateway.enterprise.capabilities.skill_upload.guard import schedule_pending_install_result
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing import outbound_policy
 from agent_gateway.routing.base_ws_channel import BaseWsChannel
 from agent_gateway.routing.keys import AgentRef, RoutingKey
@@ -77,6 +74,7 @@ from agent_gateway.routing.outbound_resolution import (
     log_outbound_resolution,
 )
 from agent_gateway.routing.session_sharing import RoutingTarget
+from agent_gateway.trace_context import trace_context_from_headers
 
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialUpdateSink
@@ -132,28 +130,11 @@ def _resolve_ws_auth_session(
     headers = _trusted.ws_header_source(ws)
     if headers is None:
         return ""
-    from agent_gateway.common.request_identity import resolve_auth_session
-
     return resolve_auth_session(headers, query)
 
 
-def _ws_header(ws: Any, name: str) -> str:
-    """Read a handshake header from the WS connection, if the server exposes it."""
-    value = get_header_value(getattr(ws, "request_headers", None), name)
-    return str(value).strip() if value else ""
-
-
-def _ws_cookie(ws: Any, name: str) -> str:
-    raw = _ws_header(ws, "cookie")
-    for part in raw.split(";"):
-        key, _, value = part.strip().partition("=")
-        if key == name and value:
-            return value.strip().strip('"')
-    return ""
-
-
 def _ws_cluster_id(ws: Any) -> str:
-    return _ws_cookie(ws, "cluster_id")
+    return read_cookie_value(getattr(ws, "request_headers", None), "cluster_id")
 
 
 # Manager 登录态会把 JWT 同步进这个 cookie，浏览器 new WebSocket 又无法设置
@@ -169,22 +150,16 @@ def _ws_authorization(ws: Any) -> str | None:
     Manager session keeps in sync; otherwise an authorized browser would be
     rejected as "permission check unavailable".
     """
-    header = _ws_header(ws, "authorization")
+    request_headers = getattr(ws, "request_headers", None)
+    header = read_header_value(request_headers, "authorization")
     if header:
         return header
-    token = _ws_cookie(ws, _WS_ACCESS_TOKEN_COOKIE)
+    token = read_cookie_value(request_headers, _WS_ACCESS_TOKEN_COOKIE)
     return f"Bearer {token}" if token else None
 
 
 _HANDLER_BEFORE_CALLBACK_METHODS = frozenset({ReqMethod.CHAT_SEND.value})
 _LOCAL_ONLY_METHODS: frozenset[str] = frozenset()
-_SWARMFLOW_CONTROL_METHODS = frozenset(
-    {
-        ReqMethod.SWARMFLOW_PAUSE.value,
-        ReqMethod.SWARMFLOW_RESUME.value,
-        ReqMethod.SWARMFLOW_STOP.value,
-    }
-)
 
 _STREAM_COALESCE_EVENT_TYPES = frozenset({"chat.delta", "chat.reasoning"})
 _STREAM_COALESCE_MAX_FRAMES = 32
@@ -626,6 +601,57 @@ class WebChannel(BaseWsChannel):
         # All unary, streamed and pushed frames converge here, after internal
         # callbacks and busy-state tracking have consumed the canonical values.
         data = self._project_frame(data)
+        # 内容脱敏只作用于网页展示副本；失败必须放行原帧，不能影响投递。
+        tail_frames, data = self._apply_content_masking_frame(ws, data)
+        for tail in tail_frames:
+            self._enqueue_projected(ws, self._project_frame(tail))
+        self._enqueue_projected(ws, data)
+
+    @staticmethod
+    def _mask_scope(ws: Any) -> str:
+        """同一帧会分发给多个连接，脱敏副本与流式缓冲都按连接隔离。"""
+        scope = getattr(ws, "_jiuwen_ws_id", "") or getattr(ws, "outbound_id", "")
+        return str(scope or id(ws))
+
+    def _apply_content_masking_frame(
+        self, ws: Any, data: Any,
+    ) -> tuple[list[dict[str, Any]], Any]:
+        """对网页出站事件帧做内容脱敏，返回（收尾补发帧, 脱敏后的帧副本）。
+
+        帧由多个连接共享，不能就地改写；每个连接拿独立 payload 副本，
+        流式缓冲也按连接隔离，避免多端重复推送同一段文本。
+        """
+        if not isinstance(data, dict) or data.get("type") != "event":
+            return [], data
+        payload = data.get("payload")
+        if not isinstance(payload, dict):
+            return [], data
+        event = str(data.get("event") or "")
+        request_id = str(payload.get("request_id") or "")
+        scope = self._mask_scope(ws)
+        masked_frame: dict[str, Any] = {**data, "payload": dict(payload)}
+        masked_payload = masked_frame["payload"]
+        try:
+            from agent_gateway.channel_manager.web.sensitive_mask import (
+                apply_web_event_mask,
+                pop_final_tail_frames,
+            )
+
+            tails = (
+                pop_final_tail_frames(masked_payload, request_id, scope)
+                if event == "chat.final"
+                else []
+            )
+            apply_web_event_mask(event, masked_payload, request_id, scope)
+        except Exception:  # noqa: BLE001 - 脱敏失败不能阻断消息投递
+            logger.warning(
+                "[WebChannel] content masking failed; sending original frame",
+                exc_info=True,
+            )
+            return [], data
+        return tails, masked_frame
+
+    def _enqueue_projected(self, ws: Any, data: Any) -> None:
         # HTTP/SSE Outbound：不入 WS writer 队列，直接投递到请求级队列。
         if getattr(ws, "is_http_outbound", False):
             from agent_gateway.channel_manager.web.outbound import _normalize_frame
@@ -701,13 +727,12 @@ class WebChannel(BaseWsChannel):
         if routing_key is not None and routing_key.session_id:
             self._claim_detached_origin(ws, routing_key.session_id)
 
-    async def unregister_ws(self, ws: Any) -> list[RoutingKey]:
+    async def unregister_ws(self, ws: Any) -> None:
         # The socket's sessions must be read before the shared index drops them.
         sessions = {rk.session_id for rk in self.routing_keys_for(ws) if rk.session_id}
         sessions.update(self._ws_sessions.get(id(ws), ()))
-        affected = await super().unregister_ws(ws)
+        await super().unregister_ws(ws)
         self._remember_detached_origin(ws, sessions)
-        return affected
 
     def _remember_detached_origin(self, ws: Any, session_ids: set[str]) -> None:
         ws_id = str(getattr(ws, "_jiuwen_ws_id", "") or "")
@@ -874,6 +899,51 @@ class WebChannel(BaseWsChannel):
             key.app_id == msg.app_id and peer in clients
             for key, clients in self._clients_by_key.items()
         ) or getattr(peer, "_jiuwen_app_id", None) == msg.app_id
+
+    def _unique_heartbeat_recipient(self, msg: Message, metadata: dict[str, Any]) -> Any | None:
+        """Find a single identity-matched WebSocket for an orphaned heartbeat."""
+        from agent_gateway.enterprise import is_enterprise
+
+        automation = metadata.get("automation")
+        if msg.type != "event" or not isinstance(automation, dict) or automation.get("kind") != "heartbeat":
+            return None
+
+        app_id = msg.app_id or metadata.get("app_id")
+        if not msg.session_id or not app_id:
+            return None
+        user_id = str(metadata.get("user_id") or "").strip() or None
+        routing = metadata.get("routing", {})
+        if routing is None:
+            routing = {}
+        if not isinstance(routing, dict):
+            return None
+        group_id = routing.get("group_id") or None
+        bot_id = routing.get("bot_id") or None
+        if is_enterprise() and not (user_id and group_id and bot_id):
+            return None
+
+        # A socket can be registered under several routing keys for the same session.
+        session_peers = {
+            peer
+            for key, peers in self._clients_by_key.items()
+            if key.session_id == msg.session_id and key.app_id == app_id
+            for peer in peers
+        }
+        recipient = None
+        for peer in session_peers:
+            if getattr(peer, "closed", False) or getattr(peer, "is_http_outbound", False):
+                continue
+            if self.connection_user_id(peer) != user_id:
+                continue
+            peer_routing = getattr(peer, "_web_routing", None) or {}
+            if (peer_routing.get("group_id") or None) != group_id:
+                continue
+            if (peer_routing.get("bot_id") or None) != bot_id:
+                continue
+            if recipient is not None:
+                return None
+            recipient = peer
+        return recipient
 
     # ── 帧发送 API（公开给处理器使用）─────────────────────
 
@@ -2136,8 +2206,8 @@ class WebChannel(BaseWsChannel):
         # 普通 stream event（chat.delta/final/usage_summary 等）由 ChannelManager
         # 调 channel.send(msg)，不会携带 RoutingTarget；但原始 Web 请求注入的
         # metadata.ws_id 会经 _chunk_to_message 保留下来。发起连接已断开时，
-        # 只有同一主体、同一会话的重连后继连接可以继承在途输出；主体一致性
-        # 在重连接管时按连接身份校验，不再依赖响应 metadata.user_id。
+        # 在途输出优先由同一主体、同一会话的重连后继连接接管。
+        # 后台心跳在接管失败时允许定向投递给会话内唯一符合身份的连接。
         ws_set: set[Any] = set()
         metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
         request_ws_id = str(metadata.get("ws_id") or "").strip()
@@ -2150,6 +2220,10 @@ class WebChannel(BaseWsChannel):
                 # routing_target 非 None 时保留 team fan_out 的既有回退：team 是显式
                 # 多目标策略，V2 未命中后仍投会话桶，不受请求级孤儿丢弃影响。
                 peer = self._inherit_request_target(msg, request_ws_id)
+                if peer is None:
+                    peer = self._unique_heartbeat_recipient(msg, metadata)
+                    if peer is not None:
+                        level = TargetLevel.CONNECTION
                 if peer is None:
                     self._log_outbound_resolution(msg, OutboundResolution(
                         OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
@@ -3249,18 +3323,8 @@ class WebChannel(BaseWsChannel):
                 if has_explicit_session
                 else make_session_id()
             )
-            if method in _SWARMFLOW_CONTROL_METHODS:
-                run_id = params.get("run_id")
-                workflow_run_id = params.get("workflow_run_id")
-                if (
-                    run_id not in (None, "")
-                    and workflow_run_id not in (None, "")
-                    and run_id != workflow_run_id
-                ):
-                    raise InvalidProtocolId(
-                        "run_id and workflow_run_id must match"
-                    )
-                validate_workflow_run_id(run_id or workflow_run_id)
+            if method in SWARMFLOW_CONTROL_METHODS:
+                validate_swarmflow_control_params(params)
         except InvalidProtocolId as exc:
             await self.send_response(
                 ws,
@@ -3507,17 +3571,10 @@ class WebChannel(BaseWsChannel):
     def _parse_req_method(method: str) -> ReqMethod | None:
         # 个人版的团队控制面必须保持“未知方法”语义：这些方法不在转发白名单里，
         # 一旦允许动态登记就会被默认透传绕过 edition 门禁。
-        from agent_gateway.common.protocol_methods import is_dynamic_req_method_denied
-
         if is_dynamic_req_method_denied(method):
             return None
-        for item in ReqMethod:
-            if item.value == method:
-                return item
         # 协议包尚未发布的业务方法：运行时补齐枚举成员，避免在
         # _normalize_gateway_message 里被当成 CHAT_SEND 处理。
-        from agent_gateway.common.protocol_compat import ensure_req_method
-
         return ensure_req_method(method)
 
     # Public aliases for HTTP dispatch (G.CLS.11).

@@ -212,9 +212,10 @@ def ensure_req_method(value: str) -> ReqMethod | None:
 
     if not isinstance(value, str) or not value or len(value) > 128:
         return None
-    for item in ReqMethod:
-        if item.value == value:
-            return item
+    try:
+        return ReqMethod(value)
+    except (TypeError, ValueError):
+        pass
     if len(_dynamic_req_methods) >= MAX_DYNAMIC_REQ_METHODS:
         if not _quota_warned:
             _quota_warned = True

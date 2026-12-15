@@ -10,14 +10,17 @@ from openjiuwen.core.events import (
     Event,
     EventHandler,
     EventHandlerOps,
-    EventHandlerOpsBuilder,
-    EventNext,
     ExtensionEventBus,
 )
 
+from agent_gateway.extensions_v2.handler_ops import make_namespace_ops_build_handler
 from agent_gateway.extensions_v2.models import EVENT_UI_RENDER
 from agent_gateway.extensions_v2.webui.call_context import CallerFactory
-from agent_gateway.extensions_v2.webui.models import RenderStatus, UiRenderInput, UiRenderOutput
+from agent_gateway.extensions_v2.webui.models import (
+    RenderStatus,
+    UiRenderInput,
+    UiRenderOutput,
+)
 
 
 def build_ui_ops_build_handler(
@@ -37,17 +40,4 @@ def build_ui_ops_build_handler(
             return UiRenderOutput(status=RenderStatus.REJECTED)
         return await bus.trigger(Event(EVENT_UI_RENDER, request), ops_view.session_context, trigger_context=caller)
 
-    async def ui_ops_build(
-        event: Event,
-        ops: EventHandlerOps | None,
-        next_handler: EventNext,
-    ) -> EventHandlerOpsBuilder:
-        del ops
-        builder = await next_handler(event)
-        if not isinstance(builder, EventHandlerOpsBuilder):
-            raise TypeError("ops.build must return EventHandlerOpsBuilder")
-        builder.add_namespace("ui")
-        builder.add_method("ui", "render", ui_render)
-        return builder
-
-    return ui_ops_build
+    return make_namespace_ops_build_handler("ui", {"render": ui_render})

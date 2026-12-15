@@ -89,6 +89,28 @@ LOG_MASKING_RULE_TABLE_DEF = TableDefinition(
     ],
 )
 
+CONTENT_MASKING_CONFIG_TABLE_DEF = TableDefinition(
+    table_name="content_masking_config",
+    columns=with_reserve_columns([
+        ColumnDefinition(
+            "id",
+            "integer",
+            primary_key=True,
+            autoincrement=True,
+            nullable=False,
+        ),
+        ColumnDefinition("enabled", "boolean", nullable=False, default=False),
+        # 网页出站脱敏规则：``[{"title": str, "pattern": str}]``，与个人版
+        # config.yaml::sensitive_mask.rules 同构。
+        ColumnDefinition("rules", "json", nullable=False),
+        ColumnDefinition("source", "string", length=16, nullable=False, default="manager"),
+        ColumnDefinition("revision", "integer", nullable=False, default=1),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+    ]),
+    indexes=[],
+)
+
 LOGGING_CONFIG_TABLE_DEF = TableDefinition(
     table_name="logging_config",
     columns=with_reserve_columns([

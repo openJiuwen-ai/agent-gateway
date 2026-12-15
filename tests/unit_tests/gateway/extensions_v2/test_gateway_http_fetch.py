@@ -60,17 +60,18 @@ class FakeResponse:
             yield self.content
 
 
-class FakeStream:
+class _AsyncContextNoSuppress:
+    async def __aexit__(self, *exc_info):
+        return False
+
+
+class FakeStream(_AsyncContextNoSuppress):
     async def __aenter__(self):
         if FakeClient.error is not None:
             raise FakeClient.error
         return FakeClient.responses.pop(0)
 
-    async def __aexit__(self, *exc_info):
-        return False
-
-
-class FakeClient:
+class FakeClient(_AsyncContextNoSuppress):
     """Record every request and replay queued responses."""
 
     requests: list[dict] = []
@@ -86,9 +87,6 @@ class FakeClient:
 
     async def __aenter__(self):
         return self
-
-    async def __aexit__(self, *exc_info):
-        return False
 
     def stream(self, method, url, headers=None, content=None, timeout=None):
         FakeClient.requests.append(

@@ -18,8 +18,6 @@ from __future__ import annotations
 import subprocess
 import sys
 
-import pytest
-
 _HEAVY_PREFIXES = (
     "agent_gateway.channel_manager",
     "agent_gateway.message_handler",
@@ -46,25 +44,6 @@ def test_gateway_package_import_stays_lazy() -> None:
         "print(heavy)\n"
     )
     assert _run_isolated(code) == "[]"
-
-
-@pytest.mark.skip(
-    reason="jiuwenswarm.channels.web.app_web is not part of agent-gateway"
-)
-def test_app_web_import_does_not_pull_gateway_runtime() -> None:
-    code = (
-        "import sys, time\n"
-        "t0 = time.perf_counter()\n"
-        "import jiuwenswarm.channels.web.app_web\n"
-        "elapsed = time.perf_counter() - t0\n"
-        f"heavy = [m for m in sys.modules if m.startswith({_HEAVY_PREFIXES!r})]\n"
-        "print(f'{elapsed:.3f}|{heavy}')\n"
-    )
-    output = _run_isolated(code)
-    elapsed_text, heavy_text = output.split("|", 1)
-    assert heavy_text == "[]"
-    # 惰性导入下实测 ~45ms（暖机）；急切导入回归时为 ~1.5s。阈值留足余量。
-    assert float(elapsed_text) < 1.2, f"app_web import took {elapsed_text}s (lazy-export regression?)"
 
 
 def test_lazy_reexports_remain_usable() -> None:

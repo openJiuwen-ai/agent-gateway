@@ -12,6 +12,8 @@ from agent_gateway.enterprise.user_plane_auth.identity_center import (
     IdentityCenterClient,
     IdentityCenterDenied,
     IdentityCenterUnavailable,
+    NO_ORGANIZATION,
+    membership_groups,
     platform_credential,
 )
 
@@ -41,6 +43,13 @@ class TestUserSession:
         user = await _client(_ok).user_session("Bearer abc")
         assert user.user_id == "u-alice"
         assert user.groups == {"org-a": "Team A", "org-b": "org-b"}
+
+    @pytest.mark.asyncio
+    async def test_a_user_in_no_organization_has_no_organizations(self):
+        body = {"user_id": "u-alice", "orgs": [{"group_id": "__none__", "display_name": "无组织"}]}
+        user = await _client(lambda request: httpx.Response(200, json=body)).user_session("Bearer abc")
+
+        assert user.groups == {}
 
     @pytest.mark.asyncio
     async def test_request_carries_the_credential_and_the_user_surface(self):
@@ -108,6 +117,14 @@ class TestUserSession:
 
         with pytest.raises(IdentityCenterUnavailable):
             await _client(handler).user_session("Bearer abc")
+
+
+class TestMembershipGroups:
+    def test_a_user_without_organizations_belongs_to_the_placeholder_organization(self):
+        assert membership_groups({}) == {NO_ORGANIZATION: "无组织"}
+
+    def test_organizations_are_kept_as_they_are(self):
+        assert membership_groups({"org-a": "Team A"}) == {"org-a": "Team A"}
 
 
 class TestConnectionPool:

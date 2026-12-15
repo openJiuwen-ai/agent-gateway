@@ -10,38 +10,16 @@ proactive.tick 由 proactive_cron_sync 以固定 id 自动注册、由设置开�
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
-
 import pytest
 
-from agent_gateway.cron.controller import CronController
 from agent_gateway.cron.proactive_cron_sync import (
     DEFAULT_CRON_EXPR,
     PROACTIVE_JOB_ID,
 )
-from agent_gateway.cron.store import CronJobStore
-
-
-def _make_controller(tmp_path) -> tuple[CronController, CronJobStore]:
-    store = CronJobStore(path=tmp_path / "cron_jobs.json")
-    scheduler = SimpleNamespace(
-        reload=AsyncMock(),
-        project_execution_allowed=AsyncMock(return_value=True),
-    )
-    return CronController(store=store, scheduler=scheduler), store
-
-
-def _job_params(**overrides) -> dict:
-    params: dict = {
-        "name": "job",
-        "cron_expr": "0 0 9 * * ? *",
-        "timezone": "Asia/Shanghai",
-        "description": "reminder",
-        "targets": "web",
-    }
-    params.update(overrides)
-    return params
+from tests.unit_tests.gateway._cron_controller_stub import (
+    cron_job_params as _job_params,
+    make_cron_controller as _make_controller,
+)
 
 
 @pytest.mark.asyncio

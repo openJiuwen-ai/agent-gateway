@@ -82,7 +82,8 @@ def test_fixed_assembly_declares_deployment_capabilities(enterprise):
 @pytest.mark.parametrize("enterprise", [False, True])
 @pytest.mark.parametrize("shared_directory_layout", [False, True])
 def test_extension_static_client_preserves_declared_layout(enterprise, shared_directory_layout):
-    from agent_gateway.southbound.orchestration.client import assemble_client, build_static_client
+    from agent_gateway.southbound.orchestration.client import assemble_client
+    from agent_gateway.southbound.orchestration.static.client import build_static_client
 
     uri = "ws://agent:18092"
     client = build_static_client(uri, shared_directory_layout=shared_directory_layout)
@@ -116,7 +117,7 @@ def test_dynamic_assembly_reuses_the_extension_client(platform):
     from agent_gateway.southbound.orchestration.client import assemble_client
     from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
     from agent_gateway.extensions.runtime_management_extension.runtime_routed_client import RuntimeRoutedAgentClient
-    from agent_gateway.southbound.orchestration.managed_router import AgentOSRouterClient
+    from agent_gateway.southbound.orchestration.managed.router import AgentOSRouterClient
 
     client_type = {
         "agentos_router": AgentOSRouterClient,

@@ -7,8 +7,6 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-TERMINAL_EVENTS = frozenset({"chat.final", "chat.error"})
-
 
 def last_res(frames: list[dict[str, Any]]) -> dict[str, Any]:
     """取最后一条 ``type == "res"`` 帧（流式请求的受理/收尾响应）。"""

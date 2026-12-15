@@ -64,6 +64,7 @@ _ZIP_PART_NAME_PATTERN = re.compile(
     r"^(?P<stem>[A-Za-z0-9._-]+)-part-(?P<part>[0-9]+)-of-(?P<total>[0-9]+)\.png$",
     re.IGNORECASE,
 )
+_RESULT_FILENAME_PATTERN = re.compile(r"[A-Za-z0-9._-]+\.(?:png|zip)", re.IGNORECASE)
 
 
 def _configured_browser() -> tuple[str | None, str]:
@@ -354,7 +355,7 @@ def render_share_image(
                 filename = Path(candidate).name
                 if (
                     candidate != filename
-                    or not re.fullmatch(r"[A-Za-z0-9._-]+\.(?:png|zip)", filename, re.IGNORECASE)
+                    or not _RESULT_FILENAME_PATTERN.fullmatch(filename)
                 ):
                     raise RuntimeError("share_export_result_filename_invalid")
                 suffix = Path(filename).suffix.lower()
@@ -655,7 +656,7 @@ class ShareImageExportManager:
                 raise FileNotFoundError("job_not_found")
             if job.renderer != "browser" or not secrets.compare_digest(job.client_token.encode(), token.encode()):
                 raise PermissionError("share_export_client_not_authorized")
-            if not re.fullmatch(r"[A-Za-z0-9._-]+\.(?:png|zip)", filename, re.IGNORECASE) or not 0 < size <= 1024**3:
+            if not _RESULT_FILENAME_PATTERN.fullmatch(filename) or not 0 < size <= 1024**3:
                 raise ValueError("share_export_result_invalid")
             if job.state in {"completed", "failed"}:
                 raise ValueError("share_export_job_already_finished")

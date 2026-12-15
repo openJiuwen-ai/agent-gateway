@@ -1781,6 +1781,147 @@ async def test_enterprise_no_runtime_models_list_uses_gateway_manager(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_enterprise_e2a_models_list_uses_gateway_manager_catalog(monkeypatch) -> None:
+    """Enterprise E2A (websocket AgentServer) clients also get the Manager catalog.
+
+    models.list is registered with enterprise_local=True: the local enterprise
+    branch must not depend on gateway_owns_config, otherwise the AgentServer
+    config.yaml catalog (with unresolvable placeholder entries) leaks to the
+    frontend as unknown model_id (B_20261208_2134-enterprise-models-catalog).
+    """
+    from agent_gateway.enterprise.config.effective.schemas import TemplateRefSlot
+
+    async def _fake_load(_request, _slots):
+        return SimpleNamespace(models={
+            TemplateRefSlot.DEFAULT_MODEL.value: [{
+                "template_id": "mdl-e2a-enterprise",
+                "model_id": "GLM-5.2",
+                "template_name": "e2a-default",
+                "api_base": "https://manager.example/v1",
+                "model_provider": "OpenAI",
+                "timeout": 60,
+                "parameters": {"temperature": 0.9},
+            }]
+        })
+
+    monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.config.effective.loader.load_effective_enterprise_config",
+        _fake_load,
+    )
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send_request = AsyncMock()
+    monkeypatch.setattr(client, "send_request", send_request)
+    channel = _bind(agent_client=client)
+    await channel.methods["models.list"](object(), "req-ent-e2a-models", {}, "session-1")
+    resp = channel.responses[-1]
+    assert resp["ok"] is True
+    assert resp["payload"]["model_source"] == "enterprise"
+    assert resp["payload"]["active_model"] == "GLM-5.2"
+    assert resp["payload"]["models"][0]["model_id"] == "mdl-e2a-enterprise"
+    assert resp["payload"]["models"][0]["model_name"] == "GLM-5.2"
+    assert resp["payload"]["models"][0]["api_key"] == ""
+    # The E2A websocket client must not be proxied for the enterprise catalog.
+    send_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_enterprise_runtime_models_list_uses_gateway_manager_catalog(monkeypatch) -> None:
+    """Runtime-managed enterprise deployments keep using the local branch."""
+    from agent_gateway.enterprise.config.effective.schemas import TemplateRefSlot
+
+    class RuntimeClient:
+        agent_client_mode = "runtime"
+
+    async def _fake_load(_request, _slots):
+        return SimpleNamespace(models={
+            TemplateRefSlot.DEFAULT_MODEL.value: [{
+                "template_id": "mdl-runtime-enterprise",
+                "model_id": "GLM-5.2",
+                "template_name": "runtime-default",
+            }]
+        })
+
+    monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.config.effective.loader.load_effective_enterprise_config",
+        _fake_load,
+    )
+    channel = _bind(agent_client=RuntimeClient())
+    await channel.methods["models.list"](object(), "req-ent-runtime-models", {}, "session-1")
+    resp = channel.responses[-1]
+    assert resp["ok"] is True
+    assert resp["payload"]["model_source"] == "enterprise"
+    assert resp["payload"]["models"][0]["model_id"] == "mdl-runtime-enterprise"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_e2a_models_list_manager_failure_does_not_fall_back(monkeypatch) -> None:
+    """Manager catalog failures surface as INTERNAL_ERROR without E2A fallback.
+
+    Falling back would re-deliver the AgentServer config.yaml catalog and
+    reintroduce the ghost entry the unification removes. The raw exception
+    must not leak to the frontend: the error text stays generic.
+    """
+    async def _broken_load(_request, _slots):
+        raise RuntimeError("manager db unavailable")
+
+    monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.config.effective.loader.load_effective_enterprise_config",
+        _broken_load,
+    )
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"models": []}))
+    monkeypatch.setattr(client, "send_request", send_request)
+    channel = _bind(agent_client=client)
+    await channel.methods["models.list"](object(), "req-ent-e2a-fail", {}, "session-1")
+    resp = channel.responses[-1]
+    assert resp["ok"] is False
+    assert resp["code"] == "INTERNAL_ERROR"
+    assert resp["error"] == "enterprise model catalog unavailable"
+    assert "manager db unavailable" not in resp["error"]
+    send_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_enterprise_e2a_models_list_unready_or_empty_catalog_errors(monkeypatch) -> None:
+    """Unready (loader None) or empty enterprise catalogs must not look ok.
+
+    A silent 200 + empty catalog leaves the frontend picker blank with no
+    hint, which is harder to diagnose than an explicit error.
+    """
+    from agent_gateway.enterprise.config.effective.schemas import TemplateRefSlot
+
+    monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: True)
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send_request = AsyncMock(return_value=SimpleNamespace(ok=True, payload={"models": []}))
+    monkeypatch.setattr(client, "send_request", send_request)
+    channel = _bind(agent_client=client)
+
+    async def _none_load(_request, _slots):
+        return None
+
+    async def _empty_load(_request, _slots):
+        return SimpleNamespace(models={TemplateRefSlot.DEFAULT_MODEL.value: []})
+
+    for _name, _load in (("_none", _none_load), ("_empty", _empty_load)):
+        monkeypatch.setattr(
+            "agent_gateway.enterprise.config.effective.loader.load_effective_enterprise_config",
+            _load,
+        )
+        await channel.methods["models.list"](object(), f"req-ent-{_name}", {}, "session-1")
+        resp = channel.responses[-1]
+        assert resp["ok"] is False
+        assert resp["code"] == "INTERNAL_ERROR"
+        assert resp["error"] == "enterprise model catalog unavailable"
+    send_request.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_personal_legacy_models_list_still_proxies_to_agent_server(monkeypatch) -> None:
     monkeypatch.setattr("agent_gateway.enterprise.is_enterprise", lambda: False)
     client = WebSocketAgentServerClient()
@@ -2824,20 +2965,21 @@ def test_detect_external_cli_agent_reports_windows_script_shim_without_executabl
 
 
 @pytest.mark.parametrize("method", [
-    "group.create", "group.delete", "group.get", "group.history.get", "group.list",
-    "group.member.add", "group.update", "session.assets.list", "session.assets.register",
-    "session.assets.rename",
+    pytest.param("group.create", id="group_create"),
+    pytest.param("group.delete", id="group_delete"),
+    pytest.param("group.get", id="group_get"),
+    pytest.param("group.history.get", id="group_history_get"),
+    pytest.param("group.list", id="group_list"),
+    pytest.param("group.member.add", id="group_member_add"),
+    pytest.param("group.update", id="group_update"),
+    pytest.param("session.assets.list", id="session_assets_list"),
+    pytest.param("session.assets.register", id="session_assets_register"),
+    pytest.param("session.assets.rename", id="session_assets_rename"),
+    pytest.param("mode.set", id="mode_set"),
+    pytest.param("mode.get", id="mode_get"),
 ])
-def test_web_retains_mainline_group_and_session_asset_forwarding(method):
-    channel = _bind()
-    assert method not in channel.methods
-    assert method in app_web_handlers._FORWARD_REQ_METHODS
-    assert method in app_web_handlers._FORWARD_NO_LOCAL_HANDLER_METHODS
-
-
-@pytest.mark.parametrize("method", ["mode.set", "mode.get"])
-def test_web_forwards_session_mode_requests_without_local_handler(method):
-    """AgentServer owns mode commits; the Gateway forwards them without a local reply."""
+def test_web_forwards_mainline_group_session_asset_and_mode_methods(method):
+    """Mainline group/session asset methods and AgentServer-owned mode methods have no local handler."""
     channel = _bind()
     assert method not in channel.methods
     assert method in app_web_handlers._FORWARD_REQ_METHODS

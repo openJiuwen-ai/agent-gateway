@@ -9,8 +9,8 @@ from sqlalchemy import Boolean
 
 from agent_gateway.storage.backends.db.column_metadata import (
     column_names,
-    dialect_name,
-    is_postgres_dialect,
+    normalize_columns_for_read,
+    normalize_columns_for_write,
 )
 
 
@@ -39,24 +39,15 @@ def _boolean_column_names(handler: Any, table_name: str) -> set[str]:
 def normalize_boolean_columns_for_write(
     handler: Any, table_name: str, data: dict[str, Any] | None
 ) -> dict[str, Any]:
-    if not data:
-        return {} if data is None else data
-    names = _boolean_column_names(handler, table_name)
-    dialect = dialect_name(handler)
-    convert = (
-        pg_boolean_for_write
-        if is_postgres_dialect(dialect)
-        else mysql_boolean_for_write
+    return normalize_columns_for_write(
+        handler,
+        table_name,
+        data,
+        column_type=Boolean,
+        value_type=bool,
+        pg_convert=pg_boolean_for_write,
+        mysql_convert=mysql_boolean_for_write,
     )
-    out = dict(data)
-    for key, value in data.items():
-        if key not in names and not isinstance(value, bool):
-            continue
-        if isinstance(value, (list, tuple, set)):
-            out[key] = [convert(item) for item in value]
-        else:
-            out[key] = convert(value)
-    return out
 
 
 def mysql_boolean_for_write(value: Any) -> Any:
@@ -73,26 +64,14 @@ def pg_boolean_for_write(value: Any) -> Any:
 def normalize_boolean_columns_for_read(
     handler: Any, table_name: str, record: Any
 ) -> Any:
-    if record is None:
-        return None
-    names = _boolean_column_names(handler, table_name)
-    if not names:
-        return record
-    dialect = dialect_name(handler)
-    convert = (
-        pg_boolean_for_read
-        if is_postgres_dialect(dialect)
-        else mysql_boolean_for_read
+    return normalize_columns_for_read(
+        handler,
+        table_name,
+        record,
+        column_type=Boolean,
+        pg_convert=pg_boolean_for_read,
+        mysql_convert=mysql_boolean_for_read,
     )
-    if isinstance(record, dict):
-        out = dict(record)
-        for name in names:
-            if name in out:
-                out[name] = convert(out[name])
-        return out
-    for name in names:
-        setattr(record, name, convert(getattr(record, name, None)))
-    return record
 
 
 def mysql_boolean_for_read(value: Any) -> Any:

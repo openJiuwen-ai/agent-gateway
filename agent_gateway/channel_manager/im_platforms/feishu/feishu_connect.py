@@ -453,7 +453,7 @@ class FeishuChannel(BaseChannel):
         self._persistent_group_fanout_callback: Callable[[FeishuInboundEvent], Any] | None = None
         self._persistent_group_names: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._im_platform_adapter = im_platform_adapter
-        self._message_storage = MessageStore(api_client=None, platform_adapter=self._im_platform_adapter)
+        self._message_storage = MessageStore(platform_adapter=self._im_platform_adapter)
         self._pending_message_batches: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_message_lock = asyncio.Lock()
         self._pending_group_progress_tasks: dict[str, asyncio.Task[None]] = {}
@@ -652,7 +652,6 @@ class FeishuChannel(BaseChannel):
             .log_level(lark.LogLevel.INFO)
             .build()
         )
-        self._message_storage.set_api_client(self._api_client)
         if self._im_platform_adapter and hasattr(self._im_platform_adapter, "set_api_client"):
             self._im_platform_adapter.set_api_client(self._api_client)
         if hasattr(self._message_storage, 'set_platform_adapter'):

@@ -53,17 +53,11 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
 from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
-from agent_gateway.southbound.orchestration.agent_manager import (
+from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentCreateFailed,
     AgentFailure,
     AgentSandboxCleanupExhausted,
 )
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
 
 
 def _free_range(span: int) -> int:
@@ -196,7 +190,7 @@ def test_request_target_summary_regular_path() -> None:
     assert len(digest) == 12
 
 
-def test_forward_headers_sets_non_loopback_xff_and_strips_iam(monkeypatch) -> None:
+def test_forward_headers_sets_non_loopback_xff_and_strips_private_iam(monkeypatch) -> None:
     monkeypatch.delenv("GATEWAY_HOST", raising=False)
     out = _forward_headers(
         {
@@ -220,18 +214,19 @@ def test_forward_headers_sets_non_loopback_xff_and_strips_iam(monkeypatch) -> No
     assert out["Accept"] == "text/html"
     # Host is preserved so agent Host/Origin checks (e.g. DSH) pass.
     assert out["Host"] == "1.95.65.197:19101"
-    # IAM cookie dropped, the agent's own session cookie kept.
-    assert out["Cookie"] == "dsh_session=abc"
+    # access_token is forwarded for the DSH kb-service proxy; the agent's own
+    # session cookie is kept too.
+    assert out["Cookie"] == "access_token=x; dsh_session=abc"
 
 
-def test_forward_headers_drops_iam_only_cookie_entirely(monkeypatch) -> None:
+def test_forward_headers_keeps_access_token_and_drops_private_iam(monkeypatch) -> None:
     monkeypatch.delenv("GATEWAY_HOST", raising=False)
     out = _forward_headers(
         {"Cookie": "access_token=x; refresh_token=y; user_id=u1"},
         client_host="172.31.12.19",
         user_id="u1",
     )
-    assert "Cookie" not in out
+    assert out["Cookie"] == "access_token=x"
 
 
 def test_is_loopback_host_covers_v4_v6_and_mapped() -> None:
@@ -948,7 +943,7 @@ async def test_port_http_preserves_multipart_content_type_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_port_filters_iam_cookie_and_passes_upstream_set_cookie() -> None:
+async def test_port_keeps_access_token_and_passes_upstream_set_cookie() -> None:
     captured: dict[str, Any] = {}
 
     async def upstream_handler(request: web.Request) -> web.Response:
@@ -970,8 +965,9 @@ async def test_port_filters_iam_cookie_and_passes_upstream_set_cookie() -> None:
         # Browser Host is passed through (not rewritten to the upstream addr),
         # so an agent's Host/Origin check (e.g. DSH) sees the public authority.
         assert captured["host"] == "203.0.113.9:19101"
-        # IAM cookie dropped before the sandbox; agent's own cookie kept.
-        assert "access_token" not in captured["cookie"]
+        # access_token is forwarded for the DSH kb-service proxy; the agent's
+        # own cookie is kept too.
+        assert "access_token=iam" in captured["cookie"]
         assert "dsh_session=abc" in captured["cookie"]
         # Agent's own Set-Cookie is passed through to the browser.
         set_cookies = resp.headers.get_list("set-cookie")
@@ -1014,7 +1010,9 @@ async def test_port_auth_query_token_redirects_and_cookie_follows() -> None:
         assert second.status_code == 200
         assert captured["user_id"] == "alice"
         assert captured["path"] == "/assets/app.js"
-        assert captured["cookie"] == ""
+        # access_token is forwarded for the DSH kb-service proxy; the private
+        # user_id cookie is still dropped.
+        assert captured["cookie"] == "access_token=good"
         assert iam.calls[-1]["token"] == "good"
         del cookie
     finally:

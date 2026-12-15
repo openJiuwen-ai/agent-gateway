@@ -10,12 +10,7 @@ from agent_gateway.channel_manager.protocol.a2a.a2a_connect import (
     _A2AAgentExecutor,
 )
 from tests._support.contract_snapshot import assert_contract_baseline
-
-
-class DummyBus:
-    @staticmethod
-    async def publish_user_messages(msg):
-        return None
+from tests.unit_tests.channel._dummy_bus import DummyBus
 
 
 class DummyPart:
@@ -173,6 +168,35 @@ def test_is_terminal_message_rules():
     assert A2AChannel.is_terminal_message(terminal_error) is True
     assert A2AChannel.is_terminal_message(terminal_complete) is True
     assert A2AChannel.is_terminal_message(non_terminal) is False
+
+
+def test_message_to_a2a_parts_maps_file_parts():
+    pytest.importorskip("a2a.types")
+
+    file_msg = Message(
+        id="file-1",
+        type="event",
+        channel_id="a2a",
+        session_id="s1",
+        params={},
+        timestamp=time.time(),
+        ok=True,
+        payload={
+            "files": [
+                {
+                    "name": "doc.txt",
+                    "type": "text/plain",
+                    "uri": "https://example.com/doc.txt",
+                }
+            ]
+        },
+        event_type=EventType.CHAT_FINAL,
+    )
+    file_parts = A2AChannel.message_to_a2a_parts(file_msg, fallback_to_text=False)
+    assert len(file_parts) == 1
+    assert file_parts[0].url == "https://example.com/doc.txt"
+    assert file_parts[0].filename == "doc.txt"
+    assert file_parts[0].media_type == "text/plain"
 
 
 @pytest.mark.asyncio

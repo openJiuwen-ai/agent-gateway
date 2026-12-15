@@ -20,6 +20,10 @@ from agent_gateway.extensions_v2.webui import host_settings
 from agent_gateway.extensions_v2.webui.models import (
     RenderMode, RenderNode, RenderTarget, UiActionOutput, UiRenderInput,
 )
+from tests.unit_tests.gateway.extensions_v2._channel_stub import channel as _channel
+from tests.unit_tests.gateway.extensions_v2._settings_contributions import (
+    settings_items as _settings_items,
+)
 
 SURFACE = RenderNode(component="MediaSurface", props={"kind": "html", "src": "/extension-assets/p/g/boot.html",
                                                       "title": "Boot"})
@@ -28,36 +32,6 @@ READY = {"launch_id": "launch-1", "first_visit": False, "reduced_motion": False,
 AUTH = {"authorization": "Bearer tk"}
 
 
-def _channel():
-    responses, events, sockets = [], [], {}
-
-    async def ensure_ws_id(ws):
-        ws._jiuwen_ws_id = getattr(ws, "name", "browser-1")
-        sockets[ws._jiuwen_ws_id] = ws
-        return ws._jiuwen_ws_id
-
-    async def send_event(ws, event, payload):
-        events.append((ws._jiuwen_ws_id, event, payload))
-
-    async def send_response(ws, req_id, *, ok, payload=None, error=None, code=None):
-        responses.append({"ok": ok, "payload": payload, "error": error, "code": code})
-
-    return SimpleNamespace(channel_id="web", responses=responses, events=events, ensure_ws_id=ensure_ws_id,
-                           connection_user_id=lambda ws: None, ws_by_id=sockets.get,
-                           send_event=send_event, send_response=send_response)
-
-
-def _settings_items(package_id: str, title: dict | None = None) -> list[dict]:
-    """An S_18 settings menu after the host Extensions module, with one application-scoped page."""
-    title = title or {"zh": "主题", "en": "Theme"}
-    menu, section = f"{package_id}::menu", f"{package_id}::section"
-    slot = {"type": "web.slot.contribution", "slot": "application.settings"}
-    return [
-        {**slot, "id": "menu", "kind": "menu", "location": {"after": "extensions"}, "title": title, "icon": "image"},
-        {**slot, "id": "section", "kind": "section", "location": {"menu": menu}, "title": title},
-        {**slot, "id": "main", "location": {"menu": menu, "section": section}, "renderer": {"kind": "webui-tree"},
-         "scope": "application", "instanceKey": "main"},
-    ]
 
 
 class Package:
@@ -162,6 +136,35 @@ async def test_settings_contributions_follow_s18_and_only_declared_instances_are
         assert theme.readies == [("application.settings", {})]
     finally:
         await runtime.shutdown()
+
+
+def test_appearance_and_splash_records_log_and_recover_on_corrupted_or_unwritable_disk(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(host_settings.logger, "warning", lambda message, *args: warnings.append(message % args))
+    appearance = host_settings.AppearanceOrder(tmp_path)
+    splash = host_settings.SplashPreferences(tmp_path)
+    appearance.path.parent.mkdir(parents=True, exist_ok=True)
+    appearance.path.write_text('{"version": 2, "installed": ["a"]}', encoding="utf-8")
+    splash.path.write_text('{"version": 2, "installed": ["a"]}', encoding="utf-8")
+
+    appearance.load()
+    splash.load()
+    assert appearance.installed == []
+    assert splash.installed == []
+    assert any("ignore appearance order" in item for item in warnings)
+    assert any("ignore splash preferences" in item for item in warnings)
+
+    def _raise_read_only(*_args, **_kwargs):
+        raise OSError("read only")
+
+    warnings.clear()
+    monkeypatch.setattr(host_settings.os, "replace", _raise_read_only)
+    appearance.note_installed("pkg.a")
+    splash.note_installed("pkg.a")
+    assert appearance.installed == ["pkg.a"]
+    assert splash.installed == ["pkg.a"]
+    assert any("cannot save appearance order" in item for item in warnings)
+    assert any("cannot save splash preferences" in item for item in warnings)
 
 
 @pytest.mark.parametrize("change,reason", [

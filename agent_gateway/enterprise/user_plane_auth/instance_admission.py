@@ -4,7 +4,8 @@
 
 规则与 user-backend 相同：取授权给该用户或其组织的行，只看启用且未过期的；
 ``login_policy`` 为 ``deny`` 的行进入拒绝集合，其余进入允许集合；结论是允许集合减去
-拒绝集合，为空即不通过，也就是拒绝优先。数据来自可替换的 ``InstanceGrantSource``，
+拒绝集合，为空即不通过，也就是拒绝优先。组织只指用户真正所属的组织，无组织用户的
+占位组织 ``__none__`` 不参与查询。数据来自可替换的 ``InstanceGrantSource``，
 判定本身不依赖数据从哪里读取。
 """
 
@@ -18,6 +19,7 @@ from agent_gateway.enterprise.user_plane_auth.grants import (
     GrantsUnavailable,
     InstanceGrantSource,
 )
+from agent_gateway.enterprise.user_plane_auth.identity_center import NO_ORGANIZATION
 from agent_gateway.enterprise.user_plane_auth.platform_session_authenticator import GROUPS_KEY
 from agent_gateway.extensions.auth.authorization import (
     AuthorizationDecision,
@@ -103,7 +105,12 @@ class InstanceAdmissionAuthorizer:
         principal = request.principal
         if principal is None or not principal.user_id:
             return AuthorizationDecision.deny("not_authenticated", _NOT_ADMITTED)
-        groups = principal.extensions.get(GROUPS_KEY) or {}
+        # 实例授权只按真实组织查询：无组织用户的占位组织不是可以授权的组织。
+        groups = {
+            group_id: name
+            for group_id, name in (principal.extensions.get(GROUPS_KEY) or {}).items()
+            if group_id != NO_ORGANIZATION
+        }
         try:
             rows = await self._source.active_grants(principal.user_id, groups)
         except GrantsUnavailable as exc:

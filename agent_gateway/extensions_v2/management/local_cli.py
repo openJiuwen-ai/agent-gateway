@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from e2a.message import ReqMethod
+from openjiuwen.core.extension.conflicts import StartupConflictPendingError
 
 from agent_gateway.common.extension_cli import METHODS, LocalControl
 from agent_gateway.routing.e2a_proxy import fetch_agent_unary
@@ -35,6 +36,12 @@ async def start_local_cli(runtime: Any) -> LocalControl:
             return await runtime.browser.presentations.start(params)
         if action not in METHODS:
             return _error("INVALID_PARAMS", "不支持的包管理动作。")
+        if action == "install":
+            try:
+                runtime.packages.ensure_install_allowed()
+            except StartupConflictPendingError as exc:
+                locale = "en" if params.get("locale") == "en" else "zh"
+                return {"ok": False, "payload": {"error": exc.message(locale)}}
         if action == "query":
             try:
                 package_id = params.get("package_id")
@@ -112,10 +119,12 @@ def _forward_params(action: str, params: dict[str, Any]) -> dict[str, Any]:
 
     if action == "install":
         raw_paths = params.get("paths")
-        if set(params) != {"paths"} or not isinstance(raw_paths, list) or not raw_paths:
+        if set(params) - {"paths", "locale"} or not isinstance(raw_paths, list) or not raw_paths:
             raise ValueError("install requires paths")
+        if "locale" in params and params["locale"] not in {"zh", "en"}:
+            raise ValueError("invalid locale")
         paths = [_zip_path(value) for value in raw_paths]
-        return {"paths": paths}
+        return {"paths": paths, **({"locale": params["locale"]} if "locale" in params else {})}
     if set(params) - {"package_id"}:
         raise ValueError("only package_id is accepted")
     if "package_id" not in params:

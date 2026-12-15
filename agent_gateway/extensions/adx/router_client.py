@@ -29,7 +29,7 @@ from agent_gateway.extensions.agentos.agentos_router.agentos_authenticator impor
 from agent_gateway.extensions.agentos.agentos_router.registry_client import RegistryClient
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
 from agent_gateway.health_check import HEALTH_CHECK_CHANNEL_ID, HEALTH_CHECK_OK
-from agent_gateway.southbound.orchestration.agent_manager import (
+from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentCreateFailed,
     AgentFailure,
     AgentManager,
@@ -39,7 +39,7 @@ from agent_gateway.southbound.orchestration.agent_manager import (
     classify_failure,
     format_failure,
 )
-from agent_gateway.southbound.orchestration.managed_router import ManagedRouter, resolve_agent_workspace, sandbox_name
+from agent_gateway.southbound.orchestration.managed.router import ManagedRouter, resolve_agent_workspace, sandbox_name
 
 
 logger = logging.getLogger(__name__)

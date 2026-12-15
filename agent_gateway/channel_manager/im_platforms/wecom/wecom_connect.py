@@ -111,7 +111,7 @@ class WecomChannel(BaseChannel):
         self._stopping = False
         self._stream_text_buffers: dict[str, str] = {}
         self._stream_completed_requests: set[str] = set()
-        self._message_storage = MessageStore(api_client=None)
+        self._message_storage = MessageStore()
         self._im_platform_adapter: Any = im_platform_adapter
         # 文件服务
         self._file_service: Any = None

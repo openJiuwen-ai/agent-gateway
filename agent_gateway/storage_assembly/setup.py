@@ -368,6 +368,17 @@ async def start_gateway_storage(
             "[StorageAssembly] cluster_identity cold load skipped",
             exc_info=True,
         )
+    try:
+        from agent_gateway.channel_manager.web.sensitive_mask import (
+            reload_content_masking_from_db,
+        )
+
+        await reload_content_masking_from_db()
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "[StorageAssembly] content_masking_config cold load skipped",
+            exc_info=True,
+        )
 
     # 多副本共享库同步：仅当 overlay 仓库（channel/logging/memory）开启时才启动轮询，
     # 让其它存活副本无需重建即可感知 logging / channel 等配置变更；repositories 关闭时

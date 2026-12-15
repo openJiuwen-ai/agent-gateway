@@ -17,12 +17,14 @@ from __future__ import annotations
 
 import logging
 import urllib.parse
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 from agent_gateway.extensions.auth.common import (
     extract_token_from_path_and_headers,
+    header_values,
     headers_to_dict,
 )
 from agent_gateway.extensions.auth.credential_authenticator import (
@@ -31,7 +33,11 @@ from agent_gateway.extensions.auth.credential_authenticator import (
     CredentialAuthenticator,
 )
 from agent_gateway.extensions.auth.gate import GateDecision, GateRequest
-from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract, IdentitySource
+from agent_gateway.extensions.auth.identity import (
+    AuthMethod,
+    IdentityContract,
+    IdentitySource,
+)
 
 # Web/TUI 连接的身份是握手时声明的 user_id（query / X-User-Id）；IAM 启用时须属于该 token。
 _DECLARED_IDENTITY_CHANNELS = frozenset({ChannelType.WEB.value, ChannelType.CLI.value})
@@ -42,18 +48,6 @@ _WEB = ChannelType.WEB.value
 def _header_user_id(headers: Mapping[str, str]) -> str:
     lowered = {str(k).lower(): str(v or "") for k, v in headers.items()}
     return str(lowered.get("x-user-id", "") or "").strip()
-
-
-def _header_values(headers: Any, name: str) -> list[str]:
-    """Every value of one header, repeats included, from any header container in use."""
-    for getter in ("getlist", "get_all"):  # Starlette (Web), websockets (TUI)
-        get_values = getattr(headers, getter, None)
-        if callable(get_values):
-            return [str(value) for value in get_values(name)]
-    items = getattr(headers, "items", None)
-    if not callable(items):
-        return []
-    return [str(value) for key, value in items() if str(key).lower() == name.lower()]
 
 
 def _query_user_id(path: str) -> str:
@@ -177,12 +171,12 @@ class IamTokenAuthenticator:
             query_values = urllib.parse.parse_qs(urllib.parse.urlparse(request.path).query).get(
                 "user_id", []
             )
-            header_values = _header_values(request.headers, "x-user-id")
-            if len(query_values) > 1 or len(header_values) > 1:
+            declared_headers = header_values(request.headers, "x-user-id")
+            if len(query_values) > 1 or len(declared_headers) > 1:
                 self._refuse_declared_user(result.user_id, "AMBIGUOUS_USER_ID", channel, remote)
                 return GateDecision.deny("user_id 声明不唯一", "AMBIGUOUS_USER_ID")
             declared_query = query_values[0].strip() if query_values else ""
-            declared_header = header_values[0].strip() if header_values else ""
+            declared_header = declared_headers[0].strip() if declared_headers else ""
             declared = {value for value in (declared_query, declared_header) if value}
             if not declared <= {username}:
                 self._refuse_declared_user(

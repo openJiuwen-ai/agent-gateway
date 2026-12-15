@@ -159,6 +159,21 @@ async def test_resolve_member_by_user_skips_godview():
     assert reg.resolve_member_by_user("feishu", "default", "ou_user1") is None
 
 
+@pytest.mark.asyncio
+async def test_resolve_member_by_user_prefers_matching_chat_id_and_falls_back():
+    """同一用户在多个群聊/私聊持有不同席位时，优先精确匹配 chat_id，未命中时回退首条真实席位。"""
+    reg = SessionSharingRegistry()
+    await _register(reg, "sess_p2p", "reviewer-1", "feishu", "ou_user1", "oc_p2p")
+    await _register(reg, "sess_grp", "reviewer-2", "feishu", "ou_user1", "oc_group")
+
+    assert reg.resolve_member_by_user(
+        "feishu", "default", "ou_user1", chat_id="oc_group",
+    ) == ("sess_grp", "reviewer-2")
+    assert reg.resolve_member_by_user(
+        "feishu", "default", "ou_user1", chat_id="oc_other",
+    ) == ("sess_p2p", "reviewer-1")
+
+
 # ---------- Fix 3: lookup_by_identity（/exit team_name 一致性校验的基础） ----------
 #
 # /exit 带完整 session_ref 时，handler 用 lookup_by_identity 按

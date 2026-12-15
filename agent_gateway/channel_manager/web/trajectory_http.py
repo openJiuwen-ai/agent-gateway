@@ -18,30 +18,31 @@ import re
 import tempfile
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import IO, TYPE_CHECKING, Any
-from urllib.parse import SplitResult, urlsplit
 
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from agent_gateway.common.protocol_methods import ReqMethod
 
+from agent_gateway.channel_manager.web.web_http_proxy import (
+    NO_STORE_HEADERS,
+    TRAJECTORY_API_PREFIX,
+    error_response,
+    error_status,
+    json_response,
+    validate_http_origin,
+)
 from agent_gateway.common.mode_matrix import (
     canonicalize_mode_text,
     is_single_agent_mode,
     is_team_mode,
 )
 from agent_gateway.common.protocol_ids import is_valid_session_id
-from agent_gateway.common.security.ws_origin import (
-    get_allowed_origin_hosts,
-    is_allowed_browser_origin,
-    is_origin_check_enabled,
-)
+from agent_gateway.common.protocol_methods import ReqMethod
 
 if TYPE_CHECKING:
     from agent_gateway.channel_manager.web.web_connect import WebChannel
 
 logger = logging.getLogger(__name__)
 
-TRAJECTORY_API_PREFIX = "/api/trajectory"
 # The one entry of an archive zip: the store's archive lines, one JSON object
 # per line, in the order the store yields them.
 TRAJECTORY_ARCHIVE_ENTRY_NAME = "trajectory.jsonl"
@@ -50,7 +51,6 @@ _ARCHIVE_SPOOL_MAX_BYTES = 16 * 1024 * 1024
 _ARCHIVE_READ_CHUNK_BYTES = 64 * 1024
 _TRACE_ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 _SPAN_ID_PATTERN = re.compile(r"^[0-9a-f]{16}$")
-_NO_STORE_HEADERS = {"Cache-Control": "no-store"}
 _MAX_SQLITE_INTEGER = (1 << 63) - 1
 # Frames are far smaller than records, so a catch-up page carries more of
 # them: a reader returning after a disconnect closes the gap in few
@@ -71,33 +71,6 @@ TrajectoryFetch = Callable[
     [ReqMethod, dict[str, Any], str | None],
     Awaitable[tuple[bool, dict[str, Any]]],
 ]
-_UNAVAILABLE_CODES = frozenset(
-    {
-        "SERVICE_UNAVAILABLE",
-        "RUNTIME_WARMING",
-        "RUNTIME_DRAINING",
-        "RUNTIME_FAILED",
-        "RUNTIME_QUEUE_FULL",
-        "REQUEST_CANCELLED",
-    },
-)
-_TIMEOUT_CODE = "AGENT_SERVER_TIMEOUT"
-
-
-def error_status(code: str, reported_status: Any = None) -> int:
-    """Return the HTTP status carried on an AgentServer error payload.
-
-    Trajectory errors include ``status``. Transport failures that never reach
-    the reader are mapped from ``code``. Anything else is 500.
-    """
-    if isinstance(reported_status, int) and not isinstance(reported_status, bool) and 100 <= reported_status <= 599:
-        return reported_status
-    if code in _UNAVAILABLE_CODES:
-        return 503
-    if code == _TIMEOUT_CODE:
-        return 504
-    logger.warning("[trajectory] error payload has no usable status, using 500: code=%s", code)
-    return 500
 
 
 class TrajectoryHttpService:
@@ -130,9 +103,9 @@ class TrajectoryHttpService:
         if error is not None:
             return error
         if after_revision < 0:
-            return _error_response("after_revision must be >= 0", "BAD_REQUEST", 400)
+            return error_response("after_revision must be >= 0", "BAD_REQUEST", 400)
         if after_revision > _MAX_SQLITE_INTEGER:
-            return _error_response("after_revision is too large", "BAD_REQUEST", 400)
+            return error_response("after_revision is too large", "BAD_REQUEST", 400)
         return await self._json_query(
             ReqMethod.TRAJECTORY_SUBJECTS_LIST,
             {"session_id": session_id, "after_revision": after_revision},
@@ -169,7 +142,7 @@ class TrajectoryHttpService:
         if not ok:
             return _failure(payload)
         if not payload.get("chunked"):
-            return _error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
+            return error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
         export_id = str(payload.get("export_id") or "")
         spool = tempfile.SpooledTemporaryFile(max_size=_ARCHIVE_SPOOL_MAX_BYTES)
         try:
@@ -182,13 +155,13 @@ class TrajectoryHttpService:
         except Exception:
             spool.close()
             logger.exception("Trajectory archive query failed: session_id=%s", session_id)
-            return _error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
+            return error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
         return StreamingResponse(
             _iter_spooled_chunks(spool),
             status_code=200,
             media_type="application/zip",
             headers={
-                **_NO_STORE_HEADERS,
+                **NO_STORE_HEADERS,
                 "Content-Length": str(size),
                 "Content-Disposition": (
                     f'attachment; filename="trajectory-{session_id}.trajectory.zip"'
@@ -241,13 +214,13 @@ class TrajectoryHttpService:
             return error
         normalized_subject_id = str(subject_id or "").strip()
         if not normalized_subject_id or len(normalized_subject_id) > 256:
-            return _error_response("invalid subject_id", "BAD_REQUEST", 400)
+            return error_response("invalid subject_id", "BAD_REQUEST", 400)
         if since_revision < 0:
-            return _error_response("since_revision must be >= 0", "BAD_REQUEST", 400)
+            return error_response("since_revision must be >= 0", "BAD_REQUEST", 400)
         if since_revision > _MAX_SQLITE_INTEGER:
-            return _error_response("since_revision is too large", "BAD_REQUEST", 400)
+            return error_response("since_revision is too large", "BAD_REQUEST", 400)
         if not 1 <= limit <= 1000:
-            return _error_response("limit must be between 1 and 1000", "BAD_REQUEST", 400)
+            return error_response("limit must be between 1 and 1000", "BAD_REQUEST", 400)
         return await self._json_query(
             ReqMethod.TRAJECTORY_SUBJECT_GET,
             {
@@ -272,11 +245,11 @@ class TrajectoryHttpService:
         if error is not None:
             return error
         if since_frame_seq < 0:
-            return _error_response("since_frame_seq must be >= 0", "BAD_REQUEST", 400)
+            return error_response("since_frame_seq must be >= 0", "BAD_REQUEST", 400)
         if since_frame_seq > _MAX_SQLITE_INTEGER:
-            return _error_response("since_frame_seq is too large", "BAD_REQUEST", 400)
+            return error_response("since_frame_seq is too large", "BAD_REQUEST", 400)
         if not 1 <= limit <= _MAX_FRAME_PAGE:
-            return _error_response(
+            return error_response(
                 f"limit must be between 1 and {_MAX_FRAME_PAGE}",
                 "BAD_REQUEST",
                 400,
@@ -306,15 +279,15 @@ class TrajectoryHttpService:
         requested = [str(value or "").strip() for value in seq_hashes]
         requested = [value for value in requested if value]
         if not requested:
-            return _error_response("at least one sequence hash is required", "BAD_REQUEST", 400)
+            return error_response("at least one sequence hash is required", "BAD_REQUEST", 400)
         if len(requested) > _MAX_SEQUENCE_REQUEST:
-            return _error_response(
+            return error_response(
                 f"at most {_MAX_SEQUENCE_REQUEST} sequences per request",
                 "BAD_REQUEST",
                 400,
             )
         if any(_SEQUENCE_HASH_PATTERN.fullmatch(value) is None for value in requested):
-            return _error_response("invalid sequence hash", "BAD_REQUEST", 400)
+            return error_response("invalid sequence hash", "BAD_REQUEST", 400)
         return await self._json_query(
             ReqMethod.TRAJECTORY_SEQUENCES_GET,
             {
@@ -339,9 +312,9 @@ class TrajectoryHttpService:
         normalized_trace_id = str(trace_id or "").strip().lower()
         normalized_span_id = str(span_id or "").strip().lower()
         if _TRACE_ID_PATTERN.fullmatch(normalized_trace_id) is None:
-            return _error_response("invalid trace_id", "BAD_REQUEST", 400)
+            return error_response("invalid trace_id", "BAD_REQUEST", 400)
         if _SPAN_ID_PATTERN.fullmatch(normalized_span_id) is None:
-            return _error_response("invalid span_id", "BAD_REQUEST", 400)
+            return error_response("invalid span_id", "BAD_REQUEST", 400)
         ok, payload = await self._call(
             ReqMethod.TRAJECTORY_RAW_GET,
             {
@@ -361,7 +334,7 @@ class TrajectoryHttpService:
             content=raw,
             status_code=200,
             headers={
-                **_NO_STORE_HEADERS,
+                **NO_STORE_HEADERS,
                 "Content-Type": "application/json; charset=utf-8",
             },
         )
@@ -369,7 +342,7 @@ class TrajectoryHttpService:
     async def _validate_access(self, session_id: str, user_id: str | None) -> Response | None:
         normalized_session_id = str(session_id or "").strip()
         if normalized_session_id != session_id or not is_valid_session_id(normalized_session_id):
-            return _error_response("invalid session_id", "BAD_REQUEST", 400)
+            return error_response("invalid session_id", "BAD_REQUEST", 400)
         try:
             metadata = await self._metadata_loader(normalized_session_id, user_id)
         except Exception:
@@ -377,17 +350,17 @@ class TrajectoryHttpService:
                 "Trajectory session metadata lookup failed: session_id=%s",
                 normalized_session_id,
             )
-            return _error_response(
+            return error_response(
                 "session lookup failed",
                 "SESSION_LOOKUP_FAILED",
                 500,
             )
         if not metadata:
-            return _error_response("session not found", "NOT_FOUND", 404)
+            return error_response("session not found", "NOT_FOUND", 404)
         raw_mode = metadata.get("mode")
         raw_mode_value = getattr(raw_mode, "value", raw_mode)
         if not isinstance(raw_mode_value, str) or not raw_mode_value.strip():
-            return _error_response(
+            return error_response(
                 "trajectory UI supports known Agent sessions only",
                 "UNSUPPORTED_SESSION_MODE",
                 403,
@@ -397,7 +370,7 @@ class TrajectoryHttpService:
         single_agent_session = is_single_agent_mode(normalized_mode) and not team_name
         team_session = is_team_mode(normalized_mode) and bool(team_name)
         if not single_agent_session and not team_session:
-            return _error_response(
+            return error_response(
                 "trajectory UI supports Agent and Team sessions only",
                 "UNSUPPORTED_SESSION_MODE",
                 403,
@@ -422,14 +395,14 @@ class TrajectoryHttpService:
                 return exc.response
             except Exception:
                 logger.exception("[trajectory] chunked JSON body was not an object")
-                return _error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
+                return error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
             if not isinstance(body, dict):
-                return _error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
-            return _json_response(body)
+                return error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
+            return json_response(body)
         result = payload.get("result")
         if not isinstance(result, dict):
-            return _error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
-        return _json_response(result)
+            return error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
+        return json_response(result)
 
     async def _call(
         self,
@@ -450,7 +423,7 @@ class TrajectoryHttpService:
         if not payload.get("chunked"):
             encoded = payload.get("raw_b64")
             if not isinstance(encoded, str):
-                raise _QueryFailed(_error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500))
+                raise _QueryFailed(error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500))
             return base64.b64decode(encoded)
         export_id = str(payload.get("export_id") or "")
         buffer = io.BytesIO()
@@ -475,7 +448,7 @@ class TrajectoryHttpService:
                     raise _QueryFailed(_failure(payload))
                 encoded = payload.get("data")
                 if not isinstance(encoded, str):
-                    raise _QueryFailed(_error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500))
+                    raise _QueryFailed(error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500))
                 target.write(base64.b64decode(encoded))
                 chunks += 1
                 if payload.get("done"):
@@ -491,11 +464,11 @@ class TrajectoryHttpService:
                         offset,
                     )
                     raise _QueryFailed(
-                        _error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
+                        error_response("trajectory query failed", "TRAJECTORY_QUERY_FAILED", 500)
                     )
                 if chunks >= _MAX_BLOB_CHUNKS:
                     raise _QueryFailed(
-                        _error_response(
+                        error_response(
                             "trajectory export exceeds the chunk limit",
                             "TRAJECTORY_EXPORT_TOO_LARGE",
                             500,
@@ -516,10 +489,15 @@ class _QueryFailed(Exception):
 
 def _failure(payload: Mapping[str, Any]) -> JSONResponse:
     code = str(payload.get("code") or "TRAJECTORY_QUERY_FAILED")
-    return _error_response(
+    return error_response(
         str(payload.get("error") or "trajectory query failed"),
         code,
-        error_status(code, payload.get("status")),
+        error_status(
+            code,
+            payload.get("status"),
+            log_logger=logger,
+            log_label="trajectory",
+        ),
     )
 
 
@@ -623,16 +601,16 @@ def attach_trajectory_routes(
 
         verdict = await guard_user_plane_request(request)
         if verdict is not None and not verdict.allowed:
-            return _error_response(verdict.message, verdict.code, verdict.status)
+            return error_response(verdict.message, verdict.code, verdict.status)
         if verdict is not None:
             request.state.agentos_user_id = verdict.identity.user_id
         try:
             response = await call_next(request)
         except FileApiUserMismatch:
-            return _error_response("user_id 与 token 不匹配", "USER_MISMATCH", 403)
+            return error_response("user_id 与 token 不匹配", "USER_MISMATCH", 403)
         except Exception:
             logger.exception("Unhandled trajectory HTTP request failure: path=%s", path)
-            return _error_response(
+            return error_response(
                 "trajectory request failed",
                 "TRAJECTORY_REQUEST_FAILED",
                 500,
@@ -641,19 +619,19 @@ def attach_trajectory_routes(
             getattr(request.state, "trajectory_route_handled", False)
         )
         if response.status_code == 404 and not route_handled:
-            return _error_response("trajectory route not found", "NOT_FOUND", 404)
+            return error_response("trajectory route not found", "NOT_FOUND", 404)
         if response.status_code == 405 and not route_handled:
-            error_response = _error_response(
+            not_allowed_response = error_response(
                 "trajectory method not allowed",
                 "METHOD_NOT_ALLOWED",
                 405,
             )
             allowed_methods = response.headers.get("allow")
             if allowed_methods:
-                error_response.headers["Allow"] = allowed_methods
-            return error_response
+                not_allowed_response.headers["Allow"] = allowed_methods
+            return not_allowed_response
         if response.status_code == 422:
-            return _error_response("invalid trajectory request", "BAD_REQUEST", 400)
+            return error_response("invalid trajectory request", "BAD_REQUEST", 400)
         response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -665,12 +643,12 @@ def attach_trajectory_routes(
     ) -> Response:
         """List the execution subjects that own a chain in one session."""
         request.state.trajectory_route_handled = True
-        origin_error = _validate_http_origin(request)
+        origin_error = validate_http_origin(request)
         if origin_error is not None:
             return origin_error
         parsed_after = _parse_integer_query(after_revision)
         if parsed_after is None:
-            return _error_response("after_revision must be an integer", "BAD_REQUEST", 400)
+            return error_response("after_revision must be an integer", "BAD_REQUEST", 400)
         return await service.list_subjects(
             session_id,
             after_revision=parsed_after,
@@ -687,19 +665,19 @@ def attach_trajectory_routes(
     ) -> Response:
         """Read one page of a session's stream frames, in commit order."""
         request.state.trajectory_route_handled = True
-        origin_error = _validate_http_origin(request)
+        origin_error = validate_http_origin(request)
         if origin_error is not None:
             return origin_error
         parsed_since = _parse_integer_query(since_frame_seq)
         parsed_limit = _parse_integer_query(limit)
         if parsed_since is None:
-            return _error_response(
+            return error_response(
                 "since_frame_seq must be an integer",
                 "BAD_REQUEST",
                 400,
             )
         if parsed_limit is None:
-            return _error_response("limit must be an integer", "BAD_REQUEST", 400)
+            return error_response("limit must be an integer", "BAD_REQUEST", 400)
         return await service.get_stream_frames(
             session_id,
             since_frame_seq=parsed_since,
@@ -716,12 +694,12 @@ def attach_trajectory_routes(
     ) -> Response:
         """Resolve content-addressed chains a reader no longer holds."""
         request.state.trajectory_route_handled = True
-        origin_error = _validate_http_origin(request)
+        origin_error = validate_http_origin(request)
         if origin_error is not None:
             return origin_error
         parsed_since = _parse_integer_query(since_revision)
         if parsed_since is None:
-            return _error_response("since_revision must be an integer", "BAD_REQUEST", 400)
+            return error_response("since_revision must be an integer", "BAD_REQUEST", 400)
         requested = [value for value in hashes.split(",") if value]
         return await service.get_sequences(
             session_id,
@@ -737,7 +715,7 @@ def attach_trajectory_routes(
     ) -> Response:
         """Export all current trajectory records for one session as a zip archive."""
         request.state.trajectory_route_handled = True
-        origin_error = _validate_http_origin(request)
+        origin_error = validate_http_origin(request)
         if origin_error is not None:
             return origin_error
         return await service.export_archive(session_id, user_id=_request_user_id(request))
@@ -749,7 +727,7 @@ def attach_trajectory_routes(
     ) -> Response:
         """Read the retention checkpoints a session's views seed themselves from."""
         request.state.trajectory_route_handled = True
-        origin_error = _validate_http_origin(request)
+        origin_error = validate_http_origin(request)
         if origin_error is not None:
             return origin_error
         return await service.get_checkpoints(session_id, user_id=_request_user_id(request))
@@ -761,7 +739,7 @@ def attach_trajectory_routes(
     ) -> Response:
         """Read session-complete cumulative request usage."""
         request.state.trajectory_route_handled = True
-        origin_error = _validate_http_origin(request)
+        origin_error = validate_http_origin(request)
         if origin_error is not None:
             return origin_error
         return await service.get_session_usage(session_id, user_id=_request_user_id(request))
@@ -778,19 +756,19 @@ def attach_trajectory_routes(
     ) -> Response:
         """Read one page of an execution subject's chain, in commit order."""
         request.state.trajectory_route_handled = True
-        origin_error = _validate_http_origin(request)
+        origin_error = validate_http_origin(request)
         if origin_error is not None:
             return origin_error
         parsed_since_revision = _parse_integer_query(since_revision)
         parsed_limit = _parse_integer_query(limit)
         if parsed_since_revision is None:
-            return _error_response(
+            return error_response(
                 "since_revision must be an integer",
                 "BAD_REQUEST",
                 400,
             )
         if parsed_limit is None:
-            return _error_response("limit must be an integer", "BAD_REQUEST", 400)
+            return error_response("limit must be an integer", "BAD_REQUEST", 400)
         return await service.get_subject(
             session_id,
             subject_id,
@@ -810,7 +788,7 @@ def attach_trajectory_routes(
     ) -> Response:
         """Read one lossless raw OTLP record."""
         request.state.trajectory_route_handled = True
-        origin_error = _validate_http_origin(request)
+        origin_error = validate_http_origin(request)
         if origin_error is not None:
             return origin_error
         return await service.get_raw_record(
@@ -853,106 +831,6 @@ def _parse_integer_query(value: str) -> int | None:
     return parsed if parsed <= _MAX_SQLITE_INTEGER else None
 
 
-def _is_malformed_raw_host(raw_host: str) -> bool:
-    """Return whether a raw Host header value is unusable before parsing."""
-    if not raw_host or len(raw_host) > 512:
-        return True
-    if not raw_host.isascii() or raw_host.endswith(":"):
-        return True
-    has_control_character = any(
-        character.isspace() or ord(character) < 32 or ord(character) == 127
-        for character in raw_host
-    )
-    if has_control_character:
-        return True
-    return any(
-        separator in raw_host
-        for separator in ("/", "\\", "?", "#", "@", ",")
-    )
-
-
-def _has_unexpected_host_parts(parsed_host: SplitResult) -> bool:
-    """Return whether a parsed Host authority carries non-authority parts."""
-    if parsed_host.username is not None or parsed_host.password is not None:
-        return True
-    return bool(parsed_host.path or parsed_host.query or parsed_host.fragment)
-
-
-def _request_host_name(request: Request) -> str | None:
-    """Return a canonical Host hostname without trusting forwarding headers."""
-    host_values = request.headers.getlist("host")
-    if len(host_values) != 1:
-        return None
-    raw_host = str(host_values[0] or "").strip()
-    if _is_malformed_raw_host(raw_host):
-        return None
-    try:
-        parsed_host = urlsplit(f"//{raw_host}")
-        hostname = parsed_host.hostname
-        parsed_host.port
-    except ValueError:
-        return None
-    if hostname is None or _has_unexpected_host_parts(parsed_host):
-        return None
-    normalized_hostname = hostname.lower().rstrip(".")
-    if not normalized_hostname or not normalized_hostname.isascii():
-        return None
-    return None if "%" in normalized_hostname else normalized_hostname
-
-
-def _is_allowed_request_host(request: Request) -> bool:
-    """Return whether the browser-facing Host belongs to the configured allowlist."""
-    hostname = _request_host_name(request)
-    if hostname is None:
-        return False
-    allowed_hosts = {
-        host.lower().rstrip(".")
-        for host in get_allowed_origin_hosts()
-        if host.lower().rstrip(".") != "none"
-    }
-    return hostname in allowed_hosts
-
-
-def _validate_http_origin(request: Request) -> Response | None:
-    """Apply the WebChannel browser-origin gate to sensitive trace reads."""
-    if not is_origin_check_enabled():
-        return None
-    fetch_site = str(request.headers.get("sec-fetch-site") or "").strip().lower()
-    if fetch_site == "cross-site":
-        logger.warning(
-            "Trajectory HTTP cross-site request rejected: path=%s host=%s",
-            request.url.path,
-            request.headers.get("host"),
-        )
-        return _error_response("origin not allowed", "FORBIDDEN_ORIGIN", 403)
-    origin = request.headers.get("origin")
-    if origin is not None and is_allowed_browser_origin(origin):
-        return None
-    referer = request.headers.get("referer")
-    if origin is None and _is_allowed_request_host(request):
-        fetch_metadata_allows = fetch_site in {"same-origin", "none"}
-        referer_allows = (
-            not fetch_site
-            and referer is not None
-            and is_allowed_browser_origin(referer)
-        )
-        non_browser_allows = (
-            not fetch_site
-            and referer is None
-            and is_allowed_browser_origin(None)
-        )
-        if fetch_metadata_allows or referer_allows or non_browser_allows:
-            return None
-    logger.warning(
-        "Trajectory HTTP request rejected: path=%s host=%s origin=%s fetch_site=%s",
-        request.url.path,
-        request.headers.get("host"),
-        origin,
-        fetch_site,
-    )
-    return _error_response("origin not allowed", "FORBIDDEN_ORIGIN", 403)
-
-
 def _iter_spooled_chunks(spool: IO[bytes]) -> Iterator[bytes]:
     """Read a spooled archive in chunks, closing it once the body is done."""
     try:
@@ -963,26 +841,6 @@ def _iter_spooled_chunks(spool: IO[bytes]) -> Iterator[bytes]:
             yield chunk
     finally:
         spool.close()
-
-
-def _json_response(content: dict[str, Any], status_code: int = 200) -> JSONResponse:
-    return JSONResponse(
-        content=content,
-        status_code=status_code,
-        headers=_NO_STORE_HEADERS,
-    )
-
-
-def _error_response(error: str, code: str, status_code: int) -> JSONResponse:
-    return _json_response(
-        {"error": error, "code": code},
-        status_code=status_code,
-    )
-
-
-def validate_http_origin(request: Request) -> Response | None:
-    """Apply the shared browser-origin gate; ``None`` means the request may proceed."""
-    return _validate_http_origin(request)
 
 
 async def load_session_metadata(

@@ -14,7 +14,7 @@ from agent_gateway.southbound.contracts import (
 )
 from agent_gateway.southbound.control.interfaces import DelegatedControl, ManagedControl, StaticControl
 from agent_gateway.southbound.data.interfaces import DataTransport, PushTransport, TunnelTransport
-from agent_gateway.southbound.orchestration.interfaces import RouteRequest, RouteSelection
+from agent_gateway.southbound.orchestration.static.router import RouteRequest, RouteSelection
 
 
 def test_target_snapshot_distinguishes_generation_and_hides_credentials():

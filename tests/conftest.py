@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import tempfile
 from ipaddress import IPv4Address
 from pathlib import Path
 from socket import INADDR_LOOPBACK
@@ -71,55 +70,3 @@ def _isolate_gateway_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Ge
         for attr in path_caches:
             if hasattr(paths, attr):
                 setattr(paths, attr, None)
-
-
-@pytest.fixture
-def temp_workspace() -> Generator[Path, None, None]:
-    """Create a temporary workspace directory for testing."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        workspace = Path(tmpdir)
-        (workspace / "config").mkdir(parents=True, exist_ok=True)
-        (workspace / "workspace").mkdir(parents=True, exist_ok=True)
-        (workspace / "workspace" / "agent").mkdir(parents=True, exist_ok=True)
-        (workspace / "workspace" / "agent" / "skills").mkdir(parents=True, exist_ok=True)
-        (workspace / "logs").mkdir(parents=True, exist_ok=True)
-        yield workspace
-
-
-@pytest.fixture
-def temp_config_file(temp_workspace: Path) -> Generator[Path, None, None]:
-    """Create a temporary config.yaml file."""
-    config_content = """
-# Test configuration
-model:
-  provider: "test_provider"
-  name: "test_model"
-  api_base: "https://test.api.com"
-  api_key: "${TEST_API_KEY:-default_key}"
-
-channels:
-  web:
-    enabled: true
-
-react:
-  evolution:
-    skill_evolution: true
-    auto_save: false
-
-heartbeat:
-  every: "30 * * * *"
-  target: "web"
-"""
-    config_file = temp_workspace / "config" / "config.yaml"
-    config_file.write_text(config_content, encoding="utf-8")
-    yield config_file
-
-
-@pytest.fixture
-def mock_env_vars(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Set up mock environment variables."""
-    monkeypatch.setenv("MODEL_PROVIDER", "test_provider")
-    monkeypatch.setenv("MODEL_NAME", "test_model")
-    monkeypatch.setenv("API_BASE", "https://test.api.com")
-    monkeypatch.setenv("API_KEY", "test_api_key")
-    monkeypatch.setenv("LOG_LEVEL", "DEBUG")

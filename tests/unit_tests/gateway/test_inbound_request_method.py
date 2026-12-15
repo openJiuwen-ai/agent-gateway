@@ -12,6 +12,7 @@ import pytest
 
 from e2a.message import Message
 
+from agent_gateway.application import inbound
 from agent_gateway.application.inbound import (
     MessagePreprocessor,
     _normalize_gateway_message,
@@ -58,12 +59,10 @@ def test_normalize_still_accepts_enum_method() -> None:
 
 
 @pytest.mark.asyncio
-async def test_forward_delivers_unknown_method_string() -> None:
-    preprocessor = MessagePreprocessor(
-        refresh_credentials=_noop,
-        normalize=_normalize_gateway_message,
-        inject_work_mode=lambda _msg: None,
-    )
+async def test_forward_delivers_unknown_method_string(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(inbound, "_refresh_expired_login_credential", _noop)
+    monkeypatch.setattr(inbound, "_inject_session_work_mode", lambda _msg: None)
+    preprocessor = MessagePreprocessor()
     manager = _ChannelManager()
 
     await preprocessor.forward(_message("team.brand.new"), manager)
@@ -73,12 +72,12 @@ async def test_forward_delivers_unknown_method_string() -> None:
 
 
 @pytest.mark.asyncio
-async def test_for_channel_routes_unknown_method_string_as_passthrough() -> None:
-    preprocessor = MessagePreprocessor(
-        refresh_credentials=_noop,
-        normalize=_normalize_gateway_message,
-        inject_work_mode=lambda _msg: None,
-    )
+async def test_for_channel_routes_unknown_method_string_as_passthrough(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(inbound, "_refresh_expired_login_credential", _noop)
+    monkeypatch.setattr(inbound, "_inject_session_work_mode", lambda _msg: None)
+    preprocessor = MessagePreprocessor()
     manager = _ChannelManager()
     handle = preprocessor.for_channel(
         manager,
@@ -97,11 +96,7 @@ async def test_for_channel_routes_unknown_method_string_as_passthrough() -> None
 
 @pytest.mark.asyncio
 async def test_for_channel_skips_local_and_denied_methods() -> None:
-    preprocessor = MessagePreprocessor(
-        refresh_credentials=_noop,
-        normalize=_normalize_gateway_message,
-        inject_work_mode=lambda _msg: None,
-    )
+    preprocessor = MessagePreprocessor()
     manager = _ChannelManager()
     handle = preprocessor.for_channel(
         manager,
@@ -117,18 +112,18 @@ async def test_for_channel_skips_local_and_denied_methods() -> None:
 
 
 @pytest.mark.asyncio
-async def test_for_channel_injects_work_mode_for_session_create() -> None:
+async def test_for_channel_injects_work_mode_for_session_create(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     injected: list[Message] = []
 
     def _inject(msg: Message) -> None:
         injected.append(msg)
         msg.params["work_mode"] = "code"
 
-    preprocessor = MessagePreprocessor(
-        refresh_credentials=_noop,
-        normalize=_normalize_gateway_message,
-        inject_work_mode=_inject,
-    )
+    monkeypatch.setattr(inbound, "_refresh_expired_login_credential", _noop)
+    monkeypatch.setattr(inbound, "_inject_session_work_mode", _inject)
+    preprocessor = MessagePreprocessor()
     manager = _ChannelManager()
     handle = preprocessor.for_channel(
         manager,

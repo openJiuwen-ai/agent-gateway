@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import pytest
 
 from e2a.message import EventType, Message
-from agent_gateway.im_pipeline.im_outbound import IMOutboundPipeline
+from agent_gateway.im_pipeline.outbound import IMOutboundPipeline
 
 
 @dataclass

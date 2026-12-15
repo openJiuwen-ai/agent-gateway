@@ -5,6 +5,7 @@
 import json
 
 import pytest
+from e2a.message import ReqMethod
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.req_method_routing import (
@@ -94,6 +95,10 @@ def test_personal_edition_does_not_register_team_control(monkeypatch):
 
     monkeypatch.setattr(edition, "is_enterprise", lambda: False)
     assert WebChannel._parse_req_method("team.create") is None
+
+
+def test_known_method_uses_registered_member():
+    assert WebChannel._parse_req_method(ReqMethod.CHAT_SEND.value) is ReqMethod.CHAT_SEND
 
 
 def test_enterprise_edition_registers_team_control(monkeypatch):

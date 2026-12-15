@@ -1,5 +1,7 @@
 # Local Validation Guide
 
+For throughput and directional latency, use the separate [Gateway forwarding benchmark](gateway-forwarding-perf.md).
+
 Validate `agent-gateway` locally with a mock AgentServer: startup, downstream connection, and the upstream WebSocket round trip.
 
 - **Downstream (South)**: AgentServer WebSocket; this guide uses a mock service instead of a real AgentServer.

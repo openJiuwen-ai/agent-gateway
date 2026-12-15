@@ -6,8 +6,11 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from agent_gateway.config.channel.repository import ChannelConfigRepository
-from agent_gateway.storage.async_bridge import run_awaitable
+from agent_gateway.config.channel.repository import (
+    ChannelConfigRepository,
+    find_xiaoyi_app,
+)
+from agent_gateway.storage.async_bridge import schedule_awaitable
 
 _repo: ChannelConfigRepository | None = None
 
@@ -28,12 +31,7 @@ def clear_channel_config_repository() -> None:
 
 def schedule_channel_config(awaitable: Any) -> None:
     """同步调用方把持久化丢到当前 loop；没有 loop 时阻塞跑完。"""
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        run_awaitable(awaitable)
-        return
-    loop.create_task(awaitable)
+    schedule_awaitable(awaitable)
 
 
 async def update_channel_in_config(channel_id: str, conf: dict[str, Any]) -> None:
@@ -115,7 +113,12 @@ async def update_xiaoyi_runtime_in_config(
     if repo is None:
         from agent_gateway.common.config import update_xiaoyi_runtime_in_config as _yaml
 
-        _yaml(conf, api_id=api_id, agent_id=agent_id)
+        _yaml(
+            conf,
+            api_id=api_id,
+            agent_id=agent_id,
+            app_writer=find_xiaoyi_app,
+        )
         return
     await repo.update_xiaoyi_runtime(conf, api_id=api_id, agent_id=agent_id)
 

@@ -12,11 +12,10 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from starlette.datastructures import Headers, QueryParams
 
-from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web import web_channel_app
 from agent_gateway.channel_manager.web import web_connect as connect_mod
 from agent_gateway.channel_manager.web.web_channel_app import _serve_channel_websocket
-from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+from agent_gateway.channel_manager.web.web_connect import WebChannel
 from agent_gateway.enterprise.user_plane_auth import user_plane_gate as gate_mod
 from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
     RecheckVerdict,
@@ -25,6 +24,7 @@ from agent_gateway.enterprise.user_plane_auth.user_plane_gate import (
     UserPlaneVerdict,
 )
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract, IdentitySource
+from tests.unit_tests.channel._web_channel_factory import make_web_channel
 from tests.unit_tests.channel.test_web_a4p_identity import Socket
 from tests.unit_tests.gateway.test_web_http_user_plane import _FakeGate, _identity
 
@@ -43,7 +43,7 @@ def _websocket(headers: dict | None = None, query: str = "bot_id=bot-1", path: s
 
 
 def _channel() -> WebChannel:
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel.handle_connection = AsyncMock()
     return channel
 

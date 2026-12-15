@@ -50,6 +50,9 @@ if TYPE_CHECKING:
 def register_event_types(bus: ExtensionEventBus, runtime: GatewayRuntime) -> None:
     """Register event types and their CORE handlers."""
 
+    from agent_gateway.extensions_v2.business_runtime import register_business_events
+
+    register_business_events(bus)
     runtime.webui.register_event_types(bus)
     register_gateway_request_events(bus, build_request_core_handler())
     register_gateway_handshake_events(bus, build_gateway_handshake_core_handler())

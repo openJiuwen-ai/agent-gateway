@@ -8,6 +8,8 @@
   两处都没有时拒绝。
 - 身份中心返回 401 或 403 时拒绝，结论的 ``extensions["status"]`` 记下原状态码，
   由接入处按同样的状态码返回。
+- 用户不属于任何组织时，组织列表里只有占位组织 ``__none__``（``membership_groups``）：
+  user-backend 把这类用户的 Agent 归在它下面，组织归属核对据此接受 ``group_id=__none__``。
 - 身份中心不可用时抛出 ``IdentityCenterUnavailable``。门禁的结论只有放行和拒绝两种，
   依赖故障不能用拒绝来表达，否则会被当成“会话无效”。
 """
@@ -19,6 +21,7 @@ from typing import Any
 from agent_gateway.enterprise.user_plane_auth.identity_center import (
     IdentityCenterClient,
     IdentityCenterDenied,
+    membership_groups,
     platform_credential,
 )
 from agent_gateway.extensions.auth.gate import GateDecision, GateRequest
@@ -77,7 +80,7 @@ def _identity(user: Any) -> IdentityContract:
         user_id=user.user_id,
         auth_method=AuthMethod.PLATFORM_SESSION,
         identity_source=IdentitySource.VERIFIED,
-        extensions={GROUPS_KEY: dict(user.groups)},
+        extensions={GROUPS_KEY: membership_groups(user.groups)},
     )
 
 
