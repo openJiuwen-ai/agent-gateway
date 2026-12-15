@@ -84,7 +84,17 @@ class WhatsAppChannel(BaseChannel):
 
         self._running = True
         if self.config.auto_start_bridge:
-            await self._start_bridge_process()
+            bridge_started = await self._start_bridge_process()
+            if not bridge_started:
+                self._running = False
+                self._set_connection_state(
+                    "bridge_start_failed",
+                    bridge_ws_connected=False,
+                    whatsapp_connected=False,
+                    qr_pending=False,
+                )
+                logger.error("WhatsAppChannel start aborted: failed to start bridge process")
+                return
 
         self._connect_task = asyncio.create_task(self._reconnect_loop(), name="whatsapp-channel-connect")
         logger.info("WhatsAppChannel started")
@@ -161,14 +171,15 @@ class WhatsAppChannel(BaseChannel):
             },
         )
 
-    async def _start_bridge_process(self) -> None:
+    async def _start_bridge_process(self) -> bool:
         if self._bridge_process is not None and self._bridge_process.returncode is None:
-            return
+            return True
 
         command = (self.config.bridge_command or "").strip()
         if not command:
-            logger.warning("WhatsAppChannel auto_start_bridge enabled but bridge_command is empty")
-            return
+            logger.error("WhatsAppChannel auto_start_bridge enabled but bridge_command is empty")
+            self._bridge_process = None
+            return False
 
         workdir = (self.config.bridge_workdir or "").strip()
         if not workdir:
@@ -181,18 +192,18 @@ class WhatsAppChannel(BaseChannel):
         try:
             argv = shlex.split(command, posix=(os.name != "nt"))
         except ValueError as exc:
-            logger.warning("WhatsApp bridge_command failed shell parsing: %s", exc)
+            logger.error("WhatsApp bridge_command failed shell parsing: %s", exc)
             self._bridge_process = None
-            return
+            return False
         if os.name == "nt":
             argv = [
                 arg[1:-1] if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"') else arg
                 for arg in argv
             ]
         if not argv:
-            logger.warning("WhatsApp bridge_command parsed to empty argument list")
+            logger.error("WhatsApp bridge_command parsed to empty argument list")
             self._bridge_process = None
-            return
+            return False
 
         try:
             self._bridge_process = await asyncio.create_subprocess_exec(
@@ -201,9 +212,11 @@ class WhatsAppChannel(BaseChannel):
                 env=env,
             )
             logger.info("WhatsApp bridge process started: pid=%s", self._bridge_process.pid)
+            return True
         except Exception as exc:  # noqa: BLE001
-            logger.warning("WhatsApp bridge process start failed: %s", exc)
+            logger.error("WhatsApp bridge process start failed: %s", exc)
             self._bridge_process = None
+            return False
 
     async def _stop_bridge_process(self) -> None:
         process = self._bridge_process

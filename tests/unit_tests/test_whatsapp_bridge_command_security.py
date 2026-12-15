@@ -63,3 +63,40 @@ def test_start_bridge_process_strips_quotes_on_windows_paths(tmp_path, monkeypat
         "--port",
         "3001",
     )
+
+
+def test_start_aborts_and_sets_failed_state_on_invalid_bridge_command(tmp_path):
+    cfg = WhatsAppChannelConfig(
+        enabled=True,
+        auto_start_bridge=True,
+        bridge_ws_url="ws://127.0.0.1:3001",
+        bridge_command='node "unterminated',
+        bridge_workdir=str(tmp_path),
+    )
+    ch = WhatsAppChannel(cfg, SimpleNamespace())
+
+    asyncio.run(ch.start())
+    meta = ch.get_metadata().extra
+    assert meta["bridge_state"] == "bridge_start_failed"
+    assert getattr(ch, "_connect_task") is None
+
+
+def test_start_aborts_and_sets_failed_state_when_exec_raises(tmp_path):
+    cfg = WhatsAppChannelConfig(
+        enabled=True,
+        auto_start_bridge=True,
+        bridge_ws_url="ws://127.0.0.1:3001",
+        bridge_command="node bridge.js",
+        bridge_workdir=str(tmp_path),
+    )
+    ch = WhatsAppChannel(cfg, SimpleNamespace())
+    mock_exec = AsyncMock(side_effect=FileNotFoundError("node not found"))
+
+    async def _run():
+        with patch("asyncio.create_subprocess_exec", mock_exec):
+            await ch.start()
+
+    asyncio.run(_run())
+    meta = ch.get_metadata().extra
+    assert meta["bridge_state"] == "bridge_start_failed"
+    assert getattr(ch, "_connect_task") is None
