@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -52,11 +53,14 @@ def _matches(row: dict[str, Any], key: dict[str, Any]) -> bool:
     return all(row.get(k) == v for k, v in key.items())
 
 
-def _json_records(items: list[Any], path: Path) -> list[dict[str, Any]]:
+def _json_records(items: list[Any], path: Path, *, strict: bool) -> list[dict[str, Any]]:
     records = []
     for index, item in enumerate(items):
         if not isinstance(item, dict):
-            raise StorageUnavailableError(f"expected JSON record at index {index} in {path}")
+            if strict:
+                raise StorageUnavailableError(f"expected JSON record at index {index} in {path}")
+            logging.getLogger(__name__).warning("Skipping invalid JSON record at index %d in %s", index, path)
+            continue
         records.append(item)
     return records
 
@@ -245,19 +249,19 @@ class FilePersistentBackend:
             return fn()
 
     @staticmethod
-    def _load_json(path: Path, layout: FileLayout) -> list[dict[str, Any]]:
+    def _load_json(path: Path, layout: FileLayout, *, strict: bool = True) -> list[dict[str, Any]]:
         """读 JSON：list 原样；map + key_fields 则把 mapping 拆成多条 record。"""
         if not path.exists():
             return []
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         if isinstance(data, list):
-            return _json_records(data, path)
+            return _json_records(data, path, strict=strict)
         doc_key = str(layout.json_document_key or "").strip()
         if isinstance(data, dict) and doc_key:
             wrapped = data.get(doc_key)
             if isinstance(wrapped, list):
-                return _json_records(wrapped, path)
+                return _json_records(wrapped, path, strict=strict)
             if doc_key in data:
                 raise StorageUnavailableError(
                     f"expected JSON array for field {doc_key!r} in {path}"
@@ -405,11 +409,11 @@ class FilePersistentBackend:
             root = self._set_yaml_node(root, parts, seq)
         self._dump_yaml_root(path, root)
 
-    def _load_records(self, path: Path, layout: FileLayout) -> list[dict[str, Any]]:
+    def _load_records(self, path: Path, layout: FileLayout, *, strict: bool = True) -> list[dict[str, Any]]:
         """按 layout.format 分发到 YAML 或 JSON 读取。"""
         if layout.format == "yaml":
             return self._load_yaml_records(path, layout)
-        return self._load_json(path, layout)
+        return self._load_json(path, layout, strict=strict)
 
     def _save_records(
         self,
@@ -427,16 +431,17 @@ class FilePersistentBackend:
         self,
         file_layout: FileLayout,
         values: dict[str, Any],
+        *, strict: bool = True,
     ) -> list[tuple[Path, list[dict[str, Any]]]]:
         """路径完整则读单文件；占位符缺失则 glob 多文件后合并。"""
         placeholders = _PLACEHOLDER.findall(file_layout.path)
         missing = [name for name in placeholders if name not in values]
         if not placeholders or not missing:
             path = self._resolve_file(file_layout, values)
-            return [(path, self._load_records(path, file_layout))]
+            return [(path, self._load_records(path, file_layout, strict=strict))]
         packed: list[tuple[Path, list[dict[str, Any]]]] = []
         for path in self._glob_files(file_layout, values):
-            packed.append((path, self._load_records(path, file_layout)))
+            packed.append((path, self._load_records(path, file_layout, strict=strict)))
         return packed
 
     @staticmethod
@@ -483,7 +488,7 @@ class FilePersistentBackend:
 
         def _body() -> list[dict[str, Any]]:
             rows: list[dict[str, Any]] = []
-            for _, records in self._read_files(file_layout, values):
+            for _, records in self._read_files(file_layout, values, strict=False):
                 rows.extend(records)
             return self._filter_page(
                 rows,

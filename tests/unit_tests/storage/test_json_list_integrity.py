@@ -32,7 +32,7 @@ async def test_mutation_preserves_json_array_with_invalid_entry(tmp_path, wrappe
     assert path.read_bytes() == original
 
 
-async def test_repaired_legacy_array_can_be_updated_without_restarting_store(tmp_path):
+async def test_repaired_legacy_array_can_be_updated_without_restarting_store(tmp_path, caplog):
     path = tmp_path / "jobs.json"
     registry = StoreRegistry()
     registry.register("jobs", StoreLayout(file=FileLayout(
@@ -42,8 +42,8 @@ async def test_repaired_legacy_array_can_be_updated_without_restarting_store(tmp
     job = {"id": "old", "enabled": False}
     path.write_text(json.dumps([job, None]), encoding="utf-8")
 
-    with pytest.raises(StorageUnavailableError, match="index 1"):
-        await store.get("jobs", {"id": "old"})
+    assert await store.get("jobs", {"id": "old"}) == job
+    assert "index 1" in caplog.text
 
     path.write_text(json.dumps([job]), encoding="utf-8")
     assert await store.get("jobs", {"id": "old"}) == job
@@ -63,7 +63,7 @@ async def test_create_preserves_document_with_non_array_jobs(tmp_path, invalid_j
     )))
     store = FilePersistentBackend(registry=registry)
 
-    with pytest.raises(StorageUnavailableError, match="jobs"):
+    with pytest.raises(StorageUnavailableError, match="expected JSON array for field 'jobs'"):
         await store.create("jobs", {"id": "new"})
 
     assert path.read_bytes() == original
