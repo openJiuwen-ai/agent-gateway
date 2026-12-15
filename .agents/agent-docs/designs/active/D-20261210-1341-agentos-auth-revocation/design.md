@@ -253,14 +253,19 @@ stateDiagram-v2
 
 ### 6.1 修改点与实施顺序
 
-分四个 MR 合入（PR1 已含订阅基础；I-02 拆为连接屏障与清理接线两个 MR，PR2 依赖 PR1、PR3 依赖 PR2、PR4 依赖 PR3，逐个合入、每个都可独立评审）。批次划分随 12-15 的方案修订调整：原“恢复校准”批次取消（新版方案不做 token 批量复核），其装配职责并入 I-03，清理职责（定时任务、实例停止）并入 I-02。
+分九个小 MR 合入（PR1 已含订阅基础；每个 MR 单一主题、可独立评审、可独立验证，依赖链线性：PRn 依赖 PRn-1；!694 曾因 3748 行超出 AI 分片评审范围，此后每个 MR 控制在单主题小变更）。批次划分随 12-15 的方案修订调整：原“恢复校准”批次取消（新版方案不做 token 批量复核），其装配职责并入装配段，清理职责（定时任务、实例停止）并入清理段。
 
 | 实施项 | 模块 / 文件或符号 | 修改内容与责任 | 必要前置 / 独立验证产物 |
 | --- | --- | --- | --- |
-| I-01 订阅基础（PR1，已提 !694） | `extensions/agentos/auth_revocation/` 下的 `event.py`、`watch.py`、`service.py` | 标记解析、快照到订阅的交接、订阅确认、同一条流上的进度请求、断线与压缩的处理、重复标记和标记删除的处理 | 无。不接入任何生产入口。用可控的替身和回环服务器验证，并在真实 etcd 上验证进度请求和修订号顺序 |
-| I-02a 连接登记与吊销屏障（PR2） | `auth_revocation/connections.py`；Web/TUI/代理入口的握手与派发路径 | 按 UUID 登记连接和流；在握手登记、请求派发和数据写出处接入闸门与失效检查；`on_revoke` 关闭该 UUID 的连接（1008），重复处理幂等 | 依赖 I-01。用测试注入验证握手竞态、排队数据、持续流和空闲连接 |
-| I-02b 清理接线（PR3） | 定时任务与实例生命周期模块；`auth_revocation/` 的 `on_revoke` 扩展 | `on_revoke` 扩展为取消本地待执行请求、移除该用户定时任务、按既有实例归属停止托管实例（复用 ADX stop）；停止失败最多 3 次重试后告警；后台触发在派发前复核失效状态 | 依赖 I-02a。用替身验证按归属清理、幂等与失败告警 |
-| I-03 应用装配（PR4） | `application/services.py`、`application/single.py`；相关配置 | 装配订阅和闸门，确定启用条件，实现暂停超时后的关闭（1013/503），补充用户文档 | 依赖 I-02b。与管理面和客户端联调：1008 之后客户端清凭据，1013 之后客户端保留凭据退避重连 |
+| PR1 订阅基础（已提 !694） | `extensions/agentos/auth_revocation/` 的 `event.py`、`watch.py`、`service.py` | 标记解析、快照到订阅的交接、订阅确认、同一条流上的进度请求、断线与压缩的处理、重复标记和标记删除的处理 | 无。不接入任何生产入口。替身 + 回环服务器验证 |
+| PR2 连接索引 | `auth_revocation/connections.py`（新增，不接线） | 按 UUID 登记连接与引用的纯数据结构：登记、摘除、按 UUID 取连接；与 `retain_user/release_user` 对接。不含任何入口改动 | 依赖 PR1。替身单测（登记/摘除/引用/并发） |
+| PR3 Web 入口接线 | `web_channel_app.py` 握手、`web_connect.py` 登记/摘除、`invoke.py` 派发入口 | Web 握手拿到 UUID 后进索引；`dispatch_web_request` 入口查失效即 401/1008；断开时摘除。不改变未启用时的行为（默认关闭） | 依赖 PR2。测试注入验证握手竞态与派发阻断 |
+| PR4 写出屏障与 TUI | `base_ws_channel.py` 写出前检查、`outbound.py` 回写目标检查、`protocol_runtime.py` TUI 补存 UUID 并接线 | 写出到网络前查失效丢弃；TUI 认证后保留 UUID 并同样登记、阻断 | 依赖 PR3。替身验证排队数据丢弃、持续流与空闲连接 |
+| PR5 web_proxy 接线 | `web_proxy_connect.py` 每请求登记与检查 | 被代理请求按 user_id 登记（`retain/release`）、派发前复核 | 依赖 PR4。替身验证持有/释放与失效阻断 |
+| PR6 关闭动作 | `connections.py` 增加 `revoke(uuid)` 关闭执行器；`on_revoke` 接线 | `on_revoke` 从 `_no_op` 改为：标记后按索引取连接，锁外逐个 `close(code=1008)`；幂等合并 | 依赖 PR5。替身验证 1008 关闭、幂等、失败不回滚标记 |
+| PR7 定时任务清理 | `auth_revocation/` 新增 cron 清理协程；`CronController` | `on_revoke` 扩展：`list_jobs(user_id=)` → 逐个 `delete_job(skip_ownership=True, delete_sessions=True)` + `finish_cancelled_session_runs` 取消在途 | 依赖 PR6。替身验证按归属删除、幂等、空操作 |
+| PR8 实例停止 | `auth_revocation/` 新增实例清理协程；`ManagedRouter.delete_agent` 路径复用 | 经 username→UUID 归属核实后 `list_user_agents` → `delete_agent`（绕过 idle 守卫）→ ADX `delete_sandbox`；失败最多 3 次重试后告警；web 代理端 `release_web_endpoint` | 依赖 PR7。替身验证强制停止、重试与告警 |
+| PR9 应用装配 | `application/services.py`、`application/single.py`；配置 | 启动装配订阅（监听前 `wait_until_ready`）、关停对称；etcd 端点随 `gateway.cron.etcd_endpoints`；启用开关（默认关）；暂停超 30 秒 1013/503；用户文档 | 依赖 PR8。与管理面和客户端联调：1008 之后客户端清凭据，1013 之后客户端保留凭据退避重连 |
 
 ### 6.2 文档同步
 
@@ -313,7 +318,8 @@ stateDiagram-v2
 | --- | --- | --- | --- | --- |
 | 2026-12-10 | yechenzhen | 按本方案进入开发 | 确认实施 | 依据当日按新方案提交 PR 的指示。开发按第 6.1 节分三批进行 |
 | 2026-12-15 | yechenzhen | 标记契约对齐新版方案文档 | 修订 | 键改为 `/agentos/manager/deleted-user/{username}`、值改纯 UUID、租约 1800 秒改 86400 秒、匹配从认证域+用户 ID 改为按 UUID；取消校准批次；清理职责（实例停止、定时任务移除）并入 I-02 |
-| 2026-12-15 | yechenzhen | 合入粒度调整 | 修订 | I-02 拆为连接屏障（I-02a）与清理接线（I-02b）两个 MR，共 PR1–PR4 逐个合入；动机是 12-10 初版 !694 的机器人检视提示“变更过大无法 AI 分片评审”，连接屏障与清理属于不同模块、可独立验证 |
+| 2026-12-15 | yechenzhen | 合入粒度调整 | 修订 | I-02 拆为连接屏障与清理接线两个 MR，共 PR1–PR4 逐个合入；动机是 12-10 初版 !694 的机器人检视提示“变更过大无法 AI 分片评审” |
+| 2026-12-15 | yechenzhen | 粒度再细化 | 修订 | 按用户指示，后续 MR 也拆成小 PR：连接索引、Web 接线、写出屏障与 TUI、web_proxy、关闭动作、定时任务清理、实例停止、应用装配各成一个 MR，共 PR1–PR9 线性依赖逐个合入；每个 MR 单一主题、默认关闭不改变未启用时的行为 |
 
 ## 10. 参考与交接
 
