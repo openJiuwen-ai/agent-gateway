@@ -16,9 +16,11 @@ reader/writer coordination. It reads no private filelock implementation state.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
 import logging
 import re
+import sqlite3
 from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any, Literal
@@ -30,6 +32,7 @@ from filelock import __version__ as filelock_version
 _logger = logging.getLogger(__name__)
 _installed = False
 _originals: dict[str, Any] = {}
+_hook_original: tuple[type, Any] | None = None
 
 
 def _filelock_version_tuple() -> tuple[int, int, int]:
@@ -39,9 +42,17 @@ def _filelock_version_tuple() -> tuple[int, int, int]:
 
 
 def _install_filelock_sqlite_compat() -> bool:
-    """Allow filelock 4.2 to run on Python builds without sqlite setlimit."""
+    """Allow filelock 4.x to run on Python builds without sqlite setlimit."""
+    # filelock 4.3 moved the sqlite backend out of filelock._read_write and
+    # renamed the connection class, so resolve both by version.
+    if _filelock_version_tuple() >= (4, 3, 0):
+        module_name = "filelock._sqlite._connection"
+        connection_name = "ForkSafeConnection"
+    else:
+        module_name = "filelock._read_write"
+        connection_name = "_ForkSafeConnection"
     try:
-        from filelock import _read_write as filelock_read_write
+        filelock_module = importlib.import_module(module_name)
     except ImportError:
         _logger.debug(
             "[fs_rwlock_patch] filelock sqlite module unavailable",
@@ -49,8 +60,8 @@ def _install_filelock_sqlite_compat() -> bool:
         )
         return False
 
-    sqlite_module = getattr(filelock_read_write, "sqlite3", None)
-    connection_cls = getattr(filelock_read_write, "_ForkSafeConnection", None)
+    sqlite_module = getattr(filelock_module, "sqlite3", None)
+    connection_cls = getattr(filelock_module, connection_name, None)
     if sqlite_module is None or connection_cls is None:
         _logger.debug("[fs_rwlock_patch] filelock sqlite internals unavailable")
         return False
@@ -96,6 +107,81 @@ def _install_filelock_sqlite_compat() -> bool:
 
     _logger.info(
         "[fs_rwlock_patch] added sqlite limit compatibility for this Python build"
+    )
+    return True
+
+
+def _positional_parameters(func: Any) -> list[str]:
+    try:
+        parameters = inspect.signature(func).parameters.values()
+    except (TypeError, ValueError):
+        return []
+    return [
+        parameter.name
+        for parameter in parameters
+        if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD)
+    ][1:]
+
+
+def _install_openjiuwen_configure_hook_compat() -> bool:
+    """Bridge openjiuwen's filelock 4.2 hook to the filelock 4.3 signature.
+
+    openjiuwen's _ManagedReadWriteLock overrides filelock's private
+    _configure_and_begin hook. filelock 4.3 passes the SQLite connection as the
+    first argument, so the 4.2-shaped override raises TypeError on every
+    acquire. The replacement keeps openjiuwen's recovery for the
+    "no such table: sqlite_schema" read error.
+    """
+    global _hook_original
+    try:
+        from filelock import ReadWriteLock
+        from openjiuwen.core.sys_operation.local._async_read_write_lock import (
+            _ManagedReadWriteLock,
+        )
+    except ImportError:
+        _logger.debug(
+            "[fs_rwlock_patch] openjiuwen lock hook unavailable",
+            exc_info=True,
+        )
+        return False
+
+    base_hook = getattr(ReadWriteLock, "_configure_and_begin", None)
+    hook = _ManagedReadWriteLock.__dict__.get("_configure_and_begin")
+    if base_hook is None or hook is None:
+        return False
+    if getattr(hook, "agent_gateway_filelock_4_3_hook", False):
+        return True
+    if _positional_parameters(base_hook)[:1] != ["connection"]:
+        return False
+    if _positional_parameters(hook)[:1] == ["connection"]:
+        return False
+
+    def _configure_and_begin(
+        self: Any, connection: Any, mode: str, timeout: float, **kwargs: Any
+    ) -> None:
+        try:
+            base_hook(self, connection, mode, timeout, **kwargs)
+        except sqlite3.OperationalError as exc:
+            if mode != "read" or "no such table: sqlite_schema" not in str(exc).lower():
+                raise
+            if not getattr(connection, "in_transaction", False):
+                connection.execute("BEGIN TRANSACTION;").close()
+            connection.execute("SELECT name FROM sqlite_master LIMIT 1;").close()
+
+    _configure_and_begin.agent_gateway_filelock_4_3_hook = True  # type: ignore[attr-defined]
+    try:
+        _ManagedReadWriteLock._configure_and_begin = _configure_and_begin  # type: ignore[method-assign]
+    except (AttributeError, TypeError):
+        _logger.warning(
+            "[fs_rwlock_patch] cannot adapt openjiuwen lock hook",
+            exc_info=True,
+        )
+        return False
+
+    _hook_original = (_ManagedReadWriteLock, hook)
+    _logger.info(
+        "[fs_rwlock_patch] adapted openjiuwen lock hook to filelock %s",
+        filelock_version,
     )
     return True
 
@@ -239,6 +325,7 @@ def install_fs_rwlock_task_affinity_patch() -> bool:
         return True
 
     _install_filelock_sqlite_compat()
+    _install_openjiuwen_configure_hook_compat()
 
     try:
         from openjiuwen.core.sys_operation.local._async_read_write_lock import (
@@ -309,7 +396,17 @@ def install_fs_rwlock_task_affinity_patch() -> bool:
 
 def reset_fs_rwlock_patch() -> None:
     """Restore original HybridAsyncReadWriteLock methods (tests only)."""
-    global _installed
+    global _installed, _hook_original
+    if _hook_original is not None:
+        lock_cls, hook = _hook_original
+        try:
+            lock_cls._configure_and_begin = hook
+        except (AttributeError, TypeError):
+            _logger.debug(
+                "[fs_rwlock_patch] cannot restore openjiuwen lock hook",
+                exc_info=True,
+            )
+        _hook_original = None
     if not _originals:
         _installed = False
         return
