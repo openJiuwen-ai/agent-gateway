@@ -13,26 +13,70 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from agent_gateway.extensions_v2.assembly import (
-    install_gateway_extensions,
-    shutdown_gateway_extensions,
-)
-from agent_gateway.extensions_v2.config import GatewayExtensionConfig
-from agent_gateway.extensions_v2.models import (
-    GatewayConnectOutput,
-    GatewayFrameOutput,
-    GatewayHandshakeOutput,
-    GatewayHeartbeatInput,
-    GatewayReconnectOutput,
-    GatewayResponseOutput,
-    GatewayStreamOutput,
-)
-from agent_gateway.extensions_v2.runtime import (
-    GatewayHttpDenyInjectionError,
-    GatewayRuntime,
-)
+if TYPE_CHECKING:
+    from agent_gateway.extensions_v2.assembly import install_gateway_extensions, shutdown_gateway_extensions
+    from agent_gateway.extensions_v2.config import GatewayExtensionConfig
+    from agent_gateway.extensions_v2.models import (
+        GatewayConnectOutput,
+        GatewayFrameOutput,
+        GatewayHandshakeOutput,
+        GatewayHeartbeatInput,
+        GatewayReconnectOutput,
+        GatewayResponseOutput,
+        GatewayStreamOutput,
+    )
+    from agent_gateway.extensions_v2.runtime import GatewayHttpDenyInjectionError, GatewayRuntime
+
+
+_LAZY_EXPORTS = {
+    "install_gateway_extensions": "assembly",
+    "shutdown_gateway_extensions": "assembly",
+    "GatewayExtensionConfig": "config",
+    "GatewayConnectOutput": "models",
+    "GatewayFrameOutput": "models",
+    "GatewayHandshakeOutput": "models",
+    "GatewayHeartbeatInput": "models",
+    "GatewayReconnectOutput": "models",
+    "GatewayResponseOutput": "models",
+    "GatewayStreamOutput": "models",
+    "GatewayHttpDenyInjectionError": "runtime",
+    "GatewayRuntime": "runtime",
+}
+
+
+def __getattr__(name: str) -> Any:
+    # get_type_hints reads module globals; TYPE_CHECKING-only exports are not resolvable here.
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    value = getattr(import_module(f"{__name__}.{module_name}"), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
+
+__all__ = [
+    *_LAZY_EXPORTS,
+    "init_gateway_extensions",
+    "intercept_gateway_frame",
+    "authenticate_gateway_handshake",
+    "intercept_gateway_http",
+    "notify_gateway_connect",
+    "notify_gateway_disconnect",
+    "apply_gateway_connect",
+    "intercept_gateway_response",
+    "filter_gateway_raw_frame",
+    "intercept_gateway_stream",
+    "intercept_gateway_reconnect",
+    "observe_gateway_heartbeat",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +86,8 @@ async def init_gateway_extensions(
     config: GatewayExtensionConfig | Mapping[str, Any] | None = None,
 ) -> GatewayRuntime | None:
     """Create and start the runtime for ``channel``; idempotent."""
+
+    from agent_gateway.extensions_v2.assembly import install_gateway_extensions
 
     assembly = await install_gateway_extensions(channel, config)
     return assembly.runtime if assembly is not None else None
@@ -161,6 +207,8 @@ async def intercept_gateway_http(
             return False, dict(params) if isinstance(params, Mapping) else {}, None
     if runtime is None or not isinstance(params, Mapping):
         return False, dict(params) if isinstance(params, Mapping) else {}, None
+    from agent_gateway.extensions_v2.runtime import GatewayHttpDenyInjectionError
+
     try:
         return await runtime.intercept_http(
             method=method,
@@ -319,6 +367,8 @@ async def observe_gateway_heartbeat(
     runtime = get_gateway_runtime()
     if runtime is None:
         return
+    from agent_gateway.extensions_v2.models import GatewayHeartbeatInput
+
     try:
         await runtime.heartbeat(
             GatewayHeartbeatInput(
