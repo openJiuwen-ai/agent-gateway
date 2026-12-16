@@ -2730,3 +2730,22 @@ async def test_acp_normalized_child_id_conflict_keeps_existing_owner():
     assert parent.child_request_ids == set()
     assert bridge._request_ctx_by_request_id["acp-1:normalized:0"] is other
     assert other.parent_request_id == "other"
+
+
+async def test_acp_normalized_child_ids_merge_repeated_status_events():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=1, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+
+    await bridge.send_message(_acp_processing_status("acp-1", [
+        "acp-1:normalized:0",
+        "acp-1:normalized:1",
+    ]), None)
+    # 重复状态只带子 0 时不得覆盖仍在途的子 1。
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+    assert parent.child_request_ids == {"acp-1:normalized:0", "acp-1:normalized:1"}
+
+    # 已清理的子上下文从集合剔除，避免父请求永远无法收尾。
+    bridge._request_ctx_by_request_id.pop("acp-1:normalized:1")
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+    assert parent.child_request_ids == {"acp-1:normalized:0"}

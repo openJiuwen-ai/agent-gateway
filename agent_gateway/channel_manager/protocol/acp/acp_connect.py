@@ -462,7 +462,6 @@ class AcpGatewayBridge:
                     )
                     continue
                 accepted.add(child_id)
-            ctx.child_request_ids = accepted
             for child_id in accepted:
                 if child_id in self._request_ctx_by_request_id:
                     continue
@@ -471,6 +470,12 @@ class AcpGatewayBridge:
                     user_message_id=ctx.user_message_id, client_ws=ctx.client_ws,
                     parent_request_id=parent_id,
                 )
+            # 重复发布的归一化状态只能补充子请求，不能覆盖上一轮仍在途的子请求，
+            # 否则父请求永远等不到这些子请求收尾；已清理的子上下文同时剔除。
+            ctx.child_request_ids = {
+                child_id for child_id in ctx.child_request_ids
+                if child_id in self._request_ctx_by_request_id
+            } | accepted
             return True
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_DELTA:

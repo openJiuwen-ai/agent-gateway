@@ -6065,6 +6065,7 @@ class MessageHandler(ABC):
             ))
         fallback_params = next(iter(native_params.values()))[0] if len(native_params) == 1 else params
         handed_off_any = False
+        started_streams: list[str] = []
         for index, message in enumerate(result.messages):
             matched = native_params.get(id(message))
             child_params = dict(matched[0] if matched else fallback_params)
@@ -6084,18 +6085,51 @@ class MessageHandler(ABC):
                 },
             )
             retain_request_continuation(child, operation)
+            before_streams = set(self._stream_tasks)
             handed_off = False
             try:
                 handed_off = await self._dispatch_agent_message(child, cancel_existing=index == 0)
+            except Exception:
+                # 后续子消息派发失败时，已启动的兄弟子流不会再收到收尾事件，
+                # 先取消并清理，再由 forward loop 统一向父消息发布 CHAT_ERROR。
+                failed_streams = [
+                    rid for rid in self._stream_tasks if rid not in before_streams
+                ]
+                await self._abort_normalized_child_streams(
+                    [*started_streams, *failed_streams]
+                )
+                raise
             finally:
                 if not handed_off:
                     release_request_continuation(child)
+            started_streams.extend(
+                rid for rid in self._stream_tasks if rid not in before_streams
+            )
             handed_off_any = handed_off or handed_off_any
         if handed_off_any and getattr(msg, "_gateway_trace_continuation", None) is not None:
             # 队列续跑消息的 continuation 持有只能由父循环释放；子消息是副本，
             # 不能代替原消息收尾，否则该持有会一直悬挂。
             return False
         return handed_off_any
+
+    async def _abort_normalized_child_streams(self, request_ids: list[str]) -> None:
+        """Cancel child streams started before a normalized dispatch failed."""
+        unique_ids = list(dict.fromkeys(request_ids))
+        tasks = [
+            self._stream_tasks[request_id]
+            for request_id in unique_ids
+            if request_id in self._stream_tasks
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        remaining = [
+            request_id for request_id in unique_ids
+            if request_id in self._stream_tasks
+        ]
+        if remaining:
+            await self._pop_stream_tracking_and_broadcast(remaining)
 
     async def _dispatch_agent_message(self, msg: "Message", *, cancel_existing: bool = True) -> bool:
         if self._is_interrupt_evolution_approval_chat_send(msg):

@@ -199,3 +199,36 @@ async def test_pipeline_exception_falls_back_to_forwarding(gateway):
     await handler.publish_user_messages(message("failure"))
     await receive(handler, "failure", event_type="chat.final")
     assert len(client.calls) == 1
+
+
+async def test_failed_child_dispatch_cancels_started_sibling_streams(gateway, monkeypatch):
+    handler, client = gateway
+    handler._inbound_pipeline = AsyncMock()
+
+    async def invoke(event, value, native):
+        return NormalizedMessages((BusinessMessage("one"), BusinessMessage("two")))
+
+    monkeypatch.setattr(module, "invoke_business", invoke)
+
+    cancelled: list[str] = []
+
+    async def dispatch(msg, *, cancel_existing=True):
+        if msg.id.endswith(":normalized:1"):
+            raise RuntimeError("child dispatch failed")
+        task = asyncio.create_task(asyncio.sleep(60))
+        handler._stream_tasks[msg.id] = task
+        handler._stream_channels[msg.id] = msg.channel_id
+        handler._stream_sessions[msg.id] = msg.session_id
+        task.add_done_callback(
+            lambda done: cancelled.append(msg.id) if done.cancelled() else None
+        )
+        return True
+
+    monkeypatch.setattr(handler, "_dispatch_agent_message", dispatch)
+    await handler.publish_user_messages(message("sibling"))
+
+    error = await receive(handler, "sibling", ok=False)
+    assert "child dispatch failed" in (error.payload or {}).get("error", "")
+    await asyncio.sleep(0)
+    assert cancelled == ["sibling:normalized:0"]
+    assert "sibling:normalized:0" not in handler._stream_tasks
