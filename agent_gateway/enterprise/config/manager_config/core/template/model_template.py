@@ -110,32 +110,6 @@ def _build_row_from_template(
     }
 
 
-async def _sync_model_templates_records(
-    repo: EnterpriseRecordRepository,
-    templates: list[dict[str, Any]]
-) -> dict[str, Any]:
-    incoming_ids: set[str] = set()
-    synced = 0
-    for item in templates:
-        if not isinstance(item, dict):
-            raise ValueError("model_templates.sync templates must be objects")
-        tid = normalize_template_id(item.get("template_id"))
-        incoming_ids.add(tid)
-        await upsert_template_row(
-            repo,
-            item.get("template_id"),
-            lambda now, item=item: _build_row_from_template(item, now=now),
-        )
-        synced += 1
-    deleted = 0
-    for row in await repo.list():
-        tid = str(row.get("template_id") or "")
-        if tid and tid not in incoming_ids:
-            if await delete_template_row(repo, tid):
-                deleted += 1
-    return {"synced_count": synced, "deleted_count": deleted}
-
-
 class ModelTemplateService:
 
     async def create(
