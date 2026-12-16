@@ -1710,7 +1710,11 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
     channel.register_local_handler(path, "session.rewind", _session_rewind)
     channel.register_local_handler(path, "session.rewind_and_restore", _session_rewind_and_restore)
     channel.register_local_handler(path, "session.restore_files", _session_restore_files)
-    from agent_gateway.channel_manager.web.lifecycle_handlers import register_lifecycle_handlers
+    from agent_gateway.channel_manager.web.lifecycle_handlers import (
+        compose_session_deleted_hooks,
+        register_lifecycle_handlers,
+        release_session_context_hook,
+    )
 
     def _tui_bindings() -> list[tuple[tuple, Any]]:
         """``(key, ws)`` for the TUI entries of the channel's Session bindings."""
@@ -1840,7 +1844,10 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         channel,
         lambda: _resolve_agent_client(agent_client),
         lambda: cron_controller_ref,
-        on_session_deleted=on_session_left_project,
+        on_session_deleted=compose_session_deleted_hooks(
+            on_session_left_project,
+            release_session_context_hook(lambda: bind.message_handler),
+        ),
         register_method=lambda method, handler: channel.register_local_handler(path, method, handler),
         clients_for_user=_tui_clients,
         session_event_clients=_tui_clients,
