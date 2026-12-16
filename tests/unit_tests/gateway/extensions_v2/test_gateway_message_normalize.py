@@ -154,11 +154,20 @@ def test_acp_prompt_content_separates_text_and_parts():
     text, parts = AcpGatewayBridge.extract_prompt_content({"prompt": [
         {"type": "text", "text": "hello"},
         {"type": "image", "data": "base64"},
+        {"type": "resource_link", "uri": "file:///tmp/a.txt"},
+        {"type": "bogus", "data": "unknown"},
         {"type": "text", "text": "world"},
     ]})
     assert text == "hello\nworld"
-    assert parts == [{"type": "image", "data": "base64"}]
+    assert parts == [
+        {"type": "image", "data": "base64"},
+        {"type": "resource_link", "uri": "file:///tmp/a.txt"},
+    ]
     assert AcpGatewayBridge.extract_prompt_content({"content": " plain "}) == ("plain", [])
+    # 全部为未知块时视为空 prompt，由调用方拒绝，而不是把未知结构透传下游。
+    assert AcpGatewayBridge.extract_prompt_content({
+        "prompt": [{"type": "bogus", "data": "unknown"}],
+    }) == ("", [])
 
 
 @pytest.mark.asyncio

@@ -2772,3 +2772,47 @@ async def test_acp_completed_normalized_child_is_not_recreated_by_repeated_statu
     ]), None)
     assert parent.child_request_ids == {"acp-1:normalized:0"}
     assert "acp-1:normalized:1" not in bridge._request_ctx_by_request_id
+
+
+@pytest.mark.parametrize("child_ids", [[], ["other:normalized:0"], ["acp-1:normalized:x"]])
+async def test_acp_empty_normalized_status_still_finalizes_parent_on_idle(child_ids):
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=7, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    # 归一化状态为空或全部被过滤时不应吞掉同事件的 is_processing=false。
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"normalized_request_ids": child_ids, "is_processing": False},
+        session_id="s1",
+    ), ws)
+
+    assert [
+        (frame["id"], frame["result"]["stopReason"])
+        for frame in ws.sent_frames if "result" in frame
+    ] == [(7, "end_turn")]
+    assert "acp-1" not in bridge._request_ctx_by_request_id
+
+
+async def test_acp_normalized_status_with_live_children_ignores_idle_until_children_done():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=7, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={
+            "normalized_request_ids": ["acp-1:normalized:0"],
+            "is_processing": False,
+        },
+        session_id="s1",
+    ), ws)
+
+    assert not any("result" in frame for frame in ws.sent_frames)
+    assert parent.child_request_ids == {"acp-1:normalized:0"}

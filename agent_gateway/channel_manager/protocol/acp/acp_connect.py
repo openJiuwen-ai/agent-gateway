@@ -88,6 +88,8 @@ def _acp_tool_response_message_factory(
 _ACP_STDOUT = getattr(sys, "__stdout__", sys.stdout)
 _STDIN_EOF_GRACE_SECONDS = 5.0
 _PROMPT_IDLE_FINALIZE_SECONDS = 3.0
+# ACP 规范定义的附件块类型；其它类型不进入 attachments，避免未知结构透传下游。
+_ACP_PROMPT_PART_TYPES = frozenset({"image", "audio", "resource_link", "resource"})
 _ACP_PENDING_RPC_TIMEOUT_SECONDS = 60.0
 _ACP_GATEWAY_CONNECT_MAX_ATTEMPTS = 12
 _ACP_GATEWAY_CONNECT_BASE_DELAY_SEC = 0.15
@@ -484,6 +486,14 @@ class AcpGatewayBridge:
                 child_id for child_id in ctx.child_request_ids
                 if child_id in self._request_ctx_by_request_id
             } | accepted
+            if accepted or ctx.child_request_ids:
+                return True
+            if payload.get("is_processing") is False:
+                # 归一化列表为空或全部被过滤时没有在途子请求，同事件的收尾
+                # 信号仍要处理，否则父请求会一直等待。
+                return await self._handle_processing_idle(
+                    str(msg.id), ctx, ws, session_id,
+                )
             return True
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_DELTA:
@@ -591,20 +601,14 @@ class AcpGatewayBridge:
                     "session/update",
                     {"sessionId": session_id or ctx.session_id, "update": update},
                 )
-                if payload.get("is_processing") is False:
-                    ctx.saw_processing_idle = True
-                    if self._session_has_pending_client_rpcs(session_id or ctx.session_id):
-                        ctx.pending_stop_reason = "end_turn"
-                        return True
-                    if _should_wait_for_final_text_before_end_turn(ctx):
-                        self._schedule_idle_finalize(str(msg.id), ctx, ws)
-                        return True
-                    _cancel_idle_finalize_task(ctx)
-                    await self._complete_prompt(str(msg.id), ws)
-                    return True
-                if payload.get("is_processing") is True:
-                    ctx.saw_processing_idle = False
-                    _cancel_idle_finalize_task(ctx)
+            # is_processing 收尾不受 update 是否可投影影响，避免丢失结束信号。
+            if payload.get("is_processing") is False:
+                return await self._handle_processing_idle(
+                    str(msg.id), ctx, ws, session_id,
+                )
+            if payload.get("is_processing") is True:
+                ctx.saw_processing_idle = False
+                _cancel_idle_finalize_task(ctx)
             return True
 
         return False
@@ -631,7 +635,12 @@ class AcpGatewayBridge:
                     if isinstance(text, str) and text:
                         texts.append(text)
                     continue
-                parts.append(deepcopy(item))
+                if item.get("type") in _ACP_PROMPT_PART_TYPES:
+                    parts.append(deepcopy(item))
+                    continue
+                logger.warning(
+                    "ACP ignored unsupported prompt content block: type=%r", item.get("type"),
+                )
             if texts or parts:
                 return "\n".join(texts), parts
         for key in ("text", "content", "query"):
@@ -745,6 +754,21 @@ class AcpGatewayBridge:
             if parent is not None:
                 return ctx.parent_request_id, parent
         return request_id, ctx
+
+    async def _handle_processing_idle(
+        self, request_id: str, ctx: AcpGatewayRequestContext, ws: Any, session_id: str,
+    ) -> bool:
+        """处理 is_processing=false：有待恢复 RPC 时延迟收尾，否则结束本轮。"""
+        ctx.saw_processing_idle = True
+        if self._session_has_pending_client_rpcs(session_id or ctx.session_id):
+            ctx.pending_stop_reason = "end_turn"
+            return True
+        if _should_wait_for_final_text_before_end_turn(ctx):
+            self._schedule_idle_finalize(request_id, ctx, ws)
+            return True
+        _cancel_idle_finalize_task(ctx)
+        await self._complete_prompt(request_id, ws)
+        return True
 
     async def _complete_prompt(self, request_id: str, ws: Any, stop_reason: str = "end_turn") -> None:
         ctx = self._request_ctx_by_request_id.get(request_id)
