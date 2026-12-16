@@ -47,15 +47,18 @@ class ConnectionIndex(Generic[C]):
         A refused registration takes no reference and leaves no trace: the
         caller is expected to reject or close the connection itself.
         Registering the same connection twice for the same account is
-        idempotent; for a different account it is the caller's mistake.
+        idempotent and takes no second reference, so one ``unregister``
+        always ends it; for a different account it is the caller's mistake.
         """
+        key = _key(user_id)
+        connections = self._by_user.get(key, [])
+        if any(connection is entry for entry in connections):
+            return True  # Already registered; a second reference would leak.
         self._subscription.retain_user(user_id)
         if self._subscription.is_revoked(user_id):
             self._subscription.release_user(user_id)
             return False
-        connections = self._by_user.setdefault(_key(user_id), [])
-        if not any(connection is entry for entry in connections):
-            connections.append(connection)
+        self._by_user.setdefault(key, []).append(connection)
         return True
 
     def unregister(self, user_id: str, connection: C) -> None:

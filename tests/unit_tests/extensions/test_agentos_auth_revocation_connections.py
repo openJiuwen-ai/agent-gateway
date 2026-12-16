@@ -183,14 +183,23 @@ async def test_many_connections_of_one_account_are_all_registered(
 async def test_registering_the_same_connection_twice_takes_one_reference(
     running: tuple[RevocationSubscription, FakeStore, ConnectionIndex[Any]],
 ) -> None:
-    _subscription, _store, index = running
+    subscription, store, index = running
     websocket = object()
     index.register(ALICE, websocket)
     index.register(ALICE, websocket)  # A repeated handshake for the same socket.
 
     assert index.connections(ALICE) == (websocket,)
-    index.unregister(ALICE, websocket)  # One release ends the single reference.
+
+    # One release must end the single reference: the mark that arrives now may
+    # be pruned once its notification has left etcd (nothing pins it anymore).
+    index.unregister(ALICE, websocket)
     assert index.connections(ALICE) == ()
+    stream = store.streams[0]
+    stream.push(WatchPut(key=_key("alice"), value=_mark(), mod_revision=6, revision=6))
+    await _until(lambda: subscription.is_revoked(ALICE))
+    stream.push(WatchDeleted(key=_key("alice"), mod_revision=7, revision=7))
+    await _until(lambda: subscription.applied_revision == 7)
+    assert subscription.is_revoked(ALICE)  # Retention keeps it; the reference does not.
 
 
 async def test_unregister_removes_the_connection_and_forgets_the_account(
