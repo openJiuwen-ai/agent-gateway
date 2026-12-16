@@ -242,7 +242,7 @@ class StaticAgentClient(SouthboundAgentClient):
 
         self._transport.set_push_handler(receive)
 
-    async def send_request(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
+    async def _send_request_native(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
         async with self._resolved_target(envelope) as target:
             result = await self._transport.send_request(
                 target,
@@ -251,7 +251,7 @@ class StaticAgentClient(SouthboundAgentClient):
             )
             return result.payload
 
-    async def send_request_stream(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
+    async def _send_request_stream_native(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
         async with (
             self._resolved_target(envelope) as target,
             aclosing(self._transport.send_request_stream(target, envelope)) as stream,

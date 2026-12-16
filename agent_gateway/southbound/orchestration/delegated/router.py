@@ -506,7 +506,7 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={},
         )
 
-    async def send_request(
+    async def _send_request_native(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
         self._ensure_connected()
@@ -699,7 +699,7 @@ class DelegatedRouter(SouthboundAgentClient):
                     "[RuntimeRouted] session.create rebind failed: %s", exc,
                 )
 
-    async def send_request_stream(
+    async def _send_request_stream_native(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
         self._ensure_connected()

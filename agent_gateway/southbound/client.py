@@ -9,10 +9,22 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from copy import copy, deepcopy
+from dataclasses import fields, is_dataclass, replace
 from typing import Any, AsyncIterator, Awaitable, Callable
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
+
+from agent_gateway.extensions_v2.business_models import (
+    BusinessContext,
+    DispatchInput,
+    EventStreamResult,
+    Rejected,
+    UnaryResult,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
+from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
 
 
 def is_failed_agent_chunk(chunk: object) -> bool:
@@ -125,6 +137,131 @@ class SouthboundAgentClient(AgentServerClient):
     shared_directory_layout = False
     requires_initial_connection = False
     managed_routing = False
+
+    @staticmethod
+    def _dispatch_input(envelope: E2AEnvelope, *, mode: str, timeout: float | None = None) -> DispatchInput:
+        channel = getattr(envelope, "channel", None)
+        session_id = getattr(envelope, "session_id", None)
+        params = getattr(envelope, "params", None) or {}
+        return DispatchInput(
+            context=BusinessContext(
+                protocol=str(channel or "e2a"),
+                phase="southbound_dispatch",
+                session_id=session_id or None,
+            ),
+            method=envelope.method,
+            params=deepcopy({key: value for key, value in params.items() if key != "relay_session"}),
+            mode=mode,
+            timeout=timeout,
+        )
+
+    async def _execute_unary_business(
+        self, envelope: E2AEnvelope, *, timeout: float | None,
+    ) -> AgentResponse:
+        return await self._send_request_native(envelope, timeout=timeout)
+
+    async def _execute_dispatch_native(
+        self, envelope: E2AEnvelope, value: DispatchInput,
+    ) -> UnaryResult | EventStreamResult | Rejected:
+        if value.mode not in ("unary", "stream") or value.headers:
+            return Rejected("NOT_SUPPORTED", "native dispatch cannot apply mode or header overrides")
+        if value.target is not None:
+            return Rejected("NOT_SUPPORTED", "target overrides require static routing")
+        if "relay_session" in value.params:
+            return Rejected("FORBIDDEN", "transport resources cannot be supplied by business handlers")
+        relay_session = (getattr(envelope, "params", None) or {}).get("relay_session")
+        if value.mode == "stream" and relay_session is not None:
+            return Rejected("NOT_SUPPORTED", "a live SSH relay cannot be streamed")
+        if value.mode == "stream" and value.timeout is not None:
+            return Rejected("NOT_SUPPORTED", "native stream cannot apply timeout overrides")
+        params = deepcopy(dict(value.params))
+        if relay_session is not None:
+            if value.method != envelope.method:
+                return Rejected("NOT_SUPPORTED", "cannot reroute a live SSH relay")
+            params["relay_session"] = relay_session
+        if is_dataclass(envelope):
+            changes = {"method": value.method, "params": params}
+            if "is_stream" in {field.name for field in fields(envelope)}:
+                changes["is_stream"] = value.mode == "stream"
+            current = replace(envelope, **changes)
+        else:
+            current = copy(envelope)
+            current.method = value.method
+            current.params = params
+            if hasattr(current, "is_stream"):
+                current.is_stream = value.mode == "stream"
+        if value.mode == "stream":
+            return EventStreamResult(wrap_stream(self._send_request_stream_native(current), sources=()))
+        return UnaryResult(await self._execute_unary_business(current, timeout=value.timeout))
+
+    @staticmethod
+    def _unwrap_dispatch_result(
+        result: UnaryResult | EventStreamResult | Rejected,
+    ) -> AgentResponse | ManagedStream | Rejected:
+        if isinstance(result, UnaryResult):
+            if isinstance(result.value, AgentResponse):
+                return result.value
+            return Rejected("INTERNAL_ERROR", "invalid unary dispatch result")
+        if isinstance(result, EventStreamResult):
+            if isinstance(result.stream, ManagedStream):
+                return result.stream
+            return Rejected("INTERNAL_ERROR", "invalid stream dispatch result")
+        if isinstance(result, Rejected):
+            return result
+        return Rejected("INTERNAL_ERROR", "invalid dispatch result")
+
+    async def send_request(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
+        value = self._dispatch_input(envelope, mode="unary", timeout=timeout)
+
+        async def native(current: DispatchInput) -> UnaryResult | EventStreamResult | Rejected:
+            return await self._execute_dispatch_native(envelope, current)
+
+        result = await invoke_business(
+            "gateway.southbound_dispatch", value, native,
+        )
+        result = self._unwrap_dispatch_result(result)
+        if isinstance(result, AgentResponse):
+            return result
+        if isinstance(result, ManagedStream):
+            await result._finish()
+            result = Rejected("INTERNAL_ERROR", "stream result for unary request")
+        return AgentResponse(
+            request_id=str(getattr(envelope, "request_id", None) or ""),
+            channel_id=str(getattr(envelope, "channel", None) or "web"),
+            ok=False,
+            payload={"code": result.code, "error": result.message},
+        )
+
+    async def send_request_stream(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
+        value = self._dispatch_input(envelope, mode="stream")
+
+        async def native(current: DispatchInput) -> UnaryResult | EventStreamResult | Rejected:
+            return await self._execute_dispatch_native(envelope, current)
+
+        result = await invoke_business(
+            "gateway.southbound_dispatch", value, native,
+        )
+        result = self._unwrap_dispatch_result(result)
+        if isinstance(result, ManagedStream):
+            try:
+                async for chunk in result:
+                    yield chunk
+            finally:
+                await result._finish()
+        elif isinstance(result, AgentResponse):
+            yield AgentResponseChunk(
+                request_id=result.request_id,
+                channel_id=result.channel_id,
+                payload=result.payload,
+                is_complete=True,
+            )
+        else:
+            yield AgentResponseChunk(
+                request_id=str(getattr(envelope, "request_id", None) or ""),
+                channel_id=str(getattr(envelope, "channel", None) or "web"),
+                payload={"code": result.code, "error": result.message},
+                is_complete=True,
+            )
 
 
 async def update_agent_channel_config(client: Any, channels: dict[str, Any]) -> bool:

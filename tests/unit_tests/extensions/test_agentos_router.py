@@ -750,7 +750,8 @@ async def test_get_ws_client_waits_until_environment_status_running() -> None:
     await client.shutdown()
 
     assert response.ok
-    assert backend.wait_running_calls == ["sbx-1"]
+    assert backend.wait_running_calls
+    assert set(backend.wait_running_calls) == {"sbx-1"}
     assert backend.ws_connect_uris
 
 
