@@ -33,6 +33,8 @@ _COUNT_SCAN_LIMIT = 1000
 _CLEANUP_THROTTLE_SECONDS = 3600
 # 单次清理扫描上限。
 _CLEANUP_SCAN_LIMIT = 1000
+# 游标翻页的取数窗口（协议无范围下推，内存切片）。
+_CURSOR_SCAN_LIMIT = 1000
 # 条目读取的余量：身份过滤在取回后做（协议等值过滤表达不了"空值通配"），
 # 多取一倍避免跨租户同名行挤掉本人条目。
 _FETCH_MARGIN_FACTOR = 2
@@ -113,7 +115,7 @@ def _row_to_notification(row: dict[str, Any]) -> dict[str, Any]:
     for key in _DT_FIELDS:
         if key in out:
             out[key] = _normalize_utc_iso(out[key])
-    out.pop("id", None)
+    # id 保留作游标（展开更多按 id 降序翻页）。
     return out
 
 
@@ -317,6 +319,7 @@ async def list_notifications(
     since: str = "",
     unread_only: bool = False,
     limit: int = _DEFAULT_LIST_LIMIT,
+    before_id: int | None = None,
     group_id: str | None = None,
     bot_id: str | None = None,
 ) -> dict[str, Any]:
@@ -352,14 +355,30 @@ async def list_notifications(
         if unread_only:
             rows = unread_rows[:limit]
         else:
-            rows = await store.list(
-                _TABLE,
-                filters={"user_id": uid},
-                order_by="id DESC",
-                limit=limit * _FETCH_MARGIN_FACTOR,
-            )
-            # 多取余量后再滤身份并截断，避免跨租户同名行挤掉本人条目。
-            rows = _scoped_rows(rows, group_id, bot_id)[:limit]
+            if before_id is not None and int(before_id) > 0:
+                # 游标翻页：取 id 严格小于游标的后续条目。协议仅等值过滤
+                # 无法下推范围——按扫描窗口取回后内存切片（保留期与清理
+                # 窗口约束总量，扫描有界）。
+                rows = await store.list(
+                    _TABLE,
+                    filters={"user_id": uid},
+                    order_by="id DESC",
+                    limit=_CURSOR_SCAN_LIMIT,
+                )
+                rows = [
+                    row for row in rows
+                    if int(row.get("id") or 0) < int(before_id)
+                ]
+                rows = _scoped_rows(rows, group_id, bot_id)[:limit]
+            else:
+                rows = await store.list(
+                    _TABLE,
+                    filters={"user_id": uid},
+                    order_by="id DESC",
+                    limit=limit * _FETCH_MARGIN_FACTOR,
+                )
+                # 多取余量后再滤身份并截断，避免跨租户同名行挤掉本人条目。
+                rows = _scoped_rows(rows, group_id, bot_id)[:limit]
     except Exception:  # noqa: BLE001
         logger.warning("[Notify] list failed user=%s", uid, exc_info=True)
         return {"items": [], "unread_count": 0}

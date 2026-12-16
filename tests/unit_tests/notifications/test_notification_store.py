@@ -42,8 +42,14 @@ class InMemoryPersistentBackend:
         return rows[0] if rows else None
 
     async def create(self, name, record):
-        self._tables.setdefault(name, []).append(dict(record))
-        return dict(record)
+        row = dict(record)
+        # 对齐真库自增列（游标分页依赖 id 单调）。
+        if row.get("id") is None:
+            row["id"] = 1 + max(
+                (r.get("id") or 0) for r in self._tables.get(name, [])
+            ) if self._tables.get(name) else 1
+        self._tables.setdefault(name, []).append(row)
+        return dict(row)
 
     async def update(self, name, key, updates):
         row = await self.get(name, key)
@@ -559,3 +565,73 @@ async def test_cleanup_removes_expired_rows(memory_store) -> None:
     assert removed == 1
     out = await notification_store.list_notifications(user_id="u1", limit=20)
     assert [item["nid"] for item in out["items"]] == ["new-1"]
+
+
+@pytest.mark.asyncio
+async def test_cursor_pagination_before_id(memory_store) -> None:
+    """游标翻页：before_id 取 id 严格更小的后续条目，与首页拼起来无缺无重。"""
+    for i in range(1, 26):
+        await _record(
+            user_id="u1", source="session_turn", result="completed",
+            title=f"t-{i:02d}", session_id=f"s-{i:02d}", request_id=f"r-{i:02d}",
+        )
+    page1 = await notification_store.list_notifications(user_id="u1", limit=20)
+    assert len(page1["items"]) == 20
+    # 模拟行 id 递增：种子按序写入，id 越大越新（list 已按 id DESC）。
+    all_nids = [item["nid"] for item in page1["items"]]
+    cursor = page1["items"][-1]["id"]
+    assert isinstance(cursor, int) and cursor > 0
+    page2 = await notification_store.list_notifications(
+        user_id="u1", limit=20, before_id=cursor,
+    )
+    assert len(page2["items"]) == 5
+    # 严格更小且不与首页重复；拼起来等于全量。
+    page2_ids = [item["id"] for item in page2["items"]]
+    assert all(i < cursor for i in page2_ids)
+    assert set(page2_ids).isdisjoint({item["id"] for item in page1["items"]})
+    merged = [item["nid"] for item in page1["items"]] + [item["nid"] for item in page2["items"]]
+    assert len(merged) == 25 and len(set(merged)) == 25
+    # 返回的条目带 id 游标字段。
+    assert all("id" in item for item in page1["items"])
+
+
+@pytest.mark.asyncio
+async def test_cursor_pagination_at_end(memory_store) -> None:
+    """游标翻到底：游标小于最小 id 时返回空。"""
+    await _record(
+        user_id="u1", source="session_turn", result="completed",
+        title="t", session_id="s", request_id="r",
+    )
+    out = await notification_store.list_notifications(user_id="u1", limit=20)
+    min_id = min(item["id"] for item in out["items"])
+    page2 = await notification_store.list_notifications(
+        user_id="u1", limit=20, before_id=min_id,
+    )
+    assert page2["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_cursor_pagination_scoped(memory_store) -> None:
+    """游标页身份口径一致：跨租户行不混入，游标从滤后末条取。"""
+    for i in range(1, 11):
+        await _record(
+            user_id="admin", source="session_turn", result="completed",
+            title=f"mine-{i:02d}", session_id=f"s-{i:02d}", request_id=f"r-{i:02d}",
+            group_id="group-a", bot_id="bot-1",
+        )
+    await _record(
+        user_id="admin", source="session_turn", result="completed",
+        title="other", session_id="s-x", request_id="r-x",
+        group_id="group-b", bot_id="bot-1",
+    )
+    page1 = await notification_store.list_notifications(
+        user_id="admin", limit=5, group_id="group-a", bot_id="bot-1",
+    )
+    assert len(page1["items"]) == 5
+    cursor = page1["items"][-1]["id"]
+    page2 = await notification_store.list_notifications(
+        user_id="admin", limit=5, before_id=cursor, group_id="group-a", bot_id="bot-1",
+    )
+    titles = {item["title"] for item in page2["items"]}
+    assert "other" not in titles
+    assert titles == {f"mine-{i:02d}" for i in range(1, 6)}

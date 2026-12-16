@@ -5406,6 +5406,14 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             limit = int(params.get("limit") or 20)
         except (TypeError, ValueError):
             limit = 20
+        # 展开更多的游标（当前列表末条 id，取其之前的后续条目）。
+        before_id: int | None = None
+        try:
+            raw_before = int(params.get("before_id") or 0)
+        except (TypeError, ValueError):
+            raw_before = 0
+        if raw_before > 0:
+            before_id = raw_before
         # 上下界钳制：存储层有同款钳制，入口先挡异常值穿透。
         limit = min(50, max(1, limit))
         from agent_gateway.notifications.store import list_notifications
@@ -5415,6 +5423,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             since=since,
             unread_only=unread_only,
             limit=limit,
+            before_id=before_id,
             group_id=group_id,
             bot_id=bot_id,
         )
