@@ -16,7 +16,7 @@ from e2a.message import (
 )
 from e2a.wire_codec import encode_agent_chunk_for_wire, parse_agent_server_wire_chunk
 
-from agent_gateway.message_handler.message_handler import MessageHandler
+from agent_gateway.message_handler.message_handler import ChannelMode, MessageHandler
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
 
 
@@ -1212,6 +1212,204 @@ async def test_forward_loop_supplement_forwards_new_input_to_interrupt(monkeypat
         assert follow_up_request.params["supplement_input"] == "再执行一次"
     finally:
         await handler.stop_forwarding()
+
+
+@pytest.mark.asyncio
+async def test_forward_loop_supplement_scopes_cancel_and_preserves_context() -> None:
+    handler = _TestMessageHandler.create()
+
+    async def _long_run() -> None:
+        await asyncio.sleep(3600)
+
+    same_session_task = asyncio.create_task(_long_run())
+    other_session_task = asyncio.create_task(_long_run())
+    handler._stream_tasks.update(
+        {"same-session": same_session_task, "other-session": other_session_task}
+    )
+    handler._stream_sessions.update(
+        {"same-session": "sess-supplement", "other-session": "sess-other"}
+    )
+
+    attachments = [{"path": "notes.txt"}]
+    supplement_msg = Message(
+        id="supplement-context",
+        type="req",
+        channel_id="tui",
+        session_id="sess-supplement",
+        params={
+            "intent": "supplement",
+            "new_input": "继续执行",
+            "trusted_dirs": [r"D:\repo"],
+            "model_name": "model-x",
+            "attachments": attachments,
+        },
+        timestamp=0.0,
+        ok=True,
+        req_method=ReqMethod.CHAT_CANCEL,
+        is_stream=False,
+        metadata={"cwd": r" D:\repo "},
+    )
+    state = handler.get_or_create_channel_state(supplement_msg)
+    state.session_id = supplement_msg.session_id
+    state.mode = ChannelMode.AGENT_WORK_PLAN
+    continuation = handler._build_supplement_continuation_message(
+        supplement_msg,
+        "继续执行",
+        {
+            "cwd": r"D:\repo",
+            "trusted_dirs": [r"D:\repo"],
+            "mode": ChannelMode.AGENT_WORK_PLAN.value,
+        },
+        attachments,
+    )
+    assert continuation.metadata == supplement_msg.metadata
+    assert continuation.metadata is not supplement_msg.metadata
+
+    await handler.start_forwarding()
+    try:
+        await handler.publish_user_messages(supplement_msg)
+
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while (
+            (
+                not _FakeAgentClient.sent_requests
+                or not _FakeAgentClient.sent_stream_requests
+            )
+            and asyncio.get_running_loop().time() < deadline
+        ):
+            await asyncio.sleep(0.01)
+
+        assert same_session_task.done()
+        assert not other_session_task.done()
+
+        interrupt_request = _FakeAgentClient.sent_requests[0]
+        assert interrupt_request.params["cwd"] == r"D:\repo"
+        assert interrupt_request.params["trusted_dirs"] == [r"D:\repo"]
+        assert interrupt_request.params["mode"] == ChannelMode.AGENT_WORK_PLAN.value
+
+        follow_up_request = _FakeAgentClient.sent_stream_requests[0]
+        assert follow_up_request.params["cwd"] == r"D:\repo"
+        assert follow_up_request.params["trusted_dirs"] == [r"D:\repo"]
+        assert follow_up_request.params["mode"] == ChannelMode.AGENT_WORK_PLAN.value
+        assert follow_up_request.params["model_name"] == "model-x"
+        assert follow_up_request.params["attachments"] == attachments
+        assert follow_up_request.channel_context["cwd"] == r" D:\repo "
+    finally:
+        await handler.stop_forwarding()
+        for task in (same_session_task, other_session_task):
+            task.cancel()
+        await asyncio.gather(
+            same_session_task,
+            other_session_task,
+            return_exceptions=True,
+        )
+
+
+@pytest.mark.asyncio
+async def test_forward_loop_supplement_queues_during_evolution(monkeypatch) -> None:
+    handler = _TestMessageHandler.create()
+    attachments = [{"path": "notes.txt"}]
+    supplement_msg = Message(
+        id="supplement-queued",
+        type="req",
+        channel_id="tui",
+        session_id="sess-evolution",
+        params={
+            "intent": "supplement",
+            "new_input": "等待演进后继续",
+            "attachments": attachments,
+        },
+        timestamp=0.0,
+        ok=True,
+        req_method=ReqMethod.CHAT_CANCEL,
+        is_stream=False,
+    )
+    state = handler.get_or_create_channel_state(supplement_msg)
+    state.session_id = supplement_msg.session_id
+    handler.seed_session_evolution_in_progress(supplement_msg.session_id)
+
+    async def _long_run() -> None:
+        await asyncio.sleep(3600)
+
+    active_task = asyncio.create_task(_long_run())
+    handler._stream_tasks["active-session"] = active_task
+    handler._stream_sessions["active-session"] = supplement_msg.session_id
+
+    handled = asyncio.Event()
+    original_handle_chat_cancel = handler._handle_chat_cancel
+
+    async def _track_handle_chat_cancel(msg: Message) -> None:
+        await original_handle_chat_cancel(msg)
+        handled.set()
+
+    monkeypatch.setattr(handler, "_handle_chat_cancel", _track_handle_chat_cancel)
+
+    side_effects: list[str] = []
+    original_cancel_non_stream = handler._cancel_non_stream_chat_tasks
+    original_send_non_stream = handler._send_non_stream_agent_request
+    original_enqueue_continuation = handler._enqueue_supplement_continuation
+
+    async def _track_cancel_non_stream(*args, **kwargs) -> None:
+        side_effects.append("cancel_non_stream")
+        await original_cancel_non_stream(*args, **kwargs)
+
+    async def _track_send_non_stream(*args, **kwargs):
+        side_effects.append("agent_request")
+        return await original_send_non_stream(*args, **kwargs)
+
+    def _track_enqueue_continuation(*args, **kwargs) -> None:
+        side_effects.append("continuation")
+        original_enqueue_continuation(*args, **kwargs)
+
+    monkeypatch.setattr(handler, "_cancel_non_stream_chat_tasks", _track_cancel_non_stream)
+    monkeypatch.setattr(handler, "_send_non_stream_agent_request", _track_send_non_stream)
+    monkeypatch.setattr(handler, "_enqueue_supplement_continuation", _track_enqueue_continuation)
+
+    notifications: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    original_notify = handler._send_interrupt_result_notification
+
+    async def _track_notify(*args, **kwargs) -> None:
+        notifications.append((args, kwargs))
+        await original_notify(*args, **kwargs)
+
+    monkeypatch.setattr(handler, "_send_interrupt_result_notification", _track_notify)
+
+    await handler.start_forwarding()
+    try:
+        await handler.publish_user_messages(supplement_msg)
+
+        await asyncio.wait_for(handled.wait(), timeout=2.0)
+
+        assert handler.queued_supplement_input(supplement_msg.session_id) == {
+            "new_input": "等待演进后继续",
+            "attachments": attachments,
+        }
+        assert side_effects == []
+        assert _FakeAgentClient.sent_requests == []
+        assert _FakeAgentClient.sent_stream_requests == []
+        assert not active_task.done()
+        assert notifications == [
+            (
+                (
+                    supplement_msg.id,
+                    supplement_msg.channel_id,
+                    supplement_msg.session_id,
+                    "supplement",
+                ),
+                {"message": "已加入队列，等待演进完成"},
+            )
+        ]
+
+        output = await handler.consume_robot_messages(timeout=0)
+        assert output is not None
+        assert isinstance(output.payload, dict)
+        assert output.payload["event_type"] == "chat.interrupt_result"
+        assert output.payload["intent"] == "supplement"
+        assert output.payload["message"] == "已加入队列，等待演进完成"
+    finally:
+        await handler.stop_forwarding()
+        active_task.cancel()
+        await asyncio.gather(active_task, return_exceptions=True)
 
 
 @pytest.mark.asyncio
