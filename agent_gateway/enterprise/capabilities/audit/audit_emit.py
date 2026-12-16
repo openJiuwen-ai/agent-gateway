@@ -31,6 +31,43 @@ _CALLER_SKIP_MODULES = (
     "agent_gateway.enterprise.capabilities.audit.audit_emit",
 )
 
+# 这些键留在 log_audit 顶层。其余业务字段（如 method）写入 extra，避免被格式清单滤掉。
+_LIFTED_OR_FORMAT = frozenset(
+    {
+        "extra",
+        "SUBMDL",
+        "PROC",
+        "RSPCD",
+        "RESULT",
+        "UA",
+        "EVT",
+        "MSG",
+        "UID",
+        "uid",
+        "CUSTID",
+        "SRCIP",
+        "DSTIP",
+        "COST",
+        "SVRNAM",
+        "ACTION",
+        "SANDBOXID",
+        "session_id",
+        "request_id",
+        "user_id",
+        "caller",
+        "level",
+        "schema_version",
+        "timestamp",
+        "data_center",
+        "system_code",
+        "node",
+        "trace_id",
+        "txn_seq",
+        "pid",
+        "tid",
+    }
+)
+
 
 def capture_audit_caller() -> str:
     """栈回溯：``模块.函数:行号``，跳过审计封装帧。"""
@@ -106,37 +143,66 @@ def emit_audit(
             raw_rid = fields.get("request_id")
             sid = str(raw_sid).strip() if raw_sid is not None else ""
             rid = str(raw_rid).strip() if raw_rid is not None else ""
-            audit_claw_log(
-                submdl=SUBMDL,
-                proc=PROC,
-                success=success,
-                uid=uid or None,
-                session_id=sid or None,
-                request_id=rid or None,
-                rspcd=RSPCD,
-                desc=str(desc) if desc is not None else None,
-                message=str(fields.get("MSG") or ""),
-                level=level,
-                caller=caller,
-                extra=rest,
-            )
+            claw_kwargs: dict[str, Any] = {
+                "submdl": SUBMDL,
+                "proc": PROC,
+                "success": success,
+                "uid": uid or None,
+                "session_id": sid or None,
+                "request_id": rid or None,
+                "rspcd": RSPCD,
+                "desc": str(desc) if desc is not None else None,
+                "message": str(fields.get("MSG") or ""),
+                "level": level,
+                "extra": rest,
+            }
+            # 镜像里旧版 audit_claw_log 可能没有 caller 形参；硬传会 TypeError
+            # 掉进 fallback，method 等 extension 字段一起丢失。
+            try:
+                params = inspect.signature(audit_claw_log).parameters
+                accepts_var_kw = any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+                )
+                if "caller" in params or accepts_var_kw:
+                    claw_kwargs["caller"] = caller
+                elif caller:
+                    rest = {**rest, "caller": caller}
+                    claw_kwargs["extra"] = rest
+            except (TypeError, ValueError):
+                claw_kwargs["caller"] = caller
+            audit_claw_log(**claw_kwargs)
             return
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning(
+                "audit_claw_log failed; falling back to log_audit SUBMDL=%s PROC=%s",
+                SUBMDL,
+                PROC,
+                exc_info=True,
+            )
 
     try:
         from openjiuwen_runtime.foundation.audit import log_audit
 
         payload = dict(fields)
+        # method 等不在格式清单里的字段必须放进 extra，否则按清单过滤后会丢掉，
+        # 所有 http_agent_send 只剩同一个 caller 和同一个 UA。
+        extra = dict(payload.get("extra") or {})
+        for key, value in payload.items():
+            if key in _LIFTED_OR_FORMAT or value is None:
+                continue
+            extra.setdefault(key, value)
+        if caller and "caller" not in extra:
+            extra["caller"] = caller
+        payload["extra"] = extra
         payload.setdefault("SUBMDL", SUBMDL)
         payload.setdefault("PROC", PROC)
         payload.setdefault("RSPCD", RSPCD)
         payload["caller"] = caller
         keyword = str(event_type or "").strip().upper()
         if keyword == AUDIT_EVENT_USER_ACTION:
-            payload.setdefault("UA", PROC)
+            payload.setdefault("UA", f"{SUBMDL}.{PROC} 成功")
         elif keyword == AUDIT_EVENT_EVENT:
-            payload.setdefault("EVT", PROC)
+            payload.setdefault("EVT", f"{SUBMDL}.{PROC} 失败")
         log_audit(keyword, level=level, **payload)
     except Exception as exc:  # noqa: BLE001
         logger.warning(

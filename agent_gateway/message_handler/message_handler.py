@@ -108,6 +108,49 @@ from agent_gateway.extensions_v2.business_runtime import invoke_business
 
 logger = logging.getLogger(__name__)
 
+
+def _audit_chat_interrupt(msg: Any, *, success: bool, message: str) -> None:
+    """真正取消生成之后记一条。成功 UA，取消失败或抛错 EVT。"""
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import (
+            emit_audit_evt,
+            emit_audit_ua,
+        )
+
+        fields = {
+            "UID": str(getattr(msg, "user_id", None) or "").strip() or "-",
+            "session_id": str(getattr(msg, "session_id", None) or ""),
+            "request_id": str(getattr(msg, "id", None) or ""),
+            "MSG": message,
+        }
+        if success:
+            emit_audit_ua(
+                SUBMDL="gateway", PROC="chat_interrupt", UA="chat_interrupt", **fields,
+            )
+        else:
+            emit_audit_evt(
+                SUBMDL="gateway", PROC="chat_interrupt", EVT="chat_interrupt", **fields,
+            )
+    except Exception:  # noqa: BLE001
+        logger.debug("[MessageHandler] chat_interrupt audit skipped", exc_info=True)
+
+
+def _audit_agent_push_handle(wire: dict[str, Any], exc: BaseException) -> None:
+    """push 帧解析失败记 EVT。成功转发不打。"""
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import emit_audit_evt
+
+        emit_audit_evt(
+            SUBMDL="gateway",
+            PROC="agent_push_handle",
+            MSG=str(exc),
+            EVT="agent_push_parse_failed",
+            request_id=str(wire.get("request_id") or ""),
+            session_id=str(wire.get("session_id") or ""),
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("[MessageHandler] agent_push_handle audit skipped", exc_info=True)
+
 _DIAGNOSIS_PUSH_EVENTS = frozenset({"trajectory.diagnosis.progress", "trajectory.diagnosis.status"})
 _ACP_CHANNEL_ID = "acp"
 _ACP_ORIGINAL_SESSION_ID_KEY = "acp_original_session_id"
@@ -4118,6 +4161,7 @@ class MessageHandler(ABC):
             chunk = parse_agent_server_wire_chunk(wire)
         except Exception as e:
             logger.exception("[MessageHandler] server_push 解析失败: %s", e)
+            _audit_agent_push_handle(wire, e)
             return
         if (
             isinstance(chunk.payload, dict)
@@ -6571,11 +6615,26 @@ class MessageHandler(ABC):
                         # Await AgentServer's actual result for the command response.
                         # ACP prompts finish locally before that response; their
                         # cancelled result does not confirm AgentServer termination.
-                        await self._cancel_agent_work_for_session(
+                        # 先推 success=True 会让 UI 以为已停，但亲和漂走时实际
+                        # killed=0；等真实结果再反馈（含 ws_id 寻址）。
+                        try:
+                            cancel_ok = await self._cancel_agent_work_for_session(
+                                msg,
+                                msg.session_id,
+                                channel_id=(
+                                    msg.channel_id
+                                    if msg.channel_id == _ACP_CHANNEL_ID
+                                    else None
+                                ),
+                                agent_notify="await",
+                            )
+                        except Exception as exc:
+                            _audit_chat_interrupt(msg, success=False, message=str(exc))
+                            raise
+                        _audit_chat_interrupt(
                             msg,
-                            msg.session_id,
-                            channel_id=msg.channel_id if msg.channel_id == _ACP_CHANNEL_ID else None,
-                            agent_notify="await",
+                            success=bool(cancel_ok),
+                            message="intent=cancel",
                         )
 
                     elif intent in ("pause", "resume"):
