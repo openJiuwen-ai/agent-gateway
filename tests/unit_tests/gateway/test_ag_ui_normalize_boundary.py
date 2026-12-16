@@ -26,7 +26,7 @@ async def business_bus(monkeypatch):
     return bus
 
 
-@pytest.mark.parametrize("mode", ["native", "rewrite", "multiple", "direct", "drop", "reject", "empty"])
+@pytest.mark.parametrize("mode", ["native", "rewrite", "rewrite_empty", "multiple", "direct", "drop", "reject", "empty"])
 async def test_business_normalize_consumes_wire_input_and_final_result(tmp_path, business_bus, mode):
     from openjiuwen.core.events import Event
     from agent_gateway.extensions_v2.business_models import (
@@ -56,6 +56,9 @@ async def test_business_normalize_consumes_wire_input_and_final_result(tmp_path,
             return NormalizedMessages((BusinessMessage(text="first"), BusinessMessage(parts=({"type": "text", "text": "second"},))))
         if mode == "empty":
             return NormalizedMessages(())
+        if mode == "rewrite_empty":
+            value = replace(event.event_input, message=replace(message, text="", parts=()))
+            return await next_handler(Event(event.event_type, value))
         if mode == "rewrite":
             value = replace(event.event_input, message=replace(message, text="rewritten", parts=()))
             result = await next_handler(Event(event.event_type, value))
@@ -69,7 +72,7 @@ async def test_business_normalize_consumes_wire_input_and_final_result(tmp_path,
     async with client(app) as http:
         response = await http.post(RUN_PATH, json=wire)
     assert len(seen) == 1
-    if mode == "empty":
+    if mode in ("empty", "rewrite_empty"):
         assert response.status_code == 400
         assert response.json()["code"] == "EMPTY_INPUT"
         assert not host.inputs and not host.creates
@@ -316,3 +319,13 @@ async def test_direct_normalized_messages_still_validates_client_history(tmp_pat
     assert response.status_code == 400
     assert response.json()["code"] == "BAD_REQUEST"
     assert not host.inputs
+
+
+async def test_normalization_input_without_run_metadata_is_bad_request():
+    from agent_gateway.channel_manager.protocol.ag_ui.adapter import normalize_input
+    from agent_gateway.channel_manager.protocol.ag_ui.store import AGUIError
+    from agent_gateway.extensions_v2.business_models import BusinessMessage
+
+    with pytest.raises(AGUIError) as excinfo:
+        normalize_input(BusinessMessage(text="detached"), {"messages": [], "pending": []})
+    assert excinfo.value.code == "BAD_REQUEST"

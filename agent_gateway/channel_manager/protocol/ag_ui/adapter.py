@@ -76,7 +76,12 @@ def normalize_input(
     allow_partial_pending: bool = False,
 ) -> NormalizedMessages:
     """Convert AG-UI messages, preserving the complete pending-tool contract."""
-    run = _validated_run(message.metadata["run"])
+    raw_run = message.metadata.get("run") if isinstance(message.metadata, dict) else None
+    if not isinstance(raw_run, dict):
+        # 扩展可以构造任意 BusinessMessage；缺少 run 元数据属于客户端错误，
+        # 不能以 KeyError 形式变成 500。
+        raise AGUIError("normalization input missing run payload", "BAD_REQUEST")
+    run = _validated_run(raw_run)
     if run.messages and run.messages[-1].role == "user":
         # 与 assemble_input 保持一致：text 在前、parts 随后拼接，避免同一个
         # BusinessMessage 在原生路径和扩展接管路径下得到不同的用户文本。
@@ -87,12 +92,16 @@ def normalize_input(
             overlay = _text_parts(message.parts)
         elif message.text:
             overlay = message.text
+        else:
+            # 原始用户文本非空而改写结果为空时，明确覆盖为空内容，
+            # 交给后续非空校验以 EMPTY_INPUT 拒绝，避免静默保留原始输入。
+            overlay = ""
         if isinstance(overlay, str):
             run.messages[-1].content = overlay
         elif overlay is not None:
-            raw = {**message.metadata["run"], "messages": [
-                *message.metadata["run"]["messages"][:-1],
-                {**message.metadata["run"]["messages"][-1], "content": overlay},
+            raw = {**raw_run, "messages": [
+                *raw_run["messages"][:-1],
+                {**raw_run["messages"][-1], "content": overlay},
             ]}
             run = _validated_run(raw)
     validate_run(run)
@@ -112,7 +121,7 @@ def normalize_input(
         else:
             raise AGUIError("only text user messages are supported")
         if not text.strip():
-            raise AGUIError("only non-empty text user messages are supported")
+            raise AGUIError("only non-empty text user messages are supported", "EMPTY_INPUT")
     if any(message.role != "tool" for message in tail):
         raise AGUIError("expected one text user message or a complete tool result batch")
     if tail and user is not None:
