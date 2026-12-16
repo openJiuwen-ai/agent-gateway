@@ -48,7 +48,7 @@ def _ctx(**overrides) -> _ApprovalCardContext:
     defaults = {
         "request_id": "call_1",
         "source": "permission_interrupt",
-        "questions": [_question("执行 bash", [ALLOW_ONCE, REJECT], card_id="card-1")],
+        "questions": [_question("执行 bash", [ALLOW_ONCE, REJECT], card_id="call_1")],
         "session_id": "feishu_oc_chat",
         "chat_id": "oc_chat",
         "metadata": {"feishu_chat_id": "oc_chat", "feishu_open_id": "ou_requester"},
@@ -112,6 +112,108 @@ def _event_message(request_id: str, source: str, questions: list[dict]) -> Messa
     )
 
 
+def _plant_streaming_card(channel, msg: Message) -> str:
+    key = f"{msg.id}\0oc_chat\0chat_id"
+    channel._api_client = object()
+    channel._cardkit_sessions[key] = AsyncMock()
+    channel._cardkit_buffers[key] = ""
+    channel._send_ask_user_question_card = AsyncMock()
+    return key
+
+
+@pytest.mark.asyncio
+async def test_permission_question_finalizes_the_matching_streaming_card(channel):
+    msg = _event_message("call_1", "permission_interrupt", [_question("执行 bash")])
+    key = _plant_streaming_card(channel, msg)
+    session = channel._cardkit_sessions[key]
+    other_key = "evt_other\0oc_chat\0chat_id"
+    other_session = AsyncMock()
+    channel._cardkit_sessions[other_key] = other_session
+    channel._cardkit_buffers[other_key] = "other stream"
+
+    await channel.send(msg)
+
+    assert key not in channel._cardkit_sessions
+    session.finalize.assert_awaited_once()
+    assert other_key in channel._cardkit_sessions
+    other_session.finalize.assert_not_awaited()
+    channel._send_ask_user_question_card.assert_awaited_once_with(msg)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["ask_user_interrupt", "confirm_interrupt", ""])
+async def test_non_permission_question_leaves_the_streaming_card(channel, source):
+    msg = _event_message("call_1", source, [_question("选一个")])
+    key = _plant_streaming_card(channel, msg)
+    session = channel._cardkit_sessions[key]
+
+    await channel.send(msg)
+
+    assert key in channel._cardkit_sessions
+    session.finalize.assert_not_awaited()
+    channel._send_ask_user_question_card.assert_awaited_once_with(msg)
+
+
+@pytest.mark.asyncio
+async def test_permission_finalize_failure_still_sends_approval_card(channel):
+    msg = _event_message("call_1", "permission_interrupt", [_question("执行 bash")])
+    key = _plant_streaming_card(channel, msg)
+    session = channel._cardkit_sessions[key]
+    session.finalize.side_effect = RuntimeError("finalize failed")
+
+    await channel.send(msg)
+
+    assert key not in channel._cardkit_sessions
+    channel._send_ask_user_question_card.assert_awaited_once_with(msg)
+
+
+@pytest.mark.asyncio
+async def test_permission_finalize_redacts_group_stream_text(channel):
+    msg = _event_message("call_1", "permission_interrupt", [_question("执行 bash")])
+    msg.metadata["chat_type"] = "group"
+    key = _plant_streaming_card(channel, msg)
+    open_id = "ou_" + "a" * 20
+    channel._cardkit_buffers[key] = f"请联系 13800138000 或 {open_id}"
+    session = channel._cardkit_sessions[key]
+
+    await channel.send(msg)
+
+    written = session.finalize.await_args.args[0]
+    assert "13800138000" not in written
+    assert open_id not in written
+    assert written.count("[已过滤]") == 2
+
+
+@pytest.mark.asyncio
+async def test_permission_finalize_keeps_direct_chat_text(channel):
+    msg = _event_message("call_1", "permission_interrupt", [_question("执行 bash")])
+    msg.metadata["chat_type"] = "p2p"
+    msg.metadata["im_chat_type"] = "direct"
+    key = _plant_streaming_card(channel, msg)
+    raw = "请联系 13800138000"
+    channel._cardkit_buffers[key] = raw
+    session = channel._cardkit_sessions[key]
+
+    await channel.send(msg)
+
+    assert session.finalize.await_args.args[0] == raw
+
+
+@pytest.mark.asyncio
+async def test_permission_finalize_keeps_text_when_chat_type_missing(channel):
+    msg = _event_message("call_1", "permission_interrupt", [_question("执行 bash")])
+    assert "chat_type" not in msg.metadata
+    assert "im_chat_type" not in msg.metadata
+    key = _plant_streaming_card(channel, msg)
+    raw = "请联系 13800138000"
+    channel._cardkit_buffers[key] = raw
+    session = channel._cardkit_sessions[key]
+
+    await channel.send(msg)
+
+    assert session.finalize.await_args.args[0] == raw
+
+
 def test_permission_allow_once_builds_resume_params(channel):
     ctx = _ctx()
     ctx.answers[0] = "allow_once"
@@ -122,7 +224,7 @@ def test_permission_allow_once_builds_resume_params(channel):
     assert params["source"] == "permission_interrupt"
     assert params["request_id"] == "call_1"
     assert params["supports_user_interaction"] is True
-    assert params["answers"] == [{"selected_options": ["allow_once"], "card_id": "card-1"}]
+    assert params["answers"] == [{"selected_options": ["allow_once"], "card_id": "call_1"}]
 
 
 def test_permission_always_allow_is_returned_as_selected_option(channel):
@@ -132,7 +234,7 @@ def test_permission_always_allow_is_returned_as_selected_option(channel):
 
     params = channel._build_resume_params(ctx)
 
-    assert params["answers"] == [{"selected_options": ["always_allow"], "card_id": "card-1"}]
+    assert params["answers"] == [{"selected_options": ["always_allow"], "card_id": "call_1"}]
 
 
 def test_permission_reject_is_returned_as_selected_option(channel):
@@ -142,7 +244,7 @@ def test_permission_reject_is_returned_as_selected_option(channel):
 
     params = channel._build_resume_params(ctx)
 
-    assert params["answers"] == [{"selected_options": ["reject"], "card_id": "card-1"}]
+    assert params["answers"] == [{"selected_options": ["reject"], "card_id": "call_1"}]
 
 
 def test_permission_without_card_id_keys_answer_by_request_id(channel):
@@ -152,6 +254,27 @@ def test_permission_without_card_id_keys_answer_by_request_id(channel):
     params = channel._build_resume_params(ctx)
 
     assert params["request_id"] == "call_1"
+    assert params["answers"] == [{"selected_options": ["allow_once"]}]
+
+
+def test_permission_without_card_id_omits_interrupt_id(channel):
+    ctx = _ctx(
+        questions=[_question("执行 bash", [ALLOW_ONCE, REJECT])],
+        interrupt_id="intr_1",
+    )
+    ctx.answers[0] = "allow_once"
+
+    params = channel._build_resume_params(ctx)
+
+    assert "interrupt_id" not in params
+
+
+def test_permission_mismatched_card_id_omits_card_id_from_answer(channel):
+    ctx = _ctx(questions=[_question("执行 bash", [ALLOW_ONCE, REJECT], card_id="card-9")])
+    ctx.answers[0] = "allow_once"
+
+    params = channel._build_resume_params(ctx)
+
     assert params["answers"] == [{"selected_options": ["allow_once"]}]
 
 
@@ -266,7 +389,13 @@ async def test_send_card_saves_interrupt_id_for_echo(channel):
 
 
 def test_resume_params_echo_interrupt_id(channel):
-    params = channel._build_resume_params(_ctx(interrupt_id="intr_1"))
+    ctx = _ctx(
+        source="ask_user_interrupt",
+        interrupt_id="intr_1",
+        questions=[_question("选颜色", [{"label": "蓝", "value": "blue"}])],
+    )
+    ctx.answers[0] = "blue"
+    params = channel._build_resume_params(ctx)
 
     assert params["interrupt_id"] == "intr_1"
 
@@ -396,7 +525,7 @@ async def test_permission_answer_submits_chat_send_with_card_id(channel):
     message = channel.published[0]
     assert message.req_method.value == "chat.send"
     assert message.params["source"] == "permission_interrupt"
-    assert message.params["answers"] == [{"selected_options": ["allow_once"], "card_id": "card-1"}]
+    assert message.params["answers"] == [{"selected_options": ["allow_once"], "card_id": "call_1"}]
     assert message.session_id == "oc_chat"
     assert message.chat_id == "oc_chat"
 
