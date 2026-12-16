@@ -103,6 +103,34 @@ assert not Path(os.environ['AGENTOS_GATEWAY_LOG_DIR']).exists()
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("module_name", ["business_models", "business_runtime", "assembly"])
+def test_business_modules_preserve_cold_import_boundary(tmp_path: Path, module_name: str) -> None:
+    script = f"import agent_gateway.extensions_v2.{module_name}\n" + """
+import asyncio
+import sys
+from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+from agent_gateway.extensions_v2.business_models import AdmissionInput, Admitted, BusinessContext
+from agent_gateway.extensions_v2.business_runtime import invoke_business
+assert get_gateway_runtime() is None
+async def native(value):
+    return Admitted()
+result = asyncio.run(invoke_business(
+    'gateway.admission_decide', AdmissionInput(BusinessContext('test', 'request'), 'connect'), native,
+))
+assert isinstance(result, Admitted)
+for module in ('openjiuwen.core.events', 'openai', 'mcp', 'agent_gateway.extensions_v2.runtime'):
+    assert module not in sys.modules, module
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=_isolated_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_channel_package_preserves_lazy_acp_exports(tmp_path: Path) -> None:
     script = """
 import agent_gateway.channel_manager as channels

@@ -52,6 +52,10 @@ from agent_gateway.channel_manager.base import BaseChannel, RobotMessageRouter
 from agent_gateway.common.request_identity import build_message_metadata
 from agent_gateway.common.request_method import parse_request_method, request_method_name
 from agent_gateway.common.version import get_runtime_version
+from agent_gateway.extensions_v2.business_models import (
+    BusinessContext, DirectValue, LocalRoute, MethodRouteInput, Rejected, SouthboundRoute,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -302,6 +306,53 @@ class AcpGatewayBridge:
                 "[ACP] cleaned request contexts on disconnect: count=%d", cleaned,
             )
 
+    @staticmethod
+    async def _decide(event_type: str, current: Any, native: Any) -> Any:
+        from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+        runtime = get_gateway_runtime()
+        if runtime is None or not runtime.config.enabled or not runtime._started:
+            return await native(current)
+        return await invoke_business(event_type, current, native, runtime=runtime)
+
+    def _business_context(self, ws: Any, phase: str, params: dict[str, Any]) -> BusinessContext:
+        return BusinessContext(
+            "acp", phase, session_id=str(params.get("sessionId") or "").strip() or None,
+        )
+
+    async def _send_business_rejection(self, ws: Any, rpc_id: Any, result: Rejected) -> None:
+        await self._send_raw_jsonrpc_error(
+            ws, rpc_id, -32000, result.message or result.code,
+        )
+
+    async def _route_request(
+        self, owner: Any, method: str, params: dict[str, Any],
+    ) -> tuple[str, Any]:
+        value = MethodRouteInput(
+            self._business_context(owner, "method_route", params), method, deepcopy(params),
+            {"channel_id": self._channel_id},
+        )
+
+        async def classify(current):
+            if current.method == "session/prompt":
+                return SouthboundRoute(current.method, current.params)
+            return LocalRoute(current.method, current.params, "acp")
+
+        selected = await self._decide("gateway.method_route", value, classify)
+        if isinstance(selected, Rejected):
+            return "rejected", selected
+        if isinstance(selected, DirectValue):
+            return "direct", selected.value
+        if (
+            isinstance(selected, LocalRoute)
+            and (selected.executor != "acp" or selected.method == "session/prompt")
+        ) or (
+            isinstance(selected, SouthboundRoute)
+            and (selected.method != "session/prompt" or selected.continue_local)
+        ):
+            return "rejected", Rejected("NOT_SUPPORTED", "Unsupported ACP route execution")
+        return "route", (selected.method, deepcopy(dict(selected.params)))
+
     async def handle_jsonrpc_request(self, ws: Any, data: dict[str, Any]) -> bool:
         if not self.is_jsonrpc_request(data):
             return False
@@ -309,6 +360,26 @@ class AcpGatewayBridge:
         rpc_id = data.get("id")
         method = str(data.get("method") or "").strip()
         params = data.get("params") if isinstance(data.get("params"), dict) else {}
+        try:
+            outcome, payload = await self._route_request(ws, method, params)
+            if outcome == "rejected":
+                await self._send_business_rejection(ws, rpc_id, payload)
+                return True
+            if outcome == "direct":
+                await self._send_raw_jsonrpc_result(ws, rpc_id, payload)
+                return True
+            method, params = payload
+            return await self._execute_native_jsonrpc(ws, rpc_id, method, params)
+        except ValueError as exc:
+            await self._send_raw_jsonrpc_error(ws, rpc_id, -32602, str(exc))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Gateway ACP JSON-RPC handler failed: method=%s", method)
+            await self._send_raw_jsonrpc_error(ws, rpc_id, -32603, str(exc))
+        return True
+
+    async def _execute_native_jsonrpc(
+        self, ws: Any, rpc_id: Any, method: str, params: dict[str, Any],
+    ) -> bool:
         try:
             if method == "initialize":
                 await self._send_raw_jsonrpc_result(

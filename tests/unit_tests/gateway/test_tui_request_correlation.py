@@ -623,10 +623,31 @@ async def test_back_to_back_switches_leave_the_window_on_the_last_one(pair):
     """Both switches are accepted before either deferred bind hook has run. The
     earlier hook must not release the newer binding."""
     server, ws = pair.server, pair.sockets[0]
-    await pair.respond(await pair.send(0, "switch-a", "session.switch", "new-a"))
-    await pair.respond(await pair.send(0, "switch-b", "session.switch", "new-b"))
-    assert len(server._session_bind_tasks) == 2  # Neither hook has finished.
-    await asyncio.gather(*server._session_bind_tasks)
+    route = pair.route
+    original_bind_handler = route.session_bind_handler
+    release_hooks = asyncio.Event()
+
+    def hold_deferred_hook(channel_id, session_id):
+        result = original_bind_handler(channel_id, session_id)
+        if not asyncio.iscoroutine(result):
+            return result
+
+        async def wait_for_release():
+            await release_hooks.wait()
+            return await result
+
+        return wait_for_release()
+
+    route.session_bind_handler = hold_deferred_hook
+    try:
+        await pair.respond(await pair.send(0, "switch-a", "session.switch", "new-a"))
+        await pair.respond(await pair.send(0, "switch-b", "session.switch", "new-b"))
+        assert len(server._session_bind_tasks) == 2  # Neither hook has finished.
+        release_hooks.set()
+        await asyncio.gather(*server._session_bind_tasks)
+    finally:
+        release_hooks.set()
+        route.session_bind_handler = original_bind_handler
     await pair.wait_frames(0, 2)
     assert [(frame["id"], frame["ok"]) for frame in ws.frames] == [("switch-a", True), ("switch-b", True)]
     assert {key[1] for key, owner in server._session_to_client.items() if owner is ws} == {"new-b"}

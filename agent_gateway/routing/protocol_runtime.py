@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from copy import copy
+from copy import copy, deepcopy
 import inspect
 import json
 import logging
@@ -1597,8 +1597,96 @@ class ProtocolRuntime(BaseWebChannel):
             )
             return
 
+        selected_route = None
+        if route.channel_id == "tui":
+            try:
+                from agent_gateway.extensions_v2.business_models import (
+                    AuthorizationInput, Authorized, BusinessContext, DirectValue, LocalRoute,
+                    MethodRouteInput, Rejected, SouthboundRoute,
+                )
+                from agent_gateway.extensions_v2.business_runtime import invoke_business
+                from agent_gateway.extensions_v2.assembly import get_gateway_runtime
+
+                business_runtime = get_gateway_runtime()
+
+                async def decide(event_type, current, native):
+                    if business_runtime is None or not business_runtime.config.enabled or not business_runtime._started:
+                        return await native(current)
+                    return await invoke_business(event_type, current, native, runtime=business_runtime)
+
+                principal = self._connection_user_id(ws)
+                value = MethodRouteInput(
+                    BusinessContext(
+                        protocol="tui", phase="method_route", principal_id=principal,
+                        session_id=str(params.get("session_id") or "").strip() or req_id,
+                        provenance="transport" if principal else "anonymous",
+                    ),
+                    method, deepcopy(params), {"request_id": req_id, "channel_id": "tui"},
+                )
+
+                async def classify(current):
+                    decision = _forward_route_decision(route, current.method)
+                    if decision == ROUTE_DENIED:
+                        return Rejected("METHOD_NOT_ALLOWED", f"method not allowed: {current.method}")
+                    if current.method in route.forward_methods or decision == ROUTE_FORWARD_UNKNOWN:
+                        return SouthboundRoute(
+                            current.method, current.params,
+                            continue_local=decision != ROUTE_FORWARD_UNKNOWN
+                            and current.method not in route.forward_no_local_handler_methods,
+                        )
+                    return LocalRoute(current.method, current.params, "tui")
+
+                selected_route = await decide("gateway.method_route", value, classify)
+                if isinstance(selected_route, DirectValue):
+                    await self.send_response(ws, req_id, ok=True, payload=selected_route.value)
+                    return
+                if isinstance(selected_route, Rejected):
+                    await self.send_response(
+                        ws, req_id, ok=False, error=selected_route.message, code=selected_route.code,
+                    )
+                    return
+                if not isinstance(selected_route, (LocalRoute, SouthboundRoute)):
+                    await self.send_response(
+                        ws, req_id, ok=False, error="invalid method route result", code="INTERNAL_ERROR",
+                    )
+                    return
+                method = selected_route.method
+                params = deepcopy(dict(selected_route.params))
+                pending_resource = {
+                    "session_id": str(params.get("session_id") or "").strip() or req_id,
+                    "params": deepcopy(params),
+                }
+                authorization = AuthorizationInput(
+                    replace(value.context, phase="authorization", session_id=pending_resource["session_id"]),
+                    method, deepcopy(pending_resource),
+                )
+
+                async def authorize(current):
+                    if current.action != method or current.resource != pending_resource:
+                        return Rejected("FORBIDDEN", "authorization does not match the pending action")
+                    return Authorized()
+
+                decision = await decide("gateway.authorization_decide", authorization, authorize)
+                if isinstance(decision, Rejected):
+                    await self.send_response(ws, req_id, ok=False, error=decision.message, code=decision.code)
+                    return
+                if not isinstance(decision, Authorized):
+                    await self.send_response(
+                        ws, req_id, ok=False, error="invalid authorization result", code="INTERNAL_ERROR",
+                    )
+                    return
+                if authorization.resource != pending_resource:
+                    await self.send_response(
+                        ws, req_id, ok=False, error="authorization does not match the pending action", code="FORBIDDEN",
+                    )
+                    return
+            except Exception:
+                logger.exception("GatewayServer TUI method route failed: method=%s id=%s", method, req_id)
+                await self.send_response(ws, req_id, ok=False, error="internal error", code="INTERNAL_ERROR")
+                return
+
         forward_decision = _forward_route_decision(route, method)
-        if forward_decision == ROUTE_DENIED:
+        if route.channel_id != "tui" and forward_decision == ROUTE_DENIED:
             await self.send_response(
                 ws, req_id, ok=False,
                 error=f"method not allowed: {method}", code="METHOD_NOT_ALLOWED",
@@ -1633,8 +1721,12 @@ class ProtocolRuntime(BaseWebChannel):
         # 1. forward 优先：方法在 forward_methods 中则转发到 MessageHandler。
         # ACP/TUI 的未登记方法也走这里，按不透明字符串透传（除非显式关闭）。
         forward_unknown = forward_decision == ROUTE_FORWARD_UNKNOWN
-        if method in route.forward_methods or forward_unknown:
-            if forward_unknown:
+        should_forward = (
+            isinstance(selected_route, SouthboundRoute) if selected_route is not None
+            else method in route.forward_methods or forward_unknown
+        )
+        if should_forward:
+            if forward_unknown or (selected_route is not None and method not in route.forward_methods):
                 # 方法枚举归 AgentServer；网关不认识时保持原字符串。
                 req_method = parse_request_method(method) or method
             else:
@@ -1842,11 +1934,14 @@ class ProtocolRuntime(BaseWebChannel):
 
             # Forwarded unknown methods must not fall through to the generic
             # "unknown method" error after the upstream callback accepted them.
-            if route.channel_id == "acp" or forward_unknown:
+            if selected_route is not None:
+                if not selected_route.continue_local:
+                    return
+            elif route.channel_id == "acp" or forward_unknown:
                 return
 
             # 如果在 forward_no_local_handler_methods 中，不需要本地 ack
-            if method in route.forward_no_local_handler_methods:
+            if selected_route is None and method in route.forward_no_local_handler_methods:
                 return
 
         # 2. 本地 handler：发 ack 或纯本地处理
