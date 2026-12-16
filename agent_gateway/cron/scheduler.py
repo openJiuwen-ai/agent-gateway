@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import heapq
+import itertools
 import json
 import logging
 import time
@@ -41,6 +42,11 @@ from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 from agent_gateway.common.request_identity import apply_routing_metadata
 
 logger = logging.getLogger(__name__)
+
+# An admission query captures its revision before an RPC that can run for at
+# most 60s. Keep a removed project's tombstone longer than that window while
+# still bounding how long deleted project IDs remain in memory.
+_PROJECT_ADMISSION_TOMBSTONE_TTL_SECONDS = 125.0
 
 
 def _cron_routing_metadata(
@@ -417,6 +423,10 @@ class CronSchedulerService:
         self._lifecycle_mutation_lock = asyncio.Lock()
         self._hiding_projects: set[str] = set()
         self._project_admission_revisions: dict[str, int] = {}
+        # 项目删除后也不复用已发出的版本号。
+        self._project_admission_sequence = itertools.count(1)
+        # 删除后的版本按项目短时保留，只作废该项目自己的在途判定。
+        self._project_admission_tombstones: dict[str, tuple[int, float]] = {}
         self._lifecycle_owners: set[str] = {""}
         from agent_gateway.cron.lifecycle_owners import LifecycleOwners
         # 登记谁跑过任务，方便网关重启后还能找到这个人。跟任务文件放在一起。
@@ -1447,17 +1457,49 @@ class CronSchedulerService:
         Bumping the revision invalidates the verdict of gate queries already in
         flight: they answer for the pre-hide state and must not let a job run.
         """
+        self._purge_expired_project_admission_tombstones()
+        self._project_admission_tombstones.pop(project_id, None)
         self._hiding_projects.add(project_id)
-        self._project_admission_revisions[project_id] = (
-            self._project_admission_revisions.get(project_id, 0) + 1
+        self._project_admission_revisions[project_id] = next(
+            self._project_admission_sequence
         )
 
-    def reopen_project_admission(self, project_id: str) -> None:
-        """Release the admission fence; verdicts taken while it was held are void."""
-        self._project_admission_revisions[project_id] = (
-            self._project_admission_revisions.get(project_id, 0) + 1
-        )
+    def reopen_project_admission(self, project_id: str, *, removed: bool = False) -> None:
+        """Release the local fence and invalidate outstanding admission queries.
+
+        Keep a revision for recoverable projects. After a committed removal,
+        keep a bounded per-project tombstone so only that project's in-flight
+        queries are invalidated.
+        """
         self._hiding_projects.discard(project_id)
+        revision = next(self._project_admission_sequence)
+        if removed:
+            self._project_admission_revisions.pop(project_id, None)
+            self._project_admission_tombstones[project_id] = (
+                revision,
+                time.monotonic() + _PROJECT_ADMISSION_TOMBSTONE_TTL_SECONDS,
+            )
+        else:
+            self._project_admission_revisions[project_id] = revision
+
+    def _purge_expired_project_admission_tombstones(self) -> None:
+        now = time.monotonic()
+        expired = [
+            project_id
+            for project_id, (_, expires_at) in self._project_admission_tombstones.items()
+            if expires_at <= now
+        ]
+        for project_id in expired:
+            self._project_admission_tombstones.pop(project_id, None)
+
+    def _project_admission_revision(self, project_id: str) -> int:
+        """Current revision, including the short-lived removal tombstone."""
+        revision = self._project_admission_revisions.get(project_id)
+        if revision is not None:
+            return revision
+        self._purge_expired_project_admission_tombstones()
+        tombstone = self._project_admission_tombstones.get(project_id)
+        return tombstone[0] if tombstone is not None else 0
 
     async def project_execution_allowed(
         self,
@@ -1475,7 +1517,7 @@ class CronSchedulerService:
             return True
         from agent_gateway.enterprise import is_enterprise
         from agent_gateway.routing.e2a_proxy import fetch_agent_unary
-        revision = self._project_admission_revisions.get(project_id, 0)
+        revision = self._project_admission_revision(project_id)
         _t0 = time.monotonic()
         # 企业版冷启动 Agent Pod 启动常超过 10s；超时会取消在飞部署并删除正在启动的 Agent Pod。
         # 个人版保持 10s；企业版放宽到 60s 盖过冷启。
@@ -1512,7 +1554,7 @@ class CronSchedulerService:
         # 防止任何路径(如历史数据)让隐藏项目的任务继续跑的执行层闸门。
         return bool(
             ok
-            and revision == self._project_admission_revisions.get(project_id, 0)
+            and revision == self._project_admission_revision(project_id)
             and project_id not in self._hiding_projects
             and payload.get("exists")
             and not payload.get("hidden")

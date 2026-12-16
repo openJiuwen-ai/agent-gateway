@@ -556,6 +556,7 @@ class CronController:
         # Keep admission closed until the AgentServer commits hidden=True.
         self._scheduler.close_project_admission(project_id)
         enabled_job_ids: list[str] = []
+        removed = False
         try:
             jobs = [job for job in await self._store.list_jobs() if job.project_id == project_id]
             enabled_job_ids = [job.id for job in jobs if job.enabled]
@@ -570,6 +571,7 @@ class CronController:
             await self._scheduler.stop_project_runs(project_id)
             if commit is not None:
                 await commit()
+                removed = True
             return {"stopped_cron_jobs": len(jobs)}
         except Exception:
             # A rejected AgentServer commit must not leave visible-project jobs
@@ -587,7 +589,7 @@ class CronController:
                 raise
             raise
         finally:
-            self._scheduler.reopen_project_admission(project_id)
+            self._scheduler.reopen_project_admission(project_id, removed=removed)
 
     async def get_job(
         self,
