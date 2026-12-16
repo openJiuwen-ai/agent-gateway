@@ -195,10 +195,30 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         changes = {} if message is None else {"message": message}
         return await execute_operation(ops_view, EVENT_MESSAGE_NORMALIZE, changes)
 
+    async def authorization_check(ops_view: EventHandlerOps) -> object:
+        from agent_gateway.extensions_v2.business_runtime import execute_operation
+
+        return await execute_operation(ops_view, "gateway.authorization_decide", {})
+
+    async def authorize(
+        ops_view: EventHandlerOps,
+        action: str,
+        resource: Mapping[str, Any],
+        attributes: Mapping[str, Any] | None = None,
+    ) -> object:
+        from agent_gateway.extensions_v2.business_runtime import execute_operation
+
+        changes = {"action": action, "resource": resource}
+        if attributes is not None:
+            changes["attributes"] = attributes
+        return await execute_operation(ops_view, "gateway.authorization_decide", changes)
+
     return make_namespace_ops_build_handler(
         "gateway",
         {
             "message_normalize": gateway_normalize,
+            "authorization_check": authorization_check,
+            "authorize": authorize,
             "request": gateway_request,
             "connections": gateway_connections,
             "identity": gateway_identity,

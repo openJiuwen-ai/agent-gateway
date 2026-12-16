@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from copy import copy, deepcopy
+from dataclasses import dataclass, replace
 import logging
 from typing import AbstractSet, Any, TYPE_CHECKING
 
@@ -313,21 +314,179 @@ class MessagePreprocessor:
         完成，二者共用同一 ``route_req_method`` 实现。
         """
 
-        async def handle(msg: Any) -> bool:
-            req_method = getattr(msg, "req_method", None)
-            if req_method is None:
-                return False
-            method = request_method_name(req_method)
+        async def native(value):
+            from agent_gateway.extensions_v2.business_models import LocalRoute, SouthboundRoute
+
             route = route_req_method(
-                method,
+                value.method,
                 forward_methods=forward_methods,
                 local_methods=local_methods,
                 unknown_method=unknown_method,
             )
             if route in (ROUTE_LOCAL, ROUTE_DENIED):
+                return LocalRoute(value.method, value.params, source_label)
+            return SouthboundRoute(
+                value.method,
+                value.params,
+                continue_local=route != ROUTE_FORWARD_UNKNOWN and value.method not in no_local_methods,
+            )
+
+        async def reject(msg, result):
+            get_channel = getattr(channel_manager, "get_channel", None)
+            channel = get_channel(msg.channel_id) if get_channel is not None else None
+            send = getattr(channel, "reject_inbound", None)
+            if send is not None:
+                await send(msg, code=result.code, error=result.message)
+            else:
+                logger.warning("[App] %s method route rejected: id=%s code=%s", source_label, msg.id, result.code)
+            return True
+
+        async def handle(msg: Any) -> bool:
+            from agent_gateway.extensions_v2.business_models import Rejected
+
+            try:
+                return await route_message(msg)
+            except Exception:
+                logger.exception("[App] %s method route failed: id=%s", source_label, getattr(msg, "id", None))
+                return await reject(msg, Rejected("INTERNAL_ERROR", "method route failed"))
+
+        async def route_message(msg: Any) -> bool:
+            from agent_gateway.extensions_v2.business_models import (
+                AuthorizationInput, Authorized, BusinessContext, DirectValue, LocalRoute,
+                MethodRouteInput, Rejected, SouthboundRoute,
+            )
+            from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+            req_method = getattr(msg, "req_method", None)
+            if req_method is None:
                 return False
-            await self._deliver(msg, channel_manager)
-            logger.debug("[App] %s 入站 -> MessageHandler: id=%s channel_id=%s", source_label, msg.id, msg.channel_id)
-            return route == ROUTE_FORWARD_UNKNOWN or method in no_local_methods
+            method = request_method_name(req_method)
+            metadata = getattr(msg, "metadata", None)
+            metadata = metadata if isinstance(metadata, dict) else {}
+            raw_routing = metadata.get("routing")
+            routing = raw_routing if isinstance(raw_routing, Mapping) else {}
+            principal = metadata.get("user_id") or None
+            session_id = getattr(msg, "session_id", None)
+            raw_params = getattr(msg, "params", None)
+            if raw_params is not None and not isinstance(raw_params, Mapping):
+                return await reject(msg, Rejected("INVALID_PARAMS", "message params must be an object"))
+            params = dict(raw_params or {})
+            value = MethodRouteInput(
+                BusinessContext(
+                    protocol=source_label.lower(),
+                    phase="method_route",
+                    principal_id=principal,
+                    tenant_id=routing.get("group_id"),
+                    session_id=session_id,
+                    provenance="transport" if principal else "anonymous",
+                ),
+                method,
+                params,
+                {"request_id": msg.id, "channel_id": msg.channel_id},
+            )
+            route_authorization = AuthorizationInput(
+                value.context, value.method,
+                {"session_id": session_id, "params": deepcopy(dict(value.params))},
+            )
+
+            async def authorize_route(current):
+                if current.context != route_authorization.context:
+                    return Rejected("FORBIDDEN", "trusted context cannot be replaced")
+                if current.action != route_authorization.action or current.resource != route_authorization.resource:
+                    return Rejected("FORBIDDEN", "authorization does not match the pending route")
+                return Authorized()
+
+            result = await invoke_business(
+                "gateway.method_route", value, native,
+                operations={"gateway.authorization_decide": (route_authorization, authorize_route)},
+            )
+            if isinstance(result, DirectValue):
+                get_channel = getattr(channel_manager, "get_channel", None)
+                channel = get_channel(msg.channel_id) if get_channel is not None else None
+                lookup = getattr(channel, "_lookup_peer", None)
+                ws_id = str(metadata.get("ws_id") or "").strip()
+                peer = None
+                if ws_id and callable(lookup):
+                    try:
+                        peer = lookup(ws_id)
+                    except Exception:
+                        logger.warning(
+                            "[App] %s peer lookup failed: id=%s ws_id=%s",
+                            source_label, msg.id, ws_id, exc_info=True,
+                        )
+                send = getattr(channel, "send_response", None)
+                if peer is None or send is None:
+                    return await reject(msg, Rejected("NOT_SUPPORTED", "direct response requires a reply peer"))
+                await send(peer, msg.id, ok=True, payload=result.value)
+                return True
+            if isinstance(result, Rejected):
+                return await reject(msg, result)
+            if not isinstance(result, (LocalRoute, SouthboundRoute)):
+                return await reject(msg, Rejected("INTERNAL_ERROR", "invalid method route result"))
+            routed_params = deepcopy(dict(result.params))
+            route_changed = result.method != method or routed_params != params
+            if route_changed:
+                routed = copy(msg)
+                routed.req_method = req_method if result.method == method else result.method
+                routed.params = routed_params
+            else:
+                routed = msg
+            routed_session_id = getattr(routed, "session_id", None)
+            authorization = AuthorizationInput(
+                replace(value.context, phase="authorization"),
+                result.method,
+                {"session_id": routed_session_id, "params": deepcopy(routed_params)},
+            )
+
+            async def authorize(current):
+                if current.context != authorization.context:
+                    return Rejected("FORBIDDEN", "trusted context cannot be replaced")
+                if current.action != result.method or current.resource != {
+                    "session_id": routed_session_id, "params": routed_params,
+                }:
+                    return Rejected("FORBIDDEN", "authorization does not match the pending action")
+                return Authorized()
+
+            decision = await invoke_business("gateway.authorization_decide", authorization, authorize)
+            if isinstance(decision, Rejected):
+                return await reject(msg, decision)
+            if not isinstance(decision, Authorized):
+                return await reject(msg, Rejected("INTERNAL_ERROR", "invalid authorization result"))
+            if authorization.resource != {"session_id": routed_session_id, "params": routed_params}:
+                return await reject(msg, Rejected("FORBIDDEN", "authorization does not match the pending action"))
+            if isinstance(result, SouthboundRoute):
+                await self._deliver(routed, channel_manager)
+                logger.debug("[App] %s 入站 -> MessageHandler: id=%s channel_id=%s", source_label, msg.id, msg.channel_id)
+                if not result.continue_local:
+                    return True
+            if not route_changed:
+                return False
+            # The outer Web dispatcher captured the original method/params before
+            # invoking this callback. Execute changed local routes here instead.
+            get_channel = getattr(channel_manager, "get_channel", None)
+            channel = get_channel(msg.channel_id) if get_channel is not None else None
+            from agent_gateway.channel_manager.web.invoke import dispatch_changed_local_request
+
+            delivered_southbound = isinstance(result, SouthboundRoute)
+            local_dispatched = False
+            if channel is not None:
+                try:
+                    local_dispatched = await dispatch_changed_local_request(channel, routed)
+                except Exception:
+                    logger.exception(
+                        "[App] %s changed local route failed: id=%s", source_label, msg.id,
+                    )
+                    if delivered_southbound:
+                        return True
+                    raise
+            if not local_dispatched:
+                if delivered_southbound:
+                    logger.warning(
+                        "[App] %s changed local route has no reply target after southbound delivery: id=%s channel_id=%s",
+                        source_label, msg.id, msg.channel_id,
+                    )
+                    return True
+                return await reject(msg, Rejected("NOT_SUPPORTED", "changed local route requires a reply target"))
+            return True
 
         return handle

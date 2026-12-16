@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+from contextvars import ContextVar
 from typing import Any
 
 from e2a.message import Message
@@ -19,9 +20,75 @@ from agent_gateway.common.request_identity import (
     merge_routing_into_params,
     web_routing_identity,
 )
+from agent_gateway.common.request_method import request_method_name
 from agent_gateway.enterprise import is_enterprise
 
 logger = logging.getLogger(__name__)
+_dispatch_context = ContextVar("web_dispatch_context", default=None)
+
+
+def _lookup_outbound_peer(channel: Any, user_message: Message) -> Any | None:
+    metadata = user_message.metadata if isinstance(user_message.metadata, dict) else {}
+    ws_id = str(metadata.get("ws_id") or "").strip()
+    lookup = getattr(channel, "_lookup_peer", None)
+    if not ws_id or not callable(lookup):
+        return None
+    try:
+        return lookup(ws_id)
+    except Exception:
+        logger.warning(
+            "[WebChannel] peer lookup failed: request_id=%s ws_id=%s",
+            user_message.id, ws_id, exc_info=True,
+        )
+        return None
+
+
+def _recover_transport_credentials(outbound: Any) -> tuple[str | None, str | None]:
+    if outbound is None:
+        return None, None
+    from agent_gateway.channel_manager.web.web_connect import _ws_authorization, _ws_cluster_id
+
+    return _ws_authorization(outbound), _ws_cluster_id(outbound) or None
+
+
+async def dispatch_changed_local_request(channel: Any, user_message: Message) -> bool:
+    context = _dispatch_context.get()
+    matched = False
+    if context is not None:
+        if not context.get("active"):
+            logger.warning(
+                "[WebChannel] stale dispatch context for changed local request: request_id=%s",
+                user_message.id,
+            )
+            return False
+        if context.get("channel") is channel and context.get("request_id") == user_message.id:
+            outbound = context.get("outbound")
+            authorization = context.get("authorization")
+            cluster_id = context.get("cluster_id")
+            previous_method = context.get("method")
+            handler_called = bool(context.get("handler_called"))
+            matched = True
+    if not matched:
+        previous_method = None
+        handler_called = False
+        if context is None:
+            logger.warning(
+                "[WebChannel] changed local request outside dispatch callback: request_id=%s channel_id=%s",
+                user_message.id, user_message.channel_id,
+            )
+        outbound = _lookup_outbound_peer(channel, user_message)
+        authorization, cluster_id = _recover_transport_credentials(outbound)
+    if outbound is None:
+        return False
+    method_name = request_method_name(user_message.req_method)
+    await dispatch_web_request(
+        channel, method=method_name, params=user_message.params,
+        request_id=user_message.id, outbound=outbound, session_id=user_message.session_id,
+        user_message=user_message, authorization=authorization, cluster_id=cluster_id,
+        skip_callback=True,
+        handler_before_called=handler_called and previous_method == method_name,
+    )
+    return True
 
 # These methods are handled inside Gateway and therefore do not pass through
 # AgentServer's E2A normalization. Local handlers only receive ``params``, so
@@ -139,6 +206,8 @@ async def dispatch_web_request(
     user_message: Message,
     authorization: str | None = None,
     cluster_id: str | None = None,
+    skip_callback: bool = False,
+    handler_before_called: bool = False,
 ) -> None:
     """Run HANDLER_BEFORE → on_message (or bus) → local handler / METHOD_NOT_FOUND.
 
@@ -225,8 +294,8 @@ async def dispatch_web_request(
             user_message.metadata,
             override=True,
         )
-    handler_already_called = False
-    if method in _HANDLER_BEFORE_CALLBACK_METHODS and handler is not None:
+    handler_already_called = handler_before_called
+    if not handler_already_called and method in _HANDLER_BEFORE_CALLBACK_METHODS and handler is not None:
         handler_already_called = await _invoke_handler(
             channel,
             outbound=outbound,
@@ -240,16 +309,32 @@ async def dispatch_web_request(
             return
 
     handled_by_callback = False
-    on_message_cb = _on_message_cb(channel)
-    if on_message_cb is not None:
-        result = on_message_cb(user_message)
-        if inspect.isawaitable(result):
-            result = await result
-        handled_by_callback = bool(result)
-    else:
-        bus = getattr(channel, "bus", None)
-        if bus is not None and hasattr(bus, "publish_user_messages"):
-            await bus.publish_user_messages(user_message)
+    if not skip_callback:
+        on_message_cb = _on_message_cb(channel)
+        if on_message_cb is not None:
+            context = {
+                "channel": channel,
+                "outbound": outbound,
+                "authorization": authorization,
+                "cluster_id": cluster_id,
+                "request_id": request_id,
+                "method": method,
+                "handler_called": handler_already_called,
+                "active": True,
+            }
+            token = _dispatch_context.set(context)
+            try:
+                result = on_message_cb(user_message)
+                if inspect.isawaitable(result):
+                    result = await result
+                handled_by_callback = bool(result)
+            finally:
+                context["active"] = False
+                _dispatch_context.reset(token)
+        else:
+            bus = getattr(channel, "bus", None)
+            if bus is not None and hasattr(bus, "publish_user_messages"):
+                await bus.publish_user_messages(user_message)
 
     if handled_by_callback:
         return
