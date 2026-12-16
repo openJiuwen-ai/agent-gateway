@@ -382,8 +382,10 @@ class _Event:
 
 
 def _notify_artifacts(state: "CronRunState") -> list[dict[str, Any]]:
-    """完成通知携带的产物列表（运行期 chat.file 累计，条数供铃铛展示）。"""
-    return list(getattr(state, "_notify_files", None) or [])
+    """完成通知携带的产物列表（运行期 chat.file 累计后归一，条数供铃铛展示）。"""
+    from agent_gateway.notifications.store import normalize_artifacts
+
+    return normalize_artifacts(getattr(state, "_notify_files", None) or [])
 
 
 class CronSchedulerService:
@@ -4008,39 +4010,18 @@ class CronSchedulerService:
             return
         if name == "chat.file":
             # 完成通知的产物条数来源：send_file 走旁路推送，读流里看不到，
-            # 在镜像处累计（CronRunState 字段在协议包定义，这里用挂载属性）。
-            # 帧形态对齐采集口径：chat.file 带 files 列表，一帧可多文件。
+            # 在镜像处累计原始文件项（CronRunState 字段在协议包定义，这里用
+            # 挂载属性）；帧形态为 files 列表（一帧可多文件），条数在读取时
+            # 按共享归一化口径去重（见 notifications.store.normalize_artifacts）。
             items = getattr(state, "_notify_files", None)
             if items is None:
                 items = []
                 setattr(state, "_notify_files", items)
             files = payload.get("files")
             if isinstance(files, list) and files:
-                for f in files:
-                    if isinstance(f, dict):
-                        items.append(
-                            {
-                                "file": str(
-                                    f.get("file_name")
-                                    or f.get("name")
-                                    or f.get("path")
-                                    or f.get("url")
-                                    or ""
-                                ).strip()
-                            }
-                        )
+                items.extend(f for f in files if isinstance(f, dict))
             else:
-                items.append(
-                    {
-                        "file": str(
-                            payload.get("file_name")
-                            or payload.get("name")
-                            or payload.get("path")
-                            or payload.get("file")
-                            or ""
-                        ).strip()
-                    }
-                )
+                items.append(dict(payload))
         sid = str(getattr(state, "exec_session_id", "") or "").strip()
         if not sid or (
             state.exec_channel_id != "web" and not sid.startswith(("cron_", "__cron__"))

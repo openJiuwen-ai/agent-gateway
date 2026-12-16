@@ -166,6 +166,42 @@ def _superseded_by(old: dict[str, Any], new: dict[str, Any]) -> bool:
     return str(new.get("result") or "") in _PINNED_RESULTS
 
 
+def normalize_artifacts(raw_files: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """整理 chat.file 文件项：按 token/path/url/name 去重（同键取最新帧、
+    保留首见顺序），无名或无资源（token/url/path 皆缺）的项丢弃。
+
+    会话轮与定时任务的完成通知共用该口径：重发同文件只计一条。
+    """
+    by_key: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw in raw_files or []:
+        if not isinstance(raw, dict):
+            continue
+        name = str(
+            raw.get("name") or raw.get("filename") or raw.get("file_name") or ""
+        ).strip()
+        if not name:
+            continue
+        url = str(raw.get("download_url") or raw.get("url") or raw.get("uri") or "").strip()
+        has_resource = bool(
+            str(raw.get("download_token") or "").strip()
+            or url
+            or str(raw.get("path") or "").strip()
+        )
+        if not has_resource:
+            continue
+        key = (
+            str(raw.get("download_token") or "").strip()
+            or str(raw.get("path") or "").strip()
+            or url
+            or name
+        )
+        if key not in by_key:
+            order.append(key)
+        by_key[key] = {"name": name}
+    return [by_key[k] for k in order]
+
+
 async def record_notification(
     *,
     user_id: str,

@@ -4254,6 +4254,25 @@ class MessageHandler(ABC):
         # 企业版 cron 执行页只订 /live，不挂会话 WS；send_file 的 chat.file
         # 若只进 WebChannel 会被丢掉。旁路抄进 CronLiveBus。
         self._mirror_cron_live_file_push(out)
+        # 同一帧同时累计本请求的产物项：会话轮完成通知的产物条数来源
+        # （send_file 走旁路推送，流式收尾读不到）。
+        if isinstance(chunk.payload, dict) and str(
+            chunk.payload.get("event_type") or ""
+        ) == "chat.file":
+            turn_files = getattr(self, "_session_turn_files", None)
+            if turn_files is None:
+                turn_files = {}
+                setattr(self, "_session_turn_files", turn_files)
+            bucket = turn_files.setdefault(rid, [])
+            push_files = chunk.payload.get("files")
+            if isinstance(push_files, list) and push_files:
+                bucket.extend(f for f in push_files if isinstance(f, dict))
+            else:
+                bucket.append(dict(chunk.payload))
+            # 防泄漏：只保留最近一批请求的桶（终态通知消费后即弹出）。
+            if len(turn_files) > 200:
+                for stale_rid in list(turn_files.keys())[: len(turn_files) - 100]:
+                    turn_files.pop(stale_rid, None)
         await self.publish_robot_messages(out)
         if isinstance(chunk.payload, dict):
             if chunk.channel_id == "web" and chunk.payload.get("event_type") == "chat.processing_status":
@@ -5037,6 +5056,9 @@ class MessageHandler(ABC):
         rid = str(request_id or "").strip()
         if not sid or not rid:
             return
+        # 本轮旁路 send_file 的产物项随通知消费（会话轮产物条数）。
+        turn_files_map = getattr(self, "_session_turn_files", None)
+        turn_files = turn_files_map.pop(rid, None) if turn_files_map else None
         meta = request_metadata if isinstance(request_metadata, dict) else {}
         cron_owner = str(
             meta.get("_jiuwenswarm_cron_owner_user_id") or ""
@@ -5102,6 +5124,8 @@ class MessageHandler(ABC):
                 title=title,
                 session_id=sid,
                 request_id=rid,
+                # 产物条数：本轮 send_file 旁路累计，归一去重后计条。
+                artifacts=notification_store.normalize_artifacts(turn_files or []),
                 # 身份三元组随路由：跨租户同名用户的通知互不可见。
                 group_id=str(routing.get("group_id") or "").strip() or None,
                 bot_id=str(routing.get("bot_id") or "").strip() or None,
