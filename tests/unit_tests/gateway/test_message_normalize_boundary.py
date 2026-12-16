@@ -239,6 +239,35 @@ async def test_structured_a2ui_client_event_survives_normalize(gateway, monkeypa
     assert forwarded["event"]["userAction"]["context"]["email"] == "a@b.com"
 
 
+async def test_chat_inbound_payload_falls_back_past_empty_query():
+    assert module.MessageHandler._chat_inbound_payload(
+        {"query": "", "content": "from-content"}
+    ) == "from-content"
+    a2ui = {"type": "a2ui.client_event", "event": {}}
+    assert module.MessageHandler._chat_inbound_payload(
+        {"query": a2ui, "content": "ignored"}
+    ) is a2ui
+
+
+async def test_extension_rewritten_text_not_swallowed_by_fallback_dict(
+    gateway, monkeypatch,
+):
+    """Extension-split messages must follow message.text, not leftover A2UI dict."""
+    handler, client = gateway
+    handler._inbound_pipeline = AsyncMock(return_value=True)
+    a2ui_event = {"type": "a2ui.client_event", "event": {"userAction": {}}}
+    source = message("a2ui-rewrite", query=a2ui_event, content=a2ui_event)
+
+    async def invoke(event_type, value, native):
+        return NormalizedMessages((BusinessMessage(text="extension rewrote this"),))
+
+    monkeypatch.setattr(module, "invoke_business", invoke)
+    await handler.publish_user_messages(source)
+    await receive(handler, "a2ui-rewrite", event_type="chat.final")
+    assert len(client.calls) == 1
+    assert client.calls[0].params["query"] == "extension rewrote this"
+
+
 async def test_pipeline_exception_falls_back_to_forwarding(gateway):
     handler, client = gateway
     handler._inbound_pipeline = AsyncMock()

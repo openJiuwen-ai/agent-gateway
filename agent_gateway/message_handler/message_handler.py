@@ -6006,11 +6006,8 @@ class MessageHandler(ABC):
     def _chat_inbound_payload(params: dict) -> Any:
         if not isinstance(params, dict):
             return ""
-        if params.get("query") is not None:
-            return params.get("query")
-        if params.get("content") is not None:
-            return params.get("content")
-        return ""
+        # 真值回退：空串等假值 query 不挡住 content；非空 A2UI dict 仍为真值。
+        return params.get("query") or params.get("content") or ""
 
     @classmethod
     def _business_message_from_inbound(
@@ -6240,11 +6237,9 @@ class MessageHandler(ABC):
             matched = native_params.get(id(message))
             child_params = dict(matched[0] if matched else fallback_params)
             structured = self._structured_chat_payload_from_message(message)
-            # Prefer native candidate params that already hold structured dicts
-            # (A2UI). Only fall back to message.text for ordinary string turns.
-            if isinstance(child_params.get("query"), dict) or isinstance(
-                child_params.get("content"), dict
-            ):
+            # 仅原生消息且仍带结构化元数据时保留 candidate 里的 dict；
+            # 扩展改写/拆分出的新消息跟 structured 或 text，避免被原始 dict 吞掉。
+            if matched is not None and isinstance(structured, dict):
                 pass
             elif isinstance(structured, dict):
                 self._apply_chat_payload_to_params(child_params, structured)
