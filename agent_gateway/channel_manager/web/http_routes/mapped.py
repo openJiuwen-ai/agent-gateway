@@ -753,7 +753,12 @@ _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         "sessions", "读当前会话话题推荐卡片",
         path_to_param={"session_id": "session_id"},
         bind_session_param=True,
-        query_keys=("visit_id", "slate_id", "context_scope", "work_mode"),
+        # policy_id / project_id 必须透传：缺 policy_id 时 AgentServer 会落入 v4
+        # 历史链路并返回 model_unavailable，欢迎页话题卡片永远出不来。
+        query_keys=(
+            "visit_id", "slate_id", "context_scope", "work_mode",
+            "policy_id", "project_id",
+        ),
     ),
     WebHttpMappedRoute(
         "POST", "/sessions/{session_id}/topic-starters/events", "topic_starters.event",

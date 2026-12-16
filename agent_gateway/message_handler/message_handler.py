@@ -195,6 +195,9 @@ _CRON_RESUME_PAUSE_EVENTS = frozenset({
     "chat.invocation_paused",
 })
 _A2UI_OPEN_TAG_MARKER = "<a2ui-json>"
+# A2UI 表单提交等结构化入站是 dict；BusinessMessage.text 合同要求 str。
+# 规范化时用占位 text + metadata 暂存原文，转发 Agent 前再还原为 dict。
+_STRUCTURED_CHAT_QUERY_META = "_gateway_structured_query"
 # before_chat_request 钩子可改写的用户可见参数：变更时实时回推前端
 # （chat.message_updated），避免前端气泡/模型显示停留在改写前的值。
 _BEFORE_CHAT_HOOK_WATCH_PARAM_KEYS = ("query", "model_name")
@@ -5999,14 +6002,61 @@ class MessageHandler(ABC):
             provenance="authenticated" if user_id else "anonymous",
         )
 
+    @staticmethod
+    def _chat_inbound_payload(params: dict) -> Any:
+        if not isinstance(params, dict):
+            return ""
+        if params.get("query") is not None:
+            return params.get("query")
+        if params.get("content") is not None:
+            return params.get("content")
+        return ""
+
+    @classmethod
+    def _business_message_from_inbound(
+        cls,
+        *,
+        payload: Any,
+        parts: tuple[Any, ...] = (),
+        metadata: dict | None = None,
+    ) -> BusinessMessage:
+        """Build a contract-safe BusinessMessage for chat normalize.
+
+        Structured inbound (A2UI ``a2ui.client_event`` dict) cannot be stored in
+        ``text`` (must be ``str``). Keep a short placeholder in ``text`` and stash
+        the original object under ``_STRUCTURED_CHAT_QUERY_META``.
+        """
+        meta = dict(metadata or {})
+        meta.pop(_STRUCTURED_CHAT_QUERY_META, None)
+        if isinstance(payload, dict):
+            kind = str(payload.get("type") or "").strip() or "structured"
+            meta[_STRUCTURED_CHAT_QUERY_META] = payload
+            return BusinessMessage(text=f"[{kind}]", parts=parts, metadata=meta)
+        if isinstance(payload, str):
+            return BusinessMessage(text=payload, parts=parts, metadata=meta)
+        return BusinessMessage(text=str(payload or ""), parts=parts, metadata=meta)
+
+    @staticmethod
+    def _structured_chat_payload_from_message(message: BusinessMessage) -> dict | None:
+        meta = message.metadata if isinstance(message.metadata, dict) else {}
+        structured = meta.get(_STRUCTURED_CHAT_QUERY_META)
+        return structured if isinstance(structured, dict) else None
+
+    @staticmethod
+    def _apply_chat_payload_to_params(params: dict, payload: Any) -> None:
+        params["query"] = payload
+        if "content" in params:
+            params["content"] = payload
+
     async def _normalize_chat_message(self, msg: "Message", is_session_input: bool):
         from copy import deepcopy
 
         params = deepcopy(dict(msg.params or {}))
+        inbound = self._chat_inbound_payload(params)
         value = NormalizeInput(
             context=self._message_normalize_context(msg),
-            message=BusinessMessage(
-                text=params.get("query") or params.get("content") or "",
+            message=self._business_message_from_inbound(
+                payload=inbound,
                 parts=tuple(params.get("attachments") or ()),
                 metadata=dict(msg.metadata or {}),
             ),
@@ -6015,10 +6065,19 @@ class MessageHandler(ABC):
         native_params = {}
 
         async def native(request: NormalizeInput):
-            candidate = replace(msg, params=deepcopy(params), metadata=dict(request.message.metadata))
-            candidate.params["query"] = request.message.text
-            if "content" in candidate.params:
-                candidate.params["content"] = request.message.text
+            request_meta = dict(request.message.metadata or {})
+            structured = request_meta.pop(_STRUCTURED_CHAT_QUERY_META, None)
+            candidate = replace(
+                msg,
+                params=deepcopy(params),
+                metadata=request_meta,
+            )
+            payload = (
+                deepcopy(structured)
+                if isinstance(structured, dict)
+                else request.message.text
+            )
+            self._apply_chat_payload_to_params(candidate.params, payload)
             # Keep the forwarded payload as the client sent it: add the key only
             # when there are parts or the caller already had one.
             if request.message.parts or "attachments" in candidate.params:
@@ -6036,8 +6095,8 @@ class MessageHandler(ABC):
                 return result
             # Preserve native resume/control parameters privately, not in the public payload.
             candidate_params = dict(candidate.params or {})
-            message = BusinessMessage(
-                text=candidate_params.get("query") or candidate_params.get("content") or "",
+            message = self._business_message_from_inbound(
+                payload=self._chat_inbound_payload(candidate_params),
                 parts=tuple(candidate_params.get("attachments") or ()),
                 metadata=dict(candidate.metadata or {}),
             )
@@ -6180,20 +6239,30 @@ class MessageHandler(ABC):
         for index, message in enumerate(result.messages):
             matched = native_params.get(id(message))
             child_params = dict(matched[0] if matched else fallback_params)
-            child_params["query"] = message.text
-            if "content" in child_params:
-                child_params["content"] = message.text
+            structured = self._structured_chat_payload_from_message(message)
+            # Prefer native candidate params that already hold structured dicts
+            # (A2UI). Only fall back to message.text for ordinary string turns.
+            if isinstance(child_params.get("query"), dict) or isinstance(
+                child_params.get("content"), dict
+            ):
+                pass
+            elif isinstance(structured, dict):
+                self._apply_chat_payload_to_params(child_params, structured)
+            else:
+                self._apply_chat_payload_to_params(child_params, message.text)
             if message.parts or "attachments" in child_params:
                 child_params["attachments"] = list(message.parts)
+            child_metadata = {
+                **dict(msg.metadata or {}),
+                **dict(message.metadata or {}),
+                **({"acp": msg.metadata["acp"]} if acp_prompt and msg.metadata and "acp" in msg.metadata else {}),
+            }
+            child_metadata.pop(_STRUCTURED_CHAT_QUERY_META, None)
             child = replace(
                 msg,
                 id=msg.id if len(result.messages) == 1 else f"{msg.id}:normalized:{index}",
                 params=child_params,
-                metadata={
-                    **dict(msg.metadata or {}),
-                    **dict(message.metadata or {}),
-                    **({"acp": msg.metadata["acp"]} if acp_prompt and msg.metadata and "acp" in msg.metadata else {}),
-                },
+                metadata=child_metadata,
             )
             retain_request_continuation(child, operation)
             before_streams = set(self._stream_tasks)

@@ -192,6 +192,53 @@ async def test_native_normalization_does_not_mutate_source_nested_params(gateway
     assert not client.calls
 
 
+async def test_structured_a2ui_client_event_survives_normalize(gateway, monkeypatch):
+    """A2UI form submit is a dict; normalize must not Reject(INVALID_ARGUMENT)."""
+    handler, client = gateway
+    handler._inbound_pipeline = AsyncMock(return_value=True)
+    a2ui_event = {
+        "type": "a2ui.client_event",
+        "protocolVersion": "0.8",
+        "event": {
+            "userAction": {
+                "name": "submit_registration",
+                "surfaceId": "signup",
+                "sourceComponentId": "submitBtn",
+                "context": {"name": "张三", "email": "a@b.com"},
+            }
+        },
+    }
+    source = message(
+        "a2ui-submit",
+        query=a2ui_event,
+        content=a2ui_event,
+    )
+
+    async def invoke(event_type, value, native):
+        assert value.message.text == "[a2ui.client_event]"
+        assert isinstance(value.message.text, str)
+        return await native(value)
+
+    monkeypatch.setattr(module, "invoke_business", invoke)
+    result, _params, native_params = await handler._normalize_chat_message(source, False)
+    assert isinstance(result, NormalizedMessages)
+    assert len(result.messages) == 1
+    assert result.messages[0].text == "[a2ui.client_event]"
+    candidate_params, _ = next(iter(native_params.values()))
+    assert candidate_params["query"]["type"] == "a2ui.client_event"
+    assert candidate_params["query"]["event"]["userAction"]["context"]["name"] == "张三"
+    assert candidate_params["content"]["type"] == "a2ui.client_event"
+
+    # End-to-end: publish should forward the structured dict to AgentServer.
+    await handler.publish_user_messages(source)
+    await receive(handler, "a2ui-submit", event_type="chat.final")
+    assert len(client.calls) == 1
+    forwarded = client.calls[0].params["query"]
+    assert isinstance(forwarded, dict)
+    assert forwarded["type"] == "a2ui.client_event"
+    assert forwarded["event"]["userAction"]["context"]["email"] == "a@b.com"
+
+
 async def test_pipeline_exception_falls_back_to_forwarding(gateway):
     handler, client = gateway
     handler._inbound_pipeline = AsyncMock()
