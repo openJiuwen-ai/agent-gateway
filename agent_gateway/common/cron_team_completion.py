@@ -100,6 +100,7 @@ def new_cron_team_round_state() -> dict[str, Any]:
         "team_round_completed": False,
         "tasks_ever_created": False,
         "open_team_tasks": {},
+        "closed_team_tasks": {},
         "active_team_members": {},
         "open_leader_tool_calls": {},
         "leader_text": "",
@@ -182,7 +183,7 @@ def cron_team_round_should_end(
     *,
     chunk_complete: bool = False,
 ) -> bool:
-    """Check the whole round regardless of whether the current chunk ends a stream."""
+    """Check round signals; chunk_complete is retained for compatibility with stream callers."""
     if state.get("waiting_user") or cron_team_round_has_in_flight_work(state):
         return False
     if state.get("workflow_completed") and state.get("leader_final_after_workflow"):
@@ -204,12 +205,14 @@ def _apply_team_task_event(state: dict[str, Any], nested: dict[str, Any]) -> Non
     if not isinstance(open_tasks, dict):
         open_tasks = {}
         state["open_team_tasks"] = open_tasks
+    closed_tasks = state.setdefault("closed_team_tasks", {})
     status = str(nested.get("status") or "").strip().lower()
     if status in {"completed", "cancelled", "failed"} or task_type.endswith(
         (".completed", ".cancelled", ".failed", ".verified")
     ):
         open_tasks.pop(task_id, None)
-    elif task_type.endswith((".created", ".started", ".claimed")):
+        closed_tasks[task_id] = True
+    elif task_id not in closed_tasks and task_type.endswith((".created", ".started", ".claimed")):
         state["tasks_ever_created"] = True
         open_tasks[task_id] = True
         _invalidate_round_final(state)
@@ -255,8 +258,8 @@ def apply_cron_team_round_event(state: dict[str, Any], event: dict[str, Any]) ->
         if isinstance(workflow, dict):
             state["workflow_started"] = True
             status = str(workflow.get("status") or "").strip().lower()
-            if status in {"running", "paused", "completed", "failed", "stopped"}:
-                run_id = str(workflow.get("id") or "").strip()
+            run_id = str(workflow.get("id") or "").strip()
+            if run_id and status in {"running", "paused", "completed", "failed", "stopped", "cancelled", "canceled"}:
                 statuses = state.setdefault("workflow_statuses", {})
                 if statuses.get(run_id) != status:
                     statuses[run_id] = status
