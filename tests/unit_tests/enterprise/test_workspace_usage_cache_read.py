@@ -130,7 +130,7 @@ async def test_enterprise_usage_serves_cache_without_forward(monkeypatch):
     monkeypatch.setattr(
         ws_mod,
         "_bind_trusted_identity",
-        lambda *_a, **_k: ("u", "g", "b", ""),
+        lambda *_a, **_k: ("u", "g", "b"),
     )
 
     sent: list[dict] = []

@@ -84,7 +84,6 @@ def _identity_dict(identity: OwnerIdentity) -> dict[str, str]:
         "user_id": _clean(getattr(identity, "user_id", "")),
         "group_id": _clean(getattr(identity, "group_id", "")),
         "bot_id": _clean(getattr(identity, "bot_id", "")),
-        "agent_id": _clean(getattr(identity, "agent_id", "")),
     }
 
 
@@ -117,7 +116,7 @@ def _select_swarmflow(
             if matches(expr, ident):
                 hits.append(row)
         except Exception:  # noqa: BLE001 - 单条策略非法不应影响整体解析
-            logger.debug(
+            logger.warning(
                 "[TeamSwarmflow] skip invalid match_expr policy=%s",
                 _clean(row.get("policy_id")),
             )

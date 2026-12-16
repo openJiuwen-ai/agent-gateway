@@ -164,7 +164,7 @@ def _select_org_limit(
             continue
         default_org = _org_limit_value(row)
         break
-    ident = {"user_id": "", "group_id": group_id, "bot_id": "", "agent_id": ""}
+    ident = {"user_id": "", "group_id": group_id, "bot_id": ""}
     hits: list[dict[str, Any]] = []
     for row in policies:
         if not bool(row.get("enabled", True)) or not is_org_policy(
@@ -325,9 +325,6 @@ class TeamQuotaPolicyService:
             grouped.setdefault(key, []).append(row)
         items = []
         for (uid, gid, bid), leases in grouped.items():
-            # DB 行不含 agent_id 列（team 配额表无该字段），agent_id 取默认 ""。
-            # request-sourced 构造（jiuwenswarm team/handlers.py）才会填充 agent_id
-            # 使 agent 维度团队配额策略命中（PR #426 检视 P3）。
             limits = self._limits_for(policies, OwnerIdentity(uid, gid, bid))
             teams = [
                 {
