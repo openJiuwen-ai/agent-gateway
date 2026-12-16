@@ -34,13 +34,6 @@ _TABLE = RECOMMENDATION_TEMPLATE_TABLE_DEF.table_name
 logger = logging.getLogger(__name__)
 
 
-async def _get_row(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> dict[str, Any] | None:
-    return await get_template_row(repo, template_id)
-
-
 async def update_recommendation_template(
     repo: EnterpriseRecordRepository,
     template_id: str,
@@ -49,7 +42,7 @@ async def update_recommendation_template(
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await _get_row(repo, tid)
+    row = existing if existing is not None else await get_template_row(repo, tid)
     if row is None:
         return None
 
@@ -86,13 +79,6 @@ async def update_recommendation_template(
     return {"template_id": str(updated.get("template_id", tid))}
 
 
-async def delete_recommendation_template(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> bool:
-    return await delete_template_row(repo, template_id)
-
-
 def _merge_switches_for_create(template: dict[str, Any]) -> dict[str, bool]:
     payload = dict(DEFAULT_RECOMMENDATION_SWITCHES)
     for key in RECOMMENDATION_BOOL_FIELDS:
@@ -121,17 +107,6 @@ def _build_row_from_template(
     }
 
 
-async def _upsert_recommendation_template_from_sync(
-    repo: EnterpriseRecordRepository,
-    template: dict[str, Any],
-) -> None:
-    await upsert_template_row(
-        repo,
-        template.get("template_id"),
-        lambda now: _build_row_from_template(template, now=now),
-    )
-
-
 class RecommendationTemplateService:
 
     async def create(self, template: dict[str, Any]) -> dict[str, Any]:
@@ -144,7 +119,11 @@ class RecommendationTemplateService:
         if name_raw is None or not str(name_raw).strip():
             raise ValueError("recommendation_templates.create requires template_name")
         repo = require_enterprise_repository(_TABLE)
-        await _upsert_recommendation_template_from_sync(repo, template)
+        await upsert_template_row(
+            repo,
+            template.get("template_id"),
+            lambda now: _build_row_from_template(template, now=now),
+        )
         result = {"template_id": normalize_template_id(template.get("template_id"))}
         logger.info(
             "[ManagerConfigReceiver] recommendation_templates create template_id=%s",
@@ -160,7 +139,7 @@ class RecommendationTemplateService:
         req = RecommendationTemplateUpdateRequest.model_validate(updates)
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        existing = await _get_row(repo, tid)
+        existing = await get_template_row(repo, tid)
         row = await update_recommendation_template(repo, tid, req, existing=existing)
         if row is None:
             raise ValueError(f"recommendation template template_id={tid!r} not found")
@@ -174,7 +153,7 @@ class RecommendationTemplateService:
             raise ValueError("recommendation_templates.delete requires template_id")
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        await delete_recommendation_template(repo, tid)
+        await delete_template_row(repo, tid)
         logger.info(
             "[ManagerConfigReceiver] recommendation_templates delete template_id=%s",
             tid,

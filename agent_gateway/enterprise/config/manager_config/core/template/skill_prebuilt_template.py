@@ -137,13 +137,6 @@ def _normalize_row_fields(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-async def _get_row_for_instance(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> dict[str, Any] | None:
-    return await get_template_row(repo, template_id)
-
-
 async def update_skill_prebuilt_template(
     repo: EnterpriseRecordRepository,
     template_id: str,
@@ -152,7 +145,7 @@ async def update_skill_prebuilt_template(
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await _get_row_for_instance(repo, tid)
+    row = existing if existing is not None else await get_template_row(repo, tid)
     if row is None:
         return None
 
@@ -182,13 +175,6 @@ async def update_skill_prebuilt_template(
     return {"template_id": str(updated.get("template_id", tid))}
 
 
-async def delete_skill_prebuilt_template(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> bool:
-    return await delete_template_row(repo, template_id)
-
-
 def _build_row_from_template(
     template: dict[str, Any],
     *,
@@ -211,17 +197,6 @@ def _build_row_from_template(
     }
 
 
-async def _upsert_skill_prebuilt_template_from_sync(
-    repo: EnterpriseRecordRepository,
-    template: dict[str, Any]
-) -> None:
-    await upsert_template_row(
-        repo,
-        template.get("template_id"),
-        lambda now: _build_row_from_template(template, now=now),
-    )
-
-
 async def _sync_skill_prebuilt_templates_records(
     repo: EnterpriseRecordRepository,
     templates: list[dict[str, Any]]
@@ -233,15 +208,17 @@ async def _sync_skill_prebuilt_templates_records(
             raise ValueError("skill_prebuilt_templates.sync templates must be objects")
         tid = normalize_template_id(item.get("template_id"))
         incoming_ids.add(tid)
-        await _upsert_skill_prebuilt_template_from_sync(
-            repo, item
+        await upsert_template_row(
+            repo,
+            item.get("template_id"),
+            lambda now, item=item: _build_row_from_template(item, now=now),
         )
         synced += 1
     deleted = 0
     for row in await repo.list():
         tid = str(row.get("template_id") or "")
         if tid and tid not in incoming_ids:
-            if await delete_skill_prebuilt_template(repo, tid):
+            if await delete_template_row(repo, tid):
                 deleted += 1
     return {"synced_count": synced, "deleted_count": deleted}
 
@@ -255,8 +232,10 @@ class SkillPrebuiltTemplateService:
         if not isinstance(template, dict):
             raise ValueError("skill_prebuilt_templates.create requires template object")
         repo = require_enterprise_repository(_TABLE)
-        await _upsert_skill_prebuilt_template_from_sync(
-            repo, template
+        await upsert_template_row(
+            repo,
+            template.get("template_id"),
+            lambda now: _build_row_from_template(template, now=now),
         )
         result = {
             "template_id": normalize_template_id(template.get("template_id")),
@@ -279,7 +258,7 @@ class SkillPrebuiltTemplateService:
         req = SkillPrebuiltTemplateUpdateRequest.model_validate(updates)
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        existing = await _get_row_for_instance(repo, tid)
+        existing = await get_template_row(repo, tid)
         row = await update_skill_prebuilt_template(
             repo, tid, req, existing=existing
         )
@@ -295,7 +274,7 @@ class SkillPrebuiltTemplateService:
             raise ValueError("skill_prebuilt_templates.delete requires template_id")
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        await delete_skill_prebuilt_template(repo, tid)
+        await delete_template_row(repo, tid)
         logger.info(
             "[ManagerConfigReceiver] skill_prebuilt_templates delete template_id=%s",
             tid,

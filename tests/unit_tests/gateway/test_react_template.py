@@ -10,12 +10,14 @@ import pytest
 pytest.importorskip("a2a", reason="a2a-sdk is an optional extra (pyproject a2a group); skip when not installed")
 
 from agent_gateway.enterprise.config.manager_config.core.template import react_template
+from agent_gateway.enterprise.config.manager_config.core.template.persistence import (
+    delete_template_row,
+    upsert_template_row,
+)
 from agent_gateway.enterprise.config.manager_config.core.template.react_template import (
     _build_row_from_template,
     _normalize_data,
     _normalize_template_id,
-    _upsert_react_template_from_sync,
-    delete_react_template,
     update_react_template,
 )
 from agent_gateway.enterprise.config.manager_config.schemas.template_schemas import (
@@ -87,10 +89,12 @@ async def test_upsert_creates_row_when_missing():
     repo = AsyncMock()
     repo.get.return_value = None
     body = {"agent_name": "main_agent", "enable_task_loop": True}
+    template = {"template_id": "tpl-1", "template_name": "react-tpl", "body": body}
 
-    await _upsert_react_template_from_sync(
+    await upsert_template_row(
         repo,
-        {"template_id": "tpl-1", "template_name": "react-tpl", "body": body},
+        template["template_id"],
+        lambda now: _build_row_from_template(template, now=now),
     )
 
     repo.create.assert_awaited_once()
@@ -112,10 +116,16 @@ async def test_upsert_updates_row_and_preserves_created_at():
         "data": {},
         "created_at": "2026-11-01T00:00:00Z",
     }
+    template = {
+        "template_id": "tpl-1",
+        "template_name": "react-tpl",
+        "body": {"enable_task_loop": True},
+    }
 
-    await _upsert_react_template_from_sync(
+    await upsert_template_row(
         repo,
-        {"template_id": "tpl-1", "template_name": "react-tpl", "body": {"enable_task_loop": True}},
+        template["template_id"],
+        lambda now: _build_row_from_template(template, now=now),
     )
 
     repo.create.assert_not_awaited()
@@ -161,12 +171,22 @@ async def test_update_react_template_returns_none_when_not_found():
 
 
 @pytest.mark.asyncio
-async def test_delete_react_template_returns_false_when_not_found():
+async def test_delete_template_row_returns_false_when_not_found():
     repo = AsyncMock()
     repo.get.return_value = None
 
-    assert await delete_react_template(repo, "tpl-1") is False
+    assert await delete_template_row(repo, "tpl-1") is False
     repo.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_delete_template_row_returns_true_when_row_present():
+    repo = AsyncMock()
+    repo.get.return_value = {"template_id": "tpl-1", "data": {}}
+    repo.delete.return_value = True
+
+    assert await delete_template_row(repo, "  tpl-1  ") is True
+    repo.delete.assert_awaited_once_with(template_id="tpl-1")
 
 
 @pytest.mark.asyncio

@@ -39,13 +39,6 @@ def _normalize_data(value: Any) -> dict[str, Any]:
     return value
 
 
-async def _get_row_for_instance(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> dict[str, Any] | None:
-    return await get_template_row(repo, template_id)
-
-
 def _build_row_from_template(template: dict[str, Any], *, now: Any) -> dict[str, Any]:
     return {
         "template_id": _normalize_template_id(template.get("template_id")),
@@ -58,17 +51,6 @@ def _build_row_from_template(template: dict[str, Any], *, now: Any) -> dict[str,
     }
 
 
-async def _upsert_react_template_from_sync(
-    repo: EnterpriseRecordRepository,
-    template: dict[str, Any],
-) -> None:
-    await upsert_template_row(
-        repo,
-        template.get("template_id"),
-        lambda now: _build_row_from_template(template, now=now),
-    )
-
-
 async def update_react_template(
     repo: EnterpriseRecordRepository,
     template_id: str,
@@ -77,7 +59,7 @@ async def update_react_template(
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     tid = _normalize_template_id(template_id)
-    row = existing if existing is not None else await _get_row_for_instance(repo, tid)
+    row = existing if existing is not None else await get_template_row(repo, tid)
     if row is None:
         return None
 
@@ -97,13 +79,6 @@ async def update_react_template(
     return {"template_id": str(updated.get("template_id", tid))}
 
 
-async def delete_react_template(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> bool:
-    return await delete_template_row(repo, template_id)
-
-
 class ReactTemplateService:
     """react_templates 的 Config Receiver：create / update / delete。"""
 
@@ -113,7 +88,11 @@ class ReactTemplateService:
         if "body" not in template:
             raise ValueError("react_templates.create requires body object")
         repo = require_enterprise_repository(_TABLE)
-        await _upsert_react_template_from_sync(repo, template)
+        await upsert_template_row(
+            repo,
+            template.get("template_id"),
+            lambda now: _build_row_from_template(template, now=now),
+        )
         result = {"template_id": _normalize_template_id(template.get("template_id"))}
         logger.info(
             "[ManagerConfigReceiver] react_templates create template_id=%s",
@@ -129,7 +108,7 @@ class ReactTemplateService:
         req = ReactTemplateUpdateRequest.model_validate(updates)
         tid = _normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        existing = await _get_row_for_instance(repo, tid)
+        existing = await get_template_row(repo, tid)
         row = await update_react_template(repo, tid, req, existing=existing)
         if row is None:
             raise ValueError(f"react template template_id={tid!r} not found")
@@ -143,7 +122,7 @@ class ReactTemplateService:
             raise ValueError("react_templates.delete requires template_id")
         tid = _normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        await delete_react_template(repo, tid)
+        await delete_template_row(repo, tid)
         logger.info(
             "[ManagerConfigReceiver] react_templates delete template_id=%s",
             tid,

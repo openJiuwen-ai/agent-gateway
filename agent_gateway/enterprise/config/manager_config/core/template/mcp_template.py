@@ -32,13 +32,6 @@ def _normalize_mcp_entry(value: dict[str, Any]) -> dict[str, Any]:
     return validate_mcp_entry(value)
 
 
-async def _get_row_for_instance(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> dict[str, Any] | None:
-    return await get_template_row(repo, template_id)
-
-
 async def update_mcp_template(
     repo: EnterpriseRecordRepository,
     template_id: str,
@@ -47,7 +40,7 @@ async def update_mcp_template(
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await _get_row_for_instance(repo, tid)
+    row = existing if existing is not None else await get_template_row(repo, tid)
     if row is None:
         return None
 
@@ -65,13 +58,6 @@ async def update_mcp_template(
     if updated is None:
         return None
     return {"template_id": str(updated.get("template_id", tid))}
-
-
-async def delete_mcp_template(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> bool:
-    return await delete_template_row(repo, template_id)
 
 
 def _build_row_from_template(
@@ -92,17 +78,6 @@ def _build_row_from_template(
     }
 
 
-async def _upsert_mcp_template_from_sync(
-    repo: EnterpriseRecordRepository,
-    template: dict[str, Any],
-) -> None:
-    await upsert_template_row(
-        repo,
-        template.get("template_id"),
-        lambda now: _build_row_from_template(template, now=now),
-    )
-
-
 class McpTemplateService:
 
     async def create(
@@ -112,7 +87,11 @@ class McpTemplateService:
         if not isinstance(template, dict):
             raise ValueError("mcp_templates.create requires template object")
         repo = require_enterprise_repository(_TABLE)
-        await _upsert_mcp_template_from_sync(repo, template)
+        await upsert_template_row(
+            repo,
+            template.get("template_id"),
+            lambda now: _build_row_from_template(template, now=now),
+        )
         result = {
             "template_id": normalize_template_id(template.get("template_id")),
         }
@@ -134,7 +113,7 @@ class McpTemplateService:
         req = McpTemplateUpdateRequest.model_validate(updates)
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        existing = await _get_row_for_instance(repo, tid)
+        existing = await get_template_row(repo, tid)
         row = await update_mcp_template(repo, tid, req, existing=existing)
         if row is None:
             raise ValueError(f"mcp template template_id={tid!r} not found")
@@ -148,7 +127,7 @@ class McpTemplateService:
             raise ValueError("mcp_templates.delete requires template_id")
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        deleted = await delete_mcp_template(repo, tid)
+        deleted = await delete_template_row(repo, tid)
         if not deleted:
             raise ValueError(f"mcp template template_id={tid!r} not found")
         logger.info(
