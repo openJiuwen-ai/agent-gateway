@@ -486,11 +486,13 @@ class AcpGatewayBridge:
                 child_id for child_id in ctx.child_request_ids
                 if child_id in self._request_ctx_by_request_id
             } | accepted
-            if accepted or ctx.child_request_ids:
-                return True
+            if payload.get("is_processing") is True:
+                # 子请求登记后仍需重置 idle 状态并取消已调度的收尾定时器。
+                ctx.saw_processing_idle = False
+                _cancel_idle_finalize_task(ctx)
             if payload.get("is_processing") is False:
-                # 归一化列表为空或全部被过滤时没有在途子请求，同事件的收尾
-                # 信号仍要处理，否则父请求会一直等待。
+                # 归一化列表为空/全部被过滤时没有在途子请求，同事件的收尾
+                # 信号仍要处理；仍有子请求时由 _handle_processing_idle 延迟收尾。
                 return await self._handle_processing_idle(
                     str(msg.id), ctx, ws, session_id,
                 )
@@ -559,9 +561,10 @@ class AcpGatewayBridge:
                 await self._complete_prompt(str(msg.id), ws)
                 return True
             _cancel_idle_finalize_task(ctx)
-            if ctx.parent_request_id:
+            if ctx.parent_request_id and payload.get("is_complete") is not False:
                 # 同 session 可能还有兄弟子流，子请求不会收到 is_processing=false；
-                # 子流已 final，直接完成，避免父请求永久等待该子请求。
+                # 子流已 final，直接完成，避免父请求永久等待该子请求。显式
+                # is_complete=false 只是中间结束帧，继续等待后续事件。
                 if self._session_has_pending_client_rpcs(session_id or ctx.session_id):
                     ctx.pending_stop_reason = "end_turn"
                     return True
@@ -727,6 +730,9 @@ class AcpGatewayBridge:
                 continue
             if not str(ctx.pending_stop_reason or "").strip():
                 continue
+            if ctx.child_request_ids:
+                # 在途子请求完成时会统一收尾父请求，这里不能提前清掉它们。
+                continue
             matched_ids.append(request_id)
         for request_id in matched_ids:
             ctx = self._request_ctx_by_request_id.get(request_id)
@@ -760,6 +766,11 @@ class AcpGatewayBridge:
     ) -> bool:
         """处理 is_processing=false：有待恢复 RPC 时延迟收尾，否则结束本轮。"""
         ctx.saw_processing_idle = True
+        if ctx.child_request_ids:
+            # 父请求仍有在途子请求：直接完成会递归清掉子上下文并丢弃后续事件，
+            # 记录收尾意图，交给最后一个子请求完成时统一回复结果。
+            ctx.pending_stop_reason = "end_turn"
+            return True
         if self._session_has_pending_client_rpcs(session_id or ctx.session_id):
             ctx.pending_stop_reason = "end_turn"
             return True
@@ -822,6 +833,11 @@ class AcpGatewayBridge:
             if ctx is None or ctx.idle_finalize_task is not current_task:
                 return
             if self._session_has_pending_client_rpcs(ctx.session_id):
+                ctx.pending_stop_reason = "end_turn"
+                ctx.idle_finalize_task = None
+                return
+            if ctx.child_request_ids:
+                # 子请求仍在途时不能结束父请求，记录收尾意图后交给子请求完成。
                 ctx.pending_stop_reason = "end_turn"
                 ctx.idle_finalize_task = None
                 return

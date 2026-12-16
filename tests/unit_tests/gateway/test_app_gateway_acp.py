@@ -2816,3 +2816,123 @@ async def test_acp_normalized_status_with_live_children_ignores_idle_until_child
 
     assert not any("result" in frame for frame in ws.sent_frames)
     assert parent.child_request_ids == {"acp-1:normalized:0"}
+
+
+async def test_acp_parent_idle_without_normalized_list_waits_for_live_children():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=7, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+    # 不带 normalized_request_ids 的收尾状态不能直接完成仍有子请求的父请求。
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"is_processing": False},
+        session_id="s1",
+    ), ws)
+
+    assert not any("result" in frame for frame in ws.sent_frames)
+    assert parent.pending_stop_reason == "end_turn"
+    assert "acp-1:normalized:0" in bridge._request_ctx_by_request_id
+
+    # 最后一个子请求完成时统一回复父请求结果。
+    await bridge._complete_prompt("acp-1:normalized:0", ws)
+    assert [
+        (frame["id"], frame["result"]["stopReason"])
+        for frame in ws.sent_frames if "result" in frame
+    ] == [(7, "end_turn")]
+    assert not bridge._request_ctx_by_request_id
+
+
+async def test_acp_normalized_processing_true_cancels_scheduled_idle_finalize():
+    bridge = AcpGatewayBridge(None, idle_finalize_seconds=0.05)
+    parent = AcpGatewayRequestContext(
+        jsonrpc_id=7, session_id="s1", assistant_text="partial",
+    )
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"is_processing": False},
+        session_id="s1",
+    ), ws)
+    assert parent.idle_finalize_task is not None
+
+    # 登记子请求的 is_processing=true 仍要取消已调度的 idle 收尾。
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={
+            "normalized_request_ids": ["acp-1:normalized:0"],
+            "is_processing": True,
+        },
+        session_id="s1",
+    ), ws)
+
+    assert parent.idle_finalize_task is None
+    assert parent.saw_processing_idle is False
+    await asyncio.sleep(0.15)
+    assert not any("result" in frame for frame in ws.sent_frames)
+    assert "acp-1:normalized:0" in bridge._request_ctx_by_request_id
+
+
+async def test_acp_scheduled_idle_finalize_defers_when_children_arrive():
+    bridge = AcpGatewayBridge(None, idle_finalize_seconds=0.05)
+    parent = AcpGatewayRequestContext(
+        jsonrpc_id=7, session_id="s1", assistant_text="partial",
+    )
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"is_processing": False},
+        session_id="s1",
+    ), ws)
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+    await asyncio.sleep(0.15)
+
+    # 定时器到期时子请求仍在途，只能记录收尾意图，不能递归清掉子上下文。
+    assert not any("result" in frame for frame in ws.sent_frames)
+    assert parent.pending_stop_reason == "end_turn"
+    assert "acp-1:normalized:0" in bridge._request_ctx_by_request_id
+
+
+async def test_acp_intermediate_child_final_keeps_child_until_complete():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=7, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1:normalized:0",
+        type="event",
+        event_type=EventType.CHAT_FINAL,
+        payload={"content": "part", "is_complete": False},
+        session_id="s1",
+    ), ws)
+    assert "acp-1:normalized:0" in bridge._request_ctx_by_request_id
+    assert not any("result" in frame for frame in ws.sent_frames)
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1:normalized:0",
+        type="event",
+        event_type=EventType.CHAT_FINAL,
+        payload={"content": "done", "is_complete": True},
+        session_id="s1",
+    ), ws)
+    assert not bridge._request_ctx_by_request_id
+    assert [
+        (frame["id"], frame["result"]["stopReason"])
+        for frame in ws.sent_frames if "result" in frame
+    ] == [(7, "end_turn")]
