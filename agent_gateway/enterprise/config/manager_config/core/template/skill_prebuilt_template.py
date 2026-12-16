@@ -13,8 +13,13 @@ from agent_gateway.config.enterprise.repository import EnterpriseRecordRepositor
 from agent_gateway.config.enterprise.tables.template_models import SKILL_PREBUILT_TEMPLATE_TABLE_DEF
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import parse_iso_datetime, utc_now
+from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import SkillPrebuiltTemplateUpdateRequest
+from .persistence import (
+    delete_template_row,
+    get_template_row,
+    upsert_template_row,
+)
 from .template_id import normalize_template_id
 
 _TABLE = SKILL_PREBUILT_TEMPLATE_TABLE_DEF.table_name
@@ -136,7 +141,7 @@ async def _get_row_for_instance(
     repo: EnterpriseRecordRepository,
     template_id: str,
 ) -> dict[str, Any] | None:
-    return await repo.get(template_id=normalize_template_id(template_id))
+    return await get_template_row(repo, template_id)
 
 
 async def update_skill_prebuilt_template(
@@ -181,11 +186,7 @@ async def delete_skill_prebuilt_template(
     repo: EnterpriseRecordRepository,
     template_id: str,
 ) -> bool:
-    tid = normalize_template_id(template_id)
-    existing = await _get_row_for_instance(repo, tid)
-    if existing is None:
-        return False
-    return await repo.delete(template_id=tid)
+    return await delete_template_row(repo, template_id)
 
 
 def _build_row_from_template(
@@ -214,23 +215,11 @@ async def _upsert_skill_prebuilt_template_from_sync(
     repo: EnterpriseRecordRepository,
     template: dict[str, Any]
 ) -> None:
-    now = utc_now()
-    tid = normalize_template_id(template.get("template_id"))
-    existing = await _get_row_for_instance(repo, tid)
-    row_data = _build_row_from_template(
-        template, now=now
+    await upsert_template_row(
+        repo,
+        template.get("template_id"),
+        lambda now: _build_row_from_template(template, now=now),
     )
-    if existing is None:
-        await repo.create(row_data)
-        return
-    created_at = existing.get("created_at")
-    if created_at is not None:
-        row_data["created_at"] = parse_iso_datetime(created_at) or now
-    updates = {
-        k: v for k, v in row_data.items() if k not in ("template_id",)
-    }
-    updates["updated_at"] = utc_now()
-    await repo.update({"template_id": tid}, updates)
 
 
 async def _sync_skill_prebuilt_templates_records(

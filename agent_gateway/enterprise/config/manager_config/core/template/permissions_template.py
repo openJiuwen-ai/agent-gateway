@@ -13,8 +13,13 @@ from agent_gateway.config.enterprise.tables.template_models import (
 )
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import parse_iso_datetime, utc_now
+from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import PermissionsTemplateUpdateRequest
+from .persistence import (
+    delete_template_row,
+    get_template_row,
+    upsert_template_row,
+)
 from .template_id import normalize_template_id
 
 _TABLE = PERMISSIONS_TEMPLATE_TABLE_DEF.table_name
@@ -33,7 +38,7 @@ async def _get_row_for_instance(
     repo: EnterpriseRecordRepository,
     template_id: str,
 ) -> dict[str, Any] | None:
-    return await repo.get(template_id=normalize_template_id(template_id))
+    return await get_template_row(repo, template_id)
 
 
 async def update_permissions_template(
@@ -68,11 +73,7 @@ async def delete_permissions_template(
     repo: EnterpriseRecordRepository,
     template_id: str,
 ) -> bool:
-    tid = normalize_template_id(template_id)
-    existing = await _get_row_for_instance(repo, tid)
-    if existing is None:
-        return False
-    return await repo.delete(template_id=tid)
+    return await delete_template_row(repo, template_id)
 
 
 def _build_row_from_template(
@@ -97,22 +98,11 @@ async def _upsert_permissions_template_from_sync(
     repo: EnterpriseRecordRepository,
     template: dict[str, Any],
 ) -> None:
-    now = utc_now()
-    tid = normalize_template_id(template.get("template_id"))
-    existing = await _get_row_for_instance(repo, tid)
-    row_data = _build_row_from_template(template, now=now)
-    if existing is None:
-        await repo.create(row_data)
-        return
-    created_at = existing.get("created_at")
-    if created_at is not None:
-        # existing 可能是 ISO 字符串；asyncpg 要求 datetime
-        row_data["created_at"] = parse_iso_datetime(created_at) or now
-    updates = {
-        k: v for k, v in row_data.items() if k not in ("template_id",)
-    }
-    updates["updated_at"] = utc_now()
-    await repo.update({"template_id": tid}, updates)
+    await upsert_template_row(
+        repo,
+        template.get("template_id"),
+        lambda now: _build_row_from_template(template, now=now),
+    )
 
 
 async def _sync_permissions_templates_records(
