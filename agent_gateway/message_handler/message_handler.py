@@ -4267,6 +4267,11 @@ class MessageHandler(ABC):
                 or ""
             ).strip()
             if push_sid:
+                logger.info(
+                    "[NotifyDiag] accumulate push_sid=%s id(self)=0x%x",
+                    push_sid,
+                    id(self),
+                )
                 turn_files = getattr(self, "_session_turn_files", None)
                 if turn_files is None:
                     turn_files = {}
@@ -5067,6 +5072,12 @@ class MessageHandler(ABC):
         # 本轮旁路 send_file 的产物项随通知消费（会话轮产物条数）。
         # 按会话键弹出（累计侧同键）。
         turn_files_map = getattr(self, "_session_turn_files", None)
+        logger.info(
+            "[NotifyDiag] pop sid=%s id(self)=0x%x map_keys=%s",
+            sid,
+            id(self),
+            list(turn_files_map.keys())[:5] if turn_files_map else None,
+        )
         turn_files = turn_files_map.pop(sid, None) if turn_files_map else None
         meta = request_metadata if isinstance(request_metadata, dict) else {}
         cron_owner = str(
@@ -6828,6 +6839,26 @@ class MessageHandler(ABC):
                                 session_id, f"{rid}:waiting", "awaiting_approval",
                                 request_metadata,
                             )
+                    if event_type == "chat.file" and isinstance(payload, dict):
+                        # 产物累计：send_file 的文件帧随流到达（部分部署形态
+                        # 走 server_push 旁路——两路都累计，归一化按
+                        # name/path/url 去重防双计）。会话轮完成通知的产物
+                        # 条数来源，按会话键累计（与通知合并键同构）。
+                        stream_sid = str(session_id or "").strip()
+                        if stream_sid:
+                            turn_files = getattr(self, "_session_turn_files", None)
+                            if turn_files is None:
+                                turn_files = {}
+                                setattr(self, "_session_turn_files", turn_files)
+                            bucket = turn_files.setdefault(stream_sid, [])
+                            stream_files = payload.get("files")
+                            if isinstance(stream_files, list) and stream_files:
+                                bucket.extend(f for f in stream_files if isinstance(f, dict))
+                            else:
+                                bucket.append(dict(payload))
+                            if len(turn_files) > 200:
+                                for stale in list(turn_files.keys())[: len(turn_files) - 100]:
+                                    turn_files.pop(stale, None)
                     elif event_type == "chat.error":
                         saw_chat_error = True
                     elif event_type == "chat.processing_status_deferred":
