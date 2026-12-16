@@ -2128,7 +2128,7 @@ class ManagedRouter(SouthboundAgentClient):
             reason=reason,
         )
 
-    async def send_request(
+    async def _send_request_native(
         self,
         envelope: E2AEnvelope,
         *,
@@ -2362,7 +2362,7 @@ class ManagedRouter(SouthboundAgentClient):
             self._last_channel_snapshot = snapshot
         return failed == 0
 
-    async def send_request_stream(
+    async def _send_request_stream_native(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
         await self._inject_external_cli_agents(envelope)
