@@ -137,6 +137,7 @@ class AcpGatewayRequestContext:
     idle_finalize_task: asyncio.Task | None = None
     parent_request_id: str | None = None
     child_request_ids: set[str] = field(default_factory=set)
+    completed_child_ids: set[str] = field(default_factory=set)
 
 
 def _cancel_idle_finalize_task(ctx: Any) -> None:
@@ -454,6 +455,13 @@ class AcpGatewayBridge:
                         parent_id, child_id,
                     )
                     continue
+                if child_id in ctx.completed_child_ids:
+                    # 已完成子请求不会再发 final，重建上下文会让父请求永远无法收尾。
+                    logger.debug(
+                        "ACP ignored completed normalized child id: parent=%s child=%s",
+                        parent_id, child_id,
+                    )
+                    continue
                 bound = self._request_ctx_by_request_id.get(child_id)
                 if bound is not None and bound.parent_request_id != parent_id:
                     logger.warning(
@@ -751,6 +759,7 @@ class AcpGatewayBridge:
             if parent is None:
                 return
             parent.child_request_ids.discard(request_id)
+            parent.completed_child_ids.add(request_id)
             if parent.child_request_ids:
                 return
             request_id, ctx = parent_id, parent

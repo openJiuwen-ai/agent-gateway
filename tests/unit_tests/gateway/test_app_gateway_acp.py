@@ -2749,3 +2749,26 @@ async def test_acp_normalized_child_ids_merge_repeated_status_events():
     bridge._request_ctx_by_request_id.pop("acp-1:normalized:1")
     await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
     assert parent.child_request_ids == {"acp-1:normalized:0"}
+
+
+async def test_acp_completed_normalized_child_is_not_recreated_by_repeated_status():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=1, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+
+    await bridge.send_message(_acp_processing_status("acp-1", [
+        "acp-1:normalized:0",
+        "acp-1:normalized:1",
+    ]), None)
+    await bridge._complete_prompt("acp-1:normalized:1", FakeWebSocket())
+
+    assert parent.child_request_ids == {"acp-1:normalized:0"}
+    assert parent.completed_child_ids == {"acp-1:normalized:1"}
+
+    # 子 1 已完成后重复发布状态，不得重建其上下文或重新并入父集合。
+    await bridge.send_message(_acp_processing_status("acp-1", [
+        "acp-1:normalized:0",
+        "acp-1:normalized:1",
+    ]), None)
+    assert parent.child_request_ids == {"acp-1:normalized:0"}
+    assert "acp-1:normalized:1" not in bridge._request_ctx_by_request_id
