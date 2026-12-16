@@ -2500,6 +2500,86 @@ class MessageHandler(ABC):
             )
         return True
 
+    async def _allocate_channel_session_or_notice(
+        self,
+        msg: "Message",
+        state: ChannelControlState,
+        *,
+        channel_type: str,
+        user_infos: dict[str, Any],
+        channel_id: str,
+        failure_label: str,
+        persist_session: bool = False,
+    ) -> tuple[str, str | None] | None:
+        """为 /new_session 与 /persist 分配新会话，失败时回滚并下发错误通知。
+
+        两种指令共用同一段「清空 state.session_id → 分配 → 失败回滚旧 session_id
+        → 下发错误通知」转换，差异只有两处：是否传 ``persist_session=True``，以及
+        错误文案（``failure_label`` 同时用于日志与 ``{"error": "<label>，请稍后重试"}``
+        通知，两种指令文案不同）。
+
+        Returns:
+            ``(new_sid, old_sid)``；分配失败时返回 None，调用方直接消费该消息。
+        """
+        old_sid = state.session_id
+        try:
+            state.session_id = None
+            if persist_session:
+                new_sid = await self._allocate_channel_session(msg, state, persist_session=True)
+            else:
+                new_sid = await self._allocate_channel_session(msg, state)
+        except Exception:  # noqa: BLE001
+            state.session_id = old_sid
+            logger.exception(
+                "[MessageHandler] %s channel=%s message_id=%s",
+                failure_label,
+                channel_type,
+                msg.id,
+            )
+            asyncio.create_task(
+                self.send_channel_notice(
+                    user_infos,
+                    channel_id,
+                    msg.session_id,
+                    {"error": f"{failure_label}，请稍后重试"},
+                )
+            )
+            return None
+        return new_sid, old_sid
+
+    def _schedule_session_transition(
+        self,
+        msg: "Message",
+        *,
+        new_sid: str,
+        old_sid: str | None,
+        user_infos: dict[str, Any],
+        channel_id: str,
+        reply_session_id: str | None,
+        channel_type: str,
+    ) -> None:
+        """调度 /new_session 与 /persist 共用的会话切换收尾。
+
+        SessionStart hook 先于旧会话取消通知调度；``reply_session_id`` 由调用方按
+        各自时机取值（/persist 在改写消息之后取新 session_id）。
+        """
+        if self._gateway_hook_handler:
+            asyncio.create_task(
+                self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
+            )
+        asyncio.create_task(
+            self._new_session_cancel_and_notice(
+                NewSessionCancelParams(
+                    user_infos=user_infos,
+                    channel_id=channel_id,
+                    reply_session_id=reply_session_id,
+                    new_sid=new_sid,
+                    old_sid=old_sid,
+                ),
+                msg,
+            )
+        )
+
     async def _handle_channel_control(self, msg: "Message") -> bool:
         r"""处理 \new_session / \mode / \skills 指令.
 
@@ -2562,69 +2642,40 @@ class MessageHandler(ABC):
             return True
 
         if parsed.action is ParsedControlAction.NEW_SESSION_OK:
-            old_sid = state.session_id
-            try:
-                state.session_id = None
-                new_sid = await self._allocate_channel_session(msg, state)
-            except Exception:  # noqa: BLE001
-                state.session_id = old_sid
-                logger.exception(
-                    "[MessageHandler] 创建新会话失败 channel=%s message_id=%s",
-                    channel_type,
-                    msg.id,
-                )
-                asyncio.create_task(
-                    self.send_channel_notice(
-                        user_infos,
-                        ch,
-                        msg.session_id,
-                        {"error": "创建新会话失败，请稍后重试"},
-                    )
-                )
+            created = await self._allocate_channel_session_or_notice(
+                msg,
+                state,
+                channel_type=channel_type,
+                user_infos=user_infos,
+                channel_id=ch,
+                failure_label="创建新会话失败",
+            )
+            if created is None:
                 return True
-            # 触发 SessionStart hook
-            if self._gateway_hook_handler:
-                asyncio.create_task(
-                    self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
-                )
-            asyncio.create_task(
-                self._new_session_cancel_and_notice(
-                    NewSessionCancelParams(
-                        user_infos=user_infos,
-                        channel_id=ch,
-                        reply_session_id=msg.session_id,
-                        new_sid=new_sid,
-                        old_sid=old_sid,
-                    ),
-                    msg,
-                )
+            new_sid, old_sid = created
+            self._schedule_session_transition(
+                msg,
+                new_sid=new_sid,
+                old_sid=old_sid,
+                user_infos=user_infos,
+                channel_id=ch,
+                reply_session_id=msg.session_id,
+                channel_type=channel_type,
             )
             return True
         if parsed.action is ParsedControlAction.PERSIST_OK:
-            old_sid = state.session_id
-            try:
-                state.session_id = None
-                new_sid = await self._allocate_channel_session(
-                    msg,
-                    state,
-                    persist_session=True,
-                )
-            except Exception:  # noqa: BLE001
-                state.session_id = old_sid
-                logger.exception(
-                    "[MessageHandler] 创建永续会话失败 channel=%s message_id=%s",
-                    channel_type,
-                    msg.id,
-                )
-                asyncio.create_task(
-                    self.send_channel_notice(
-                        user_infos,
-                        ch,
-                        msg.session_id,
-                        {"error": "创建永续会话失败，请稍后重试"},
-                    )
-                )
+            created = await self._allocate_channel_session_or_notice(
+                msg,
+                state,
+                channel_type=channel_type,
+                user_infos=user_infos,
+                channel_id=ch,
+                failure_label="创建永续会话失败",
+                persist_session=True,
+            )
+            if created is None:
                 return True
+            new_sid, old_sid = created
 
             task = parsed.persist_task or ""
             msg.session_id = new_sid
@@ -2635,21 +2686,14 @@ class MessageHandler(ABC):
             msg.metadata = dict(msg.metadata or {})
             msg.metadata["persist_session_first_task"] = True
 
-            if self._gateway_hook_handler:
-                asyncio.create_task(
-                    self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
-                )
-            asyncio.create_task(
-                self._new_session_cancel_and_notice(
-                    NewSessionCancelParams(
-                        user_infos=user_infos,
-                        channel_id=ch,
-                        reply_session_id=msg.session_id,
-                        new_sid=new_sid,
-                        old_sid=old_sid,
-                    ),
-                    msg,
-                )
+            self._schedule_session_transition(
+                msg,
+                new_sid=new_sid,
+                old_sid=old_sid,
+                user_infos=user_infos,
+                channel_id=ch,
+                reply_session_id=msg.session_id,
+                channel_type=channel_type,
             )
             # 与 /review 相同：控制动作已经完成，改写后的正文继续作为首条任务。
             return False
