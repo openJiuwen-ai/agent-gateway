@@ -360,3 +360,67 @@ async def test_warmup_traceparent_reaches_adx_create(monkeypatch):
         assert client.parent.span_id == create.context.span_id
     finally:
         await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_file_request_span_covers_connect_and_not_transfer(exporter):
+    """File export span owns the ADX parent and ends before the caller consumes."""
+    from agent_gateway.extensions.adx.file_transport import file_request
+
+    sent = []
+    closed = []
+
+    class FakeResponse:
+        status_code = 200
+
+        async def aiter_bytes(self, chunk_size=4096):
+            yield b"chunk"
+
+    class FakeStream:
+        async def __aenter__(self):
+            await asyncio.sleep(0.05)
+            return FakeResponse()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            closed.append(exc_type)
+            return False
+
+    class FakeHttp:
+        def stream(self, method, url, params=None, headers=None, content=None):
+            sent.append(headers)
+            return FakeStream()
+
+    class FakeConfig:
+        ingress_url = "https://adx.example"
+        token = "tok"
+
+    class FakeControl:
+        config = FakeConfig()
+        http = FakeHttp()
+
+    request = telemetry.start_request_trace("req-file", "chat.send", channel="web", connection_id="conn")
+    try:
+        with telemetry.bind_request_trace(request):
+            async with file_request(FakeControl(), "env1", "GET", "/big.bin") as response:
+                with telemetry.trace_operation("caller.work") as caller:
+                    assert caller is not None
+                    assert await response.aiter_bytes().__anext__() == b"chunk"
+    finally:
+        request.finish("success")
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    file_span = spans["adx.file.request"]
+    caller_span = spans["caller.work"]
+    root = request.span.get_span_context()
+
+    traceparent = sent[0]["traceparent"].split("-")
+    assert traceparent[1] == format(root.trace_id, "032x")
+    assert int(traceparent[2], 16) == file_span.context.span_id
+    assert file_span.parent.span_id == root.span_id
+    # The transfer belongs to the caller: its span hangs under the request, not the file span.
+    assert caller_span.parent.span_id == root.span_id
+    # The span ends before the caller starts consuming the response.
+    assert file_span.end_time <= caller_span.start_time
+    # It still covers connection setup.
+    assert (file_span.end_time - file_span.start_time) >= 0.03 * 1e9
+    assert closed == [None]

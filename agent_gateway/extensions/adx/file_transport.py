@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from urllib.parse import quote
 
 import httpx
@@ -57,23 +57,27 @@ async def file_request(control, environment: str, method: str, path: str, *,
     """Keep the native response open until the caller finishes or cancels."""
     endpoint = 'upload' if method == 'POST' else 'download'
     url = control.config.ingress_url.rstrip('/') + '/direct/' + quote(environment, safe='') + '/' + endpoint
-    headers = trace_headers({
-        'Authorization': 'Bearer ' + control.config.token,
-        'Accept-Encoding': 'identity',
-    }, None)
-    if method == 'POST':
-        headers['Content-Type'] = 'application/octet-stream'
-    if byte_range:
-        headers['Range'] = byte_range
     try:
-        async with control.http.stream(method, url, params={'path': path, 'type': 'file'},
-                                       headers=headers, content=content) as response:
+        async with AsyncExitStack() as stack:
             # The span covers connection setup only; the streaming transfer itself
-            # is long-lived and is measured by other means.
+            # is long-lived and is measured by other means. The response stream
+            # stays open across yield through the exit stack, while the span and
+            # its bound trace context close before the caller starts consuming.
             with trace_operation(
                 'adx.file.request',
                 attributes={'http.request.method': method, 'adx.endpoint': endpoint, 'adx.environment': environment},
             ) as operation:
+                headers = trace_headers({
+                    'Authorization': 'Bearer ' + control.config.token,
+                    'Accept-Encoding': 'identity',
+                }, None)
+                if method == 'POST':
+                    headers['Content-Type'] = 'application/octet-stream'
+                if byte_range:
+                    headers['Range'] = byte_range
+                response = await stack.enter_async_context(
+                    control.http.stream(method, url, params={'path': path, 'type': 'file'},
+                                        headers=headers, content=content))
                 if operation is not None:
                     operation.set_attribute('http.response.status_code', response.status_code)
                 if not (pass_range_error and byte_range and response.status_code == 416):
