@@ -2381,7 +2381,8 @@ class TestTeamModeWake:
         assert len(handler.cancel_calls) == 1
 
     @pytest.mark.asyncio
-    async def test_team_timeout_uses_workflow_result_when_available(self, tmp_path):
+    @pytest.mark.parametrize("timeout", [False, True], ids=["eof", "timeout"])
+    async def test_team_stream_uses_completed_workflow_without_leader_summary(self, tmp_path: Path, timeout: bool):
         store = CronJobStore(path=tmp_path / "cron_jobs.json")
         job = _make_job(
             mode="team",
@@ -2390,7 +2391,7 @@ class TestTeamModeWake:
             timeout_seconds=1,
         )
 
-        class WorkflowOnlyHangStreamClient(FakeAgentClient):
+        class WorkflowOnlyStreamClient(FakeAgentClient):
             async def send_request_stream(self, envelope):
                 self.stream_requests.append(envelope)
                 yield AgentResponseChunk(
@@ -2406,9 +2407,10 @@ class TestTeamModeWake:
                     },
                     is_complete=False,
                 )
-                await asyncio.Event().wait()
+                if timeout:
+                    await asyncio.Event().wait()
 
-        agent = WorkflowOnlyHangStreamClient()
+        agent = WorkflowOnlyStreamClient()
         handler = FakeMessageHandler()
         svc = _make_scheduler(store, handler, agent_client=agent)
 
@@ -2419,7 +2421,7 @@ class TestTeamModeWake:
         state = svc.runs[run_id]
         assert state.status == "succeeded"
         assert state.result_text == "workflow-only summary"
-        assert len(handler.cancel_calls) == 1
+        assert len(handler.cancel_calls) == (1 if timeout else 0)
 
     @pytest.mark.asyncio
     async def test_team_wake_succeeds_without_publish_stream_chunk(self, tmp_path):
