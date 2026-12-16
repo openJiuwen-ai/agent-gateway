@@ -1,4 +1,4 @@
-# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+﻿# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 """Delegated Runtime routing, affinity and request orchestration."""
 
@@ -506,7 +506,7 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={},
         )
 
-    async def send_request(
+    async def _send_request_native(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
         self._ensure_connected()
@@ -699,7 +699,7 @@ class DelegatedRouter(SouthboundAgentClient):
                     "[RuntimeRouted] session.create rebind failed: %s", exc,
                 )
 
-    async def send_request_stream(
+    async def _send_request_stream_native(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
         self._ensure_connected()
@@ -1028,6 +1028,82 @@ class DelegatedRouter(SouthboundAgentClient):
         return ordered
 
     async def _send_interrupt_fanout(
+        self,
+        envelope: E2AEnvelope,
+        *,
+        session_id: str,
+        group_id: str,
+        bot_id: str,
+        request_id: str,
+        user_id: str | None,
+        timeout: float | None = None,
+    ) -> AgentResponse:
+        from copy import deepcopy
+        from dataclasses import replace
+        from agent_gateway.extensions_v2.business_models import (
+            AlreadyTerminal, BusinessContext, CancelInput, Cancelled, CancelNotFound, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        response = None
+        native_result = None
+
+        async def execute_native(value):
+            nonlocal response
+            params = deepcopy(envelope.params)
+            if value.run_id is not None:
+                params["run_id"] = value.run_id
+            else:
+                params.pop("run_id", None)
+            params["reason"] = value.reason
+            if "session_id" in params:
+                params["session_id"] = value.context.session_id
+            current = replace(envelope, session_id=value.context.session_id, params=params)
+            try:
+                response = await self._send_interrupt_fanout_native(
+                    current, session_id=value.context.session_id or session_id,
+                    group_id=group_id, bot_id=bot_id, request_id=request_id,
+                    user_id=user_id, timeout=timeout,
+                )
+            except Exception as exc:
+                return Rejected("CANCEL_FAILED", str(exc))
+            payload = response.payload if isinstance(response.payload, dict) else {}
+            if not response.ok or payload.get("success") is False:
+                return Rejected(str(payload.get("code") or "CANCEL_REJECTED"), str(payload.get("error") or "cancel rejected"))
+            if payload.get("already_terminal"):
+                return AlreadyTerminal(value.run_id)
+            if payload.get("not_found"):
+                return CancelNotFound(value.run_id)
+            return Cancelled(({"session_id": current.session_id, "run_id": value.run_id},))
+
+        async def native(value):
+            nonlocal native_result
+            native_result = await execute_native(value)
+            return native_result
+
+        result = await invoke_business(
+            "gateway.southbound_cancel",
+            CancelInput(BusinessContext(protocol="e2a", phase="southbound_cancel", session_id=session_id),
+                        source="delegated_router", run_id=envelope.params.get("run_id"),
+                        request_id=str(envelope.request_id or request_id), reason=str(envelope.params.get("reason") or "")),
+            native,
+        )
+        if isinstance(result, Rejected):
+            return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
+                                 ok=False, payload={"code": result.code, "error": result.message})
+        if response is not None and result is native_result:
+            return response
+        payload = {"event_type": "chat.interrupt_result", "success": True, "session_id": session_id}
+        if isinstance(result, AlreadyTerminal):
+            payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            payload["not_found"] = True
+        elif isinstance(result, Cancelled):
+            payload["cancelled_runs"] = list(result.targets)
+        return AgentResponse(request_id=str(envelope.request_id or request_id), channel_id=str(envelope.channel or "web"),
+                             ok=True, payload=payload)
+
+    async def _send_interrupt_fanout_native(
         self,
         envelope: E2AEnvelope,
         *,

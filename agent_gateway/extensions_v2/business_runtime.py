@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Private, task-local invocation scope for message normalization."""
+"""Private invocation binding for replaceable Gateway business boundaries."""
 
 from __future__ import annotations
 
@@ -13,7 +13,11 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agent_gateway.extensions_v2.business_models import (
-    EVENT_CONTRACTS, DirectResponse, NormalizeInput, NormalizedMessages, Rejected,
+    EVENT_CONTRACTS,
+    EVENT_MESSAGE_NORMALIZE,
+    DirectResponse,
+    NormalizedMessages,
+    Rejected,
 )
 
 
@@ -26,43 +30,75 @@ class Invocation:
     active: bool = True
     task: asyncio.Task[Any] | None = None
     bindings: dict[Any, Any] = field(default_factory=dict)
+    streams: list[Any] = field(default_factory=list)
+    operations: dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]] = field(default_factory=dict)
+    services: dict[str, Callable[[Any], Awaitable[Any]]] = field(default_factory=dict)
 
     async def execute(self, value: Any) -> Any:
         """Run the native conversion once, sharing the result with repeat next calls."""
         if not self.active:
-            raise RuntimeError("message normalization invocation has ended")
+            raise RuntimeError("business invocation has ended")
         if self.task is None:
             self.task = asyncio.create_task(self.native(value))
         return await self.task
 
 
-_CURRENT: ContextVar[Invocation | None] = ContextVar("gateway_normalize_invocation", default=None)
-_HANDLER_OWNER: ContextVar[tuple[Any, Any] | None] = ContextVar("gateway_normalize_owner", default=None)
+@dataclass
+class _CancelReceipt:
+    """Private mutable outcome shared by parent and copied task contexts."""
+
+    value: Any = None
+    result: Any = None
+
+
+_CANCEL_RECEIPT: ContextVar[_CancelReceipt | None] = ContextVar("gateway_cancel_receipt", default=None)
+
+_CURRENT: ContextVar[Invocation | None] = ContextVar("gateway_business_invocation", default=None)
+_HANDLER_OWNER: ContextVar[tuple[Any, Any] | None] = ContextVar("gateway_business_handler_owner", default=None)
+
+_NOTIFY_ACTIVE: ContextVar[bool] = ContextVar("gateway_notify_active", default=False)
+
+
+def _activation_released(activation: Any) -> bool:
+    return bool(getattr(activation, "released", False) or getattr(activation, "_released", False))
+
+
+def current_invocation() -> Invocation | None:
+    return _CURRENT.get()
 
 
 def validate_input(event_type: str, value: Any) -> bool:
-    from agent_gateway.extensions_v2.business_models import BusinessContext, BusinessMessage
+    if event_type not in EVENT_CONTRACTS or not isinstance(value, EVENT_CONTRACTS[event_type][0]):
+        return False
+    if event_type == EVENT_MESSAGE_NORMALIZE:
+        from agent_gateway.extensions_v2.business_models import BusinessMessage
 
-    return (
-        event_type in EVENT_CONTRACTS and isinstance(value, NormalizeInput)
-        and isinstance(value.context, BusinessContext) and isinstance(value.message, BusinessMessage)
-        and isinstance(value.message.text, str) and isinstance(value.message.parts, tuple)
-    )
+        return (
+            isinstance(value.message, BusinessMessage)
+            and isinstance(value.message.text, str)
+            and isinstance(value.message.parts, tuple)
+        )
+    return True
 
 
 def validate_result(event_type: str, value: Any) -> bool:
-    from agent_gateway.extensions_v2.business_models import BusinessMessage
-
-    if not isinstance(value, EVENT_CONTRACTS[event_type][1]):
+    if event_type not in EVENT_CONTRACTS or not isinstance(value, EVENT_CONTRACTS[event_type][1]):
         return False
     if isinstance(value, DirectResponse):
-        return isinstance(value.value, str) and (value.reason is None or isinstance(value.reason, str))
-    return not isinstance(value, NormalizedMessages) or (
-        isinstance(value.messages, tuple) and all(
+        return value.reason is None or isinstance(value.reason, str)
+    if event_type == EVENT_MESSAGE_NORMALIZE and isinstance(value, NormalizedMessages):
+        from agent_gateway.extensions_v2.business_models import BusinessMessage
+
+        return isinstance(value.messages, tuple) and all(
             isinstance(message, BusinessMessage) and isinstance(message.text, str)
             and isinstance(message.parts, tuple) for message in value.messages
         )
-    )
+    return True
+
+
+def _handler_failure(event_type: str) -> Rejected:
+    label = "normalization" if event_type == EVENT_MESSAGE_NORMALIZE else "business"
+    return Rejected("INTERNAL_ERROR", f"{label} handler failed")
 
 
 def register_business_events(bus: Any) -> None:
@@ -72,84 +108,197 @@ def register_business_events(bus: Any) -> None:
         del next_handler
         invocation = ops.trigger_context
         if not isinstance(invocation, Invocation) or not invocation.active:
-            return Rejected("FORBIDDEN", "missing normalization scope")
+            return Rejected("FORBIDDEN", "missing business scope")
         if invocation.event_type != event.event_type or not validate_input(event.event_type, event.event_input):
-            return Rejected("INVALID_ARGUMENT", "invalid normalization input")
+            return Rejected("INVALID_ARGUMENT", "invalid business input")
         if event.event_input.context != invocation.trusted_context:
             return Rejected("FORBIDDEN", "trusted context cannot be replaced")
         result = await invocation.execute(event.event_input)
         if not validate_result(event.event_type, result):
-            raise TypeError("invalid native normalization result")
+            raise TypeError("invalid native business result")
         return result
 
     for event_type in EVENT_CONTRACTS:
         bus.register_event_type(event_type, match_pattern_subset, core)
 
 
-async def invoke_business(event_type: str, value: Any, native: Callable, *, runtime: Any = None) -> Any:
+async def invoke_business(
+    event_type: str,
+    value: Any,
+    native: Callable[[Any], Awaitable[Any]],
+    *,
+    runtime: Any = None,
+    operations: dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]] | None = None,
+    services: dict[str, Callable[[Any], Awaitable[Any]]] | None = None,
+) -> Any:
+    """Execute one boundary, including when extensions are disabled."""
     if not validate_input(event_type, value):
-        return Rejected("INVALID_ARGUMENT", "invalid normalization input")
+        return Rejected("INVALID_ARGUMENT", "invalid business input")
     if runtime is None:
         from agent_gateway.extensions_v2.assembly import get_gateway_runtime
 
         runtime = get_gateway_runtime()
-    value = deepcopy(value)
+    # Keep payload fields shared with the caller so a handler that mutates the
+    # authorized resource after ``next`` is observable by the host-side check.
+    # Only the context is isolated and compared against the trusted snapshot.
+    value = replace(value, context=deepcopy(value.context))
     invocation = Invocation(event_type, native, value=value, trusted_context=deepcopy(value.context))
+    for operation_type, (operation_input, executor) in (operations or {}).items():
+        if not validate_input(operation_type, operation_input) or operation_input.context != value.context:
+            return Rejected("FORBIDDEN", "operation does not match the trusted invocation scope")
+        invocation.operations[operation_type] = (deepcopy(operation_input), executor)
+    invocation.services.update(services or {})
     token = _CURRENT.set(invocation)
+    result = None
     try:
         if runtime is None or not runtime.config.enabled or not runtime._started:
             result = await invocation.execute(value)
         else:
             from openjiuwen.core.events import Event, SessionContext
 
+            context = value.context
             result = await runtime.bus.trigger(
-                Event(event_type, value), SessionContext(value.context.session_id or "gateway:normalize", None, {}),
+                Event(event_type, value),
+                SessionContext(context.session_id or "gateway:business", None, {}),
                 trigger_context=invocation,
             )
         if value.context != invocation.trusted_context:
             result = Rejected("FORBIDDEN", "trusted context cannot be modified")
         if not validate_result(event_type, result):
-            result = Rejected("INTERNAL_ERROR", "invalid normalization result")
+            result = Rejected("INTERNAL_ERROR", "invalid business result")
+        receipt = _CANCEL_RECEIPT.get()
+        if event_type == "gateway.southbound_cancel" and receipt is not None:
+            receipt.value = value
+            receipt.result = result
         return result
     finally:
         invocation.active = False
         invocation.bindings.clear()
-        _CURRENT.reset(token)
+        invocation.operations.clear()
+        invocation.services.clear()
+        try:
+            from agent_gateway.extensions_v2.business_streams import release_invocation_streams
+
+            await release_invocation_streams(invocation, result if validate_result(event_type, result) else None)
+        finally:
+            _CURRENT.reset(token)
 
 
 async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) -> Any:
-    invocation = _CURRENT.get()
+    """Run an independent native action in the handler's existing trusted scope."""
+    invocation = current_invocation()
     if invocation is None or not invocation.active:
-        return Rejected("FORBIDDEN", "normalization scope has ended")
+        return Rejected("FORBIDDEN", "business invocation has ended")
     binding = invocation.bindings.get(ops)
     if binding is None:
-        return Rejected("FORBIDDEN", "handler scope has ended")
+        return Rejected("INACTIVE_PACKAGE", "package activation is no longer active")
     activation, current_value = binding
-    if activation.released or _HANDLER_OWNER.get() != (activation, ops):
-        return Rejected("INACTIVE_PACKAGE", "handler activation is no longer active")
-    if event_type != invocation.event_type or "context" in changes or current_value.context != invocation.trusted_context:
+    if _HANDLER_OWNER.get() != (activation, ops):
+        return Rejected("FORBIDDEN", "operation belongs to another handler activation")
+    if _activation_released(activation):
+        return Rejected("INACTIVE_PACKAGE", "package activation is no longer active")
+    if current_value.context != invocation.trusted_context:
+        return Rejected("FORBIDDEN", "trusted context cannot be replaced")
+    executor = invocation.native
+    if event_type != invocation.event_type:
+        operation = invocation.operations.get(event_type)
+        if operation is None:
+            return Rejected("NOT_SUPPORTED", "operation is not bound at this business boundary")
+        if invocation.event_type == "gateway.identity_resolve":
+            return Rejected("FORBIDDEN", "identity has not been established")
+        current_value, executor = operation
+        if current_value.context != invocation.trusted_context:
+            return Rejected("FORBIDDEN", "operation scope has changed")
+    if "context" in changes:
         return Rejected("FORBIDDEN", "trusted context cannot be replaced")
     try:
         value = replace(deepcopy(current_value), **changes)
     except TypeError:
-        return Rejected("INVALID_ARGUMENT", "invalid normalization input")
+        return Rejected("INVALID_ARGUMENT", "invalid operation arguments")
     if not validate_input(event_type, value):
-        return Rejected("INVALID_ARGUMENT", "invalid normalization input")
-    result = await invocation.native(value)
+        return Rejected("INVALID_ARGUMENT", "invalid business input")
+    result = await executor(value)
     if value.context != invocation.trusted_context:
         return Rejected("FORBIDDEN", "trusted context cannot be modified")
-    return result if validate_result(event_type, result) else Rejected("INTERNAL_ERROR", "invalid normalization result")
+    if not validate_result(event_type, result):
+        return Rejected("INTERNAL_ERROR", "invalid native operation result")
+    return result
+
+
+async def execute_service(ops: Any, service: str, changes: dict[str, Any]) -> Any:
+    """Execute a host-bound output action without registering another event."""
+    from agent_gateway.extensions_v2.business_models import (
+        DeliveryInput, DeliveryReceipt, IdentityVerifyInput, VerifiedEvidence,
+    )
+
+    invocation = current_invocation()
+    if invocation is None or not invocation.active:
+        return Rejected("FORBIDDEN", "business invocation has ended")
+    binding = invocation.bindings.get(ops)
+    if binding is None:
+        return Rejected("FORBIDDEN", "handler is no longer active")
+    activation, current_value = binding
+    if _HANDLER_OWNER.get() != (activation, ops):
+        return Rejected("FORBIDDEN", "service belongs to another handler activation")
+    if _activation_released(activation):
+        return Rejected("INACTIVE_PACKAGE", "package activation is no longer active")
+    if current_value.context != invocation.trusted_context or "context" in changes:
+        return Rejected("FORBIDDEN", "trusted context cannot be replaced")
+    executor = invocation.services.get(service)
+    if service not in ("notify", "identity_verify") or executor is None:
+        return Rejected("NOT_SUPPORTED", "service is not bound at this boundary")
+    if service == "identity_verify":
+        try:
+            value = IdentityVerifyInput(context=invocation.trusted_context, **deepcopy(changes))
+        except TypeError:
+            return Rejected("INVALID_ARGUMENT", "invalid identity verification arguments")
+        if not isinstance(value.provider, str) or not value.provider:
+            return Rejected("INVALID_ARGUMENT", "provider is required")
+        if value.credential_ref is not None and not isinstance(value.credential_ref, str):
+            return Rejected("INVALID_ARGUMENT", "credential reference must be opaque text")
+        try:
+            result = await executor(value)
+        except Exception:
+            return Rejected("IDENTITY_VERIFICATION_FAILED", "identity verification failed")
+        if not isinstance(result, (VerifiedEvidence, Rejected)):
+            return Rejected("INTERNAL_ERROR", "invalid identity evidence")
+        return result
+    if _NOTIFY_ACTIVE.get():
+        return Rejected("RECURSIVE_NOTIFY", "notify action cannot notify recursively")
+    try:
+        attributes = deepcopy(dict(invocation.trusted_context.attributes))
+        attributes["parent_trace"] = {
+            "event": invocation.event_type,
+            "session_id": invocation.trusted_context.session_id,
+            "request_id": str(getattr(current_value, "payload", {}).get("id", ""))
+            if isinstance(getattr(current_value, "payload", None), dict) else "",
+        }
+        context = replace(deepcopy(invocation.trusted_context), attributes=attributes)
+        value = DeliveryInput(context=context, **deepcopy(changes))
+    except TypeError:
+        return Rejected("INVALID_ARGUMENT", "invalid notify arguments")
+    token = _NOTIFY_ACTIVE.set(True)
+    try:
+        result = await executor(value)
+        if not isinstance(result, (DeliveryReceipt, Rejected)):
+            return Rejected("INTERNAL_ERROR", "invalid notify receipt")
+        return result
+    except Exception:
+        return Rejected("DELIVERY_FAILED", "notify output failed")
+    finally:
+        _NOTIFY_ACTIVE.reset(token)
 
 
 async def run_business_handler(handler: Any, activation: Any, event: Any, ops: Any, event_next: Any) -> Any:
-    invocation = _CURRENT.get()
+    """Prevent Core's handler skip policy from turning a failed decision into allow."""
+    invocation = current_invocation()
     if invocation is None or not invocation.active:
-        return Rejected("FORBIDDEN", "missing normalization scope")
+        return Rejected("FORBIDDEN", "missing business scope")
     if not validate_input(event.event_type, event.event_input):
-        return Rejected("INVALID_ARGUMENT", "invalid normalization input")
+        return Rejected("INVALID_ARGUMENT", "invalid business input")
     if event.event_input.context != invocation.trusted_context:
         return Rejected("FORBIDDEN", "trusted context cannot be replaced")
-    previous = invocation.bindings.get(ops)
+    previous_binding = invocation.bindings.get(ops)
     invocation.bindings[ops] = (activation, event.event_input)
     token = _HANDLER_OWNER.set((activation, ops))
     next_failed = False
@@ -169,17 +318,19 @@ async def run_business_handler(handler: Any, activation: Any, event: Any, ops: A
         result = handler(event, ops, guarded_next)
         if inspect.isawaitable(result):
             result = await result
-        return result if validate_result(event.event_type, result) else Rejected("INTERNAL_ERROR", "invalid extension result")
+        if not validate_result(event.event_type, result):
+            return Rejected("INTERNAL_ERROR", "invalid extension result")
+        return result
     except Exception:
         # Errors raised by the core/native path are domain errors (for example
         # AG-UI request validation) and must keep propagating so transports can
         # map them to their own status codes.
         if next_failed:
             raise
-        return Rejected("INTERNAL_ERROR", "normalization handler failed")
+        return _handler_failure(event.event_type)
     finally:
         _HANDLER_OWNER.reset(token)
-        if previous is None:
+        if previous_binding is None:
             invocation.bindings.pop(ops, None)
         else:
-            invocation.bindings[ops] = previous
+            invocation.bindings[ops] = previous_binding
