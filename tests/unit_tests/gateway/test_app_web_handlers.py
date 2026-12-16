@@ -2575,10 +2575,21 @@ def test_codex_dependency_install_is_not_started_twice(monkeypatch):
         release_install.wait(timeout=5)
 
     monkeypatch.setattr(app_web_handlers, "_install_codex_dependency", install_once)
+    real_thread = threading.Thread
+    started_threads: list[threading.Thread] = []
+
+    class _RecordingThread(real_thread):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(*args, **kwargs)
+            started_threads.append(self)
+
+    monkeypatch.setattr(app_web_handlers.threading, "Thread", _RecordingThread)
     first = app_web_handlers._ensure_codex_dependency_available_or_start_install()
     assert install_started.wait(timeout=5)
     second = app_web_handlers._ensure_codex_dependency_available_or_start_install()
     release_install.set()
+    for thread in started_threads:
+        thread.join(timeout=5)
     assert first and first["status"] == "running"
     assert first["progress_kind"] == "installer_activity"
     assert second and second["status"] == "running"
