@@ -1,9 +1,14 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import heapq
+import hmac
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -379,6 +384,19 @@ class _Event:
     kind: str  # wake|push|push_update
     job_id: str
     run_id: str
+
+
+def _cron_run_guard_metadata(job: CronJob, run_id: str, session_id: str) -> dict[str, Any]:
+    """Carry the actual task timeout and the established scheduler identity token."""
+    metadata: dict[str, Any] = {
+        "job_id": job.id, "run_id": run_id, "timezone": job.timezone,
+        "timeout_seconds": resolve_cron_job_timeout_seconds(job),
+    }
+    secret = os.getenv("JIUWENSWARM_CRON_RUN_SECRET", "").strip()
+    if secret:
+        payload = f"cron-run|{run_id}|{job.id}|{session_id}".encode("utf-8")
+        metadata["run_token"] = hmac.new(secret.encode("utf-8"), payload, hashlib.sha256).hexdigest()
+    return metadata
 
 
 class CronSchedulerService:
@@ -2581,7 +2599,9 @@ class CronSchedulerService:
                     )
                 channel_id = state.exec_channel_id or channel_id
                 await self._notify_web_run(job, state, phase="started")
+                guard_metadata = _cron_run_guard_metadata(job, run_id, exec_session_id)
                 cron_meta = {
+                    **guard_metadata,
                     "job_id": job.id,
                     "job_name": job.name,
                     "run_id": run_id,
@@ -2635,6 +2655,7 @@ class CronSchedulerService:
                         {
                             CRON_SESSION_STREAM_KEY: _is_web_cron_job(job),
                             "cron": {
+                                **guard_metadata,
                                 "job_id": job.id,
                                 "run_id": run_id,
                                 # 传给 UserTurn 信封：让「打印当前时间」类任务按任务

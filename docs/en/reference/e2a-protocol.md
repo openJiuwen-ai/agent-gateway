@@ -604,3 +604,11 @@ session subscriptions remain open. AgentServer supplies the Web session's proces
 - [Documentation home](../../README.md)
 - [Project home](../../../README.md)
 
+
+## Scheduled execution budget and identity
+
+After allocating the execution session, the scheduler includes the task's effective `timeout_seconds`, `job_id`, `run_id` and `timezone` in both `params.cron` and `channel_context.cron`. WS preserves this context; REST/SSE maps it to `X-Cron-Meta`, which AgentServer reconstructs as request `metadata.cron`. Gateway retains the outer task timeout; AgentServer may apply a stricter server budget.
+
+For state changes such as checkpoint quarantine, configure the same `JIUWENSWARM_CRON_RUN_SECRET` on both services and explicitly enable AgentServer cron_guard. Gateway uses the existing v1 contract: `HMAC-SHA256(secret, "cron-run|<run_id>|<job_id>|<session_id>")`, sent as a hexadecimal `run_token`. This binds the run to its execution session; it does not sign arbitrary budgets or replace link authentication. Never log the shared secret. If AgentServer uses a custom secret environment variable name, also configure that same secret in Gateway's default variable above.
+
+Without a secret, no token is sent. AgentServer may tighten budgets but must not treat the identity as verified or modify checkpoints on that basis. Interactive follow-up messages in scheduled sessions are not signed by this scheduler entry point.
