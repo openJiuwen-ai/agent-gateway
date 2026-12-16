@@ -46,6 +46,26 @@ async def test_renaming_to_existing_key_preserves_both_records(tmp_path, fmt, sh
     assert await store.get("rows", {"id": "free"}) == renamed
 
 
+@pytest.mark.parametrize("operation", ["create", "rename"])
+async def test_yaml_list_rejects_colliding_mapping_keys(tmp_path, operation):
+    path = tmp_path / "rows.yaml"
+    registry = StoreRegistry()
+    registry.register("rows", StoreLayout(file=FileLayout(
+        path=str(path), format="yaml", shape="list", key_fields=("id",),
+    )))
+    store = FilePersistentBackend(registry=registry)
+    await store.create("rows", {"id": "one", "value": "source"})
+    await store.create("rows", {"id": "2", "value": "occupied"})
+    before = path.read_bytes()
+
+    with pytest.raises(DuplicateRecordError):
+        if operation == "create":
+            await store.create("rows", {"id": 2, "value": "new"})
+        else:
+            await store.update("rows", {"id": "one"}, {"id": 2})
+    assert path.read_bytes() == before
+
+
 async def test_composite_rename_checks_full_destination_identity(tmp_path):
     registry = StoreRegistry()
     registry.register("agents", StoreLayout(file=FileLayout(

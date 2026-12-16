@@ -80,7 +80,8 @@ def _identity(layout: FileLayout, record: dict[str, Any]) -> dict[str, Any]:
     missing = [field for field in layout.key_fields if field not in record]
     if missing:
         raise ValueError(f"missing primary key fields: {', '.join(missing)}")
-    if layout.shape == "map" and len(layout.key_fields) == 1:
+    # Keyed YAML records are stored as a mapping regardless of shape.
+    if len(layout.key_fields) == 1 and (layout.format == "yaml" or layout.shape == "map"):
         field = layout.key_fields[0]
         return {field: str(record[field])}
     return {field: record[field] for field in layout.key_fields}
