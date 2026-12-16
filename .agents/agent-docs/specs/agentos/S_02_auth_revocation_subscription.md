@@ -5,7 +5,7 @@ type: S
 author: yechenzhen
 author_email: yechenzhen1@huawei.com
 modules: [extensions/agentos]
-files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py]
+files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py]
 ---
 
 # AgentOS 账户吊销订阅规约
@@ -17,7 +17,7 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | 类型 | spec |
 | 编号 / slug | S_02 / auth_revocation_subscription |
 | 关联模块 | `agent_gateway/extensions/agentos/auth_revocation` |
-| 最近一次修订日期 | 2026-12-15 |
+| 最近一次修订日期 | 2026-12-16 |
 | 关联 feature | [F_20261210_1341_agentos_auth_revocation_subscription](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md) |
 | 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 
@@ -102,6 +102,20 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | `on_revoke(mark)` | 由订阅调用，每个账户一次 | 返回后订阅才处理下一条消息 | 抛出异常时当前这一轮失败，订阅进入暂停。该账户的失效标记已经生效。长时间不返回同样使这一轮失败 |
 | `on_state_change(state, epoch, reason)` | 由订阅在每次状态变化之后调用 | 可以是普通函数或协程 | 抛出异常或长时间不返回时只记录日志，不影响状态转移和停止 |
 
+### 4.2a 连接索引 `ConnectionIndex`（PR2）
+
+- **构造：** `ConnectionIndex(subscription)`。连接类型是类型参数，各入口登记各自的连接对象。
+- **调用方与前置条件：** 方法均为同步，在订阅所在的事件循环上调用。
+
+| 方法 / 属性 | 调用条件 | 结果 | 副作用与异常 |
+| --- | --- | --- | --- |
+| `register(user_id, connection)` | 握手通过后 | 该账户未失效返回 `True`；已失效返回 `False` | 先 `retain_user` 再查 `is_revoked`；拒绝时不留引用。同一连接重复登记幂等（只占一个引用） |
+| `unregister(user_id, connection)` | 连接断开时 | 无 | 摘除连接并 `release_user`；未登记的摘除不做任何事 |
+| `connections(user_id)` | 任意 | 该账户的连接元组，按登记顺序 | 无 |
+| `user_ids()` | 任意 | 有连接的账户元组，排序 | 无 |
+
+UUID 大小写与订阅一致（归一后比较）。标记的删除条件（I-3）不受本组件影响：引用只是让标记活到引用全部释放。
+
 ### 4.3 etcd 访问 `EtcdRevocationStore` 与 `EtcdWatchStream`
 
 - **`await snapshot(prefix)`**：线性一致地读取前缀下的全部键值，返回 `EtcdRangeResult`。返回值里的修订号是快照的修订号。没有配置端点或请求失败时抛出 `EtcdError`。
@@ -168,6 +182,7 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 ### 7.2 验证索引
 
 - 4.1 标记的格式与校验：`tests/unit_tests/extensions/test_agentos_auth_revocation_event.py`。
+- 4.2a 连接索引的接口与引用语义：`tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py`。
 - 4.3 etcd 访问、流上的消息和错误、非 200 泄漏与端点一致性：`tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py`。
 - 3 的不变量、4.2 的接口和第 5 章的状态转移：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。

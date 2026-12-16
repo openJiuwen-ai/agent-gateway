@@ -17,7 +17,7 @@ design_note: null
 - 设计：[D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md)。
 - spec：[S_02_auth_revocation_subscription](../specs/agentos/S_02_auth_revocation_subscription.md)，适用于订阅组件被创建并启动之后的行为。
 - 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写。
-- 实际实施范围：设计 6.1 的第一批（PR1/共九个小 MR），即 `agent_gateway/extensions/agentos/auth_revocation/` 包：删除标记解析、快照读取与 Watch 流、订阅状态机。后续八个 MR（连接索引、Web 接线、写出屏障与 TUI、web_proxy、关闭动作、定时任务清理、实例停止、应用装配）尚未实施，订阅目前没有接入任何生产入口。
+- 实际实施范围：PR1（订阅基础，已合入 develop，squash `10e21cd86`）与 PR2（连接索引，本批）共九个小 MR 中的前两个。PR2 新增 `auth_revocation/connections.py` 的 `ConnectionIndex`：按 UUID 登记/摘除本进程连接、对接订阅的引用计数，拒绝已失效账户的登记；仍未接入任何生产入口，后七个 MR（Web 接线、写出屏障与 TUI、web_proxy、关闭动作、定时任务清理、实例停止、应用装配）尚未实施。
 - 契约来源：`2026-12-09 方案文档《用户删除后的登录态吊销与连接注销设计》`（第 5.3 节定义标记结构）。12-15 修订：初版按 `/mindagent/{认证域}/auth/revocations/{事件 ID}` JSON 通知实现；新版方案把标记改为 `/agentos/manager/deleted-user/{username}`，值为纯 UUID，lease 86400 秒，按 username 键、按 UUID 匹配。本文件描述修订后的现状。
 
 ## 决策归属与关系
@@ -81,6 +81,7 @@ design_note: null
 | --- | --- | --- | --- | --- |
 | 2026-12-15 / 契约修订后的用例 | 分支 `feature/user-revocation-subscription`，基于 develop `3208ebb8c`；Python 3.11.14、aiohttp 3.14.5、httpx 0.28.1；etcd 为替身 | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_event.py tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py tests/unit_tests/extensions/test_agentos_auth_revocation_service.py tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py --no-cov` | 通过 111 项：标记解析 27 项，Watch 流 35 项，订阅 43 项，回环 HTTP 6 项 | 真实 etcd 未执行 |
 | 2026-12-15 / 检视修复回归 | 同上，检视对象为 12-15 17:31–17:33 的四条行内意见（UUID 大小写、快照阶段看门狗、收尾 fail-open、忙队列误判） | 修复后复跑同一命令；稳定性以 service+watch 两文件连跑 8 轮 | 通过 115 项（新增 4 项：大小写一致性、快照卡住、失败先关闸、忙队列不误判）；8 轮 72 项全部通过，无挂起 | 无 |
+| 2026-12-16 / PR2 连接索引 | 分支 `feature/user-revocation-connection-index`，基于 develop `5af0aa489`（PR1 已合入后） | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py --no-cov`，另跑全部五个吊销测试文件 | 新增 10 项全过（登记/摘除/重复登记幂等/未登记摘除无副作用/失效拒绝且不留引用/引用钉住标记到最后连接/大小写一致/列表排序）；五文件合计 125 项通过；connections 6 轮复跑零 flake | 无 |
 | 2026-12-10 / 初版用例（旧 JSON 契约） | 基于 develop `c34250de2` | 同一条命令 | 通过 125 项（52/30/37/6），契约修订后缩减重写 | 旧契约的用例随契约一并替换 |
 | 2026-12-10 / 稳定性 | 初版 | 同一条命令连续运行 20 轮；自检修复后对订阅、Watch 与回环用例再连跑 10 轮 | 每轮通过，没有挂起 | 无 |
 | 2026-12-10 / 全量单元测试 | 初版，基于 develop `c34250de2` | `.venv/bin/python -m pytest tests/unit_tests tests/auth tests/unit -q --no-cov -p no:cacheprovider` | 变基后通过 8381 项，跳过 17 项，失败 0 项 | 无 |
@@ -117,7 +118,7 @@ design_note: null
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
 | --- | --- | --- | --- |
 | 没有在真实 etcd 上运行 | 开发环境没有 etcd | 与真实 etcd 的差异只能由实际运行发现 | 在有 etcd 的环境验证进度请求与修订号顺序 |
-| PR2 连接索引 | 尚未实现 | 无（纯数据结构） | 设计 6.1 |
+| PR2 连接索引 | 已实现：`ConnectionIndex`（register/unregister/connections/user_ids），登记时 retain、摘除时 release，失效账户拒绝登记且不留引用 | 未接线，无行为变化 | PR3 起接入 |
 | PR3 Web 入口接线 / PR4 写出屏障与 TUI / PR5 web_proxy | 尚未实现 | 通知到达后没有连接被关闭，请求也不会被阻断 | 设计 6.1。按原 UUID 失效连接、停止派发与投递 |
 | PR6 关闭动作 | 尚未实现 | `on_revoke` 仍为空操作 | 设计 6.1。1008 关闭、幂等合并 |
 | PR7 定时任务清理 | 尚未实现 | 定时任务不被清理 | 设计 6.1。按归属删除 + 取消在途 |
