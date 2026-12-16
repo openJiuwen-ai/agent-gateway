@@ -4267,11 +4267,6 @@ class MessageHandler(ABC):
                 or ""
             ).strip()
             if push_sid:
-                logger.info(
-                    "[NotifyDiag] accumulate push_sid=%s id(self)=0x%x",
-                    push_sid,
-                    id(self),
-                )
                 turn_files = getattr(self, "_session_turn_files", None)
                 if turn_files is None:
                     turn_files = {}
@@ -5072,12 +5067,6 @@ class MessageHandler(ABC):
         # 本轮旁路 send_file 的产物项随通知消费（会话轮产物条数）。
         # 按会话键弹出（累计侧同键）。
         turn_files_map = getattr(self, "_session_turn_files", None)
-        logger.info(
-            "[NotifyDiag] pop sid=%s id(self)=0x%x map_keys=%s",
-            sid,
-            id(self),
-            list(turn_files_map.keys())[:5] if turn_files_map else None,
-        )
         turn_files = turn_files_map.pop(sid, None) if turn_files_map else None
         meta = request_metadata if isinstance(request_metadata, dict) else {}
         cron_owner = str(
