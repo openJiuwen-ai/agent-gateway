@@ -72,8 +72,6 @@ def _text_parts(parts: tuple[dict[str, Any], ...]) -> list[dict[str, Any]]:
 def normalize_input(
     message: BusinessMessage,
     thread: dict[str, Any],
-    *,
-    allow_partial_pending: bool = False,
 ) -> NormalizedMessages:
     """Convert AG-UI messages, preserving the complete pending-tool contract."""
     raw_run = message.metadata.get("run") if isinstance(message.metadata, dict) else None
@@ -83,27 +81,35 @@ def normalize_input(
         raise AGUIError("normalization input missing run payload", "BAD_REQUEST")
     run = _validated_run(raw_run)
     if run.messages and run.messages[-1].role == "user":
-        # 与 assemble_input 保持一致：text 在前、parts 随后拼接，避免同一个
-        # BusinessMessage 在原生路径和扩展接管路径下得到不同的用户文本。
-        overlay: str | list[dict[str, Any]] | None = None
-        if message.text and message.parts:
-            overlay = [{"type": "text", "text": message.text}, *_text_parts(message.parts)]
-        elif message.parts:
-            overlay = _text_parts(message.parts)
-        elif message.text:
-            overlay = message.text
-        else:
-            # 原始用户文本非空而改写结果为空时，明确覆盖为空内容，
-            # 交给后续非空校验以 EMPTY_INPUT 拒绝，避免静默保留原始输入。
-            overlay = ""
-        if isinstance(overlay, str):
-            run.messages[-1].content = overlay
-        elif overlay is not None:
-            raw = {**raw_run, "messages": [
-                *raw_run["messages"][:-1],
-                {**raw_run["messages"][-1], "content": overlay},
-            ]}
-            run = _validated_run(raw)
+        original = run.messages[-1].content
+        native_text = original if isinstance(original, str) else ""
+        native_parts = tuple(
+            part.model_dump(by_alias=True) for part in original
+        ) if isinstance(original, list) else ()
+        # 原生路径传入的消息与原始 run 一致时不做改写，保留既有的校验顺序与
+        # 错误契约（例如非文本 parts 仍由历史校验之后的 user 文本检查拒绝）。
+        if message.text != native_text or tuple(message.parts) != native_parts:
+            # 与 assemble_input 保持一致：text 在前、parts 随后拼接，避免同一个
+            # BusinessMessage 在原生路径和扩展接管路径下得到不同的用户文本。
+            overlay: str | list[dict[str, Any]] | None = None
+            if message.text and message.parts:
+                overlay = [{"type": "text", "text": message.text}, *_text_parts(message.parts)]
+            elif message.parts:
+                overlay = _text_parts(message.parts)
+            elif message.text:
+                overlay = message.text
+            else:
+                # 原始用户文本非空而改写结果为空时，明确覆盖为空内容，
+                # 交给后续非空校验以 EMPTY_INPUT 拒绝，避免静默保留原始输入。
+                overlay = ""
+            if isinstance(overlay, str):
+                run.messages[-1].content = overlay
+            elif overlay is not None:
+                raw = {**raw_run, "messages": [
+                    *raw_run["messages"][:-1],
+                    {**raw_run["messages"][-1], "content": overlay},
+                ]}
+                run = _validated_run(raw)
     validate_run(run)
     synced = thread["messages"]
     if len(run.messages) < len(synced):
@@ -130,12 +136,9 @@ def normalize_input(
     pending = {call["id"] for call in thread["pending"]}
     result_ids = [message.tool_call_id for message in tail]
     duplicates = len(result_ids) != len(set(result_ids))
-    # A terminal short circuit consumes the input without running the agent, so
-    # a subset of the pending batch is acceptable; native runs still need it all.
-    covers_pending = set(result_ids) == pending or (
-        allow_partial_pending and bool(result_ids) and set(result_ids) <= pending
-    )
-    if duplicates or not covers_pending:
+    # 终端短路同样不能消费宿主仍在等待的工具批：网关无法通知宿主取消中断，
+    # 只接受完整一批，由调用方在有 pending 时拒绝短路。
+    if duplicates or set(result_ids) != pending:
         raise AGUIError("tool results must match the entire pending batch", "TOOL_RESULTS_MISMATCH", 409)
     if pending and "state" not in run.model_fields_set:
         raise AGUIError("tool results require the current application state")

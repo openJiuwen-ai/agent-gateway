@@ -173,9 +173,15 @@ def attach_ag_ui_routes(
             )
             terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
             if terminal_input:
-                # 扩展短路同样要执行原生入参校验，避免畸形或过期输入被当作已消费写入 thread。
-                # 短路不执行宿主工具，允许只提交待办批的一部分。
-                normalize_input(input_message(run), thread, allow_partial_pending=True)
+                # 短路不执行宿主工具；宿主侧仍挂起的工具中断无法通过本次响应收尾，
+                # 消费这批结果会让线程与宿主状态永久分叉，因此有待办批时直接拒绝。
+                if thread["pending"]:
+                    raise AGUIError(
+                        "short-circuited runs cannot consume pending tool results",
+                        "TOOL_RESULTS_MISMATCH", 409,
+                    )
+                # 短路同样要执行原生入参校验，避免畸形或过期输入被当作已消费写入 thread。
+                normalize_input(input_message(run), thread)
             else:
                 # 扩展直接返回 NormalizedMessages 时不会经过 native，必须在这里对原始
                 # 请求再校验一次，避免过期、缺条或错序的历史被直接交给宿主。

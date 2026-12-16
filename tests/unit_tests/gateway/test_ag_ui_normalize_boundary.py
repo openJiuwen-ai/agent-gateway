@@ -125,7 +125,7 @@ async def test_dropped_input_is_replayable_by_next_run(tmp_path, business_bus):
     assert len(host.inputs) == 1
 
 
-async def test_direct_response_clears_pending_tool_batch(tmp_path, business_bus):
+async def test_direct_response_cannot_consume_pending_tool_batch(tmp_path, business_bus):
     from agent_gateway.extensions_v2.business_models import DirectResponse
 
     app, host, store = make_app(tmp_path)
@@ -149,16 +149,18 @@ async def test_direct_response_clears_pending_tool_batch(tmp_path, business_bus)
         ]}]
         results = [{"id": "result1", "role": "tool", "toolCallId": "call1", "content": "ok"}]
         host.behavior = "text"
-        second = decode(await http.post(RUN_PATH, json=body(old + results, "r2", tools=tools, state=None)))
-        assert second[-1]["type"] == "RUN_FINISHED"
-        message_id = next(item["messageId"] for item in second if item["type"] == "TEXT_MESSAGE_START")
+        # 短路无法通知宿主收尾挂起的工具中断，消费这批结果会让两侧状态永久分叉。
+        second = await http.post(RUN_PATH, json=body(old + results, "r2", tools=tools, state=None))
+        assert second.status_code == 409
+        assert second.json()["code"] == "TOOL_RESULTS_MISMATCH"
         claim = store.claim("alice", "thread", "check")
-        assert claim["pending"] == []
+        assert [call["id"] for call in claim["pending"]] == ["call1", "call2"]
         assert [(item["id"], item["role"]) for item in claim["messages"]] == [
-            ("u1", "user"), (aid, "assistant"), ("result1", "tool"), (message_id, "assistant"),
+            ("u1", "user"), (aid, "assistant"),
         ]
         store.save("alice", "thread", claim, release=True)
     assert len(calls) == 1
+    assert len(host.inputs) == 1
 
 
 async def test_text_and_parts_override_match_generated_input(tmp_path, business_bus):
@@ -331,14 +333,45 @@ async def test_normalization_input_without_run_metadata_is_bad_request():
     assert excinfo.value.code == "BAD_REQUEST"
 
 
-async def test_partial_pending_without_tool_results_is_rejected():
+async def test_pending_tool_batch_without_results_is_rejected():
     from agent_gateway.channel_manager.protocol.ag_ui.adapter import normalize_input
     from agent_gateway.channel_manager.protocol.ag_ui.store import AGUIError
     from agent_gateway.extensions_v2.business_models import BusinessMessage
 
     thread = {"messages": [], "pending": [{"id": "call1", "interrupt_id": "intr"}]}
     message = BusinessMessage(text="hello", metadata={"run": body(state={})})
-    # 空工具结果集合不能当作待办批的子集放行，否则终端短路会清空宿主仍在等待的批。
     with pytest.raises(AGUIError) as excinfo:
-        normalize_input(message, thread, allow_partial_pending=True)
+        normalize_input(message, thread)
     assert excinfo.value.code == "TOOL_RESULTS_MISMATCH"
+
+
+async def test_native_non_text_parts_keep_baseline_rejection(tmp_path):
+    app, host, _ = make_app(tmp_path)
+    parts = [
+        {"type": "text", "text": "hello"},
+        {"type": "image", "source": {"type": "url", "value": "https://example.invalid/x.png"}},
+    ]
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body([user("u1", parts)]))
+    assert response.status_code == 400
+    assert response.json()["error"] == "only text user messages are supported"
+    assert not host.inputs and not host.creates
+
+
+async def test_native_non_text_parts_are_checked_after_history(tmp_path):
+    app, host, _ = make_app(tmp_path)
+    parts = [
+        {"type": "text", "text": "next"},
+        {"type": "image", "source": {"type": "url", "value": "https://example.invalid/x.png"}},
+    ]
+    messages = [
+        user(),
+        {"id": "stale", "role": "assistant", "content": "not sent"},
+        user("u2", parts),
+    ]
+    async with client(app) as http:
+        decode(await http.post(RUN_PATH, json=body()))
+        response = await http.post(RUN_PATH, json=body(messages, "r2"))
+    assert response.status_code == 409
+    assert response.json()["code"] == "HISTORY_MISMATCH"
+    assert len(host.inputs) == 1
