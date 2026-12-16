@@ -199,6 +199,21 @@ def assemble_input(run: RunAgentInput, thread: dict[str, Any], normalized: Norma
         texts.append(text)
     if answers and texts:
         raise AGUIError("submit tool results alone", "UNSUPPORTED_MIXED_INPUT")
+    # 扩展改写可能丢弃或替换工具结果；扩展路径不经过 normalize_input，必须在
+    # 这里对齐 thread 的待办批，否则宿主挂起的中断得不到应答而线程已清空 pending。
+    pending_ids = {call["id"] for call in thread["pending"]}
+    if pending_ids:
+        answer_ids = {answer.get("request_id") for answer in answers}
+        if texts or len(answers) != len(pending_ids) or answer_ids != pending_ids:
+            raise AGUIError(
+                "extension tool answers must match the entire pending batch",
+                "TOOL_RESULTS_MISMATCH", 409,
+            )
+    elif answers:
+        raise AGUIError(
+            "extension returned tool answers without a pending batch",
+            "TOOL_RESULTS_MISMATCH", 409,
+        )
     if answers:
         params.update(source="client_tool_interrupt", answers=answers)
     else:

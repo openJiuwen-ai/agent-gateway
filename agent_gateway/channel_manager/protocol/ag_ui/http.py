@@ -224,14 +224,15 @@ def attach_ag_ui_routes(
                 if terminal_input:
                     if isinstance(normalized, Rejected):
                         raise AGUIError(normalized.message or normalized.code, normalized.code)
+                    direct_value = ""
                     if isinstance(normalized, DirectResponse):
-                        value = normalized.value
-                        if not isinstance(value, str):
+                        direct_value = normalized.value
+                        if not isinstance(direct_value, str):
                             raise AGUIError("direct response must be text", "NOT_SUPPORTED")
-                        if value:
+                        if direct_value:
                             for event in (
                                 TextMessageStartEvent(message_id=thread["request_id"], role="assistant"),
-                                TextMessageContentEvent(message_id=thread["request_id"], delta=value),
+                                TextMessageContentEvent(message_id=thread["request_id"], delta=direct_value),
                                 TextMessageEndEvent(message_id=thread["request_id"]),
                             ):
                                 yield encoder.encode(event)
@@ -246,7 +247,9 @@ def attach_ag_ui_routes(
                         if message.role == "tool":
                             ref["tool_call_id"] = message.tool_call_id
                         thread["messages"].append(ref)
-                    if isinstance(normalized, DirectResponse):
+                    # 空文本不会下发 TextMessage 事件，客户端历史里没有这条 assistant
+                    # 消息；登记它会让下一次 run 触发 HISTORY_MISMATCH。
+                    if direct_value:
                         thread["messages"].append({
                             "id": thread["request_id"], "role": "assistant",
                             "request_id": thread["request_id"], "local": True,

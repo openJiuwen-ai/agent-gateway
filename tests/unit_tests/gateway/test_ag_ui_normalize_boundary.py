@@ -254,6 +254,95 @@ async def test_direct_response_is_replayable_by_next_run(tmp_path, business_bus)
     assert len(host.inputs) == 2
 
 
+async def test_empty_direct_response_is_replayable_by_next_run(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import DirectResponse
+
+    app, host, store = make_app(tmp_path)
+    calls = []
+
+    async def normalization(event, ops, next_handler):
+        calls.append(event)
+        if len(calls) == 1:
+            return DirectResponse("")
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        first = decode(await http.post(RUN_PATH, json=body()))
+        # 空文本不下发任何 TextMessage 事件，客户端历史里不会再出现 assistant 消息。
+        assert not [item for item in first if item["type"].startswith("TEXT_MESSAGE")]
+        claim = store.claim("alice", "thread", "check")
+        assert [(item["id"], item["role"]) for item in claim["messages"]] == [("u1", "user")]
+        store.save("alice", "thread", claim, release=True)
+        second = decode(await http.post(RUN_PATH, json=body([user(), user("u2", "next")], "r2")))
+    assert second[-1]["type"] == "RUN_FINISHED"
+    assert host.inputs[0][3]["query"] == "next"
+
+
+async def test_extension_cannot_drop_pending_tool_results(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import BusinessMessage, NormalizedMessages
+
+    app, host, store = make_app(tmp_path)
+    host.behavior = "tools"
+    calls = []
+
+    async def normalization(event, ops, next_handler):
+        raw = event.event_input.message.metadata["run"]
+        if raw["messages"][-1]["role"] == "tool":
+            calls.append(raw)
+            return NormalizedMessages((BusinessMessage(text="ignored results"),))
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    tools = [{"name": "set_value", "description": "Set", "parameters": {}}]
+    async with client(app) as http:
+        first = decode(await http.post(RUN_PATH, json=body(tools=tools)))
+        aid = next(item["parentMessageId"] for item in first if item["type"] == "TOOL_CALL_START")
+        old = [user(), {"id": aid, "role": "assistant", "toolCalls": [
+            {"id": "call1", "type": "function", "function": {"name": "set_value", "arguments": "{}"}},
+            {"id": "call2", "type": "function", "function": {"name": "set_value", "arguments": "{}"}},
+        ]}]
+        results = [
+            {"id": "result1", "role": "tool", "toolCallId": "call1", "content": "ok"},
+            {"id": "result2", "role": "tool", "toolCallId": "call2", "content": "ok"},
+        ]
+        host.behavior = "text"
+        # 扩展丢弃工具结果时不能按新 query 下发，否则宿主挂起的中断无人应答。
+        second = await http.post(RUN_PATH, json=body(old + results, "r2", tools=tools, state=None))
+        assert second.status_code == 409
+        assert second.json()["code"] == "TOOL_RESULTS_MISMATCH"
+        claim = store.claim("alice", "thread", "check")
+        assert [call["id"] for call in claim["pending"]] == ["call1", "call2"]
+        assert [(item["id"], item["role"]) for item in claim["messages"]] == [
+            ("u1", "user"), (aid, "assistant"),
+        ]
+        store.save("alice", "thread", claim, release=True)
+    assert len(calls) == 1
+    assert len(host.inputs) == 1
+
+
+async def test_extension_tool_answers_require_pending_batch(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import BusinessMessage, NormalizedMessages
+
+    app, host, _ = make_app(tmp_path)
+
+    async def normalization(event, ops, next_handler):
+        answer = {
+            "interrupt_id": "interrupt1", "request_id": "call1",
+            "result": {"content": [], "is_error": False},
+        }
+        return NormalizedMessages((
+            BusinessMessage(parts=(answer,), metadata={"source": "client_tool_interrupt"}),
+        ))
+
+    business_bus.register_event_handler("gateway.message_normalize", normalization, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+    assert response.status_code == 409
+    assert response.json()["code"] == "TOOL_RESULTS_MISMATCH"
+    assert not host.inputs
+
+
 async def test_direct_response_still_validates_client_history(tmp_path, business_bus):
     from agent_gateway.extensions_v2.business_models import DirectResponse
 
