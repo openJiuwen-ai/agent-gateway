@@ -1,9 +1,11 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved
 
-"""企业模板落库的共享原语：按 template_id 读取 / upsert / 删除单行。
+"""企业模板落库的共享原语：按 template_id 读取 / upsert / 更新 / 删除单行。
 
 各模板模块只保留自身的字段建模与校验，读写与时间戳策略统一走这里，
-避免 14 个模块各抄一份 get / upsert / delete 流程。
+避免各模块各抄一份流程：get / upsert / delete 覆盖全部 14 个模板模块，
+update 骨架目前由 9 个模块复用，expert_package / extension_config / model /
+permissions / skill_prebuilt 仍自维护各自的更新流程。
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from ...infrastructure.utils import parse_iso_datetime, utc_now
 from .template_id import normalize_template_id
 
 RowBuilder = Callable[[Any], dict[str, Any]]
+UpdatesNormalizer = Callable[[dict[str, Any]], None]
 
 
 async def get_template_row(repo: EnterpriseRecordRepository, template_id: Any) -> dict[str, Any] | None:
@@ -45,6 +48,35 @@ async def upsert_template_row(repo: EnterpriseRecordRepository, template_id: Any
     await repo.update({"template_id": tid}, updates)
 
 
+async def apply_template_update(
+    repo: EnterpriseRecordRepository,
+    template_id: Any,
+    request: Any,
+    *,
+    existing: dict[str, Any] | None = None,
+    normalize_updates: UpdatesNormalizer | None = None,
+) -> dict[str, Any] | None:
+    """按 ``template_id`` 更新单行模板的共享骨架。
+
+    读行、dump 请求、空更新守卫、``updated_at`` 与返回形状在各模板模块完全一致；
+    模块专属的字段校验与归一化交给 ``normalize_updates`` 原地改写 ``updates``。
+    """
+    tid = normalize_template_id(template_id)
+    row = existing if existing is not None else await get_template_row(repo, tid)
+    if row is None:
+        return None
+    updates = request.model_dump(exclude_unset=True)
+    if normalize_updates is not None:
+        normalize_updates(updates)
+    if not updates:
+        raise ValueError("请求未包含任何可更新的业务字段")
+    updates["updated_at"] = utc_now()
+    updated = await repo.update({"template_id": tid}, updates)
+    if updated is None:
+        return None
+    return {"template_id": str(updated.get("template_id", tid))}
+
+
 async def delete_template_row(repo: EnterpriseRecordRepository, template_id: Any) -> bool:
     """删除单行模板；行不存在时不触发删除并返回 ``False``。"""
     tid = normalize_template_id(template_id)
@@ -54,4 +86,11 @@ async def delete_template_row(repo: EnterpriseRecordRepository, template_id: Any
     return await repo.delete(template_id=tid)
 
 
-__all__ = ("RowBuilder", "get_template_row", "upsert_template_row", "delete_template_row")
+__all__ = (
+    "RowBuilder",
+    "UpdatesNormalizer",
+    "apply_template_update",
+    "get_template_row",
+    "upsert_template_row",
+    "delete_template_row",
+)

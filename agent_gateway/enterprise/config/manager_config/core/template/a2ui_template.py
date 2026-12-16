@@ -13,7 +13,6 @@ from agent_gateway.config.enterprise.tables.template_models import (
 )
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import utc_now
 from ...schemas.a2ui_fields import (
     A2UI_BOOL_FIELDS,
     DEFAULT_A2UI_PROTOCOL_VERSION,
@@ -24,6 +23,7 @@ from ...schemas.a2ui_fields import (
 )
 from ...schemas.template_schemas import A2UITemplateUpdateRequest
 from .persistence import (
+    apply_template_update,
     delete_template_row,
     get_template_row,
     upsert_template_row,
@@ -41,39 +41,29 @@ async def update_a2ui_template(
     *,
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await get_template_row(repo, tid)
-    if row is None:
-        return None
+    def _normalize_updates(updates: dict[str, Any]) -> None:
+        if "template_name" in updates and updates["template_name"] is not None:
+            updates["template_name"] = updates["template_name"].strip()
 
-    updates = request.model_dump(exclude_unset=True)
-    if "template_name" in updates and updates["template_name"] is not None:
-        updates["template_name"] = updates["template_name"].strip()
+        bool_payload = {
+            key: updates[key]
+            for key in A2UI_BOOL_FIELDS
+            if key in updates
+        }
+        if bool_payload:
+            updates.update(normalize_a2ui_switches(bool_payload))
 
-    bool_payload = {
-        key: updates[key]
-        for key in A2UI_BOOL_FIELDS
-        if key in updates
-    }
-    if bool_payload:
-        updates.update(normalize_a2ui_switches(bool_payload))
+        if "protocol_version" in updates:
+            updates["protocol_version"] = normalize_a2ui_protocol_version(
+                updates["protocol_version"]
+            )
 
-    if "protocol_version" in updates:
-        updates["protocol_version"] = normalize_a2ui_protocol_version(
-            updates["protocol_version"]
-        )
+        if "data" in updates:
+            updates["data"] = validate_a2ui_data(updates["data"])
 
-    if "data" in updates:
-        updates["data"] = validate_a2ui_data(updates["data"])
-
-    if not updates:
-        raise ValueError("请求未包含任何可更新的业务字段")
-
-    updates["updated_at"] = utc_now()
-    updated = await repo.update({"template_id": tid}, updates)
-    if updated is None:
-        return None
-    return {"template_id": str(updated.get("template_id", tid))}
+    return await apply_template_update(
+        repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
+    )
 
 
 def _merge_switches_for_create(template: dict[str, Any]) -> dict[str, bool]:

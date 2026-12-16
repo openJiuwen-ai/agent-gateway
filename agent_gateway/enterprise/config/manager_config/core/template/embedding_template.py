@@ -11,11 +11,10 @@ from agent_gateway.config.enterprise.repository import EnterpriseRecordRepositor
 from agent_gateway.config.enterprise.tables.template_models import EMBEDDING_TEMPLATE_TABLE_DEF
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import EmbeddingTemplateUpdateRequest
 from .persistence import (
+    apply_template_update,
     delete_template_row,
-    get_template_row,
     upsert_template_row,
 )
 from .template_id import normalize_template_id
@@ -31,23 +30,14 @@ async def update_embedding_template(
     *,
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await get_template_row(repo, tid)
-    if row is None:
-        return None
+    def _normalize_updates(updates: dict[str, Any]) -> None:
+        for field in ("template_name", "api_base", "model_id", "model_provider"):
+            if field in updates and updates[field] is not None:
+                updates[field] = updates[field].strip()
 
-    updates = request.model_dump(exclude_unset=True)
-    for field in ("template_name", "api_base", "model_id", "model_provider"):
-        if field in updates and updates[field] is not None:
-            updates[field] = updates[field].strip()
-    if not updates:
-        raise ValueError("请求未包含任何可更新的业务字段")
-
-    updates["updated_at"] = utc_now()
-    updated = await repo.update({"template_id": tid}, updates)
-    if updated is None:
-        return None
-    return {"template_id": str(updated.get("template_id", tid))}
+    return await apply_template_update(
+        repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
+    )
 
 
 def _build_row_from_template(
