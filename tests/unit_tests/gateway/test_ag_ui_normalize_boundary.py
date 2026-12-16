@@ -329,3 +329,16 @@ async def test_normalization_input_without_run_metadata_is_bad_request():
     with pytest.raises(AGUIError) as excinfo:
         normalize_input(BusinessMessage(text="detached"), {"messages": [], "pending": []})
     assert excinfo.value.code == "BAD_REQUEST"
+
+
+async def test_partial_pending_without_tool_results_is_rejected():
+    from agent_gateway.channel_manager.protocol.ag_ui.adapter import normalize_input
+    from agent_gateway.channel_manager.protocol.ag_ui.store import AGUIError
+    from agent_gateway.extensions_v2.business_models import BusinessMessage
+
+    thread = {"messages": [], "pending": [{"id": "call1", "interrupt_id": "intr"}]}
+    message = BusinessMessage(text="hello", metadata={"run": body(state={})})
+    # 空工具结果集合不能当作待办批的子集放行，否则终端短路会清空宿主仍在等待的批。
+    with pytest.raises(AGUIError) as excinfo:
+        normalize_input(message, thread, allow_partial_pending=True)
+    assert excinfo.value.code == "TOOL_RESULTS_MISMATCH"

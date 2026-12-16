@@ -133,7 +133,7 @@ def normalize_input(
     # A terminal short circuit consumes the input without running the agent, so
     # a subset of the pending batch is acceptable; native runs still need it all.
     covers_pending = set(result_ids) == pending or (
-        allow_partial_pending and set(result_ids) <= pending
+        allow_partial_pending and bool(result_ids) and set(result_ids) <= pending
     )
     if duplicates or not covers_pending:
         raise AGUIError("tool results must match the entire pending batch", "TOOL_RESULTS_MISMATCH", 409)
