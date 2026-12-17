@@ -540,7 +540,9 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
     }
     if method == 'command.goal':
         request['is_stream'] = True
-        request['params']['action'] = action
+        request['params'] = {'session_id': 'session', 'action': action, 'mode': 'agent'}
+        if action == 'set':
+            request['params'].update(objective='failure goal', overwrite_confirmed=True)
     task = asyncio.create_task(channel._handle_raw_message(socket, json.dumps(request), {}))
     try:
         await asyncio.wait_for(agent.entered.wait(), 5)
