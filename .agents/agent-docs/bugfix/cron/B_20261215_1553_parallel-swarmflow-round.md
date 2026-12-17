@@ -12,6 +12,8 @@ design_note: 在已有轮次完成判定中区分并行工作流，沿用现有�
 
 # 同一轮并行运行的 SwarmFlow 工作流提前结束会话
 
+本文档归档在主模块 `cron` 下。修复同时涉及 `cron` 的定时任务调度和 `common` 的共享轮次完成判定，因此两个模块的索引都指向本文档。
+
 [JiuwenSwarm #8019](https://gitcode.com/openJiuwen/jiuwenswarm/issues/8019)：同一轮内先启动祝福和幻灯片两个工作流。祝福完成后，队长的第一条 `chat.final` 触发了 `chat.processing_status(is_processing=False, is_complete=True)`，幻灯片还在生成，Web 已停止显示运行状态。定时任务也会把第一条回复当作最终报告。
 
 原判定只记录本轮有过工作流完成和随后收到队长回复。现在按 `workflow.id` 记录状态，工作流状态变化或新工作开始时取消上次回复的结束资格。仍有运行中的工作流、独立团队任务、忙碌成员或队长工具调用时，回复不能结束轮次。带 `workflow_run_id` 的任务和成员是工作流的展示镜像，不能在工作流暂停时重复阻塞收尾。显式 `team.completed` 清除残留工作状态。
