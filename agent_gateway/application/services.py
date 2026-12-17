@@ -162,12 +162,7 @@ async def assemble_services(
         from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
         deployment_profile = resolve_deployment_profile(get_config() or {})
-    from agent_gateway.common.protocol_methods import register_edition_req_methods
-
-    register_edition_req_methods(enterprise=deployment_profile.is_enterprise)
-    agent_client_mode = deployment_profile.agent_client_mode
-
-    from agent_gateway.southbound.orchestration.mode import _validate_agent_client_registration
+    from agent_gateway.startup.deployment_profile import finalize_deployment_profile
 
     from agent_gateway.application.preparation import callback_framework, preload_callback_modules
     extension_registry = ExtensionRegistry.create_instance(
@@ -241,13 +236,20 @@ async def assemble_services(
                 type(agent_server_ext).__name__,
             )
     full_cfg = get_config()
-    _validate_agent_client_registration(full_cfg, agent_server_ext, required_type=required_client_type)
+    deployment_profile = finalize_deployment_profile(
+        deployment_profile,
+        extension=agent_server_ext,
+        required_client_type=required_client_type,
+    )
+    from agent_gateway.common.protocol_methods import register_edition_req_methods
+
+    register_edition_req_methods(enterprise=deployment_profile.is_enterprise)
     configure_gateway_telemetry(
         full_cfg or {},
         user_id_formatter=lambda value: mask_sensitive(f"user_id={value}").removeprefix("user_id="),
     )
     client = assemble_client(
-        agent_server_ext, mode=agent_client_mode, enterprise=is_enterprise(), uri=agent_server_url,
+        agent_server_ext, mode=deployment_profile.client_mode, enterprise=is_enterprise(), uri=agent_server_url,
         ssl_context=agent_server_ssl_context,
         restart_agentserver=restart_agentserver,
     )

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -36,7 +37,7 @@ def test_resolve_deployment_profile_reads_static_facts(
     assert (
         profile.edition,
         profile.runtime_profile,
-        profile.agent_client_mode,
+        profile.client_mode,
         profile.agent_client_type,
     ) == expected
     assert profile.is_enterprise is (expected[0] == "enterprise")
@@ -177,3 +178,123 @@ def test_register_edition_req_methods_uses_explicit_enterprise_fact(
     registered.assert_not_called()
     protocol_methods.register_edition_req_methods(enterprise=True)
     registered.assert_called_once_with()
+
+
+@pytest.mark.parametrize(("edition", "shared"), [("personal", True), ("enterprise", False)])
+def test_finalize_deployment_profile_fills_fixed_client_capabilities(
+    monkeypatch: pytest.MonkeyPatch, edition: str, shared: bool,
+) -> None:
+    from agent_gateway.startup.deployment_profile import (
+        finalize_deployment_profile,
+        resolve_deployment_profile,
+    )
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
+    monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "")
+    static_profile = resolve_deployment_profile({})
+    profile = finalize_deployment_profile(static_profile, extension=None)
+
+    assert profile is not static_profile
+    assert profile.managed_routing is False
+    assert profile.shared_directory_layout is shared
+    assert profile.requires_initial_connection is True
+    assert profile.agent_client_mode == "websocket"
+
+
+def test_finalize_deployment_profile_reads_extension_client_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.startup.deployment_profile import (
+        finalize_deployment_profile,
+        resolve_deployment_profile,
+    )
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "")
+    client = Mock(
+        agent_client_mode="adx_router",
+        managed_routing=True,
+        shared_directory_layout=True,
+        requires_initial_connection=False,
+    )
+    extension = Mock(metadata=Mock(id="adx_router", name="adx"), get_client=Mock(return_value=client))
+    config = {"gateway": {"agent_client": {"type": "adx_router"}}}
+    profile = finalize_deployment_profile(resolve_deployment_profile(config), extension=extension)
+
+    assert profile.managed_routing is True
+    assert profile.shared_directory_layout is True
+    assert profile.requires_initial_connection is False
+    assert profile.agent_client_mode == "adx_router"
+
+
+def test_finalize_deployment_profile_overrides_legacy_websocket_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+    from agent_gateway.startup.deployment_profile import (
+        finalize_deployment_profile,
+        resolve_deployment_profile,
+    )
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "")
+    client = object.__new__(WebSocketAgentServerClient)
+    extension = SimpleNamespace(
+        metadata=SimpleNamespace(id="external", name="external"),
+        get_client=lambda: client,
+    )
+    profile = finalize_deployment_profile(resolve_deployment_profile({}), extension=extension)
+
+    assert profile.shared_directory_layout is False
+    assert profile.requires_initial_connection is True
+    assert profile.agent_client_mode == "websocket"
+
+
+def test_finalize_deployment_profile_rejects_unregistered_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.startup.deployment_profile import (
+        finalize_deployment_profile,
+        resolve_deployment_profile,
+    )
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "")
+    config = {"gateway": {"agent_client": {"type": "agentos_router"}}}
+    static_profile = resolve_deployment_profile(config)
+    extension = SimpleNamespace(
+        metadata=SimpleNamespace(id="adx_router", name="adx"),
+        get_client=lambda: object(),
+    )
+    with pytest.raises(RuntimeError, match="not registered"):
+        finalize_deployment_profile(static_profile, extension=extension)
+
+
+def test_finalize_deployment_profile_reads_runtime_extension_capabilities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_gateway.startup.deployment_profile import (
+        finalize_deployment_profile,
+        resolve_deployment_profile,
+    )
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "runtime")
+    monkeypatch.setenv("GATEWAY_IDENTITY_CENTER_URL", "https://identity.example")
+    monkeypatch.setenv("GATEWAY_MANAGER_DB_TYPE", "sqlite")
+    monkeypatch.setenv("GATEWAY_MANAGER_DB_SQLITE_PATH", ":memory:")
+    client = SimpleNamespace(agent_client_mode="runtime", requires_initial_connection=False)
+    extension = SimpleNamespace(
+        metadata=SimpleNamespace(id="openjiuwen_runtime_management", name="runtime"),
+        get_client=lambda: client,
+    )
+    profile = finalize_deployment_profile(
+        resolve_deployment_profile({"gateway": {"agent_client": {"type": "websocket"}}}),
+        extension=extension,
+    )
+
+    assert profile.client_mode == "runtime"
+    assert profile.agent_client_mode == "runtime"
+    assert profile.managed_routing is False
+    assert profile.shared_directory_layout is False
+    assert profile.requires_initial_connection is False
