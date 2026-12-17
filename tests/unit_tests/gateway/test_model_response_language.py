@@ -90,3 +90,21 @@ async def test_missing_rows_fall_back_to_auto(monkeypatch):
     svc = ModelResponseLanguageService()
     assert await svc.get_effective("u1") == "auto"
     assert store.rows == {}
+
+
+@pytest.mark.asyncio
+async def test_default_user_id_reads_default_row(monkeypatch):
+    store = _FakeStore()
+    store.rows[DEFAULT_USER_ID] = {
+        "user_id": DEFAULT_USER_ID,
+        "model_response_language": "zh",
+        "revision": 1,
+    }
+    monkeypatch.setattr(
+        "agent_gateway.config.model_response_language.service.get_persistent_store",
+        lambda: store,
+    )
+    svc = ModelResponseLanguageService()
+    assert await svc.get_effective(DEFAULT_USER_ID) == "zh"
+    assert await svc.get_effective("") == "zh"
+    assert await svc.get_effective(None) == "zh"

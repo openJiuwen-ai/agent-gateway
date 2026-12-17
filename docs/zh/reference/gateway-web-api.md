@@ -1949,7 +1949,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
     - 取值顺序：该用户保存过的行 → 集群默认，即 `user_id` 为 `__default__` 的行，由管理面下发 → 都没有或读库失败时为 `auto`。
     - 行内值不是 `auto` / `zh` / `en` 时视同没有这一行，不会强制某种语言。
 - **set_conf**：
-  - 个人版：`preferred_language`（必填，strip.lower ∈ {zh, en}）；写回 config.yaml → `{preferred_language}`；非法 → `BAD_REQUEST`。个人版带 `model_response_language` → `NOT_SUPPORTED`。
+  - 个人版：`preferred_language`（必填，strip.lower ∈ {zh, en}）；写回 config.yaml → `{preferred_language}`；非法 → `BAD_REQUEST`。个人版带 `model_response_language` → `NOT_SUPPORTED`（HTTP `PUT /api/v1/locale` 返回 400）。
   - 企业版：`preferred_language`（`zh` | `en`）与 `model_response_language`（`auto` | `zh` | `en`，strip.lower）**至少带一个**，只写请求里出现的字段，返回里只含已写入的字段；两个都没带、取值非法或缺少 `user_id` → `BAD_REQUEST`。
 - **模型回复语言的使用方**：AgentServer 在请求入口按同一规则（用户行 → `__default__` → `auto`）自行读取，`chat.send` 等请求不需要携带该值。集群默认值由管理面经应用配置同步接口 `PUT .../model-response-language-default` 写入 Gateway 的 `__default__` 行。
 - **HTTP 映射**：`GET /api/v1/locale`、`PUT /api/v1/locale` 对应上述两个方法，字段相同。

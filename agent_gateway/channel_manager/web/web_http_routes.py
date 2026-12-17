@@ -237,6 +237,7 @@ def _envelope_from_res(
         body["metadata"] = _web_http_metadata(rpc_method)
     status = {
         "BAD_REQUEST": 400,
+        "NOT_SUPPORTED": 400,
         "UNAUTHORIZED": 401,
         "IDENTITY_CONFLICT": 400,
         "AUTH_REQUIRED": 401,

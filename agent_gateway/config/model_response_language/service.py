@@ -38,7 +38,7 @@ class ModelResponseLanguageService:
         """返回 ``auto|zh|en``。两行都没有或读失败回 ``auto``。"""
         try:
             uid = str(user_id or "").strip()
-            if uid and uid != DEFAULT_USER_ID:
+            if uid:
                 token = _row_token(await self._db_get(uid), uid)
                 if token is not None:
                     return token

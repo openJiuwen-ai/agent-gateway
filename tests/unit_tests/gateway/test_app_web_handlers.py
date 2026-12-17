@@ -240,6 +240,14 @@ async def test_personal_locale_rejects_model_response_language(monkeypatch):
     assert channel.responses[-1]["ok"] is False
     assert channel.responses[-1]["code"] == "NOT_SUPPORTED"
 
+    from agent_gateway.channel_manager.web.web_http_routes import _envelope_from_res
+
+    body, status = _envelope_from_res(
+        channel.responses[-1], "req", rpc_method="locale.set_conf"
+    )
+    assert status == 400
+    assert body["error"]["code"] == "NOT_SUPPORTED"
+
 
 @pytest.mark.asyncio
 async def test_enterprise_locale_set_requires_user_id(monkeypatch):
