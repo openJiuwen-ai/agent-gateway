@@ -180,6 +180,7 @@ async def test_non_stream_failure_is_not_overwritten_by_outer_success(monkeypatc
 async def test_background_interrupt_retains_parent_until_task_exits(monkeypatch, cancel):
     op = operation(monkeypatch)
     handler = object.__new__(MessageHandler)
+    handler._fire_and_forget_tasks = set()
     gate = asyncio.Event()
     async def send(*args, **kwargs):
         await gate.wait()

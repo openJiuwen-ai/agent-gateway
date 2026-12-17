@@ -275,7 +275,10 @@ def test_jiuwenswarm_process_entry_contract() -> None:
     swarm_scripts = _read_project_scripts(repo_root)
     gateway_scripts = _read_project_scripts(_REPO_ROOT)
 
-    assert swarm_scripts.get("jiuwenswarm-gateway") == gateway_scripts["agent-gateway"]
+    # Swarm can prepare application-owned packages before delegating to the same Gateway.
+    wrapper = "jiuwenswarm.channels.desktop.gateway_entry"
+    gateway_entry = swarm_scripts.get("jiuwenswarm-gateway")
+    assert gateway_entry in {gateway_scripts["agent-gateway"], f"{wrapper}:main"}
     # ACP 入口可直接指向 agent_gateway，也可经 jiuwenswarm 包装层（如 acp.provider）
     # 转发；包装层必须仍 import agent_gateway 的 ACP 实现，保持引用面兼容。
     acp_entry = swarm_scripts.get("jiuwenswarm-acp", "")
@@ -291,7 +294,12 @@ def test_jiuwenswarm_process_entry_contract() -> None:
 
     app_path = repo_root / "jiuwenswarm" / "app.py"
     app_tree = ast.parse(app_path.read_bytes(), filename=str(app_path))
-    assert _has_python_command(app_tree, "-m", "agent_gateway.app_gateway")
+    if gateway_entry == f"{wrapper}:main":
+        assert _has_python_command(app_tree, "-m", wrapper)
+    else:
+        assert _has_python_command(app_tree, "-m", "agent_gateway.app_gateway") or _has_python_command(
+            app_tree, "-m", wrapper,
+        )
     assert _has_python_command(app_tree, "--desktop-run-gateway")
 
     desktop_path = repo_root / "jiuwenswarm" / "channels" / "desktop" / "gateway_entry.py"
@@ -310,6 +318,14 @@ def test_jiuwenswarm_process_entry_contract() -> None:
         and not node.keywords
         for node in ast.walk(desktop_tree)
     ), "desktop gateway_entry.py must invoke the wrapped Gateway main"
+    if gateway_entry == f"{wrapper}:main":
+        main = next(node for node in desktop_tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+        calls = [
+            statement.value.func.id for statement in main.body
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+            and isinstance(statement.value.func, ast.Name)
+        ]
+        assert calls.index("prepare_for_launch") < calls.index("gateway_main")
 
 
 def test_jiuwenswarm_import_references_match_allowlist() -> None:

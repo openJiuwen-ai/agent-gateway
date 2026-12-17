@@ -605,6 +605,31 @@ def test_http_sse_unregister_on_cancel():
 
 
 @pytest.mark.asyncio
+async def test_pause_drains_full_reply_queue_and_preserves_unrelated_http_peers():
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    channel = WebChannel(WebChannelConfig(host="127.0.0.1", port=0), RobotMessageRouter())
+    original = HttpSseOutbound(session_id="session", maxsize=1)
+    live = HttpSseOutbound(session_id="session")
+    live.session_live = True
+    other = HttpSseOutbound(session_id="other")
+    response = HttpJsonOutbound(session_id="session")
+    original.emit("chat.delta", {"delta": "queued"})
+    try:
+        for peer in (original, live, other, response):
+            outbound_id = channel.register_request_outbound(peer)
+            await channel.finish_chat_sse(outbound_id, "session")
+        async with asyncio.timeout(1):
+            frames = [frame async for frame in original.iter_sse_frames("old-round")]
+        assert [frame["payload"]["delta"] for frame in frames] == ["queued"]
+        assert original.closed and not (live.closed or other.closed or response.closed)
+    finally:
+        await channel.delivery.clear()
+
+
+@pytest.mark.asyncio
 async def test_session_peer_lookup_prunes_closed_http_outbounds():
     from agent_gateway.channel_manager.web.web_delivery_registry import WebDeliveryRegistry
 
@@ -1321,7 +1346,7 @@ def test_mapped_route_table_unique_http_surfaces():
     assert "cron.job.list" in rpc_methods
     assert "cron.job.run_now" in rpc_methods
     assert "permissions.tools.get" in rpc_methods
-    assert "skills.enterprise.list" in rpc_methods
+    assert "skills.source.providers" in rpc_methods
     assert "harness.export" in rpc_methods
 
 
@@ -1386,30 +1411,6 @@ def test_permissions_tools_patch_path_param(app_with_mock):
     assert kwargs["method"] == "permissions.tools.update"
     assert kwargs["params"]["tool"] == "bash"
     assert kwargs["params"]["level"] == "deny"
-
-
-def test_skills_enterprise_list_tenant_headers(app_with_mock):
-    app, dispatch = app_with_mock
-
-    async def _disp(*args, **kwargs):
-        rid = kwargs.get("request_id") or "r"
-        peer = _FakePeer([
-            {"type": "res", "id": rid, "ok": True, "payload": {"skills": []}},
-        ])
-        return peer, rid, "s"
-
-    dispatch.side_effect = _disp
-    client = TestClient(app)
-    r = client.get(
-        "/api/v1/skills/enterprise",
-        headers={"X-Group-Id": "g1", "X-Bot-Id": "b1", "X-User-Id": "u1"},
-    )
-    assert r.status_code == 200
-    params = dispatch.await_args.kwargs["params"]
-    assert dispatch.await_args.kwargs["method"] == "skills.enterprise.list"
-    assert params["group_id"] == "g1"
-    assert params["bot_id"] == "b1"
-    assert params["user_id"] == "u1"
 
 
 def test_harness_packages_get(app_with_mock):
@@ -1619,7 +1620,7 @@ def test_openapi_includes_settings_and_workspace(app_with_mock):
     assert "/api/v1/cron/jobs" in paths
     assert "/api/v1/cron/jobs/{id}/actions/run-now" in paths
     assert "/api/v1/permissions/tools" in paths
-    assert "/api/v1/skills/enterprise" in paths
+    assert "/api/v1/skills/sources" in paths
     assert "/api/v1/harness/packages" in paths
     assert "/api/v1/catalog" in paths
 

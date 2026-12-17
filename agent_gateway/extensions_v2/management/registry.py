@@ -25,17 +25,18 @@ from openjiuwen.core.common.exception.codes import StatusCode
 from openjiuwen.core.extension import ActivationReport, ExtensionFailure
 from openjiuwen.core.extension.data.files import run_file_operation
 from openjiuwen.core.extension.conflicts import (
-    ConflictDiagnostics, ConflictIssue, StartupConflictPendingError, detect_conflicts,
+    ConflictIssue, StartupConflictPendingError, detect_conflicts,
 )
 from openjiuwen.core.extension.errors import OperationError, operation_error
 from openjiuwen.core.extension.install_report import PackageInstallReport, PackageOperationToken
-from openjiuwen.core.extension.manifest import has_manifest, load_manifest
+from openjiuwen.core.extension.manifest import has_manifest
 from openjiuwen.core.extension.package_manager import PackageManager
 from openjiuwen.core.extension.schema.manifest import Manifest, PackageDependency
 from openjiuwen.core.extension.schema.records import ActivePackageRecord
-from openjiuwen.core.extension.selection import evaluate_reload, resolve_install_set
+from openjiuwen.core.extension.selection import build_startup_plan, evaluate_reload, resolve_install_set
 
 from agent_gateway.common.extension_conflicts import ConflictChoiceError, select_conflict_packages
+from agent_gateway.common.extension_packages import PreparedPackages, check_ids
 from agent_gateway.common.system_plugin_recovery import SystemPluginRecovery
 from agent_gateway.extensions_v2.host_version import host_version
 from agent_gateway.extensions_v2.loader import (
@@ -112,7 +113,10 @@ class GatewayPackageManager:
         self._startup_loaded = False
         self._startup_sync_pending = False
         self._startup_roots: tuple[Path, ...] | None = None
-        self._diagnostics = ConflictDiagnostics(Path(report_path)) if report_path is not None else None
+        self.prepared_packages = PreparedPackages(self.install_dir)
+        self.prepared_packages.bind(self._store)
+        self._inspection.switches = self._store.switches
+        self._diagnostics = self.prepared_packages.diagnostics(Path(report_path)) if report_path is not None else None
         self._conflict_retry_task: asyncio.Task[None] | None = None
         self._accepted_roots: set[Path] = set()
         self._conflict_roots: dict[str, Path] = {}
@@ -133,11 +137,12 @@ class GatewayPackageManager:
         await self._report.reconcile_packages(self._runtime.active_package_records())
 
     async def load_installed(self) -> list[ActivationReport]:
-        """Start the Gateway packages selected by the shared startup plan."""
+        """Use the prepared switches and roots even when the host has no shared report."""
 
-        if self._report is None or self._startup_loaded:
+        if self._startup_loaded or (self._report is None and not self.prepared_packages.prepared):
             return []
-        self._diagnostics.set_startup_pending(DOMAIN_GATEWAY, True)
+        if self._diagnostics is not None:
+            self._diagnostics.set_startup_pending(DOMAIN_GATEWAY, True)
         # Snapshot the roots present when the host starts: a directory left
         # behind by an interrupted copy/unpack must not be reported as an
         # accepted package before its install operation succeeds.
@@ -147,11 +152,15 @@ class GatewayPackageManager:
             self._startup_roots = roots
             self._accepted_roots.update(roots)
         self._prefer_managed_roots()
+        if self._report is None:
+            local_reports = await self._load_local_packages()
+            self._startup_loaded = True
+            return local_reports
         if self._scan_conflicts():
             self._start_conflict_retry()
             return []
         plan = await self._report.prepare_startup(
-            self._store, tuple(root for root in roots if root in self._accepted_roots),
+            self._store, self.prepared_packages.selected(tuple(root for root in roots if root in self._accepted_roots)),
         )
         # Only the shared plan needs the other host's bundle roots. Do not
         # expose them as locally managed packages or retain stale registrations.
@@ -174,6 +183,9 @@ class GatewayPackageManager:
                 continue
             reports.append(await self._install_manifest(manifest, root, startup=True))
         await asyncio.to_thread(self._record_startup_copies)
+        await asyncio.to_thread(
+            self.prepared_packages.record_startup, DOMAIN_GATEWAY, reports, self._runtime.active_package_records(),
+        )
         await self._report.mark_started()
         self._startup_loaded = True
         self._diagnostics.set_startup_pending(DOMAIN_GATEWAY, False)
@@ -181,6 +193,37 @@ class GatewayPackageManager:
         if (self._diagnostics.candidates(DOMAIN_GATEWAY) or self._diagnostics.startup_pending()
                 or self._diagnostics.pending_enables().get(DOMAIN_GATEWAY)):
             self._start_conflict_retry()
+        return reports
+
+    async def _load_local_packages(self) -> list[ActivationReport]:
+        """Without a report only local Gateway dependencies can be confirmed."""
+        manifests = []
+        for root in self.prepared_packages.selected(sorted(self._accepted_roots)):
+            try:
+                self._store.require_managed_root(root)
+                manifest = self._store.read_manifest(root)
+                if manifest.is_bundle or manifest.domain != DOMAIN_GATEWAY:
+                    continue
+                if self._store.version_dir(manifest.package_id, manifest.version) != root:
+                    continue
+                manifests.append(manifest)
+            except ExtensionFailure as exc:
+                logger.warning("[GatewayExtensions] skipping package %s: %s", root, exc)
+
+        plan = build_startup_plan(manifests, (), conflict_detection=True)
+        reports = [_failure(item.package_id, "install", item.error) for item in plan.rejected]
+        for manifest in plan.ordered:
+            # The plan cannot predict a provider failing while its module is imported.
+            if manifest.requires_packages:
+                ready = resolve_install_set((manifest,), self._runtime.active_package_records(), _host_version())
+                if ready.rejected:
+                    reports.append(_failure(manifest.package_id, "install", ready.rejected[0].error))
+                    continue
+            root = self._store.version_dir(manifest.package_id, manifest.version)
+            reports.append(await self._publish_manifest(manifest, root, "install"))
+        await asyncio.to_thread(
+            self.prepared_packages.record_startup, DOMAIN_GATEWAY, reports, self._runtime.active_package_records(),
+        )
         return reports
 
     def _record_startup_copies(self) -> None:
@@ -197,7 +240,7 @@ class GatewayPackageManager:
                     or (package_id, root.name) in known):
                 continue
             try:
-                manifest = load_manifest(root, require_domain=True)
+                manifest = self._store.read_manifest(root, require_domain=True)
             except ExtensionFailure:
                 continue
             if manifest.domain != DOMAIN_GATEWAY:
@@ -303,6 +346,7 @@ class GatewayPackageManager:
                 "Conflict status is unavailable. Please try again."
                 if locale.startswith("en") else "暂时无法读取冲突状态，请重试。"
             )
+        check_ids((package_id,), self.prepared_packages.reserved)
         async with self._lock:
             issues = self._scan_conflicts()
             issue = next((item for item in issues if item.issue_id == issue_id), None)
@@ -317,7 +361,7 @@ class GatewayPackageManager:
                     "Invalid conflict action."
                     if locale.startswith("en") else "冲突处理方式无效。"
                 )
-            manifest = load_manifest(root, require_domain=True)
+            manifest = self._store.read_manifest(root, require_domain=True)
             if manifest.domain != DOMAIN_GATEWAY or manifest.package_id != package_id:
                 raise ConflictChoiceError(
                     "This conflict changed. Choose again."
@@ -329,7 +373,7 @@ class GatewayPackageManager:
                     DOMAIN_GATEWAY, package_id,
                 )
                 if candidate is not None:
-                    manifest = load_manifest(candidate, require_domain=False)
+                    manifest = self._store.read_manifest(candidate, require_domain=False)
                     cancelled_packages.append({"package_id": manifest.package_id, "version": manifest.version})
                     self._diagnostics.clear_candidates(DOMAIN_GATEWAY, roots=[candidate], cancelled=True)
                 else:
@@ -481,7 +525,7 @@ class GatewayPackageManager:
             if not root.is_dir() or not has_manifest(root):
                 continue
             try:
-                manifest = load_manifest(root, require_domain=False)
+                manifest = self._store.read_manifest(root, require_domain=False)
             except ExtensionFailure:
                 continue
             found.append(
@@ -500,7 +544,7 @@ class GatewayPackageManager:
         return [
             package
             for package in self.installed()
-            if package.domain == DOMAIN_GATEWAY
+            if package.domain == DOMAIN_GATEWAY and package.package_id not in self.prepared_packages.reserved
             and (package_id is None or package.package_id == package_id)
         ]
 
@@ -567,7 +611,7 @@ class GatewayPackageManager:
             if not self._store.is_managed_root(root):
                 continue
             try:
-                manifest = load_manifest(root, require_domain=False)
+                manifest = self._store.read_manifest(root, require_domain=False)
             except ExtensionFailure:
                 continue
             managed[(manifest.package_id, manifest.version)] = root
@@ -577,7 +621,7 @@ class GatewayPackageManager:
             if self._store.is_managed_root(root):
                 continue
             try:
-                manifest = load_manifest(root, require_domain=False)
+                manifest = self._store.read_manifest(root, require_domain=False)
             except ExtensionFailure:
                 continue
             if (manifest.package_id, manifest.version) in managed:
@@ -586,6 +630,8 @@ class GatewayPackageManager:
     def owns(self, package_id: str) -> bool:
         """True when ``package_id`` has a Gateway copy in the shared store."""
 
+        if package_id in self.prepared_packages.reserved:
+            return False
         return bool(self.gateway_installed(package_id)) or self._runtime.active_record(package_id) is not None
 
     def source_domain(self, path: Path) -> str | None:
@@ -614,6 +660,8 @@ class GatewayPackageManager:
     async def get_package_domain(self, package_id: str) -> str | None:
         """Host that owns ``package_id``, preferring the shared report."""
 
+        if package_id in self.prepared_packages.reserved:
+            return None
         if self._report is not None:
             states = await self._report.read_packages(package_id)
             state = states.get(package_id)
@@ -632,7 +680,7 @@ class GatewayPackageManager:
         active = [
             record
             for record in self._runtime.active_package_records()
-            if package_id is None or record.package_id == package_id
+            if (package_id is None or record.package_id == package_id) and record.package_id not in self.prepared_packages.reserved
         ]
         installed = self.gateway_installed(package_id)
         records = [
@@ -696,6 +744,7 @@ class GatewayPackageManager:
     async def reload(self, package_id: str) -> ActivationReport:
         """Re-read the installed copy and republish its handlers."""
 
+        check_ids((package_id,), self.prepared_packages.reserved)
         async with self._lock:
             if self._report is None:
                 return await self._legacy_reload(package_id)
@@ -710,9 +759,11 @@ class GatewayPackageManager:
         ``source`` installs a package copy that is not in the store yet; a stored
         version is re-activated in place. The target is persisted as enabled and
         the previously active version as disabled. Bundle members pass
-        ``skip_dependencies`` because the container layer already checked them.
+        ``skip_dependencies`` for ordinary dependencies checked by the container.
+        Built-in dependencies still require the shared runtime report.
         """
 
+        check_ids((package_id,), self.prepared_packages.reserved)
         async with self._lock:
             if source is not None:
                 self.ensure_install_allowed()
@@ -768,7 +819,7 @@ class GatewayPackageManager:
             else:
                 report = await self._set_enabled_reported(
                     root,
-                    load_manifest(root, require_domain=True),
+                    self._store.read_manifest(root, require_domain=True),
                     True,
                     skip_dependencies=skip_dependencies,
                 )
@@ -793,7 +844,7 @@ class GatewayPackageManager:
             if stored is not None:
                 report = await self._set_enabled_reported(
                     stored,
-                    load_manifest(stored, require_domain=True),
+                    self._store.read_manifest(stored, require_domain=True),
                     True,
                     skip_dependencies=skip_dependencies,
                 )
@@ -812,7 +863,7 @@ class GatewayPackageManager:
         if root is None:
             self._runtime.unpublish(package_id)
             return _success(package_id, "disable", active=None)
-        manifest = load_manifest(root, require_domain=True)
+        manifest = self._store.read_manifest(root, require_domain=True)
         if self._report is not None:
             return await _run_to_end(self._set_enabled_reported(root, manifest, False))
         return await self._disable(root, manifest)
@@ -826,7 +877,7 @@ class GatewayPackageManager:
             root = self._find_root(package_id, version)
             if root is None:
                 return
-            manifest = load_manifest(root, require_domain=True)
+            manifest = self._store.read_manifest(root, require_domain=True)
             if self._report is None:
                 await self._legacy_install_path(root, for_enable=True)
             else:
@@ -839,6 +890,7 @@ class GatewayPackageManager:
     async def set_enabled(self, package_id: str, enabled: bool) -> ActivationReport:
         """Keep an installed Gateway package while changing its loading state."""
 
+        check_ids((package_id,), self.prepared_packages.reserved)
         async with self._lock:
             root = self._highest(package_id, compatible_only=enabled)
             if root is None:
@@ -859,7 +911,7 @@ class GatewayPackageManager:
                     operation_error(StatusCode.EXTENSION_PACKAGE_NOT_INSTALLED, package_id=package_id),
                 )
             try:
-                manifest = load_manifest(root, require_domain=True)
+                manifest = self._store.read_manifest(root, require_domain=True)
                 if manifest.domain != DOMAIN_GATEWAY:
                     raise ExtensionFailure(StatusCode.EXTENSION_DOMAIN_MISMATCH, package_id=package_id)
                 active = self._runtime.active_record(package_id)
@@ -896,6 +948,7 @@ class GatewayPackageManager:
     async def disable_version(self, package_id: str, version: str) -> ActivationReport:
         """Release one stored version without deleting its copy."""
 
+        check_ids((package_id,), self.prepared_packages.reserved)
         async with self._lock:
             return await self._disable_version(package_id, version)
 
@@ -906,6 +959,7 @@ class GatewayPackageManager:
         the package is in flight, so data is never deleted under a running call.
         """
 
+        check_ids((package_id,), self.prepared_packages.reserved)
         async with self._lock:
             if version:
                 report = await self._uninstall_version(package_id, version)
@@ -952,7 +1006,7 @@ class GatewayPackageManager:
                 package_id, "uninstall", active=self._runtime.active_record(package_id),
             )
         try:
-            manifest = load_manifest(root, require_domain=False)
+            manifest = self._store.read_manifest(root, require_domain=False)
         except ExtensionFailure as exc:
             return _failure(package_id, "uninstall", exc.as_error())
         service = self._report
@@ -1026,7 +1080,7 @@ class GatewayPackageManager:
         if self._report is None:
             return await self._legacy_uninstall_version(package_id, version, is_active)
         return await self._reported_uninstall_version(
-            package_id, version, load_manifest(root, require_domain=False), is_active,
+            package_id, version, self._store.read_manifest(root, require_domain=False), is_active,
         )
 
     async def _legacy_uninstall_version(
@@ -1145,6 +1199,7 @@ class GatewayPackageManager:
                     opened.close()
                     continue
                 opened_sources.append(opened)
+                check_ids((opened.manifest.package_id,), self.prepared_packages.reserved)
                 parsed.append((opened.manifest, opened.root))
 
             if not parsed:
@@ -1192,9 +1247,7 @@ class GatewayPackageManager:
                     # untouched, as the AgentServer container path does.
                     try:
                         copied = await run_file_operation(
-                            lambda: PackageManager(
-                                self.install_dir, allowed_domains=(DOMAIN_GATEWAY, DOMAIN_AGENT_SERVER),
-                            ).copy_into_store(root, manifest)
+                            lambda: self._inspection.copy_into_store(root, manifest)
                         )
                         self._accepted_roots.add(copied.resolve())
                         reports.append(_success(manifest.package_id, "install", active=active))
@@ -1354,6 +1407,11 @@ class GatewayPackageManager:
                 await self._publish_manifest(manifest, root, "install")
                 if manifest.enable else _success(manifest.package_id, "install", active=None)
             )
+            if report.status == "SUCCESS" and created and self.prepared_packages.prepared:
+                report = await self._save_switch(
+                    report, lambda: self.prepared_packages.set_enabled(root, manifest, manifest.enable),
+                    published=manifest.enable,
+                )
             if report.status == "SUCCESS":
                 self._accepted_roots.add(root.resolve())
             if report.status != "SUCCESS" and created and self._runtime.active_record(
@@ -1392,6 +1450,31 @@ class GatewayPackageManager:
             operation_error(StatusCode.EXTENSION_LOAD_FAILED, reason="package did not start"),
         )
 
+    async def _save_switch(
+        self, report: ActivationReport, save: Callable[[], None], *, published: bool,
+    ) -> ActivationReport:
+        """Undo only the activation created by this operation if saving the switch fails."""
+        try:
+            await run_file_operation(save)
+            return report
+        except ExtensionFailure as exc:
+            error = exc.as_error()
+        except Exception as exc:  # noqa: BLE001 - file and lock errors must settle the same operation
+            logger.exception("[GatewayExtensions] cannot save the switch for %s", report.package_id)
+            error = operation_error(StatusCode.EXTENSION_LOAD_FAILED, reason=str(exc))
+        if published:
+            self._release_handlers(report.package_id)
+        return _failure(report.package_id, report.operation, error)
+
+    def _release_handlers(self, package_id: str) -> None:
+        """Release the handlers and their browser views before committing the report."""
+        released = self._runtime.unpublish(package_id)
+        if released and self._on_released is not None:
+            try:
+                self._on_released(package_id)
+            except Exception:  # noqa: BLE001 - view cleanup must not fail management
+                logger.exception("[GatewayExtensions] release cleanup failed for %s", package_id)
+
     async def _set_enabled_reported(
         self, root: Path, manifest: Manifest, enabled: bool, *,
         skip_dependencies: bool = False,
@@ -1404,6 +1487,10 @@ class GatewayPackageManager:
         target = replace(manifest, enable=True) if enabled else manifest
         if enabled:
             await self.discard_stale_report_row(package_id)
+            # The container checks ordinary claims only. Core must verify built-in providers
+            # against the live report, including the owning process and the required version.
+            if any(dep.package_id in self.prepared_packages.reserved for dep in target.requires_packages):
+                skip_dependencies = False
         token: PackageOperationToken | None = None
         report: ActivationReport | None = None
         try:
@@ -1413,11 +1500,13 @@ class GatewayPackageManager:
             if enabled:
                 await service.wait_for_dependencies(token)
             await service.validate_operation(token, target, admission)
-            # Persist before releasing handlers: a failed write keeps the running copy intact.
-            with service.operation_scope(token):
-                await run_file_operation(
-                    lambda: self._store.set_enabled(package_id, manifest.version, enabled)
-                )
+            # Legacy loaders read the file. Migrated loaders can wait for a successful activation.
+            deferred = enabled and self.prepared_packages.prepared
+            if not deferred:
+                with service.operation_scope(token):
+                    await run_file_operation(
+                        lambda: self._store.set_enabled(package_id, manifest.version, enabled)
+                    )
             if enabled:
                 active = self._runtime.active_record(package_id)
                 report = (
@@ -1425,18 +1514,19 @@ class GatewayPackageManager:
                     if active is not None
                     else await self._publish_manifest(target, root, operation)
                 )
-                if report.status != "SUCCESS":
+                if deferred and report.status == "SUCCESS":
+                    with service.operation_scope(token):
+                        report = await self._save_switch(
+                            report, lambda: self._store.set_enabled(package_id, manifest.version, True),
+                            published=active is None,
+                        )
+                elif not deferred and report.status != "SUCCESS":
                     with service.operation_scope(token):
                         await run_file_operation(
                             lambda: self._store.set_enabled(package_id, manifest.version, manifest.enable)
                         )
             else:
-                released = self._runtime.unpublish(package_id)
-                if released and self._on_released is not None:
-                    try:
-                        self._on_released(package_id)
-                    except Exception:  # noqa: BLE001 - view cleanup must not fail management
-                        logger.exception("[GatewayExtensions] release cleanup failed for %s", package_id)
+                self._release_handlers(package_id)
                 report = _success(package_id, operation, active=None)
         except ExtensionFailure as exc:
             report = _failure(package_id, operation, exc.as_error())
@@ -1478,7 +1568,7 @@ class GatewayPackageManager:
         if not has_manifest(root):
             root = record.root
         try:
-            manifest = load_manifest(root, require_domain=False)
+            manifest = self._store.read_manifest(root, require_domain=False)
         except ExtensionFailure as exc:
             return _failure(package_id, "reload", exc.as_error())
         if _domain_of(manifest) != DOMAIN_GATEWAY:
@@ -1697,7 +1787,10 @@ class GatewayPackageManager:
 
         previous = self._runtime.active_record(manifest.package_id)
         try:
-            await self._switch(load_gateway_package(root))
+            if self.prepared_packages.prepared:
+                await self._switch(load_gateway_package(root, enabled=manifest.enable))
+            else:
+                await self._switch(load_gateway_package(root))
         except ExtensionFailure as exc:
             return _failure(manifest.package_id, operation, exc.as_error())
         except Exception as exc:  # noqa: BLE001 - one bad package must surface as a report
@@ -1733,6 +1826,7 @@ class GatewayPackageManager:
         try:
             with self._inspection.open_source(path) as opened:
                 package_id = opened.manifest.package_id
+                check_ids((package_id,), self.prepared_packages.reserved)
                 if _domain_of(opened.manifest) != DOMAIN_GATEWAY:
                     return _failure(
                         package_id,
@@ -1782,7 +1876,7 @@ class GatewayPackageManager:
             return _success(package_id, "install", active=None)
         package = None
         try:
-            package = load_gateway_package(root)
+            package = load_gateway_package(root, enabled=manifest.enable if self.prepared_packages.prepared else None)
             await self._switch(package)
         except BaseException as exc:
             # The copy stays only if the switch committed (a cancellation after the commit
@@ -1822,12 +1916,13 @@ class GatewayPackageManager:
             )
         previous = record
         try:
-            manifest = load_manifest(root, require_domain=True)
+            manifest = self._store.read_manifest(root, require_domain=True)
             if manifest.domain != DOMAIN_GATEWAY:
                 raise ExtensionFailure(StatusCode.EXTENSION_DOMAIN_MISMATCH, package_id=package_id)
             if not manifest.enable:
                 return _success(package_id, "reload", active=None)
-            await self._switch(load_gateway_package(root))
+            enabled = manifest.enable if self.prepared_packages.prepared else None
+            await self._switch(load_gateway_package(root, enabled=enabled))
         except Exception as exc:  # noqa: BLE001 - one bad package must surface as a report
             logger.exception("[GatewayExtensions] cannot reload %s", package_id)
             return _failure(
@@ -1904,6 +1999,10 @@ class GatewayPackageManager:
         ]
         if not versions:
             return None
+        if self.prepared_packages.prepared:
+            chosen = self.prepared_packages.selected([package.root for package in versions])
+            if len(chosen) == 1:
+                return chosen[0]
         return max(versions, key=lambda package: _version_key(package.version)).root
 
     async def _enable(self, root: Path, manifest: Manifest) -> ActivationReport:
@@ -1915,7 +2014,7 @@ class GatewayPackageManager:
             return _success(package_id, "enable", active=active)
         package = None
         try:
-            package = load_gateway_package(root)
+            package = load_gateway_package(root, enabled=True if self.prepared_packages.prepared else None)
             await self._switch(package)
         except BaseException as exc:
             current = self._runtime.current_activation(package_id)
@@ -1981,7 +2080,7 @@ class GatewayPackageManager:
         ]
         for root in reversed(roots):
             try:
-                return load_manifest(root, require_domain=False)
+                return self._store.read_manifest(root, require_domain=False)
             except ExtensionFailure:
                 continue
         if versions:

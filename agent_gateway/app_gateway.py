@@ -290,6 +290,16 @@ def main() -> None:
             "Gateway could not activate the filelock 4.x task-affinity "
             "compatibility patch"
         )
+    # 审计日志复用进程 LoggerProvider。旧 foundation pin 尚无该 API 时安静跳过；
+    # 真正安装失败才 warning，避免启动日志被 ImportError 栈刷屏。
+    try:
+        from openjiuwen_runtime.foundation.audit import install_log_provider_from_env
+
+        install_log_provider_from_env("gateway")
+    except ImportError:
+        logger.debug("audit log provider API unavailable; skipping")
+    except Exception:
+        logger.warning("audit log provider install failed", exc_info=True)
 
     from agent_gateway.dotenv_early import get_parsed_dotenv
 
@@ -362,6 +372,8 @@ def main() -> None:
 
     _install_session_metadata_remote()
     _install_mcp_registry_remote()
+    # 不反向依赖 jiuwenswarm：audit emit 未注册时走 foundation log_audit。
+    # AgentServer/Worker 进程各自调用 install_audit_emit_provider。
 
     default_host = os.getenv("AGENT_SERVER_HOST", "127.0.0.1")
     default_port = os.getenv("AGENT_SERVER_PORT") or os.getenv("AGENT_PORT", "18092")

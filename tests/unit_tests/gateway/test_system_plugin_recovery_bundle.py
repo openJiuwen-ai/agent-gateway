@@ -250,3 +250,30 @@ def test_gateway_restore_rolls_back_when_the_ledger_lock_times_out(
 
     assert _enabled(package) is False
     assert [record["action"] for record in recovery.records()] == ["startup"]
+
+
+def test_gateway_restore_skips_invalid_rows_and_remembers_the_restored_version(tmp_path: Path) -> None:
+    install_dir = tmp_path / "extension_pkgs"
+    data_dir = tmp_path / "extension"
+    data_dir.mkdir()
+    root = _write_standalone(install_dir, "demo.gw", "2.0.0", enabled=False)
+    ledger = data_dir / "system_plugin_install_state.json"
+    record = {
+        "package_id": "demo.gw", "version": "2.0.0", "domain": "gateway", "install_path": str(root),
+        "enabled": True, "active": True, "status": "active",
+    }
+    damaged = [None, {"version": "1.0.0"}, {"package_id": "demo.gw", "active": True, "enabled": True}]
+    state = {"schema_version": 2, "packages": [*damaged, record]}
+    ledger.write_text(json.dumps(state), encoding="utf-8")
+    recovery = SystemPluginRecovery(install_dir, data_dir)
+    startup = recovery.begin_session("gateway-session")
+    record.update(enabled=False, active=False, status="disabled")
+    ledger.write_text(json.dumps(state), encoding="utf-8")
+
+    recovery.restore(startup["id"])
+
+    restored = json.loads(ledger.read_text(encoding="utf-8"))
+    assert restored["packages"][:-1] == damaged
+    assert restored["packages"][-1]["enabled"] is True
+    assert restored["last_active_version"] == {"demo.gw": "2.0.0"}
+    assert not _enabled(root)

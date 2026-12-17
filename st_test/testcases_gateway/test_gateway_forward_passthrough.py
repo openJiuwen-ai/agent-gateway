@@ -403,11 +403,6 @@ def test_unreachable_forward_methods() -> None:
     expected = {
         "mcp.import_local",
         "session.assets.remove",
-        "skills.enterprise.install",
-        "skills.enterprise.list",
-        "skills.enterprise.source.providers",
-        "skills.enterprise.source.search",
-        "skills.enterprise.uninstall",
     }
     assert unreachable == expected, (
         f"协议包未发布的方法集合变化（请同步更新动态登记相关用例）: {unreachable ^ expected}"
@@ -416,12 +411,7 @@ def test_unreachable_forward_methods() -> None:
 
 @pytest.mark.parametrize(
     "method",
-    sorted(
-        {
-            "session.assets.remove",
-            "skills.enterprise.list",
-        }
-    ),
+    ["session.assets.remove"],
 )
 def test_whitelisted_methods_are_forwarded(gateway_ws, stub_agent_server, method: str) -> None:
     """白名单在册但协议包未发布枚举的方法，运行期通过动态登记正常转发。"""

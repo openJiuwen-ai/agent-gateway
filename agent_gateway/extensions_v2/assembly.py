@@ -13,13 +13,15 @@ import asyncio
 import logging
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
-
-from openjiuwen.core.events import ExtensionEventBus
+from typing import TYPE_CHECKING, Any
 
 from agent_gateway.extensions_v2.config import GatewayExtensionConfig, load_gateway_config
-from agent_gateway.extensions_v2.runtime import GatewayRuntime
-from agent_gateway.extensions_v2.state import UiStateStore
+
+if TYPE_CHECKING:
+    from openjiuwen.core.events import ExtensionEventBus
+
+    from agent_gateway.extensions_v2.runtime import GatewayRuntime
+    from agent_gateway.extensions_v2.state import UiStateStore
 
 logger = logging.getLogger(__name__)
 
@@ -58,10 +60,11 @@ async def install_gateway_extensions(
                 )
             if not settings.enabled:
                 if settings.report_path is not None:
-                    from openjiuwen.core.extension.conflicts import ConflictDiagnostics
+                    from agent_gateway.common.extension_packages import PreparedPackages
                     from agent_gateway.extensions_v2.manifest import DOMAIN_GATEWAY
 
-                    ConflictDiagnostics(settings.report_path).set_startup_pending(DOMAIN_GATEWAY, False)
+                    diagnostics = PreparedPackages(settings.install_dir).diagnostics(settings.report_path)
+                    diagnostics.set_startup_pending(DOMAIN_GATEWAY, False)
                 logger.info("[GatewayExtensions] disabled by configuration")
                 return None
             assembly = _build_assembly(channel, settings)
@@ -120,6 +123,8 @@ def get_gateway_runtime() -> GatewayRuntime | None:
 
 
 def _build_assembly(channel: Any, settings: GatewayExtensionConfig) -> GatewayAssembly:
+    from agent_gateway.extensions_v2.runtime import GatewayRuntime
+
     runtime = GatewayRuntime(channel=channel, config=settings)
     return GatewayAssembly(bus=runtime.bus, runtime=runtime, store=runtime.store)
 

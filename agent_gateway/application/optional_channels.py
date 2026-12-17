@@ -8,6 +8,7 @@ import asyncio
 from importlib import import_module
 from collections.abc import Callable
 import logging
+import math
 import os
 import ssl
 import time
@@ -36,6 +37,22 @@ _DEFAULT_INSTANCE = "default"
 _DEFAULT_AGENT_CLIENT_TYPE = "websocket"
 # 这些族保留原有停止语义：取消旧任务后在后台等待，不阻塞配置回调。
 _BACKGROUND_STOP_FAMILIES = frozenset({ChannelType.DINGTALK.value})
+
+
+def _a2a_request_timeout(default: float = 600.0) -> float:
+    raw = str(os.getenv("A2A_SERVER_REQUEST_TIMEOUT_SEC", "") or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = None
+    if value is None or not math.isfinite(value) or value <= 0:
+        logger.warning(
+            "[App] A2A_SERVER_REQUEST_TIMEOUT_SEC=%r 无效，回退默认 %.0fs", raw, default
+        )
+        return default
+    return value
 
 
 async def _prepare_channel_module(name: str):
@@ -95,6 +112,26 @@ def _agent_client_type(full_cfg: Any) -> str:
     if not isinstance(agent_client_cfg, dict):
         return _DEFAULT_AGENT_CLIENT_TYPE
     return str(agent_client_cfg.get("type") or _DEFAULT_AGENT_CLIENT_TYPE).strip().lower()
+
+
+def _normalize_channel_conf_in_place(conf: Any) -> None:
+    """原地归一化 feishu/xiaoyi 段。
+
+    必须写回同一个 dict：_reconcile 读取的是 manager 的最新快照，而不是回调入参；
+    归一化也必须先于变更检测，否则平铺旧格式每次回调都会被判为变更。
+    """
+    from agent_gateway.channel_manager.web.app_web_handlers import (
+        _normalize_feishu_conf, _normalize_xiaoyi_conf,
+    )
+
+    if not isinstance(conf, dict):
+        return
+    feishu_raw = conf.get("feishu")
+    if isinstance(feishu_raw, dict):
+        conf["feishu"] = _normalize_feishu_conf(feishu_raw)
+    xiaoyi_raw = conf.get("xiaoyi")
+    if isinstance(xiaoyi_raw, dict):
+        conf["xiaoyi"] = _normalize_xiaoyi_conf(xiaoyi_raw)
 
 
 def _build_feishu_config(
@@ -315,6 +352,13 @@ async def _create_xiaoyi(app):
     )
     XiaoyiChannel, XiaoyiChannelConfig = module.XiaoyiChannel, module.XiaoyiChannelConfig
     api_id = str(app.get("api_id") or "").strip()
+    raw_allow = app.get("allow_from")
+    if raw_allow is None:
+        allow_from = []
+    elif isinstance(raw_allow, list):
+        allow_from = [str(item).strip() for item in raw_allow if str(item).strip()]
+    else:
+        raise ValueError("channels.xiaoyi.apps[].allow_from must be a list")
     config = XiaoyiChannelConfig(
         enabled=True,
         channel_id=ChannelType.XIAOYI.value,
@@ -331,6 +375,7 @@ async def _create_xiaoyi(app):
         push_id=str(app.get("push_id") or "").strip(),
         push_url=str(app.get("push_url") or "").strip() or _XIAOYI_DEFAULT_PUSH_URL,
         file_upload_url=str(app.get("file_upload_url") or "").strip(),
+        allow_from=allow_from,
     )
     logger.info("[App] XiaoyiChannel(api_id=%s) from channels.xiaoyi.apps", api_id or _DEFAULT_INSTANCE)
     return XiaoyiChannel(config, _DummyBus())
@@ -499,6 +544,7 @@ class OptionalChannels:
                     app_version=str(os.getenv("A2A_SERVER_APP_VERSION", "0.1.0")).strip() or "0.1.0",
                     expose_reasoning=str(os.getenv("A2A_SERVER_EXPOSE_REASONING", "true")).strip().lower()
                     not in {"0", "false", "no", "off"},
+                    request_timeout_sec=_a2a_request_timeout(),
                 ),
                 _DummyBus(),
             )
@@ -1073,49 +1119,10 @@ class OptionalChannels:
         self._welink_runtime().replace_channels(mapping)
 
     async def _apply_channel_config(self, conf: dict) -> None:
-        from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import WebProxyChannelConfig
-        from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import WebPortManager
-        from agent_gateway.channel_manager.web.app_web_handlers import (
-            _normalize_feishu_conf, _normalize_xiaoyi_conf,
-        )
-        from agent_gateway.common.config import get_config
-
-        # === 新增：入口归一化（必须在 _should_restart_channel 之前） ===
-        if isinstance(conf, dict):
-            feishu_raw = conf.get("feishu")
-            if isinstance(feishu_raw, dict):
-                conf["feishu"] = _normalize_feishu_conf(feishu_raw)
-            xiaoyi_raw = conf.get("xiaoyi")
-            if isinstance(xiaoyi_raw, dict):
-                conf["xiaoyi"] = _normalize_xiaoyi_conf(xiaoyi_raw)
-        # ==========================================================
+        _normalize_channel_conf_in_place(conf)
 
         restart_pending = self._channel_manager.pop_channel_restart_pending()
-        changed_channels: list[str] = []
-        for channel_name in [
-            ChannelType.FEISHU.value,
-            ChannelType.FEISHU_ENTERPRISE.value,
-            ChannelType.XIAOYI.value,
-            ChannelType.DINGTALK.value,
-            ChannelType.WELINK.value,
-            ChannelType.TELEGRAM.value,
-            ChannelType.WHATSAPP.value,
-            ChannelType.DISCORD.value,
-            ChannelType.SLACK.value,
-            ChannelType.WECOM.value,
-            ChannelType.WECHAT.value,
-            ChannelType.SSH.value,
-            ChannelType.WEB_PROXY.value,
-        ]:
-            if self._should_restart_channel(channel_name, self._last_channels_conf, conf) or channel_name in restart_pending:
-                if channel_name in restart_pending and not self._should_restart_channel(
-                        channel_name, self._last_channels_conf, conf
-                ):
-                    logger.info(
-                        "[App] channels.%s force restart requested; cached runtime state must be dropped",
-                        channel_name,
-                    )
-                changed_channels.append(channel_name)
+        changed_channels = self._collect_changed_channels(conf, restart_pending)
         self._last_channels_conf = dict(conf or {})
 
         if ChannelType.FEISHU.value in changed_channels:
@@ -1135,26 +1142,9 @@ class OptionalChannels:
             )
 
         if ChannelType.WELINK.value in changed_channels:
-            runtime = self._welink_runtime()
-            async with self._family_locks[ChannelType.WELINK.value]:
-                section = self._channel_manager.get_conf_section(ChannelType.WELINK.value)
-                # reader 计划解析失败时保持现有 reader 不变。
-                settings = runtime.reader_settings
-                try:
-                    settings, has_desired = self._welink_reader_plan(section)
-                    # 设置变化或新期望集为空时，先停旧 reader，再停止/重建 Channel。
-                    if settings != runtime.reader_settings or not has_desired:
-                        await runtime.stop_reader()
-                    await self._reconcile_locked(
-                        ChannelType.WELINK.value, section,
-                        force=ChannelType.WELINK.value in restart_pending,
-                    )
-                except Exception:
-                    self._channel_manager.mark_channel_restart_pending(ChannelType.WELINK.value)
-                    raise
-                finally:
-                    # 部分实例启动失败时仍按最新视图恢复 reader，避免入站停摆。
-                    await runtime.reconcile_reader(settings)
+            await self._apply_welink_channel_config(
+                force=ChannelType.WELINK.value in restart_pending,
+            )
 
         if ChannelType.DINGTALK.value in changed_channels:
             await self._reconcile(
@@ -1174,108 +1164,178 @@ class OptionalChannels:
             )
 
         if ChannelType.WEB_PROXY.value in changed_channels:
-            web_proxy_conf = conf.get("web_proxy") if isinstance(conf, dict) else None
-            self._web_channel.web_proxy_enabled = False
-            self._web_channel.web_proxy_auth_enabled = True
-            self._web_channel.web_resolver = None
-            self._web_channel.web_runtime_release = None
-            self._web_channel.web_proxy_ssl_context = None
-            previous_watcher = getattr(self._web_channel, "web_registry_watcher", None)
-            if previous_watcher is not None:
-                await previous_watcher.stop()
-                self._web_channel.web_registry_watcher = None
-            previous_manager = getattr(self._web_channel, "web_port_manager", None)
-            if previous_manager is not None:
-                await previous_manager.close_all()
-            if isinstance(web_proxy_conf, dict):
-                enabled, reason = _is_channel_enabled(web_proxy_conf, [])
-                full_cfg = get_config()
-                client_type = _agent_client_type(full_cfg)
-                wp_config = WebProxyChannelConfig.from_dict(web_proxy_conf)
-                if not enabled:
-                    logger.info("[App] channels.web_proxy.%s, web proxy disabled", reason or "enabled=false")
-                elif client_type != "agentos_router":
-                    logger.warning(
-                        "[App] channels.web_proxy.enabled=true but gateway.agent_client.type=%s "
-                        "(require agentos_router); web proxy will not start",
-                        client_type,
-                    )
-                else:
-                    web_resolver = getattr(self._agent_server_ext, "resolve_web_endpoint", None)
-                    if not callable(web_resolver):
-                        logger.warning(
-                            "[App] channels.web_proxy.enabled=true but agent_server_ext has no "
-                            "resolve_web_endpoint; web proxy will not start"
-                        )
-                    else:
-                        web_release = getattr(
-                            self._agent_server_ext, "release_web_endpoint", None
-                        )
-
-                        async def _held_web_resolver(
-                            user_id: str,
-                            agent_type: str,
-                            protocol: str,
-                            *,
-                            trace_id: str | None = None,
-                            _resolve=web_resolver,
-                        ) -> str | None:
-                            from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
-                                _resolver_trace_kwargs,
-                            )
-                            return await _resolve(
-                                user_id, agent_type, protocol,
-                                acquire=True,
-                                **_resolver_trace_kwargs(_resolve, trace_id or ""),
-                            )
-
-                        token_resolver = getattr(self._agent_server_ext, "acquire_web_endpoint", None)
-
-                        self._web_channel.web_proxy_enabled = wp_config.enabled
-                        self._web_channel.web_proxy_auth_enabled = wp_config.auth_enabled
-                        self._web_channel.web_proxy_config = wp_config
-                        self._web_channel.web_resolver = (
-                            token_resolver if callable(token_resolver)
-                            else _held_web_resolver
-                        )
-                        self._web_channel.web_runtime_release = (
-                            web_release if callable(web_release) else None
-                        )
-                        upstream_ssl = getattr(self._agent_server_ext, "web_ssl_context", None)
-                        self._web_channel.web_proxy_ssl_context = (
-                            upstream_ssl if isinstance(upstream_ssl, ssl.SSLContext) else None
-                        )
-                        manager = WebPortManager(self._web_channel, wp_config)
-                        self._web_channel.web_port_manager = manager
-                        manager.start()
-                        from agent_gateway.runtime.cron.factory import (
-                            load_cron_store_settings,
-                        )
-                        from agent_gateway.extensions.agentos.registry_watcher.service import (
-                            RegistryWatcherService,
-                        )
-
-                        endpoints = list(load_cron_store_settings(full_cfg).endpoints)
-                        watcher = RegistryWatcherService(
-                            etcd_endpoints=endpoints,
-                            on_desired=manager.reconcile,
-                        )
-                        self._web_channel.web_registry_watcher = watcher
-                        await watcher.start()
-                        logger.info(
-                            "[App] 3rd-agent web proxy: listeners driven by registry_watcher "
-                            "(listen %s, auth=%s, etcd=%s)",
-                            wp_config.listen_host,
-                            "on" if wp_config.auth_enabled else "off",
-                            "on" if watcher.enabled else "off",
-                        )
-            else:
-                logger.info("[App] channels.web_proxy missing or invalid, web proxy disabled")
+            await self._apply_web_proxy_channel_config(conf)
 
         self._schedule_agent_prewarm_sync(
             "agent-prewarm-sync-after-channel-change",
             delay_seconds=1.0,
         )
+
+    def _collect_changed_channels(self, conf: Any, restart_pending: set[str]) -> list[str]:
+        """返回本次需要重建的族；检测顺序与 reconcile 执行顺序不同，两者都是契约。"""
+        changed_channels: list[str] = []
+        for channel_name in [
+            ChannelType.FEISHU.value,
+            ChannelType.FEISHU_ENTERPRISE.value,
+            ChannelType.XIAOYI.value,
+            ChannelType.DINGTALK.value,
+            ChannelType.WELINK.value,
+            ChannelType.TELEGRAM.value,
+            ChannelType.WHATSAPP.value,
+            ChannelType.DISCORD.value,
+            ChannelType.SLACK.value,
+            ChannelType.WECOM.value,
+            ChannelType.WECHAT.value,
+            ChannelType.SSH.value,
+            ChannelType.WEB_PROXY.value,
+        ]:
+            should_restart = self._should_restart_channel(
+                channel_name, self._last_channels_conf, conf
+            )
+            if not should_restart and channel_name not in restart_pending:
+                continue
+            if channel_name in restart_pending and not should_restart:
+                logger.info(
+                    "[App] channels.%s force restart requested; cached runtime state must be dropped",
+                    channel_name,
+                )
+            changed_channels.append(channel_name)
+        return changed_channels
+
+    async def _apply_welink_channel_config(self, *, force: bool) -> None:
+        """WeLink 特例：族锁内先停旧 reader，再重建 Channel，最后按最新视图恢复 reader。"""
+        runtime = self._welink_runtime()
+        async with self._family_locks[ChannelType.WELINK.value]:
+            section = self._channel_manager.get_conf_section(ChannelType.WELINK.value)
+            # reader 计划解析失败时保持现有 reader 不变。
+            settings = runtime.reader_settings
+            try:
+                settings, has_desired = self._welink_reader_plan(section)
+                # 设置变化或新期望集为空时，先停旧 reader，再停止/重建 Channel。
+                if settings != runtime.reader_settings or not has_desired:
+                    await runtime.stop_reader()
+                await self._reconcile_locked(ChannelType.WELINK.value, section, force=force)
+            except Exception:
+                self._channel_manager.mark_channel_restart_pending(ChannelType.WELINK.value)
+                raise
+            finally:
+                # 部分实例启动失败时仍按最新视图恢复 reader，避免入站停摆。
+                await runtime.reconcile_reader(settings)
+
+    async def _apply_web_proxy_channel_config(self, conf: Any) -> None:
+        """按本次回调的 conf 重建 Web Proxy：先释放旧运行时，再按条件启动新运行时。"""
+        from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import WebProxyChannelConfig
+        from agent_gateway.common.config import get_config
+
+        web_proxy_conf = conf.get("web_proxy") if isinstance(conf, dict) else None
+        await self._release_web_proxy_runtime()
+        if not isinstance(web_proxy_conf, dict):
+            logger.info("[App] channels.web_proxy missing or invalid, web proxy disabled")
+            return
+        enabled, reason = _is_channel_enabled(web_proxy_conf, [])
+        full_cfg = get_config()
+        client_type = _agent_client_type(full_cfg)
+        wp_config = WebProxyChannelConfig.from_dict(web_proxy_conf)
+        if not enabled:
+            logger.info("[App] channels.web_proxy.%s, web proxy disabled", reason or "enabled=false")
+            return
+        if client_type != "agentos_router":
+            logger.warning(
+                "[App] channels.web_proxy.enabled=true but gateway.agent_client.type=%s "
+                "(require agentos_router); web proxy will not start",
+                client_type,
+            )
+            return
+        web_resolver = getattr(self._agent_server_ext, "resolve_web_endpoint", None)
+        if not callable(web_resolver):
+            logger.warning(
+                "[App] channels.web_proxy.enabled=true but agent_server_ext has no "
+                "resolve_web_endpoint; web proxy will not start"
+            )
+            return
+        await self._start_web_proxy_runtime(wp_config, full_cfg, web_resolver)
+
+    async def _release_web_proxy_runtime(self) -> None:
+        """先复位 Web Proxy 状态，再拆旧 watcher/manager，避免拆除窗口内继续接流量。"""
+        self._web_channel.web_proxy_enabled = False
+        self._web_channel.web_proxy_auth_enabled = True
+        self._web_channel.web_resolver = None
+        self._web_channel.web_runtime_release = None
+        self._web_channel.web_proxy_ssl_context = None
+        previous_watcher = getattr(self._web_channel, "web_registry_watcher", None)
+        if previous_watcher is not None:
+            await previous_watcher.stop()
+            self._web_channel.web_registry_watcher = None
+        # 旧 manager 不置空：最终 close_all 仍由 WebChannel.stop() 负责。
+        previous_manager = getattr(self._web_channel, "web_port_manager", None)
+        if previous_manager is not None:
+            await previous_manager.close_all()
+
+    async def _start_web_proxy_runtime(self, wp_config: Any, full_cfg: Any, web_resolver: Any) -> None:
+        """绑定 resolver/release/ssl 后先启 manager，再由 registry watcher 驱动监听。"""
+        from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import WebPortManager
+
+        web_release = getattr(self._agent_server_ext, "release_web_endpoint", None)
+        token_resolver = getattr(self._agent_server_ext, "acquire_web_endpoint", None)
+
+        self._web_channel.web_proxy_enabled = wp_config.enabled
+        self._web_channel.web_proxy_auth_enabled = wp_config.auth_enabled
+        self._web_channel.web_proxy_config = wp_config
+        self._web_channel.web_resolver = (
+            token_resolver if callable(token_resolver)
+            else self._build_held_web_resolver(web_resolver)
+        )
+        self._web_channel.web_runtime_release = web_release if callable(web_release) else None
+        upstream_ssl = getattr(self._agent_server_ext, "web_ssl_context", None)
+        self._web_channel.web_proxy_ssl_context = (
+            upstream_ssl if isinstance(upstream_ssl, ssl.SSLContext) else None
+        )
+        manager = WebPortManager(self._web_channel, wp_config)
+        self._web_channel.web_port_manager = manager
+        manager.start()
+        # 保持原有失败顺序：watcher/cron 依赖缺失时 manager 已启动，不得前移这两处导入。
+        from agent_gateway.runtime.cron.factory import (
+            load_cron_store_settings,
+        )
+        from agent_gateway.extensions.agentos.registry_watcher.service import (
+            RegistryWatcherService,
+        )
+
+        endpoints = list(load_cron_store_settings(full_cfg).endpoints)
+        watcher = RegistryWatcherService(
+            etcd_endpoints=endpoints,
+            on_desired=manager.reconcile,
+        )
+        self._web_channel.web_registry_watcher = watcher
+        await watcher.start()
+        logger.info(
+            "[App] 3rd-agent web proxy: listeners driven by registry_watcher "
+            "(listen %s, auth=%s, etcd=%s)",
+            wp_config.listen_host,
+            "on" if wp_config.auth_enabled else "off",
+            "on" if watcher.enabled else "off",
+        )
+
+    def _build_held_web_resolver(self, resolve: Any) -> Callable[..., Any]:
+        """无 acquire_web_endpoint 时回退到 resolve_web_endpoint，并持有 sandbox 租约。"""
+        async def _held_web_resolver(
+            user_id: str,
+            agent_type: str,
+            protocol: str,
+            *,
+            trace_id: str | None = None,
+            _resolve=resolve,
+        ) -> str | None:
+            from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
+                _resolver_trace_kwargs,
+            )
+            return await _resolve(
+                user_id, agent_type, protocol,
+                acquire=True,
+                **_resolver_trace_kwargs(_resolve, trace_id or ""),
+            )
+
+        return _held_web_resolver
 
     def _schedule_channel_config_retry(self, 
         channel_name: str,

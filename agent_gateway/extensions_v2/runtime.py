@@ -209,7 +209,7 @@ class GatewayRuntime:
         self.browser.splash_preferences.load()
         self.browser.appearance_order.load()
         await self.bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
-        if self.config.report_path is not None:
+        if self.config.report_path is not None or self.packages.prepared_packages.prepared:
             await self.packages.init(host_version=_host_version())
             from agent_gateway.extensions_v2.management import containers
 
@@ -224,7 +224,8 @@ class GatewayRuntime:
                 )
             # Recovery loads members through the same sync path as install, but
             # must not delay the channel becoming available.
-            self.request_member_sync()
+            if self.config.report_path is not None:
+                self.request_member_sync()
         else:
             for package in load_gateway_packages(self.config.install_dir):
                 try:
@@ -1664,6 +1665,7 @@ class _Activation:
         self._ops_owner = ops_owner
         self._inflight = inflight
         self._running = 0
+        self._streams: set[Any] = set()
         self._released = False
         self._purged = False
 
@@ -1681,12 +1683,26 @@ class _Activation:
         _count(self._inflight, self.package_id, -1)
         self._purge_when_idle()
 
+    def hold_result(self, result: Any) -> None:
+        from agent_gateway.extensions_v2.business_streams import result_stream
+
+        stream = result_stream(result)
+        if stream is None or stream._closed or stream in self._streams:
+            return
+        self._streams.add(stream)
+
+        async def finished() -> None:
+            self._streams.remove(stream)
+            self._purge_when_idle()
+
+        stream._finalizers.append(finished)
+
     def release(self) -> None:
         self._released = True
         self._purge_when_idle()
 
     def _purge_when_idle(self) -> None:
-        if self._released and self._running == 0 and not self._purged:
+        if self._released and self._running == 0 and not self._streams and not self._purged:
             self._purged = True
             release_package_modules(self.package)
 
@@ -1712,10 +1728,13 @@ def _async_handler(handler: Callable[..., Any], activation: _Activation) -> Call
             from agent_gateway.extensions_v2.business_runtime import run_business_handler
 
             if event.event_type in EVENT_CONTRACTS:
-                return await run_business_handler(handler, activation, event, ops, event_next)
+                result = await run_business_handler(handler, activation, event, ops, event_next)
+                activation.hold_result(result)
+                return result
             result = handler(event, ops, event_next)
             if inspect.isawaitable(result):
-                return await result
+                result = await result
+            activation.hold_result(result)
             return result
         finally:
             activation.leave()

@@ -291,6 +291,7 @@ def _extract_text_from_stream_payload(payload: dict | None) -> str | None:
 
 from agent_gateway.common.cron_team_completion import (
     apply_cron_team_round_event,
+    cron_team_round_has_in_flight_work,
     cron_team_round_should_end,
     new_cron_team_round_state,
 )
@@ -318,18 +319,16 @@ def _pick_cron_team_result_text(*, leader_text: str, workflow_text: str) -> str:
 
 def _resolve_cron_team_timeout_result(
     *,
-    leader_text: str,
-    workflow_text: str,
-    workflow_completed: bool,
+    round_state: dict[str, Any],
     timeout_min: int,
 ) -> tuple[str, bool]:
     result_text = _pick_cron_team_result_text(
-        leader_text=leader_text,
-        workflow_text=workflow_text,
+        leader_text=str(round_state.get("leader_text") or ""),
+        workflow_text=str(round_state.get("workflow_text") or ""),
     )
-    if result_text and workflow_completed and not _is_cron_leader_placeholder_text(result_text):
-        return result_text, True
     if result_text and not _is_cron_leader_placeholder_text(result_text):
+        if round_state.get("workflow_completed") and not cron_team_round_has_in_flight_work(round_state):
+            return result_text, True
         return (
             f"{result_text}\n\n[cron] 任务流超时（>{timeout_min}min），以上为已获取的结果。",
             False,
@@ -3430,14 +3429,17 @@ class CronSchedulerService:
                 # 不能冒充报告，直接以中断文案失败收场（ended_early 已置位，
                 # 调用方会据此取消团队会话）。
                 return CRON_INTERRUPT_RESULT_TEXT, False
-            text = _pick_cron_team_result_text(
-                leader_text=str(round_state.get("leader_text") or ""),
-                workflow_text=str(round_state.get("workflow_text") or ""),
-            )
             if consume_meta.get("error_text"):
                 # 轮次错误必须始终对外可见，且失败后不再混入此前的部分输出，
                 # 以免用户将不完整内容误认为成功报告。
                 return f"[cron] 任务执行失败: {consume_meta['error_text']}", False
+            if cron_team_round_has_in_flight_work(round_state):
+                consume_meta["ended_early"] = True
+                return "[cron] 任务流提前结束，仍有工作未完成，无法生成完整报告。", False
+            text = _pick_cron_team_result_text(
+                leader_text=str(round_state.get("leader_text") or ""),
+                workflow_text=str(round_state.get("workflow_text") or ""),
+            )
             if _is_cron_team_result_insufficient(text=text):
                 # 兜底文案不含任何原因。若此处不记日志，gateway 日志里连失败痕迹
                 # 都没有，后端报错就彻底无声丢失。记录本轮见过的事件类型与 leader
@@ -3484,9 +3486,7 @@ class CronSchedulerService:
             )
             timeout_min = max(1, int(timeout_seconds // 60))
             return _resolve_cron_team_timeout_result(
-                leader_text=str(round_state.get("leader_text") or ""),
-                workflow_text=str(round_state.get("workflow_text") or ""),
-                workflow_completed=bool(round_state.get("workflow_completed")),
+                round_state=round_state,
                 timeout_min=timeout_min,
             )
         except Exception:

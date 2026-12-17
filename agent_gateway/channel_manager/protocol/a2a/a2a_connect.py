@@ -56,6 +56,11 @@ class A2AChannelConfig:
     # dropped. Reasoning is never written into the final `response` artifact
     # either way.
     expose_reasoning: bool = True
+    # Idle timeout (seconds) while waiting for messages of one A2A request.
+    # Every non-terminal message restarts the countdown so long-running
+    # streams are not aborted; a lost terminal message otherwise blocks the
+    # executor forever.
+    request_timeout_sec: float = 600.0
 
 
 @dataclass
@@ -172,9 +177,38 @@ class _A2AAgentExecutor(_AgentExecutorBase):
             )
             artifact_id = f"{task_id}_response"
             artifact_started = False
+            deadline = time.monotonic() + self._channel.config.request_timeout_sec
             while True:
-                response_msg = await pending.queue.get()
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise asyncio.TimeoutError
+                    response_msg = await asyncio.wait_for(
+                        pending.queue.get(),
+                        timeout=remaining,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "[A2AChannel] request idle for %.0fs, aborting: request_id=%s",
+                        self._channel.config.request_timeout_sec,
+                        request_id,
+                    )
+                    await event_queue.enqueue_event(
+                        new_text_status_update_event(
+                            task_id,
+                            context_id,
+                            TaskState.TASK_STATE_FAILED,
+                            f"request timed out after {self._channel.config.request_timeout_sec:g}s without messages",
+                        )
+                    )
+                    await self._channel.cancel_upstream_request(
+                        request_id=request_id,
+                        session_id=context_id,
+                    )
+                    break
                 is_terminal = self._channel.is_terminal_message(response_msg)
+                if not is_terminal:
+                    deadline = time.monotonic() + self._channel.config.request_timeout_sec
                 is_reasoning = self._channel.is_reasoning_message(response_msg)
 
                 # Reasoning never enters the response artifact. When exposed,
@@ -438,6 +472,33 @@ class A2AChannel(BaseChannel):
         finally:
             # Keep pending entry for send() until terminal message is consumed by executor.
             pass
+
+    async def cancel_upstream_request(self, *, request_id: str, session_id: str | None) -> None:
+        """Best-effort cancel for an A2A request whose waiter timed out."""
+        callback = self._on_message_cb
+        if callback is None:
+            return
+        msg = Message(
+            id=f"a2a_cancel_{request_id}",
+            type="req",
+            channel_id=self.channel_id,
+            session_id=session_id,
+            params={"session_id": session_id} if session_id else {},
+            timestamp=time.time(),
+            ok=True,
+            req_method=ReqMethod.CHAT_CANCEL,
+            is_stream=False,
+        )
+        try:
+            result = callback(msg)
+            if asyncio.iscoroutine(result):
+                await result
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "[A2AChannel] cancel upstream failed: request_id=%s err=%s",
+                request_id,
+                exc,
+            )
 
     def clear_pending_request(self, request_id: str) -> None:
         self._pending.pop(str(request_id), None)

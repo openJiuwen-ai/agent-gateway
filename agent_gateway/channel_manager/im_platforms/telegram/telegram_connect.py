@@ -19,6 +19,7 @@ from agent_gateway.channel_manager.base import (
     is_web_only_telemetry_event,
 )
 from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -72,6 +73,7 @@ class TelegramChannel(BaseChannel):
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._message_callback: Callable[[Message], Any] | None = None
+        self._message_deduplicator = MessageDeduplicator()
 
     @property
     def channel_id(self) -> str:
@@ -302,6 +304,11 @@ class TelegramChannel(BaseChannel):
             chat_id = update.effective_chat.id
             message_id = update.message.message_id
             text = update.message.text or ""
+
+            # PTB 重投会复用 update_id；实例级去重避免同一条消息处理两次。
+            if self._message_deduplicator.is_duplicate(f"tg:{chat_id}:{update.update_id}"):
+                logger.info("Telegram duplicate update ignored: update_id=%s", update.update_id)
+                return
 
             # 检查权限
             if not self.is_allowed(str(user_id)):

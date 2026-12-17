@@ -137,7 +137,7 @@ WebChannel 的 WebSocket 升级经过两道可选闸门（`channel_manager/web/w
 - **企业微信**：`bot_id` / `secret` 建 WebSocket 长连接。
 - **Telegram / Discord / Slack 等**：bot token 长连接或轮询。
 
-应用凭据之上是**用户白名单**：`config.yaml` 中 `channels.<platform>.allow_from` 列出允许的发送者 ID，空列表 = 放行所有人，不匹配的消息直接丢弃（Telegram 回复无权限提示，其余静默）。钉钉额外加固：`allow_from` 格式非法时该应用拒绝启动，而非当成空表放行所有人。IM 消息的 `user_id` 由 Gateway 从平台签名事件中提取，发送者没有注入身份参数的通道。
+应用凭据之上是**用户白名单**：`config.yaml` 中 `channels.<platform>.allow_from` 列出允许的发送者 ID，空列表 = 放行所有人，不匹配的消息直接丢弃（Telegram 回复无权限提示，其余静默）。钉钉额外加固：`allow_from` 格式非法时该应用拒绝启动，而非当成空表放行所有人。IM 消息的 `user_id` 由 Gateway 从平台签名事件中提取，发送者没有注入身份参数的通道。例外：飞书 `allow_from` 当前不参与入站校验；小艺按入站报文 `agentId` 匹配，缺失且配置了白名单时拒绝并返回 JSON-RPC error。
 
 ### Gateway ↔ AgentServer 内部通道
 

@@ -38,6 +38,14 @@ def _relocate_paths(value: Any, old: Path, new: Path, key: str = "") -> Any:
     return str(new / relative)
 
 
+def _workspace_read_lock(path: Path) -> portalocker.Lock:
+    """Share Core's per-file lock only while reading, never during migration."""
+    lock = path.with_name(path.name + ".lock")
+    if path.is_symlink() or lock.is_symlink():
+        raise ValueError("extension state and lock must not be symbolic links")
+    return portalocker.Lock(str(lock), mode="a+b", timeout=5, check_interval=0.05)
+
+
 def _read_document(path: Path) -> dict[str, Any] | None:
     """Skip malformed copies. A temporary I/O failure must not commit a partial migration."""
     try:
@@ -81,11 +89,15 @@ def prepare_copied_extension_workspace(install_dir: Path, report_path: Path) -> 
         raise ValueError("extension report must not be a symbolic link")
     report_path = report_path.resolve()
     diagnostics = report_path.with_name(report_path.stem + "-conflicts.json")
+    from agent_gateway.common.extension_packages import STATE_VERSION, state_path
+
+    ledger = state_path(install_dir)
     old = None
     if report_path.is_file():
         try:
-            with report_path.open("r", encoding="utf-8") as stream:
-                report = yaml.safe_load(stream)
+            with _workspace_read_lock(report_path):
+                raw = report_path.read_text(encoding="utf-8")
+            report = yaml.safe_load(raw)
         except (OSError, UnicodeError, yaml.YAMLError):
             # Preserve recovery access to a broken report. Core validates
             # its own file when the installation service opens.
@@ -96,13 +108,21 @@ def prepare_copied_extension_workspace(install_dir: Path, report_path: Path) -> 
         old = Path(old_value).resolve()
         if old == install_dir:
             return False
-    elif not diagnostics.is_file():
+    elif not diagnostics.is_file() and not ledger.is_file():
         # Opening recovery in a pristine workspace must not create state.
         return False
+    diagnostics.parent.mkdir(parents=True, exist_ok=True)
     with portalocker.Lock(str(diagnostics) + ".lock", mode="a+b", timeout=5):
         if diagnostics.is_symlink():
             raise ValueError("extension diagnostics must not be a symbolic link")
-        snapshot = _read_document(diagnostics) or {}
+        # A host ahead of us may have migrated the ledger while the SDK report
+        # still points to the old workspace. Only trust the marker read here.
+        inherited: dict[str, Any] = {}
+        if ledger.is_file():
+            with _workspace_read_lock(ledger):
+                inherited = _read_document(ledger) or {}
+        migrated = inherited.get("schema_version") == STATE_VERSION
+        snapshot = inherited.get("conflicts", {}) if migrated else _read_document(diagnostics) or {}
         marker = snapshot.get("workspace_install_dir")
         if isinstance(marker, str) and Path(marker).is_absolute():
             # A copy may omit the SDK's temporary report. A previous product
@@ -135,6 +155,11 @@ def prepare_copied_extension_workspace(install_dir: Path, report_path: Path) -> 
                 with portalocker.Lock(str(path.parent / lockname), mode="a+b", timeout=5):
                     document = _read_document(path)
                     if document is not None:
+                        if migrated and path == ledger:
+                            document["conflicts"] = {"domains": {}, "workspace_install_dir": str(install_dir)}
+                            document.pop("startup_id", None)
+                            document.pop("builtins", None)
+                            document.pop("builtin_conflicts", None)
                         _write_json(path, _relocate_paths(document, old, install_dir))
             # Pending operations belong to the source processes, not the new user.
             for filename in ("system_plugin_recovery_endpoint.json", "system_plugin_recovery_restart.json"):
@@ -146,5 +171,6 @@ def prepare_copied_extension_workspace(install_dir: Path, report_path: Path) -> 
                 if staging.resolve().parent != report_path.parent:
                     raise ValueError("conflict staging directory is outside extension data")
                 shutil.rmtree(staging)
-            _write_json(diagnostics, {"domains": {}, "workspace_install_dir": str(install_dir)})
+            if not migrated:
+                _write_json(diagnostics, {"domains": {}, "workspace_install_dir": str(install_dir)})
     return True

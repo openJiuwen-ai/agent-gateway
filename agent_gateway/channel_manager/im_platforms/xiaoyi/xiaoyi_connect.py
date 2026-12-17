@@ -16,7 +16,7 @@ import re
 import ssl
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 from urllib.parse import urlparse
 
@@ -189,6 +189,8 @@ class XiaoyiChannelConfig:
     task_timeout_ms: int = 3600000
     # Session cleanup timeout in milliseconds (default: 1 hour)
     session_cleanup_timeout_ms: int = 3600000
+    # 允许的发送者 agentId 列表；空列表表示不限制。
+    allow_from: list[str] = field(default_factory=list)
 
 
 XIAOYI_TLS_VERIFY_ENV = "XIAOYI_TLS_VERIFY"
@@ -1360,7 +1362,7 @@ class XiaoyiChannel(BaseChannel):
 
             try:
                 async for raw in ws:
-                    await self._handle_raw_message(raw)
+                    await self._handle_raw_message(raw, url_key=url_key)
             except Exception as e:
                 logger.warning(f"XiaoyiChannel 连接异常 ({url_key}): {e}")
             finally:
@@ -1408,7 +1410,9 @@ class XiaoyiChannel(BaseChannel):
                 break
             await asyncio.sleep(20)
 
-    async def _handle_raw_message(self, raw: str | bytes) -> None:
+    async def _handle_raw_message(
+        self, raw: str | bytes, *, url_key: str | None = None
+    ) -> None:
         """处理接收到的原始消息，转换为 JiuwenSwarm 内部格式."""
         try:
             if isinstance(raw, bytes):
@@ -1440,6 +1444,16 @@ class XiaoyiChannel(BaseChannel):
                     "XiaoyiChannel 直连 A2A 缺少有效 params.sessionId，跳过本帧（与 xy_channel 一致）"
                 )
                 return
+
+        sender_agent_id = str(message.get("agentId") or "").strip()
+        if not self.is_allowed(sender_agent_id):
+            logger.warning(
+                "XiaoYi: unauthorized sender method=%s agent_id=%s",
+                method or msg_type or "-",
+                sender_agent_id[:8] or "-",
+            )
+            await self._send_rpc_error(message, url_key)
+            return
 
         await self._dispatch_gui_agent_events(message)
 
@@ -1482,7 +1496,7 @@ class XiaoyiChannel(BaseChannel):
         # 兼容旧逻辑：inbound 的 session_id 取顶层（物理），逻辑会话独立存 metadata
         session_id = top_session_id or conversation_id
         task_id = message.get("params", {}).get("id", "") or message.get("id", "") or ""
-        agent_id = message.get("agentId", "") or self.config.agent_id
+        agent_id = str(message.get("agentId") or "").strip() or self.config.agent_id
         device_id = message.get("deviceId", "") or ""
         user_message = message.get("params", {}).get("message", {})
         parts = user_message.get("parts", [])
@@ -1960,6 +1974,32 @@ class XiaoyiChannel(BaseChannel):
             await self._safe_ws_send(url_key, wrapper)
         except Exception as e:
             logger.warning(f"XiaoyiChannel 发送响应失败 ({url_key}): {e}")
+
+    async def _send_rpc_error(self, message: dict[str, Any], url_key: str | None) -> None:
+        """向请求来源连接返回 JSON-RPC error；来源连接不可用时不发送。"""
+        params = message.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        session_id = str(message.get("sessionId") or "")
+        task_id = str(
+            params.get("id")
+            or message.get("taskId")
+            or message.get("id")
+            or ""
+        )
+        response = {
+            "jsonrpc": "2.0",
+            "id": message.get("id", ""),
+            "error": {"code": -32001, "message": "Forbidden: sender not allowed"},
+        }
+        if not url_key or not self._ws_connections.get(url_key):
+            logger.warning(
+                "XiaoyiChannel RPC error dropped: source connection unavailable url_key=%s id=%s",
+                url_key,
+                message.get("id", ""),
+            )
+            return
+        await self._send_agent_response(session_id, task_id, response, url_key)
 
     async def _send_file_response_base64(self, session_id: str, task_id: str, file_info: dict, url_key: str) -> None:
         """发送文件响应（Base64 格式）到指定通道."""
