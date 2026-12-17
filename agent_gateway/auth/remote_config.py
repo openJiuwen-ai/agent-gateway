@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import ssl
 import threading
 import time
 from dataclasses import dataclass, field
@@ -272,9 +273,32 @@ def _backoff(base: float) -> tuple[float, float]:
 
 
 def get_last_error() -> RemoteConfigError | None:
-    """Return the most recent config-fetch failure classification, or None when healthy."""
+    """Return the most recent config-fetch failure classification, or None if no fetch has failed."""
     with _lock:
-        return None if _cached is not None else _last_error
+        return _last_error
+
+
+def _is_cert_verification_error(exc: BaseException) -> bool:
+    """Return True if *exc* or anything in its cause/context/args chain is a TLS cert verification failure."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        obj_id = id(current)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(current, ssl.SSLCertVerificationError):
+            return True
+        if isinstance(current, ssl.SSLError) and getattr(current, "reason", None) == "CERTIFICATE_VERIFY_FAILED":
+            return True
+        for linked in (current.__cause__, current.__context__):
+            if isinstance(linked, BaseException):
+                stack.append(linked)
+        for arg in getattr(current, "args", ()):
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
 
 
 def _classify_fetch_error(exc: Exception) -> RemoteConfigError:
@@ -282,7 +306,9 @@ def _classify_fetch_error(exc: Exception) -> RemoteConfigError:
         return RemoteConfigError(status=exc.status_code, code=f"http_{exc.status_code}")
     # Check SSLError before ConnectionError because SSLError subclasses ConnectionError.
     if isinstance(exc, requests.exceptions.SSLError):
-        return RemoteConfigError(status=_TLS_CERTIFICATE_ERROR_STATUS, code="ssl_error")
+        if _is_cert_verification_error(exc):
+            return RemoteConfigError(status=_TLS_CERTIFICATE_ERROR_STATUS, code="ssl_error")
+        return RemoteConfigError(status=0, code="network_error")
     if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
         return RemoteConfigError(status=0, code="network_error")
     return RemoteConfigError(status=None, code="invalid_config")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import ssl
 import time
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlparse
@@ -210,7 +211,18 @@ def test_status_reports_a_finished_campaign(client):
     [
         (requests.exceptions.ConnectionError("network down"), 0, "network_error"),
         (requests.exceptions.Timeout("timed out"), 0, "network_error"),
-        (requests.exceptions.SSLError("cert verify failed"), 526, "ssl_error"),
+        (
+            requests.exceptions.SSLError(
+                OSError("wrapped", ssl.SSLCertVerificationError(1, "certificate verify failed")),
+            ),
+            526,
+            "ssl_error",
+        ),
+        (
+            requests.exceptions.SSLError(ssl.SSLError("EOF occurred in violation of protocol")),
+            0,
+            "network_error",
+        ),
         (SimpleNamespace(status_code=503, json=lambda: {}), 503, "http_503"),
         (SimpleNamespace(status_code=403, json=lambda: {}), 403, "http_403"),
         (
@@ -242,6 +254,23 @@ def test_status_forwards_remote_config_error_details(
         assert "errorStatus" not in body
     else:
         assert body["errorStatus"] == expected_status
+
+
+def test_get_last_error_reflects_recorded_failure_even_when_cached_present(monkeypatch):
+    from agent_gateway.auth import remote_config
+
+    cached = remote_config.parse_config({"is_effective": True})
+    remote_config.set_config_for_test(cached)
+    assert remote_config.get_last_error() is None
+
+    monkeypatch.setattr(
+        remote_config,
+        "requests_request",
+        lambda *args, **kwargs: (_ for _ in ()).throw(requests.exceptions.Timeout("timed out")),
+    )
+    assert remote_config._fetch("https://example.test/config", cached) is cached
+    last_error = remote_config.get_last_error()
+    assert last_error == remote_config.RemoteConfigError(status=0, code="network_error")
 
 
 def test_status_clears_remote_config_error_after_recovery(client, monkeypatch):
