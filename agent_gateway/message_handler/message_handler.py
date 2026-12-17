@@ -1877,13 +1877,24 @@ class MessageHandler(ABC):
         session_mode: str,
         snapshot: dict[str, asyncio.Task],
     ) -> None:
-        """Confirm the Team pause before touching its stream consumers or UI state."""
+        """Confirm the Team pause before touching its stream consumers or UI state.
+
+        The AgentServer response is the only source of truth for pause state.
+        Only team consumers are cancelled after the backend confirms that the
+        work actually stopped, and the user-facing pause copy is normalized
+        (issue 8378).
+        """
         pause_task = asyncio.current_task()
 
         def is_current() -> bool:
             return not msg.session_id or self._pending_team_pauses.get(msg.session_id) is pause_task
 
-        resp = await self._send_interrupt_to_agent(env)
+        resp = await self._send_interrupt_to_agent(
+            env,
+            channel_id=msg.channel_id,
+            session_id=msg.session_id,
+            metadata=msg.metadata if isinstance(msg.metadata, dict) else None,
+        )
         payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
         params = env.params if isinstance(env.params, dict) else {}
         metadata = dict(msg.metadata) if isinstance(msg.metadata, dict) else {}
@@ -1919,6 +1930,13 @@ class MessageHandler(ABC):
         message = payload.get("message") if reported else None
         if not isinstance(message, str) or not message.strip():
             message = None
+        if (
+            success
+            and message == "团队已暂停"
+            and payload.get("work_stopped") is True
+            and payload.get("resumable") is True
+        ):
+            message = "任务已暂停"
         outcome = payload.get("outcome") if reported else None
         if not success:
             logger.warning(
@@ -1960,6 +1978,126 @@ class MessageHandler(ABC):
             work_stopped=True, resumable=resumable if isinstance(resumable, bool) else has_active_task,
             outcome=outcome,
             should_publish=session_still_idle,
+        )
+
+    @staticmethod
+    def _normalize_pause_payload_for_client(payload: dict) -> dict:
+        """Keep backend state authoritative; only normalize the user-facing copy."""
+        normalized = dict(payload)
+        if (
+            normalized.get("intent") == "pause"
+            and normalized.get("success") is True
+            and normalized.get("work_stopped") is True
+            and normalized.get("resumable") is True
+            and normalized.get("message") == "团队已暂停"
+        ):
+            normalized["message"] = "任务已暂停"
+        return normalized
+
+    @staticmethod
+    def _pause_was_applied(resp: "AgentResponse | None") -> bool:
+        """Whether AgentServer confirmed that the pause stopped the work."""
+        if resp is None or not getattr(resp, "ok", False):
+            return False
+        payload = getattr(resp, "payload", None)
+        if not isinstance(payload, dict):
+            # Compatibility with legacy responses and test doubles that only
+            # provide ``ok``.
+            return True
+        if payload.get("success") is False:
+            return False
+        if "work_stopped" in payload:
+            return payload.get("work_stopped") is True
+        return True
+
+    async def _publish_pause_result(
+        self,
+        msg: "Message",
+        resp: "AgentResponse | None",
+    ) -> None:
+        """Publish exactly one pause result from the AgentServer response."""
+        payload = (
+            resp.payload
+            if resp is not None and isinstance(getattr(resp, "payload", None), dict)
+            else {}
+        )
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else None
+
+        if (
+            resp is not None
+            and getattr(resp, "ok", False)
+            and payload.get("event_type") == "chat.interrupt_result"
+        ):
+            normalized_payload = self._normalize_pause_payload_for_client(payload)
+            if normalized_payload == payload:
+                forwarded = resp
+            else:
+                try:
+                    forwarded = replace(resp, payload=normalized_payload)
+                except (TypeError, ValueError):
+                    forwarded = SimpleNamespace(
+                        request_id=getattr(resp, "request_id", msg.id),
+                        channel_id=getattr(resp, "channel_id", msg.channel_id),
+                        ok=getattr(resp, "ok", True),
+                        payload=normalized_payload,
+                        metadata=getattr(resp, "metadata", None),
+                        agent_ref=getattr(resp, "agent_ref", None),
+                    )
+            out = self._response_to_message(
+                forwarded,
+                msg.session_id,
+                request_metadata=metadata,
+                app_id=msg.app_id or "",
+            )
+            operation = get_message_trace(msg)
+            if operation is not None:
+                attach_message_trace(out, operation)
+            await self.publish_robot_messages(out)
+            logger.info(
+                "[MessageHandler] 已转发 AgentServer 暂停结果: request_id=%s ok=%s "
+                "success=%s work_stopped=%s resumable=%s outcome=%s ws_id=%s",
+                getattr(resp, "request_id", msg.id),
+                getattr(resp, "ok", None),
+                normalized_payload.get("success"),
+                normalized_payload.get("work_stopped"),
+                normalized_payload.get("resumable"),
+                normalized_payload.get("outcome"),
+                (metadata or {}).get("ws_id", ""),
+            )
+            return
+
+        if resp is None or not getattr(resp, "ok", False):
+            error_message = (
+                payload.get("error")
+                or payload.get("message")
+                or "任务暂停失败"
+            )
+            await self._send_interrupt_result_notification(
+                msg.id,
+                msg.channel_id,
+                msg.session_id,
+                "pause",
+                message=str(error_message),
+                success=False,
+                metadata=metadata,
+            )
+            return
+
+        # Legacy fallback: retain compatibility for non-structured responses
+        # and existing tests whose AgentServer stand-in has no payload.
+        has_active_task = any(
+            self._stream_sessions.get(rid) == msg.session_id and not task.done()
+            for rid, task in list(self._stream_tasks.items())
+        )
+        await self._send_interrupt_result_notification(
+            msg.id,
+            msg.channel_id,
+            msg.session_id,
+            "pause",
+            message=payload.get("message"),
+            success=bool(payload.get("success", True)),
+            has_active_task=payload.get("has_active_task", has_active_task),
+            metadata=metadata,
         )
 
     async def _cancel_agent_work_for_session(
@@ -7336,11 +7474,11 @@ class MessageHandler(ABC):
     ) -> "AgentResponse | None":
         """Fire-and-forget: 发送中断到 AgentServer，不阻塞转发循环.
 
-        返回 AgentServer 的响应，调用方（如 pause 治理）可据此确认中断
-        是否被接受；请求失败时返回 ``None``。其余既有调用方忽略返回值，
-        行为不变。
-        同时把响应里的 ``cancelled_tools`` 转成 ``chat.tool_result``，否则前端 tool 卡片会一直转圈，
-        直到刷新历史才看到 ``[Interrupted]``.
+        返回 AgentServer 的响应，调用方（如 pause 治理）可据此发布权威
+        ``interrupt_result`` 并确认中断是否被接受；请求失败时返回 ``None``。
+        其余既有调用方忽略返回值，行为不变。
+        同时把响应里的 ``cancelled_tools`` 转成 ``chat.tool_result``，否则前端
+        tool 卡片会一直转圈，直到刷新历史才看到 ``[Interrupted]``.
         """
         try:
             resp = await self._send_non_stream_agent_request(env)
@@ -7349,7 +7487,8 @@ class MessageHandler(ABC):
                 resp.request_id, resp.ok,
             )
             await self._finish_cancelled_cron_session_runs(env, resp)
-            payload = resp.payload if isinstance(resp.payload, dict) else {}
+            payload = getattr(resp, "payload", None)
+            payload = payload if isinstance(payload, dict) else {}
             ch = (channel_id or getattr(env, "channel", None) or "").strip()
             sid = (session_id or getattr(env, "session_id", None) or "").strip()
             if ch and sid and payload.get("cancelled_tools"):
