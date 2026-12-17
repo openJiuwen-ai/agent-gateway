@@ -1102,6 +1102,8 @@ async def test_fire_and_forget_cancel_drops_stream_after_interrupt(
         _FakeAgentClient.sent_requests.append(env)
         interrupt_started.set()
         await release_interrupt.wait()
+        # 中断响应已返回、teardown 尚未启动时流必须仍存活（覆盖完整先达后断窗口）
+        stream_cancelled_at_interrupt.append(stream_task.cancelled())
         return SimpleNamespace(
             request_id="interrupt-1",
             channel_id="feishu_enterprise",
@@ -1125,6 +1127,70 @@ async def test_fire_and_forget_cancel_drops_stream_after_interrupt(
 
         release_interrupt.set()
         await asyncio.gather(*list(handler._fire_and_forget_tasks))
+        # 第二采样点在响应返回时刻（teardown 前）记录；两时刻流都未拆
+        assert stream_cancelled_at_interrupt == [False, False]
+        assert stream_task.cancelled() is True
+        assert "req-old" not in handler._stream_tasks
+        out = await handler.consume_robot_messages(timeout=0)
+        assert out is not None
+        assert out.payload["event_type"] == "chat.interrupt_result"
+        assert out.payload["success"] is True
+    finally:
+        if not stream_task.done():
+            stream_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await stream_task
+
+
+@pytest.mark.asyncio
+async def test_await_cancel_keeps_stream_alive_until_interrupt_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """生产 intent=cancel 路径（默认 await + cancel_gateway_tasks=True）：
+
+    中断请求返回前本地流任务必须保持存活（先达后断），响应返回后才拆流。
+    """
+    handler = _TestMessageHandler.create()
+    interrupt_started = asyncio.Event()
+    release_interrupt = asyncio.Event()
+    stream_cancelled_at_interrupt: list[bool] = []
+
+    async def _park() -> None:
+        await asyncio.Event().wait()
+
+    stream_task = asyncio.create_task(_park())
+    handler._stream_tasks["req-old"] = stream_task
+    handler._stream_sessions["req-old"] = "sess-1"
+
+    async def blocked_send(env: object) -> SimpleNamespace:
+        stream_cancelled_at_interrupt.append(stream_task.cancelled())
+        _FakeAgentClient.sent_requests.append(env)
+        interrupt_started.set()
+        await release_interrupt.wait()
+        # 响应返回、teardown 未启动时流必须仍存活（完整先达后断窗口）
+        stream_cancelled_at_interrupt.append(stream_task.cancelled())
+        return SimpleNamespace(
+            request_id="interrupt-1",
+            channel_id="feishu_enterprise",
+            ok=True,
+            payload={"event_type": "chat.interrupt_result", "success": True},
+            metadata=None,
+        )
+
+    monkeypatch.setattr(_FakeAgentClient, "send_request", staticmethod(blocked_send))
+    try:
+        task = asyncio.create_task(
+            handler._cancel_agent_work_for_session(_control_message(), "sess-1")
+        )
+        await interrupt_started.wait()
+        assert stream_cancelled_at_interrupt == [False]
+        assert stream_task.cancelled() is False
+        assert "req-old" in handler._stream_tasks
+        assert await handler.consume_robot_messages(timeout=0) is None
+
+        release_interrupt.set()
+        assert await task is True
+        assert stream_cancelled_at_interrupt == [False, False]
         assert stream_task.cancelled() is True
         assert "req-old" not in handler._stream_tasks
         out = await handler.consume_robot_messages(timeout=0)
