@@ -30,7 +30,9 @@ def is_runtime_agent_client(client: Any) -> bool:
     return getattr(client, "agent_client_mode", None) == "runtime"
 
 
-def validate_agent_client_configuration(config: dict[str, Any], *, mode: str) -> None:
+def validate_agent_client_configuration(
+    config: dict[str, Any], *, mode: str, enterprise: bool | None = None,
+) -> None:
     """在扩展加载前拒绝不成立/互相冲突的客户端选择。
 
     两类错误都在启动期暴露，而不是等第一个请求才失败：
@@ -45,9 +47,11 @@ def validate_agent_client_configuration(config: dict[str, Any], *, mode: str) ->
             raise AgentClientModeError(
                 f"GATEWAY_AGENT_CLIENT_MODE=runtime conflicts with gateway.agent_client.type={selected}"
             )
-        from agent_gateway.enterprise.edition import is_enterprise
+        if enterprise is None:
+            from agent_gateway.enterprise.edition import is_enterprise
 
-        if not is_enterprise():
+            enterprise = is_enterprise()
+        if not enterprise:
             raise AgentClientModeError(
                 "GATEWAY_AGENT_CLIENT_MODE=runtime 仅支持企业版，启动失败。"
                 "个人版没有 config.*/models.* 的南向端点，配置面板会不可用；"

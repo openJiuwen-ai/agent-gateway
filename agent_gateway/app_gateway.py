@@ -37,7 +37,7 @@ def _mark_startup_import_phase(stage: str) -> None:
 
 from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import Message
-from agent_gateway.common.protocol_methods import ReqMethod, register_edition_req_methods
+from agent_gateway.common.protocol_methods import ReqMethod
 
 # --- Early --dotenv parsing (before jiuwenswarm imports) ---
 from agent_gateway.startup.bootstrap import (
@@ -90,8 +90,6 @@ _mark_startup_import_phase("gateway_core_imports_loaded")
 _mark_startup_import_phase("logging_configured")
 
 apply_group_environment(_mark_startup_import_phase)
-
-register_edition_req_methods()
 
 logger = logging.getLogger("gateway")
 
