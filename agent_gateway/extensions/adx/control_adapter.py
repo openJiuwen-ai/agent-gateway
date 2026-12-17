@@ -87,9 +87,11 @@ class AdxControl(ManagedSandboxControl):
             trace_id=request.trace_id,
         )
 
-    async def verify_generation(self, sandbox: SandboxInfo, *, generation: str, deadline: float) -> None:
+    async def verify_generation(
+        self, sandbox: SandboxInfo, *, generation: str, deadline: float, trace_id: str | None = None,
+    ) -> None:
         await self.backend.wait_until_running(
-            sandbox.sandbox_id, expected_generation=generation, deadline=deadline,
+            sandbox.sandbox_id, expected_generation=generation, deadline=deadline, trace_id=trace_id,
             confirmed_runtime_id=sandbox.metadata.get("runtime_id"),
         )
 

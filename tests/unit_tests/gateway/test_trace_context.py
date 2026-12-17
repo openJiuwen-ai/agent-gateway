@@ -7,6 +7,7 @@ import pytest
 from agent_gateway import telemetry
 from agent_gateway.trace_context import (
     current_trace_id,
+    normalize_outbound_trace_flags,
     outbound_trace_headers,
     resolve_trace_id,
     trace_context_from_headers,
@@ -117,24 +118,21 @@ def test_outbound_headers_keep_explicit_and_current_on_the_same_key(monkeypatch)
 @pytest.mark.parametrize("flags,expected", [("03", "01"), ("01", "01"), ("07", "01"),
                                            ("02", "00"), ("00", "00"), ("ff", "01")])
 def test_adx_traceparent_keeps_only_the_sampled_bit(flags, expected) -> None:
-    """ADX only accepts trace-flags of exactly 01.
-
-    The OTel SDK also sets 0x02 (random trace id, W3C Trace Context Level 2),
-    which makes ADX discard the whole traceparent and derive its own trace, so
-    ADX spans never join the Gateway trace. Nothing here reads that flag.
-    """
-    from agent_gateway.trace_context import _normalize_outbound_trace_flags
-
     traceparent = f"00-{'a' * 32}-{'b' * 16}-{flags}"
-    assert _normalize_outbound_trace_flags(traceparent) == f"00-{'a' * 32}-{'b' * 16}-{expected}"
+    assert normalize_outbound_trace_flags(traceparent) == f"00-{'a' * 32}-{'b' * 16}-{expected}"
 
 
-def test_adx_traceparent_leaves_malformed_values_alone() -> None:
-    from agent_gateway.trace_context import _normalize_outbound_trace_flags
-
-    assert _normalize_outbound_trace_flags("garbage") == "garbage"
-    assert _normalize_outbound_trace_flags("00-" + "a" * 32 + "-" + "b" * 16 + "-zz") == (
-        "00-" + "a" * 32 + "-" + "b" * 16 + "-zz")
+@pytest.mark.parametrize("value", [
+    "garbage",
+    f"00-{HEX}-{'b' * 16}-zz",
+    f"00-{HEX}-{'b' * 16}-3",
+    f"00-{HEX}-{'b' * 16}-003",
+    f"00-{'0' * 32}-{'b' * 16}-03",
+    f"00-{HEX}-{'0' * 16}-03",
+    f"01-{HEX}-{'b' * 16}-03",
+])
+def test_traceparent_leaves_malformed_and_unknown_versions_alone(value) -> None:
+    assert normalize_outbound_trace_flags(value) == value
 
 
 def test_outbound_traceparent_keeps_the_real_parent_and_drops_the_extra_flag(monkeypatch) -> None:

@@ -15,6 +15,7 @@ from e2a.models import E2AEnvelope
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import ReqMethod
 
+from agent_gateway import telemetry
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import _proxy_http
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed,
@@ -171,6 +172,7 @@ class FakeAdxControlClient:
     async def wait_until_running(
         self, instance_id: str, *, expected_generation: str | None = None,
         deadline: float | None = None, confirmed_runtime_id: str | None = None,
+        trace_id: str | None = None,
     ) -> dict:
         self.wait_running_calls.append(instance_id)
         while True:
@@ -1830,7 +1832,7 @@ async def test_stale_failed_runtime_keeps_unfinished_create_attempt() -> None:
         )
     runtime = (await manager.list_user_agents("u1"))[0]
 
-    async def noop_create() -> SandboxInfo:
+    async def noop_create(trace_id) -> SandboxInfo:
         return SandboxInfo(sandbox_id="unused", metadata={})
 
     async with client._sandbox_lifecycle(sandbox_name("u1", "opencode")) as lifecycle:
@@ -2115,13 +2117,12 @@ async def test_sandbox_probe_reclaims_missing_instance(monkeypatch) -> None:
     AgentApiError("platform unavailable"),
     TimeoutError("query timeout"),
 ])
-async def test_sandbox_probe_skips_transient_query_errors(monkeypatch, error) -> None:
+async def test_sandbox_probe_skips_transient_query_errors(monkeypatch, error, caplog) -> None:
     manager = AgentManager()
     client = _router_client(FakeAdxControlClient(), agent_manager=manager)
-    await manager.get_or_create_agent(
-        "u1", "jiuwenswarm", creator=_ready_creator,
-    )
-    manager.increment_user_connections("u1")
+    for user in ("u1", "u2"):
+        await manager.get_or_create_agent(user, "jiuwenswarm", creator=_ready_creator)
+        manager.increment_user_connections(user)
     monkeypatch.setattr(
         client._managed_control, "query",
         AsyncMock(side_effect=error),
@@ -2131,6 +2132,11 @@ async def test_sandbox_probe_skips_transient_query_errors(monkeypatch, error) ->
     try:
         assert await client._probe_ready_sandboxes_once() == 0
         delete.assert_not_awaited()
+        warning, = _events(caplog, "sandbox.probe.query_failed")
+        assert warning.levelno == logging.WARNING
+        assert "failed=2" in warning.getMessage()
+        assert "timeouts=" + ("2" if isinstance(error, TimeoutError) else "0") in warning.getMessage()
+        assert "user_id" not in warning.getMessage()
     finally:
         await client.shutdown()
 
@@ -5226,9 +5232,12 @@ async def test_ambiguous_create_timeout_replays_only_the_same_name(tmp_path, rec
                 raise AgentTimeoutError('response lost')
             return SandboxInfo(deterministic_agent_instance_id('default', kwargs['name']))
 
-        async def wait_until_running(self, candidate, *, expected_generation, deadline, confirmed_runtime_id=None):
+        async def wait_until_running(
+            self, candidate, *, expected_generation, deadline, confirmed_runtime_id=None, trace_id=None,
+        ):
             assert candidate == deterministic_agent_instance_id('default', posts[0]['name'])
             assert expected_generation == posts[0]['env_vars'][AGENT_GENERATION_ENV]
+            assert trace_id == posts[0]["trace_id"]
             return {'status': 'running'}
 
         async def disconnect(self):
@@ -5437,9 +5446,9 @@ def recovery_router(tmp_path, monkeypatch):
     return build
 
 
-async def _create_recovery_runtime(router):
+async def _create_recovery_runtime(router, *, trace_id=None):
     return await router._agent_manager.get_or_create_agent(
-        "user", "jiuwenswarm", creator=router._create_agent,
+        "user", "jiuwenswarm", creator=router._create_agent, trace_id=trace_id,
     )
 
 
@@ -5657,7 +5666,7 @@ async def test_exhausted_retirement_recovers_after_manual_delete(recovery_router
     router, frontend, _ = recovery_router()
     frontend.get_agent_info = AsyncMock(side_effect=AgentNotFoundError("gone"))
 
-    async def create():
+    async def create(trace_id):
         return SandboxInfo("new-sbx", metadata={})
 
     try:
@@ -5863,7 +5872,9 @@ async def test_rate_limited_replay_keeps_the_original_attempt(recovery_router):
         await router.shutdown()
 
 
-async def test_auto_resume_retry_limit_preserves_attempt_for_next_request(recovery_router):
+@pytest.mark.parametrize("next_trace_id", [None, "caller-B"])
+async def test_auto_resume_retry_limit_preserves_attempt_for_next_request(recovery_router, monkeypatch, next_trace_id):
+    monkeypatch.setattr(telemetry, "_runtime", None)
     router, frontend, _ = recovery_router()
     posts = []
     recovered = False
@@ -5879,18 +5890,55 @@ async def test_auto_resume_retry_limit_preserves_attempt_for_next_request(recove
     frontend.create_sandbox.side_effect = create
     try:
         with pytest.raises(AgentRebuildPending, match="rate limited"):
-            await _create_recovery_runtime(router)
+            await _create_recovery_runtime(router, trace_id="caller-A")
         assert len(posts) == _AUTO_RESUME_MAX_RETRIES + 1
+        assert all(post["trace_id"] == "caller-A" for post in posts)
         lifecycle = router._sandbox_lifecycles["user+jiuwenswarm"]
         assert lifecycle.attempt is not None
         assert frontend.delete_sandbox.await_count == 0
 
         recovered = True
-        runtime = await _create_recovery_runtime(router)
+        runtime = await _create_recovery_runtime(router, trace_id=next_trace_id)
         assert runtime.is_ready()
         assert len(posts) == _AUTO_RESUME_MAX_RETRIES + 2
-        assert all(post == posts[0] for post in posts)
+        assert all(post == posts[0] for post in posts[:-1])
+        assert posts[-1] == {**posts[0], "trace_id": next_trace_id}
+        assert frontend.wait_until_running.await_args.kwargs["trace_id"] == next_trace_id
         assert lifecycle.attempt is None
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.parametrize("next_trace_id", [None, "caller-B"])
+async def test_resume_wait_does_not_log_the_first_callers_trace(recovery_router, monkeypatch, caplog, next_trace_id):
+    """The instance already exists. Only readiness polling belongs to the new caller."""
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    router, frontend, _ = recovery_router()
+
+    async def create(**kwargs):
+        if frontend.create_sandbox.await_count == 1:
+            raise AgentTimeoutError("response lost")
+        return SandboxInfo(
+            deterministic_agent_instance_id("default", kwargs["name"]),
+            metadata={"trace_id": kwargs["trace_id"], "runtime_id": "original-runtime"},
+        )
+
+    frontend.create_sandbox.side_effect = create
+    frontend.wait_until_running.side_effect = AgentApiError("unavailable", status_code=503)
+    try:
+        with pytest.raises(AgentRebuildPending):
+            await _create_recovery_runtime(router, trace_id="caller-A")
+        frontend.wait_until_running.side_effect = None
+        with caplog.at_level(logging.INFO):
+            runtime = await _create_recovery_runtime(router, trace_id=next_trace_id)
+        assert frontend.create_sandbox.await_count == 2
+        assert runtime.info.metadata["sandbox"]["trace_id"] == "caller-A"
+        assert frontend.wait_until_running.await_args.kwargs["trace_id"] == next_trace_id
+        assert frontend.wait_until_running.await_args.kwargs["confirmed_runtime_id"] == "original-runtime"
+        event, = _events(caplog, "sandbox.create.ok")
+        assert "caller-A" not in event.getMessage()
+        if next_trace_id:
+            assert f"trace_id={next_trace_id}" in event.getMessage()
     finally:
         await router.shutdown()
 
@@ -5904,7 +5952,7 @@ async def test_auto_resume_shares_deadline_and_stops_overdue_backoff(
     async with router._sandbox_lifecycle("user+jiuwenswarm") as lifecycle:
         attempt = _SandboxAttempt("generation", "instance", AsyncMock())
 
-        async def pending(lifecycle_arg, attempt_arg, deadline):
+        async def pending(lifecycle_arg, attempt_arg, deadline, *, trace_id=None):
             deadlines.append(deadline)
             lifecycle_arg.attempt = attempt_arg
             raise AgentRebuildPending("pending", resume_same_attempt=True)

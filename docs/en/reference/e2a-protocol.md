@@ -173,6 +173,22 @@ The gateway tracks in-flight ACP prompts by `sessionId`. Different sessions can 
 | `session_id` | string / null | Session |
 | `message_id` | string / null | Platform or A2A message id; do not conflate with `request_id` |
 | `is_stream` | boolean | Streamed response or not |
+| `traceparent` | string / null | Top-level W3C trace context used by AgentServer to identify the upstream call |
+
+#### Gateway delivery to AgentServer
+
+On an appliance, each sampled user request sent over WebSocket gets one `gw.e2a.request` CLIENT span
+per call. The wire envelope's `traceparent` identifies that span. A typical trace follows
+`gw.session.message` → `gw.e2a.request` → AgentServer execution span.
+Derived calls such as channel configuration sync reuse their existing `gw.agent.request` span.
+Filter either kind of call by `rpc.system=e2a` and `rpc.method`.
+
+Delivery time includes waiting for the send lock, writing the request and awaiting the response.
+Unary delivery ends after parsing the reply. Streaming delivery records `response.first` on the first
+frame and ends at the first frame with `is_complete=true`, excluding the grace period for late frames.
+The entry span continues to track writes to the user. Unsampled requests retain their sampling decision.
+Without an associated Gateway request, the transport preserves the envelope's existing trace fields
+and does not start a root span.
 
 ### 4.2 `provenance` (`E2AProvenance`)
 

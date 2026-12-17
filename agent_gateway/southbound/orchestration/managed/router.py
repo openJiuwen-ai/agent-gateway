@@ -137,7 +137,7 @@ from agent_gateway.southbound.control.managed import ManagedSandboxControl, Sand
 from agent_gateway.southbound.data.managed_websocket import ManagedWebSocketPool
 from agent_gateway.telemetry import (
     TraceOperation, bind_request_trace, current_request_trace, current_trace_env,
-    start_gateway_trace, trace_operation, bind_cleanup_trace, current_cleanup_trace,
+    start_gateway_trace, trace_operation, unsampled_background_trace, bind_cleanup_trace, current_cleanup_trace,
     get_cleanup_result, record_cleanup_result,
 )
 from agent_gateway.trace_context import current_trace_id
@@ -213,7 +213,7 @@ class _PreparationTrace:
 class _SandboxAttempt:
     generation: str
     deterministic_id: str
-    create: Callable[[], Awaitable[SandboxInfo]]
+    create: Callable[[str | None], Awaitable[SandboxInfo]]
     sandbox: SandboxInfo | None = None
     uncertain_attempts: int = 0
 
@@ -2082,7 +2082,8 @@ class ManagedRouter(SouthboundAgentClient):
                         user_id, session_id, agent_type, instance_id, "generation_changed",
                     )
                     return
-                await self._get_ws_client(runtime)
+                with unsampled_background_trace("gw.agent.ws.pre_reconnect"):
+                    await self._get_ws_client(runtime)
             log_agentos(
                 logger,
                 logging.INFO,
@@ -3477,6 +3478,15 @@ class ManagedRouter(SouthboundAgentClient):
             *(self._probe_one(runtime, sem) for runtime in candidates),
             return_exceptions=True,
         )
+        # Probes are unsampled. Keep one diagnostic per failed pass, even
+        # during an outage affecting every instance on the appliance.
+        failures = [result for result in results if isinstance(result, Exception)]
+        if failures:
+            log_agentos(
+                logger, logging.WARNING, "sandbox.probe.query_failed",
+                candidates=len(candidates), failed=len(failures),
+                timeouts=sum(isinstance(exc, (AgentTimeoutError, TimeoutError)) for exc in failures),
+            )
         return sum(1 for result in results if result is True)
 
     async def _probe_one(self, runtime: AgentRuntime, sem: asyncio.Semaphore) -> bool:
@@ -3491,11 +3501,12 @@ class ManagedRouter(SouthboundAgentClient):
                 return False
             try:
                 async with asyncio.timeout(_SANDBOX_PROBE_QUERY_TIMEOUT_SECONDS):
-                    view = await self._managed_control.query(sandbox_id)
+                    with unsampled_background_trace("gw.agent.sandbox.probe"):
+                        view = await self._managed_control.query(sandbox_id)
             except AgentNotFoundError:
                 reason = "not_found"
             except (AgentApiError, TimeoutError):
-                return False
+                raise  # Count at the pass boundary. An uncertain state never triggers cleanup.
             except Exception:  # noqa: BLE001 - probe is best-effort
                 logger.debug(
                     "[AgentOS] sandbox probe query failed: user_id=%s sandbox_id=%s",
@@ -3503,7 +3514,7 @@ class ManagedRouter(SouthboundAgentClient):
                     sandbox_id,
                     exc_info=True,
                 )
-                return False
+                raise
             else:
                 if not isinstance(view, dict):
                     return False
@@ -4090,10 +4101,11 @@ class ManagedRouter(SouthboundAgentClient):
 
     async def _post_sandbox_attempt(
         self, lifecycle: _SandboxLifecycle, attempt: _SandboxAttempt, deadline: float,
+        *, trace_id: str | None = None,
     ) -> None:
         try:
             async with asyncio.timeout_at(deadline):
-                attempt.sandbox = await attempt.create()
+                attempt.sandbox = await attempt.create(trace_id)
         except (TimeoutError, AgentTimeoutError, AgentCreateUncertainError) as exc:
             await self._replay_or_fail_uncertain_create(lifecycle, attempt, exc)
         except AgentRequestNotSentError as exc:
@@ -4131,13 +4143,15 @@ class ManagedRouter(SouthboundAgentClient):
         lifecycle: _SandboxLifecycle,
         attempt: _SandboxAttempt,
         deadline: float,
+        *,
+        trace_id: str | None = None,
     ) -> SandboxInfo:
         if not lifecycle.retired_instance and lifecycle.attempt is None:
             try:
                 # The initial create keeps the backend's own timeout. The shared
                 # resume budget starts constraining work only after an attempt
                 # exists, so wait_running settings cannot cancel a slow create.
-                return await attempt.create()
+                return await attempt.create(trace_id)
             except AgentRequestNotSentError as exc:
                 lifecycle.attempt = attempt
                 raise AgentRebuildPending(
@@ -4173,7 +4187,7 @@ class ManagedRouter(SouthboundAgentClient):
                 await self._wait_for_retired_sandbox(lifecycle, deadline)
             # Environment derives the instance ID from the name and returns the existing instance
             # on a repeated create (AGENT_REUSE_EXISTING_INSTANCE), so a replay cannot start a second one.
-            await self._post_sandbox_attempt(lifecycle, attempt, deadline)
+            await self._post_sandbox_attempt(lifecycle, attempt, deadline, trace_id=trace_id)
         sandbox = attempt.sandbox
         if sandbox.sandbox_id == lifecycle.retired_instance:
             # A delayed DELETE still targets this ID even if its marker
@@ -4181,7 +4195,7 @@ class ManagedRouter(SouthboundAgentClient):
             raise AgentRebuildPending("AGENT_REBUILD_PENDING: replacement reused the retired sandbox ID")
         try:
             await self._managed_control.verify_generation(
-                sandbox, generation=attempt.generation, deadline=deadline,
+                sandbox, generation=attempt.generation, deadline=deadline, trace_id=trace_id,
             )
         except AgentGenerationMismatchError as exc:
             # Each generation has its own name. A mismatch cannot establish
@@ -4219,6 +4233,7 @@ class ManagedRouter(SouthboundAgentClient):
         *,
         agent_info: AgentInfo,
         operation: TraceOperation | None,
+        trace_id: str | None = None,
     ) -> SandboxInfo:
         """Resume a safe attempt inside the current request and one shared budget."""
         loop = asyncio.get_running_loop()
@@ -4227,7 +4242,7 @@ class ManagedRouter(SouthboundAgentClient):
         backoff = _AUTO_RESUME_INITIAL_BACKOFF_SECONDS
         while True:
             try:
-                sandbox = await self._provision_sandbox(lifecycle, attempt, deadline)
+                sandbox = await self._provision_sandbox(lifecycle, attempt, deadline, trace_id=trace_id)
             except AgentRebuildPending as exc:
                 if not exc.resume_same_attempt or lifecycle.attempt is not attempt:
                     raise
@@ -4457,7 +4472,9 @@ class ManagedRouter(SouthboundAgentClient):
             **current_trace_env(),
         }
 
-        async def _create_sandbox_once() -> SandboxInfo:
+        # The saved attempt can outlive its caller. Only the body is frozen:
+        # every HTTP exchange belongs to the request executing the attempt.
+        async def _create_sandbox_once(request_trace_id: str | None) -> SandboxInfo:
             request = SandboxCreateRequest(
                 namespace=namespace,
                 name=physical_name,
@@ -4466,7 +4483,7 @@ class ManagedRouter(SouthboundAgentClient):
                 env_vars=create_env_vars,
                 builtin=agent_info.agent_type == BUILTIN_AGENT_TYPE,
                 web_port=web_port,
-                trace_id=trace_id or None,
+                trace_id=request_trace_id,
             )
             if not lifecycle.retired_instance and lifecycle.attempt is None:
                 existing = await self._managed_control.find_reusable(
@@ -4480,6 +4497,7 @@ class ManagedRouter(SouthboundAgentClient):
         try:
             async with self._sandbox_lifecycle(logical_name) as lifecycle:
                 candidate = lifecycle.shared_sandbox
+                previous_sandbox = lifecycle.attempt.sandbox if lifecycle.attempt else candidate
                 reusable = False
                 if (candidate is not None
                         and lifecycle.provisioned_instance == candidate.sandbox_id
@@ -4501,7 +4519,7 @@ class ManagedRouter(SouthboundAgentClient):
                         generation, deterministic_agent_instance_id(namespace, physical_name), _create_sandbox_once,
                     )
                     sandbox = await self._provision_sandbox_with_auto_resume(
-                        lifecycle, attempt, agent_info=agent_info, operation=operation,
+                        lifecycle, attempt, agent_info=agent_info, operation=operation, trace_id=trace_id or None,
                     )
                     lifecycle.shared_sandbox = sandbox if sandbox.sandbox_id == attempt.deterministic_id else None
                     lifecycle.shared_sandbox_owner = agent_info.agent_id if lifecycle.shared_sandbox else ""
@@ -4523,6 +4541,11 @@ class ManagedRouter(SouthboundAgentClient):
             }
         )
         agent_info.status = AgentStatus.READY
+        # When only readiness was resumed, the stored sandbox metadata still
+        # identifies the original creator, not the caller completing this step.
+        completion_trace_id = trace_id or current_trace_id()
+        if not completion_trace_id and sandbox is not previous_sandbox:
+            completion_trace_id = str(sandbox.metadata.get("trace_id") or "")
         log_agentos(
             logger,
             logging.INFO,
@@ -4533,7 +4556,7 @@ class ManagedRouter(SouthboundAgentClient):
             agent_type=agent_info.agent_type,
             instance=instance_id,
             latency_ms=latency_ms,
-            trace_id=str(sandbox.metadata.get("trace_id") or ""),
+            trace_id=completion_trace_id,
             # Resources actually sent in runtime_spec (builtin: env/etcd; 3rd: registry).
             cpu=runtime_spec.get("cpu"),
             memory=runtime_spec.get("memory"),

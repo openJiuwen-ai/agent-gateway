@@ -40,6 +40,7 @@ from agent_gateway.telemetry import (
     release_response_trace, retain_request_continuation, trace_stage,
 )
 from agent_gateway.channel_manager.base import ChannelType
+from agent_gateway.common.client.agent_client import is_failed_agent_chunk
 from agent_gateway.common.hooks_config import load_hooks_config
 from agent_gateway.common.host_services import (
     install_runtime_wake_handler,
@@ -3561,14 +3562,6 @@ class MessageHandler(ABC):
             return
         attach_message_trace(msg, owner)
 
-    @staticmethod
-    def _is_failed_chunk(chunk: object) -> bool:
-        """Whether a stream chunk represents a failed response."""
-        if getattr(chunk, "ok", True) is False:
-            return True
-        payload = getattr(chunk, "payload", None)
-        return isinstance(payload, dict) and payload.get("event_type") == "chat.error"
-
     async def publish_robot_messages(
         self, msg: "Message", *, should_publish: Callable[[], bool] | None = None,
     ) -> bool:
@@ -6867,7 +6860,7 @@ class MessageHandler(ABC):
             async for chunk in self.agent_client.send_request_stream(env):
                 _proc_count += 1
                 operation = getattr(env, "_gateway_trace_operation", None)
-                if operation is not None and self._is_failed_chunk(chunk):
+                if operation is not None and is_failed_agent_chunk(chunk):
                     operation.record_outcome("failed")
                 if _proc_count <= 3:
                     _pl = getattr(chunk, "payload", None) or {}

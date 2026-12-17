@@ -40,6 +40,7 @@ from agent_gateway.southbound.orchestration.managed.agent_manager import (
     format_failure,
 )
 from agent_gateway.southbound.orchestration.managed.router import ManagedRouter, resolve_agent_workspace, sandbox_name
+from agent_gateway.trace_context import outbound_trace_headers
 
 
 logger = logging.getLogger(__name__)
@@ -118,8 +119,13 @@ class AdxRouterClient(AdxFileMixin, SouthboundAgentClient):
         # Control, data, SSH and web-proxy traffic all go to the ingress URL.
         self.ingress_ssl_context = ClientTLS.from_env("adx").ssl_context(config.ingress_url)
         settings = config.router
-        if ws_client_factory is None and self.ingress_ssl_context is not None:
-            ws_client_factory = partial(WebSocketAgentServerClient, ssl_context=self.ingress_ssl_context)
+        if ws_client_factory is None:
+            ws_client_factory = partial(
+                WebSocketAgentServerClient, ssl_context=self.ingress_ssl_context,
+                # The transport replaces the router parent with gw.agent.ws.connect.
+                # Keep only the sampled bit on the final ADX handshake too.
+                inject_handshake_trace=outbound_trace_headers,
+            )
         if registry_client is None:
             endpoints = [settings.registry.endpoint] if settings.registry.endpoint else []
             registry_client = RegistryClient(

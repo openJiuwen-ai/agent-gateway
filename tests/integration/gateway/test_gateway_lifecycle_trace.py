@@ -7,7 +7,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
@@ -56,7 +56,7 @@ async def test_gateway_startup_sweep_tracing_is_configured_before_connect(monkey
     from agent_gateway.common import config
     from agent_gateway.extensions.agentos.agentos_router.registry_client import InstanceRecord
     from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
-    from agent_gateway.extensions.manager import ExtensionManager
+    from agent_gateway.southbound.orchestration.managed.agent_manager import AgentManager
 
     class StopAfterSweep(Exception):
         pass
@@ -69,17 +69,6 @@ async def test_gateway_startup_sweep_tracing_is_configured_before_connect(monkey
         "telemetry": {"enabled": enabled, "exporter": "none"},
     })
     exporter = InMemorySpanExporter()
-    router = object.__new__(AgentOSRouterClient)
-    router._closed = True
-    router._sandbox_lifecycles = {}
-    router._stale_cleanup_task = None
-    router._ensure_idle_reaper_task = Mock()
-    router._agent_manager = SimpleNamespace(list_all_agents=AsyncMock(return_value=[]))
-    router._registry = SimpleNamespace(
-        enabled=True,
-        list_instances=AsyncMock(return_value=[InstanceRecord(service_id="service", instance_id="sandbox")]),
-        unregister_instance=AsyncMock(return_value={"deleted": True}),
-    )
 
     async def connect_frontend(uri):
         runtime = telemetry._runtime
@@ -88,9 +77,17 @@ async def test_gateway_startup_sweep_tracing_is_configured_before_connect(monkey
         if enabled:
             runtime.provider.add_span_processor(SimpleSpanProcessor(exporter))
 
-    router._backend = SimpleNamespace(connect=connect_frontend, delete_sandbox=AsyncMock())
-    from agent_gateway.southbound.control.managed import ManagedSandboxControl
-    router._managed_control = ManagedSandboxControl(router._backend)
+    router = AgentOSRouterClient(
+        backend=SimpleNamespace(connect=connect_frontend, delete_sandbox=AsyncMock(), disconnect=AsyncMock()),
+        registry=SimpleNamespace(
+            enabled=True,
+            list_instances=AsyncMock(return_value=[InstanceRecord(service_id="service", instance_id="sandbox")]),
+            unregister_instance=AsyncMock(return_value={"deleted": True}),
+            close=AsyncMock(),
+        ),
+        agent_manager=AgentManager(),
+        sandbox_idle_timeout_seconds=0,
+    )
 
     class Client:
         async def connect(self, uri):
@@ -98,14 +95,22 @@ async def test_gateway_startup_sweep_tracing_is_configured_before_connect(monkey
             await router._stale_cleanup_task
             raise StopAfterSweep
 
+        async def disconnect(self):
+            await router.disconnect()
+
     extension = SimpleNamespace(metadata=SimpleNamespace(id="agentos_router", name="agentos_router"), get_client=Client)
     registry = SimpleNamespace(
         get_agent_server_client_extension=lambda: extension,
         get_third_agent_extension=lambda: None,
+        aclose=AsyncMock(),
     )
-    manager = SimpleNamespace(load_all_extensions=AsyncMock(), list_extensions=lambda: [])
+    manager = SimpleNamespace(
+        load_all_extensions=AsyncMock(), list_extensions=lambda: [], shutdown_all_extensions=AsyncMock(),
+    )
     monkeypatch.setattr(ExtensionRegistry, "create_instance", lambda **kwargs: registry)
-    monkeypatch.setattr(ExtensionManager, "__new__", lambda cls, **kwargs: manager)
+    # Patch the constructor imported locally by assemble_services. Replacing
+    # __new__ would leave a class-level override after monkeypatch teardown.
+    monkeypatch.setattr("agent_gateway.extensions.manager.ExtensionManager", lambda **kwargs: manager)
 
     with pytest.raises(StopAfterSweep):
         await app_gateway._run_with_shutdown_signals(
@@ -113,6 +118,9 @@ async def test_gateway_startup_sweep_tracing_is_configured_before_connect(monkey
         )
 
     assert telemetry._runtime is None
+    router._backend.disconnect.assert_awaited_once()
+    manager.shutdown_all_extensions.assert_awaited_once()
+    registry.aclose.assert_awaited_once()
     router._registry.list_instances.assert_awaited_once_with(include_unhealthy=True)
     router._backend.delete_sandbox.assert_awaited_once_with("sandbox")
     assert [span.name for span in exporter.get_finished_spans()] == (["gw.agent.sweep"] if enabled else [])

@@ -2,15 +2,182 @@
 
 import asyncio
 import json
+from unittest.mock import AsyncMock
 
 import pytest
 from opentelemetry import trace
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from e2a.models import E2AEnvelope
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.wire_codec import encode_agent_response_for_wire, encode_agent_chunk_for_wire
 from agent_gateway import telemetry
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.routing.agent_client import DuplicateRequestIdError, WebSocketAgentServerClient
+from agent_gateway.southbound.data.websocket import RequestNotSentError
+
+
+def capture_spans(runtime):
+    exporter = InMemorySpanExporter()
+    runtime.provider.add_span_processor(SimpleSpanProcessor(exporter))
+    return exporter
+
+
+@pytest.fixture
+def traced_client(monkeypatch):
+    monkeypatch.setattr(telemetry, '_runtime', None)
+    monkeypatch.delenv('OTEL_ENABLED', raising=False)
+    monkeypatch.delenv('OTEL_TRACES_SAMPLER', raising=False)
+    runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
+    client = WebSocketAgentServerClient()
+    client._server_ready = True
+    client._ws = type('Socket', (), {'closed': False})()
+    try:
+        yield client, capture_spans(runtime)
+    finally:
+        runtime.provider.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('error', [None, 'chat.error', 'runtime.error', 'legacy'])
+async def test_stream_ends_before_yielding_complete_and_ignores_tail(monkeypatch, traced_client, error):
+    client, exporter = traced_client
+    parent = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
+    env = E2AEnvelope(request_id='r', method='chat.send', session_id='s', channel='web',
+                      params={'message': 'private prompt'}, user_id='private user')
+    monkeypatch.setattr('agent_gateway.southbound.data.websocket._STREAM_TRAILING_MESSAGE_GRACE_SECONDS', 0.01)
+
+    async def send(payload):
+        frames = [({'event_type': 'chat.delta'}, False)]
+        if error in ('chat.error', 'runtime.error'):
+            frames.append(({'event_type': error, 'error': 'private detail'}, False))
+        terminal = {'error': 'private detail'} if error == 'legacy' else {}
+        frames.extend([(terminal, True), ({'event_type': 'chat.processing_status'}, False), ({}, True)])
+        for sequence, (body, complete) in enumerate(frames):
+            chunk = AgentResponseChunk(request_id='r', channel_id='web', payload=body, is_complete=complete)
+            client._message_queues['r'].put_nowait(encode_agent_chunk_for_wire(chunk, response_id='r', sequence=sequence))
+
+    monkeypatch.setattr(client, '_send_wire_payload', send)
+    with telemetry.bind_request_trace(parent):
+        stream = client.send_request_stream(env)
+        assert not (await anext(stream)).is_complete
+        if error in ('chat.error', 'runtime.error'):
+            assert not (await anext(stream)).is_complete
+        assert not exporter.get_finished_spans()
+        assert (await anext(stream)).is_complete
+        call, = exporter.get_finished_spans()
+        assert call.name == 'gw.e2a.request'
+        assert call.attributes['session_id'] == 's'
+        assert call.attributes['gateway.outcome'] == ('failed' if error else 'success')
+        assert (call.status.status_code == trace.StatusCode.ERROR) == bool(error)
+        assert 'private' not in call.to_json()
+        assert [e.name for e in call.events].count('response.first') == 1
+        assert [chunk.is_complete async for chunk in stream] == [False, True]
+        assert exporter.get_finished_spans() == (call,)
+        assert telemetry.current_request_trace() is parent and not parent.finished
+    parent.complete()
+    assert not client._message_queues
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('mode', ['no_owner', 'different_channel', 'control', 'sdk_failure'])
+async def test_no_extra_root_and_propagation_fallback(monkeypatch, traced_client, mode):
+    client, exporter = traced_client
+    method = 'session.list' if mode == 'control' else 'chat.send'
+    parent = telemetry.start_request_trace('r', method, channel='web', connection_id='c')
+    original = '00-11111111111111111111111111111111-2222222222222222-01'
+    env = E2AEnvelope(request_id='r', method=method, channel='cli' if mode == 'different_channel' else 'web',
+                      traceparent=original)
+    sent = {}
+
+    async def send(payload):
+        sent.update(payload)
+        response = AgentResponse(request_id='r', channel_id='web', ok=True, payload={})
+        client._message_queues['r'].put_nowait(encode_agent_response_for_wire(response, response_id='r'))
+
+    def broken(*args, **kwargs):
+        raise RuntimeError('broken tracer')
+
+    monkeypatch.setattr(client, '_send_wire_payload', send)
+    if mode == 'sdk_failure':
+        monkeypatch.setattr(telemetry._runtime.tracer, 'start_span', broken)
+    with telemetry.bind_request_trace(None if mode == 'no_owner' else parent):
+        assert (await client.send_request(env)).ok
+    if mode in ('no_owner', 'different_channel'):
+        assert sent['traceparent'] == original
+    else:
+        _, tid, span_id, flags = sent['traceparent'].split('-')
+        assert tid == parent.trace_id
+        assert int(span_id, 16) == parent.span.get_span_context().span_id
+        assert bool(int(flags, 16) & 1) == (mode != 'control')
+    assert env.traceparent == original and not exporter.get_finished_spans()
+    parent.complete()
+
+
+@pytest.mark.asyncio
+async def test_duplicate_request_never_starts_a_second_delivery(monkeypatch, traced_client):
+    client, exporter = traced_client
+    parent = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
+    env = E2AEnvelope(request_id='r', method='chat.send', channel='web')
+    sent = asyncio.Event()
+
+    async def send(payload):
+        sent.set()
+
+    monkeypatch.setattr(client, '_send_wire_payload', send)
+    with telemetry.bind_request_trace(parent):
+        pending = asyncio.create_task(client.send_request(env))
+        await asyncio.wait_for(sent.wait(), 2)
+        try:
+            with pytest.raises(DuplicateRequestIdError):
+                await client.send_request(env)
+        finally:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+    call, = exporter.get_finished_spans()
+    assert call.attributes['gateway.outcome'] == 'cancelled'
+    assert not client._message_queues
+    parent.complete()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stream', [False, True])
+async def test_retired_delivery_cannot_send_or_clear_replacement_queue(traced_client, stream):
+    client, exporter = traced_client
+    parent = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
+    env = E2AEnvelope(request_id='r', method='chat.send', channel='web')
+    waiting = asyncio.Event()
+
+    class SendLock(asyncio.Lock):
+        async def acquire(self):
+            if self.locked():
+                waiting.set()
+            return await super().acquire()
+
+    client._lock = SendLock()
+    client._ws = AsyncMock()
+    replacement = asyncio.Queue()
+    with telemetry.bind_request_trace(parent):
+        async with client._lock:
+            request = anext(client.send_request_stream(env)) if stream else client.send_request(env)
+            pending = asyncio.create_task(request)
+            await asyncio.wait_for(waiting.wait(), 2)
+            await client.disconnect()
+            # A new connection has registered the same ID before the old writer wakes.
+            client._ws = AsyncMock()
+            client._message_queues['r'] = replacement
+        with pytest.raises(RequestNotSentError):
+            await asyncio.wait_for(pending, 2)
+
+    client._ws.send.assert_not_awaited()
+    assert client._message_queues['r'] is replacement
+    assert 'r' not in client._cancelled_request_ids
+    call, = exporter.get_finished_spans()
+    assert call.name == 'gw.e2a.request' and call.attributes['gateway.outcome'] == 'failed'
+    assert [event.name for event in call.events] == ['send.failed', 'response.failed']
+    parent.complete()
+    await client.disconnect()
 
 
 @pytest.mark.asyncio
@@ -20,6 +187,7 @@ async def test_wire_context_and_scope_cleanup(monkeypatch, stream, derived):
     monkeypatch.setattr(telemetry, '_runtime', None)
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
+    exporter = capture_spans(runtime)
     parent = telemetry.start_request_trace('parent', 'chat.send', channel='web', connection_id='c')
     original_traceparent = '00-11111111111111111111111111111111-2222222222222222-01'
     channel_context = {'business': 'value', 'traceparent': 'business-trace', 'tracestate': 'business-state'}
@@ -60,9 +228,18 @@ async def test_wire_context_and_scope_cleanup(monkeypatch, stream, derived):
     remote = trace.get_current_span(TraceContextTextMapPropagator().extract(
         {'traceparent': wire['traceparent']})).get_span_context()
     assert remote.trace_id == parent.span.get_span_context().trace_id
-    assert remote.span_id == operation.span.get_span_context().span_id
+    call, = exporter.get_finished_spans()
+    assert call.kind == trace.SpanKind.CLIENT
+    assert call.name == ('gw.agent.request' if derived else 'gw.e2a.request')
+    assert call.attributes['rpc.system'] == 'e2a'
+    assert call.attributes['is_stream'] is stream
+    assert call.attributes['gateway.outcome'] == ('cancelled' if stream else 'success')
+    assert call.parent.span_id == parent.span.get_span_context().span_id
+    assert remote.span_id == call.context.span_id
+    assert not parent.finished
     assert (operation is not parent) == derived
     if derived:
+        assert remote.span_id == operation.span.get_span_context().span_id
         assert operation.span.parent.span_id == parent.span.get_span_context().span_id
         assert operation.finished
     assert envelope.traceparent == original_traceparent
@@ -79,6 +256,7 @@ async def test_wire_context_and_scope_cleanup(monkeypatch, stream, derived):
 async def test_send_failure_is_not_a_successful_send(monkeypatch):
     monkeypatch.setattr(telemetry, '_runtime', None)
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
+    exporter = capture_spans(runtime)
     operation = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
     client = WebSocketAgentServerClient()
     client._server_ready = True
@@ -92,6 +270,11 @@ async def test_send_failure_is_not_a_successful_send(monkeypatch):
             await client.send_request(E2AEnvelope(request_id='r', method='chat.send', channel='web'))
     names = [event.name for event in operation.span.events]
     assert 'send.failed' in names and 'send.returned' not in names
+    call, = exporter.get_finished_spans()
+    assert call.status.status_code == trace.StatusCode.ERROR
+    assert call.attributes['gateway.reason'] == 'ValueError'
+    assert [event.name for event in call.events] == ['send.failed', 'response.failed']
+    assert 'broken' not in call.to_json()
     assert not client._message_queues
     operation.finish('failed')
     runtime.provider.shutdown()
@@ -142,6 +325,7 @@ async def test_unary_timeout_cleans_queue_and_reports_timeout(monkeypatch):
     monkeypatch.setattr(telemetry, '_runtime', None)
     monkeypatch.delenv('OTEL_ENABLED', raising=False)
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {'enabled': True, 'exporter': 'none'}})
+    exporter = capture_spans(runtime)
     operation = telemetry.start_request_trace('r', 'chat.send', channel='web', connection_id='c')
     client = WebSocketAgentServerClient()
     client._server_ready = True
@@ -155,6 +339,9 @@ async def test_unary_timeout_cleans_queue_and_reports_timeout(monkeypatch):
             await client.send_request(E2AEnvelope(request_id='r', method='chat.send', channel='web'), timeout=0.01)
         assert telemetry.current_request_trace() is operation
     assert operation.outcome == 'timeout'
+    call, = exporter.get_finished_spans()
+    assert call.attributes['gateway.outcome'] == 'timeout'
+    assert call.status.status_code == trace.StatusCode.ERROR
     assert not client._message_queues
     operation.finish('timeout')
     runtime.provider.shutdown()

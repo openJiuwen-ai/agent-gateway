@@ -25,6 +25,7 @@ generated: true
 | [enterprise](#module-enterprise) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions](#module-extensions) |
+| [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2](#module-extensions_v2) |
@@ -34,6 +35,7 @@ generated: true
 | [southbound](#module-southbound) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [telemetry](#module-telemetry) |
 | [未分类](#module-unclassified) |
 
 <a id="module-application"></a>
@@ -56,6 +58,7 @@ generated: true
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
+| [B_20261217_1449_e2a-delivery-trace](bugfix/southbound/B_20261217_1449_e2a-delivery-trace.md) | B | 一体机 E2A 投递缺少 Span 与沙箱续建串链 | zhuyutong | 无独立 D：按现有 E2A 协议与 #414 回合 release/0.1.1 的 #954，沿用 develop 的南向接口和采样策略。 |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 
@@ -147,6 +150,14 @@ generated: true
 |---|---|---|---|---|
 | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) | D | 企业版用户面认证与准入收进 Gateway 设计方案 | yechenzhen | — |
 
+<a id="module-extensions-adx"></a>
+
+## extensions/adx
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261217_1449_e2a-delivery-trace](bugfix/southbound/B_20261217_1449_e2a-delivery-trace.md) | B | 一体机 E2A 投递缺少 Span 与沙箱续建串链 | zhuyutong | 无独立 D：按现有 E2A 协议与 #414 回合 release/0.1.1 的 #954，沿用 develop 的南向接口和采样策略。 |
+
 <a id="module-extensions-agentos"></a>
 
 ## extensions/agentos
@@ -188,6 +199,7 @@ generated: true
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
+| [B_20261217_1449_e2a-delivery-trace](bugfix/southbound/B_20261217_1449_e2a-delivery-trace.md) | B | 一体机 E2A 投递缺少 Span 与沙箱续建串链 | zhuyutong | 无独立 D：按现有 E2A 协议与 #414 回合 release/0.1.1 的 #954，沿用 develop 的南向接口和采样策略。 |
 
 <a id="module-routing"></a>
 
@@ -214,6 +226,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
+| [B_20261217_1449_e2a-delivery-trace](bugfix/southbound/B_20261217_1449_e2a-delivery-trace.md) | B | 一体机 E2A 投递缺少 Span 与沙箱续建串链 | zhuyutong | 无独立 D：按现有 E2A 协议与 #414 回合 release/0.1.1 的 #954，沿用 develop 的南向接口和采样策略。 |
 
 <a id="module-southbound-data"></a>
 
@@ -232,6 +245,14 @@ generated: true
 | [D-20261204-1625-agentos-instance-admission](designs/active/D-20261204-1625-agentos-instance-admission/design.md) | D | AgentOS 单节点实例上限生命周期准入设计方案 | ruiqiang2 | — |
 | [F_20261204_1705_agentos-instance-admission](features/F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
 | [S_01_agentos-instance-admission](specs/southbound/S_01_agentos-instance-admission.md) | S | AgentOS 实例创建准入规约 | ruiqiang2 | — |
+
+<a id="module-telemetry"></a>
+
+## telemetry
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261217_1449_e2a-delivery-trace](bugfix/southbound/B_20261217_1449_e2a-delivery-trace.md) | B | 一体机 E2A 投递缺少 Span 与沙箱续建串链 | zhuyutong | 无独立 D：按现有 E2A 协议与 #414 回合 release/0.1.1 的 #954，沿用 develop 的南向接口和采样策略。 |
 
 <a id="module-unclassified"></a>
 

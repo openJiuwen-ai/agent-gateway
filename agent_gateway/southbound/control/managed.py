@@ -165,5 +165,9 @@ class ManagedSandboxControl(ManagedControl[SandboxCreateRequest, SandboxInfo, di
                 info = await waiter(instance_id)
         return info if isinstance(info, dict) else {}
 
-    async def verify_generation(self, sandbox: SandboxInfo, *, generation: str, deadline: float) -> None:
-        await self.backend.wait_until_running(sandbox.sandbox_id, expected_generation=generation, deadline=deadline)
+    async def verify_generation(
+        self, sandbox: SandboxInfo, *, generation: str, deadline: float, trace_id: str | None = None,
+    ) -> None:
+        await self.backend.wait_until_running(
+            sandbox.sandbox_id, expected_generation=generation, deadline=deadline, trace_id=trace_id,
+        )

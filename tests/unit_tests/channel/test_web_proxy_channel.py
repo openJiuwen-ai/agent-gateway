@@ -740,6 +740,27 @@ async def test_webchannel_does_not_mount_agent_prefix() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("flags,expected", [("03", "01"), ("02", "00"), ("01", "01"), ("00", "00"), (None, None)])
+async def test_port_http_preserves_caller_trace_and_sampling(flags, expected) -> None:
+    async def upstream(request: web.Request) -> web.Response:
+        return web.json_response({
+            key: request.headers.get(key) for key in ("traceparent", "tracestate", "X-Trace-Id")
+        })
+
+    prefix = f"00-{'a' * 32}-{'b' * 16}-"
+    headers = {"tracestate": "vendor=value", "X-Trace-Id": "legacy-id"}
+    if flags is not None:
+        headers["TraceParent"] = prefix + flags
+    async with _proxied_upstream(upstream) as ctx:
+        response = await ctx.client.get("/?user_id=u1", headers=headers)
+        assert response.json() == {
+            "traceparent": prefix + expected if expected is not None else None,
+            "tracestate": "vendor=value",
+            "X-Trace-Id": "legacy-id",
+        }
+
+
+@pytest.mark.asyncio
 async def test_port_http_forwards_root_and_assets_without_rewrite() -> None:
     html = (
         '<html data-openclaw-control-ui-base-path="">'
@@ -1203,7 +1224,11 @@ async def test_3rdagent_web_auth_puts_token_in_url_not_log_fields() -> None:
 
 @pytest.mark.asyncio
 async def test_port_ws_proxy_pumps_text() -> None:
+    prefix = f"00-{'c' * 32}-{'d' * 16}-"
+    handshakes = []
+
     async def upstream_ws(request: web.Request) -> web.WebSocketResponse:
+        handshakes.append(request.headers.get("traceparent"))
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         async for msg in ws:
@@ -1246,8 +1271,9 @@ async def test_port_ws_proxy_pumps_text() -> None:
         async with aiohttp.ClientSession() as session:
             async with session.ws_connect(
                 f"http://127.0.0.1:{port}/ws?user_id=u1",
-                headers={"Origin": "http://127.0.0.1:19107"},
+                headers={"Origin": "http://127.0.0.1:19107", "traceparent": prefix + "03"},
             ) as ws:
+                assert handshakes == [prefix + "01"]
                 await ws.send_str("ping")
                 msg = await ws.receive()
                 assert msg.type == aiohttp.WSMsgType.TEXT

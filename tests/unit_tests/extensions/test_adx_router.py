@@ -23,11 +23,16 @@ from agent_gateway.extensions.agentos.agentos_router.registry_client import Inst
 from agent_gateway.extensions.agentos.agentos_router.backend import AGENT_GENERATION_ENV
 
 
-def _config(monkeypatch, *, sandbox=None, **overrides):
+def _config(monkeypatch, *, sandbox=None, prepared_users=('alice', 'bob'), **overrides):
     monkeypatch.setenv('TEST_ADX_KEY', 'platform-secret')
     root = Path(tempfile.mkdtemp(prefix='adx-env-gateway-'))
     for user in ('alice', 'bob'):
         (root / user).mkdir()
+        # AgentOS deployment initializes workspaces before Gateway accepts requests.
+        if user in prepared_users:
+            folder = root / user / '.jiuwenswarm/config'
+            folder.mkdir(parents=True)
+            (folder / 'config.yaml').write_text('sandbox: {type: adx-environment}\n', encoding='utf-8')
     settings = {'ingress_url': 'https://adx.example', 'tenant': 'appliance', 'token_env': 'TEST_ADX_KEY',
                 'connect_timeout_seconds': 2}
     settings.update(overrides)
@@ -176,10 +181,7 @@ async def test_instance_limit_applies_before_adx_create(monkeypatch, limit):
 async def test_workspace_failure_blocks_only_its_user_and_is_retryable(monkeypatch, failure):
     from agent_gateway.extensions.adx.workspace import MIGRATION_ERROR_FILE
     monkeypatch.setenv('JIUWENSWARM_RUNTIME_PROFILE', 'agentos')
-    config = _config(monkeypatch)
-    healthy_folder = Path(config.router.workspace_root) / 'bob/.jiuwenswarm/config'
-    healthy_folder.mkdir(parents=True)
-    (healthy_folder / 'config.yaml').write_text('sandbox: {type: adx-environment}\n')
+    config = _config(monkeypatch, prepared_users=('bob',))
     folder = Path(config.router.workspace_root) / 'alice/.jiuwenswarm/config'
     folder.mkdir(parents=True)
     marker = folder / MIGRATION_ERROR_FILE

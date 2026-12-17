@@ -39,6 +39,7 @@ from agent_gateway.extensions.auth.common import (
     extract_token_from_path_and_headers,
     headers_to_dict,
 )
+from agent_gateway.trace_context import normalize_outbound_trace_flags
 
 logger = logging.getLogger(__name__)
 
@@ -740,6 +741,9 @@ def _forward_headers(
             continue
         if low in _HOP_BY_HOP_HEADERS:
             continue
+        if low == "traceparent":
+            # Forward the browser's parent without creating a proxy context.
+            value = normalize_outbound_trace_flags(value)
         forwarded[key] = value
     # The upstream proxy sets X-Forwarded-Proto; OpenClaw then requires a trusted
     # proxy plus a non-loopback client address that is not the sandbox

@@ -150,6 +150,19 @@ ACP 按 `sessionId` 管理在途提示。同一连接上的不同会话可以并
 | `session_id` | string / null | 会话 |
 | `message_id` | string / null | 平台或 A2A 消息 id；语义勿与 `request_id` 混 |
 | `is_stream` | boolean | 是否流式响应 |
+| `traceparent` | string / null | 顶层 W3C 追踪上下文，供 AgentServer 关联上游调用 |
+
+#### Gateway 到 AgentServer 的投递追踪
+
+一体机通过 WebSocket 投递已采样的用户请求时，每次调用产生一个 `gw.e2a.request` CLIENT Span。
+发送信封的 `traceparent` 指向该 Span。典型父子关系为
+`gw.session.message` → `gw.e2a.request` → AgentServer 执行 Span。
+频道配置同步等派生请求复用已有的 `gw.agent.request`。两类调用均可按 `rpc.system=e2a` 和 `rpc.method` 查询。
+
+投递计时包含等待发送锁、写入和等待响应。单次请求在解析响应后结束，流式请求记录首帧事件
+`response.first`，在首个 `is_complete=true` 的完成帧结束。迟到帧的等待时间不计入投递耗时。
+入口 Span 继续记录客户端写回。未采样的请求保留未采样标记。没有关联的 Gateway 请求时，
+传输层保留信封原有的追踪字段，不主动创建根 Span。
 
 ### 4.2 `provenance`（`E2AProvenance`）
 

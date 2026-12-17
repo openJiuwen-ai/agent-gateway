@@ -5,13 +5,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 import json
 import logging
 import os
 import ssl
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import asdict, replace
 from time import monotonic
 from typing import Any, AsyncIterator, NamedTuple
@@ -26,6 +25,7 @@ from e2a.wire_codec import (
 )
 from websockets.exceptions import ConnectionClosed, PayloadTooBig
 
+from agent_gateway.common.client.agent_client import is_failed_agent_chunk
 from agent_gateway.common.moa_config import redact_moa_credentials
 from agent_gateway.common.ws_diagnostics import (
     describe_ws_exception,
@@ -35,6 +35,7 @@ from agent_gateway.common.ws_diagnostics import (
 from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
 from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
 from agent_gateway.telemetry import (
+    AgentDeliveryTrace,
     bind_agent_request_trace,
     bind_request_trace,
     current_request_trace,
@@ -52,17 +53,6 @@ _UNARY_REQUEST_TIMEOUT_SECONDS = AGENT_REQUEST_TIMEOUT_SECONDS
 def _is_inactive_trace(trace: object | None) -> bool:
     """Whether a trace is absent or already finished."""
     return trace is None or trace.finished
-
-
-def _operation_matches(operation: object | None, rid: str, envelope: E2AEnvelope) -> bool:
-    """Whether an operation belongs to this request envelope."""
-    if operation is None or operation.finished:
-        return False
-    if operation.request_id != rid:
-        return False
-    if operation.channel != str(envelope.channel or ""):
-        return False
-    return operation.method == str(envelope.method or "")
 
 
 class AgentServerUnaryTimeout(RuntimeError):
@@ -108,13 +98,11 @@ class RequestNotSentError(RuntimeError):
 
 
 class _RequestTransport(NamedTuple):
-    """A registered request: what the scoped send, wait and cleanup steps need."""
+    """State needed to consume a registered request's responses."""
 
-    generation: int
     rid: str
     queue: asyncio.Queue
-    operation: Any | None
-    wire_envelope: E2AEnvelope
+    delivery: AgentDeliveryTrace
     timeout: float  # 非流式等待上限；流式路径不使用。
 
 
@@ -169,9 +157,11 @@ class WebSocketConnection:
         ping_interval: float | None = 30.0,
         ping_timeout: float | None = 300.0,
         ssl_context: ssl.SSLContext | None = None,
+        inject_handshake_trace: Callable[[dict[str, str]], dict[str, str]] = inject_request_headers,
     ) -> None:
         self._uri: str | None = None
         self._ssl_context = ssl_context
+        self._inject_handshake_trace = inject_handshake_trace
         self._extra_headers: dict[str, str] = {}
         self._ws: Any = None
         self._lock = asyncio.Lock()
@@ -345,9 +335,10 @@ class WebSocketConnection:
             if internal_token:
                 cleaned_headers["X-Jiuwen-Gateway-Internal"] = internal_token
             # Retain authentication and business headers without an expired SDK trace.
-            sdk_trace_id = inject_request_headers({}).get("X-Trace-Id")
-            if sdk_trace_id:
-                sdk_trace_hex = sdk_trace_id.replace("-", "").lower()
+            # Background reconnects may have an unsampled context even with tracing off.
+            active = current_request_trace()
+            sdk_trace_hex = "" if _is_inactive_trace(active) else active.trace_id
+            if sdk_trace_hex:
                 self._extra_headers = {}
                 for key, value in cleaned_headers.items():
                     lower_key = key.lower()
@@ -358,7 +349,8 @@ class WebSocketConnection:
                     self._extra_headers[key] = value
             else:
                 self._extra_headers = cleaned_headers
-            cleaned_headers = inject_request_headers(cleaned_headers)
+            # Inject for this handshake only. A retry may have a different owner.
+            cleaned_headers = self._inject_handshake_trace(cleaned_headers)
             try:
                 from websockets.legacy.client import connect as legacy_connect
                 connect_fn = legacy_connect
@@ -723,13 +715,15 @@ class WebSocketConnection:
         with bind_agent_request_trace(envelope):
             return await self._send_request_scoped(envelope, timeout=timeout)
 
-    async def _prepare_request_transport(
+    @asynccontextmanager
+    async def _request_exchange(
         self,
         envelope: E2AEnvelope,
         *,
         is_stream: bool,
         timeout: float | None = None,
-    ) -> _RequestTransport:
+    ) -> AsyncIterator[_RequestTransport]:
+        """Own the queue and delivery span for one connection generation."""
         await self._ensure_connected_for_request()
         generation = self._connection_generation
         await self._prepare_envelope(envelope)
@@ -759,18 +753,29 @@ class WebSocketConnection:
         if rid in self._message_queues:
             raise DuplicateRequestIdError(rid)
 
-        # 创建该请求的消息队列
+        delivery = AgentDeliveryTrace.start(envelope)
         queue: asyncio.Queue = asyncio.Queue()
         self._message_queues[rid] = queue
-
-        operation = current_request_trace()
-        if not _operation_matches(operation, rid, envelope):
-            operation = None
-        wire_envelope = envelope
-        if operation is not None:
-            wire_envelope = replace(envelope, channel_context=dict(envelope.channel_context or {}))
-            inject_request_trace(wire_envelope)
-        return _RequestTransport(generation, rid, queue, operation, wire_envelope, effective_timeout)
+        mark_cancelled = True
+        try:
+            await self._write_traced_wire_envelope(generation, envelope, delivery)
+            yield _RequestTransport(rid, queue, delivery, effective_timeout)
+            # Only a consumed unary reply permits immediate request_id reuse (#4940).
+            # Streams may still receive late frames after their completion marker.
+            mark_cancelled = is_stream
+        except (asyncio.CancelledError, GeneratorExit):
+            if not delivery.finished:
+                delivery.event("response.failed", {"reason": "cancelled"})
+                delivery.record_failure("cancelled", "cancelled")
+            raise
+        except Exception as exc:
+            delivery.event("response.failed", {"error_type": type(exc).__name__})
+            timeout_error = isinstance(exc, (AgentServerUnaryTimeout, asyncio.TimeoutError))
+            delivery.record_failure("timeout" if timeout_error else "failed", type(exc).__name__)
+            raise
+        finally:
+            delivery.finish()
+            await self._drain_and_remove_queue(rid, mark_cancelled=mark_cancelled, expected_queue=queue)
 
     async def _send_request_scoped(
         self,
@@ -779,57 +784,39 @@ class WebSocketConnection:
         timeout: float | None = None,
     ) -> AgentResponse:
         # 非流式 API 必须与 AgentServer 的 unary 路径一致；忽略信封上误带的 is_stream=True。
-        transport = await self._prepare_request_transport(envelope, is_stream=False, timeout=timeout)
-        operation = transport.operation
-        effective_timeout = transport.timeout
-        generation = transport.generation
-        wire_envelope = transport.wire_envelope
-        rid = transport.rid
-        queue = transport.queue
-
-        response_delivered = False
-        try:
-            await self._write_traced_wire_envelope(generation, wire_envelope, operation)
-
+        async with self._request_exchange(envelope, is_stream=False, timeout=timeout) as transport:
+            delivery = transport.delivery
             response_started = monotonic()
             try:
-                data = await asyncio.wait_for(queue.get(), timeout=effective_timeout)
+                data = await asyncio.wait_for(transport.queue.get(), timeout=transport.timeout)
                 if isinstance(data, _ReceiverFailure):
                     raise RuntimeError("AgentServer WebSocket connection closed") from data.exc
             except asyncio.TimeoutError as e:
                 logger.warning(
                     "[WebSocketAgentServerClient] 非流式请求超时: request_id=%s timeout=%ss",
-                    rid,
-                    effective_timeout,
+                    transport.rid,
+                    transport.timeout,
                 )
-                raise AgentServerUnaryTimeout(rid, effective_timeout) from e
-            if operation is not None:
-                operation.event("response.first", {
-                    "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
-                })
+                raise AgentServerUnaryTimeout(transport.rid, transport.timeout) from e
+            delivery.event("response.first", {
+                "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
+            })
             resp = parse_agent_server_wire_unary(data)
-            if operation is not None:
-                operation.event("response.received", {
-                    "outcome": "success" if resp.ok else "failed",
-                    "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
-                })
-            if operation is not None and not resp.ok:
-                operation.record_outcome("failed", reason="agent_response")
-            response_delivered = True
+            delivery.event("response.received", {
+                "outcome": "success" if resp.ok else "failed",
+                "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
+            })
+            if not resp.ok:
+                delivery.record_failure("failed", "agent_response")
             return resp
-        except (asyncio.CancelledError, Exception) as exc:
-            self._record_response_failure(operation, exc)
-            raise
-        finally:
-            # 清理队列。unary 正常送达后不再立"已取消"标记：协议上每个
-            # request_id 恰好一帧响应且已被消费，立标记只会让 2s 窗口内复用
-            # 同 rid 的新请求丢响应（#4940）。超时/取消/解析失败仍按弃单保留
-            # 标记，防止旧请求的迟到帧串进复用同 rid 的新等待者。
-            await self._drain_and_remove_queue(rid, mark_cancelled=not response_delivered, expected_queue=queue)
 
     async def _write_traced_wire_envelope(
-        self, generation: int, wire_envelope: E2AEnvelope, operation: Any | None
+        self, generation: int, wire_envelope: E2AEnvelope, delivery: AgentDeliveryTrace
     ) -> None:
+        if delivery.owner is not None:
+            wire_envelope = replace(wire_envelope, channel_context=dict(wire_envelope.channel_context or {}))
+            inject_request_trace(wire_envelope, operation=delivery.client or delivery.owner)
+
         lock_started = monotonic()
         send_started = None
         send_outcome = "failed"
@@ -849,7 +836,7 @@ class WebSocketConnection:
                 await self._send_wire_payload(payload)
                 send_outcome = "written"
         finally:
-            if operation is not None:
+            if delivery.owner is not None:
                 event_name = "send.returned" if send_outcome == "written" else "send.failed"
                 recorded_lock_wait = (
                     round((monotonic() - lock_started) * 1000, 3)
@@ -857,7 +844,7 @@ class WebSocketConnection:
                     else round(lock_wait_ms, 3)
                 )
                 recorded_send_ms = (0.0 if send_started is None else round((monotonic() - send_started) * 1000, 3))
-                operation.event(
+                delivery.event(
                     event_name,
                     {
                         "outcome": send_outcome,
@@ -916,15 +903,9 @@ class WebSocketConnection:
     async def _send_request_stream_scoped(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
-        transport = await self._prepare_request_transport(envelope, is_stream=True)
-        operation = transport.operation
-        generation = transport.generation
-        wire_envelope = transport.wire_envelope
-        rid = transport.rid
-        queue = transport.queue
-
-        try:
-            await self._write_traced_wire_envelope(generation, wire_envelope, operation)
+        async with self._request_exchange(envelope, is_stream=True) as transport:
+            delivery = transport.delivery
+            queue = transport.queue
             response_started = monotonic()
             # 从队列中接收流式响应
             chunk_count = 0
@@ -942,15 +923,18 @@ class WebSocketConnection:
                     data = await queue.get()
                 if isinstance(data, _ReceiverFailure):
                     raise RuntimeError("AgentServer WebSocket connection closed") from data.exc
-                if chunk_count == 0 and operation is not None:
-                    operation.event("response.first", {
+                if chunk_count == 0:
+                    delivery.event("response.first", {
                         "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
                     })
                 chunk = parse_agent_server_wire_chunk(data)
                 chunk_count += 1
-                if chunk_count == 1 and operation is not None:
-                    operation.event("response.received", {
-                        "outcome": "success",
+                failed = delivery.owner is not None and not saw_complete and is_failed_agent_chunk(chunk)
+                if failed:
+                    delivery.record_failure("failed", "agent_response")
+                if chunk_count == 1:
+                    delivery.event("response.received", {
+                        "outcome": "failed" if failed else "success",
                         "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
                     })
                 if chunk_count <= 3:
@@ -959,35 +943,14 @@ class WebSocketConnection:
                     logger.debug(
                         "[WebSocketAgentServerClient] stream chunk received:"
                         " request_id=%s seq=%s event_type=%s",
-                        rid, chunk_count, _et,
+                        transport.rid, chunk_count, _et,
                     )
-                yield chunk
-                if chunk.is_complete:
+                if chunk.is_complete and not saw_complete:
+                    # Finish before yielding: the consumer may close or pause at
+                    # this frame. Continue the protocol's trailing-frame window.
                     saw_complete = True
-            # The one-per-stream completion/cancellation INFO lives in
-            # MessageHandler.process_stream (with total_chunks); do not print a
-            # duplicate here.
-        except (asyncio.CancelledError, Exception) as exc:
-            self._record_response_failure(operation, exc)
-            raise
-        finally:
-            # 清理队列；流式路径保留已取消标记：complete 之后仍可能有重复/迟到
-            # chunk（见 _STREAM_TRAILING_MESSAGE_GRACE_SECONDS），复用同 rid 时
-            # 需由接收循环丢弃，避免串进新等待者。
-            await self._drain_and_remove_queue(rid, expected_queue=queue)
-
-    @staticmethod
-    def _record_response_failure(operation: Any | None, exc: BaseException) -> None:
-        if operation is None:
-            return
-        if isinstance(exc, asyncio.CancelledError):
-            operation.event("response.failed", {"reason": "cancelled"})
-            operation.record_outcome("cancelled", reason="cancelled")
-            return
-        error_type = type(exc).__name__
-        outcome = "timeout" if isinstance(exc, AgentServerUnaryTimeout) else "failed"
-        operation.event("response.failed", {"error_type": error_type})
-        operation.record_outcome(outcome, reason=error_type)
+                    delivery.finish()
+                yield chunk
 
     async def _drain_and_remove_queue(
         self, rid: str, *, mark_cancelled: bool = True,
