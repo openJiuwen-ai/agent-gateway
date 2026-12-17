@@ -14,6 +14,8 @@ import ssl
 import time
 from typing import Any
 
+from agent_gateway.startup.deployment_profile import DeploymentProfile
+
 from agent_gateway.application.channel_runtime import (
     ChannelRuntime,
     ChannelSpec,
@@ -33,8 +35,6 @@ _XIAOYI_DEFAULT_PUSH_URL = "https://hag.cloud.huawei.com/open-ability-agent/v1/a
 _START_NOT_RUNNING = "channel start returned without running (check configuration or optional dependency)"
 # 单实例通道的默认实例标识。
 _DEFAULT_INSTANCE = "default"
-# gateway.agent_client.type 缺省值。
-_DEFAULT_AGENT_CLIENT_TYPE = "websocket"
 # 这些族保留原有停止语义：取消旧任务后在后台等待，不阻塞配置回调。
 _BACKGROUND_STOP_FAMILIES = frozenset({ChannelType.DINGTALK.value})
 
@@ -104,14 +104,6 @@ def _single_instance_specs(
     if not enabled:
         logger.info("[App] channels.%s.%s, %s disabled", family, reason, display)
     return _single_instance_spec(family, section, enabled, create)
-
-
-def _agent_client_type(full_cfg: Any) -> str:
-    gateway_cfg = full_cfg.get("gateway") if isinstance(full_cfg, dict) else {}
-    agent_client_cfg = gateway_cfg.get("agent_client") if isinstance(gateway_cfg, dict) else {}
-    if not isinstance(agent_client_cfg, dict):
-        return _DEFAULT_AGENT_CLIENT_TYPE
-    return str(agent_client_cfg.get("type") or _DEFAULT_AGENT_CLIENT_TYPE).strip().lower()
 
 
 def _normalize_channel_conf_in_place(conf: Any) -> None:
@@ -426,7 +418,9 @@ class OptionalChannels:
         homepage_request_dispatched: asyncio.Event,
         schedule_agent_prewarm_sync: Callable[..., None],
         log_stage: Callable[[str], None],
+        deployment_profile: DeploymentProfile,
     ) -> None:
+        self._deployment_profile = deployment_profile
         self._channel_manager = channel_manager
         self._message_handler = message_handler
         self._im_inbound = im_inbound
@@ -971,8 +965,7 @@ class OptionalChannels:
                 target = rt.channel
         xiaoyi_connect.select_xiaoyi_channel(target)
 
-    @staticmethod
-    def _specs_ssh(section):
+    def _specs_ssh(self, section):
         if not isinstance(section, dict):
             logger.info("[App] channels.ssh missing or invalid, SshChannel disabled")
             return {}
@@ -980,9 +973,8 @@ class OptionalChannels:
         if not enabled:
             logger.info("[App] channels.ssh.%s, SshChannel disabled", reason)
             return {}
-        from agent_gateway.common.config import get_config
-        client_type = _agent_client_type(get_config())
-        if client_type not in {"agentos_router", "adx_router"}:
+        client_type = self._deployment_profile.agent_client_type
+        if not self._deployment_profile.is_router_client:
             logger.warning(
                 "[App] channels.ssh.enabled=true but gateway.agent_client.type=%s "
                 "(require agentos_router or adx_router); SshChannel will not start",
@@ -1234,7 +1226,7 @@ class OptionalChannels:
             return
         enabled, reason = _is_channel_enabled(web_proxy_conf, [])
         full_cfg = get_config()
-        client_type = _agent_client_type(full_cfg)
+        client_type = self._deployment_profile.agent_client_type
         wp_config = WebProxyChannelConfig.from_dict(web_proxy_conf)
         if not enabled:
             logger.info("[App] channels.web_proxy.%s, web proxy disabled", reason or "enabled=false")

@@ -394,6 +394,7 @@ class WebChannel(BaseWsChannel):
         self.git_watcher_registry: Any = None
         # AgentOSRouterClient for same-port HTTP container file APIs (set by handlers).
         self.container_file_client: Any = None
+        self.deployment_profile: Any = None
         # Agent client the diagnosis HTTP proxy uses to reach the AgentServer
         # service; bound by the web handler registration.
         self.diagnosis_agent_client: Any = None
@@ -436,16 +437,17 @@ class WebChannel(BaseWsChannel):
     ) -> None:
         """Bind a client together with its deployment-specific Web policies."""
         from agent_gateway.application.client_policies import (
-            select_attachment_overwrite,
-            select_web_frame_projector,
+            select_attachment_overwrite_from_client,
+            select_web_frame_projector_from_client,
         )
 
         self._agent_client = client
         self._project_frame = (
-            select_web_frame_projector(client) if frame_projector is None else frame_projector
+            select_web_frame_projector_from_client(client)
+            if frame_projector is None else frame_projector
         )
         self._attachment_overwrite = (
-            select_attachment_overwrite(client)
+            select_attachment_overwrite_from_client(client)
             if attachment_overwrite is None else attachment_overwrite
         )
 

@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import os
@@ -15,11 +15,10 @@ from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess, CredentialUpdate, CredentialUpdateSink
     from agent_gateway.auth.service import AuthService
-    from agent_gateway.auth.session_login_bindings import SessionLoginBindings
     from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
 
 from agent_gateway.application.configuration import _load_gateway_runtime_config
-from agent_gateway.application.connection import _connect_with_retry
 from agent_gateway.common.log_sanitize import mask_sensitive
 from agent_gateway.telemetry import configure_gateway_telemetry
 
@@ -49,7 +48,6 @@ class GatewayServices:
     message_handler: Any
     im_inbound: Any
     im_outbound: Any
-    cron_store: Any
     cron_scheduler: Any
     cron_controller: Any
     heartbeat_controller: Any
@@ -57,16 +55,14 @@ class GatewayServices:
     config_updater: Any
     channel_manager: Any
     updater_service: Any
-    initial_channels_conf: Any
-    full_cfg: Any
     _hold_release_task: Any
     _cleanup_task: Any
     cron_startup: Any
     auth_service_provider: Callable[[], AuthService] | None = None
     credential_access: CredentialAccess | None = None
     credential_update_sink: CredentialUpdateSink | None = None
-    session_login_bindings: SessionLoginBindings | None = None
     _callback_task: asyncio.Task | None = None
+    deployment_profile: DeploymentProfile | None = None
 
     def start_preparation(self) -> None:
         self.cron_startup.start()
@@ -93,9 +89,13 @@ class GatewayServices:
         await self.extension_manager.shutdown_all_extensions()
         await self.extension_registry.aclose()
         # 用户面门禁持有身份中心的连接池和 Manager 库的连接；关闭失败不影响其余的停止步骤。
-        from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
+        if self.deployment_profile is not None:
+            user_plane_on = self.deployment_profile.user_plane_enabled
+        else:
+            from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 
-        if user_plane_enabled():
+            user_plane_on = user_plane_enabled()
+        if user_plane_on:
             from agent_gateway.enterprise.user_plane_auth.user_plane_gate import close_user_plane_gate
 
             try:
@@ -133,14 +133,8 @@ class GatewayServices:
 
 
 async def assemble_services(
-    agent_server_url: str,
-    *,
-    log_stage: Callable[[str], None],
-    startup_t0: float,
-    connect_with_retry: Callable[..., Awaitable[None]] = _connect_with_retry,
-    required_client_type: str | tuple[str, ...] | None = None,
-    restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
-    deployment_profile: DeploymentProfile | None = None,
+    profile: DeploymentProfile,
+    ctx: StartupContext,
 ) -> GatewayServices:
     from agent_gateway.channel_manager.channel_manager import ChannelManager
     from agent_gateway.cleanup import start_background_cleanup
@@ -157,12 +151,19 @@ async def assemble_services(
 
     from agent_gateway.common.security.link_tls import ClientTLS
 
-    # Static deployment facts and fail-fast checks run before any service object exists.
-    if deployment_profile is None:
-        from agent_gateway.startup.deployment_profile import resolve_deployment_profile
+    agent_server_url = ctx.agent_server_url
+    log_stage = ctx.log_stage
+    startup_t0 = ctx.startup_t0
+    connect_with_retry = ctx.connect_with_retry
+    required_client_type = ctx.required_client_type
+    restart_agentserver = ctx.restart_agentserver
+    from agent_gateway.common.protocol_methods import register_edition_req_methods
 
-        deployment_profile = resolve_deployment_profile(get_config() or {})
-    from agent_gateway.startup.deployment_profile import finalize_deployment_profile
+    register_edition_req_methods(enterprise=profile.is_enterprise)
+    from agent_gateway.startup.deployment_profile import (
+        finalize_deployment_profile,
+        log_deployment_profile_drift,
+    )
 
     from agent_gateway.application.preparation import callback_framework, preload_callback_modules
     extension_registry = ExtensionRegistry.create_instance(
@@ -203,9 +204,8 @@ async def assemble_services(
     # 企业版在 MessageHandler / config_poll 之前装配存储屏蔽层并注入各配置模块。
     # 个人版不进入该路径，配置读写保持原来的文件直读。
     storage_ctx = None
-    from agent_gateway.enterprise import is_enterprise
 
-    if is_enterprise():
+    if profile.is_enterprise:
         from agent_gateway.extensions.redis import init_gateway_redis_from_config
         from agent_gateway.storage_assembly.setup import start_gateway_storage
 
@@ -236,23 +236,21 @@ async def assemble_services(
                 type(agent_server_ext).__name__,
             )
     full_cfg = get_config()
-    deployment_profile = finalize_deployment_profile(
-        deployment_profile,
+    profile = finalize_deployment_profile(
+        profile,
         extension=agent_server_ext,
         required_client_type=required_client_type,
     )
-    from agent_gateway.common.protocol_methods import register_edition_req_methods
-
-    register_edition_req_methods(enterprise=deployment_profile.is_enterprise)
     configure_gateway_telemetry(
         full_cfg or {},
         user_id_formatter=lambda value: mask_sensitive(f"user_id={value}").removeprefix("user_id="),
     )
     client = assemble_client(
-        agent_server_ext, mode=deployment_profile.client_mode, enterprise=is_enterprise(), uri=agent_server_url,
+        agent_server_ext, profile=profile, uri=agent_server_url,
         ssl_context=agent_server_ssl_context,
         restart_agentserver=restart_agentserver,
     )
+    log_deployment_profile_drift(profile, client)
     if agent_server_ext is not None:
         logger.info("[App] using extension AgentServerClient: %s", agent_server_ext.metadata.name)
 
@@ -271,6 +269,7 @@ async def assemble_services(
         start_client(
             client, agent_server_url, connect_with_retry=connect_with_retry,
             max_retries=max_retries, interval=retry_interval,
+            requires_initial_connection=profile.requires_initial_connection,
         ),
         name="gateway-front-connect",
     )
@@ -418,7 +417,7 @@ async def assemble_services(
     )
     _cleanup_task = start_background_cleanup()
 
-    initial_channels_conf: dict = channels_cfg if isinstance(channels_cfg, dict) else {}
+    ctx.initial_channels_conf = channels_cfg if isinstance(channels_cfg, dict) else {}
     # Optional integrations are applied after the Web/Cron core is available.
     # Start with no applied integration config, then install each entry
     # independently below.  This prevents one bad optional channel from
@@ -428,7 +427,7 @@ async def assemble_services(
     from agent_gateway.application.client_policies import select_im_attachment_guard
 
     channel_manager = ChannelManager(
-        message_handler, config={}, im_attachment_guard=select_im_attachment_guard(client)
+        message_handler, config={}, im_attachment_guard=select_im_attachment_guard(profile)
     )
     channel_manager.set_persistent_output_file_resolver(resolve_output_file)
     # 回填引用：MessageHandler 实例化早于 ChannelManager，广播全局事件时需经它取 web channel。
@@ -445,7 +444,6 @@ async def assemble_services(
         message_handler=message_handler,
         im_inbound=im_inbound,
         im_outbound=im_outbound,
-        cron_store=cron_store,
         cron_scheduler=cron_scheduler,
         cron_controller=cron_controller,
         heartbeat_controller=heartbeat_controller,
@@ -453,13 +451,11 @@ async def assemble_services(
         config_updater=config_updater,
         channel_manager=channel_manager,
         updater_service=updater_service,
-        initial_channels_conf=initial_channels_conf,
-        full_cfg=full_cfg,
         _hold_release_task=_hold_release_task,
         _cleanup_task=_cleanup_task,
         cron_startup=cron_startup,
         auth_service_provider=auth_service_provider,
         credential_access=credential_access,
         credential_update_sink=credential_update_sink,
-        session_login_bindings=session_login_bindings,
+        deployment_profile=profile,
     )

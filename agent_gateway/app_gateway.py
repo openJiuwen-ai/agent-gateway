@@ -238,10 +238,15 @@ async def _run(
 ) -> None:
     """Retain the public entrypoint while delegating to the single host."""
     from agent_gateway.application.single import run_single
+    from agent_gateway.startup.startup_context import StartupContext
 
-    await run_single(
-        agent_server_url=agent_server_url, web_host=web_host, web_port=web_port,
-        web_path=web_path, shutdown_event=shutdown_event, web_ws_deflate=web_ws_deflate,
+    await run_single(StartupContext(
+        agent_server_url=agent_server_url,
+        web_host=web_host,
+        web_port=web_port,
+        web_path=web_path,
+        shutdown_event=shutdown_event,
+        web_ws_deflate=web_ws_deflate,
         required_client_type=required_client_type,
         restart_agentserver=restart_agentserver,
         config_saved_factory=_build_config_saved_callback,
@@ -250,7 +255,7 @@ async def _run(
         startup_import_phases=_STARTUP_IMPORT_PHASES,
         preprocessor=MessagePreprocessor(),
         connect_with_retry=_connect_with_retry,
-    )
+    ))
 
 
 async def _run_with_shutdown_signals(

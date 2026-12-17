@@ -4,9 +4,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass, replace
 from typing import Any
+
+logger = logging.getLogger("gateway")
 
 _DEFAULT_AGENT_CLIENT_TYPE = "websocket"
 _DEFAULT_CLIENT_MODE = "websocket"
@@ -83,13 +86,18 @@ def _validate_static_profile(profile: DeploymentProfile, config: dict[str, Any])
     validate_user_plane_configuration(enabled=profile.user_plane_enabled)
 
 
+def fixed_client_shared_directory_layout(profile: DeploymentProfile) -> bool:
+    """Return the fixed-deployment directory layout declared by the profile."""
+    return not profile.is_enterprise
+
+
 def _resolve_client_capabilities(
     profile: DeploymentProfile, extension: Any, client: Any,
 ) -> dict[str, Any]:
     if extension is None:
         return {
             "managed_routing": False,
-            "shared_directory_layout": not profile.is_enterprise,
+            "shared_directory_layout": fixed_client_shared_directory_layout(profile),
             "requires_initial_connection": True,
             "agent_client_mode": _DEFAULT_CLIENT_MODE,
         }
@@ -135,15 +143,51 @@ def finalize_deployment_profile(
     required_client_type: str | tuple[str, ...] | None = None,
 ) -> DeploymentProfile:
     """Freeze client capabilities from extension declarations after validation."""
-    from agent_gateway.southbound.orchestration.mode import _validate_agent_client_registration
+    from agent_gateway.southbound.orchestration.mode import _validate_agent_client_declaration
 
     client = extension.get_client() if extension is not None else None
-    _validate_agent_client_registration(
-        None,
+    _validate_agent_client_declaration(
         extension,
-        required_type=required_client_type,
         selected_type=profile.agent_client_type,
-        declared_client=client,
+        required_type=required_client_type,
+        get_client=lambda: client,
     )
     capabilities = _resolve_client_capabilities(profile, extension, client)
     return replace(profile, **capabilities)
+
+
+def log_deployment_profile_drift(profile: DeploymentProfile, client: Any) -> None:
+    """Log migration drift between profile facts and legacy scenario reads."""
+    from agent_gateway.southbound.orchestration.mode import read_agent_client_mode
+    from agent_gateway.common.agentos_runtime import is_agentos_runtime
+    from agent_gateway.enterprise.edition import is_enterprise
+    from agent_gateway.routing.e2a_proxy import (
+        is_agentos_routing_client,
+        is_legacy_shared_directory_client,
+    )
+
+    legacy = {
+        "edition": "enterprise" if is_enterprise() else "personal",
+        "client_mode": read_agent_client_mode(),
+        "agentos_runtime": is_agentos_runtime(),
+        "managed_routing": is_agentos_routing_client(client),
+        "shared_directory_layout": is_legacy_shared_directory_client(client),
+        "requires_initial_connection": getattr(client, "requires_initial_connection", False) is True,
+        "agent_client_mode": getattr(client, "agent_client_mode", None),
+    }
+    current = {
+        "edition": profile.edition,
+        "client_mode": profile.client_mode,
+        "agentos_runtime": profile.is_agentos_runtime,
+        "managed_routing": profile.managed_routing,
+        "shared_directory_layout": profile.shared_directory_layout,
+        "requires_initial_connection": profile.requires_initial_connection,
+        "agent_client_mode": profile.agent_client_mode,
+    }
+    drift = {
+        name: {"profile": current[name], "legacy": legacy[name]}
+        for name in current
+        if current[name] != legacy[name]
+    }
+    if drift:
+        logger.warning("[App] deployment profile drift from legacy scenario facts: %s", drift)

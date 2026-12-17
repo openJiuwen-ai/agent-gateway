@@ -150,19 +150,23 @@ async def test_single_resolves_deployment_profile_before_assembling_services(
     assemble = AsyncMock(side_effect=RuntimeError("stop after profile"))
     monkeypatch.setattr(single, "assemble_services", assemble)
 
+    from agent_gateway.startup.startup_context import StartupContext
+    ctx = StartupContext(
+        agent_server_url="ws://example/ws", web_host="127.0.0.1", web_port=0, web_path="/ws",
+        shutdown_event=Mock(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=Mock(),
+        connect_with_retry=AsyncMock(),
+    )
     with pytest.raises(RuntimeError, match="stop after profile"):
-        await single.run_single(
-            "ws://example/ws", "127.0.0.1", 0, "/ws", Mock(),
-            config_saved_factory=Mock(), restart_gateway=Mock(), process_start_t0=0.0,
-            startup_import_phases=[], preprocessor=Mock(), connect_with_retry=AsyncMock(),
-        )
+        await single.run_single(ctx)
 
-    profile = assemble.await_args.kwargs["deployment_profile"]
+    profile = assemble.await_args.args[0]
     assert (
         profile.edition,
         profile.runtime_profile,
         profile.agent_client_type,
     ) == ("enterprise", "agentos", "adx_router")
+    assert assemble.await_args.args[1] is ctx
 
 
 def test_register_edition_req_methods_uses_explicit_enterprise_fact(
