@@ -97,11 +97,11 @@ _MODELS_ROUTES: tuple[WebHttpMappedRoute, ...] = (
 _LOCALE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     WebHttpMappedRoute(
         "GET", "/locale", "locale.get_conf",
-        "locale", "读 preferred_language",
+        "locale", "读 preferred_language；企业版另含 model_response_language",
     ),
     WebHttpMappedRoute(
         "PUT", "/locale", "locale.set_conf",
-        "locale", "写 preferred_language（body.preferred_language=zh|en）",
+        "locale", "写 preferred_language 和/或 model_response_language（企业版）",
         accept_body=True,
     ),
 )

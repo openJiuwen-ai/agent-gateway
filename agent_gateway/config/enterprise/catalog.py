@@ -59,6 +59,7 @@ ENTERPRISE_RECORD_SPECS: dict[str, EnterpriseRecordSpec] = {
     "cron_policy": EnterpriseRecordSpec(key_fields=()),
     "audit_log_config": EnterpriseRecordSpec(key_fields=()),
     "user_preference": EnterpriseRecordSpec(key_fields=("user_id",)),
+    "model_response_language_preference": EnterpriseRecordSpec(key_fields=("user_id",)),
     "manager_sign_pubkey": EnterpriseRecordSpec(
         key_fields=("id",),
         scope_field=None,

@@ -283,3 +283,30 @@ USER_PREFERENCE_TABLE_DEF = TableDefinition(
         IndexDefinition(["user_id"], unique=True),
     ],
 )
+
+MODEL_RESPONSE_LANGUAGE_TABLE_DEF = TableDefinition(
+    table_name="model_response_language_preference",
+    columns=with_reserve_columns([
+        ColumnDefinition(
+            "id",
+            "integer",
+            primary_key=True,
+            autoincrement=True,
+            nullable=False,
+        ),
+        ColumnDefinition("user_id", "string", length=256, nullable=False),
+        ColumnDefinition(
+            "model_response_language",
+            "string",
+            length=8,
+            nullable=False,
+            default="auto",
+        ),
+        ColumnDefinition("revision", "integer", nullable=False, default=1),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+    ]),
+    indexes=[
+        IndexDefinition(["user_id"], unique=True),
+    ],
+)

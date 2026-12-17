@@ -17,6 +17,9 @@ from ..core.application_config.log_masking_rule import LogMaskingRuleService
 from ..core.application_config.logging_config import LoggingConfigService
 from ..core.application_config.memory_config import MemoryConfigService
 from ..core.application_config.task_memory_config import TaskMemoryConfigService
+from ..core.application_config.model_response_language_default import (
+    ModelResponseLanguageDefaultService,
+)
 from ..core.application_config.user_preference_default import (
     UserPreferenceDefaultService,
 )
@@ -30,6 +33,7 @@ from ..schemas.application_config_schemas import (
     LogMaskingRuleUpdateRequest,
     MemoryConfigUpsertRequest,
     TaskMemoryUpsertRequest,
+    ModelResponseLanguageDefaultUpsertRequest,
     UserPreferenceDefaultUpsertRequest,
 )
 from ..schemas.common_schemas import ResponseModel
@@ -54,6 +58,10 @@ ClusterIdentitySyncBody = make_sync_body(
 CronPolicySyncBody = make_sync_body("CronPolicySyncBody", CronPolicyUpsertRequest)
 UserPreferenceDefaultSyncBody = make_sync_body(
     "UserPreferenceDefaultSyncBody", UserPreferenceDefaultUpsertRequest
+)
+ModelResponseLanguageDefaultSyncBody = make_sync_body(
+    "ModelResponseLanguageDefaultSyncBody",
+    ModelResponseLanguageDefaultUpsertRequest,
 )
 LogMaskingCreateSyncBody = make_sync_body(
     "LogMaskingCreateSyncBody", LogMaskingRuleCreateRequest
@@ -227,6 +235,27 @@ async def upsert_user_preference_default(
         raise HTTPException(
             status_code=500,
             detail=f"user preference default upsert failed: {exc}",
+        ) from exc
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, result))
+
+
+@application_config_router.put(
+    "/model-response-language-default", response_model=ResponseModel
+)
+async def upsert_model_response_language_default(
+    sync: Annotated[
+        SyncContext, Depends(verify_sync(ModelResponseLanguageDefaultSyncBody))
+    ],
+):
+    """写 ``__default__`` 行；不清 AS。"""
+    try:
+        result = await ModelResponseLanguageDefaultService().upsert(**sync.business)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(
+            status_code=500,
+            detail=f"model response language default upsert failed: {exc}",
         ) from exc
     return ResponseModel(code=200, message="success", data=sync_write_data(sync, result))
 

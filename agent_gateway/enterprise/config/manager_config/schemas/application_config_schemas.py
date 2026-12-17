@@ -36,6 +36,12 @@ class CronPolicyUpsertRequest(BaseModel):
     max_jobs_per_user: int = Field(..., ge=0)
 
 
+class ModelResponseLanguageDefaultUpsertRequest(BaseModel):
+    """集群默认模型回复语言：写入 Gateway ``__default__`` 行。"""
+
+    model_response_language: Literal["auto", "zh", "en"] = Field(...)
+
+
 class UserPreferenceDefaultUpsertRequest(BaseModel):
     """集群默认语言：写入 Gateway ``user_preference`` 的 ``__default__`` 行。"""
 

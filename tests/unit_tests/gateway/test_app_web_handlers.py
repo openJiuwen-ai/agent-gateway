@@ -180,12 +180,65 @@ async def test_enterprise_locale_uses_user_preference_service(monkeypatch, metho
         "agent_gateway.config.user_preference.get_user_preference_service",
         lambda: _Svc(),
     )
+
+    class _ModelSvc:
+        async def get_effective(self, user_id):
+            assert user_id == "user"
+            return "auto", "fallback"
+
+    monkeypatch.setattr(
+        "agent_gateway.config.model_response_language.get_model_response_language_service",
+        lambda: _ModelSvc(),
+    )
     send = AsyncMock(side_effect=AssertionError("enterprise locale must not E2A"))
     channel = _bind(agent_client=SimpleNamespace(server_ready=True, send_request=send))
     await channel.methods[method](object(), "req", {"preferred_language": " EN "}, "sess", "user")
     assert send.await_count == 0
-    assert channel.responses[-1]["payload"] == {"preferred_language": "en"}
+    payload = channel.responses[-1]["payload"]
+    assert payload["preferred_language"] == "en"
+    if method == "locale.get_conf":
+        assert payload["model_response_language"] == "auto"
+        assert payload["model_response_language_source"] == "fallback"
+    else:
+        assert payload == {"preferred_language": "en"}
     assert channel.responses[-1]["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_enterprise_locale_set_model_response_language_only(monkeypatch):
+    monkeypatch.setattr(app_web_handlers, "_is_enterprise_edition", lambda: True)
+
+    class _ModelSvc:
+        async def upsert_user(self, user_id, language):
+            assert user_id == "user"
+            assert language == "zh"
+            return "zh"
+
+    monkeypatch.setattr(
+        "agent_gateway.config.model_response_language.get_model_response_language_service",
+        lambda: _ModelSvc(),
+    )
+    channel = _bind(agent_client=None)
+    await channel.methods["locale.set_conf"](
+        object(), "req", {"model_response_language": " ZH "}, "sess", "user"
+    )
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"model_response_language": "zh"}
+
+
+@pytest.mark.asyncio
+async def test_personal_locale_rejects_model_response_language(monkeypatch):
+    monkeypatch.setattr(app_web_handlers, "_is_enterprise_edition", lambda: False)
+    channel = _bind(agent_client=None)
+    await channel.methods["locale.set_conf"](
+        object(),
+        "req",
+        {"preferred_language": "en", "model_response_language": "zh"},
+        "sess",
+        "user",
+    )
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["code"] == "NOT_SUPPORTED"
 
 
 @pytest.mark.asyncio

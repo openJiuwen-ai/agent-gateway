@@ -52,6 +52,7 @@ INSTANCE_PURGE_TABLES: tuple[str, ...] = (
     "cluster_identity",
     "cron_policy",
     "user_preference",
+    "model_response_language_preference",
     "memory_config",
     "cron_job",
 )

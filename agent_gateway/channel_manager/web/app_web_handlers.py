@@ -4341,8 +4341,22 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 from agent_gateway.config.user_preference import get_user_preference_service
 
                 lang = await get_user_preference_service().get_language(user_id)
+                from agent_gateway.config.model_response_language import (
+                    get_model_response_language_service,
+                )
+
+                model_lang, source = (
+                    await get_model_response_language_service().get_effective(user_id)
+                )
                 await channel.send_response(
-                    ws, req_id, ok=True, payload={"preferred_language": lang}
+                    ws,
+                    req_id,
+                    ok=True,
+                    payload={
+                        "preferred_language": lang,
+                        "model_response_language": model_lang,
+                        "model_response_language_source": source,
+                    },
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("[locale.get_conf] enterprise resolve failed: %s", exc)
@@ -4376,10 +4390,110 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             req_method=ReqMethod.LOCALE_GET_CONF, label="locale.get_conf",
         )
 
+    async def _enterprise_locale_set_conf(ws, req_id, params, user_id):
+        """企业版：至少一个语言字段；只写请求里出现的字段。"""
+        has_pref = "preferred_language" in params
+        has_model = "model_response_language" in params
+        if not has_pref and not has_model:
+            await channel.send_response(
+                ws,
+                req_id,
+                ok=False,
+                error="preferred_language or model_response_language is required",
+                code="BAD_REQUEST",
+            )
+            return
+        uid = str(user_id or "").strip()
+        if not uid:
+            await channel.send_response(
+                ws,
+                req_id,
+                ok=False,
+                error="user_id is required",
+                code="BAD_REQUEST",
+            )
+            return
+        lang = None
+        token = None
+        if has_pref:
+            lang_raw = params.get("preferred_language")
+            if not isinstance(lang_raw, str):
+                await channel.send_response(
+                    ws,
+                    req_id,
+                    ok=False,
+                    error="preferred_language must be string",
+                    code="BAD_REQUEST",
+                )
+                return
+            lang = lang_raw.strip().lower()
+            if lang not in ("zh", "en"):
+                await channel.send_response(
+                    ws,
+                    req_id,
+                    ok=False,
+                    error="preferred_language must be zh or en",
+                    code="BAD_REQUEST",
+                )
+                return
+        if has_model:
+            from agent_gateway.config.model_response_language import (
+                normalize_model_response_language,
+            )
+
+            token = normalize_model_response_language(params.get("model_response_language"))
+            if token is None:
+                await channel.send_response(
+                    ws,
+                    req_id,
+                    ok=False,
+                    error="model_response_language must be auto, zh or en",
+                    code="BAD_REQUEST",
+                )
+                return
+        payload: dict = {}
+        try:
+            if lang is not None:
+                from agent_gateway.config.user_preference import get_user_preference_service
+
+                payload["preferred_language"] = (
+                    await get_user_preference_service().upsert_user_language(uid, lang)
+                )
+            if token is not None:
+                from agent_gateway.config.model_response_language import (
+                    get_model_response_language_service,
+                )
+
+                payload["model_response_language"] = (
+                    await get_model_response_language_service().upsert_user(uid, token)
+                )
+            await channel.send_response(ws, req_id, ok=True, payload=payload)
+        except ValueError as exc:
+            await channel.send_response(
+                ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[locale.set_conf] enterprise upsert failed: %s", exc)
+            await channel.send_response(
+                ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR"
+            )
+
     async def _locale_set_conf(ws, req_id, params, session_id, user_id=None):
-        """企业：写 Gateway DB 用户习惯表；个人：代理 AgentServer 写 yaml。"""
+        """企业：写用户习惯或模型回复语言；个人：代理 AgentServer 写 yaml。"""
         if not isinstance(params, dict):
             await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        if not _is_enterprise_edition() and "model_response_language" in params:
+            await channel.send_response(
+                ws,
+                req_id,
+                ok=False,
+                error="model_response_language is not supported",
+                code="NOT_SUPPORTED",
+            )
+            return
+        if _is_enterprise_edition():
+            await _enterprise_locale_set_conf(ws, req_id, params, user_id)
             return
         lang_raw = params.get("preferred_language")
         if not isinstance(lang_raw, str):
@@ -4396,35 +4510,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 error="preferred_language must be zh or en",
                 code="BAD_REQUEST"
             )
-            return
-
-        if _is_enterprise_edition():
-            uid = str(user_id or "").strip()
-            if not uid:
-                await channel.send_response(
-                    ws,
-                    req_id,
-                    ok=False,
-                    error="user_id is required",
-                    code="BAD_REQUEST",
-                )
-                return
-            try:
-                from agent_gateway.config.user_preference import get_user_preference_service
-
-                saved = await get_user_preference_service().upsert_user_language(uid, lang)
-                await channel.send_response(
-                    ws, req_id, ok=True, payload={"preferred_language": saved}
-                )
-            except ValueError as exc:
-                await channel.send_response(
-                    ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST"
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("[locale.set_conf] enterprise upsert failed: %s", exc)
-                await channel.send_response(
-                    ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR"
-                )
             return
 
         from e2a.message import ReqMethod
