@@ -12,6 +12,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import ssl
 import threading
 import time
@@ -64,7 +65,11 @@ from agent_gateway.common.ws_diagnostics import (
 from agent_gateway.enterprise.capabilities.skill_upload.guard import schedule_pending_install_result
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing import outbound_policy
-from agent_gateway.routing.base_ws_channel import BaseWsChannel
+from agent_gateway.routing.base_ws_channel import (
+    _WRITE_EXIT,
+    _WRITE_FRAME_DROPPED,
+    BaseWsChannel,
+)
 from agent_gateway.routing.keys import AgentRef, RoutingKey
 from agent_gateway.routing.outbound_resolution import (
     REATTACH_GRACE_SECONDS,
@@ -74,6 +79,13 @@ from agent_gateway.routing.outbound_resolution import (
     log_outbound_resolution,
 )
 from agent_gateway.routing.session_sharing import RoutingTarget
+from agent_gateway.routing.ws_outbound_buffer import (
+    WS_OVERLOAD_CLOSE_CODE,
+    WS_OVERLOAD_CLOSE_REASON,
+    AdmitResult,
+    OutboundEncodeError,
+    WsOutboundBuffer,
+)
 from agent_gateway.trace_context import trace_context_from_headers
 
 if TYPE_CHECKING:
@@ -163,6 +175,14 @@ _LOCAL_ONLY_METHODS: frozenset[str] = frozenset()
 
 _STREAM_COALESCE_EVENT_TYPES = frozenset({"chat.delta", "chat.reasoning"})
 _STREAM_COALESCE_MAX_FRAMES = 32
+# 连接过载后，writer 最多再用这么久发完已接纳的帧，然后关闭连接让客户端重连续传。
+_OUTBOUND_DRAIN_SECONDS = 5.0
+# 关闭过载连接的等待上限：对端不读时 close 握手也发不出去，不能一直占着 writer。
+_OUTBOUND_CLOSE_TIMEOUT_SECONDS = 0.25
+# 同一连接的拒收汇总日志至少间隔这么久，避免每个被拒的帧各打一行。
+_OUTBOUND_SUMMARY_INTERVAL_SECONDS = 5.0
+# 置 0 可让新连接退回“队列满即丢帧”的旧策略，用于回退。
+_OUTBOUND_FLOW_CONTROL_ENV = "GATEWAY_WEB_OUTBOUND_FLOW_CONTROL"
 _TRAJECTORY_HINT_COALESCE_SECONDS = 0.016
 
 _WEB_FULL_PAYLOAD_EVENT_TYPES = frozenset(
@@ -281,6 +301,9 @@ class WebChannelConfig:
     # the CPU cost outweighs the bandwidth saving, so it stays off by default.
     # Public-network deployments can re-enable it with WEB_WS_PERMESSAGE_DEFLATE=1.
     ws_permessage_deflate: bool = False
+    # Web 连接的出站缓冲按预算接纳帧：放不下时只让这条连接过载并关闭，
+    # 公共分发循环不等待。GATEWAY_WEB_OUTBOUND_FLOW_CONTROL=0 可退回旧策略。
+    outbound_flow_control: bool = True
     # Serves 19000; may require client certificates.
     ssl_context: ssl.SSLContext | None = field(default=None, repr=False, compare=False)
     # Serves browser-facing third-party web-proxy ports. It shares the
@@ -350,6 +373,10 @@ class WebChannel(BaseWsChannel):
         # completion wait 表持有者注册。
         self._session_close_hook: Callable[[str], Any] | None = None
         self._queued_moa_notices: WeakKeyDictionary[asyncio.Queue, int] = WeakKeyDictionary()
+        self._outbound_flow_control = config.outbound_flow_control and (
+            (os.getenv(_OUTBOUND_FLOW_CONTROL_ENV) or "1").strip().lower() not in ("0", "false", "off")
+        )
+        self._outbound_summary_at: WeakKeyDictionary[WsOutboundBuffer, float] = WeakKeyDictionary()
         self._expert_processing_requests: dict[str, set[tuple[str, str]]] = {}
         # session_id -> 重新绑定的 ws_id: 刷新后经新连接完成 A4P 授权
         # (complete/reject) 时登记，把该恢复 turn 的迟到事件只投给这个 ws。
@@ -665,6 +692,9 @@ class WebChannel(BaseWsChannel):
             return
         ws_id = getattr(ws, "_jiuwen_ws_id", "")
         queue = self._send_queues.get(ws_id) if ws_id else None
+        if isinstance(queue, WsOutboundBuffer):
+            self._enqueue_budgeted(ws, queue, data)
+            return
         if queue is not None and not getattr(ws, "closed", False):
             if self._is_moa_status_frame(data):
                 if not queue.full():
@@ -702,6 +732,132 @@ class WebChannel(BaseWsChannel):
     @staticmethod
     def _is_moa_status_frame(frame: Any) -> bool:
         return isinstance(frame, dict) and frame.get("type") == "event" and frame.get("event") == "chat.moa_status"
+
+    # ── 按预算接纳的出站缓冲 ──────────────────────────────
+
+    def _new_send_queue(self, ws: Any) -> Any:
+        if self._outbound_flow_control:
+            return WsOutboundBuffer()
+        return super()._new_send_queue(ws)
+
+    @staticmethod
+    def _outbound_frame_class(data: Any) -> tuple[bool, bool]:
+        """返回（是否关键帧，是否可选提示）。未知帧一律按关键帧保序处理。"""
+        if isinstance(data, dict) and data.get("type") == "event":
+            event = data.get("event")
+            if event in _STREAM_COALESCE_EVENT_TYPES:
+                return False, False
+            if event == "chat.moa_status":
+                return False, True
+        return True, False
+
+    def _enqueue_budgeted(self, ws: Any, buffer: WsOutboundBuffer, data: Any) -> None:
+        """同步判断能否接纳一帧：放不下时只让这条连接过载，不等待，也不跳帧。"""
+        data, op = self._trace_outbound_frame(ws, data)
+        if self._is_writer_unavailable(ws, buffer, self._writers.get(ws._jiuwen_ws_id)):
+            if op is not None:
+                op.release_delivery(reason="writer_unavailable")
+            return
+        critical, replaceable = self._outbound_frame_class(data)
+        try:
+            result = buffer.admit(data, critical=critical, replaceable=replaceable)
+        except OutboundEncodeError as exc:
+            buffer.mark_stopped("encode_failed")
+            if op is not None:
+                op.release_delivery(reason="encode_failed")
+            self._log_outbound_stop(ws, buffer, f"frame cannot be serialized ({exc})")
+            return
+        if op is not None:
+            if result in (AdmitResult.ADMITTED, AdmitResult.NOTICES_EVICTION):
+                op.delivery_pending = True
+            elif result is AdmitResult.NOTICE_DROPPED:
+                op.release_delivery(reason="notice_dropped")
+            else:
+                op.release_delivery(reason=f"outbound_{buffer.stop_reason}")
+        if result in (AdmitResult.OVERLOADED, AdmitResult.CLOSED):
+            self._log_outbound_stop(ws, buffer, "frames rejected after the connection stopped")
+
+    def _log_outbound_stop(self, ws: Any, buffer: WsOutboundBuffer, detail: str) -> None:
+        """过载与拒收按连接限频汇总，不记录正文。"""
+        now = time.monotonic()
+        last = self._outbound_summary_at.get(buffer)
+        if last is not None and now - last < _OUTBOUND_SUMMARY_INTERVAL_SECONDS:
+            return
+        self._outbound_summary_at[buffer] = now
+        logger.warning(
+            "[web] outbound buffer stopped ws_id=%s reason=%s detail=%s rejected_events=%d "
+            "queued_events=%d queued_bytes=%d peak_events=%d peak_bytes=%d",
+            ws._jiuwen_ws_id, buffer.stop_reason, detail, buffer.rejected_events,
+            buffer.pending_events, buffer.pending_bytes, buffer.peak_events, buffer.peak_bytes,
+        )
+
+    async def _writer_loop(self, ws: Any, ws_id: str) -> None:
+        buffer = self._send_queues.get(ws_id)
+        if not isinstance(buffer, WsOutboundBuffer):
+            await super()._writer_loop(ws, ws_id)
+            return
+        try:
+            await self._write_budgeted_frames(ws, ws_id, buffer)
+        finally:
+            self._outbound_summary_at.pop(buffer, None)
+            self._finish_ws_traces(ws, "writer_stopped")
+
+    async def _write_budgeted_frames(self, ws: Any, ws_id: str, buffer: WsOutboundBuffer) -> None:
+        """串行发送缓冲里的帧；连接停止接纳后，在限定时间内发完已接纳的帧再关闭。"""
+        while True:
+            data = await buffer.get()
+            if data is None:
+                # 缓冲里没有帧却停止接纳（例如入队时编码失败），也要让对端知道。
+                if buffer.stop_reason and not buffer.close_requested:
+                    await self._close_stopped_connection(ws, buffer)
+                return
+            frames = self._coalesce(data, buffer)
+            if getattr(ws, "closed", False):
+                logger.debug("[%s] writer skip on closed ws ws_id=%s", self.channel_id, ws_id)
+                return
+            for frame in frames:
+                if frame is None:
+                    return
+                # 这一轮没有和其他帧合并时，入队时编好的文本才能直接复用。
+                unchanged = frames == [data] and getattr(data, "pending_count", 1) == 1
+                wire = buffer.wire_of(frame) if unchanged else None
+                outcome = await self._write_frame(ws, ws_id, frame, wire)
+                if outcome == _WRITE_EXIT:
+                    return
+                if outcome == _WRITE_FRAME_DROPPED:
+                    # 单帧都发不出去，说明对端已不再读取：继续发只会越过缺口。
+                    buffer.mark_stopped("send_timeout")
+                    break
+            buffer.finish_round()
+            if buffer.stop_reason and (
+                buffer.stop_reason == "send_timeout"
+                or buffer.empty()
+                or time.monotonic() - buffer.stopped_at >= _OUTBOUND_DRAIN_SECONDS
+            ):
+                await self._close_stopped_connection(ws, buffer)
+                return
+
+    async def _close_stopped_connection(self, ws: Any, buffer: WsOutboundBuffer) -> None:
+        """用明确的原因关闭已经停止接纳的连接，让客户端重连并按序号续传。"""
+        ws_id = ws._jiuwen_ws_id
+        logger.warning(
+            "[web] outbound connection closing ws_id=%s reason=%s code=%d taken_events=%d "
+            "unsent_events=%d rejected_events=%d peak_events=%d peak_bytes=%d",
+            ws_id, buffer.stop_reason, WS_OVERLOAD_CLOSE_CODE, buffer.taken_events,
+            buffer.pending_events, buffer.rejected_events, buffer.peak_events, buffer.peak_bytes,
+        )
+        close = getattr(ws, "close", None)
+        if not callable(close):
+            logger.warning("[web] outbound connection has no close handler ws_id=%s", ws_id)
+            return
+        try:
+            async with asyncio.timeout(_OUTBOUND_CLOSE_TIMEOUT_SECONDS):
+                await close(
+                    code=WS_OVERLOAD_CLOSE_CODE,
+                    reason=f"{WS_OVERLOAD_CLOSE_REASON} {buffer.stop_reason}"[:123],
+                )
+        except Exception:  # noqa: BLE001 - 关闭是尽力而为，连接处理协程仍会注销这条连接
+            logger.warning("[web] outbound connection close failed ws_id=%s", ws_id)
 
     def register_request_outbound(self, outbound: Any) -> str:
         """Register a request-scoped HTTP Outbound for Agent reply routing."""

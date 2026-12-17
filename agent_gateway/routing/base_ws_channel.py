@@ -30,6 +30,10 @@ _BROADCAST_FALLBACK_CHANNEL_IDS: frozenset[str] = frozenset()
 # 继续排队只堆内存。丢弃并告警（停滞 transport 由写停滞看门狗回收，issue #4946）。
 _SEND_QUEUE_MAX_FRAMES = 512
 _TRACE_LIMIT = 1024
+# _write_frame 的返回值：这一帧处理完后 writer 是否还能继续。
+_WRITE_CONTINUE = 0
+_WRITE_FRAME_DROPPED = 1
+_WRITE_EXIT = 2
 
 
 class _TraceFrame(dict):
@@ -211,7 +215,7 @@ class BaseWsChannel(BaseWebChannel):
             # 首次注册：建出站队列 + 起常驻 writer 协程。ensure_ws_id 可能已先
             # 分配 ws_id 但不建队列，因此按"缺队列"而非"新 ws_id"判断。
             if ws_id not in self._send_queues:
-                self._send_queues[ws_id] = asyncio.Queue(maxsize=_SEND_QUEUE_MAX_FRAMES)
+                self._send_queues[ws_id] = self._new_send_queue(ws)
                 self._writers[ws_id] = asyncio.create_task(
                     self._writer_loop(ws, ws_id), name=f"ws-writer-{ws_id}"
                 )
@@ -447,6 +451,10 @@ class BaseWsChannel(BaseWebChannel):
         finally:
             self._finish_ws_traces(ws, "writer_stopped")
 
+    def _new_send_queue(self, ws: Any) -> Any:
+        """每连接的出站队列；子类可换成按预算接纳的缓冲组件。"""
+        return asyncio.Queue(maxsize=_SEND_QUEUE_MAX_FRAMES)
+
     async def _write_frames(self, ws: Any, ws_id: str) -> None:
         q = self._send_queues[ws_id]
         while True:
@@ -461,52 +469,61 @@ class BaseWsChannel(BaseWebChannel):
             for frame in frames:
                 if frame is None:
                     return
-                # dict 帧在出口处序列化一次；str/bytes 原样发送。避免入队前
-                # 预 dumps 与 _coalesce 解析回 dict 的二次编解码往返。序列化
-                # 与 send 共用下方兜底：任一失败都只丢这一帧，不杀 writer。
-                if isinstance(frame, dict):
-                    try:
-                        wire = json.dumps(frame, ensure_ascii=False)
-                    except (TypeError, ValueError) as e:
-                        if isinstance(frame, _TraceFrame):
-                            frame.operation.release_delivery(reason="serialize_failed", count=frame.pending_count)
-                        logger.warning(
-                            "[%s] frame serialize failed, dropping ws_id=%s err=%s",
-                            self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
-                        )
-                        continue
-                else:
-                    wire = frame
-                try:
-                    send_started = time.monotonic()
-                    await asyncio.wait_for(ws.send(wire), timeout=10.0)
-                    _record_traced_frame_sent(frame, send_started)
-                except asyncio.TimeoutError:
-                    if isinstance(frame, _TraceFrame):
-                        frame.operation.release_delivery(reason="send_timeout", count=frame.pending_count)
-                    # Drop only this frame. Killing the writer leaves an unbounded
-                    # queue with nobody draining it — later unary res frames
-                    # (e.g. command.workflows list) never reach the TUI and the
-                    # client reports ``request timeout`` despite AgentServer OK.
-                    logger.warning(
-                        "[%s] ws.send timed out 10s, dropping frame ws_id=%s",
-                        self.channel_id, ws_id,
-                    )
-                    continue
-                except Exception as e:
-                    if isinstance(frame, _TraceFrame):
-                        frame.operation.release_delivery(reason="send_failed", count=frame.pending_count)
-                    if bool(getattr(ws, "closed", False)):
-                        logger.debug(
-                            "[%s] writer exit on closed ws ws_id=%s err=%s",
-                            self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
-                        )
-                    else:
-                        logger.warning(
-                            "[%s] writer ws.send error, exiting ws_id=%s err=%s",
-                            self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
-                        )
+                if await self._write_frame(ws, ws_id, frame) == _WRITE_EXIT:
                     return
+
+    async def _write_frame(self, ws: Any, ws_id: str, frame: Any, wire: str | None = None) -> int:
+        """序列化并发送一帧，返回 writer 是否还能继续。
+
+        dict 帧可用调用方在入队时编好的 ``wire``，避免重复序列化；str/bytes
+        原样发送。序列化失败返回 ``_WRITE_CONTINUE``、发送超时返回
+        ``_WRITE_FRAME_DROPPED``，两者都只丢这一帧，不杀 writer；发送异常返回
+        ``_WRITE_EXIT``。
+        """
+        if isinstance(frame, dict):
+            try:
+                wire = json.dumps(frame, ensure_ascii=False) if wire is None else wire
+            except (TypeError, ValueError) as e:
+                if isinstance(frame, _TraceFrame):
+                    frame.operation.release_delivery(reason="serialize_failed", count=frame.pending_count)
+                logger.warning(
+                    "[%s] frame serialize failed, dropping ws_id=%s err=%s",
+                    self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
+                )
+                return _WRITE_CONTINUE
+        else:
+            wire = frame
+        try:
+            send_started = time.monotonic()
+            await asyncio.wait_for(ws.send(wire), timeout=10.0)
+            _record_traced_frame_sent(frame, send_started)
+        except asyncio.TimeoutError:
+            if isinstance(frame, _TraceFrame):
+                frame.operation.release_delivery(reason="send_timeout", count=frame.pending_count)
+            # Drop only this frame. Killing the writer leaves an unbounded
+            # queue with nobody draining it — later unary res frames
+            # (e.g. command.workflows list) never reach the TUI and the
+            # client reports ``request timeout`` despite AgentServer OK.
+            logger.warning(
+                "[%s] ws.send timed out 10s, dropping frame ws_id=%s",
+                self.channel_id, ws_id,
+            )
+            return _WRITE_FRAME_DROPPED
+        except Exception as e:
+            if isinstance(frame, _TraceFrame):
+                frame.operation.release_delivery(reason="send_failed", count=frame.pending_count)
+            if bool(getattr(ws, "closed", False)):
+                logger.debug(
+                    "[%s] writer exit on closed ws ws_id=%s err=%s",
+                    self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
+                )
+            else:
+                logger.warning(
+                    "[%s] writer ws.send error, exiting ws_id=%s err=%s",
+                    self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
+                )
+            return _WRITE_EXIT
+        return _WRITE_CONTINUE
 
     def _coalesce(self, first_frame: Any, _queue: "asyncio.Queue") -> list:
         """chunk 合并扩展点，默认保持单帧发送。

@@ -1,0 +1,103 @@
+---
+id: F_20261217_1211_gateway_web_outbound_flow_control
+title: Gateway WebSocket 出站流控第一阶段实施记录
+type: F
+author: yechenzhen
+author_email: yechenzhen1@huawei.com
+modules: [agent_gateway/routing, agent_gateway/channel_manager/web, agent_gateway/channel_manager]
+files:
+  - agent_gateway/routing/ws_outbound_buffer.py
+  - agent_gateway/routing/base_ws_channel.py
+  - agent_gateway/channel_manager/web/web_connect.py
+  - agent_gateway/channel_manager/channel_manager.py
+  - tests/unit_tests/routing/test_ws_outbound_buffer.py
+  - tests/unit_tests/channel/test_base_ws_channel_outbound_queue.py
+  - tests/unit_tests/channel/_web_channel_factory.py
+  - docs/zh/reference/gateway-web-api.md
+designs:
+  - D-20261217-0919-gateway-web-outbound-flow-control
+design_note: 设计由用户提供（本地文件），编写时不在 agent-gateway 与 jiuwenswarm 任一仓库的 develop 上；从其模块写法和文内链接判断属于 jiuwenswarm 仓库。
+---
+
+# Gateway WebSocket 出站流控第一阶段实施与决策归档
+
+## 关联依据
+
+- 设计：`D-20261217-0919-gateway-web-outbound-flow-control`《Gateway WebSocket 出站流控与流式事件批量传输方案》（作者 douran，2026-12-17 初稿，状态 draft）。设计原文不在本仓，本记录只引用其标识。
+- spec：本仓尚无描述 Web 出站缓冲的 spec，本次未新增。用户文档 `docs/zh/reference/gateway-web-api.md` 的背压与配置开关两节已同步。
+- 日期：2026-12-17。
+- 实际实施范围：设计 5.1 节的第一阶段（有界缓冲与过载处理）和 5.3 节中的日志调整，全部位于 agent-gateway。设计 5.2 节的批量传输（`event_batch_v1`）、前端改动和 Swarm 依赖更新均未实施。
+
+## 决策归属与关系
+
+本仓此前没有针对 Web 出站缓冲的实施记录。本记录是 `D-20261217-0919-gateway-web-outbound-flow-control` 第一阶段的新实施记录；设计中的其余部分仍以该设计为准。
+
+## 上下文与跨边界影响
+
+- 已证实：每条 WebSocket 连接的出站队列容量为 512 帧，入队使用 `put_nowait`，队列满时丢弃当前帧并记录告警。2026-12-15 的现场日志中，同一连接共丢弃 33,538 帧，占派发帧数的 55.8%，其中一个请求的 `chat.final` 和两帧 `chat.processing_status` 也在其中。
+- 已证实：出站合并要求相邻两帧除 `content` 外的 payload 完全一致，AgentServer 的流式帧带有逐帧变化的 `output_order`、`runtime_event` 和 `timestamp`，因此这些帧从不合并。
+- 已证实：前端的续传位置只增不减。被跳过的帧位于续传位置之前，重连后不会重放。
+- 推断：ChannelManager 的分发循环由所有连接共用。在该循环中等待慢连接腾出空间会拖慢其他会话。设计据此选择不等待，本实施沿用该选择。
+- 待核实：客户端读取速度的瓶颈在每条消息的开销还是每个事件的处理耗时。这决定后续批量传输能否让客户端跟上。
+
+跨边界变化：产生方是 Web 通道的出站路径，载体是每连接的出站缓冲，消费者是浏览器 WebSocket 连接。连接过载后以 1013 关闭，浏览器沿用现有的重连和按序号续传流程，AgentServer 的重放窗口和会话历史负责补齐。Gateway 到 AgentServer 的接口和事件格式没有变化。
+
+## 实际实现与开发决策
+
+1. 新增 `agent_gateway/routing/ws_outbound_buffer.py`。`WsOutboundBuffer` 按条数和字节数同步判断能否接纳一帧，帧在它的写入轮次结束前一直占用预算，因此预算覆盖排队中和正在发送的帧。`OutboundBudget` 取设计的初始值：普通事件 512 条、2 MiB，预留 64 条、512 KiB。
+2. `BaseWsChannel` 新增 `_new_send_queue` 接入点，默认仍返回 512 帧的 `asyncio.Queue`。`WebChannel` 默认返回 `WsOutboundBuffer`，TUI 等其他渠道的路径不变。
+3. 帧分类由 `WebChannel` 完成：`chat.delta` 和 `chat.reasoning` 是普通事件；`chat.moa_status` 是可选提示；其余事件（包括未知事件和 RPC 响应）都是关键帧。
+4. 关键帧先使用普通预算，不够时才使用预留；普通事件和可选提示不能使用预留。关键帧放不下时先淘汰队列中的可选提示，仍然放不下才过载。
+5. 放不下的第一帧让这条连接停止接纳，之后到达的帧一律拒收，连接上不再出现"跳过一段后继续发送"的情况。
+6. 写入协程在连接停止接纳后继续发送已接纳的帧，队列发空或超过 5 秒后用关闭码 1013 关闭连接，关闭原因为 `Outbound queue <原因>`。单帧发送超过 10 秒、入队时编码失败，同样停止这条连接。
+7. 帧在接纳时编码一次，发送时若该帧没有与其他帧合并则直接复用编码结果。
+8. `GATEWAY_WEB_OUTBOUND_FLOW_CONTROL=0` 或 `WebChannelConfig.outbound_flow_control=False` 时，新连接退回原来的 512 帧队列。
+9. 观测：`ChannelManager` 逐帧记录的派发日志从 INFO 降为 DEBUG；每条连接的停止接纳和拒收汇总最多每 5 秒记录一条告警，关闭连接时记录一条汇总，均不含正文。
+
+沿用设计的部分：预算数值、不等待公共分发循环、过载后显式断连、关键帧预留。开发中新增的选择：排空时间上限 5 秒、关闭等待上限 0.25 秒、汇总日志间隔 5 秒、关闭原因的文本格式，以及回退开关的环境变量名。
+
+## 与设计的偏差
+
+| 原方案 | 实际做法 | 原因及影响 |
+| --- | --- | --- |
+| 5.1 节"达到普通预算后仍可接纳关键事件"，同时写"任一预算耗尽即停止接纳普通事件" | 普通事件放不下时立即过载；可选提示放不下时直接丢弃，不过载 | 流式帧带有续传序号，跳过任何一帧都会留下无法补回的缺口，所以它与关键帧一样不能被跳过。只有不携带序号的可选提示可以丢弃。 |
+| 5.1 节"允许 writer 在有限时间内排空已接纳前缀" | 排空时间上限为 5 秒 | 设计未给出数值。5 秒是初始值，需要压测校准。 |
+| 5.3 节要求采集排队与发送耗时分位数、事件循环延迟、断连及恢复结果 | 只记录接纳数、拒收数、丢弃的提示数、队列峰值、停止原因和关闭汇总 | 分位数和事件循环延迟需要指标采集设施，本仓当前没有对应入口；恢复结果发生在前端，Gateway 观测不到。 |
+| 5.2 节批量传输、6 节第 2 和第 3 步 | 未实施 | 需要前端支持新的封装格式并增加连接协商，属于后续工作。 |
+
+## 实际执行与证据
+
+| 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 / 记录链接 | 实际结果 | 未覆盖项 / 失败原因 |
+| --- | --- | --- | --- | --- |
+| 2026-12-17 / 缓冲组件与 Web 通道过载行为 | 分支 `fix/web-outbound-flow-control`，基于 upstream develop `614d7c7ad`；macOS，Python 3.11.14，回环假套接字 | `.venv/bin/python -m pytest --no-cov -q tests/unit_tests/routing/test_ws_outbound_buffer.py tests/unit_tests/channel/test_base_ws_channel_outbound_queue.py` | 33 项通过，其中本次新增 21 项 | 未覆盖真实网络、真实浏览器和 AgentServer |
+| 2026-12-17 / 渠道、路由和 Web 追踪相关套件 | 同上 | `.venv/bin/python -m pytest --no-cov -q tests/unit_tests/channel tests/unit_tests/routing tests/unit_tests/gateway/test_web_trace.py tests/unit_tests/gateway/test_web_channel_orphan_routing.py tests/unit_tests/gateway/test_outbound_lifecycle.py tests/unit_tests/gateway/test_web_connect_interrupt_synth.py` | 1032 项通过，13 项跳过 | 企业版 HTTP/SSE 出站路径未改动，也没有单独验证 |
+| 2026-12-17 / 全量单元测试 | 同上，最终代码 | `.venv/bin/python -m pytest --no-cov -q tests/unit_tests` | 8762 项通过，17 项跳过，没有失败 | 运行前需要安装 `test` 可选依赖（`uv sync --extra test`），否则有 26 个文件在收集阶段报缺少依赖；`tests/integration` 和 `st_test` 未运行 |
+
+新增测试覆盖：条数预算、字节预算、单帧超出预算、关键帧使用预留、关键帧优先占用普通预算、关键帧淘汰可选提示、可选提示被丢弃、帧在写入轮次结束前占用预算、满额缓冲仍能接收退出请求、编码失败；慢连接过载时快连接不受影响、最终回答在普通预算用满后仍按序送达、过载后不再投递、拒收日志限频、发送超时关闭连接、编码失败关闭连接、注销时排空停止的缓冲、环境变量回退到旧策略。
+
+### 可见行为、副作用与证据有效范围
+
+用户可见的变化：客户端读取速度低于 AgentServer 发送速度时，连接不再静默缺少内容，而是在缓冲用满后断开，浏览器重连并续传。日志中的 `outbound queue full, dropping frame` 在 Web 连接上不再出现，取而代之的是 `outbound buffer stopped` 和 `outbound connection closing` 两条汇总告警。TUI 连接的行为不变。
+
+以上证据来自回环假套接字上的单元测试，入口是 `WebChannel` 的入队和写入路径。预算数值、排空时间、关闭等待时间都是初始值，没有经过真实流量校准。依赖版本、浏览器实现或 AgentServer 重放窗口变化后，需要重新验证过载后的恢复效果。
+
+## 验证结论
+
+- 已证明范围：缓冲按条数和字节预算接纳帧，关键帧有预留，放不下的帧只让本连接过载，过载后不再投递并以 1013 关闭，其他连接不受影响，回退开关有效。现有渠道、路由和追踪测试没有回归。
+- 未覆盖或未通过的承诺：设计 7 节中要求真实 WebSocket、Web 消费端、四会话长稳和 30 分钟运行的场景均未执行。设计 5.2 节的吞吐目标尚未实施，无法验证。
+- 可支持的交付判断：第一阶段可以作为"过载可观测、不静默丢帧"的改动评审。它不能让慢客户端跟上快速的流式输出，该目标依赖尚未实施的批量传输。
+
+### 覆盖与资料同步
+
+已盘点并理解 `routing/base_ws_channel.py`、`channel_manager/web/web_connect.py` 的出站路径及其现有测试。已验证的范围见上表。已同步 `docs/zh/reference/gateway-web-api.md` 的背压与配置开关两节；`docs/en/reference/` 没有对应的 Web 接口文档，无需同步。本仓没有描述 Web 出站缓冲的 spec，本次未新增。
+
+## 已知遗留
+
+| 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
+| --- | --- | --- | --- |
+| 批量传输（设计 5.2 节） | 未实现，属于设计第二阶段 | 客户端持续慢于 AgentServer 时，连接会在缓冲用满后反复过载断连，直到本轮输出结束 | 实现连接协商与 `event_batch_v1` 封装，前端按序拆开处理 |
+| 两个会话交错在同一条连接上时的批量效果 | 设计留待后续，未实现 | 按"请求变化即封批"的规则，用 2026-12-15 日志推算，最忙的 30 秒内每秒仍需 290–415 条消息 | 按请求分别攒批后重新推算，并用真实前端验证 |
+| AgentServer 重放窗口只有最近 2,048 个事件 | 不在本仓，未修改 | 每秒 450 帧时约覆盖 4.5 秒，断连时间更长时缺口只能靠会话历史补齐 | 在 jiuwenswarm 评估窗口容量，或让过载断连少发生 |
+| 单帧大于连接总预算 | 按设计处理为过载 | 这样的帧每次重连都会再次过载，连接无法恢复 | 上线前用真实工具结果的分布校准预算；前端对持续过载停止自动重连 |
+| 预算、排空时间、关闭等待时间均为初始值 | 未压测 | 取值不合适会造成不必要的断连或过长的排空等待 | 按设计 7 节做单会话、双会话、四会话压测后校准 |
+| 与 MR !945 的关系 | 未决 | MR !945 采用在分发循环里等待的做法，与本实施的方向相反，两者修改同一批函数。新缓冲的退出请求不占预算，满额时也能收尾；TUI 和回退开关使用的旧队列仍有 MR !945 所修复的收尾等待问题 | 评审时确定取舍；若保留旧队列路径，可单独采纳 MR !945 中连接收尾的修复 |
