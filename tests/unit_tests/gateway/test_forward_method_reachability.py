@@ -60,10 +60,11 @@ from agent_gateway.channel_manager.web.app_web_handlers import (
 from agent_gateway.common.protocol_methods import register_edition_req_methods
 from agent_gateway.common.request_method import parse_request_method
 from agent_gateway.extensions.runtime_management_extension.pod_rest_map import _lookup_route
-from agent_gateway.startup.deployment_profile import resolve_deployment_profile
+from agent_gateway.startup.deployment_profile import finalize_deployment_profile, resolve_deployment_profile
 from e2a.runtime_http_routes import resolve_runtime_http_route
 
-register_edition_req_methods(enterprise=resolve_deployment_profile({}).is_enterprise)
+profile = finalize_deployment_profile(resolve_deployment_profile({}), extension=None)
+register_edition_req_methods(enterprise=profile.is_enterprise)
 
 for method in ENTERPRISE_TEAM_CONTROL_METHODS:
     assert method in _FORWARD_REQ_METHODS, method

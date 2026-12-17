@@ -5,10 +5,11 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 _DEFAULT_AGENT_CLIENT_TYPE = "websocket"
+_DEFAULT_CLIENT_MODE = "websocket"
 _AGENTOS_RUNTIME_PROFILE = "agentos"
 _RUNTIME_CLIENT_MODE = "runtime"
 
@@ -28,8 +29,12 @@ class DeploymentProfile:
 
     edition: str
     runtime_profile: str
-    agent_client_mode: str
+    client_mode: str
     agent_client_type: str
+    managed_routing: bool = False
+    shared_directory_layout: bool = False
+    requires_initial_connection: bool = False
+    agent_client_mode: str | None = None
 
     @property
     def is_enterprise(self) -> bool:
@@ -41,30 +46,30 @@ class DeploymentProfile:
 
     @property
     def is_router_client(self) -> bool:
-        from agent_gateway.agent_client_mode import ROUTER_CLIENT_TYPES
+        from agent_gateway.southbound.orchestration.mode import ROUTER_CLIENT_TYPES
 
         return self.agent_client_type in ROUTER_CLIENT_TYPES
 
     @property
     def user_plane_enabled(self) -> bool:
-        return self.is_enterprise and self.agent_client_mode == _RUNTIME_CLIENT_MODE
+        return self.is_enterprise and self.client_mode == _RUNTIME_CLIENT_MODE
 
 
 def _build_static_profile(config: dict[str, Any]) -> DeploymentProfile:
-    from agent_gateway.agent_client_mode import read_agent_client_mode
+    from agent_gateway.southbound.orchestration.mode import read_agent_client_mode
     from agent_gateway.common.agentos_runtime import RUNTIME_PROFILE_ENV
     from agent_gateway.enterprise.edition import is_enterprise
 
     return DeploymentProfile(
         edition="enterprise" if is_enterprise() else "personal",
         runtime_profile=os.getenv(RUNTIME_PROFILE_ENV, "").strip().lower(),
-        agent_client_mode=read_agent_client_mode(),
+        client_mode=read_agent_client_mode(),
         agent_client_type=read_agent_client_type(config),
     )
 
 
 def _validate_static_profile(profile: DeploymentProfile, config: dict[str, Any]) -> None:
-    from agent_gateway.agent_client_mode import validate_agent_client_configuration
+    from agent_gateway.southbound.orchestration.mode import validate_agent_client_configuration
     from agent_gateway.common.cron_settings import load_cron_store_settings
     from agent_gateway.common.etcd.client import etcd_ssl_context
     from agent_gateway.enterprise.user_plane_auth.enabled import (
@@ -73,9 +78,41 @@ def _validate_static_profile(profile: DeploymentProfile, config: dict[str, Any])
 
     etcd_ssl_context(load_cron_store_settings(config).endpoints)
     validate_agent_client_configuration(
-        config, mode=profile.agent_client_mode, enterprise=profile.is_enterprise,
+        config, mode=profile.client_mode, enterprise=profile.is_enterprise,
     )
     validate_user_plane_configuration(enabled=profile.user_plane_enabled)
+
+
+def _resolve_client_capabilities(
+    profile: DeploymentProfile, extension: Any, client: Any,
+) -> dict[str, Any]:
+    if extension is None:
+        return {
+            "managed_routing": False,
+            "shared_directory_layout": not profile.is_enterprise,
+            "requires_initial_connection": True,
+            "agent_client_mode": _DEFAULT_CLIENT_MODE,
+        }
+    if client is None:
+        return {
+            "managed_routing": False,
+            "shared_directory_layout": False,
+            "requires_initial_connection": False,
+            "agent_client_mode": None,
+        }
+    shared_directory_layout = getattr(client, "shared_directory_layout", False) is True
+    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+
+    if isinstance(client, WebSocketAgentServerClient):
+        shared_directory_layout = False
+    return {
+        "managed_routing": getattr(client, "managed_routing", False) is True,
+        "shared_directory_layout": shared_directory_layout,
+        "requires_initial_connection": getattr(
+            client, "requires_initial_connection", False,
+        ) is True,
+        "agent_client_mode": getattr(client, "agent_client_mode", None),
+    }
 
 
 def resolve_deployment_profile(
@@ -89,3 +126,24 @@ def resolve_deployment_profile(
     profile = _build_static_profile(config)
     _validate_static_profile(profile, config)
     return profile
+
+
+def finalize_deployment_profile(
+    profile: DeploymentProfile,
+    *,
+    extension: Any,
+    required_client_type: str | tuple[str, ...] | None = None,
+) -> DeploymentProfile:
+    """Freeze client capabilities from extension declarations after validation."""
+    from agent_gateway.southbound.orchestration.mode import _validate_agent_client_registration
+
+    client = extension.get_client() if extension is not None else None
+    _validate_agent_client_registration(
+        None,
+        extension,
+        required_type=required_client_type,
+        selected_type=profile.agent_client_type,
+        declared_client=client,
+    )
+    capabilities = _resolve_client_capabilities(profile, extension, client)
+    return replace(profile, **capabilities)
