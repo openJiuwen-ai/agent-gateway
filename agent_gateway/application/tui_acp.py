@@ -10,6 +10,7 @@ import os
 from typing import Any
 
 from agent_gateway.application.inbound import InboundQueue, MessagePreprocessor
+from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
 from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig, RouteConfig
 from agent_gateway.routing.route_binding import GatewayRouteBinding
 
@@ -36,6 +37,9 @@ def _build_route_config_map(bindings: list[GatewayRouteBinding]) -> dict[str, Ro
             channel_id=binding.channel_id,
             forward_methods=binding.forward_methods,
             forward_no_local_handler_methods=binding.forward_no_local_handler_methods,
+            # ACP/TUI 的方法集合归 AgentServer：未登记方法显式声明为透传，
+            # AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS 只作为全局回滚开关。
+            unknown_method=UNKNOWN_METHOD_FORWARD,
             inbound_interceptor=binding.inbound_interceptor,
             outbound_interceptor=binding.outbound_interceptor,
             cleanup_handler=binding.cleanup_handler,
@@ -81,20 +85,19 @@ async def assemble_tui_acp(
         TuiChannelConfig,
     )
     from agent_gateway.channel_manager.tui.tui_connect import (
-        CLI_FORWARD_NO_LOCAL_HANDLER_METHODS,
-        CLI_FORWARD_REQ_METHODS,
         CliRouteBindParams,
         build_cli_route_binding,
     )
 
     tui_channel = TuiChannel(TuiChannelConfig(enabled=True), _DummyBus())
-    tui_norm_and_forward = preprocessor.for_channel(
-        channel_manager,
-        CLI_FORWARD_REQ_METHODS,
-        CLI_FORWARD_NO_LOCAL_HANDLER_METHODS,
-        "TUI",
-    )
-    channel_manager.register_channel_with_inbound(tui_channel, tui_norm_and_forward)
+
+    async def tui_inbound(msg: Any) -> None:
+        # TuiChannel 只保存该回调，当前无调用点；TUI 实际入站走 protocol_runtime
+        # -> InboundQueue -> preprocessor.forward。保留注册用于生命周期与出站接线，
+        # 回调按「未知方法 = 透传」声明（forward 不做本地分类），与当前生效行为一致。
+        await preprocessor.forward(msg, channel_manager)
+
+    channel_manager.register_channel_with_inbound(tui_channel, tui_inbound)
 
     # Web/TUI 注册后再订阅连接钩子，否则 get_channel 拿不到 channel。
     subscribe_fn = getattr(client, "set_channel_manager", None)
@@ -105,6 +108,8 @@ async def assemble_tui_acp(
         lambda msg: preprocessor.forward(msg, channel_manager)
     )
     await acp_inbound_server.start()
+
+    from agent_gateway.application.client_policies import select_harmonyos_local_execution
 
     route_bindings = [
         _build_acp_route_binding(
@@ -125,6 +130,7 @@ async def assemble_tui_acp(
                 cron_controller=cron_controller,
                 heartbeat_controller=heartbeat_controller,
                 ws_channel=tui_channel,
+                harmonyos_local_execution=select_harmonyos_local_execution(client),
             )
         ),
     ]

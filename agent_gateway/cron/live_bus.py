@@ -27,10 +27,13 @@ import logging
 import os
 import time
 import uuid
-from collections import deque
-from typing import Any
+from collections import OrderedDict, defaultdict, deque
+from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
+
+_BRIDGE_INITIAL_BACKOFF = 0.5
+_BRIDGE_MAX_BACKOFF = 8.0
 
 
 def _process_unique_suffix() -> str:
@@ -134,6 +137,34 @@ def _decode_wire(raw: str) -> tuple[str, dict[str, Any]] | None:
     return origin, frame
 
 
+def _redis_timeout_kind(exc: BaseException) -> str | None:
+    """区分 redis 超时：``idle``=订阅读空闲，``connect``=连不上，其它返回 None。
+
+    redis.exceptions.TimeoutError 不是 builtins.TimeoutError 的子类；连接超时与
+    读超时类名相同，不能只看 ``__class__.__name__``。
+    """
+    redis_timeout_cls: type[BaseException] | tuple[()] = ()
+    try:
+        from redis.exceptions import TimeoutError as RedisTimeoutError
+
+        redis_timeout_cls = RedisTimeoutError
+    except ImportError:
+        redis_timeout_cls = ()
+    is_redis_timeout = False
+    if redis_timeout_cls and isinstance(exc, redis_timeout_cls):
+        is_redis_timeout = True
+    elif (
+        exc.__class__.__name__ == "TimeoutError"
+        and str(getattr(exc.__class__, "__module__", "")).startswith("redis")
+    ):
+        is_redis_timeout = True
+    if not is_redis_timeout:
+        return None
+    if "connecting" in str(exc).lower():
+        return "connect"
+    return "idle"
+
+
 def _frame_fingerprint(frame: dict[str, Any]) -> str:
     """Stable dedupe key for live fanout / Redis echo.
 
@@ -183,7 +214,10 @@ def _frame_fingerprint(frame: dict[str, Any]) -> str:
     return f"{event}|{rid}{proc_part}{seq_part}|{body}"
 
 
-def _queue_put(queue: asyncio.Queue[dict[str, Any]], frame: dict[str, Any]) -> bool:
+_T = TypeVar("_T")
+
+
+def _queue_put(queue: asyncio.Queue[_T], frame: _T) -> bool:
     """Enqueue ``frame``; on full drop the oldest slot so the newest is kept."""
     try:
         queue.put_nowait(frame)
@@ -200,6 +234,13 @@ def _queue_put(queue: asyncio.Queue[dict[str, Any]], frame: dict[str, Any]) -> b
             return False
 
 
+def _remember_fingerprint(window: OrderedDict[str, None], fingerprint: str, limit: int) -> None:
+    """Keep the most recently inserted distinct keys; duplicate hits do not refresh them."""
+    window[fingerprint] = None
+    if len(window) > limit:
+        window.popitem(last=False)
+
+
 class CronLiveBus:
     """Session-keyed queues with local + optional Redis replay/fanout."""
 
@@ -209,6 +250,7 @@ class CronLiveBus:
         replay_size: int = 1024,
         replay_ttl_seconds: float = 120.0,
         queue_size: int = 4096,
+        redis_pub_queue_size: int = 4096,
     ) -> None:
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._replay: dict[str, deque[dict[str, Any]]] = {}
@@ -218,15 +260,18 @@ class CronLiveBus:
         self._queue_size = max(1, int(queue_size))
         self._origin = _gateway_origin_id()
         self._bridge_tasks: dict[str, asyncio.Task[None]] = {}
-        self._seen: dict[str, deque[str]] = {}
-        # Fingerprints already delivered live to one specific subscriber queue.
-        # Replay dedupes against this per-queue set: a frame that went out live
-        # while the Redis backlog was being read must not be queued a second time
-        # with the replay marker, while frames delivered to a previous (already
-        # unsubscribed) queue must still replay to the new one.
-        self._queue_seen: dict[asyncio.Queue[dict[str, Any]], deque[str]] = {}
+        self._seen: defaultdict[str, OrderedDict[str, None]] = defaultdict(OrderedDict)
+        # Only pending Redis replays need to remember live deliveries to their queue.
+        self._queue_seen: dict[asyncio.Queue[dict[str, Any]], OrderedDict[str, None]] = {}
         # Track fingerprints for a full replay window (plus headroom for in-flight).
         self._seen_size = max(256, self._replay_size * 2)
+        # 串行写 Redis：禁止每帧 create_task 打爆连接池（MaxConnectionsError）。
+        self._redis_pub_queue_size = max(1, int(redis_pub_queue_size))
+        # 队列元素：(sid, frame) 写帧；(sid, None) 清理回放；裸 None 停 worker。
+        self._redis_pub_queue: asyncio.Queue[
+            tuple[str, dict[str, Any] | None] | None
+        ] | None = None
+        self._redis_pub_worker: asyncio.Task[None] | None = None
 
     def publish(self, session_id: str, frame: dict[str, Any]) -> None:
         sid = str(session_id or "").strip()
@@ -243,7 +288,7 @@ class CronLiveBus:
         else:
             # Nobody watching yet (typical run-now race): TTL the buffer.
             self._replay_deadline[sid] = time.monotonic() + self._replay_ttl_seconds
-        self._schedule(self._redis_publish(sid, frame))
+        self._enqueue_redis_publish(sid, frame)
 
     def subscribe(
         self,
@@ -276,7 +321,10 @@ class CronLiveBus:
             # Cross-pod late join: Redis list may hold frames this process never saw.
             # Dedup fingerprints drop overlap with the local buffer above.
             if _redis_client() is not None:
-                self._schedule(self._redis_replay_into(sid, queue, replay_seen))
+                task = self._schedule(self._redis_replay_into(sid, queue, replay_seen))
+                if task is not None and not task.done():
+                    self._queue_seen[queue] = OrderedDict()
+                    task.add_done_callback(lambda _: self._queue_seen.pop(queue, None))
         self._subscribers.setdefault(sid, set()).add(queue)
         self._replay_deadline.pop(sid, None)
         self._schedule(self._ensure_redis_bridge(sid))
@@ -310,25 +358,26 @@ class CronLiveBus:
         self._replay.pop(sid, None)
         self._replay_deadline.pop(sid, None)
         self._seen.pop(sid, None)
-        self._schedule(self._redis_clear(sid))
+        # 与 publish 共用串行通道，保证积压帧写完后再删，避免删后被旧帧写回。
+        self._enqueue_redis_publish(sid, None)
 
     def _fanout_local(self, sid: str, frame: dict[str, Any], *, mark_seen: bool) -> None:
         # Dedup once per frame, then deliver to every local subscriber.
-        if mark_seen and self._frame_already_seen(sid, frame):
+        fingerprint = _frame_fingerprint(frame)
+        if mark_seen and fingerprint in self._seen.get(sid, ()):
             return
         delivered = False
-        fingerprint = _frame_fingerprint(frame)
         for queue in list(self._subscribers.get(sid, ())):
             if not _queue_put(queue, frame):
                 continue
             delivered = True
-            bucket = self._queue_seen.setdefault(queue, deque(maxlen=self._seen_size))
-            if fingerprint not in bucket:
-                bucket.append(fingerprint)
+            window = self._queue_seen.get(queue)
+            if window is not None:
+                _remember_fingerprint(window, fingerprint, self._seen_size)
         # Only remember after a successful put — otherwise QueueFull + mark_seen
         # would permanently erase the frame (Redis same-origin echo is skipped too).
         if mark_seen and delivered:
-            self._remember_frame(sid, frame)
+            _remember_fingerprint(self._seen[sid], fingerprint, self._seen_size)
         elif mark_seen and not delivered and self._subscribers.get(sid):
             logger.warning(
                 "[CronLiveBus] drop frame: all subscriber queues full session_id=%s event=%s",
@@ -365,22 +414,10 @@ class CronLiveBus:
         replay_seen.add(fingerprint)
         # Still remember globally: a live Redis echo of this frame must not be
         # delivered a second time while the subscriber is attached.
-        self._remember_frame(sid, frame)
-
-    def _frame_already_seen(self, sid: str, frame: dict[str, Any]) -> bool:
-        fp = _frame_fingerprint(frame)
-        bucket = self._seen.get(sid)
-        return bool(bucket is not None and fp in bucket)
-
-    def _remember_frame(self, sid: str, frame: dict[str, Any]) -> None:
-        """Record fingerprint after a frame was successfully queued."""
-        fp = _frame_fingerprint(frame)
-        bucket = self._seen.setdefault(sid, deque(maxlen=self._seen_size))
-        if fp not in bucket:
-            bucket.append(fp)
+        _remember_fingerprint(self._seen[sid], fingerprint, self._seen_size)
 
     @staticmethod
-    def _schedule(coro: Any) -> None:
+    def _schedule(coro: Any) -> asyncio.Task[Any] | None:
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -388,8 +425,52 @@ class CronLiveBus:
             close = getattr(coro, "close", None)
             if callable(close):
                 close()
+            return None
+        return loop.create_task(coro)
+
+    def _enqueue_redis_publish(
+        self, sid: str, frame: dict[str, Any] | None
+    ) -> None:
+        """把写帧或清理标记交给后台串行 worker，避免并发借光 Redis 连接池。
+
+        ``frame is None`` 表示对该 ``sid`` 执行 Redis 回放清理，须排在此前
+        已入队写操作之后，与 ``publish`` 保持 FIFO。
+        """
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
             return
-        loop.create_task(coro)
+        if self._redis_pub_queue is None:
+            self._redis_pub_queue = asyncio.Queue(maxsize=self._redis_pub_queue_size)
+        worker = self._redis_pub_worker
+        if worker is None or worker.done():
+            self._redis_pub_worker = asyncio.create_task(
+                self._redis_publish_loop(),
+                name="cron-live-redis-publisher",
+            )
+        assert self._redis_pub_queue is not None
+        # 与 _queue_put 一致：满时丢最旧、保最新，避免终态/清理被连续丢弃。
+        if not _queue_put(self._redis_pub_queue, (sid, frame)):
+            logger.warning(
+                "[CronLiveBus] redis publish queue full; drop %s session_id=%s event=%s",
+                "clear" if frame is None else "frame",
+                sid,
+                None if frame is None else frame.get("event"),
+            )
+
+    async def _redis_publish_loop(self) -> None:
+        queue = self._redis_pub_queue
+        if queue is None:
+            return
+        while True:
+            item = await queue.get()
+            if item is None:
+                return
+            sid, frame = item
+            if frame is None:
+                await self._redis_clear(sid)
+            else:
+                await self._redis_publish(sid, frame)
 
     async def _redis_publish(self, sid: str, frame: dict[str, Any]) -> None:
         client = _redis_client()
@@ -397,6 +478,18 @@ class CronLiveBus:
             return
         wire = _encode_wire(origin=self._origin, frame=frame)
         try:
+            push = getattr(client, "push_trim_expire_publish", None)
+            if callable(push):
+                await push(
+                    list_key=_replay_key_rel(sid),
+                    list_value=wire,
+                    list_maxlen=self._replay_size,
+                    ttl_seconds=max(1, int(self._replay_ttl_seconds)),
+                    channel=_channel_rel(sid),
+                    message=wire,
+                )
+                return
+            # 旧客户端无 pipeline 方法时回退四次独立调用（仍由本 loop 串行）。
             replay_key = _replay_key_rel(sid)
             await client.rpush(replay_key, wire)
             await client.ltrim(replay_key, -self._replay_size, -1)
@@ -449,6 +542,80 @@ class CronLiveBus:
             _origin, frame = decoded
             self._enqueue(queue, frame, sid=sid, replay_seen=replay_seen)
 
+    def _consume_redis_bridge_message(self, sid: str, raw: str) -> None:
+        decoded = _decode_wire(raw)
+        if decoded is None:
+            logger.debug("[CronLiveBus] skip undecodable redis frame session_id=%s head=%r", sid, (raw or "")[:120])
+            return
+        origin, frame = decoded
+        # Same process already delivered on publish; skip echo.
+        if origin and origin == self._origin:
+            return
+        self._fanout_local(sid, frame, mark_seen=True)
+
+    @staticmethod
+    async def _handle_redis_bridge_error(
+        sid: str, exc: BaseException, *, backoff: float, connect_fail_streak: int,
+    ) -> tuple[float, int]:
+        kind = _redis_timeout_kind(exc)
+        if kind == "idle":
+            # 读超时：频道安静（有界空闲探活），不当故障。
+            logger.debug("[CronLiveBus] redis bridge idle session_id=%s", sid)
+            await asyncio.sleep(0)
+            return _BRIDGE_INITIAL_BACKOFF, 0
+
+        if kind == "connect":
+            # 连接超时与读空闲同名，必须退避，避免空转砸 Redis。
+            connect_fail_streak += 1
+            if connect_fail_streak < 3:
+                logger.debug(
+                    "[CronLiveBus] redis bridge connect timeout "
+                    "session_id=%s streak=%s; retry in %.1fs",
+                    sid,
+                    connect_fail_streak,
+                    backoff,
+                )
+            else:
+                logger.warning(
+                    "[CronLiveBus] redis bridge error session_id=%s; retry in %.1fs",
+                    sid,
+                    backoff,
+                    exc_info=exc,
+                )
+        else:
+            connect_fail_streak = 0
+            logger.warning("[CronLiveBus] redis bridge error session_id=%s; retry in %.1fs", sid, backoff, exc_info=exc)
+        await asyncio.sleep(backoff)
+        return min(backoff * 2.0, _BRIDGE_MAX_BACKOFF), connect_fail_streak
+
+    async def _run_redis_bridge_loop(self, sid: str) -> None:
+        backoff = _BRIDGE_INITIAL_BACKOFF
+        connect_fail_streak = 0
+        logger.info("[CronLiveBus] redis bridge started session_id=%s origin=%s", sid, self._origin)
+        try:
+            while self._subscribers.get(sid):
+                client = _redis_client()
+                if client is None:
+                    await asyncio.sleep(1.0)
+                    continue
+                try:
+                    async for raw in client.subscribe(_channel_rel(sid)):
+                        if not self._subscribers.get(sid):
+                            return
+                        self._consume_redis_bridge_message(sid, raw)
+                    # Generator ended cleanly; retry while viewers remain.
+                    backoff = _BRIDGE_INITIAL_BACKOFF
+                    connect_fail_streak = 0
+                except Exception as exc:  # noqa: BLE001
+                    backoff, connect_fail_streak = await self._handle_redis_bridge_error(
+                        sid, exc, backoff=backoff, connect_fail_streak=connect_fail_streak,
+                    )
+        finally:
+            current = self._bridge_tasks.get(sid)
+            if current is asyncio.current_task():
+                self._bridge_tasks.pop(sid, None)
+            logger.info("[CronLiveBus] redis bridge stopped session_id=%s", sid)
+
     async def _ensure_redis_bridge(self, sid: str) -> None:
         existing = self._bridge_tasks.get(sid)
         if existing is not None and not existing.done():
@@ -460,59 +627,8 @@ class CronLiveBus:
                 sid,
             )
             return
-
-        async def _listen() -> None:
-            backoff = 0.5
-            logger.info(
-                "[CronLiveBus] redis bridge started session_id=%s origin=%s",
-                sid,
-                self._origin,
-            )
-            try:
-                while self._subscribers.get(sid):
-                    client = _redis_client()
-                    if client is None:
-                        await asyncio.sleep(1.0)
-                        continue
-                    try:
-                        async for raw in client.subscribe(_channel_rel(sid)):
-                            if not self._subscribers.get(sid):
-                                return
-                            decoded = _decode_wire(raw)
-                            if decoded is None:
-                                logger.debug(
-                                    "[CronLiveBus] skip undecodable redis frame session_id=%s head=%r",
-                                    sid,
-                                    (raw or "")[:120],
-                                )
-                                continue
-                            origin, frame = decoded
-                            # Same process already delivered on publish; skip echo.
-                            if origin and origin == self._origin:
-                                continue
-                            self._fanout_local(sid, frame, mark_seen=True)
-                        # Generator ended cleanly; retry while viewers remain.
-                        backoff = 0.5
-                    except Exception:  # noqa: BLE001
-                        logger.warning(
-                            "[CronLiveBus] redis bridge error session_id=%s; retry in %.1fs",
-                            sid,
-                            backoff,
-                            exc_info=True,
-                        )
-                        await asyncio.sleep(backoff)
-                        backoff = min(backoff * 2.0, 8.0)
-            finally:
-                current = self._bridge_tasks.get(sid)
-                if current is asyncio.current_task():
-                    self._bridge_tasks.pop(sid, None)
-                logger.info(
-                    "[CronLiveBus] redis bridge stopped session_id=%s",
-                    sid,
-                )
-
         self._bridge_tasks[sid] = asyncio.create_task(
-            _listen(),
+            self._run_redis_bridge_loop(sid),
             name=f"cron-live-bridge-{sid}",
         )
 

@@ -168,6 +168,7 @@ def pick_policy(
     user_id: str,
     group_id: str,
     bot_id: str,
+    agent_id: str = "",
 ) -> dict[str, Any] | None:
     """命中 enabled 策略中 priority 最小的一条。"""
     from agent_gateway.config.enterprise.expressions import matches
@@ -176,6 +177,7 @@ def pick_policy(
         "user_id": str(user_id or ""),
         "group_id": str(group_id or ""),
         "bot_id": str(bot_id or ""),
+        "agent_id": str(agent_id or ""),
     }
     hits: list[tuple[int, dict[str, Any]]] = []
     for row in policies:
@@ -209,12 +211,14 @@ def snapshot_to_dict(
     user_id: str,
     group_id: str,
     bot_id: str,
+    agent_id: str = "",
 ) -> dict[str, Any]:
     """用量接口响应体（limit/status 由 Gateway 现算，不落用量表）。"""
     return {
         "user_id": user_id,
         "group_id": group_id,
         "bot_id": bot_id,
+        "agent_id": str(agent_id or ""),
         "used_bytes": snap.used_bytes,
         "limit_bytes": snap.limit_bytes,
         "percent": snap.percent,
@@ -252,9 +256,16 @@ async def resolve_quota_snapshot(
     user_id: str,
     group_id: str,
     bot_id: str,
+    agent_id: str = "",
 ) -> QuotaSnapshot:
     policies = await list_enabled_policies()
-    policy = pick_policy(policies, user_id=user_id, group_id=group_id, bot_id=bot_id)
+    policy = pick_policy(
+        policies,
+        user_id=user_id,
+        group_id=group_id,
+        bot_id=bot_id,
+        agent_id=agent_id,
+    )
     if policy is None:
         # 无命中策略：环境变量 AGENT_WORKSPACE_QUOTA_DEFAULT_LIMIT_BYTES，默认 10 TiB。
         return compute_quota_status(
@@ -273,14 +284,61 @@ async def resolve_quota_snapshot(
     )
 
 
+async def get_cached_used_bytes(
+    *,
+    user_id: str,
+    group_id: str,
+    bot_id: str,
+) -> int | None:
+    """读 Gateway ``workspace_quota_usage`` 缓存；无行 / 未装配 / 非法值返回 ``None``。
+
+    供企业版 ``workspace.usage`` 轮询走缓存，避免每次 forward 到 AS 触发
+    Runtime ``route``/``touch``、干扰空闲 Pod 的 ``pod_ttl`` 计时。
+    """
+    try:
+        from agent_gateway.config.enterprise.access import (
+            get_enterprise_record_repository,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    repo = get_enterprise_record_repository("workspace_quota_usage")
+    if repo is None:
+        return None
+
+    uid = str(user_id or "").strip()
+    gid = str(group_id or "").strip()
+    bid = str(bot_id or "").strip()
+    if not uid or not bid:
+        return None
+    key = {"user_id": uid, "group_id": gid, "bot_id": bid}
+    try:
+        existing = await repo.get(key)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[workspace.usage] read cache failed: %s", exc)
+        return None
+    if not isinstance(existing, dict):
+        return None
+    raw = existing.get("used_bytes")
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return None
+    return raw
+
+
 async def upsert_usage_cache(
     *,
     user_id: str,
     group_id: str,
     bot_id: str,
     used_bytes: int,
+    agent_id: str = "",
 ) -> None:
-    """按三元组 upsert Gateway ``workspace_quota_usage``；未装配时静默跳过。"""
+    """按三元组 upsert Gateway ``workspace_quota_usage``；未装配时静默跳过。
+
+    缓存唯一键仍是 ``(user_id, group_id, bot_id)``（与建表唯一索引一致，避免
+    既有库改唯一索引的迁移风险）；``agent_id`` 作为行属性存储，供管理端用量视图
+    用同一字段调 ``pick_policy`` 复算 limit/status，消除请求侧与管理视图的分叉
+    （PR #426 检视 P2-2）。同一工作区多 agent_id 的罕见场景按 last-write-wins。
+    """
     try:
         from agent_gateway.config.enterprise.access import (
             get_enterprise_record_repository,
@@ -294,6 +352,7 @@ async def upsert_usage_cache(
     uid = str(user_id or "").strip()
     gid = str(group_id or "").strip()
     bid = str(bot_id or "").strip()
+    aid = str(agent_id or "").strip()
     if not uid or not bid:
         logger.debug("[workspace.usage] skip cache upsert: missing user_id/bot_id")
         return
@@ -301,15 +360,16 @@ async def upsert_usage_cache(
     now = _utc_now()
     used = max(0, int(used_bytes))
     key = {"user_id": uid, "group_id": gid, "bot_id": bid}
+    aid_field = {"agent_id": aid}
     try:
         existing = await repo.get(key)
         if existing is None:
             await repo.create(
                 {
                     **key,
+                    **aid_field,
                     "used_bytes": used,
                     "reported_at": now,
-                    "data": None,
                     "created_at": now,
                     "created_by": None,
                     "updated_at": now,
@@ -320,6 +380,7 @@ async def upsert_usage_cache(
         await repo.update(
             key,
             {
+                **aid_field,
                 "used_bytes": used,
                 "reported_at": now,
                 "updated_at": now,

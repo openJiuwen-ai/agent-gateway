@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from agent_gateway.extensions.adx.config import AdxRouterConfig
 from agent_gateway.extensions.agentos.agentos_router.ssh_relay import (
-    YuanrongSshRelay,
+    SshRelay,
     _import_asyncssh,
     _is_ssh_connect_retryable,
 )
@@ -49,10 +49,11 @@ class _ConnectedSsh:
                                  return_exceptions=True)
 
 
-class AdxSshRelay(YuanrongSshRelay):
-    def __init__(self, config: AdxRouterConfig) -> None:
-        super().__init__(config.router.ssh, frontend_endpoint=config.ingress_url)
+class AdxSshRelay(SshRelay):
+    def __init__(self, config: AdxRouterConfig, *, ssl_context: ssl.SSLContext | None = None) -> None:
+        super().__init__(config.router.ssh, endpoint=config.ingress_url)
         self._adx = config
+        self._ssl_context = ssl_context
 
     async def _connect_until_ready(self, instance_id: str, *, user_id: str = '',
                                    session_id: str = '') -> Any:
@@ -82,7 +83,7 @@ class AdxSshRelay(YuanrongSshRelay):
         origin = urlsplit(self._adx.ingress_url)
         tls = origin.scheme == 'https'
         reader, writer = await asyncio.open_connection(origin.hostname, origin.port or (443 if tls else 80),
-            ssl=ssl.create_default_context() if tls else None,
+            ssl=(self._ssl_context or ssl.create_default_context()) if tls else None,
             server_hostname=origin.hostname if tls else None)
         peer_writer = None
         client_socket = None
@@ -91,27 +92,35 @@ class AdxSshRelay(YuanrongSshRelay):
         try:
             authority = f'{instance_id}:{self._settings.port}'
             from agent_gateway.extensions.adx.control_client import trace_headers
-            # Optional telemetry must be safe to write as a single raw HTTP header.
-            context_headers = ''.join(
-                f'{name}: {value}\r\n'
-                for name, value in trace_headers({}).items()
-                if name.lower() in _CONNECT_TRACE_HEADERS
-                and all(' ' <= char <= '~' for char in value)
-            )
-            request = (f'CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n'
-                       f'Authorization: Bearer {self._adx.token}\r\n'
-                       f'X-Adx-Access-Kind: ssh\r\n{context_headers}\r\n')
-            writer.write(request.encode('ascii'))
-            await writer.drain()
-            headers = await reader.readuntil(b'\r\n\r\n')
-            status_line = headers.split(b'\r\n', 1)[0].split()
-            if len(status_line) < 2 or status_line[0] not in (b'HTTP/1.1', b'HTTP/1.0'):
-                raise ValueError('Invalid ADX CONNECT response')
-            status = int(status_line[1])
-            if status != 200:
-                if status in (502, 503, 504):
-                    raise ConnectionError(f'ADX SSH target unavailable: HTTP {status}')
-                raise ValueError(f'ADX SSH CONNECT rejected: HTTP {status}')
+            from agent_gateway.telemetry import trace_operation
+            # Own a span for the CONNECT handshake only; the relay itself is long-lived.
+            with trace_operation(
+                'adx.ssh.connect',
+                attributes={'adx.environment': instance_id, 'adx.port': self._settings.port},
+            ) as operation:
+                # Optional telemetry must be safe to write as a single raw HTTP header.
+                context_headers = ''.join(
+                    f'{name}: {value}\r\n'
+                    for name, value in trace_headers({}).items()
+                    if name.lower() in _CONNECT_TRACE_HEADERS
+                    and all(' ' <= char <= '~' for char in value)
+                )
+                request = (f'CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n'
+                           f'Authorization: Bearer {self._adx.token}\r\n'
+                           f'X-Adx-Access-Kind: ssh\r\n{context_headers}\r\n')
+                writer.write(request.encode('ascii'))
+                await writer.drain()
+                headers = await reader.readuntil(b'\r\n\r\n')
+                status_line = headers.split(b'\r\n', 1)[0].split()
+                if len(status_line) < 2 or status_line[0] not in (b'HTTP/1.1', b'HTTP/1.0'):
+                    raise ValueError('Invalid ADX CONNECT response')
+                status = int(status_line[1])
+                if operation is not None:
+                    operation.set_attribute('http.response.status_code', status)
+                if status != 200:
+                    if status in (502, 503, 504):
+                        raise ConnectionError(f'ADX SSH target unavailable: HTTP {status}')
+                    raise ValueError(f'ADX SSH CONNECT rejected: HTTP {status}')
             client_socket, bridge_socket = socket.socketpair()
             client_socket.setblocking(False)
             bridge_socket.setblocking(False)

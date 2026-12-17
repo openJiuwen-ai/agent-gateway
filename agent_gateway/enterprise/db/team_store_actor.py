@@ -84,14 +84,13 @@ def upsert_policy_sql() -> str:
     """
     columns = (
         "policy_id, policy_name, policy_desc, match_expr, priority, "
-        "max_teams_per_user, max_teammates_per_team, max_teams_per_org, enabled, source, data, "
+        "max_teams_per_user, max_teammates_per_team, max_teams_per_org, enabled, source, "
         "created_at, created_by, updated_at, updated_by"
     )
     values = (
         ":policy_id, :policy_name, :policy_desc, "
         f"{json_value_expr('match_expr')}, :priority, "
         ":max_teams_per_user, :max_teammates_per_team, :max_teams_per_org, :enabled, :source, "
-        f"{json_value_expr('data')}, "
         ":created_at, :created_by, :updated_at, :updated_by"
     )
     insert = f"INSERT INTO team_quota_policy ({columns}) VALUES ({values}) "
@@ -103,7 +102,7 @@ def upsert_policy_sql() -> str:
             "max_teams_per_user=EXCLUDED.max_teams_per_user, "
             "max_teammates_per_team=EXCLUDED.max_teammates_per_team, "
             "max_teams_per_org=EXCLUDED.max_teams_per_org, "
-            "enabled=EXCLUDED.enabled, source=EXCLUDED.source, data=EXCLUDED.data, "
+            "enabled=EXCLUDED.enabled, source=EXCLUDED.source, "
             "updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by"
         )
     return insert + (
@@ -113,7 +112,40 @@ def upsert_policy_sql() -> str:
         "max_teams_per_user=VALUES(max_teams_per_user), "
         "max_teammates_per_team=VALUES(max_teammates_per_team), "
         "max_teams_per_org=VALUES(max_teams_per_org), "
-        "enabled=VALUES(enabled), source=VALUES(source), data=VALUES(data), "
+        "enabled=VALUES(enabled), source=VALUES(source), "
+        "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)"
+    )
+
+
+def upsert_swarmflow_policy_sql() -> str:
+    """Insert or replace one ``team_swarmflow_policy`` row (mirror of ``upsert_policy_sql``)."""
+    columns = (
+        "policy_id, policy_name, policy_desc, match_expr, priority, "
+        "swarmflow, enabled, source, "
+        "created_at, created_by, updated_at, updated_by"
+    )
+    values = (
+        ":policy_id, :policy_name, :policy_desc, "
+        f"{json_value_expr('match_expr')}, :priority, "
+        f"{json_value_expr('swarmflow')}, :enabled, :source, "
+        ":created_at, :created_by, :updated_at, :updated_by"
+    )
+    insert = f"INSERT INTO team_swarmflow_policy ({columns}) VALUES ({values}) "
+    if team_store_db_type() == "postgres":
+        return insert + (
+            "ON CONFLICT (policy_id) DO UPDATE SET "
+            "policy_name=EXCLUDED.policy_name, policy_desc=EXCLUDED.policy_desc, "
+            "match_expr=EXCLUDED.match_expr, priority=EXCLUDED.priority, "
+            "swarmflow=EXCLUDED.swarmflow, enabled=EXCLUDED.enabled, "
+            "source=EXCLUDED.source, "
+            "updated_at=EXCLUDED.updated_at, updated_by=EXCLUDED.updated_by"
+        )
+    return insert + (
+        "ON DUPLICATE KEY UPDATE "
+        "policy_name=VALUES(policy_name), policy_desc=VALUES(policy_desc), "
+        "match_expr=VALUES(match_expr), priority=VALUES(priority), "
+        "swarmflow=VALUES(swarmflow), enabled=VALUES(enabled), "
+        "source=VALUES(source), "
         "updated_at=VALUES(updated_at), updated_by=VALUES(updated_by)"
     )
 
@@ -248,7 +280,9 @@ class TeamStoreActor:
         )
         from agent_gateway.config.enterprise.tables.team_quota_models import (
             TEAM_QUOTA_TABLES,
-            ensure_team_quota_org_column,
+        )
+        from agent_gateway.config.enterprise.tables.team_swarmflow_models import (
+            TEAM_SWARMFLOW_TABLES,
         )
         from agent_gateway.enterprise.db.settings import get_settings
 
@@ -280,9 +314,8 @@ class TeamStoreActor:
             )
         await handler.init_database()
         await handler.connect()
-        for table_def in (*TEAM_CONTROL_TABLES, *TEAM_QUOTA_TABLES):
+        for table_def in (*TEAM_CONTROL_TABLES, *TEAM_QUOTA_TABLES, *TEAM_SWARMFLOW_TABLES):
             await handler.init_table(table_def)
-        await ensure_team_quota_org_column(handler.get_engine())
         self._handler = handler
         logger.info(
             "[TeamStore] connected %s:%s/%s",

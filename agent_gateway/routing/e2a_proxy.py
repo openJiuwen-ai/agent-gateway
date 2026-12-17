@@ -34,6 +34,7 @@ from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import ReqMethod
 from agent_gateway.common.request_identity import apply_routing_metadata
 from agent_gateway.telemetry import bind_request_trace, current_request_trace, ensure_request_trace, start_request_trace
+from agent_gateway.trace_context import trace_context_from_headers
 from agent_gateway.routing.agent_client import DuplicateRequestIdError
 from agent_gateway.routing.agent_request_timeout import (
     AGENT_SERVER_TIMEOUT_CODE,
@@ -78,23 +79,8 @@ def _new_fetch_request_id() -> str:
 
 
 def is_agentos_routing_client(agent_client: Any) -> bool:
-    """Whether ``agent_client`` routes requests to per-user AgentOS runtimes.
-
-    Keep the check local to the Gateway routing boundary: importing the optional
-    AgentOS extension here would make the regular single-user installation depend
-    on that extension.  The concrete client is deliberately identified by its
-    stable module/class name instead.
-    """
-    client_type = type(agent_client)
-    module = client_type.__module__
-    return (
-        client_type.__name__ == "AgentOSRouterClient"
-        and (module.startswith("agent_gateway.extensions.agentos.")
-             or module == "agent_gateway.southbound.orchestration.managed_router")
-    ) or (
-        client_type.__name__ == "AdxRouterClient"
-        and module == "agent_gateway.extensions.adx.router_client"
-    )
+    """Whether the client provides managed per-user AgentOS/ADX routing."""
+    return getattr(agent_client, "managed_routing", False) is True
 
 
 def is_legacy_shared_directory_client(agent_client: Any) -> bool:
@@ -117,9 +103,12 @@ def _bind_proxy_request_trace(
 
     def start():
         nonlocal owned
+        headers = getattr(ws, "headers", None) or getattr(ws, "request_headers", None)
+        carrier = trace_context_from_headers(headers)
         operation = start_request_trace(
             request_id, method, channel=channel.channel_id, connection_id=str(id(ws)),
             session_id=session_id or "", user_id=user_id or "",
+            trace_context=carrier or None,
         )
         if operation is not None:
             track = getattr(channel, "_track_request_trace", None)
@@ -168,7 +157,7 @@ async def proxy_unary_request(
     preserve_error_payload: bool = False,
     default_error_code: str = "BAD_REQUEST",
     metadata: dict[str, Any] | None = None,
-    transform_payload: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    transform_payload: Callable[[dict[str, Any]], dict[str, Any] | Awaitable[dict[str, Any]]] | None = None,
 ) -> bool:
     """向目标 AgentServer 发起一次 unary E2A 请求并按原外部协议返回。
 
@@ -191,7 +180,7 @@ async def proxy_unary_request(
             （保持各入口迁移前的外部协议 code 不变）。
         metadata: Gateway 提供的请求上下文，路由身份仍以入口解析结果为准。
         transform_payload: 仅在 AgentServer 成功应答时调用，用于在原应答上
-            追加 Gateway 侧数据（如 Gateway 域扩展的设置声明）。
+            追加 Gateway 侧数据或等待本域操作的结果。
 
     Returns:
         True 表示已向通道回写响应（调用方无需再 send_response）。
@@ -294,7 +283,8 @@ async def proxy_unary_request(
             except Exception as exc:  # noqa: BLE001 - maintenance must not fail the RPC
                 logger.warning("[%s] %s done callback failed: %s", label, req_method.value, exc)
         if response.ok and transform_payload is not None:
-            payload = transform_payload(payload)
+            transformed = transform_payload(payload)
+            payload = await transformed if isinstance(transformed, Awaitable) else transformed
         await channel.send_response(
             ws,
             req_id,

@@ -4,7 +4,7 @@ Gateway 是 IM 平台、Web UI、TUI 与 ACP 客户端的统一接入层。频�
 
 ## 配置文件
 
-默认路径：`$JIUWENSWARM_HOME/.jiuwenswarm/config/config.yaml`。首次独立启动时，Gateway 会在文件缺失时安装自带模板，并保留已有用户配置。修改保存后，Gateway 会自动重载发生变化的频道配置。
+默认路径：`$AGENT_GATEWAY_HOME/.jiuwenswarm/config/config.yaml`。首次独立启动时，Gateway 会在文件缺失时安装自带模板，并保留已有用户配置。修改保存后，Gateway 会自动重载发生变化的频道配置。
 
 最小配置——显式关闭所有 IM 频道：
 
@@ -38,7 +38,7 @@ channels:
     apps:
       - app_id: "cli_xxx"          # 替换为飞书应用 App ID
         app_secret: "xxx"          # 替换为飞书应用 App Secret
-        allow_from: []             # 空表示不限制；填写 open_id 可加白名单
+        allow_from: []             # 当前不参与入站校验（保留兼容字段）
         group_digital_avatar: false
 
   telegram:
@@ -55,8 +55,8 @@ channels:
 
 | 频道 | 主要配置项 |
 | --- | --- |
-| `feishu` | `apps[]`：`app_id`、`app_secret`、`encrypt_key`、`verification_token`、`allow_from`、`enable_streaming`、`group_digital_avatar`、`my_user_id`、`bot_name` |
-| `xiaoyi` | `apps[]`：`ak`、`sk`、`agent_id`、`api_id`、`enable_streaming` |
+| `feishu` | `apps[]`：`app_id`、`app_secret`、`encrypt_key`、`verification_token`、`allow_from`（当前不参与入站校验）、`enable_streaming`、`group_digital_avatar`、`my_user_id`、`bot_name` |
+| `xiaoyi` | `apps[]`：`ak`、`sk`、`agent_id`、`api_id`、`allow_from`（按入站 `agentId` 匹配；空列表=放行所有）、`enable_streaming` |
 | `dingtalk` | `client_id`、`client_secret`、`allow_from` |
 | `telegram` | `bot_token`、`allow_from`、`parse_mode`、`group_chat_mode` |
 | `discord` | `bot_token`、`application_id`、`guild_id`、`channel_id`、`allow_from`、`block_dm` |

@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import asyncio
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from agent_gateway.storage.errors import StorageUnavailableError
+
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
 
 
 def resolve_gateway_replicas() -> int:
@@ -52,7 +55,8 @@ def assert_replicas_db_compat() -> None:
 class GatewayDbConnection:
     """绑定 ``Database`` 进程内单例。建表只在首次 ``ensure_ready`` 执行。"""
 
-    def __init__(self) -> None:
+    def __init__(self, *, link_profile: LinkProfile | None = None) -> None:
+        self._link_profile = link_profile
         self._db_obj: Any | None = None
         self._handler: Any | None = None
         self._lock = asyncio.Lock()
@@ -74,6 +78,16 @@ class GatewayDbConnection:
             db = self._db_obj or self._bind_database()
             # ``Database.ensure_ready`` 已调用 ``init_all_tables``（幂等）。
             handler = await db.ensure_ready(log_prefix="gateway_storage")
+            profile = self._link_profile
+            if profile is not None:
+                from openjiuwen_runtime.foundation.security.link_material_store import assert_managed_state
+                from openjiuwen_runtime.foundation.security.link_profile import cert_fingerprint
+
+                profile.current()
+                await assert_managed_state(
+                    handler, "gateway", profile, cert_fingerprint(profile.cert_file),
+                    required=True,
+                )
             self._handler = handler
             return handler
 

@@ -18,7 +18,13 @@ from fastapi import Body, FastAPI, File, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
+from agent_gateway.common.protocol_ids import InvalidProtocolId
 from agent_gateway.enterprise import is_enterprise
+from agent_gateway.enterprise.user_plane_auth.enabled import (
+    user_plane_enabled,
+    user_plane_gates_method,
+)
 from agent_gateway.channel_manager.web.http_routes.mapped import (
     WebHttpMappedRoute,
     catalog_entries,
@@ -32,7 +38,7 @@ from agent_gateway.channel_manager.web.web_http_timeouts import (
     resolve_web_http_sse_timeout,
     resolve_web_http_unary_timeout,
 )
-from agent_gateway.extensions.runtime_management_extension.pod_rest_map import (
+from agent_gateway.southbound.data.rest_map import (
     RestAssemblyError,
 )
 
@@ -110,7 +116,16 @@ class ChatSendBody(_ExtraAllow):
         },
     )
     session_id: str = Field(..., description="已有会话 id（先 POST /sessions）")
-    query: str = Field(..., description="用户消息，对齐 RPC chat.send")
+    # 普通聊天是字符串；A2UI 表单提交等结构化入站是对象（如 a2ui.client_event）。
+    # 企业版 HTTP 入口若只允许 str，会在 Pydantic 层 422，前端只能看到 request rejected。
+    query: str | dict[str, Any] = Field(
+        ...,
+        description="用户消息或结构化 content（对齐 RPC chat.send 的 query/content）",
+    )
+    content: str | dict[str, Any] | None = Field(
+        default=None,
+        description="与 query 同义；结构化入站时常与 query 同时携带",
+    )
     mode: str | None = "agent"
     enable_streaming: bool = True
 
@@ -170,6 +185,29 @@ def _web_http_metadata(method: str) -> dict[str, Any]:
     return {"rpc_method": method, "transport": "web-http"}
 
 
+def _emit_http_internal_error_audit(
+    exc: Exception,
+    request_id: str,
+    method: str,
+    *,
+    message: str | None = None,
+) -> None:
+    """Emit the shared internal-error audit event without masking the response."""
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import emit_audit_evt
+
+        emit_audit_evt(
+            SUBMDL="gateway",
+            PROC="web_http_internal_error",
+            MSG=message if message is not None else str(exc),
+            EVT="web_http_internal_error",
+            request_id=str(request_id or ""),
+            method=str(method or ""),
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("[WebHTTP] web_http_internal_error audit skipped", exc_info=True)
+
+
 def _response_headers(request_id: str, method: str = "") -> dict[str, str]:
     headers = {"X-Request-Id": request_id}
     if method:
@@ -201,7 +239,20 @@ def _envelope_from_res(
         "BAD_REQUEST": 400,
         "UNAUTHORIZED": 401,
         "IDENTITY_CONFLICT": 400,
+        "AUTH_REQUIRED": 401,
+        "PUBLISH_CREDENTIAL_REQUIRED": 403,
+        "AUTH_MODE_UNSUPPORTED": 403,
+        "INVALID_PUBLISH_KIND": 400,
+        "IDENTITY_MISMATCH": 403,
+        "PUBLISH_FORBIDDEN": 403,
+        "PUBLISH_UNAVAILABLE": 503,
+        "PUBLISH_AUTH_UNAVAILABLE": 503,
         "FORBIDDEN": 403,
+        "AMBIGUOUS_USER_ID": 403,
+        "USER_MISMATCH": 403,
+        "GROUP_NOT_MEMBER": 403,
+        "AGENT_SCOPE_REQUIRED": 403,
+        "INSTANCE_NOT_ADMITTED": 403,
         "NOT_FOUND": 404,
         "METHOD_NOT_FOUND": 404,
         "CONFLICT": 409,
@@ -280,7 +331,16 @@ def register_web_http_api_routes(
         access = await _unary(request, channel, "cron.job.list", {}, bind_session_param=False)
         if access.status_code >= 400 or not json.loads(access.body).get("ok"):
             return access
-        identity = resolve_http_routing_identity(request.headers, _request_client_host(request))
+        # 用户面：上面的调用已经认证出身份，订阅范围取认证出的身份，不再读取原始请求头。
+        plane_identity = getattr(getattr(request, "state", None), "user_plane_identity", None)
+        if plane_identity is not None:
+            identity = {
+                "user_id": plane_identity.user_id or "",
+                "group_id": plane_identity.scope.get("group_id", ""),
+                "bot_id": plane_identity.scope.get("bot_id", ""),
+            }
+        else:
+            identity = resolve_http_routing_identity(request.headers, _request_client_host(request))
         scope = cron_notification_scope(
             user_id=identity.get("user_id", ""), group_id=identity.get("group_id", ""),
             bot_id=identity.get("bot_id", ""), app_id=request.headers.get("x-app-id") or "default",
@@ -316,6 +376,7 @@ def register_web_http_api_routes(
             params["limit"] = limit
         if offset is not None:
             params["offset"] = offset
+        params = _merge_header_params(request, params)
         return await _unary(request, channel, "session.list", params)
 
     @app.post(
@@ -509,6 +570,18 @@ def register_web_http_api_routes(
             wait_for_result=wait_for_result,
         )
 
+    @app.post(
+        "/api/v1/chat/{session_id}/actions/swarmflow-reply",
+        tags=["chat"],
+        summary="SwarmFlow 人工轮回复（Web RPC method=chat.swarmflow_reply）",
+    )
+    async def chat_swarmflow_reply(
+        session_id: str, request: Request, body: ChatActionBody | None = None,
+    ) -> Response:
+        payload = _body_dict(body)
+        payload["session_id"] = session_id
+        return await _unary(request, channel, "chat.swarmflow_reply", payload, is_stream=False)
+
     @app.get(
         "/api/v1/catalog",
         tags=["Web HTTP catalog"],
@@ -572,6 +645,9 @@ async def _history_json(
     """Collect AgentServer history.message frames into a REST envelope."""
     outbound = None
     req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    rejected, plane_identity = await _user_plane_guard(request, params, req_id, "history.get")
+    if rejected is not None:
+        return rejected
     try:
         outbound, rid, _sid = await dispatch_http_request(
             channel,
@@ -582,6 +658,9 @@ async def _history_json(
             is_stream=True,
             use_sse=True,
             client_host=_request_client_host(request),
+            path=request.url.path,
+            query=request.query_params,
+            user_plane_identity=plane_identity,
         )
         messages: list[Any] = []
         total_pages: Any = None
@@ -686,7 +765,7 @@ def _chat_identity_error(
     request: Request, method: str, params: dict[str, Any], request_id: str,
 ) -> JSONResponse | None:
     """Check history-writing chat methods before dispatch or opening SSE."""
-    if method not in ("chat.send", "chat.resume", "chat.user_answer"):
+    if method not in ("chat.send", "chat.resume", "chat.user_answer", "chat.swarmflow_reply"):
         return None
     for field in ("user_id", "group_id", "bot_id", "gateway_id"):
         header = (request.headers.get("x-" + field.replace("_", "-")) or "").strip()
@@ -711,6 +790,48 @@ def _chat_identity_error(
     return None
 
 
+async def _user_plane_guard(
+    request: Request,
+    params: dict[str, Any],
+    req_id: str,
+    method: str,
+) -> tuple[JSONResponse | None, Any]:
+    """企业版用户面门禁在路由层的入口。
+
+    返回 ``(拒绝响应, 身份)``：被拒绝时响应带有状态码，身份为 None；放行时响应为
+    None，身份交给 ``dispatch_http_request`` 使用；未启用用户面认证时两者都是 None。
+    在路由层判定，流式接口才能在开始输出之前返回 401、403 或 503。
+
+    同一请求只判定一次：结论挂在 ``request.state`` 上，放行时的身份也供不经过
+    ``dispatch_http_request`` 的处理函数复用（例如会话的实时订阅）。
+    """
+    verdict = getattr(request.state, "user_plane_verdict", None)
+    if verdict is None and user_plane_enabled() and user_plane_gates_method(method):
+        from agent_gateway.channel_manager.web.web_http_dispatch import decide_user_plane_http
+
+        verdict = await decide_user_plane_http(
+            path=request.url.path,
+            headers=request.headers,
+            query=request.query_params,
+            body=params,
+        )
+        request.state.user_plane_verdict = verdict
+        if verdict is not None and verdict.allowed and verdict.identity is not None:
+            request.state.user_plane_identity = verdict.identity
+    if verdict is None:
+        return None, None
+    if verdict.allowed:
+        return None, verdict.identity
+    body, status = _envelope_from_res(verdict.frame(req_id), req_id, rpc_method=method)
+    logger.warning(
+        "[WebHTTP] user plane rejected method=%s status=%s code=%s",
+        method,
+        status,
+        verdict.code,
+    )
+    return JSONResponse(body, status_code=status, headers=_response_headers(req_id, method)), None
+
+
 async def _unary(
     request: Request,
     channel: Any,
@@ -724,6 +845,9 @@ async def _unary(
 ) -> JSONResponse:
     outbound = None
     req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    rejected, plane_identity = await _user_plane_guard(request, params, req_id, method)
+    if rejected is not None:
+        return rejected
     error = _chat_identity_error(request, method, params, req_id)
     if error is not None:
         return error
@@ -738,6 +862,9 @@ async def _unary(
             use_sse=False,
             bind_session_param=bind_session_param,
             client_host=_request_client_host(request),
+            path=request.url.path,
+            query=request.query_params,
+            user_plane_identity=plane_identity,
         )
         timeout = resolve_web_http_unary_timeout()
         if method == "chat.interrupt":
@@ -781,21 +908,36 @@ async def _unary(
             status_code=400,
             headers=_response_headers(req_id, method),
         )
+    except InvalidProtocolId as exc:
+        # swarmflow 控制入口的 run_id 入站契约（与 WS 入口同一份校验）：
+        # 超长/错配的 run_id 返回 400，不透传给 AgentServer。
+        return JSONResponse(
+            {
+                "request_id": req_id,
+                "ok": False,
+                "error": {
+                    "code": "BAD_REQUEST",
+                    "message": str(exc),
+                    "details": {},
+                },
+                "metadata": _web_http_metadata(method),
+            },
+            status_code=400,
+            headers=_response_headers(req_id, method),
+        )
     except Exception as exc:  # noqa: BLE001
-        logger.exception("[WebHTTP] unary %s failed: %s", method, exc)
-        try:
-            from agent_gateway.enterprise.capabilities.audit.audit_emit import emit_audit_evt
-
-            emit_audit_evt(
-                SUBMDL="gateway",
-                PROC="web_http_internal_error",
-                MSG=str(exc),
-                EVT="web_http_internal_error",
-                request_id=str(req_id or ""),
-                method=str(method or ""),
+        if method in ASSET_PUBLISH_PATHS:
+            logger.exception("[WebHTTP] asset publish failed method=%s", method)
+            _emit_http_internal_error_audit(
+                exc, req_id, method, message=type(exc).__name__,
             )
-        except Exception:  # noqa: BLE001
-            logger.debug("[WebHTTP] web_http_internal_error audit skipped", exc_info=True)
+            return JSONResponse(
+                {"request_id": req_id, "ok": False, "error": {"code": "PUBLISH_UNAVAILABLE"}},
+                status_code=503,
+                headers=_response_headers(req_id, method),
+            )
+        logger.exception("[WebHTTP] unary %s failed: %s", method, exc)
+        _emit_http_internal_error_audit(exc, req_id, method)
         return JSONResponse(
             {
                 "request_id": req_id,
@@ -844,6 +986,9 @@ async def _session_live(request: Request, channel: Any, session_id: str) -> Resp
             status_code=400,
             headers=_response_headers(req_id, "session.live"),
         )
+    rejected, _plane_identity = await _user_plane_guard(request, {}, req_id, "session.live")
+    if rejected is not None:
+        return rejected
 
     async def gen() -> AsyncIterator[str]:
         outbound = HttpSseOutbound(session_id=sid, path="/api/v1/sessions/live")
@@ -889,6 +1034,9 @@ async def _stream(
     params: dict[str, Any],
 ) -> Response:
     req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
+    rejected, plane_identity = await _user_plane_guard(request, params, req_id, method)
+    if rejected is not None:
+        return rejected
     error = _chat_identity_error(request, method, params, req_id)
     if error is not None:
         return error
@@ -905,6 +1053,9 @@ async def _stream(
                 is_stream=True,
                 use_sse=True,
                 client_host=_request_client_host(request),
+                path=request.url.path,
+                query=request.query_params,
+                user_plane_identity=plane_identity,
             )
             async for frame in outbound.iter_sse_frames(
                 rid,

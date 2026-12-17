@@ -25,11 +25,39 @@ from agent_gateway.extensions.runtime_management_extension.pod_rest_map import (
 #: Gateway 上的特判路由：不在 REST_ROUTES 里，但 _lookup_route 会给出答案。
 _SPECIAL_CASED = frozenset({"chat.send", "chat.resume", "history.get"})
 
+# JiuwenSwarm 的 asset_publish 路由允许的操作（openJiuwen/jiuwenswarm !11991）。
+_ASSET_PUBLISH_OPERATIONS = ("describe", "prepare", "commit", "status", "records", "local-status")
+
 #: Gateway 有、协议包还没有的方法。新增项必须写明为什么、以及跟谁对齐。
 _GATEWAY_ONLY: dict[str, str] = {
+    **dict.fromkeys(
+        (f"assets.publish.{operation.replace('-', '_')}" for operation in _ASSET_PUBLISH_OPERATIONS),
+        "企业版 SkillHub 发布：AgentServer 已登记 POST /marketplace/asset-publish/{operation}，"
+        "协议包登记后移出本白名单",
+    ),
+    "session.selection.set": (
+        "企业版模型选择持久化：前端/北向/南向已对齐 "
+        "/sessions/{session_id}/actions/selection；AgentServer ConfigAdapter "
+        "已处理 SESSION_SELECTION_SET；协议包尚未登记该 REST 成员"
+    ),
+    "recommendation.job": (
+        "话题/输入框推荐：Gateway 把 prompt_suggestion.* 合成 recommendation.job "
+        "南向 POST /sessions/{session_id}/recommendation；协议包尚未登记该 REST 成员"
+    ),
+    "chat.swarmflow_reply": (
+        "SwarmFlow 人工轮回复：AgentServer 侧（jiuwenswarm pod_rest_map + "
+        "http_chat）已落地 /chat/{session_id}/actions/swarmflow-reply 并经 "
+        "handle_unary 投递 team_manager.interact；协议包尚未登记该成员，"
+        "待 agent-protocol 补声明后移出本白名单"
+    ),
     "mcp.sources.providers": (
         "企业连接器广场：协议包尚未发布该成员；Gateway 已 shim 枚举并转发，"
         "南向 path 与 Agent /mcp/actions/sources-providers 对齐"
+    ),
+    "mcp.import_local": (
+        "本地 MCP 包导入：同批 jiuwenswarm PR 已在 AgentServer 注册 "
+        "POST /mcp/actions/import-local；协议包尚未登记该 REST 成员，"
+        "Gateway 先行对齐南向 path"
     ),
     "skills.import_upload": (
         "企业版本地 Skill 上传：Gateway 按 Agent 模板开关做门禁并转发到 "
@@ -58,6 +86,15 @@ _GATEWAY_ONLY: dict[str, str] = {
     ),
     "a4p.authorization.reprepare": (
         "A4P 重新准备授权：AgentServer 已提供 POST /a4p/authorization/actions/reprepare；"
+        "协议包尚未登记，Gateway 先行对齐南向 path"
+    ),
+    "assets.export": (
+        "统一资产导出：AgentServer（jiuwenswarm pod_rest_map + assets handler）"
+        "已提供 POST /assets/export；协议包 RUNTIME_HTTP_ROUTES 尚未登记，"
+        "Gateway 先行对齐南向 path，避免企业版 HTTP 默认传输 404"
+    ),
+    "assets.import": (
+        "统一资产导入：AgentServer 已提供 POST /assets/import；"
         "协议包尚未登记，Gateway 先行对齐南向 path"
     ),
 }
@@ -115,6 +152,12 @@ def test_protocol_stream_overrides_are_honoured(enterprise_edition):
     """协议包的流式覆盖网址（如 history.get）必须与 Gateway 特判一致。"""
     for method, expected in _protocol_stream_routes().items():
         assert _lookup_route(method, is_stream=True) == expected, method
+
+
+@pytest.mark.parametrize("operation", _ASSET_PUBLISH_OPERATIONS)
+def test_asset_publish_routes_match_agent_server(enterprise_edition, operation):
+    method = f"assets.publish.{operation.replace('-', '_')}"
+    assert _lookup_route(method, is_stream=False) == ("POST", f"/marketplace/asset-publish/{operation}")
 
 
 def test_gateway_does_not_invent_protocol_routes(enterprise_edition):

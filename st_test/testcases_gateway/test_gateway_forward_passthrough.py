@@ -31,6 +31,7 @@ import pytest
 os.environ.pop("JIUWENSWARM_EDITION", None)
 
 from testcases_gateway.gateway_client import GatewayWsClient  # noqa: E402
+from tests._support.contract_snapshot import assert_contract_baseline  # noqa: E402
 
 SESSION = "st_pass_sess_0001"
 
@@ -43,9 +44,6 @@ SPECIAL_METHODS = (
     "chat.swarmflow_reply",
     "history.get",
 )
-
-# 文档声明"强制流式"的方法（其余方法透传客户端顶层 is_stream）。
-STREAM_FORCED = frozenset({"chat.send", "history.get"})
 
 STREAM_REQUIRED = ("personal_context.context.stream_graph", "personal_context.context.stream_tree")
 
@@ -298,6 +296,8 @@ def test_proxy_params_passthrough(
     )
     assert envelope["method"] == method
     assert envelope["params"] == dict(params, **expect_extra)
+    if method in {"session.list", "config.get"}:
+        assert_contract_baseline(f"e2a_core_{method.replace('.', '_')}", envelope)
 
 
 def test_rsi_session_id_injected(gateway_ws, stub_agent_server) -> None:
@@ -379,6 +379,7 @@ def test_unknown_method_forwarded_and_downstream_error_relayed(gateway_ws, stub_
     res = frames[-1]
     assert res["type"] == "res" and res["ok"] is False, res
     assert res.get("code") == "METHOD_NOT_FOUND", res
+    assert_contract_baseline("ws_method_not_found", frames)
     # gateway 有 2s 生命周期轮询，会在后台向 AgentServer 发无关请求；
     # 只统计本次请求是否被转发，避免用全局请求数做断言造成偶发失败。
     forwarded = [
@@ -390,9 +391,9 @@ def test_unknown_method_forwarded_and_downstream_error_relayed(gateway_ws, stub_
 
 
 def test_personal_edition_rejects_team_control(gateway_ws, stub_agent_server) -> None:
-    """个人版从白名单剔除 team 控制面 7 方法：帧级 METHOD_NOT_FOUND，动态登记不得绕过。"""
+    """个人版拒绝 team 控制面 7 方法：帧级返回 FORBIDDEN，动态登记不得绕过。"""
     _request_and_expect_error(
-        gateway_ws, stub_agent_server, "team.create", {"session_id": SESSION}, "METHOD_NOT_FOUND"
+        gateway_ws, stub_agent_server, "team.create", {"session_id": SESSION}, "FORBIDDEN"
     )
 
 
@@ -400,12 +401,8 @@ def test_unreachable_forward_methods() -> None:
     """白名单中无协议枚举成员的方法，运行期通过动态登记转发（不再帧级拒绝）。"""
     _, _, unreachable = _forward_registry()
     expected = {
+        "mcp.import_local",
         "session.assets.remove",
-        "skills.enterprise.install",
-        "skills.enterprise.list",
-        "skills.enterprise.source.providers",
-        "skills.enterprise.source.search",
-        "skills.enterprise.uninstall",
     }
     assert unreachable == expected, (
         f"协议包未发布的方法集合变化（请同步更新动态登记相关用例）: {unreachable ^ expected}"
@@ -414,12 +411,7 @@ def test_unreachable_forward_methods() -> None:
 
 @pytest.mark.parametrize(
     "method",
-    sorted(
-        {
-            "session.assets.remove",
-            "skills.enterprise.list",
-        }
-    ),
+    ["session.assets.remove"],
 )
 def test_whitelisted_methods_are_forwarded(gateway_ws, stub_agent_server, method: str) -> None:
     """白名单在册但协议包未发布枚举的方法，运行期通过动态登记正常转发。"""

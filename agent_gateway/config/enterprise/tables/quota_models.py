@@ -7,11 +7,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 
 WORKSPACE_QUOTA_POLICY_TABLE_DEF = TableDefinition(
     table_name="workspace_quota_policy",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -30,12 +31,11 @@ WORKSPACE_QUOTA_POLICY_TABLE_DEF = TableDefinition(
         ColumnDefinition("source", "string", length=32, nullable=False, default="manual"),
         ColumnDefinition("source_order_num", "string", length=64, nullable=True),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
-        ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("created_by", "string", length=64, nullable=True),
         ColumnDefinition("updated_at", "datetime", nullable=False),
         ColumnDefinition("updated_by", "string", length=64, nullable=True),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["policy_id"], unique=True),
     ],
@@ -43,7 +43,7 @@ WORKSPACE_QUOTA_POLICY_TABLE_DEF = TableDefinition(
 
 WORKSPACE_QUOTA_USAGE_TABLE_DEF = TableDefinition(
     table_name="workspace_quota_usage",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -54,14 +54,16 @@ WORKSPACE_QUOTA_USAGE_TABLE_DEF = TableDefinition(
         ColumnDefinition("user_id", "string", length=64, nullable=False),
         ColumnDefinition("group_id", "string", length=64, nullable=False, default=""),
         ColumnDefinition("bot_id", "string", length=64, nullable=False),
+        # agent_id 自 PR #426 起作为行属性存储（供管理端用量视图复算 agent 维度策略）；
+        # 唯一键仍为三元组。
+        ColumnDefinition("agent_id", "string", length=64, nullable=False, default=""),
         ColumnDefinition("used_bytes", "bigint", nullable=False),
         ColumnDefinition("reported_at", "datetime", nullable=False),
-        ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("created_by", "string", length=64, nullable=True),
         ColumnDefinition("updated_at", "datetime", nullable=False),
         ColumnDefinition("updated_by", "string", length=64, nullable=True),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["user_id", "group_id", "bot_id"], unique=True),
     ],

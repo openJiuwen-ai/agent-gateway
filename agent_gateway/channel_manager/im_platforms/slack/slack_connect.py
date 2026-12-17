@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -16,6 +14,13 @@ from agent_gateway.channel_manager.base import (
     ChannelMetadata,
     RobotMessageRouter,
     is_web_only_telemetry_event,
+)
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import (
+    MessageDeduplicator,
+)
+from agent_gateway.channel_manager.im_platforms.outgoing_text import (
+    extract_im_outgoing_text,
 )
 from agent_gateway.routing.keys import SlackDeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -62,9 +67,8 @@ class SlackChannel(BaseChannel):
         self._app: Any = None
         self._handler: Any = None
         self._client: Any = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
-        self._seen_event_ids: set[str] = set()
-        self._seen_event_order: deque[str] = deque()
+        self._message_callback: Callable[[Message], Any] | None = None
+        self._event_deduplicator = MessageDeduplicator(capacity=_MAX_SEEN_EVENTS)
 
     @property
     def channel_id(self) -> str:
@@ -75,7 +79,7 @@ class SlackChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if not SLACK_AVAILABLE:
@@ -222,7 +226,7 @@ class SlackChannel(BaseChannel):
         else:
             session_id = f"slack_{team_id or 'default'}_{channel_id}_{root_thread_ts}"
 
-        req = Message(
+        msg = Message(
             id=event_id or f"slack-{int(time.time() * 1000)}",
             type="req",
             channel_id=self.channel_id,
@@ -248,22 +252,14 @@ class SlackChannel(BaseChannel):
             },
         )
 
-        if self._on_message_cb is not None:
-            result = self._on_message_cb(req)
-            if asyncio.iscoroutine(result):
-                await result
-        else:
-            await self.bus.route_user_message(req)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     def _remember_event(self, event_id: str) -> bool:
-        if event_id in self._seen_event_ids:
-            return False
-        if len(self._seen_event_order) >= _MAX_SEEN_EVENTS:
-            oldest = self._seen_event_order.popleft()
-            self._seen_event_ids.discard(oldest)
-        self._seen_event_order.append(event_id)
-        self._seen_event_ids.add(event_id)
-        return True
+        return not self._event_deduplicator.is_duplicate(event_id)
 
     def _extract_delivery(
         self,
@@ -296,25 +292,7 @@ class SlackChannel(BaseChannel):
 
     @staticmethod
     def _extract_outgoing_text(msg: Message) -> str:
-        payload = getattr(msg, "payload", None) or {}
-        if msg.event_type == EventType.HEALTH_CHECK_RELAY and isinstance(payload, dict):
-            health_check = payload.get("health_check")
-            if health_check:
-                return str(health_check).strip()
-
-        if isinstance(payload, dict):
-            if "content" in payload:
-                content = payload.get("content")
-                if isinstance(content, dict):
-                    return str(content.get("output", content)).strip()
-                return str(content or "").strip()
-            if payload.get("error"):
-                return str(payload.get("error")).strip()
-        if msg.params and "content" in msg.params:
-            return str(msg.params.get("content") or "").strip()
-        if isinstance(msg.payload, str):
-            return msg.payload.strip()
-        return ""
+        return extract_im_outgoing_text(msg, include_payload_error=True)
 
     @staticmethod
     def _split_text(content: str) -> list[str]:

@@ -1,0 +1,26 @@
+{
+  "files": [
+    {
+      "filename": "sample-url.txt",
+      "media_type": "text/plain",
+      "name": "sample-url.txt",
+      "type": "text/plain",
+      "uri": "https://example.com/test.txt",
+      "url": "https://example.com/test.txt"
+    },
+    {
+      "data": "aGVsbG8gd29ybGQ=",
+      "encoding": "base64",
+      "filename": "inline.txt",
+      "media_type": "text/plain",
+      "name": "inline.txt",
+      "type": "text/plain"
+    },
+    {
+      "filename": "a2a_part_3",
+      "name": "a2a_part_3",
+      "raw": "opaque-bytes"
+    }
+  ],
+  "query": "hello"
+}

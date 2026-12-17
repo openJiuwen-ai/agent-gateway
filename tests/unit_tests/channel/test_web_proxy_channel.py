@@ -53,12 +53,11 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
 from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.extensions.auth.credential_authenticator import AuthResult
-
-
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+from agent_gateway.southbound.orchestration.managed.agent_manager import (
+    AgentCreateFailed,
+    AgentFailure,
+    AgentSandboxCleanupExhausted,
+)
 
 
 def _free_range(span: int) -> int:
@@ -93,21 +92,27 @@ def test_web_proxy_config_from_dict_defaults() -> None:
     assert cfg.auth_enabled is False
 
 
-def test_append_tail_yuanrong_query_url() -> None:
-    url = "http://yr:8888/serverless/v1/http?instance=x&port=18789&tenant_id=default"
+def test_append_tail_keeps_query_string() -> None:
+    url = "http://frontend:8888/proxy/http?instance=x&port=18789&tenant_id=default"
     assert _append_tail(url, "api/foo") == (
-        "http://yr:8888/serverless/v1/http/api/foo"
+        "http://frontend:8888/proxy/http/api/foo"
         "?instance=x&port=18789&tenant_id=default"
     )
     assert _append_tail(url, "assets/app.js") == (
-        "http://yr:8888/serverless/v1/http/assets/app.js"
+        "http://frontend:8888/proxy/http/assets/app.js"
         "?instance=x&port=18789&tenant_id=default"
     )
-    ws = "ws://yr:8888/serverless/v1/ws?instance=x&port=18789&tenant_id=default"
+    ws = "ws://frontend:8888/proxy/ws?instance=x&port=18789&tenant_id=default"
     assert _append_tail(ws, "socket") == (
-        "ws://yr:8888/serverless/v1/ws/socket"
+        "ws://frontend:8888/proxy/ws/socket"
         "?instance=x&port=18789&tenant_id=default"
     )
+
+
+def test_append_tail_preserves_forwarded_port_path() -> None:
+    url = "http://localhost:8080/instance/18092"
+    assert _append_tail(url, "assets/name #1.js") == url + "/assets/name%20%231.js"
+    assert _append_tail(url, "../asset.js") is None
 
 
 def test_append_tail_plain_url_joins_path() -> None:
@@ -119,17 +124,17 @@ def test_append_tail_plain_url_joins_path() -> None:
 
 def test_merge_request_query_keeps_route_and_business_params() -> None:
     url = (
-        "http://yr:8888/serverless/v1/http/api/upload"
+        "http://frontend:8888/proxy/http/api/upload"
         "?instance=x&tenant_id=default&port=3080"
     )
     assert _merge_request_query(url, "sessionId=s1&name=problem.md") == (
-        "http://yr:8888/serverless/v1/http/api/upload"
+        "http://frontend:8888/proxy/http/api/upload"
         "?instance=x&tenant_id=default&port=3080&sessionId=s1&name=problem.md"
     )
 
 
 def test_merge_request_query_drops_route_and_iam_keys() -> None:
-    url = "http://yr:8888/serverless/v1/http?instance=x&tenant_id=default&port=3080"
+    url = "http://frontend:8888/proxy/http?instance=x&tenant_id=default&port=3080"
     merged = _merge_request_query(
         url,
         "sessionId=s1&port=9999&instance=evil&tenant_id=evil"
@@ -138,13 +143,13 @@ def test_merge_request_query_drops_route_and_iam_keys() -> None:
     )
     # Only the business param survives; route/IAM keys never reach upstream.
     assert merged == (
-        "http://yr:8888/serverless/v1/http"
+        "http://frontend:8888/proxy/http"
         "?instance=x&tenant_id=default&port=3080&sessionId=s1"
     )
 
 
 def test_merge_request_query_preserves_blank_duplicates_and_utf8() -> None:
-    url = "http://yr:8888/serverless/v1/http?instance=x&port=3080"
+    url = "http://frontend:8888/proxy/http?instance=x&port=3080"
     merged = _merge_request_query(
         url, "tag=a&tag=b&empty=&name=%E9%97%AE%E9%A2%98.md"
     )
@@ -154,7 +159,7 @@ def test_merge_request_query_preserves_blank_duplicates_and_utf8() -> None:
 
 
 def test_merge_request_query_noop_without_business_query() -> None:
-    url = "http://yr:8888/serverless/v1/http?instance=x&port=3080"
+    url = "http://frontend:8888/proxy/http?instance=x&port=3080"
     assert _merge_request_query(url, "") == url
     assert _merge_request_query(url, "token=secret&port=1") == url
 
@@ -162,7 +167,7 @@ def test_merge_request_query_noop_without_business_query() -> None:
 def test_request_target_summary_keeps_bundle_payload_out_of_logs() -> None:
     tail = "__agentbox_plugins_/" + "A" * 4000
     upstream = (
-        f"http://yr:8888/serverless/v1/http/{tail}"
+        f"http://frontend:8888/proxy/http/{tail}"
         "?instance=x&port=3080&sessionId=s1"
     )
     kind, path_length, query_length, digest = _request_target_summary(
@@ -177,7 +182,7 @@ def test_request_target_summary_keeps_bundle_payload_out_of_logs() -> None:
 
 def test_request_target_summary_regular_path() -> None:
     kind, path_length, query_length, digest = _request_target_summary(
-        "api/foo", "http://yr:8888/serverless/v1/http/api/foo?instance=x"
+        "api/foo", "http://frontend:8888/proxy/http/api/foo?instance=x"
     )
     assert kind == "regular"
     assert path_length == len("api/foo")
@@ -185,12 +190,13 @@ def test_request_target_summary_regular_path() -> None:
     assert len(digest) == 12
 
 
-def test_forward_headers_sets_non_loopback_xff_and_strips_iam(monkeypatch) -> None:
+def test_forward_headers_sets_non_loopback_xff_and_strips_private_iam(monkeypatch) -> None:
     monkeypatch.delenv("GATEWAY_HOST", raising=False)
     out = _forward_headers(
         {
             "Host": "1.95.65.197:19101",
             "Authorization": "Bearer secret",
+            "X-Auth": "credential",
             "Cookie": "access_token=x; dsh_session=abc",
             "X-User-Id": "test1",
             "X-Forwarded-User": "spoof",
@@ -203,22 +209,24 @@ def test_forward_headers_sets_non_loopback_xff_and_strips_iam(monkeypatch) -> No
     assert out["X-Forwarded-For"] == "172.31.12.19"
     assert out["X-Forwarded-User"] == "test1"
     assert "Authorization" not in out
+    assert "X-Auth" not in out
     assert "X-User-Id" not in out
     assert out["Accept"] == "text/html"
     # Host is preserved so agent Host/Origin checks (e.g. DSH) pass.
     assert out["Host"] == "1.95.65.197:19101"
-    # IAM cookie dropped, the agent's own session cookie kept.
-    assert out["Cookie"] == "dsh_session=abc"
+    # access_token is forwarded for the DSH kb-service proxy; the agent's own
+    # session cookie is kept too.
+    assert out["Cookie"] == "access_token=x; dsh_session=abc"
 
 
-def test_forward_headers_drops_iam_only_cookie_entirely(monkeypatch) -> None:
+def test_forward_headers_keeps_access_token_and_drops_private_iam(monkeypatch) -> None:
     monkeypatch.delenv("GATEWAY_HOST", raising=False)
     out = _forward_headers(
         {"Cookie": "access_token=x; refresh_token=y; user_id=u1"},
         client_host="172.31.12.19",
         user_id="u1",
     )
-    assert "Cookie" not in out
+    assert out["Cookie"] == "access_token=x"
 
 
 def test_is_loopback_host_covers_v4_v6_and_mapped() -> None:
@@ -586,8 +594,8 @@ async def _proxied_upstream(handler, *, resolver=None, with_releaser: bool = Fal
     """Start an upstream + channel + port client; clean everything up after.
 
     *resolver* overrides the default ``http://127.0.0.1:<port>`` resolver; it
-    takes ``(user_id, agent_type, protocol, upstream_port)`` (e.g. the YuanRong
-    tunnel form with route query). Yields :class:`_ProxyUpstream`.
+    takes ``(user_id, agent_type, protocol, upstream_port)`` (e.g. a tunnel URL
+    that carries the route in its query string). Yields :class:`_ProxyUpstream`.
     """
     runner, upstream_port = await _upstream(handler)
     resolver_calls: list[tuple[str, str, str]] = []
@@ -622,6 +630,68 @@ async def _proxied_upstream(handler, *, resolver=None, with_releaser: bool = Fal
     finally:
         await _close_proxy_session(channel)
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_http_proxy_maps_creation_failure_to_specific_response() -> None:
+    async def resolver(user_id, agent_type, protocol, upstream_port):
+        del user_id, agent_type, protocol, upstream_port
+        raise AgentCreateFailed(
+            "agent creation failed [PLATFORM_REJECTED]: quota exceeded",
+            failure=AgentFailure(
+                code="PLATFORM_REJECTED",
+                message="quota exceeded",
+                retryable=False,
+            ),
+        )
+
+    async def handler(request):
+        return web.Response(text="unexpected")
+
+    async with _proxied_upstream(handler, resolver=resolver) as ctx:
+        response = await ctx.client.get("/?user_id=u1")
+        assert response.status_code == 502
+        assert "agent creation failed [PLATFORM_REJECTED]" in response.text
+        assert "quota exceeded" in response.text
+
+
+@pytest.mark.asyncio
+async def test_http_proxy_maps_retryable_failure_to_503() -> None:
+    async def resolver(user_id, agent_type, protocol, upstream_port):
+        del user_id, agent_type, protocol, upstream_port
+        raise AgentCreateFailed(
+            "agent creation failed [REGISTRY_UNAVAILABLE]",
+            failure=AgentFailure(
+                code="REGISTRY_UNAVAILABLE",
+                message="registry unavailable",
+                retryable=True,
+            ),
+        )
+
+    async def handler(request):
+        return web.Response(text="unexpected")
+
+    async with _proxied_upstream(handler, resolver=resolver) as ctx:
+        response = await ctx.client.get("/?user_id=u1")
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "5"
+        assert "REGISTRY_UNAVAILABLE" in response.text
+
+
+@pytest.mark.asyncio
+async def test_http_proxy_maps_cleanup_exhausted_to_503_60() -> None:
+    async def resolver(user_id, agent_type, protocol, upstream_port):
+        del user_id, agent_type, protocol, upstream_port
+        raise AgentSandboxCleanupExhausted("AGENT_CLEANUP_EXHAUSTED")
+
+    async def handler(request):
+        return web.Response(text="unexpected")
+
+    async with _proxied_upstream(handler, resolver=resolver) as ctx:
+        response = await ctx.client.get("/?user_id=u1")
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "60"
+        assert "cleanup exhausted" in response.text
 
 
 @pytest.mark.asyncio
@@ -807,7 +877,7 @@ async def test_port_http_forwards_business_query_and_streams_body() -> None:
     async def resolver(user_id: str, agent_type: str, protocol: str, upstream_port: int) -> str | None:
         return (
             f"http://127.0.0.1:{upstream_port}"
-            "/serverless/v1/http?instance=x&tenant_id=default&port=3080"
+            "/proxy/http?instance=x&tenant_id=default&port=3080"
         )
 
     async with (
@@ -824,7 +894,7 @@ async def test_port_http_forwards_business_query_and_streams_body() -> None:
         )
         assert resp.status_code == 200
         assert resp.text == "ok"
-        assert captured["path"] == "/serverless/v1/http/api/session/uploadFileBinary"
+        assert captured["path"] == "/proxy/http/api/session/uploadFileBinary"
         # business query forwarded
         assert captured["query"]["sessionId"] == "sess-1"
         assert captured["query"]["name"] == "问题.md"
@@ -873,7 +943,7 @@ async def test_port_http_preserves_multipart_content_type_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_port_filters_iam_cookie_and_passes_upstream_set_cookie() -> None:
+async def test_port_keeps_access_token_and_passes_upstream_set_cookie() -> None:
     captured: dict[str, Any] = {}
 
     async def upstream_handler(request: web.Request) -> web.Response:
@@ -895,8 +965,9 @@ async def test_port_filters_iam_cookie_and_passes_upstream_set_cookie() -> None:
         # Browser Host is passed through (not rewritten to the upstream addr),
         # so an agent's Host/Origin check (e.g. DSH) sees the public authority.
         assert captured["host"] == "203.0.113.9:19101"
-        # IAM cookie dropped before the sandbox; agent's own cookie kept.
-        assert "access_token" not in captured["cookie"]
+        # access_token is forwarded for the DSH kb-service proxy; the agent's
+        # own cookie is kept too.
+        assert "access_token=iam" in captured["cookie"]
         assert "dsh_session=abc" in captured["cookie"]
         # Agent's own Set-Cookie is passed through to the browser.
         set_cookies = resp.headers.get_list("set-cookie")
@@ -939,7 +1010,9 @@ async def test_port_auth_query_token_redirects_and_cookie_follows() -> None:
         assert second.status_code == 200
         assert captured["user_id"] == "alice"
         assert captured["path"] == "/assets/app.js"
-        assert captured["cookie"] == ""
+        # access_token is forwarded for the DSH kb-service proxy; the private
+        # user_id cookie is still dropped.
+        assert captured["cookie"] == "access_token=good"
         assert iam.calls[-1]["token"] == "good"
         del cookie
     finally:

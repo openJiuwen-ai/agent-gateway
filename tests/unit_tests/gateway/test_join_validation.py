@@ -19,6 +19,7 @@ from agent_gateway.message_handler.command_parser.slash_command import (
 )
 from agent_gateway.message_handler.join_exit_handlers import (
     JoinExitHandlers,
+    _filter_records_before_anchor,
     _join_err_team_not_exist,
 )
 from agent_gateway.message_handler.message_handler import MessageHandler
@@ -38,6 +39,24 @@ def test_not_exist_message_contains_keyword() -> None:
 def test_not_exist_message_fallback_for_empty_team_name() -> None:
     """team_name 空 → 文案用"未知"兜底，不崩。"""
     assert "未知" in _join_err_team_not_exist("")
+
+
+# ── join history anchor filter ──
+
+def test_filter_records_before_anchor_prefers_completed_at() -> None:
+    records = [
+        {"event_type": "chat.final", "timestamp": 10, "completed_at": 30},
+        {"event_type": "chat.final", "timestamp": 5, "completed_at": 15},
+        {"event_type": "chat.message", "timestamp": 20},
+        {"event_type": "chat.message", "timestamp": "bad"},
+        "not-a-record",
+    ]
+
+    kept = _filter_records_before_anchor(records, 25)
+
+    assert len(kept) == 2
+    assert kept[0]["completed_at"] == 15
+    assert kept[1] == {"event_type": "chat.message", "timestamp": 20}
 
 
 # ── base name reaches register (regression for the removed local check) ──

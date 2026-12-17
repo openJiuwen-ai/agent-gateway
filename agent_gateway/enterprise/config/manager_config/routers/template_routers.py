@@ -12,6 +12,8 @@ from agent_gateway.enterprise.capabilities.a2a_manager.outbound.discovery import
 from agent_gateway.enterprise.capabilities.a2a_manager.outbound.errors import A2AOutboundError
 
 from ..core.template.a2a_access_policy_template import A2AAccessPolicyTemplateService
+from ..core.template.advanced_config_template import AdvancedConfigTemplateService
+from ..core.template.a2ui_template import A2UITemplateService
 from ..core.template.a2a_outbound_template import A2AOutboundTemplateService
 from ..core.template.agent_template import AgentTemplateService
 from ..core.template.embedding_template import EmbeddingTemplateService
@@ -19,13 +21,19 @@ from ..core.template.execution_guard_template import ExecutionGuardTemplateServi
 from ..core.template.expert_package_template import ExpertPackageTemplateService
 from ..core.template.extension_config_template import ExtensionConfigTemplateService
 from ..core.template.mcp_template import McpTemplateService
+from ..core.template.source_config_template import SourceConfigTemplateService
 from ..core.template.model_template import ModelTemplateService
 from ..core.template.permissions_template import PermissionsTemplateService
 from ..core.template.react_template import ReactTemplateService
+from ..core.template.recommendation_template import RecommendationTemplateService
 from ..core.template.skill_prebuilt_template import SkillPrebuiltTemplateService
 from ..schemas.common_schemas import ResponseModel
 from ..schemas.sync_schemas import SyncEnvelopeOnlyBody, make_sync_body
 from ..schemas.template_schemas import (
+    AdvancedConfigTemplateCreateRequest,
+    AdvancedConfigTemplateUpdateRequest,
+    A2UITemplateCreateRequest,
+    A2UITemplateUpdateRequest,
     A2AAccessPolicyTemplateCreateRequest,
     A2AAccessPolicyTemplateUpdateRequest,
     A2AOutboundTemplateCreateRequest,
@@ -46,10 +54,14 @@ from ..schemas.template_schemas import (
     ModelTemplateUpdateRequest,
     PermissionsTemplateCreateRequest,
     PermissionsTemplateUpdateRequest,
+    RecommendationTemplateCreateRequest,
+    RecommendationTemplateUpdateRequest,
     ReactTemplateCreateRequest,
     ReactTemplateUpdateRequest,
     SkillPrebuiltTemplateCreateRequest,
     SkillPrebuiltTemplateUpdateRequest,
+    SourceConfigTemplateCreateRequest,
+    SourceConfigTemplateUpdateRequest,
 )
 from .deps import build_sync_context, sync_write_data
 from .runtime_notify import trigger_runtime_config_update
@@ -242,6 +254,27 @@ _add_template_crud(
     ExecutionGuardTemplateUpdateRequest,
 )
 _add_template_crud(
+    "/advanced-config-templates",
+    AdvancedConfigTemplateService,
+    "advanced_config",
+    AdvancedConfigTemplateCreateRequest,
+    AdvancedConfigTemplateUpdateRequest,
+)
+_add_template_crud(
+    "/a2ui-templates",
+    A2UITemplateService,
+    "a2ui",
+    A2UITemplateCreateRequest,
+    A2UITemplateUpdateRequest,
+)
+_add_template_crud(
+    "/recommendation-templates",
+    RecommendationTemplateService,
+    "recommendation",
+    RecommendationTemplateCreateRequest,
+    RecommendationTemplateUpdateRequest,
+)
+_add_template_crud(
     "/react-templates",
     ReactTemplateService,
     "react",
@@ -254,6 +287,13 @@ _add_template_crud(
     "mcp",
     McpTemplateCreateRequest,
     McpTemplateUpdateRequest,
+)
+_add_template_crud(
+    "/source-config-templates",
+    SourceConfigTemplateService,
+    "source_config",
+    SourceConfigTemplateCreateRequest,
+    SourceConfigTemplateUpdateRequest,
 )
 _add_template_crud(
     "/agent-templates",

@@ -9,8 +9,6 @@ import logging
 import time
 from typing import Any
 
-from sqlalchemy import text
-
 logger = logging.getLogger(__name__)
 
 KIND_TEAM_CREATE = "team_create"
@@ -54,15 +52,17 @@ def release_abandoned_holds() -> None:
 
     Personal edition returns before the shared-store check.
     """
+    from agent_gateway.enterprise.edition import is_enterprise
+
+    if not is_enterprise():
+        return
+
+    from sqlalchemy import text
     from agent_gateway.enterprise.db.team_store_actor import (
         get_team_store_actor,
         run_tx,
         use_shared_team_store,
     )
-    from agent_gateway.enterprise.edition import is_enterprise
-
-    if not is_enterprise():
-        return
     if not use_shared_team_store():
         return
     now = time.time()
@@ -136,15 +136,16 @@ async def run_abandoned_hold_release_loop() -> None:
     enterprise database type is logged once and the loop exits. A later
     database error is logged and the loop retries.
     """
+    from agent_gateway.enterprise.edition import is_enterprise
+
+    if not is_enterprise():
+        return
     from agent_gateway.enterprise.db.team_store_actor import (
         run_team_store,
         use_shared_team_store,
     )
-    from agent_gateway.enterprise.edition import is_enterprise
 
     try:
-        if not is_enterprise():
-            return
         if not use_shared_team_store():
             return
     except Exception:

@@ -4,11 +4,14 @@
 
 from __future__ import annotations
 
+from tests._support.contract_snapshot import assert_contract_baseline
+
 
 def test_connection_ack_is_first_frame(gateway_ws) -> None:
     assert gateway_ws.ack["type"] == "event"
     assert gateway_ws.ack["event"] == "connection.ack"
     assert gateway_ws.ack["payload"]["protocol_version"] == "1.0"
+    assert_contract_baseline("ws_connection_ack", gateway_ws.ack)
 
 
 def test_unknown_method_is_forwarded_to_agent_server(gateway_ws, stub_agent_server) -> None:
@@ -28,3 +31,4 @@ def test_unknown_method_is_forwarded_to_agent_server(gateway_ws, stub_agent_serv
     ]
     assert res["ok"] is True
     assert len(forwarded) == 1
+    assert_contract_baseline("ws_unknown_method", {"frames": frames, "e2a": forwarded[0]})

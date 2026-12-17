@@ -140,7 +140,8 @@ async def _wait_for_web_channel_listening(
             raise TimeoutError(f"WebChannel did not bind its listening socket within {timeout:.0f}s")
         ready.result()
         logger.info(
-            "[App] WebChannel listening: ws://%s:%s%s",
+            "[App] WebChannel listening: %s://%s:%s%s",
+            "wss" if getattr(channel.config, "ssl_context", None) is not None else "ws",
             channel.config.host,
             channel.config.port,
             channel.config.path,

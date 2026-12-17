@@ -2,75 +2,40 @@
 
 from __future__ import annotations
 
+import ssl
+from typing import Any
+
 from agent_gateway.common.client.agent_client import AgentServerClient
 from agent_gateway.common.client.third_agent import ThirdAgent
-from agent_gateway.common.config import get_config
-from agent_gateway.extensions.agentos.agentos_router.agent_manager import AgentManager
-from agent_gateway.extensions.agentos.agentos_router.agentos_authenticator import (
-    AgentOSAuthenticator,
-)
-from agent_gateway.extensions.agentos.agentos_router.config import (
-    RouterConfig,
-    agentos_router_selected,
-    load_router_config,
-)
-from agent_gateway.extensions.agentos.agentos_router.registry_client import RegistryClient
-from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
-from agent_gateway.extensions.agentos.agentos_router.ssh_relay import YuanrongSshRelay
-from agent_gateway.extensions.agentos.agentos_router.third_agent import AgentOSThirdAgent
+
 from agent_gateway.extensions.sdk.agent_server_client import AgentServerClientExtension
 from agent_gateway.extensions.sdk.third_agent import ThirdAgentExtension
-from agent_gateway.extensions.yuanrong_frontend_client import (
-    YuanrongFrontendAgentClient,
+from agent_gateway.common.config import get_config
+from agent_gateway.common.security.link_tls import ClientTLS
+from agent_gateway.extensions.agentos.agentos_router.agentos_authenticator import AgentOSAuthenticator
+from agent_gateway.extensions.agentos.agentos_router.config import (
+    agentos_router_selected,
 )
+from agent_gateway.extensions.adx.config import (
+    AdxRouterConfig, load_router_config as load_adx_config,
+)
+from agent_gateway.extensions.agentos.agentos_router.third_agent import AgentOSThirdAgent
 
 
 class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
     """AgentOS southbound Router extension (AgentServerClient + ThirdAgent)."""
 
-    def __init__(self, config: RouterConfig) -> None:
+    def __init__(self, config: AdxRouterConfig) -> None:
+        from agent_gateway.extensions.adx.router_client import AdxRouterClient
         self._config = config
-        self._yuanrong_client = YuanrongFrontendAgentClient(
-            frontend_endpoint=config.frontend_endpoint,
-            function_version_urn=config.function_version_urn,
-            agent_timeout_s=config.agent_timeout_s,
-            agent_namespace=config.agent_namespace,
-            probe_settings=config.probes,
-            wait_running_timeout_s=config.probes.wait_running_timeout_seconds,
-            wait_running_interval_s=config.probes.wait_running_interval_seconds,
-        )
-        self._registry_client = RegistryClient(config.registry)
-        self._agent_manager = AgentManager(
-            creating_timeout_seconds=config.creating_timeout_seconds,
-            key_fields=config.agent_key_fields,
-        )
-        self._ssh_relay = YuanrongSshRelay(
-            config.ssh,
-            frontend_endpoint=config.frontend_endpoint,
-        )
-        self._router_client = AgentOSRouterClient(
-            self._yuanrong_client,
-            self._registry_client,
-            self._agent_manager,
-            ssh_relay=self._ssh_relay,
-            ssh_channel_endpoint=config.ssh_channel,
-            workspace_root=config.workspace_root,
-            sandbox_idle_timeout_seconds=config.sandbox_idle_timeout_seconds,
-            agent_sandbox_cpu=config.agent_sandbox_cpu,
-            agent_sandbox_memory=config.agent_sandbox_memory,
-            tool_sandbox_idle_timeout_seconds=config.tool_sandbox_idle_timeout_seconds,
-            tool_sandbox_cpu=config.tool_sandbox_cpu,
-            tool_sandbox_memory=config.tool_sandbox_memory,
-            sandbox_idle_check_interval_seconds=(
-                config.sandbox_idle_check_interval_seconds
-            ),
-            disconnect_cleanup_timeout_seconds=(
-                config.disconnect_cleanup_timeout_seconds
-            ),
-            connect_warmup_enabled=config.connect_warmup_enabled,
-            probe_settings=config.probes,
-            auth_client=AgentOSAuthenticator(config.auth_service_url, config.timeout) if config.auth_enabled else None
-        )
+        settings = config.router
+        auth_client = None
+        if settings.auth_enabled:
+            auth_client = AgentOSAuthenticator(
+                settings.auth_service_url, settings.timeout,
+                ssl_context=ClientTLS.from_env("auth_service").ssl_context(settings.auth_service_url),
+            )
+        self._router_client = AdxRouterClient(config, auth_client=auth_client)
         self._third_agent = AgentOSThirdAgent(self._router_client)
         self._closed = False
 
@@ -83,6 +48,11 @@ class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
     def get_third_agent(self) -> ThirdAgent:
         return self._third_agent
 
+    @property
+    def web_ssl_context(self) -> ssl.SSLContext | None:
+        """Trust settings for the web-proxy upstream, which is the ADX ingress."""
+        return self._router_client.ingress_ssl_context
+
     async def resolve_web_endpoint(
         self,
         user_id: str,
@@ -90,20 +60,29 @@ class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
         protocol: str,
         *,
         acquire: bool = False,
+        trace_id: str | None = None,
     ) -> str | None:
         """Delegate to router client for the WebChannel agent UI proxy."""
+        kwargs: dict[str, Any] = {"acquire": acquire}
+        if trace_id:
+            kwargs["trace_id"] = trace_id
         return await self._router_client.resolve_web_endpoint(
-            user_id, agent_type, protocol, acquire=acquire
+            user_id, agent_type, protocol, **kwargs
         )
 
     async def release_web_endpoint(self, user_id: str, agent_type: str) -> None:
         """Drop one web-proxy task hold taken by ``resolve_web_endpoint``."""
         await self._router_client.release_web_endpoint(user_id, agent_type)
 
-    async def acquire_web_endpoint(self, user_id: str, agent_type: str, protocol: str):
+    async def acquire_web_endpoint(
+        self, user_id: str, agent_type: str, protocol: str, *, trace_id: str | None = None,
+    ):
         """Resolve an endpoint with a generation-specific activity hold."""
+        kwargs: dict[str, Any] = {"acquire": True, "return_hold": True}
+        if trace_id:
+            kwargs["trace_id"] = trace_id
         return await self._router_client.resolve_web_endpoint(
-            user_id, agent_type, protocol, acquire=True, return_hold=True,
+            user_id, agent_type, protocol, **kwargs
         )
 
     def set_key_issuer(
@@ -129,7 +108,8 @@ async def register_extensions(registry):
     config = get_config()
     if not agentos_router_selected(config):
         return []
-    extension = AgentOSRouter(load_router_config(config))
+    settings = load_adx_config(config)
+    extension = AgentOSRouter(settings)
     registry.register_agent_server_client(extension)
     registry.register_third_agent(extension)
     return [extension]

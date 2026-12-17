@@ -50,7 +50,19 @@ async def install_gateway_extensions(
             return _ASSEMBLY
         try:
             settings = config if isinstance(config, GatewayExtensionConfig) else load_gateway_config(config)
+            if settings.report_path is not None:
+                from agent_gateway.common.extension_workspace import prepare_copied_extension_workspace
+
+                await asyncio.to_thread(
+                    prepare_copied_extension_workspace, settings.install_dir, settings.report_path,
+                )
             if not settings.enabled:
+                if settings.report_path is not None:
+                    from agent_gateway.common.extension_packages import PreparedPackages
+                    from agent_gateway.extensions_v2.manifest import DOMAIN_GATEWAY
+
+                    diagnostics = PreparedPackages(settings.install_dir).diagnostics(settings.report_path)
+                    diagnostics.set_startup_pending(DOMAIN_GATEWAY, False)
                 logger.info("[GatewayExtensions] disabled by configuration")
                 return None
             assembly = _build_assembly(channel, settings)
@@ -126,5 +138,8 @@ def _hook_disconnect(channel: Any) -> None:
     register(notify_gateway_disconnect)
     connect = getattr(channel, "on_connect", None)
     if callable(connect):
-        connect(notify_gateway_connect)
+        # Share the channel's announcement dedup: the same connection can also be
+        # announced lazily by its first business frame.
+        announce = getattr(channel, "announce_extensions_once", None)
+        connect(announce if callable(announce) else notify_gateway_connect)
     setattr(channel, "_gateway_extensions_hooked", True)

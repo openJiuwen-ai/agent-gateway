@@ -8,7 +8,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import inspect
 import ipaddress
 import json
 import logging
@@ -17,7 +16,7 @@ import re
 import ssl
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 from urllib.parse import urlparse
 
@@ -30,6 +29,7 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.xiaoyi.xiaoyi_utils.formatter import (
     get_status_state_for_event,
     get_status_text_for_event,
@@ -74,6 +74,8 @@ FILE_TYPE_TO_MIME_TYPE: dict[str, str] = {
 # 全局 XiaoyiChannel 实例字典（供手机端工具调用使用）
 _xiaoyi_channel_instances: dict[str, "XiaoyiChannel"] = {}
 _xiaoyi_channel_owners: dict[str, list["XiaoyiChannel"]] = {}
+# 工具入口的选中实例由装配方按配置顺序指定，避免重启先后改变 get_xiaoyi_channel() 的结果。
+_xiaoyi_channel_preferred: dict[str, "XiaoyiChannel"] = {}
 _runtime_xiaoyi_provider_installed = False
 _runtime_xiaoyi_provider_previous: Callable[[str], Any] | None = None
 
@@ -81,6 +83,28 @@ _runtime_xiaoyi_provider_previous: Callable[[str], Any] | None = None
 def get_xiaoyi_channel(channel_id: str = "xiaoyi") -> Optional["XiaoyiChannel"]:
     """获取指定 channel_id 的 XiaoyiChannel 实例（供手机端工具调用使用）."""
     return _xiaoyi_channel_instances.get(channel_id)
+
+
+def select_xiaoyi_channel(channel: Optional["XiaoyiChannel"], channel_id: str = "xiaoyi") -> None:
+    """指定工具入口实例，与通道注册先后解耦；``None`` 清除选择并回退到最近注册实例。"""
+    if channel is None:
+        _xiaoyi_channel_preferred.pop(channel_id, None)
+    else:
+        _xiaoyi_channel_preferred[channel_id] = channel
+    _refresh_xiaoyi_channel(channel_id)
+
+
+def _refresh_xiaoyi_channel(channel_id: str) -> None:
+    """按选中实例刷新工具入口；选中实例不在线时回退到最近注册实例。"""
+    owners = _xiaoyi_channel_owners.get(channel_id)
+    if not owners:
+        _xiaoyi_channel_owners.pop(channel_id, None)
+        _xiaoyi_channel_instances.pop(channel_id, None)
+        _xiaoyi_channel_preferred.pop(channel_id, None)
+        return
+    preferred = _xiaoyi_channel_preferred.get(channel_id)
+    online = preferred is not None and any(owner is preferred for owner in owners)
+    _xiaoyi_channel_instances[channel_id] = preferred if online else owners[-1]
 
 
 def _register_xiaoyi_channel(channel: "XiaoyiChannel") -> None:
@@ -93,7 +117,7 @@ def _register_xiaoyi_channel(channel: "XiaoyiChannel") -> None:
     if channel in owners:
         return
     owners.append(channel)
-    _xiaoyi_channel_instances[channel_id] = channel
+    _refresh_xiaoyi_channel(channel_id)
     if _runtime_xiaoyi_provider_installed:
         return
     try:
@@ -103,11 +127,7 @@ def _register_xiaoyi_channel(channel: "XiaoyiChannel") -> None:
         _runtime_xiaoyi_provider_installed = True
     except Exception:
         owners.remove(channel)
-        if owners:
-            _xiaoyi_channel_instances[channel_id] = owners[-1]
-        else:
-            _xiaoyi_channel_owners.pop(channel_id, None)
-            _xiaoyi_channel_instances.pop(channel_id, None)
+        _refresh_xiaoyi_channel(channel_id)
         raise
 
 
@@ -123,11 +143,7 @@ def _unregister_xiaoyi_channel(channel: "XiaoyiChannel") -> None:
             if owners[index] is channel:
                 owners.pop(index)
                 break
-        if owners:
-            _xiaoyi_channel_instances[channel_id] = owners[-1]
-        else:
-            _xiaoyi_channel_owners.pop(channel_id, None)
-            _xiaoyi_channel_instances.pop(channel_id, None)
+        _refresh_xiaoyi_channel(channel_id)
 
     if _xiaoyi_channel_owners or not _runtime_xiaoyi_provider_installed:
         return
@@ -173,12 +189,13 @@ class XiaoyiChannelConfig:
     task_timeout_ms: int = 3600000
     # Session cleanup timeout in milliseconds (default: 1 hour)
     session_cleanup_timeout_ms: int = 3600000
+    # 允许的发送者 agentId 列表；空列表表示不限制。
+    allow_from: list[str] = field(default_factory=list)
 
 
 XIAOYI_TLS_VERIFY_ENV = "XIAOYI_TLS_VERIFY"
 XIAOYI_CA_BUNDLE_ENV = "XIAOYI_CA_BUNDLE"
 _FALSY_TLS_VALUES = {"0", "false", "no", "off"}
-
 
 def _is_ip_host(host: str | None) -> bool:
     """Return True when ``host`` is a literal IPv4/IPv6 address."""
@@ -399,7 +416,7 @@ class XiaoyiChannel(BaseChannel):
         # V2: team ws 流式合并缓冲（task_id → 累积 delta 文本 + 延迟 flush 任务）
         self._ws_flush_buffers: dict[str, str] = {}
         self._ws_flush_tasks: dict[str, asyncio.Task] = {}
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
         # Task timeout management
         self._session_active: set[str] = set()  # Active sessions (concurrent request detection)
         self._task_timeout_tasks: dict[str, asyncio.Task] = {}  # 1-hour task timeout tasks
@@ -467,7 +484,7 @@ class XiaoyiChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if self._running:
@@ -1368,7 +1385,7 @@ class XiaoyiChannel(BaseChannel):
 
             try:
                 async for raw in ws:
-                    await self._handle_raw_message(raw)
+                    await self._handle_raw_message(raw, url_key=url_key)
             except Exception as e:
                 logger.warning(f"XiaoyiChannel 连接异常 ({url_key}): {e}")
             finally:
@@ -1416,7 +1433,9 @@ class XiaoyiChannel(BaseChannel):
                 break
             await asyncio.sleep(20)
 
-    async def _handle_raw_message(self, raw: str | bytes) -> None:
+    async def _handle_raw_message(
+        self, raw: str | bytes, *, url_key: str | None = None
+    ) -> None:
         """处理接收到的原始消息，转换为 JiuwenSwarm 内部格式."""
         try:
             if isinstance(raw, bytes):
@@ -1448,6 +1467,16 @@ class XiaoyiChannel(BaseChannel):
                     "XiaoyiChannel 直连 A2A 缺少有效 params.sessionId，跳过本帧（与 xy_channel 一致）"
                 )
                 return
+
+        sender_agent_id = str(message.get("agentId") or "").strip()
+        if not self.is_allowed(sender_agent_id):
+            logger.warning(
+                "XiaoYi: unauthorized sender method=%s agent_id=%s",
+                method or msg_type or "-",
+                sender_agent_id[:8] or "-",
+            )
+            await self._send_rpc_error(message, url_key)
+            return
 
         await self._dispatch_gui_agent_events(message)
 
@@ -1490,7 +1519,16 @@ class XiaoyiChannel(BaseChannel):
         # 兼容旧逻辑：inbound 的 session_id 取顶层（物理），逻辑会话独立存 metadata
         session_id = top_session_id or conversation_id
         task_id = _as_str_id(params.get("id")) or _as_str_id(message.get("id"))
-        agent_id = _as_str_id(message.get("agentId")) or self.config.agent_id
+        # agentId 可能是数字（平台下发）：字符串保留原值、数字转字符串，
+        # 其余（list/dict）回退配置——融合上游 str().strip() 的意图与本 PR
+        # 的非字符串归一约定
+        agent_raw = message.get("agentId")
+        if isinstance(agent_raw, str) and agent_raw.strip():
+            agent_id = agent_raw.strip()
+        elif isinstance(agent_raw, (int, float)) and not isinstance(agent_raw, bool):
+            agent_id = str(agent_raw)
+        else:
+            agent_id = self.config.agent_id
         device_id = _as_str_id(message.get("deviceId"))
         user_message = _as_dict(params.get("message"))
         raw_parts = user_message.get("parts")
@@ -1500,7 +1538,7 @@ class XiaoyiChannel(BaseChannel):
 
         # Mark session as active
         self._mark_session_active(session_id)
-        self._session_task_map[task_id] = session_id
+        self._remember_session_task(task_id, session_id)
 
         # ==================== PROCESS PARTS (TEXT & FILES) ====================
         text = ""
@@ -1615,7 +1653,9 @@ class XiaoyiChannel(BaseChannel):
 
         # 将最近一次可回发的小艺身份写入 config.yaml，供 cron 推送时使用
         try:
-            from agent_gateway.common.config import update_xiaoyi_runtime_in_config
+            from agent_gateway.config.channel.access import (
+                update_xiaoyi_runtime_in_config,
+            )
 
             rpc_id = message.get("id")
             conf_update: dict[str, Any] = {
@@ -1626,7 +1666,7 @@ class XiaoyiChannel(BaseChannel):
             # V2: 收到非空 push_id 时同时写入顶层与 apps[].push_id（webhook 推送 token）
             if push_id:
                 conf_update["push_id"] = push_id
-            update_xiaoyi_runtime_in_config(
+            await update_xiaoyi_runtime_in_config(
                 conf_update,
                 api_id=self.config.api_id,
                 agent_id=self.config.agent_id,
@@ -1711,15 +1751,11 @@ class XiaoyiChannel(BaseChannel):
         self._session_timeout_tasks[session_id] = asyncio.create_task(periodic_timeout_handler())
         # =================================================================
 
-        handled = False
-        if self._on_message_cb is not None:
-            result = self._on_message_cb(user_message)
-            if inspect.isawaitable(result):
-                result = await result
-            handled = bool(result)
-
-        if not handled:
-            await self.bus.route_user_message(user_message)
+        await dispatch_inbound_message(
+            user_message,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
         # Start session heartbeat to prevent xiaoyi client timeout
         if not self.config.enable_streaming and session_id:
@@ -1823,6 +1859,23 @@ class XiaoyiChannel(BaseChannel):
         """检查会话是否有活跃任务."""
         return session_id in self._session_active
 
+    def _remember_session_task(self, task_id: str, session_id: str) -> None:
+        """记录 task_id 到 session_id 的映射."""
+        if not task_id:
+            return
+        self._session_task_map[task_id] = session_id
+
+    def _forget_session_tasks(self, session_id: str) -> None:
+        """删除某个会话下的全部 task_id 映射（键是 task_id，需按值匹配）."""
+        if not session_id:
+            return
+        for task_id in [
+            task_id
+            for task_id, mapped_session_id in self._session_task_map.items()
+            if mapped_session_id == session_id
+        ]:
+            self._session_task_map.pop(task_id, None)
+
     def _mark_session_active(self, session_id: str) -> None:
         """标记会话为活跃状态."""
         self._session_active.add(session_id)
@@ -1869,7 +1922,7 @@ class XiaoyiChannel(BaseChannel):
     def _force_cleanup_session(self, session_id: str) -> None:
         """强制清理会话."""
         self._sessions_marked_for_cleanup.pop(session_id, None)
-        self._session_task_map.pop(session_id, None)
+        self._forget_session_tasks(session_id)
         self._reset_accumulated_text(session_id)
 
     async def _handle_clear_context(self, message: dict[str, Any]) -> None:
@@ -1966,6 +2019,32 @@ class XiaoyiChannel(BaseChannel):
             await self._safe_ws_send(url_key, wrapper)
         except Exception as e:
             logger.warning(f"XiaoyiChannel 发送响应失败 ({url_key}): {e}")
+
+    async def _send_rpc_error(self, message: dict[str, Any], url_key: str | None) -> None:
+        """向请求来源连接返回 JSON-RPC error；来源连接不可用时不发送。"""
+        params = message.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        session_id = str(message.get("sessionId") or "")
+        task_id = str(
+            params.get("id")
+            or message.get("taskId")
+            or message.get("id")
+            or ""
+        )
+        response = {
+            "jsonrpc": "2.0",
+            "id": message.get("id", ""),
+            "error": {"code": -32001, "message": "Forbidden: sender not allowed"},
+        }
+        if not url_key or not self._ws_connections.get(url_key):
+            logger.warning(
+                "XiaoyiChannel RPC error dropped: source connection unavailable url_key=%s id=%s",
+                url_key,
+                message.get("id", ""),
+            )
+            return
+        await self._send_agent_response(session_id, task_id, response, url_key)
 
     async def _send_file_response_base64(self, session_id: str, task_id: str, file_info: dict, url_key: str) -> None:
         """发送文件响应（Base64 格式）到指定通道."""

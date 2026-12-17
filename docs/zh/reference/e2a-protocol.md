@@ -41,6 +41,21 @@ Gateway 的 WebSocket 客户端在异常断线后保留目标 URI 与鉴权头�
 已经发出的业务请求不会自动重放，避免重复创建会话等副作用。
 这属于 Gateway 传输行为，不改变 E2A 线协议或 Agent Runtime 的就绪语义。
 
+个人版固定目标部署注入恢复适配器后，Gateway 消费 `runtime.state` 的
+`payload.instance_state=terminal_failed` 并在后台请求恢复。恢复期间 Gateway 仍向
+Web 发出独立的 `connection.ack`。`connection.status` 保留 `agent_ready`，并返回
+`agentserver_connected`、`runtime_ready`、`runtime_state`、`instance_state` 和
+`recovery_state`。`recovery_state` 为 `restarting`、`recovery_failed`、`ready`
+或 `null`（无已确认的就绪或恢复状态）。Gateway 不缓存或补发恢复期间的聊天请求。
+仅断链、未收到终态的场景仍走现有连接逻辑，不触发进程重启。
+
+端到端恢复还需要 Swarm 侧配套：启动器须注入恢复回调，AgentServer Front 须在
+`connection.ack` 中提供 `payload.agentserver_instance_id`，并通过 `runtime.state`
+上报 `payload.instance_state=terminal_failed`。替代实例须在原地址通过 ACK 的
+`payload.readiness` 或状态事件的 `payload.runtime_state` 报告执行就绪，并提供新的
+实例 ID。仅 WebSocket 连通不算恢复就绪。本次仅交付 Gateway 消费侧，未包含 Swarm
+生产侧接入或端到端验证。恢复失败后 Gateway 退避重连，不重复调用进程恢复。
+
 ---
 
 ## 1.1 TUI 会话接口约定
@@ -114,6 +129,10 @@ TUI 连接从握手请求头（`X-Group-Id`、`X-Bot-Id`、`X-Gateway-Id`，优�
 | 角色 | JSON-RPC 会话 | Task / Message / Card | 统一信封；外部经适配器**转入** |
 | `method` | JSON-RPC method | 抽象操作（绑定层映射） | 见 **§2** |
 | 扩展 | `_meta` | `metadata` | 网关用规范化字段；`a2a_metadata` / `acp_meta` 仅互操作 |
+
+ACP 按 `sessionId` 管理在途提示。同一连接上的不同会话可以并行。新提示只替换同一会话的旧提示，`session/cancel` 只中断指定会话。
+
+`session/cancel` 仅作用于当前连接拥有的在途提示；其他连接发起的取消不执行，JSON-RPC 请求仍返回 `result: null`。提示的 `stopReason: cancelled` 确认网关已结束该提示；随后对 AgentServer 的中断是尽力而为，不保证后端工作已停止。
 
 ---
 
@@ -378,6 +397,11 @@ Agent → 网关 → 客户端的**每一条**出站记录（含流式多帧）�
 - 正常结束：**恰好一条**记录的 **`is_final`** 为 **`true`**。
 - 异常（对端断连、进程崩溃）：可能**无法**发送 `is_final: true`；实现上应通过超时与连接状态补偿，本文不强制「必须补发结束帧」。
 
+Gateway 消费仅用于结束传输的 `is_complete: true` 标记，不将其发布为客户端业务事件。
+该标记可以携带 Runtime 注入的 `execution_id`，仍不得生成额外的空 `chat.final`。
+显式声明 `event_type` 的业务事件（包括空内容的 `chat.final`）继续转发；携带正文、错误或其他业务字段的载荷不按此标记丢弃。
+带 `execution_id` 的结束标记经 server push 到达时，仅消费该标记，不取消仍在运行的 RPC 流。不带 `execution_id` 的原有终止标记继续保留取消对应流的行为。
+
 ### 12.4 L1：信封字段表
 
 | 字段 | 类型 | 必填 | 说明 |
@@ -451,6 +475,24 @@ Agent → 网关 → 客户端的**每一条**出站记录（含流式多帧）�
 与 **`E2A-AgentRequest-log-migration.md`** 中的请求日志收编可对照：响应侧将来可同样约定统一前缀与单行 JSON。
 
 ---
+
+### 团队暂停的受理与结果
+
+Web `chat.interrupt` 的 `accepted=true` 只表示请求已受理。普通团队会话的暂停结果由
+Gateway 在收到 AgentServer 回包后通过 `chat.interrupt_result` 通知。Gateway 仅在外层
+`ok=true`、暂停结果 `success=true`，且 `work_stopped` 存在时为 `true` 的情况下，清理发起
+暂停时记录的目标流。旧版回包可省略 `event_type`、`intent` 和 `work_stopped`。类型标记
+为 `null` 时按缺省处理；非空的 `event_type` 或 `intent` 必须分别为 `chat.interrupt_result` 或 `pause`。
+带 `target_request_id` 的定向请求、定向停止结果（带有 `target_request_id` 或 `stop_confirmed`）
+及仅撤销排队请求的回包（`queued=true`）不确认团队暂停。拒绝、超时和无法确认的回包不触发撤流。
+未确认暂停时，回执明确返回 `work_stopped=false` 和 `resumable=false`，避免客户端冻结仍在运行的任务。
+成功时保留服务端的 `outcome`、`has_active_task` 和 `resumable`；旧版回包缺少任务状态时，
+仅按清理时仍在运行且与快照匹配的执行流推断，旁观订阅和只读流不计入。定向停止仅在目标 ID 一致且服务端确认时报告成功，
+回执包含 `target_request_id` 和 `stop_confirmed`，不改变团队的暂停状态。
+
+同一会话随后发起取消、恢复、再次暂停或新一轮执行后，即使新轮已经结束，网关也不再发布旧暂停的会话级结果或空闲事件。
+发起旧暂停的 HTTP 请求仍会收到不含 `event_type` 的最终响应，避免客户端重放过期事件。
+确认暂停时，网关单独结束被清理请求的 SSE 回复，保留新轮回复和会话直播订阅。Web 会话忙闲状态由 AgentServer 提供。
 
 ## 13. 安全建议
 

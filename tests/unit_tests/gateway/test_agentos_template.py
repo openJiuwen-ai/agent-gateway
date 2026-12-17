@@ -59,7 +59,7 @@ def test_gateway_base_keeps_shared_extension_roots() -> None:
     }
 
 
-def test_agentos_template_stays_a_subset_of_yuanrong_source() -> None:
+def test_agentos_template_extensions_use_directory_discovery() -> None:
     extensions = AGENTOS["extensions"]
     assert "extension_dirs" in extensions
     assert "install_dir" not in extensions

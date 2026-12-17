@@ -405,7 +405,6 @@ def install_source_record_masking() -> None:
     覆盖场景：
     - ``app_agentserver.py`` 用 ``logging.getLogger("openjiuwen.harness.security")``
       等 openjiuwen 命名空间 logger；
-    - clawee（yuanrong faas）拉起的 AgentServer 内 openjiuwen SDK 自有 logger；
     - httpx/openai SDK 在 DEBUG 级别打印请求头（含 Authorization）。
 
     复用带指纹的 ``_sanitize_log_text``，与 handler 层 ``SensitiveDataFilter``

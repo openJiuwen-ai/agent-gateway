@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import os
@@ -20,7 +19,11 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
-from agent_gateway.routing.keys import DeliveryTarget
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.outgoing_text import (
+    extract_im_outgoing_text,
+)
 from agent_gateway.routing.session_sharing import RoutingTarget
 
 logger = logging.getLogger(__name__)
@@ -50,7 +53,8 @@ class WhatsAppChannel(BaseChannel):
         self._ws: Any = None
         self._connect_task: asyncio.Task | None = None
         self._bridge_process: asyncio.subprocess.Process | None = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
+        self._message_deduplicator = MessageDeduplicator()
         self._send_lock = asyncio.Lock()
         self._bridge_ws_connected = False
         self._whatsapp_connected = False
@@ -68,7 +72,7 @@ class WhatsAppChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if self._running:
@@ -291,11 +295,16 @@ class WhatsAppChannel(BaseChannel):
         sender = str(data.get("sender") or jid).strip()
         sender_number = sender.split("@", 1)[0] if "@" in sender else sender
         allow_sender_hint = f"{sender}|{sender_number}" if sender_number else sender
+
+        # The bridge may replay frames after reconnecting; only stable ids dedup.
+        raw_message_id = str(data.get("message_id") or "").strip()
+        if raw_message_id and self._message_deduplicator.is_duplicate(raw_message_id):
+            logger.info("WhatsAppChannel duplicate message ignored: id=%s", raw_message_id)
+            return
         if not self.is_allowed(allow_sender_hint):
             logger.warning("WhatsAppChannel sender not allowed: %s", sender)
             return
-
-        message_id = str(data.get("message_id") or f"wa-{int(time.time() * 1000)}")
+        message_id = raw_message_id or f"wa-{int(time.time() * 1000)}"
         msg = Message(
             id=message_id,
             type="req",
@@ -327,15 +336,11 @@ class WhatsAppChannel(BaseChannel):
         except Exception:
             pass
 
-        handled = False
-        if self._on_message_cb is not None:
-            result = self._on_message_cb(msg)
-            if inspect.isawaitable(result):
-                result = await result
-            handled = bool(result)
-
-        if not handled:
-            await self.bus.route_user_message(msg)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     def _handle_status_message(self, data: dict[str, Any]) -> None:
         state = str(data.get("state") or data.get("status") or "").strip().lower()
@@ -479,22 +484,7 @@ class WhatsAppChannel(BaseChannel):
 
     @staticmethod
     def _extract_outgoing_text(msg: Message) -> str:
-        payload = getattr(msg, "payload", None) or {}
-        if msg.event_type == EventType.HEALTH_CHECK_RELAY and isinstance(payload, dict):
-            health_check = payload.get("health_check")
-            if health_check:
-                return str(health_check)
-
-        if isinstance(payload, dict) and "content" in payload:
-            content = payload.get("content")
-            if isinstance(content, dict):
-                return str(content.get("output", content))
-            return str(content or "")
-        if msg.params and "content" in msg.params:
-            return str(msg.params.get("content") or "")
-        if isinstance(msg.payload, str):
-            return msg.payload
-        return ""
+        return extract_im_outgoing_text(msg, strip=False)
 
     def _extract_target_jid(self, msg: Message) -> str:
         metadata = msg.metadata or {}

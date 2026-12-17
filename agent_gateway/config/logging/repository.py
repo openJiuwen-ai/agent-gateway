@@ -7,6 +7,10 @@ from typing import Any
 
 from e2a.logging_config import LOGGING_LEVEL_FIELDS
 
+# 只入库。不进入 update_gateway_log_levels，避免被根 logger 的 min() 纳入。
+HARNESS_LOG_LEVEL_FIELD = "harness"
+LOGGING_STORED_FIELDS = LOGGING_LEVEL_FIELDS + (HARNESS_LOG_LEVEL_FIELD,)
+
 from agent_gateway.config.section import (
     DbFlatSectionCodec,
     SectionDocument,
@@ -18,7 +22,7 @@ from agent_gateway.storage.protocols.persistent import PersistentStore
 LOGGING_CONFIG_STORE_NAME = "logging_config"
 
 
-class LoggingConfigRepository:
+class LoggingConfigRepository(SectionDocumentRepository):
     """``logging_config`` 读写；不判断 edition。"""
 
     def __init__(
@@ -28,36 +32,26 @@ class LoggingConfigRepository:
         *,
         instance_id: str = "",
     ) -> None:
-        self._inner = SectionDocumentRepository(
+        super().__init__(
             store,
             codec,
             LOGGING_CONFIG_STORE_NAME,
             instance_id=instance_id,
         )
 
-    async def get(self) -> SectionDocument | None:
-        return await self._inner.get()
-
-    async def get_body(self) -> dict[str, Any]:
-        return await self._inner.get_body()
-
-    async def replace(self, body: dict[str, Any]) -> SectionDocument:
-        return await self._inner.replace(body)
-
     async def merge_levels(self, updates: dict[str, Any]) -> SectionDocument:
         cleaned = {
             key: value
             for key, value in updates.items()
-            if key in LOGGING_LEVEL_FIELDS and value is not None
+            if key in LOGGING_STORED_FIELDS and value is not None
         }
-        return await self._inner.merge(cleaned)
-
-    async def delete(self) -> bool:
-        return await self._inner.delete()
+        return await self.merge(cleaned)
 
 
 __all__ = [
+    "HARNESS_LOG_LEVEL_FIELD",
     "LOGGING_CONFIG_STORE_NAME",
     "LOGGING_LEVEL_FIELDS",
+    "LOGGING_STORED_FIELDS",
     "LoggingConfigRepository",
 ]

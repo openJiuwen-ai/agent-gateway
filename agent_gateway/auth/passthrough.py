@@ -22,10 +22,6 @@ from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
 
 logger = logging.getLogger(__name__)
 
-#: 请求参数里承载模型鉴权的键。Gateway 写、AgentServer 读，前端不可见也不可写。
-#: 定义在 e2a.constants 里——它是两个进程之间的线上约定，不属于 Gateway 私有。
-MODEL_AUTH_PARAM_KEY = E2A_MODEL_AUTH_PARAM_KEY
-
 
 def normalize_model_auth(params: dict[str, Any], session_id: str | None = None) -> None:
     """就地处理 ``params``：先清客户端传来的凭据键，再按需由服务端填上。
@@ -40,10 +36,10 @@ def normalize_model_auth(params: dict[str, Any], session_id: str | None = None) 
             会话校验，见 ``AuthService.resolve_session`` 的说明）。
     """
     # 无条件先删。客户端传什么都不作数。
-    if params.pop(MODEL_AUTH_PARAM_KEY, None) is not None:
+    if params.pop(E2A_MODEL_AUTH_PARAM_KEY, None) is not None:
         logger.warning(
             "[ModelAuth] 客户端请求里带了 %s，已丢弃（该键只允许服务端写）",
-            MODEL_AUTH_PARAM_KEY,
+            E2A_MODEL_AUTH_PARAM_KEY,
         )
 
     model_name = str(params.get("model_name") or "").strip()
@@ -52,7 +48,7 @@ def normalize_model_auth(params: dict[str, Any], session_id: str | None = None) 
 
     auth = _build_model_auth(model_name, session_id)
     if auth is not None:
-        params[MODEL_AUTH_PARAM_KEY] = auth
+        params[E2A_MODEL_AUTH_PARAM_KEY] = auth
 
 
 def _build_model_auth(

@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+import asyncio
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -11,21 +12,28 @@ import pytest
 from agent_gateway.config.channel.access import (
     clear_channel_config_repository,
     get_channel_config_repository,
+    schedule_channel_config,
+    update_xiaoyi_runtime_in_config,
 )
+from agent_gateway.config.channel.repository import find_xiaoyi_app
 from agent_gateway.config.enterprise.catalog import ENTERPRISE_RECORD_STORE_NAMES
 from agent_gateway.config.logging.access import (
     clear_logging_config_repository,
     get_logging_config_repository,
+    schedule_logging_config,
 )
+from agent_gateway.config.memory.access import schedule_memory_config
 from agent_gateway.config.permissions.access import (
     clear_permissions_config_repository,
     get_permissions_config_repository,
+    schedule_permissions_config,
 )
 from agent_gateway.routing.session_map_access import (
     clear_session_map_repository,
     get_session_map_repository,
 )
 from agent_gateway.storage.access import clear_persistent_store, get_persistent_store
+from agent_gateway.storage.async_bridge import schedule_awaitable
 from agent_gateway.storage.backends.memory_ephemeral import MemoryEphemeralBackend
 from agent_gateway.storage.context import StorageContext
 from agent_gateway.storage_assembly.setup import (
@@ -165,6 +173,55 @@ def test_enterprise_record_repositories_cover_catalog(monkeypatch: pytest.Monkey
     assert set(repos) == set(ENTERPRISE_RECORD_STORE_NAMES)
 
 
+def test_find_xiaoyi_app_updates_selected_app_and_ignores_invalid_apps() -> None:
+    apps = [{"agent_id": "agent"}, {"api_id": "api"}]
+
+    assert find_xiaoyi_app(None, "api", "agent", push_id="new") is None
+    assert find_xiaoyi_app(apps, "api", "agent", push_id="new") is apps[1]
+    assert apps[1]["push_id"] == "new"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("apps", "api_id", "agent_id", "selected"), [
+    ([{"is_default": True}, {"agent_id": "agent"}, {"api_id": " api "}], "api", "agent", 2),
+    ([{"is_default": True}, {"agent_id": "agent"}], "absent", " agent ", 1),
+    ([{}, {"is_default": True}, {"is_default": True}], "", "", 1),
+    ([{}], "", "", 0),
+    ([None, {}], "", "", None),
+])
+async def test_xiaoyi_push_id_selects_same_app_in_yaml_and_repository(
+    tmp_path, monkeypatch, apps, api_id, agent_id, selected,
+) -> None:
+    from agent_gateway.common import config
+
+    path = tmp_path / "config.yaml"
+    monkeypatch.setattr(config, "CONFIG_YAML_PATH", path)
+    config.dump_yaml_round_trip(path, {"channels": {"xiaoyi": {"apps": apps}}})
+    await update_xiaoyi_runtime_in_config(
+        {"push_id": "yaml"},
+        api_id=api_id,
+        agent_id=agent_id,
+    )
+    yaml_section = config.load_yaml_round_trip(path)["channels"]["xiaoyi"]
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    repo = create_channel_config_repository(_DictPersistentStore())
+    await repo.merge_body("xiaoyi", {"apps": deepcopy(apps)})
+    await repo.update_xiaoyi_runtime(
+        {"push_id": "repo"}, api_id=api_id, agent_id=agent_id
+    )
+    saved = await repo.get("xiaoyi")
+    assert saved is not None
+
+    for section, push_id in ((yaml_section, "yaml"), (saved.body, "repo")):
+        assert section["push_id"] == push_id
+        updated_indices = [
+            i for i, app in enumerate(section["apps"])
+            if isinstance(app, dict) and app.get("push_id") == push_id
+        ]
+        assert updated_indices == ([] if selected is None else [selected])
+
+
 def test_storage_repositories_flag_default_true(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("GATEWAY_STORAGE_REPOSITORIES", raising=False)
     assert is_storage_repositories_enabled({}) is True
@@ -271,7 +328,9 @@ def test_enterprise_schema_catalogue_covers_audit_and_tenant_cron() -> None:
 async def test_gateway_startup_does_not_load_execution_memory(monkeypatch):
     import builtins
 
-    from agent_gateway.storage_assembly.setup import wire_enterprise_persistent_repositories_async
+    from agent_gateway.storage_assembly.setup import (
+        wire_enterprise_persistent_repositories_async,
+    )
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.delenv("GATEWAY_STORAGE_REPOSITORIES", raising=False)
@@ -297,3 +356,49 @@ async def test_gateway_startup_does_not_load_execution_memory(monkeypatch):
         assert execution_imports == []
     finally:
         await teardown_gateway_storage_repositories(wired)
+
+
+@pytest.mark.parametrize(
+    "scheduler",
+    [
+        schedule_awaitable,
+        schedule_channel_config,
+        schedule_logging_config,
+        schedule_memory_config,
+        schedule_permissions_config,
+    ],
+)
+def test_config_schedulers_execute_synchronously_without_running_loop(
+    scheduler: Any,
+) -> None:
+    executed: list[str] = []
+
+    async def _persist() -> None:
+        executed.append("done")
+
+    scheduler(_persist())
+    assert executed == ["done"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scheduler",
+    [
+        schedule_awaitable,
+        schedule_channel_config,
+        schedule_logging_config,
+        schedule_memory_config,
+        schedule_permissions_config,
+    ],
+)
+async def test_config_schedulers_enqueue_task_on_running_loop(
+    scheduler: Any,
+) -> None:
+    started = asyncio.Event()
+
+    async def _persist() -> None:
+        started.set()
+
+    scheduler(_persist())
+    assert not started.is_set()
+    await asyncio.wait_for(started.wait(), timeout=1.0)

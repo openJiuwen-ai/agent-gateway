@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "package_type": "extension",
+  "package": {
+    "id": "gateway.auth.observer",
+    "version": "0.1.0",
+    "domain": "gateway"
+  },
+  "extensions": [
+    {
+      "id": "auth_observer",
+      "runtime": "backend",
+      "module": "auth_observer/extension.py"
+    }
+  ],
+  "display": {
+    "name": {
+      "zh": "鉴权观察包",
+      "en": "Auth observer"
+    }
+  }
+}

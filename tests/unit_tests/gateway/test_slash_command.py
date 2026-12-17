@@ -42,6 +42,7 @@ parse_channel_control_text = _MOD.parse_channel_control_text
         ("/mode agent", ParsedControlAction.MODE_OK, ("agent", None), None, None),
         ("/mode code", ParsedControlAction.MODE_OK, ("code", None), None, None),
         ("/mode team", ParsedControlAction.MODE_OK, ("team", None), None, None),
+        ("/mode minimal", ParsedControlAction.MODE_OK, ("minimal", None), None, None),
         ("/mode agent.plan", ParsedControlAction.MODE_OK, ("agent.plan", None), None, None),
         ("/mode agent.fast", ParsedControlAction.MODE_OK, ("agent.fast", None), None, None),
         ("/mode code.plan", ParsedControlAction.MODE_OK, ("code.plan", None), None, None),

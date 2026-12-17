@@ -1,0 +1,10 @@
+[
+  {
+    "error": {
+      "code": -32601,
+      "message": "Method not supported by agent capabilities: session/load"
+    },
+    "id": 21,
+    "jsonrpc": "2.0"
+  }
+]

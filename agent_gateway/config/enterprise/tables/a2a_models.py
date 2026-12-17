@@ -9,25 +9,27 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 
 A2A_OUTBOUND_USER_STATE_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_user_state",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id", "integer", primary_key=True, autoincrement=True, nullable=False
         ),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("user_id", "string", length=256, nullable=True),
         ColumnDefinition("user_enabled", "boolean", nullable=False, default=True),
+        ColumnDefinition("created_at", "datetime", nullable=True),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[IndexDefinition(["template_id", "user_id"], unique=True)],
 )
 
 A2A_OUTBOUND_RUNTIME_STATE_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_runtime_state",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id", "integer", primary_key=True, autoincrement=True, nullable=False
         ),
@@ -37,14 +39,15 @@ A2A_OUTBOUND_RUNTIME_STATE_TABLE_DEF = TableDefinition(
         ColumnDefinition("last_success_at", "datetime", nullable=True),
         ColumnDefinition("last_error_code", "string", length=64, nullable=True),
         ColumnDefinition("last_error_summary", "string", length=512, nullable=True),
+        ColumnDefinition("created_at", "datetime", nullable=True),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[IndexDefinition(["template_id"], unique=True)],
 )
 
 A2A_OUTBOUND_DISPATCH_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_dispatch",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id", "integer", primary_key=True, autoincrement=True, nullable=False
         ),
@@ -71,7 +74,7 @@ A2A_OUTBOUND_DISPATCH_TABLE_DEF = TableDefinition(
         ColumnDefinition("input_digest", "string", length=128, nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["dispatch_id"], unique=True),
         IndexDefinition(["source_session_id"]),

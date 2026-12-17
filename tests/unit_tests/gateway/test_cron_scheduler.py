@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import asyncio
+import heapq
 import tempfile
 import time
 from datetime import datetime, timedelta
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -143,6 +144,11 @@ class _TestableScheduler(CronSchedulerService):
         """Expose the queued event heap for test assertions."""
         return self._events
 
+    @property
+    def local_job_ids(self):
+        """Expose the locally schedulable subset for ownership assertions."""
+        return self._local_job_ids
+
     def drop_run_events(self, run_ids):
         """Expose _drop_run_events for test use (G.CLS.11: access via subclass wrapper)."""
         return self._drop_run_events(run_ids)
@@ -215,11 +221,6 @@ class _TestableScheduler(CronSchedulerService):
 
     def publish_team_idle_to_exec_channel(self, state):
         return self._publish_team_idle_to_exec_channel(state)
-
-    @property
-    def events(self):
-        """Expose _events for test assertions (G.CLS.11: access via subclass property)."""
-        return self._events
 
     @property
     def boot_time(self):
@@ -2855,7 +2856,10 @@ class TestSingleAgentCronStream:
 
     @pytest.mark.parametrize(
         "event_type",
-        ["chat.ask_user_question", "plan.approval_required", "chat.client_tool_request"],
+        [
+            "chat.ask_user_question", "plan.approval_required",
+            "chat.client_tool_request", "harness.activate_interaction",
+        ],
     )
     @pytest.mark.asyncio
     async def test_interrupt_event_fails_fast_with_interrupt_message(
@@ -2913,12 +2917,12 @@ class TestSingleAgentCronStream:
         state.exec_session_id = "cron_agentserver_allocated"
         state.exec_channel_id = "__cron__"
 
-        text, ok, completed = await svc.run_stream_cron_job(
+        text, ok, record_session = await svc.run_stream_cron_job(
             envelope=envelope, timeout_seconds=0.5, state=state
         )
 
         assert ok is False
-        assert completed is False
+        assert record_session is True
         assert text == CRON_INTERRUPT_RESULT_TEXT
         assert len(agent_client.cancel_requests) == 1
         assert agent_client.cancel_requests[0].method == ReqMethod.CHAT_CANCEL.value
@@ -3391,7 +3395,7 @@ class _MemoryCronStore:
         # Gateway 生命周期归属记录与 cron 文件同目录；这里落到临时目录，避免写用户主目录。
         self.path = Path(tempfile.gettempdir()) / f"jjws_memory_cron_{id(self)}.json"
 
-    async def list_jobs(self) -> list[CronJob]:
+    async def list_jobs(self, *, strict: bool = False) -> list[CronJob]:
         return list(self._jobs.values())
 
     async def get_job(self, job_id: str) -> CronJob | None:
@@ -3956,11 +3960,11 @@ def test_message_handler_mirrors_web_uuid_exec_session_chat_file(tmp_path):
     assert "chat.file" in events
 
 
-class _AskingStreamClient:
+class _AskingStreamClient(FakeAgentClient):
     """发出一道提问后就停住，模拟智能体在等人点。"""
 
     def __init__(self):
-        self.cancel_requests = []
+        super().__init__()
         self.stream_calls = 0
 
     async def send_request_stream(self, envelope):
@@ -3977,15 +3981,6 @@ class _AskingStreamClient:
             is_complete=False,
         )
         await asyncio.Event().wait()
-
-    async def send_request(self, envelope, *args, **kwargs):
-        self.cancel_requests.append(envelope)
-        return AgentResponse(
-            request_id=envelope.request_id,
-            channel_id=envelope.channel,
-            ok=True,
-            payload={},
-        )
 
 
 def _parked_run_state(job, *, run_id: str, session_id: str, manual: bool) -> CronRunState:
@@ -4027,7 +4022,7 @@ async def test_enterprise_manual_run_parks_and_writes_a_hold(tmp_path, monkeypat
     state = svc.runs[run_id]
     assert state.status == "awaiting_approval"
     assert state.result_text is None
-    assert agent.cancel_requests == []
+    assert agent.unary_requests == []
     assert svc.local_permission_hold_session(job.id) == session_id
 
     notices = [msg.payload for msg in handler.published if (msg.payload or {}).get("event_type") == "cron.run.updated"]
@@ -4042,28 +4037,63 @@ async def test_enterprise_manual_run_parks_and_writes_a_hold(tmp_path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_personal_manual_run_still_fails_fast_on_interrupt(tmp_path, monkeypatch):
-    """个人版即使是人手点的立即执行，遇到提问也马上失败，不写纸条。"""
+async def test_personal_run_now_records_session_and_settles_on_interrupt(tmp_path, monkeypatch):
+    """A personal run-now records the interrupted session and settles as failed."""
     monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
     store = CronJobStore(path=tmp_path / "cron_jobs.json")
-    job = await _create_one_job(store, targets="web")
+    job = await _create_one_job(store, targets="web", mode="agent")
     agent = _AskingStreamClient()
-    svc = _make_scheduler(store, agent_client=agent)
-    run_id = f"{job.id}:manual"
-    svc.runs[run_id] = _parked_run_state(
-        job, run_id=run_id, session_id="cron_personal_1", manual=True,
-    )
+    handler = FakeMessageHandler()
+    finishing_stream = asyncio.Event()
+    release_stream = asyncio.Event()
+
+    async def finish_stream(envelope, session_id):
+        finishing_stream.set()
+        await release_stream.wait()
+
+    handler.finish_background_stream = AsyncMock(side_effect=finish_stream)
+    svc = _make_scheduler(store, handler=handler, agent_client=agent)
+    info = await svc.trigger_run_now_info(job.id)
+    run_id = info["run_id"]
 
     await svc.on_wake(job, run_id)
-    await svc.run_tasks[run_id]
+    task = svc.run_tasks[run_id]
+    try:
+        await asyncio.wait_for(finishing_stream.wait(), timeout=2)
+        stored = await store.get_job(job.id)
+        assert stored is not None
+        assert stored.last_session_id is None
+        assert stored.updated_at == job.updated_at
+    finally:
+        release_stream.set()
+        await task
 
     state = svc.runs[run_id]
+    stored = await store.get_job(job.id)
+    assert stored is not None
+    assert stored.last_session_id == info["session_id"]
+    assert stored.updated_at > job.updated_at
     assert state.status == "failed"
+    assert state.finished_at is not None
     assert state.result_text == CRON_INTERRUPT_RESULT_TEXT
-    assert any(
-        getattr(item, "method", "") == "chat.interrupt" for item in agent.cancel_requests
-    )
+    assert [request.method for request in agent.unary_requests] == [
+        ReqMethod.SESSION_CREATE.value,
+        ReqMethod.CHAT_CANCEL.value,
+        ReqMethod.HISTORY_APPEND_RECORD.value,
+    ]
+    _, cancel, history = agent.unary_requests
+    assert cancel.session_id == history.session_id == info["session_id"]
+    assert history.params["content"] == CRON_INTERRUPT_RESULT_TEXT
+    assert history.params["event_type"] == "chat.error"
+    handler.finish_background_stream.assert_awaited_once()
+    assert handler.finish_background_stream.await_args.args[1] == info["session_id"]
     assert svc.local_permission_hold_session(job.id) == ""
+    push = next(event for _, _, event in svc.events if event.kind == "push_update")
+    await svc.handle_event(push)
+    broadcast = next(msg for msg in handler.published if msg.id.startswith("cron-push-"))
+    assert broadcast.payload["content"] == CRON_INTERRUPT_RESULT_TEXT
+    assert broadcast.payload["cron"]["status"] == "failed"
+    assert broadcast.payload["cron"]["exec_session_id"] == info["session_id"]
 
 
 @pytest.mark.asyncio
@@ -4206,7 +4236,7 @@ def test_enterprise_db_label_does_not_create_a_folder(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     home_jobs = tmp_path / "agent-home" / "cron_jobs.json"
     monkeypatch.setattr(
-        "agent_gateway.common.paths.get_cron_jobs_path",
+        "agent_gateway.common.paths.get_legacy_cron_jobs_path",
         lambda: home_jobs,
     )
     source = _cron_lifecycle_source(SimpleNamespace(path=Path("db://cron_job")))
@@ -4480,3 +4510,396 @@ class TestCronTeamIdlePublish:
         ]
         assert idle_frames == []
         assert _cron_status_frames(handler, state.run_id) == []
+
+
+class _FakeWorkspaceOwnershipUnavailable(Exception):
+    pass
+
+
+class _FakeWorkspaceOwnership:
+    """Minimal provider matching the AgentOS workspace-affinity contract."""
+
+    def __init__(self, owned=(), *, failing=()):
+        self.owned = set(owned)
+        self.failing = set(failing)
+        self.calls: list[str] = []
+
+    async def owns(self, owner: str) -> bool:
+        self.calls.append(owner)
+        if owner in self.failing:
+            raise _FakeWorkspaceOwnershipUnavailable(owner)
+        return owner in self.owned
+
+
+def _make_owned_scheduler(store, provider, handler=None, agent_client=None, now_fn=None):
+    from agent_gateway.extensions.agentos import workspace_affinity
+
+    with patch.object(
+        workspace_affinity,
+        "workspace_ownership_from_env",
+        return_value=provider,
+    ):
+        return _make_scheduler(
+            store,
+            handler=handler,
+            agent_client=agent_client,
+            now_fn=now_fn,
+        )
+
+
+def _event_job_ids(scheduler) -> set[str]:
+    return {ev.job_id for _, _, ev in scheduler.events}
+
+
+class TestWorkspaceOwnershipFiltering:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("outcome", ["local", "other", "deleted"])
+    async def test_pending_result_survives_ownership_outage(self, tmp_path, outcome):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, user_id="alice")
+        ownership = _FakeWorkspaceOwnership(failing={"alice"})
+        handler = FakeMessageHandler()
+        agent = FakeAgentClient()
+        clock = 1234.0
+        scheduler = _make_owned_scheduler(store, ownership, handler, agent, now_fn=lambda: clock)
+        run_id = f"{job.id}:1234"
+        state = CronRunState(
+            run_id=run_id, job_id=job.id, wake_at_iso="", push_at_iso="",
+            targets=job.targets, timezone=job.timezone, exec_user_id="alice",
+            status="succeeded", result_text="completed result", placeholder_sent=True,
+        )
+        scheduler.runs[run_id] = state
+        event = _Event(at_ts=clock, seq=1, kind="push_update", job_id=job.id, run_id=run_id)
+        for _ in range(2):
+            await scheduler.handle_event(event)
+            assert handler.published == []
+            assert len(scheduler.events) == 1
+            retry_at, _, event = heapq.heappop(scheduler.events)
+            assert retry_at > clock
+            clock = retry_at
+            assert (event.kind, event.job_id, event.run_id) == ("push_update", job.id, run_id)
+
+        ownership.failing.clear()
+        if outcome != "other":
+            ownership.owned.add("alice")
+        if outcome == "deleted":
+            await store.delete_job(job.id)
+        await scheduler.handle_event(event)
+        await scheduler.handle_event(event)
+        assert [_cron_published_content(message) for message in handler.published] == (
+            ["completed result"] if outcome == "local" else []
+        )
+        assert state.pushed_final is (outcome == "local")
+        assert not scheduler.events
+        assert not agent.stream_requests
+        assert not scheduler.run_tasks
+
+    @pytest.mark.asyncio
+    async def test_unknown_ownership_does_not_start_or_queue_a_run(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, user_id="alice")
+        agent = FakeAgentClient()
+        scheduler = _make_owned_scheduler(store, _FakeWorkspaceOwnership(failing={"alice"}), agent_client=agent)
+        await scheduler.handle_event(_Event(at_ts=1234, seq=1, kind="wake", job_id=job.id, run_id=f"{job.id}:1234"))
+        with pytest.raises(RuntimeError, match="ownership unavailable"):
+            await scheduler.trigger_run_now_info(job.id)
+        assert not scheduler.events
+        assert not scheduler.runs
+        assert not agent.unary_requests
+        assert not agent.stream_requests
+
+    @pytest.mark.asyncio
+    async def test_dual_schedulers_only_schedule_owned_jobs_and_manual_runs(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        alice_job = await _create_one_job(store, name="alice-job", user_id="alice")
+        bob_job = await _create_one_job(store, name="bob-job", user_id="bob")
+        provider_a = _FakeWorkspaceOwnership(owned={"alice"})
+        provider_b = _FakeWorkspaceOwnership(owned={"bob"})
+        scheduler_a = _make_owned_scheduler(store, provider_a)
+        scheduler_b = _make_owned_scheduler(store, provider_b)
+
+        await scheduler_a.reload()
+        await scheduler_b.reload()
+
+        assert scheduler_a.local_job_ids == {alice_job.id}
+        assert scheduler_b.local_job_ids == {bob_job.id}
+        assert set(scheduler_a.jobs) == {alice_job.id, bob_job.id}
+        assert set(scheduler_b.jobs) == {alice_job.id, bob_job.id}
+        assert _event_job_ids(scheduler_a) == {alice_job.id}
+        assert _event_job_ids(scheduler_b) == {bob_job.id}
+
+        with pytest.raises(ValueError):
+            await scheduler_a.trigger_run_now_info(bob_job.id)
+        assert _event_job_ids(scheduler_a) == {alice_job.id}
+
+        info = await scheduler_a.trigger_run_now_info(alice_job.id)
+        assert info["run_id"].startswith(alice_job.id)
+        assert _event_job_ids(scheduler_a) == {alice_job.id}
+
+    @pytest.mark.asyncio
+    async def test_stale_wake_push_and_push_update_for_non_owner_are_dropped(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        alice_job = await _create_one_job(store, name="alice-job", user_id="alice")
+        bob_job = await _create_one_job(store, name="bob-job", user_id="bob")
+        provider = _FakeWorkspaceOwnership(owned={"alice"})
+        handler = FakeMessageHandler()
+        scheduler = _make_owned_scheduler(store, provider, handler=handler)
+        await scheduler.reload()
+
+        scheduler.jobs.pop(bob_job.id, None)
+        stale_wake = _Event(
+            at_ts=time.time(),
+            seq=1,
+            kind="wake",
+            job_id=bob_job.id,
+            run_id=f"{bob_job.id}:1",
+        )
+        with patch.object(scheduler, "_on_wake", AsyncMock()) as on_wake:
+            await scheduler.handle_event(stale_wake)
+        on_wake.assert_not_awaited()
+
+        run_id = f"{bob_job.id}:2"
+        scheduler.runs[run_id] = CronRunState(
+            run_id=run_id,
+            job_id=bob_job.id,
+            wake_at_iso="",
+            push_at_iso="",
+            job_name=bob_job.name,
+            targets=bob_job.targets,
+            timezone=bob_job.timezone,
+            exec_user_id="bob",
+            status="running",
+            result_text="non-owner result",
+        )
+        stale_push = _Event(
+            at_ts=time.time(),
+            seq=2,
+            kind="push",
+            job_id=bob_job.id,
+            run_id=run_id,
+        )
+        with patch.object(scheduler, "_on_push", AsyncMock()) as on_push:
+            await scheduler.handle_event(stale_push)
+        on_push.assert_not_awaited()
+
+        await scheduler.handle_event(
+            _Event(
+                at_ts=time.time(),
+                seq=3,
+                kind="push_update",
+                job_id=bob_job.id,
+                run_id=run_id,
+            )
+        )
+        assert handler.published == []
+        assert scheduler.runs[run_id].pushed_final is False
+
+    @pytest.mark.asyncio
+    async def test_lookup_failure_fails_closed_and_retries_without_ghosting(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, name="alice-1", user_id="alice")
+        second_job = await _create_one_job(store, name="alice-2", user_id="alice")
+        provider = _FakeWorkspaceOwnership(failing={"alice"})
+        scheduler = _make_owned_scheduler(store, provider)
+
+        await scheduler.reload()
+        assert scheduler.local_job_ids == set()
+        assert provider.calls.count("alice") == 1
+
+        run_id = f"{job.id}:1234"
+        scheduler.runs[run_id] = CronRunState(
+            run_id=run_id,
+            job_id=job.id,
+            wake_at_iso="",
+            push_at_iso="",
+            job_name=job.name,
+            targets=job.targets,
+            timezone=job.timezone,
+            exec_user_id="alice",
+            status="running",
+        )
+        blocker = asyncio.Event()
+        task = asyncio.create_task(blocker.wait())
+        scheduler.run_tasks[run_id] = task
+
+        await scheduler.reload()
+        assert run_id in scheduler.runs
+        assert run_id in scheduler.run_tasks
+        assert not task.done()
+        assert provider.calls.count("alice") == 1
+
+        with patch.object(scheduler, "reload", AsyncMock()) as reload_mock:
+            assert await scheduler.check_store_changed() is False
+        reload_mock.assert_not_awaited()
+
+        provider.failing.clear()
+        provider.owned.add("alice")
+        assert await scheduler.check_store_changed() is True
+        assert scheduler.local_job_ids == {job.id, second_job.id}
+        assert run_id in scheduler.runs
+        assert run_id in scheduler.run_tasks
+        assert _event_job_ids(scheduler) == {job.id, second_job.id}
+
+        blocker.set()
+        await task
+
+    @pytest.mark.asyncio
+    async def test_not_provisioned_owner_is_retried_until_owned(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, name="alice-job", user_id="alice")
+        provider = _FakeWorkspaceOwnership()
+        scheduler = _make_owned_scheduler(store, provider)
+
+        await scheduler.reload()
+        assert scheduler.local_job_ids == set()
+        assert scheduler.events == []
+
+        provider.owned.add("alice")
+        assert await scheduler.check_store_changed() is True
+        assert scheduler.local_job_ids == {job.id}
+        assert _event_job_ids(scheduler) == {job.id}
+        assert provider.calls == ["alice", "alice"]
+
+    @pytest.mark.asyncio
+    async def test_disabled_provider_keeps_legacy_scheduling(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        alice_job = await _create_one_job(store, name="alice-job", user_id="alice")
+        bob_job = await _create_one_job(store, name="bob-job", user_id="bob")
+        scheduler = _make_owned_scheduler(store, None)
+
+        await scheduler.reload()
+
+        assert scheduler.local_job_ids == {alice_job.id, bob_job.id}
+        assert _event_job_ids(scheduler) == {alice_job.id, bob_job.id}
+        info = await scheduler.trigger_run_now_info(alice_job.id)
+        assert info["run_id"].startswith(alice_job.id)
+
+    @pytest.mark.asyncio
+    async def test_watch_store_still_retries_filtered_ownership(self, tmp_path):
+        class _WatchStore(CronJobStore):
+            supports_watch = True
+
+        store = _WatchStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, name="alice-job", user_id="alice")
+        provider = _FakeWorkspaceOwnership(failing={"alice"})
+        scheduler = _make_owned_scheduler(store, provider)
+
+        await scheduler.reload()
+        assert scheduler.local_job_ids == set()
+
+        with patch.object(scheduler, "reload", AsyncMock()) as reload_mock:
+            assert await scheduler.check_store_changed() is False
+        reload_mock.assert_not_awaited()
+
+        provider.failing.clear()
+        provider.owned.add("alice")
+        assert await scheduler.check_store_changed() is True
+        assert scheduler.local_job_ids == {job.id}
+
+    @pytest.mark.asyncio
+    async def test_strict_list_failure_does_not_cancel_active_runs(self, tmp_path, monkeypatch):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, name="alice-job", user_id="alice")
+        provider = _FakeWorkspaceOwnership(owned={"alice"})
+        scheduler = _make_owned_scheduler(store, provider)
+        await scheduler.reload()
+
+        run_id = f"{job.id}:1234"
+        scheduler.runs[run_id] = CronRunState(
+            run_id=run_id,
+            job_id=job.id,
+            wake_at_iso="",
+            push_at_iso="",
+            job_name=job.name,
+            targets=job.targets,
+            timezone=job.timezone,
+            exec_user_id="alice",
+            status="running",
+        )
+        original_list_jobs = store.list_jobs
+
+        async def failing_list_jobs(*, strict: bool = False):
+            if strict:
+                raise RuntimeError("etcd unavailable")
+            return await original_list_jobs()
+
+        monkeypatch.setattr(store, "list_jobs", failing_list_jobs)
+        with pytest.raises(RuntimeError, match="etcd unavailable"):
+            await scheduler.reload()
+        assert run_id in scheduler.runs
+
+    @pytest.mark.asyncio
+    async def test_non_affinity_reload_uses_non_strict_list(self, tmp_path, monkeypatch):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, name="alice-job", user_id="alice")
+        original_list_jobs = store.list_jobs
+
+        async def strict_raises(*, strict: bool = False):
+            if strict:
+                raise AssertionError("strict list used without affinity")
+            return await original_list_jobs(strict=strict)
+
+        monkeypatch.setattr(store, "list_jobs", strict_raises)
+        scheduler = _make_scheduler(store)
+        await scheduler.reload()
+        assert scheduler.local_job_ids == {job.id}
+
+    @pytest.mark.asyncio
+    async def test_empty_owner_fails_closed_for_raw_and_hydrated_events(self, tmp_path):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, name="ownerless", user_id="")
+        provider = _FakeWorkspaceOwnership(owned={"alice"})
+        scheduler = _make_owned_scheduler(store, provider)
+        await scheduler.reload()
+        assert scheduler.local_job_ids == set()
+
+        with patch.object(scheduler, "_on_wake", AsyncMock()) as on_wake:
+            await scheduler.handle_event(
+                _Event(
+                    at_ts=time.time(),
+                    seq=1,
+                    kind="wake",
+                    job_id=job.id,
+                    run_id=f"{job.id}:1",
+                )
+            )
+        on_wake.assert_not_awaited()
+
+        scheduler.jobs.pop(job.id, None)
+        with patch.object(scheduler, "_on_wake", AsyncMock()) as on_wake:
+            await scheduler.handle_event(
+                _Event(
+                    at_ts=time.time(),
+                    seq=2,
+                    kind="wake",
+                    job_id=job.id,
+                    run_id=f"{job.id}:2",
+                )
+            )
+        on_wake.assert_not_awaited()
+        with pytest.raises(ValueError):
+            await scheduler.trigger_run_now_info(job.id)
+
+    @pytest.mark.asyncio
+    async def test_affinity_startup_survives_shared_store_outage(self, tmp_path, monkeypatch):
+        store = CronJobStore(path=tmp_path / "jobs.json")
+        job = await _create_one_job(store, name="alice-job", user_id="alice")
+        provider = _FakeWorkspaceOwnership(owned={"alice"})
+        scheduler = _make_owned_scheduler(store, provider)
+        original_list_jobs = store.list_jobs
+        calls = {"count": 0}
+
+        async def flaky_list_jobs(*, strict: bool = False):
+            calls["count"] += 1
+            if calls["count"] == 1 and strict:
+                raise RuntimeError("etcd unavailable")
+            return await original_list_jobs(strict=strict)
+
+        monkeypatch.setattr(store, "list_jobs", flaky_list_jobs)
+        await scheduler.start()
+        try:
+            assert scheduler.is_running()
+            assert await scheduler.check_store_changed() is True
+            assert scheduler.local_job_ids == {job.id}
+        finally:
+            await scheduler.stop()

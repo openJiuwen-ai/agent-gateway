@@ -6,8 +6,10 @@ import logging
 import os
 import re
 import time
-from pathlib import Path
+import uuid
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 import httpx
@@ -26,6 +28,8 @@ from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_file_service i
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.common.paths import get_agent_workspace_dir
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -36,6 +40,60 @@ logger = logging.getLogger(__name__)
 _TOKEN_RETRY_SECONDS = 30.0
 # Swarm membership checks can run three CLI calls, each with a 30-second limit.
 _LIFECYCLE_ACK_TIMEOUT_SECONDS = 120.0
+
+# Reuse compiled patterns on the chat.final fallback-file path.
+_WORKSPACE_FILENAME_PATTERN = re.compile(
+    r'["\'「「【《]([^"\'」」】》]+\.\w{1,10})["\'」」】》]'
+)
+
+
+@lru_cache(maxsize=64)
+def _workspace_path_pattern(workspace_dir: str) -> re.Pattern[str]:
+    """Compile the absolute workspace-path matcher once per workspace."""
+    return re.compile(
+        r'(?:^|["\'「「【《\s])('
+        + re.escape(workspace_dir)
+        + r'[^\s"\'」」】》]+\.\w{1,10})(?:$|["\'」」】》\s])',
+        re.MULTILINE,
+    )
+
+
+def _resolve_workspace_file(
+    workspace_dir: str,
+    candidate: str,
+    *,
+    filename_only: bool = False,
+) -> str | None:
+    """Return a real file path only when it stays inside the workspace."""
+    try:
+        workspace = Path(workspace_dir).resolve()
+        if filename_only:
+            filename = Path(candidate)
+            if (
+                filename.is_absolute()
+                or (os.name == "nt" and PureWindowsPath(candidate).drive)
+                or filename.name != candidate
+                or "/" in candidate
+                or "\\" in candidate
+            ):
+                return None
+            candidate_path = workspace / filename
+        else:
+            candidate_path = Path(candidate)
+
+        resolved = candidate_path.resolve()
+        resolved.relative_to(workspace)
+        if not resolved.is_file():
+            return None
+        return str(resolved)
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _file_path_key(path: str) -> str:
+    """Normalize local file paths so aliases share one deduplication key."""
+    key = os.path.realpath(path)
+    return os.path.normcase(key) if os.name == "nt" else key
 
 
 class DingTalkConfig(BaseModel):
@@ -68,6 +126,7 @@ class DingTalkInboundMessage:
     conversation_id: str
     conversation_type: str
     files: list[dict] | None = None
+    message_id: str = ""
 
 
 @dataclass
@@ -196,6 +255,14 @@ class DingTalkHandler(CallbackHandler):
             # 提取会话信息
             conversation_id, conversation_type = self._extract_conversation_info(chatbot_msg)
 
+            # 钉钉 Stream 可能重投同一 msgId；去重先于下载附件与权限提示。
+            message_id = str(
+                getattr(chatbot_msg, "message_id", "") or raw_data.get("msgId", "")
+            )
+            if message_id and self.channel._message_deduplicator.is_duplicate(message_id):
+                logger.info("[DingTalk] duplicate message ignored msg_id=%s", message_id)
+                return AckMessage.STATUS_OK, "OK"
+
             # 权限检查（所有消息类型）
             if not self.channel.is_allowed(sender_id):
                 logger.warning(f"发送者 {sender_id} 未被允许使用此机器人")
@@ -244,6 +311,7 @@ class DingTalkHandler(CallbackHandler):
                     conversation_id=conversation_id,
                     conversation_type=conversation_type,
                     files=files,
+                    message_id=str(raw_data.get("msgId") or ""),
                 )
             )
 
@@ -331,7 +399,8 @@ class DingTalkChannel(BaseChannel):
         self._token_expiry: float = 0
         self._background_tasks: set[asyncio.Task] = set()
 
-        self._gateway_callback: Callable[[Message], None] | None = None
+        self._message_callback: Callable[[Message], None] | None = None
+        self._message_deduplicator = MessageDeduplicator()
         self._persistent_inbound_callback = None
         self._token_retry_at = 0.0
         self._stream_task: asyncio.Task | None = None  # 用于跟踪 SDK start() 任务
@@ -585,7 +654,7 @@ class DingTalkChannel(BaseChannel):
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
         """注册钉钉通道的回调函数"""
-        self._gateway_callback = callback
+        self._message_callback = callback
 
     def set_file_persist_hook(self, hook: Any) -> None:
         """注入 IM 附件落盘钩子（Phase 3）；文件服务未创建时缓存，创建后生效。"""
@@ -618,7 +687,8 @@ class DingTalkChannel(BaseChannel):
     def _build_user_message(self, chat_id: str, sender_id: str, content: str,
                             conversation_id: str, conversation_type: str,
                             metadata: dict[str, Any] | None = None,
-                            files: list[dict] | None = None) -> Message:
+                            files: list[dict] | None = None,
+                            message_id: str = "") -> Message:
         """构建用户消息对象"""
         metadata = metadata or {}
         metadata.update({"conversation_id": conversation_id, "conversation_type": conversation_type})
@@ -626,7 +696,7 @@ class DingTalkChannel(BaseChannel):
         if files:
             params["files"] = files
         return Message(
-            id=chat_id,
+            id=message_id or f"{chat_id}-{uuid.uuid4().hex}",
             type="req",
             channel_id=self.name,
             session_id=str(chat_id),
@@ -640,26 +710,31 @@ class DingTalkChannel(BaseChannel):
 
     async def _process_incoming_message(self, chat_id: str, sender_id: str, content: str, conversation_id: str,
                                         conversation_type: str, metadata: dict[str, Any] | None = None,
-                                        files: list[dict] | None = None) -> None:
+                                        files: list[dict] | None = None,
+                                        message_id: str = "") -> None:
         """处理来自钉钉通道的传入消息"""
-        msg = self._build_user_message(chat_id, sender_id, content, conversation_id, conversation_type, metadata, files)
+        msg = self._build_user_message(
+            chat_id, sender_id, content, conversation_id, conversation_type,
+            metadata, files, message_id=message_id,
+        )
 
-        if self._gateway_callback:
-            self._gateway_callback(msg)
-        else:
-            await self.bus.route_user_message(msg)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     def _validate_config(self) -> bool:
-        """验证配置是否有效"""
+        """验证配置是否有效；无效时抛出带原因的异常，供运行记录标记失败。"""
         if not DINGTALK_AVAILABLE:
             logger.error(
                 "钉钉Stream SDK未安装。请运行: pip install dingtalk-stream"
             )
-            return False
+            raise RuntimeError("dingtalk stream SDK is not installed")
 
         if not self.config.client_id or not self.config.client_secret:
             logger.error("钉钉 client_id 和 client_secret 未配置")
-            return False
+            raise RuntimeError("dingtalk client_id/client_secret are not configured")
 
         return True
 
@@ -680,8 +755,7 @@ class DingTalkChannel(BaseChannel):
     async def start(self) -> None:
         """启动钉钉机器人（Stream模式）"""
         try:
-            if not self._validate_config():
-                return
+            self._validate_config()
 
             self._running = True
             self._http = httpx.AsyncClient()
@@ -710,12 +784,16 @@ class DingTalkChannel(BaseChannel):
             try:
                 await self._stream_task
             except asyncio.CancelledError:
+                # 主动停止：任务被取消属于正常停止，不向运行记录传播失败。
                 logger.info("钉钉 Stream 任务已被取消")
             except Exception as e:
                 logger.warning(f"钉钉 Stream 任务异常退出: {e}")
+                # 启动/运行异常须上抛，供统一运行记录标记 FAILED 与 last_error。
+                raise
 
         except Exception as e:
             logger.exception(f"启动钉钉通道失败: {e}")
+            raise
 
     async def stop(self) -> None:
         """停止钉钉机器人"""
@@ -1088,6 +1166,7 @@ class DingTalkChannel(BaseChannel):
                     "dingtalk_sender_id": message.sender_id,
                 },
                 files=message.files,
+                message_id=message.message_id,
             )
         except Exception as e:
             logger.error(f"发布钉钉消息时出错: {e}")
@@ -1153,7 +1232,8 @@ class DingTalkChannel(BaseChannel):
                 continue
 
             # 检查是否已发送
-            if file_path in self._sent_file_paths_by_req[request_id]:
+            file_path_key = _file_path_key(file_path)
+            if file_path_key in self._sent_file_paths_by_req[request_id]:
                 continue
 
             # 根据文件类型选择发送方法
@@ -1205,7 +1285,7 @@ class DingTalkChannel(BaseChannel):
                         )
                     )
 
-                self._sent_file_paths_by_req[request_id].add(file_path)
+                self._sent_file_paths_by_req[request_id].add(file_path_key)
                 logger.info(f"钉钉文件已发送: {file_name}")
 
             except Exception as e:
@@ -1409,26 +1489,22 @@ class DingTalkChannel(BaseChannel):
 
         # 模式1：完整绝对路径匹配
         # 匹配类似 /home/xxx/.jiuwenswarm/agent/workspace/xxx.ext 的路径
-        path_pattern = re.compile(
-            r'(?:^|["\'「「【《\s])(' + re.escape(workspace_dir) + r'[^\s"\'」」】》]+\.\w{1,10})(?:$|["\'」」】》\s])',
-            re.MULTILINE
-        )
+        path_pattern = _workspace_path_pattern(workspace_dir)
         for match in path_pattern.finditer(text):
-            path = match.group(1).strip()
-            if os.path.isfile(path):
-                found_files.append(path)
+            resolved = _resolve_workspace_file(workspace_dir, match.group(1).strip())
+            if resolved and resolved not in found_files:
+                found_files.append(resolved)
 
         # 模式2：从引号/书名号中提取文件名
         # 匹配 "filename.ext"、'filename.ext'、「filename.ext」、《filename.ext》
-        filename_pattern = re.compile(
-            r'["\'「「【《]([^"\'」」】》]+\.\w{1,10})["\'」」】》]'
-        )
-        for match in filename_pattern.finditer(text):
+        for match in _WORKSPACE_FILENAME_PATTERN.finditer(text):
             filename = match.group(1).strip()
-            # 在 workspace 下查找同名文件
-            potential_path = os.path.join(workspace_dir, filename)
-            if os.path.isfile(potential_path) and potential_path not in found_files:
-                found_files.append(potential_path)
+            # Bare filenames may only resolve to a direct child of workspace.
+            resolved = _resolve_workspace_file(
+                workspace_dir, filename, filename_only=True
+            )
+            if resolved and resolved not in found_files:
+                found_files.append(resolved)
 
         return found_files
 
@@ -1455,7 +1531,7 @@ class DingTalkChannel(BaseChannel):
         sent_paths = self._sent_file_paths_by_req.get(request_id, set())
 
         # 过滤已发送的文件
-        new_files = [p for p in file_paths if p not in sent_paths]
+        new_files = [p for p in file_paths if _file_path_key(p) not in sent_paths]
         if not new_files:
             return
 

@@ -1,5 +1,7 @@
 # Gateway 本地功能验证指南
 
+如需测量吞吐和分向时延，使用独立的 [Gateway 转发压测](gateway-forwarding-perf.md)。
+
 在本地用 Mock AgentServer 模拟上下游接口，验证 `agent-gateway` 的基本功能（启动、下游连接、上游 WebSocket 往返）。
 
 - **下游（South）**：AgentServer WebSocket，本指南用 Mock 服务代替真实 AgentServer。
@@ -35,12 +37,12 @@ uv sync
 ### 2.1 目录隔离（推荐）
 
 ```bash
-export JIUWENSWARM_HOME="$PWD/.local-home"
+export AGENT_GATEWAY_HOME="$PWD/.local-home"
 ```
 
-- 工作区为 `$JIUWENSWARM_HOME/.jiuwenswarm`，首次启动会自动初始化（默认技能、cron 任务文件等），无需手工创建。
-- 配置文件默认路径：`$JIUWENSWARM_HOME/.jiuwenswarm/config/config.yaml`。
-- 多实例隔离可用 `JIUWENSWARM_DATA_DIR`（部署侧 `--name` 用的就是这个）。
+- 工作区为 `$AGENT_GATEWAY_HOME/.jiuwenswarm`，首次启动会自动初始化（默认技能、cron 任务文件等），无需手工创建。
+- 配置文件默认路径：`$AGENT_GATEWAY_HOME/.jiuwenswarm/config/config.yaml`。
+- 多实例隔离可用 `AGENT_GATEWAY_DATA_DIR`（部署侧 `--name` 用的就是这个）。
 
 ### 2.2 端口与下游地址
 
@@ -83,7 +85,7 @@ uv run python examples/mock-agent-server/mock_agent_server.py 19501
 终端 B：
 
 ```bash
-export JIUWENSWARM_HOME="$PWD/.local-home"
+export AGENT_GATEWAY_HOME="$PWD/.local-home"
 export AGENT_SERVER_HOST=127.0.0.1 AGENT_SERVER_PORT=19501
 export WEB_HOST=127.0.0.1 WEB_PORT=19500 GATEWAY_HOST=127.0.0.1 GATEWAY_PORT=19502
 
@@ -144,7 +146,7 @@ EOF
 
 ### 7.1 独立契约（不依赖 workswarm）
 
-仓库 `st_test/testcases_gateway/` 是 gateway 独立契约 ST：用内置 `StubAgentServer` 顶替真实 AgentServer，不依赖 workswarm、沙箱、元戎，可用于 PR 门禁。
+仓库 `st_test/testcases_gateway/` 是 gateway 独立契约 ST：用内置 `StubAgentServer` 顶替真实 AgentServer，不依赖 workswarm、沙箱，可用于 PR 门禁。
 
 ```bash
 uv sync --group dev          # 需要 pytest / pytest-cov
@@ -158,7 +160,7 @@ uv run python -m pytest st_test/testcases_gateway --no-cov
 - 流式转发：`chat.send` 的南向分片转成 `chat.delta` / `chat.final` 事件帧
 - 南向掉线：返回 `SERVICE_UNAVAILABLE`，不挂死
 
-每个用例使用独立的临时 `JIUWENSWARM_HOME` 与随机 `WEB_PORT` / `GATEWAY_PORT`，可与其他用例并行。默认使用 PATH 中的 `agent-gateway` 入口，也可显式指定：
+每个用例使用独立的临时工作区 与随机 `WEB_PORT` / `GATEWAY_PORT`，可与其他用例并行。默认使用 PATH 中的 `agent-gateway` 入口，也可显式指定：
 
 ```bash
 AGENT_GATEWAY_BIN="python -m agent_gateway.app_gateway" uv run python -m pytest st_test/testcases_gateway --no-cov
@@ -192,7 +194,7 @@ ST_WORKSWARM_CHAT=1 python -m pytest st_test/testcases_integration --no-cov
 | 现象 | 原因 / 处理 |
 |---|---|
 | `ModuleNotFoundError: No module named 'agent_gateway'` | 依赖未安装完全，重新 `uv sync`；或检查是否绕过了项目 venv |
-| 启动即报 “Another Gateway is already serving this workspace” | 同一 `JIUWENSWARM_HOME` 已有 Gateway 在跑（`.gateway.lock`），换目录或先停旧进程 |
+| 启动即报 “Another Gateway is already serving this workspace” | 同一工作区已有 Gateway 在跑（`.gateway.lock`），换目录或先停旧进程 |
 | 日志出现 `等待 connection.ack 超时` | Mock 未发送 `connection.ack`，`server_ready` 会一直为 False，部分代理入口返回不可用 |
 | 个人版访问 `/api/v1/health` 返回 404 | `/api/v1` 系列路由只在企业版挂载；个人版仅在 WebChannel 端口暴露 `/ws`。探活请连 `/ws` 并读首帧 `connection.ack` |
 | 下游指向不可达地址时启动卡约 60s 后退出 | 回环地址（`127.0.0.1` / `localhost` / `::1`）会把重试次数强制提升到至少 240 次（约 60s），仍失败则进程非 0 退出。验证“掉线降级”应先连通再断开南向 |
@@ -200,6 +202,7 @@ ST_WORKSWARM_CHAT=1 python -m pytest st_test/testcases_integration --no-cov
 | `st_test/testcases_integration` 全部 skip | 环境里没有 `jiuwenswarm-agentserver`；先安装 workswarm develop（`pip install -e /path/to/jiuwenswarm`） |
 | `st_test/testcases_integration` 启动 180s 超时 | 真实 AgentServer 首次启动要初始化工作区/MCP 预置包，机器较慢时可能超过默认等待；查看临时工作区下的 `agentserver.log` 与 `gateway-*.log` |
 | 端口占用 | 调整 `WEB_PORT` / `GATEWAY_PORT` / Mock 端口 |
+| 重新启用独立 Gateway 插件时返回 `EXTENSION_ENABLE_TIMEOUT` | Gateway 在等待时限内未确认所选版本已加载。稍后刷新插件详情查看状态；若返回 `EXTENSION_LOAD_FAILED`，可根据回执中的原因排查。 |
 | IM 频道未启动 | 属于正常行为：仅 `channels` 中显式启用的频道才会拉起 |
 | `uv sync` 很慢或超时 | 首次需拉取 openjiuwen 等 git 源；确认可访问 gitcode，或配置 `UV_DEFAULT_INDEX` 镜像 |
 
@@ -208,7 +211,7 @@ ST_WORKSWARM_CHAT=1 python -m pytest st_test/testcases_integration --no-cov
 若本地已有安装 gateway 依赖的 venv，可直接复用，无需另建环境：
 
 ```bash
-JIUWENSWARM_HOME=/tmp/gw-home \
+AGENT_GATEWAY_HOME=/tmp/gw-home \
 AGENT_SERVER_HOST=127.0.0.1 AGENT_SERVER_PORT=19501 \
 WEB_PORT=19500 GATEWAY_PORT=19502 \
 PYTHONPATH=/path/to/agent-gateway \

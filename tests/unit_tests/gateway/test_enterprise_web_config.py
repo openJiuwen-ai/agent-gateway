@@ -1,5 +1,6 @@
 """The standalone Gateway serves a public, read-only enterprise config view."""
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,10 +8,10 @@ import pytest
 from agent_gateway.common.config_panel import config_set_handlers
 
 
-async def _read_panel(monkeypatch, config):
+async def _read_panel(monkeypatch, config, *, ws=None):
     monkeypatch.setattr(config_set_handlers, "get_config_raw", lambda: config)
     channel = AsyncMock()
-    outbound = object()
+    outbound = ws if ws is not None else object()
     await config_set_handlers.config_get_handler(channel, outbound, "config-id")
     channel.send_response.assert_awaited_once()
     args = channel.send_response.await_args
@@ -25,7 +26,7 @@ async def test_enterprise_config_disables_setup_guide_and_keeps_web_flags(monkey
     payload = await _read_panel(monkeypatch, {
         "setup_guide": {"enabled": True},
         "a2ui": {"enabled": True},
-        "recommendation": {"prompt_enabled": False},
+        "recommendation": {"topic_enabled": True, "prompt_enabled": False},
         "modes": {"team": {"jiuwen_team": {"dispatch_mode": " SCHEDULED "}}},
         "experimental": {
             "comfyui_workflow_enabled": "false",
@@ -39,6 +40,7 @@ async def test_enterprise_config_disables_setup_guide_and_keeps_web_flags(monkey
     })
     assert payload["setup_guide_enabled"] == "false"
     assert payload["a2ui_enabled"] == "true"
+    assert payload["topic_recommendation_enabled"] == "true"
     assert payload["prompt_suggestion_enabled"] == "false"
     assert payload["comfyui_workflow_enabled"] == "false"
     assert payload["team_scheduled_dispatch_enabled"] == "true"
@@ -48,6 +50,102 @@ async def test_enterprise_config_disables_setup_guide_and_keeps_web_flags(monkey
     assert "api_key" not in payload
     assert "fixture-model-key" not in str(payload)
     assert "fixture-moa-key" not in str(payload)
+
+
+@pytest.mark.asyncio
+async def test_enterprise_recommendation_overlay_follows_template(monkeypatch):
+    """有 bot 时推荐开关跟 recommendation_template，不跟 yaml。"""
+    pytest.importorskip("e2a")
+
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.is_enterprise",
+        lambda: True,
+        raising=False,
+    )
+
+    async def fake_list_records(table, filters=None):
+        filters = filters or {}
+        if table == "instance_agent_resource":
+            return [{"resource_id": "bot-1", "ref_template_id": "agent-tpl", "enabled": True}]
+        if table == "agent_template":
+            return [{
+                "template_id": "agent-tpl",
+                "enabled": True,
+                "template_ref": {"recommendation": ["rec-1"]},
+            }]
+        if table == "recommendation_template":
+            return [{
+                "template_id": "rec-1",
+                "enabled": True,
+                "topic_enabled": True,
+                "prompt_enabled": False,
+            }]
+        if table == "a2ui_template":
+            return []
+        return []
+
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.config.effective.db_queries.list_records",
+        fake_list_records,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.config.effective.schemas.normalize_template_ref",
+        lambda raw: raw if isinstance(raw, dict) else {},
+        raising=False,
+    )
+
+    ws = SimpleNamespace(_web_routing={"bot_id": "bot-1"})
+    payload = await _read_panel(
+        monkeypatch,
+        {
+            "recommendation": {"topic_enabled": False, "prompt_enabled": True},
+            "a2ui": {"enabled": False},
+        },
+        ws=ws,
+    )
+    assert payload["topic_recommendation_enabled"] == "true"
+    assert payload["prompt_suggestion_enabled"] == "false"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_recommendation_overlay_fail_closed_without_template(
+    monkeypatch,
+):
+    pytest.importorskip("e2a")
+
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.is_enterprise",
+        lambda: True,
+        raising=False,
+    )
+
+    async def fake_list_records(table, filters=None):
+        if table == "instance_agent_resource":
+            return [{"resource_id": "bot-1", "ref_template_id": "agent-tpl", "enabled": True}]
+        if table == "agent_template":
+            return [{"template_id": "agent-tpl", "enabled": True, "template_ref": {}}]
+        return []
+
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.config.effective.db_queries.list_records",
+        fake_list_records,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "agent_gateway.enterprise.config.effective.schemas.normalize_template_ref",
+        lambda raw: raw if isinstance(raw, dict) else {},
+        raising=False,
+    )
+
+    ws = SimpleNamespace(_web_routing={"bot_id": "bot-1"})
+    payload = await _read_panel(
+        monkeypatch,
+        {"recommendation": {"topic_enabled": True, "prompt_enabled": True}},
+        ws=ws,
+    )
+    assert payload["topic_recommendation_enabled"] == "false"
+    assert payload["prompt_suggestion_enabled"] == "false"
 
 
 @pytest.mark.asyncio

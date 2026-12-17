@@ -8,6 +8,7 @@ import asyncio
 import importlib.util
 import inspect
 import json
+import logging
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -19,6 +20,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 import agent_gateway
+
+from tests._support.contract_snapshot import assert_contract_baseline
 
 ROOT = Path(agent_gateway.__file__).resolve().parent
 OUTBOUND_PATH = ROOT / "channel_manager" / "web" / "outbound.py"
@@ -193,6 +196,24 @@ def test_bind_http_session_sessionless_reads_share_one_route():
     assert "session_id" not in created_params
 
 
+def test_bind_http_session_sessionless_default_reads_share_one_route():
+    user = {"user_id": "user1"}
+    sessions, sessions_params = outbound_mod.bind_http_session("session.list", user)
+    archived, archived_params = outbound_mod.bind_http_session("session.archived.list", user)
+    info, info_params = outbound_mod.bind_http_session("project.info", {**user, "project_id": "p1"})
+    config, config_params = outbound_mod.bind_http_session("config.get", user)
+    models, models_params = outbound_mod.bind_http_session("models.list", user)
+    assert sessions == archived == info == config == models == "shared_user_user1"
+    for params in (sessions_params, archived_params, info_params, config_params, models_params):
+        assert "session_id" not in params
+    # A read carrying an explicit client session still routes to that session.
+    explicit, explicit_params = outbound_mod.bind_http_session(
+        "session.list", {**user, "session_id": "web_sess"},
+    )
+    assert explicit == "web_sess"
+    assert explicit_params["session_id"] == "web_sess"
+
+
 def test_bind_http_session_bind_param_false_keeps_client_session_id():
     sid, params = outbound_mod.bind_http_session(
         "skills.list",
@@ -324,6 +345,33 @@ def test_http_sse_outbound_iter_ends_on_history_done():
     asyncio.run(_run())
 
 
+@pytest.mark.parametrize(
+    "outbound_type",
+    [outbound_mod.HttpJsonOutbound, outbound_mod.HttpSseOutbound],
+)
+def test_http_outbound_close_signals_queue_once(outbound_type):
+    async def _run():
+        peer = outbound_type()
+
+        await peer.close()
+        await peer.close()
+
+        assert peer.closed is True
+        assert await peer._frames.get() is None
+        assert peer._frames.empty()
+
+        full = outbound_type()
+        full._frames = asyncio.Queue(maxsize=1)
+        full._frames.put_nowait({"type": "event"})
+
+        await full.close()
+
+        assert full.closed is True
+        assert full._frames.qsize() == 1
+
+    asyncio.run(_run())
+
+
 def test_http_dispatch_registers_outbound_not_ws(monkeypatch: pytest.MonkeyPatch):
     """HTTP path must use request Outbound tables, not register_ws."""
     from agent_gateway.channel_manager.base import RobotMessageRouter
@@ -363,6 +411,88 @@ def test_http_dispatch_registers_outbound_not_ws(monkeypatch: pytest.MonkeyPatch
         assert out.outbound_id not in channel.delivery.request_outbounds
 
     asyncio.run(_run())
+
+
+def test_http_dispatch_verified_identity_backfills_routing(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """P4 verified identity must drive both the connection user and routing metadata."""
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.web_connect import (
+        WebChannel,
+        WebChannelConfig,
+        _WEB_CONNECTION_USER_ID_ATTR,
+    )
+    from agent_gateway.channel_manager.web import web_http_dispatch as disp
+
+    async def _intercept(**kwargs):
+        return False, kwargs["params"], "verified-user"
+
+    monkeypatch.setattr(disp, "_intercept_http_dispatch", _intercept)
+
+    channel = WebChannel(WebChannelConfig(host="localhost", port=0), RobotMessageRouter())
+
+    async def _handler(ws, req_id, params, session_id, **kwargs):
+        await channel.send_response(ws, req_id, ok=True, payload={"pong": True})
+
+    channel.register_method("connection.status", _handler)
+
+    async def _run():
+        out, _rid, _sid = await disp.dispatch_http_request(
+            channel,
+            method="connection.status",
+            params={},
+            headers={"X-Request-Id": "req-verified", "X-User-Id": "client-user"},
+            client_host="gateway-test-client",
+            use_sse=False,
+        )
+        try:
+            assert getattr(out, _WEB_CONNECTION_USER_ID_ATTR) == "verified-user"
+            assert out._web_routing["user_id"] == "verified-user"
+        finally:
+            await channel.unregister_request_outbound(out)
+
+    asyncio.run(_run())
+
+
+def test_http_dispatch_sse_consume_finishes_the_stream(monkeypatch: pytest.MonkeyPatch):
+    """A synthetic P4 response must not leave the SSE consumer idling to a timeout."""
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+    from agent_gateway.channel_manager.web import web_http_dispatch as disp
+
+    async def _intercept(**kwargs):
+        out = kwargs["outbound"]
+        assert out.accept_frame(
+            {"type": "res", "id": kwargs["req_id"], "ok": True, "payload": {"pong": True}},
+        )
+        return True, kwargs["params"], None
+
+    monkeypatch.setattr(disp, "_intercept_http_dispatch", _intercept)
+    channel = WebChannel(WebChannelConfig(host="localhost", port=0), RobotMessageRouter())
+
+    async def _handler(ws, req_id, params, session_id, **kwargs):
+        return None
+
+    channel.register_method("chat.send", _handler)
+
+    async def _run():
+        out, req_id, _sid = await disp.dispatch_http_request(
+            channel,
+            method="chat.send",
+            params={},
+            headers={"X-Request-Id": "req-sse"},
+            use_sse=True,
+        )
+        try:
+            return [frame async for frame in out.iter_sse_frames(req_id, idle_timeout=0.3)]
+        finally:
+            await channel.unregister_request_outbound(out)
+
+    frames = asyncio.run(_run())
+
+    assert [frame["type"] for frame in frames] == ["res"]
+    assert frames[0]["payload"] == {"pong": True}
 
 
 def test_http_dispatch_session_create_emits_resolve_identity(
@@ -472,6 +602,31 @@ def test_http_sse_unregister_on_cancel():
         assert out2.closed is True
 
     asyncio.run(_run())
+
+
+@pytest.mark.asyncio
+async def test_pause_drains_full_reply_queue_and_preserves_unrelated_http_peers():
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    channel = WebChannel(WebChannelConfig(host="127.0.0.1", port=0), RobotMessageRouter())
+    original = HttpSseOutbound(session_id="session", maxsize=1)
+    live = HttpSseOutbound(session_id="session")
+    live.session_live = True
+    other = HttpSseOutbound(session_id="other")
+    response = HttpJsonOutbound(session_id="session")
+    original.emit("chat.delta", {"delta": "queued"})
+    try:
+        for peer in (original, live, other, response):
+            outbound_id = channel.register_request_outbound(peer)
+            await channel.finish_chat_sse(outbound_id, "session")
+        async with asyncio.timeout(1):
+            frames = [frame async for frame in original.iter_sse_frames("old-round")]
+        assert [frame["payload"]["delta"] for frame in frames] == ["queued"]
+        assert original.closed and not (live.closed or other.closed or response.closed)
+    finally:
+        await channel.delivery.clear()
 
 
 @pytest.mark.asyncio
@@ -618,6 +773,7 @@ def test_openapi_lists_core_routes(app_with_mock):
     app, _dispatch = app_with_mock
     client = TestClient(app, follow_redirects=False)
     spec = client.get("/openapi.json").json()
+    assert_contract_baseline("http_openapi", spec)
     assert "/api/v1/health" in spec["paths"]
     assert "/api/v1/chat/completions" in spec["paths"]
     assert "/api/v1/chat/send" not in spec["paths"]
@@ -680,9 +836,12 @@ def test_sessions_list_create_delete(app_with_mock):
     dispatch.side_effect = _disp
     client = TestClient(app)
 
-    r = client.get("/api/v1/sessions")
+    r = client.get("/api/v1/sessions", headers={"X-Request-Id": "session-list"})
     assert r.status_code == 200
     assert r.json()["data"]["total"] == 1
+    assert_contract_baseline(
+        "http_session_list", {"status": r.status_code, "body": r.json()}
+    )
 
     r = client.post("/api/v1/sessions", json={"session_id": "s_x"})
     assert r.status_code == 201
@@ -691,6 +850,27 @@ def test_sessions_list_create_delete(app_with_mock):
     r = client.delete("/api/v1/sessions/s_x")
     assert r.status_code == 200
     assert r.json()["ok"] is True
+
+
+def test_sessions_list_merges_identity_headers_for_route_affinity(app_with_mock):
+    """GET /sessions must carry the caller identity so bind_http_session can pick
+    the per-user shared route session instead of the cross-user default key."""
+    app, dispatch = app_with_mock
+
+    async def _disp(*args, **kwargs):
+        peer = _FakePeer([
+            {"type": "res", "id": "r", "ok": True, "payload": {"sessions": []}},
+        ])
+        return peer, kwargs.get("request_id") or "r", "shared_user_user1"
+
+    dispatch.side_effect = _disp
+    response = TestClient(app).get(
+        "/api/v1/sessions",
+        headers={"X-User-Id": "user1", "X-Request-Id": "r"},
+    )
+    assert response.status_code == 200
+    params = dispatch.await_args.kwargs["params"]
+    assert params["user_id"] == "user1"
 
 
 @pytest.mark.parametrize("path", [
@@ -764,6 +944,7 @@ def test_chat_completions_sse(app_with_mock):
         text = "".join(resp.iter_text())
     assert "event: chat.delta" in text
     assert "event: chat.final" in text
+    assert_contract_baseline("http_chat_sse", text)
     dispatch.assert_called()
     assert dispatch.await_args.kwargs["method"] == "chat.send"
 
@@ -858,6 +1039,52 @@ def test_chat_send_compat_path(app_with_mock):
     assert "/api/v1/chat/send" not in paths
     assert "/api/v1/chat/completions" in paths
     assert dispatch.await_args.kwargs["method"] == "chat.send"
+
+
+def test_chat_completions_accepts_structured_a2ui_query(app_with_mock):
+    """A2UI form.submit 走结构化 query/content，不能在 HTTP 入口被 422 掉。"""
+    app, dispatch = app_with_mock
+    captured: dict = {}
+
+    async def _disp(*args, **kwargs):
+        captured["params"] = kwargs.get("params")
+        rid = kwargs.get("request_id") or "r"
+        peer = _FakePeer([
+            {"type": "res", "id": rid, "ok": True, "payload": {"accepted": True}},
+            {"type": "event", "event": "chat.final", "payload": {}},
+        ])
+        return peer, rid, "sess_1"
+
+    dispatch.side_effect = _disp
+    a2ui_event = {
+        "type": "a2ui.client_event",
+        "protocolVersion": "0.8",
+        "event": {
+            "userAction": {
+                "name": "form.submit",
+                "surfaceId": "s1",
+                "sourceComponentId": "btn",
+                "context": {"name": "张三"},
+            }
+        },
+    }
+    client = TestClient(app)
+    with client.stream(
+        "POST",
+        "/api/v1/chat/completions",
+        json={
+            "session_id": "sess_1",
+            "query": a2ui_event,
+            "content": a2ui_event,
+            "enable_streaming": True,
+        },
+        headers={"Accept": "text/event-stream", "X-Request-Id": "r-a2ui"},
+    ) as resp:
+        assert resp.status_code == 200, resp.read()
+        "".join(resp.iter_text())
+    assert dispatch.await_args.kwargs["method"] == "chat.send"
+    assert captured["params"]["query"]["type"] == "a2ui.client_event"
+    assert captured["params"]["content"]["type"] == "a2ui.client_event"
 
 
 def test_resolve_web_http_timeouts_defaults_and_env(monkeypatch: pytest.MonkeyPatch):
@@ -958,7 +1185,10 @@ def test_interrupt_result_session_validation(caplog, mismatched_session, final_r
             assert result["ok"] is False
             assert result["code"] == "TIMEOUT"
 
-    asyncio.run(run())
+    # outbound 在本文件里是以 jw_outbound_under_test 加载的，不在 agent_gateway.* 树下；
+    # CI/xdist 下若根 logger 级别偏高，caplog 可能收不到 WARNING，这里显式打开。
+    with caplog.at_level(logging.WARNING, logger=outbound_mod.logger.name):
+        asyncio.run(run())
     warnings = [record for record in caplog.records if "mismatched session" in record.getMessage()]
     assert len(warnings) == int(mismatched_session)
     if mismatched_session:
@@ -1116,7 +1346,7 @@ def test_mapped_route_table_unique_http_surfaces():
     assert "cron.job.list" in rpc_methods
     assert "cron.job.run_now" in rpc_methods
     assert "permissions.tools.get" in rpc_methods
-    assert "skills.enterprise.list" in rpc_methods
+    assert "skills.source.providers" in rpc_methods
     assert "harness.export" in rpc_methods
 
 
@@ -1181,30 +1411,6 @@ def test_permissions_tools_patch_path_param(app_with_mock):
     assert kwargs["method"] == "permissions.tools.update"
     assert kwargs["params"]["tool"] == "bash"
     assert kwargs["params"]["level"] == "deny"
-
-
-def test_skills_enterprise_list_tenant_headers(app_with_mock):
-    app, dispatch = app_with_mock
-
-    async def _disp(*args, **kwargs):
-        rid = kwargs.get("request_id") or "r"
-        peer = _FakePeer([
-            {"type": "res", "id": rid, "ok": True, "payload": {"skills": []}},
-        ])
-        return peer, rid, "s"
-
-    dispatch.side_effect = _disp
-    client = TestClient(app)
-    r = client.get(
-        "/api/v1/skills/enterprise",
-        headers={"X-Group-Id": "g1", "X-Bot-Id": "b1", "X-User-Id": "u1"},
-    )
-    assert r.status_code == 200
-    params = dispatch.await_args.kwargs["params"]
-    assert dispatch.await_args.kwargs["method"] == "skills.enterprise.list"
-    assert params["group_id"] == "g1"
-    assert params["bot_id"] == "b1"
-    assert params["user_id"] == "u1"
 
 
 def test_harness_packages_get(app_with_mock):
@@ -1414,7 +1620,7 @@ def test_openapi_includes_settings_and_workspace(app_with_mock):
     assert "/api/v1/cron/jobs" in paths
     assert "/api/v1/cron/jobs/{id}/actions/run-now" in paths
     assert "/api/v1/permissions/tools" in paths
-    assert "/api/v1/skills/enterprise" in paths
+    assert "/api/v1/skills/sources" in paths
     assert "/api/v1/harness/packages" in paths
     assert "/api/v1/catalog" in paths
 

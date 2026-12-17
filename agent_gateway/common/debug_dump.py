@@ -37,6 +37,10 @@ from agent_gateway.common.paths import get_logs_dir
 
 logger = logging.getLogger(__name__)
 
+# Linux keeps diagnostic dumps owner-only like regular logs; Windows/macOS keep 0644.
+_DUMP_FILE_MODE = 0o600
+_RESTRICT_DUMP_PERMISSIONS = sys.platform.startswith("linux")
+
 # debug_dump 的日志需归属到调用进程的日志分桶（按 utils 的 logger 名前缀分类），
 # 否则 jiuwenswarm.common.* 一律落入 gateway 桶：非 gateway 进程（如 jiuwenswarm-web）
 # 会在默认日志目录写出 gateway.log，与"gateway 日志只在 AGENTOS_GATEWAY_LOG_DIR"的
@@ -124,6 +128,20 @@ def _write_waiting_primitives(out: TextIO, primitives: list[object], queues: lis
     out.write(f"primitives_with_waiters={waiting_count}\n")
 
 
+def _open_private_dump(path: Path) -> TextIO:
+    """Open a diagnostic dump for writing, owner-only on Linux."""
+    if not _RESTRICT_DUMP_PERMISSIONS:
+        return path.open("w", encoding="utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, _DUMP_FILE_MODE)
+    try:
+        with contextlib.suppress(OSError):
+            os.chmod(path, _DUMP_FILE_MODE)
+        return os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def dump_async_state(service_name: str) -> Path | None:
     """Write a full thread/coroutine snapshot to the dump directory.
 
@@ -145,7 +163,7 @@ def dump_async_state(service_name: str) -> Path | None:
         millis = int(now * 1000) % 1000
         timestamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(now)) + f"_{millis:03d}"
         dump_path = dump_dir / f"{service_name}_{os.getpid()}_{timestamp}.txt"
-        with open(dump_path, "w", encoding="utf-8") as out:
+        with _open_private_dump(dump_path) as out:
             out.write(f"===== ASYNC STATE DUMP service={service_name} pid={os.getpid()} time={timestamp} =====\n")
             out.write(f"argv: {sys.argv!r}\n")
             _write_thread_stacks(out)
@@ -160,6 +178,20 @@ def dump_async_state(service_name: str) -> Path | None:
         return None
 
 
+def _restrict_existing_dumps() -> None:
+    """Tighten async dumps left by releases that honoured umask (Linux only)."""
+    if not _RESTRICT_DUMP_PERMISSIONS:
+        return
+    with contextlib.suppress(Exception):
+        dump_dir = get_logs_dir() / "agent" / "async_dump"
+        if not dump_dir.is_dir():
+            return
+        for dump in dump_dir.glob("*.txt"):
+            if dump.is_file():
+                with contextlib.suppress(OSError):
+                    os.chmod(dump, _DUMP_FILE_MODE)
+
+
 def install_async_dump_handler(service_name: str) -> None:
     """Register a SIGUSR1 handler that snapshots live async state to a file.
 
@@ -172,6 +204,8 @@ def install_async_dump_handler(service_name: str) -> None:
     if not hasattr(signal, "SIGUSR1"):
         logger.debug("[debug_dump] SIGUSR1 unavailable; async dump handler not installed")
         return
+
+    _restrict_existing_dumps()
 
     def _handler(_signum: int, _frame: FrameType | None) -> None:
         dump_async_state(service_name)
@@ -214,7 +248,12 @@ def _enable_faulthandler(service_name: str) -> None:
         _release_crash_fd(previous)
     try:
         path = get_logs_dir() / "agent" / f"faulthandler-{service_name}.log"
-        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        mode = _DUMP_FILE_MODE if _RESTRICT_DUMP_PERMISSIONS else 0o644
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
+        if _RESTRICT_DUMP_PERMISSIONS:
+            # Upgrade path: tighten a file created by an older release.
+            with contextlib.suppress(OSError):
+                os.chmod(path, _DUMP_FILE_MODE)
     except OSError:
         faulthandler.enable()
         return

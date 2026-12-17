@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from e2a.logging_config import (
@@ -15,7 +14,7 @@ from agent_gateway.config.logging.repository import (
     LOGGING_LEVEL_FIELDS,
     LoggingConfigRepository,
 )
-from agent_gateway.storage.async_bridge import run_awaitable
+from agent_gateway.storage.async_bridge import run_awaitable, schedule_awaitable
 
 _repo: LoggingConfigRepository | None = None
 
@@ -34,12 +33,7 @@ def clear_logging_config_repository() -> None:
 
 
 def schedule_logging_config(awaitable: Any) -> None:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        run_awaitable(awaitable)
-        return
-    loop.create_task(awaitable)
+    schedule_awaitable(awaitable)
 
 
 def _apply_runtime_levels(payload: dict[str, Any] | None) -> None:

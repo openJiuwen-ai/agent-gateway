@@ -1,0 +1,82 @@
+[
+  {
+    "contextId": "ctx-1",
+    "history": [
+      {
+        "contextId": "ctx-1",
+        "messageId": "m-fake",
+        "parts": [
+          {
+            "text": "hello"
+          }
+        ],
+        "role": "ROLE_USER",
+        "taskId": "task-1"
+      }
+    ],
+    "id": "task-1",
+    "status": {
+      "state": "TASK_STATE_SUBMITTED"
+    }
+  },
+  {
+    "contextId": "ctx-1",
+    "status": {
+      "message": {
+        "contextId": "ctx-1",
+        "messageId": "<generated-message>",
+        "parts": [
+          {
+            "text": "Processing..."
+          }
+        ],
+        "role": "ROLE_AGENT",
+        "taskId": "task-1"
+      },
+      "state": "TASK_STATE_WORKING"
+    },
+    "taskId": "task-1"
+  },
+  {
+    "contextId": "ctx-1",
+    "status": {
+      "message": {
+        "contextId": "ctx-1",
+        "messageId": "<generated-message>",
+        "parts": [
+          {
+            "metadata": {
+              "jiuwen_thought": true
+            },
+            "text": "let me think"
+          }
+        ],
+        "role": "ROLE_AGENT",
+        "taskId": "task-1"
+      },
+      "state": "TASK_STATE_WORKING"
+    },
+    "taskId": "task-1"
+  },
+  {
+    "artifact": {
+      "artifactId": "task-1_response",
+      "name": "response",
+      "parts": [
+        {
+          "text": "final answer"
+        }
+      ]
+    },
+    "contextId": "ctx-1",
+    "lastChunk": true,
+    "taskId": "task-1"
+  },
+  {
+    "contextId": "ctx-1",
+    "status": {
+      "state": "TASK_STATE_COMPLETED"
+    },
+    "taskId": "task-1"
+  }
+]

@@ -156,11 +156,11 @@ class ConfigSavedEffectCoordinator:
         }
 
         if needs_agent_reload(reload_scopes):
-            # reload 是全局配置热重载，不绑定特定 user。但 faas 沙箱 acquire instance
+            # reload 是全局配置热重载，不绑定特定 user。但沙箱 acquire instance
             # 需要 X-Session-Context（由 envelope.user_id 透传成 sessionCtxID）；user_id 为空
-            # 时 faas 拿不到 sessionCtxID，acquire lease 走 init 路径失败
+            # 时拿不到 sessionCtxID，acquire lease 走 init 路径失败
             # （"connect runtime failed"），invocation 60s 超时，首登 config.set 后前端卡死+1001。
-            # user_id 还必须是 faas 沙箱配置了可工作区的真实用户：faas 沙箱按 user_id
+            # user_id 还必须是沙箱配置了可工作区的真实用户：沙箱按 user_id
             # 映射 /home/<user>/.jiuwenswarm 工作区，非配置用户（infra/root）建沙箱失败
             # （code 80004 "Failed to create sandbox"）。agentos_test 是 agentos 部署的默认
             # 用户（gateway-config.yaml ssh username），有完整工作区，复用其 warm instance。

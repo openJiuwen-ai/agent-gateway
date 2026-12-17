@@ -11,7 +11,7 @@ HTTP connection policy or persistent configuration formats.
 `startup/bootstrap.py` exposes explicit environment, third-party logging,
 Gateway logging and workspace preparation stages. Importing the helper does not
 run these stages; the entrypoint calls them in the original order. The parent's
-`JIUWENSWARM_RUNTIME_WORKSPACE_READY` marker still avoids duplicate preparation.
+`AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` marker still avoids duplicate preparation.
 The removed media-capability migration is not restored.
 
 `startup/lifecycle.py` retains the authoritative workspace OS lock. Duplicate
@@ -92,8 +92,9 @@ connection and startup-timing inputs to `application/single.py`.
   never leave the Gateway, and unknown Web methods remain forwardable by default.
   `/acp` reuses the same decision: denied prefixes answer `METHOD_NOT_ALLOWED`,
   every remaining method, registered or not, passes the enterprise write-protection
-  check first; unregistered methods are then forwarded under their original name,
-  and `/tui` still forwards registered methods only.
+  check first; unregistered methods are then forwarded under their original name.
+  `/tui` reuses the same decision and forwards unregistered methods by default;
+  the strict-mode switch restores the allowlist behaviour.
 - `single.py` starts Web before dispatch/Cron and preserves configuration-updater
   start/stop ordering and the existing yield before TUI/ACP assembly.
   The Web readiness budget defaults to the process cold-start budget and can be
@@ -107,7 +108,6 @@ Private monkeypatch targets follow the defining module after this extraction:
 | `configure_gateway_telemetry` | `agent_gateway.application.services.configure_gateway_telemetry` |
 | `_agent_prewarm_enabled` / `_AGENT_PREWARM_EXCLUDED_CHANNELS` | `agent_gateway.application.single` |
 | `_stop_web_runtime` / `_wait_for_web_channel_listening` | `agent_gateway.application.connection` |
-| `_reject_removed_agent_client_type` | `agent_gateway.application.services` |
 | `_build_acp_route_binding` / `_build_route_config_map` | `agent_gateway.application.tui_acp` |
 | inbound preprocessing helpers | `agent_gateway.application.inbound` |
 

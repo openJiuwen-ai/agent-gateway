@@ -22,48 +22,22 @@ from e2a.agent_models import AgentResponse
 from agent_gateway.extensions.agentos.agentos_router import router_client
 from agent_gateway.extensions.agentos.agentos_router.registry_client import RegistryClient, RegistryConfig, RegistryValidationError
 from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
-from agent_gateway.extensions.yuanrong_frontend_client import SandboxInfo, YuanrongFrontendAgentClient
-
-
-def _setup_trace(monkeypatch, request_id="r", method="chat.send", connection_id="c"):
-    monkeypatch.setattr(telemetry, "_runtime", None)
-    monkeypatch.delenv("OTEL_ENABLED", raising=False)
-    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
-    runtime = telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
-    exporter = InMemorySpanExporter()
-    runtime.provider.add_span_processor(SimpleSpanProcessor(exporter))
-    parent = telemetry.start_request_trace(
-        request_id, method, channel="web", connection_id=connection_id,
-        trace_context={"traceparent": "00-11111111111111111111111111111111-2222222222222222-01",
-                       "tracestate": "vendor=value"},
-    )
-    return runtime, exporter, parent
-
-
-def _check_trace_headers(headers, span):
-    headers = {key.lower(): value for key, value in headers.items()}
-    parts = headers["traceparent"].split("-")
-    assert int(parts[1], 16) == span.context.trace_id
-    assert int(parts[2], 16) == span.context.span_id
-    assert UUID(headers["x-trace-id"]).int == span.context.trace_id
-    assert headers.get("tracestate", "") == span.context.trace_state.to_header()
-
-
-async def _wait_for(predicate):
-    async def poll():
-        while not predicate():
-            await asyncio.sleep(0.001)
-    await asyncio.wait_for(poll(), 5)
+from agent_gateway.extensions.agentos.agentos_router.backend import AgentTimeoutError, SandboxInfo
+from tests.unit_tests.gateway._trace_stubs import (
+    check_trace_headers as _check_trace_headers,
+    setup_trace as _setup_trace,
+    wait_for as _wait_for,
+)
 
 
 async def test_disabled_gateway_tracing_preserves_external_context(monkeypatch):
     client = object.__new__(router_client.AgentOSRouterClient)
     marker = context.create_key("external-context")
     token = context.attach(context.set_value(marker, "preserved"))
-    info = SimpleNamespace(agent_type="test", user_id="user", sandbox_id="sandbox")
+    info = SimpleNamespace(agent_type="test", user_id="user", sandbox_id="sandbox", metadata={})
     seen = []
 
-    async def create_impl(self, agent_info, operation):
+    async def create_impl(self, agent_info, operation, trace_id=""):
         seen.append(("create", context.get_value(marker), operation))
         return agent_info
 
@@ -103,7 +77,7 @@ async def test_disabled_gateway_tracing_preserves_external_context_during_ws(mon
         seen.append(context.get_value(marker))
         return socket
 
-    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_yuanrong_running", wait_running)
+    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_environment_running", wait_running)
     monkeypatch.setattr(router_client.AgentOSRouterClient, "_connect_ws_until_ready", connect)
     try:
         assert await client._get_ws_client(runtime) is socket
@@ -140,7 +114,7 @@ async def test_shared_trace_non_owner_ws_links_creation(monkeypatch):
         seen.append(telemetry.current_request_trace())
         return SimpleNamespace(server_ready=True)
 
-    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_yuanrong_running", wait_running)
+    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_environment_running", wait_running)
     monkeypatch.setattr(router_client.AgentOSRouterClient, "_connect_ws_until_ready", connect)
     try:
         with telemetry.bind_request_trace(second):
@@ -156,6 +130,59 @@ async def test_shared_trace_non_owner_ws_links_creation(monkeypatch):
         first.finish("success")
         second.finish("success")
         await telemetry.shutdown_gateway_telemetry()
+
+
+async def test_sandbox_create_carries_trace_context(setup_router, monkeypatch):
+    router, backend, registry, entered, release, sockets, exporter = setup_router
+    registry.release.set()
+    calls = []
+    original = backend.create_sandbox
+
+    async def create_sandbox(**kwargs):
+        calls.append(dict(kwargs))
+        return await original(**kwargs)
+
+    monkeypatch.setattr(backend, 'create_sandbox', create_sandbox)
+    root = start_message('first', '11111111-1111-1111-1111-111111111111')
+    with telemetry.bind_request_trace(root):
+        await asyncio.wait_for(router._warmup_user_agent('u1'), 5)
+    await _wait_for(lambda: bool(named(exporter, 'gw.agent.create')))
+    create = named(exporter, 'gw.agent.create')[0]
+    env_vars = calls[0]['env_vars']
+    parts = env_vars['TRACEPARENT'].split('-')
+    assert parts[0] == '00'
+    assert int(parts[1], 16) == create.context.trace_id
+    assert int(parts[2], 16) == create.context.span_id
+    assert env_vars[router_client.AGENT_GENERATION_ENV]
+    assert 'TRACESTATE' not in env_vars
+    root.finish('success')
+
+
+async def test_sandbox_create_replay_keeps_frozen_trace_context(setup_router, monkeypatch):
+    router, backend, registry, entered, release, sockets, exporter = setup_router
+    registry.release.set()
+    calls = []
+    original = backend.create_sandbox
+
+    async def create_sandbox(**kwargs):
+        calls.append(dict(kwargs.get('env_vars')))
+        if len(calls) == 1:
+            raise AgentTimeoutError('response lost')
+        return await original(**kwargs)
+
+    monkeypatch.setattr(backend, 'create_sandbox', create_sandbox)
+    first = start_message('first', '11111111-1111-1111-1111-111111111111')
+    with telemetry.bind_request_trace(first):
+        await asyncio.wait_for(router._warmup_user_agent('u1'), 5)
+    second = start_message('second', '22222222-2222-2222-2222-222222222222')
+    with telemetry.bind_request_trace(second):
+        await asyncio.wait_for(router._warmup_user_agent('u1'), 5)
+    assert len(calls) == 2
+    assert calls[1] == calls[0]
+    parts = calls[0]['TRACEPARENT'].split('-')
+    assert parts[0] == '00' and len(parts[1]) == 32 and len(parts[2]) == 16
+    first.finish('success')
+    second.finish('success')
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -183,7 +210,7 @@ async def test_unconfirmed_ws_is_incomplete_after_successful_registration(monkey
     async def connect(self, **kwargs):
         return socket
 
-    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_yuanrong_running", wait_running)
+    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_environment_running", wait_running)
     monkeypatch.setattr(router_client.AgentOSRouterClient, "_connect_ws_until_ready", connect)
     try:
         assert await client._get_ws_client(SimpleNamespace(info=info)) is socket
@@ -231,7 +258,7 @@ async def test_foreign_ws_leader_cancel_does_not_cancel_preparation(monkeypatch)
         with telemetry.bind_request_trace(second):
             return await client._get_ws_client(runtime)
 
-    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_yuanrong_running", wait_running)
+    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_environment_running", wait_running)
     monkeypatch.setattr(router_client.AgentOSRouterClient, "_connect_ws_until_ready", connect)
     owner = asyncio.create_task(owner_call())
     client._preparation_traces = {
@@ -278,7 +305,7 @@ async def test_registry_skipped_deleted_is_incomplete(monkeypatch, skip_at):
 
     client._agent_manager = SimpleNamespace(key_fields=("user_id", "agent_type"), get_agent=get_agent)
     client._registry = SimpleNamespace(register_agent=register, update_instance=register)
-    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_yuanrong_running", wait_running)
+    monkeypatch.setattr(router_client.AgentOSRouterClient, "_wait_environment_running", wait_running)
     try:
         await client._register_agent(info, operation)
         assert operation.outcome == "incomplete"
@@ -304,7 +331,7 @@ async def test_warmup_with_unconfirmed_ws_is_incomplete(monkeypatch):
     async def release(*args, **kwargs):
         pass
 
-    async def get_ws(self, agent_runtime):
+    async def get_ws(self, agent_runtime, *, trace_id=None):
         return SimpleNamespace(server_ready=False)
 
     client._agent_manager = SimpleNamespace(get_or_create_agent=get_or_create, release=release)
@@ -318,7 +345,8 @@ async def test_warmup_with_unconfirmed_ws_is_incomplete(monkeypatch):
         await telemetry.shutdown_gateway_telemetry()
 
 
-class Yuanrong:
+class Control:
+    config = SimpleNamespace(token='test-adx-token')
     agent_namespace = 'default'
     frontend_endpoint = 'http://127.0.0.1:8888'
 
@@ -414,7 +442,7 @@ async def setup_router(monkeypatch, tmp_path):
     exporter.started = started
     runtime.provider.add_span_processor(TrackingProcessor(exporter))
     (tmp_path / 'u1').mkdir()
-    yuanrong = Yuanrong()
+    backend = Control()
     registry = Registry()
     entered, release = asyncio.Event(), asyncio.Event()
     release.set()
@@ -425,11 +453,11 @@ async def setup_router(monkeypatch, tmp_path):
         sockets.append(socket)
         return socket
 
-    router = AgentOSRouterClient(yuanrong, registry, AgentManager(), workspace_root=str(tmp_path),
+    router = AgentOSRouterClient(backend, registry, AgentManager(), workspace_root=str(tmp_path),
                                  ws_client_factory=socket_factory)
-    yield router, yuanrong, registry, entered, release, sockets, exporter
+    yield router, backend, registry, entered, release, sockets, exporter
     registry.release.set()
-    yuanrong.create_release.set()
+    backend.create_release.set()
     release.set()
     await router.shutdown()
     await telemetry.shutdown_gateway_telemetry()
@@ -441,7 +469,7 @@ def named(exporter, name):
 
 @pytest.mark.parametrize('fail', [None, 'post', 'patch'])
 async def test_message_finishes_before_background_registry_and_create(setup_router, fail):
-    router, yuanrong, registry, entered, release, sockets, exporter = setup_router
+    router, backend, registry, entered, release, sockets, exporter = setup_router
     registry.fail = fail
     root = start_message('first', '11111111-1111-1111-1111-111111111111')
     with telemetry.bind_request_trace(root):
@@ -451,12 +479,12 @@ async def test_message_finishes_before_background_registry_and_create(setup_rout
     root.finish('success')
     assert len(named(exporter, 'gw.session.message')) == 1
     assert named(exporter, 'gw.agent.create') == []
-    assert yuanrong.creates == 1 and registry.posts == 1
+    assert backend.creates == 1 and registry.posts == 1
     second = start_message('second', '22222222-2222-2222-2222-222222222222')
     with telemetry.bind_request_trace(second):
         assert (await asyncio.wait_for(router.send_request(message('second')), 5)).ok
     second.finish('success')
-    assert yuanrong.creates == 1
+    assert backend.creates == 1
     registry.release.set()
     await _wait_for(lambda: bool(named(exporter, 'gw.agent.create')))
     create = named(exporter, 'gw.agent.create')[0]
@@ -464,11 +492,11 @@ async def test_message_finishes_before_background_registry_and_create(setup_rout
     assert create.context.trace_id == root.span.get_span_context().trace_id
     assert create.attributes['gateway.outcome'] == ('failed' if fail else 'success')
     assert registry.patches == (0 if fail == 'post' else 1)
-    assert yuanrong.waits == (1 if fail == 'post' else 2)
+    assert backend.waits == (1 if fail == 'post' else 2)
 
 
 async def test_warmup_is_root_and_message_reuses_prepared_instance(setup_router):
-    router, yuanrong, registry, entered, release, sockets, exporter = setup_router
+    router, backend, registry, entered, release, sockets, exporter = setup_router
     registry.release.set()
     caller = start_message('caller', '11111111-1111-1111-1111-111111111111')
     with telemetry.bind_request_trace(caller):
@@ -482,14 +510,14 @@ async def test_warmup_is_root_and_message_reuses_prepared_instance(setup_router)
     assert create.context.trace_id == warmup.context.trace_id
     with telemetry.bind_request_trace(caller):
         assert (await asyncio.wait_for(router.send_request(message('caller')), 5)).ok
-    assert yuanrong.creates == 1
+    assert backend.creates == 1
     caller.finish('success')
 
 
 async def test_shared_create_and_cancelled_ws_waiter_keep_owners(setup_router):
-    router, yuanrong, registry, entered, release, sockets, exporter = setup_router
+    router, backend, registry, entered, release, sockets, exporter = setup_router
     registry.release.set()
-    yuanrong.create_release.clear()
+    backend.create_release.clear()
     release.clear()
     first = start_message('first', '11111111-1111-1111-1111-111111111111')
     second = start_message('second', '22222222-2222-2222-2222-222222222222')
@@ -501,11 +529,11 @@ async def test_shared_create_and_cancelled_ws_waiter_keep_owners(setup_router):
     owner = asyncio.create_task(request(first, 'first'))
     waiter = None
     try:
-        await asyncio.wait_for(yuanrong.create_entered.wait(), 5)
+        await asyncio.wait_for(backend.create_entered.wait(), 5)
         waiter = asyncio.create_task(request(second, 'second'))
         await _wait_for(lambda: 'gw.agent.create.wait' in exporter.started)
-        assert not waiter.done() and yuanrong.creates == 1
-        yuanrong.create_release.set()
+        assert not waiter.done() and backend.creates == 1
+        backend.create_release.set()
         await asyncio.wait_for(entered.wait(), 5)
         await _wait_for(lambda: bool(named(exporter, 'gw.agent.create.wait')))
         await _wait_for(lambda: 'gw.agent.ws.wait' in exporter.started)
@@ -531,9 +559,9 @@ async def test_shared_create_and_cancelled_ws_waiter_keep_owners(setup_router):
         assert len(create) == 1
         assert create[0].parent.span_id == first.span.get_span_context().span_id
         assert create[0].context.trace_id == first.span.get_span_context().trace_id
-        assert yuanrong.creates == 1
+        assert backend.creates == 1
     finally:
-        yuanrong.create_release.set()
+        backend.create_release.set()
         release.set()
         for task in (owner, waiter):
             if task is not None and not task.done():
@@ -543,35 +571,6 @@ async def test_shared_create_and_cancelled_ws_waiter_keep_owners(setup_router):
         second.finish('cancelled')
 
 
-async def test_frontend_poll_headers_and_scope(monkeypatch):
-    runtime, exporter, parent = _setup_trace(monkeypatch)
-    observed = []
-    class Response:
-        status = 200
-        def __enter__(self): return self
-        def __exit__(self, *args): return False
-        def read(self):
-            return json.dumps({'code': 200, 'instance': {'status': 'starting' if len(observed) == 1 else 'running'}}).encode()
-    def urlopen(req, timeout):
-        observed.append(dict(req.header_items()))
-        return Response()
-    monkeypatch.setattr('urllib.request.urlopen', urlopen)
-    client = YuanrongFrontendAgentClient(frontend_endpoint='http://localhost', function_version_urn='fn',
-                                         wait_running_interval_s=0)
-    await client.connect('')
-    with telemetry.bind_request_trace(parent):
-        await client.wait_until_running('i', trace_id='legacy')
-        assert telemetry.current_request_trace() is parent
-    spans = exporter.get_finished_spans()
-    gets = [s for s in spans if s.name == 'gw.frontend.get']
-    wait = next(s for s in spans if s.name == 'gw.frontend.wait_running')
-    assert len(gets) == 2 and wait.attributes['poll.count'] == 2
-    for headers, span in zip(observed, gets):
-        _check_trace_headers(headers, span)
-        assert span.parent.span_id == wait.context.span_id
-    assert wait.parent.span_id == parent.span.get_span_context().span_id
-    parent.finish('success')
-    runtime.provider.shutdown()
 
 
 async def test_registry_only_preparation_calls_have_spans(monkeypatch):
@@ -632,38 +631,6 @@ async def test_ws_handshake_scope_is_not_inherited_by_receiver(monkeypatch):
 
 
 
-async def test_create_retry_and_failure_preserve_trace(monkeypatch):
-    runtime, exporter, parent = _setup_trace(monkeypatch)
-    headers = []
-    class Response:
-        status = 200
-        def __enter__(self): return self
-        def __exit__(self, *args): return False
-        def read(self): return b'{"code": 200, "instance_id": "i"}'
-    def urlopen(req, timeout):
-        headers.append(dict(req.header_items()))
-        if len(headers) == 1:
-            raise TimeoutError('timeout')
-        return Response()
-    monkeypatch.setattr('urllib.request.urlopen', urlopen)
-    client = YuanrongFrontendAgentClient(frontend_endpoint='http://localhost', function_version_urn='fn')
-    await client.connect('')
-    options = dict(namespace='n', name='name', workspace='/tmp',
-                   runtime_spec={'runtime': 'docker', 'rootfs': {'imageurl': 'image'}})
-    with telemetry.bind_request_trace(parent):
-        with pytest.raises(Exception):
-            await client.create_sandbox(**options)
-        info = await client.create_sandbox(**options)
-    assert UUID(info.metadata["trace_id"]).int == parent.span.get_span_context().trace_id
-    assert info.metadata["trace_id"] == {k.lower(): v for k, v in headers[1].items()}["x-trace-id"]
-    spans = [s for s in exporter.get_finished_spans() if s.name == 'gw.frontend.create']
-    assert len(spans) == 2
-    assert spans[0].attributes['gateway.outcome'] == 'timeout'
-    for header, span in zip(headers, spans):
-        _check_trace_headers(header, span)
-        assert span.parent.span_id == parent.span.get_span_context().span_id
-    parent.finish('success')
-    runtime.provider.shutdown()
 
 async def test_registry_timeout_and_untraced_calls(monkeypatch):
     runtime, exporter, parent = _setup_trace(monkeypatch)
@@ -729,7 +696,11 @@ async def test_ws_reconnect_does_not_reuse_router_sdk_headers(monkeypatch):
     _check_trace_headers(calls[0], first_span)
     client._ws = None
     await client._ensure_connected_for_request()
-    assert calls[1] == {'Authorization': 'Bearer token'}
+    # Reconnect builds a fresh connection span, so it carries a new trace
+    # rather than reusing the finished request's trace.
+    assert calls[1].get('Authorization') == 'Bearer token'
+    assert 'traceparent' in calls[1], 'reconnect must carry a fresh trace'
+    assert calls[1]['traceparent'].split('-')[1] != parent.trace_id
     await client.disconnect()
     parent.finish('success')
     runtime.provider.shutdown()

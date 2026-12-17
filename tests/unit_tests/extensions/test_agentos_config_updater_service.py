@@ -50,7 +50,7 @@ def _service(*, endpoints: list[str], client: FakeClient | None = None,
               refresh_handler=None):
     return ConfigUpdaterService(
         etcd_endpoints=endpoints,
-        config={"sandbox": {"type": "yuanrong"}},
+        config={"sandbox": {"type": "adx-environment"}},
         refresh_handler=refresh_handler,
         client=client,  # type: ignore[arg-type]
     )
@@ -174,7 +174,7 @@ async def test_watch_event_refreshes_full_merged_snapshot():
         etcd_endpoints=["http://etcd.test:2379"],
         config={
             "gateway": {"cron": {"store_backend": "etcd"}},
-            "sandbox": {"type": "yuanrong", "cpu": 1000},
+            "sandbox": {"type": "adx-environment", "cpu": 1000},
         },
         refresh_handler=refresh,
         client=fake,  # type: ignore[arg-type]
@@ -205,7 +205,7 @@ async def test_watch_event_refreshes_full_merged_snapshot():
     assert seen == [
         {
             "gateway": {"cron": {"store_backend": "etcd"}},
-            "sandbox": {"type": "yuanrong", "cpu": 1000},
+            "sandbox": {"type": "adx-environment", "cpu": 1000},
             "agent_sandbox": {"idle_timeout": 120},
         }
     ]

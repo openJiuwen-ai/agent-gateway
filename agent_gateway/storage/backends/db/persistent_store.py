@@ -11,9 +11,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent_gateway.config.enterprise.tables.application_config_models import (
-    POLL_REVISION_TABLES,
-)
 from agent_gateway.storage.backends.db.connection import PersistentDbConnection
 from agent_gateway.storage.backends.db.bool_codec import (
     normalize_boolean_columns_for_read,
@@ -26,7 +23,7 @@ from agent_gateway.storage.backends.db.datetime_codec import (
 from agent_gateway.storage.backends.db.records import row_to_dict
 from agent_gateway.storage.errors import StorageUnavailableError
 from agent_gateway.storage.registry.store_registry import StoreRegistry
-from agent_gateway.storage.revision import RevisionConflictError, revision_of
+from agent_gateway.storage.revision import POLL_REVISION_TABLES, RevisionConflictError, revision_of
 
 
 class RevisionIncrement:

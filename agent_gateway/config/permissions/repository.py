@@ -70,7 +70,7 @@ def _normalize_rule_severity_action(rule: dict[str, Any]) -> None:
         rule["action"] = action
 
 
-class PermissionsConfigRepository:
+class PermissionsConfigRepository(SectionDocumentRepository):
     """``permissions_config`` 读写；不判断 edition。"""
 
     def __init__(
@@ -80,38 +80,12 @@ class PermissionsConfigRepository:
         *,
         instance_id: str = "",
     ) -> None:
-        self._inner = SectionDocumentRepository(
+        super().__init__(
             store,
             codec,
             PERMISSIONS_CONFIG_STORE_NAME,
             instance_id=instance_id,
         )
-
-    async def get(self) -> SectionDocument | None:
-        return await self._inner.get()
-
-    async def get_body(self) -> dict[str, Any]:
-        return await self._inner.get_body()
-
-    async def upsert_body(
-        self,
-        body: dict[str, Any],
-        *,
-        source: str = "manager",
-    ) -> SectionDocument:
-        return await self._inner.upsert_body(body, source=source)
-
-    async def replace(self, body: dict[str, Any]) -> SectionDocument:
-        return await self._inner.replace(body)
-
-    async def merge(self, updates: dict[str, Any]) -> SectionDocument:
-        return await self._inner.merge(updates)
-
-    async def mutate(self, mutate_fn) -> SectionDocument:
-        return await self._inner.mutate(mutate_fn)
-
-    async def delete(self) -> bool:
-        return await self._inner.delete()
 
     async def set_enabled(self, value: bool) -> SectionDocument:
         return await self.merge({"enabled": bool(value)})

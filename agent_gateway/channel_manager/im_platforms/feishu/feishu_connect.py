@@ -15,6 +15,7 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Callable
 
 import requests
@@ -29,12 +30,16 @@ from agent_gateway.channel_manager.base import (
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.group_ack import (
     DEFAULT_GROUP_ACK,
     generate_group_ack_text,
     normalize_group_ack_text,
 )
-from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.inbound_pipeline import (
+    InboundAdmission,
+    build_inbound_message,
+)
 from agent_gateway.channel_manager.im_platforms.feishu.feishu_file_service import (
     FeishuFileService,
     is_audio_file,
@@ -54,6 +59,19 @@ from agent_gateway.routing.session_sharing import RoutingTarget
 from agent_gateway.channel_manager.persistent_events import FeishuInboundEvent, InboundDisposition
 
 logger = logging.getLogger(__name__)
+#: 配置面板为飞书 app 写入的历史“放行所有”值。
+_FEISHU_ALLOW_ALL_SENTINELS = frozenset({"0.0.0.0/0", "::/0"})
+_WORKSPACE_FILE_NAME_PATTERN = re.compile(
+    r"""['"'《]([^'"'》\n]+\."""
+    r"""(?:docx?|xlsx?|pptx?|pdf|csv|txt|md|zip|tar|gz|"""
+    r"""png|jpg|jpeg|gif|mp3|mp4|wav|opus))['"'》]""",
+    re.IGNORECASE,
+)  # noqa: E501
+
+
+@lru_cache(maxsize=16)
+def _workspace_path_pattern(workspace_dir: str) -> re.Pattern[str]:
+    return re.compile(re.escape(workspace_dir) + r"[^\s\[\]\"']+\.\w+")
 
 
 class _FeishuWebSocketLogHandler(logging.Handler):
@@ -433,14 +451,14 @@ class FeishuChannel(BaseChannel):
         self._websocket_client: Any = None  # WebSocket客户端（用于接收消息）
         self._websocket_connected = threading.Event()
         self._websocket_thread: threading.Thread | None = None  # WebSocket运行线程
-        self._message_deduplicator = MessageDeduplicator()
+        self._inbound_admission = InboundAdmission()
         self._main_loop: asyncio.AbstractEventLoop | None = None  # 主线程事件循环
         self._ws_thread_loop: asyncio.AbstractEventLoop | None = None  # WebSocket线程事件循环
         self._message_callback: Callable[[Message], None] | None = None  # 网关模式回调
         self._persistent_group_fanout_callback: Callable[[FeishuInboundEvent], Any] | None = None
         self._persistent_group_names: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._im_platform_adapter = im_platform_adapter
-        self._message_storage = MessageStore(api_client=None, platform_adapter=self._im_platform_adapter)
+        self._message_storage = MessageStore(platform_adapter=self._im_platform_adapter)
         self._pending_message_batches: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_message_lock = asyncio.Lock()
         self._pending_group_progress_tasks: dict[str, asyncio.Task[None]] = {}
@@ -458,9 +476,13 @@ class FeishuChannel(BaseChannel):
         self._file_service: FeishuFileService | None = None
         # IM 附件落盘钩子（Phase 3）：由 Gateway 注入，经 E2A 落盘到目标 AgentServer。
         self._file_persist_hook: Any = None
-        # 按 request_id 记录已通过 chat.file 发送的文件路径，用于兜底去重
-        # key=request_id, value=set of absolute file paths
-        self._sent_file_paths_by_req: dict[str, set[str]] = {}
+        # 按 request_id 记录已通过 chat.file 发送的文件路径，用于兜底去重。
+        # key=request_id, value=(最近写入时间, 已发送文件绝对路径集合)。
+        # req_id 由上游请求分配，chat.final 发完也不会回调“该请求结束”，
+        # 只写不删会让每个发过文件的请求各留一份，常驻到进程退出。
+        self._sent_file_paths_by_req: dict[str, tuple[float, set[str]]] = {}
+        # 上次全表清扫的时间点，用于给写入路径的清扫做节流。
+        self._sent_file_paths_pruned_at: float = 0.0
         # 审批卡片上下文：request_id -> _ApprovalCardContext（内存快路径）。
         self._card_contexts: dict[str, _ApprovalCardContext] = {}
 
@@ -532,7 +554,7 @@ class FeishuChannel(BaseChannel):
                     _meta["principal_user_id"] = principal_id
                     _meta["dm_pending_interaction_id"] = pi.interaction_id
 
-                    resume_msg = Message(
+                    msg = Message(
                         id=f"{self.channel_id}:resume:{inbound.message_id}",
                         type="req",
                         channel_id=self.channel_id,
@@ -551,42 +573,54 @@ class FeishuChannel(BaseChannel):
                         enable_memory=self.config.enable_memory,
                         enable_streaming=False,
                     )
-                    if self._message_callback:
-                        self._message_callback(resume_msg)
-                    else:
-                        await self.bus.route_user_message(resume_msg)
+                    await dispatch_inbound_message(
+                        msg,
+                        router=self.bus,
+                        callback=self._message_callback,
+                    )
                     return
 
         _effective_group_digital_avatar = self.config.group_digital_avatar and _is_group
-        msg = Message(
-            id=msg_id,
-            type="req",
+        msg = build_inbound_message(
             channel_id=self.channel_id,
+            message_id=msg_id,
             session_id=str(inbound.chat_id),
+            content=inbound.content,
             params=params,
-            timestamp=time.time(), ok=True,
+            metadata=_meta,
+            is_stream=_is_stream,
             provider=self.name,
             chat_id=str(inbound.chat_id or ""),
             user_id=str(inbound.user_id or ""),
             bot_id=str(inbound.bot_id or self.config.app_id or ""),
             app_id=self.config.app_id,
-            req_method=ReqMethod.CHAT_SEND,
-            is_stream=_is_stream,
-            metadata=_meta,
             group_digital_avatar=_effective_group_digital_avatar,
             enable_memory=self.config.enable_memory,
             enable_streaming=_msg_enable_streaming,
         )
-        if self._message_callback:
-            self._message_callback(msg)
-        else:
-            await self.bus.route_user_message(msg)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
+
+    def _warn_unenforced_allow_from(self) -> None:
+        """allow_from 尚未接入入站门禁；任何非全放行配置都无法生效，启动时告警。"""
+        entries = [
+            str(item).strip() for item in (self.config.allow_from or []) if str(item).strip()
+        ]
+        if any(item not in _FEISHU_ALLOW_ALL_SENTINELS for item in entries):
+            logger.error(
+                "[FeishuChannel] allow_from 当前不参与入站校验（配置不生效）: app_id=%s",
+                self.config.app_id,
+            )
 
     async def start(self) -> None:
         """启动飞书机器人，使用WebSocket长连接接收消息。"""
         if not self._validate_start_conditions():
             return
 
+        self._warn_unenforced_allow_from()
         self._running = True
         self._main_loop = asyncio.get_running_loop()
         self._websocket_connected.clear()
@@ -633,7 +667,6 @@ class FeishuChannel(BaseChannel):
             .log_level(lark.LogLevel.INFO)
             .build()
         )
-        self._message_storage.set_api_client(self._api_client)
         if self._im_platform_adapter and hasattr(self._im_platform_adapter, "set_api_client"):
             self._im_platform_adapter.set_api_client(self._api_client)
         if hasattr(self._message_storage, 'set_platform_adapter'):
@@ -876,6 +909,8 @@ class FeishuChannel(BaseChannel):
                 logger.warning("停止时关闭飞书流式卡片失败", exc_info=True)
         self._cardkit_sessions.clear()
         self._cardkit_buffers.clear()
+        self._card_contexts.clear()
+        self._sent_file_paths_by_req.clear()
 
         if self._websocket_client and self._ws_thread_loop and self._ws_thread_loop.is_running():
             try:
@@ -2473,7 +2508,7 @@ class FeishuChannel(BaseChannel):
                 and self._file_service
             ):
                 req_id = str(getattr(msg, "id", "") or "")
-                already_sent = self._sent_file_paths_by_req.get(req_id, set())
+                already_sent = self._already_sent_file_paths(req_id)
                 detected_files = [
                     fp for fp in self._detect_workspace_files(content_str)
                     if os.path.abspath(fp) not in already_sent
@@ -2726,31 +2761,41 @@ class FeishuChannel(BaseChannel):
         """
         from agent_gateway.common.paths import get_agent_workspace_dir
         workspace_dir = str(get_agent_workspace_dir())
+        workspace_root = os.path.realpath(workspace_dir)
+
+        def is_workspace_file(path: str) -> bool:
+            try:
+                resolved = os.path.realpath(path)
+                return (
+                    os.path.normcase(os.path.commonpath((workspace_root, resolved)))
+                    == os.path.normcase(workspace_root)
+                    and os.path.isfile(resolved)
+                )
+            except ValueError:
+                return False
 
         seen: set[str] = set()
         result: list[str] = []
 
         # 模式1：完整路径 - 动态匹配当前 workspace 目录
         # 支持 Linux (/home/xxx/.jiuwenswarm/...) 和 Windows (C:\Users\xxx\.jiuwenswarm\...)
-        workspace_pattern = re.escape(workspace_dir) + r"[^\s\[\]\"']+\.\w+"
-        for m in re.findall(workspace_pattern, text):
+        for m in _workspace_path_pattern(workspace_dir).findall(text):
             m = m.rstrip(".,;:!?)")
-            if m not in seen and os.path.isfile(m):
-                seen.add(m)
-                result.append(m)
+            resolved = os.path.realpath(m)
+            if resolved not in seen and is_workspace_file(resolved):
+                seen.add(resolved)
+                result.append(resolved)
 
         # 模式2：从引号或书名号中提取文件名，在 workspace 下查找
         # 匹配 '文件名.ext'、"文件名.ext"、《文件名.ext》
-        name_pattern = (
-            r"""['"'《]([^'"'》\n]+\."""
-            r"""(?:docx?|xlsx?|pptx?|pdf|csv|txt|md|zip|tar|gz|"""
-            r"""png|jpg|jpeg|gif|mp3|mp4|wav|opus))['"'》]"""
-        )  # noqa: E501
-        for fname in re.findall(name_pattern, text, re.IGNORECASE):
+        for fname in _WORKSPACE_FILE_NAME_PATTERN.findall(text):
+            if "/" in fname or "\\" in fname or os.path.isabs(fname):
+                continue
             fpath = os.path.join(workspace_dir, fname)
-            if fpath not in seen and os.path.isfile(fpath):
-                seen.add(fpath)
-                result.append(fpath)
+            resolved = os.path.realpath(fpath)
+            if resolved not in seen and is_workspace_file(resolved):
+                seen.add(resolved)
+                result.append(resolved)
 
         return result
 
@@ -3247,6 +3292,22 @@ class FeishuChannel(BaseChannel):
     def _save_card_context(self, ctx: _ApprovalCardContext) -> None:
         """保存上下文到内存（request_id 为键）。"""
         self._card_contexts[ctx.request_id] = ctx
+        self._prune_card_contexts()
+
+    def _prune_card_contexts(self, now: float | None = None) -> None:
+        """回收已过期卡片，避免无人作答的卡片常驻到进程退出。
+
+        过期此前只在 ``_load_card_context`` 里发现，用户不点卡片就永远不会
+        触发，因此这里在写入时顺带按 TTL 清扫。
+        """
+        current = time.time() if now is None else now
+        stale = [
+            request_id
+            for request_id, ctx in self._card_contexts.items()
+            if ctx.is_expired(current)
+        ]
+        for request_id in stale:
+            self._card_contexts.pop(request_id, None)
 
     def _load_card_context(self, request_id: str) -> _ApprovalCardContext | None:
         """读取上下文；过期则清理并返回 None。"""
@@ -3586,7 +3647,7 @@ class FeishuChannel(BaseChannel):
                 return
 
             # 消息去重检查
-            if self._message_deduplicator.is_duplicate(message.message_id):
+            if self._inbound_admission.reject_duplicate(message.message_id):
                 return
 
             # 跳过机器人发送的消息
@@ -3945,10 +4006,11 @@ class FeishuChannel(BaseChannel):
             # 保留上下文也换不来可成功的重试，只会让提示语自相矛盾。
             self._drop_card_context(request_id)
             try:
-                if self._message_callback:
-                    self._message_callback(msg)
-                else:
-                    await self.bus.route_user_message(msg)
+                await dispatch_inbound_message(
+                    msg,
+                    router=self.bus,
+                    callback=self._message_callback,
+                )
             except Exception as exc:  # noqa: BLE001 - 投递失败要告知用户
                 logger.error(
                     "[FeishuChannel] 审批回执投递失败: request_id=%s error=%s",
@@ -4316,6 +4378,49 @@ class FeishuChannel(BaseChannel):
 
     # ==================== 文件消息发送 ====================
 
+    # 兜底去重记录的保留期，与卡片上下文的 24h 有效期（``_CARD_CONTEXT_TTL_SECONDS``）
+    # 对齐：一个请求可以先发文件、再抬审批卡片等人点，卡片最长可以等 24h 才继续走到
+    # chat.final 兜底。保留期短于这个窗口，早前发出的文件会在终态兜底时被当成
+    # 「没发过」而重发一次。条目本身只有 req_id 和若干路径，24h 与 1h 的内存量级相同。
+    _SENT_FILE_PATHS_TTL_SECONDS = _CARD_CONTEXT_TTL_SECONDS
+    # 写入路径清扫的节流间隔：一条消息可能连着发多个文件，逐条登记都做一次全表扫描
+    # 没有必要，按时间节流后回收的实时性也不受影响。
+    _SENT_FILE_PATHS_PRUNE_INTERVAL_SECONDS = 30.0
+
+    def _remember_sent_file_path(self, req_id: str, file_path: str) -> None:
+        """记录本请求已发出的文件路径，并在写入时按 TTL 清扫旧请求。"""
+        now = time.time()
+        if now - self._sent_file_paths_pruned_at >= self._SENT_FILE_PATHS_PRUNE_INTERVAL_SECONDS:
+            self._prune_sent_file_paths(now)
+            self._sent_file_paths_pruned_at = now
+        # 每次登记都刷新时间戳（滑窗 TTL）。一个请求可能分多次发文件，若时间戳冻结在
+        # 首次写入时刻，间隔较长的请求会在 chat.final 兜底时被判过期，导致文件重发。
+        entry = self._sent_file_paths_by_req.get(req_id)
+        paths = entry[1] if entry is not None else set()
+        self._sent_file_paths_by_req[req_id] = (now, paths)
+        paths.add(os.path.abspath(file_path))
+
+    def _already_sent_file_paths(self, req_id: str) -> set[str]:
+        """读取本请求已发出的文件路径；命中过期条目时顺手回收并返回空集。"""
+        entry = self._sent_file_paths_by_req.get(req_id)
+        if entry is None:
+            return set()
+        if time.time() - entry[0] > self._SENT_FILE_PATHS_TTL_SECONDS:
+            self._sent_file_paths_by_req.pop(req_id, None)
+            return set()
+        return set(entry[1])
+
+    def _prune_sent_file_paths(self, now: float | None = None) -> None:
+        """回收超出 TTL 的去重记录，避免按 request_id 只写不删常驻内存。"""
+        current = time.time() if now is None else now
+        stale = [
+            request_id
+            for request_id, (seen_at, _paths) in self._sent_file_paths_by_req.items()
+            if current - seen_at > self._SENT_FILE_PATHS_TTL_SECONDS
+        ]
+        for request_id in stale:
+            self._sent_file_paths_by_req.pop(request_id, None)
+
     async def _send_file_message(
         self,
         msg: Message,
@@ -4359,9 +4464,7 @@ class FeishuChannel(BaseChannel):
 
             req_id = str(getattr(msg, "id", "") or "")
             if req_id:
-                self._sent_file_paths_by_req.setdefault(req_id, set()).add(
-                    os.path.abspath(file_path)
-                )
+                self._remember_sent_file_path(req_id, file_path)
 
             if is_image_file(file_path):
                 await self._send_image_message(receive_id, id_type, file_path)

@@ -22,8 +22,11 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 from urllib.parse import urlsplit
+
+if TYPE_CHECKING:
+    from agent_gateway.application.client_policies import WebHandlerPolicies
 
 try:
     import psutil as _psutil
@@ -31,23 +34,17 @@ try:
 except ImportError:
     _psutil = None  # type: ignore[assignment]
     _HAS_PSUTIL = False
-from openjiuwen.core.common.logging import LogManager
-from openjiuwen.extensions.external_provider.openai_auth.openai_account_auth import (
-    OpenAIAccountAuthError,
-    OpenAIAccountAuthManager,
-    OpenAIAccountDeviceCode,
-)
-from openjiuwen.extensions.external_provider.openai_auth.openai_account_models import (
-    OpenAIAccountModelCatalog,
-    OpenAIAccountModelListError,
-)
-
-from agent_gateway.agent_client_mode import is_runtime_agent_client
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
 from agent_gateway.channel_manager.web.task_asr import (
     TaskAsrError,
     transcribe_task_audio,
+)
+from agent_gateway.channel_manager.web.cron_access import (
+    OWNED_OPERATION,
+    evaluate_ownership,
+    owned_job_or_none,
+    ownership_request,
 )
 from agent_gateway.common.config import (
     get_config,
@@ -77,6 +74,7 @@ from agent_gateway.common.paths import (
 )
 from agent_gateway.common.security.ws_origin import get_header_value
 from agent_gateway.common.session_ids import make_session_id
+from agent_gateway.common.request_method import SKILL_HUB_PUBLISH_METHODS
 from agent_gateway.common.protocol_methods import (
     SKILL_UPLOAD_FINALIZE,
     SKILL_UPLOAD_STAGE,
@@ -91,9 +89,42 @@ from agent_gateway.common.work_mode import (
 )
 from agent_gateway.common.updater import DEFAULT_SOURCE_CONFIG, UpdaterService
 from agent_gateway.dotenv_early import load_dotenv_runtime
+from agent_gateway.lifecycle_errors import LifecycleError
 
-for _jiuwen_log in LogManager.get_all_loggers().values():
-    _jiuwen_log.set_level(logging.INFO)
+_OPENAI_ACCOUNT_SDK_NAMES = frozenset({
+    "OpenAIAccountAuthError", "OpenAIAccountAuthManager", "OpenAIAccountDeviceCode",
+    "OpenAIAccountModelCatalog", "OpenAIAccountModelListError",
+})
+
+
+def _openai_account_error_types(name: str) -> tuple[type[Exception], ...]:
+    """Match loaded SDK errors without importing the SDK while handling an error."""
+    error_type = globals().get(name)
+    return (error_type,) if isinstance(error_type, type) and issubclass(error_type, Exception) else ()
+
+
+def _load_openai_account_sdk() -> None:
+    from agent_gateway.common.openjiuwen_logging import ensure_openjiuwen_core_logging
+
+    try:
+        ensure_openjiuwen_core_logging()
+        from openjiuwen.extensions.external_provider.openai_auth import openai_account_auth, openai_account_models
+
+        for name in _OPENAI_ACCOUNT_SDK_NAMES:
+            module = openai_account_models if name in {"OpenAIAccountModelCatalog", "OpenAIAccountModelListError"} else openai_account_auth
+            globals().setdefault(name, getattr(module, name))
+    except Exception as exc:
+        logger.warning("[openai_account] SDK preparation failed", exc_info=True)
+        raise LifecycleError("SERVICE_UNAVAILABLE", "OpenAI account SDK is unavailable") from exc
+
+
+def __getattr__(name: str):
+    # Retain historical imports while ordinary Web configuration needs no SDK.
+    if name in _OPENAI_ACCOUNT_SDK_NAMES:
+        _load_openai_account_sdk()
+        return globals()[name]
+    raise AttributeError(name)
+
 
 logger = logging.getLogger(__name__)
 
@@ -265,6 +296,7 @@ def _clear_openai_account_login_jobs() -> None:
 def _openai_account_auth_status_payload(
         manager: OpenAIAccountAuthManager | None = None,
 ) -> dict[str, Any]:
+    _load_openai_account_sdk()
     with _OPENAI_ACCOUNT_AUTH_OPERATION_LOCK:
         auth_manager = manager or OpenAIAccountAuthManager()
         status = auth_manager.status()
@@ -285,6 +317,7 @@ def _openai_account_login_payload(
         manager: OpenAIAccountAuthManager | None = None,
         now: float | None = None,
 ) -> dict[str, Any]:
+    _load_openai_account_sdk()
     current = time.time() if now is None else now
     device_code = job.device_code
     return {
@@ -302,6 +335,7 @@ def _openai_account_login_payload(
 def _openai_account_pending_login_payload(
         manager: OpenAIAccountAuthManager | None = None,
 ) -> dict[str, Any]:
+    _load_openai_account_sdk()
     with _OPENAI_ACCOUNT_AUTH_OPERATION_LOCK:
         current = time.time()
         latest_job = _latest_openai_account_login_job(current)
@@ -315,6 +349,7 @@ def _openai_account_pending_login_payload(
 
 
 def _openai_account_start_login_payload() -> dict[str, Any]:
+    _load_openai_account_sdk()
     with _OPENAI_ACCOUNT_AUTH_OPERATION_LOCK:
         manager = OpenAIAccountAuthManager()
         now = time.time()
@@ -339,6 +374,7 @@ def _openai_account_start_login_payload() -> dict[str, Any]:
 
 
 def _openai_account_poll_login_payload(login_id: str) -> dict[str, Any]:
+    _load_openai_account_sdk()
     with _OPENAI_ACCOUNT_AUTH_OPERATION_LOCK:
         now = time.time()
         job = _get_openai_account_login_job(login_id, now)
@@ -348,7 +384,7 @@ def _openai_account_poll_login_payload(login_id: str) -> dict[str, Any]:
         manager = OpenAIAccountAuthManager()
         try:
             tokens = manager.poll_device_login(job.device_code)
-        except OpenAIAccountAuthError as exc:
+        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
             if exc.relogin_required:
                 _remove_openai_account_login_job(login_id)
             raise
@@ -368,6 +404,7 @@ def _openai_account_poll_login_payload(login_id: str) -> dict[str, Any]:
 
 
 def _openai_account_logout_payload() -> dict[str, Any]:
+    _load_openai_account_sdk()
     with _OPENAI_ACCOUNT_AUTH_OPERATION_LOCK:
         manager = OpenAIAccountAuthManager()
         _clear_openai_account_login_jobs()
@@ -379,6 +416,7 @@ def _openai_account_logout_payload() -> dict[str, Any]:
 
 
 def _openai_account_models_payload() -> dict[str, Any]:
+    _load_openai_account_sdk()
     with _OPENAI_ACCOUNT_AUTH_OPERATION_LOCK:
         manager = OpenAIAccountAuthManager()
         catalog = OpenAIAccountModelCatalog(base_url=manager.base_url)
@@ -391,6 +429,7 @@ def _openai_account_models_payload() -> dict[str, Any]:
 
 
 def _openai_account_auth_error_payload(exc: OpenAIAccountAuthError) -> dict[str, Any]:
+    _load_openai_account_sdk()
     return {
         "status": "error",
         "error": str(exc),
@@ -546,11 +585,6 @@ _FORWARD_REQ_METHODS = frozenset({
     "skills.source.install",
     "skills.updates.check",
     "skills.update",
-    "skills.enterprise.list",
-    "skills.enterprise.install",
-    "skills.enterprise.uninstall",
-    "skills.enterprise.source.providers",
-    "skills.enterprise.source.search",
     "skills.skillnet.search",
     "skills.skillnet.install",
     "skills.skillnet.install_status",
@@ -563,16 +597,10 @@ _FORWARD_REQ_METHODS = frozenset({
     "skills.teamskillshub.init",
     "skills.teamskillshub.validate",
     "skills.teamskillshub.pack",
-    "assets.publish.describe",
-    "assets.publish.prepare",
-    "assets.publish.commit",
-    "assets.publish.status",
-    "assets.publish.records",
-    "assets.publish.local_status",
+    *SKILL_HUB_PUBLISH_METHODS,
     "skills.teamskillshub.search",
     "skills.swarmskillshub.recommend",
     "skills.teamskillshub.install",
-    "skills.teamskillshub.publish",
     "skills.teamskillshub.delete",
     "skills.swarmskillshub.detail",
     "skills.retrieval.status",
@@ -657,6 +685,7 @@ _FORWARD_REQ_METHODS = frozenset({
     "mcp.disconnect",
     "mcp.register_custom",
     "mcp.delete_custom",
+    "mcp.import_local",
     "mcp.save_credentials",
     "mcp.sources.providers",
     "mcp_app.list_tools",
@@ -800,11 +829,6 @@ _FORWARD_NO_LOCAL_HANDLER_METHODS = frozenset({
     "skills.source.install",
     "skills.updates.check",
     "skills.update",
-    "skills.enterprise.list",
-    "skills.enterprise.install",
-    "skills.enterprise.uninstall",
-    "skills.enterprise.source.providers",
-    "skills.enterprise.source.search",
     "skills.skillnet.search",
     "skills.skillnet.install",
     "skills.skillnet.install_status",
@@ -817,16 +841,10 @@ _FORWARD_NO_LOCAL_HANDLER_METHODS = frozenset({
     "skills.teamskillshub.init",
     "skills.teamskillshub.validate",
     "skills.teamskillshub.pack",
-    "assets.publish.describe",
-    "assets.publish.prepare",
-    "assets.publish.commit",
-    "assets.publish.status",
-    "assets.publish.records",
-    "assets.publish.local_status",
+    *SKILL_HUB_PUBLISH_METHODS,
     "skills.teamskillshub.search",
     "skills.swarmskillshub.recommend",
     "skills.teamskillshub.install",
-    "skills.teamskillshub.publish",
     "skills.teamskillshub.delete",
     "skills.swarmskillshub.detail",
     "skills.retrieval.status",
@@ -911,6 +929,7 @@ _FORWARD_NO_LOCAL_HANDLER_METHODS = frozenset({
     "mcp.disconnect",
     "mcp.register_custom",
     "mcp.delete_custom",
+    "mcp.import_local",
     "mcp.save_credentials",
     "mcp.sources.providers",
     "mcp_app.list_tools",
@@ -1892,6 +1911,8 @@ class WebHandlersBindParams:
     topic_prepare_service: Any = None
     topic_service: Any = None
     topic_outcome_queue: Any = None
+    gateway_owns_config: bool | None = None
+    handler_policies: WebHandlerPolicies | None = None
 
 
 _CONTAINER_FILE_API_METHODS = (
@@ -2164,6 +2185,14 @@ async def _pre_persist_large_media(
     return params
 
 
+def _bind_session_close_release(channel: Any, message_handler: Any) -> None:
+    """Route Session close cleanup to the owner of completion waits."""
+    release = getattr(message_handler, "release_session_completion_waits", None)
+    register = getattr(channel, "set_session_close_hook", None)
+    if callable(release) and callable(register):
+        register(release)
+
+
 def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     """注册 Web 前端需要的 method 与 on_connect。
     on_config_saved: 可选，config.set 写回后调用的回调；
@@ -2177,6 +2206,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     agent_client = bind.agent_client
     message_handler = bind.message_handler
     channel_manager = bind.channel_manager
+    _bind_session_close_release(channel, message_handler)
     on_config_saved = bind.on_config_saved
     heartbeat_service = bind.heartbeat_service
     cron_controller = bind.cron_controller
@@ -2190,6 +2220,25 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         if isinstance(ref, dict):
             return ref.get(key)
         return ref
+
+    from agent_gateway.application.client_policies import select_web_handler_policies
+
+    # A mutable legacy reference can be filled after handler registration.
+    # Normal application assembly injects a fixed policy for the bound client.
+    fixed_policies = bind.handler_policies
+    if fixed_policies is None and not isinstance(agent_client, dict):
+        fixed_policies = select_web_handler_policies(agent_client)
+
+    def policies(client: Any) -> WebHandlerPolicies:
+        return fixed_policies if fixed_policies is not None else select_web_handler_policies(client)
+
+    def _config_use_local_handler(resolved_client: Any, *, enterprise: bool | None = None) -> bool:
+        from agent_gateway.enterprise import is_enterprise
+
+        owner = bind.gateway_owns_config
+        if owner is None or isinstance(agent_client, dict):
+            owner = policies(resolved_client).gateway_owns_config
+        return (is_enterprise() if enterprise is None else enterprise) and owner
 
     def _schedule_clear_agent_config_cache(name: str) -> None:
         asyncio.create_task(
@@ -2259,7 +2308,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
     async def _on_connect(ws):
         ac = _resolve(agent_client)
-        if ac is None or not getattr(ac, "server_ready", False):
+        lifecycle_status = getattr(ac, "lifecycle_status", None)
+        managed_personal = callable(lifecycle_status) and isinstance(lifecycle_status(), dict)
+        if not managed_personal and (ac is None or not getattr(ac, "server_ready", False)):
             logger.debug("[_on_connect] Agent 未就绪，跳过 connection.ack")
             return
         # V2: 复用 ws 握手时注册的占位 session_id，而不是另 make 一个新 sid。
@@ -2450,11 +2501,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         enterprise = await load_effective_enterprise_config(
             request, {TemplateRefSlot.DEFAULT_MODEL},
         )
-        entities = (
-            enterprise.models.get(TemplateRefSlot.DEFAULT_MODEL.value, [])
-            if enterprise is not None
-            else []
-        )
+        # 未就绪（loader 返回 None）或默认模板为空都不允许静默空目录：
+        # 前端选择器会空白且无提示（假成功），比显式报错更难排查。
+        if enterprise is None:
+            raise RuntimeError("enterprise effective config unavailable")
+        entities = enterprise.models.get(TemplateRefSlot.DEFAULT_MODEL.value, [])
+        if not entities:
+            raise RuntimeError("enterprise default model catalog is empty")
         result = []
         for idx, entity in enumerate(entities):
             if not isinstance(entity, dict):
@@ -2466,7 +2519,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             if not isinstance(parameters, dict):
                 parameters = {}
             reasoning_level = parameters.get("reasoning_level", "")
+            # 用模板 template_id 作为稳定业务 id，供前端 session.selection.set 切换。
+            stable_id = str(entity.get("template_id") or "").strip() or f"ent-{idx}-{model_name}"
             result.append({
+                "model_id": stable_id,
                 "model_name": model_name,
                 "api_base": str(entity.get("api_base") or "").strip(),
                 "api_key": "",
@@ -2495,9 +2551,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             try:
                 payload = await _enterprise_models_list_payload(merged)
             except Exception as exc:  # noqa: BLE001
+                # 原始异常只进日志；对外通用文案，避免泄露数据库与内部实现细节。
                 logger.warning("[models.list] enterprise %s", exc)
                 await channel.send_response(
-                    ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR",
+                    ws, req_id,
+                    ok=False,
+                    error="enterprise model catalog unavailable",
+                    code="INTERNAL_ERROR",
                 )
                 return
             await channel.send_response(ws, req_id, ok=True, payload=payload)
@@ -2580,14 +2640,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             )
             return
         try:
-            # Personal config writes live in AgentServer, not Gateway's startup env.
-            from agent_gateway.routing.e2a_proxy import is_legacy_shared_directory_client
-
             resolved_client = _resolve(agent_client)
-            use_local_config = _is_enterprise_edition() and (
-                resolved_client is None
-                or is_runtime_agent_client(resolved_client)
-                or is_legacy_shared_directory_client(resolved_client)
+            use_local_config = _config_use_local_handler(
+                resolved_client, enterprise=_is_enterprise_edition()
             )
             if use_local_config:
                 text = await transcribe_task_audio(params)
@@ -2879,7 +2934,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         try:
             payload = await asyncio.to_thread(_openai_account_auth_status_payload)
             await channel.send_response(ws, req_id, ok=True, payload=payload)
-        except OpenAIAccountAuthError as exc:
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
             logger.warning("[openai_account.auth.status] %s", exc)
             await channel.send_response(
                 ws,
@@ -2903,7 +2960,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 ok=True,
                 payload=payload,
             )
-        except OpenAIAccountAuthError as exc:
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
             logger.warning("[openai_account.auth.start_login] %s", exc)
             await channel.send_response(
                 ws,
@@ -2922,7 +2981,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         try:
             payload = await asyncio.to_thread(_openai_account_pending_login_payload)
             await channel.send_response(ws, req_id, ok=True, payload=payload)
-        except OpenAIAccountAuthError as exc:
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
             logger.warning("[openai_account.auth.pending_login] %s", exc)
             await channel.send_response(
                 ws,
@@ -2953,7 +3014,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 ok=True,
                 payload=payload,
             )
-        except OpenAIAccountAuthError as exc:
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
             logger.warning("[openai_account.auth.poll_login] %s", exc)
             await channel.send_response(
                 ws,
@@ -2977,7 +3040,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 ok=True,
                 payload=payload,
             )
-        except OpenAIAccountAuthError as exc:
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
             logger.warning("[openai_account.auth.logout] %s", exc)
             await channel.send_response(
                 ws,
@@ -3001,7 +3066,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 ok=True,
                 payload=payload,
             )
-        except OpenAIAccountAuthError as exc:
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
             logger.warning("[openai_account.models.list] %s", exc)
             await channel.send_response(
                 ws,
@@ -3011,7 +3078,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 code=exc.code,
                 payload=_openai_account_auth_error_payload(exc),
             )
-        except OpenAIAccountModelListError as exc:
+        except _openai_account_error_types("OpenAIAccountModelListError") as exc:
             logger.warning("[openai_account.models.list] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="MODEL_LIST_ERROR")
         except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
@@ -3734,17 +3801,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         doc="查询指定轮次 Diff 详情。",
     )
 
-    def _config_use_local_handler(resolved_client: Any) -> bool:
-        """Whether a config/models request must stay in the Gateway process."""
-        from agent_gateway.enterprise import is_enterprise
-        from agent_gateway.routing.e2a_proxy import is_legacy_shared_directory_client
-
-        return is_enterprise() and (
-            resolved_client is None
-            or is_runtime_agent_client(resolved_client)
-            or is_legacy_shared_directory_client(resolved_client)
-        )
-
     async def _path_get(ws, req_id, params, session_id, user_id=None):
         """读 browser.chrome_path 并返回给前端（会解析环境变量）。"""
         from e2a.message import ReqMethod
@@ -3947,17 +4003,14 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         """
         from e2a.message import ReqMethod
 
-        from agent_gateway.routing.e2a_proxy import (
-            is_legacy_shared_directory_client,
-            proxy_unary_request,
-        )
+        from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
         # A local single-user deployment historically opened a native picker in
         # the Gateway process.  Keep that UI contract there; AgentOS cannot use
         # a deployment-side picker because it would expose the wrong machine and
         # user directory.
         resolved_client = _resolve(agent_client)
-        if is_legacy_shared_directory_client(resolved_client):
+        if policies(resolved_client).native_file_picker:
             if not isinstance(params, dict):
                 params = {}
             initial_dir = params.get("initial_dir")
@@ -4003,13 +4056,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         """
         from e2a.message import ReqMethod
 
-        from agent_gateway.routing.e2a_proxy import (
-            is_legacy_shared_directory_client,
-            proxy_unary_request,
-        )
+        from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
         resolved_client = _resolve(agent_client)
-        if is_legacy_shared_directory_client(resolved_client):
+        if policies(resolved_client).native_file_picker:
             if not isinstance(params, dict):
                 params = {}
             initial_dir = params.get("initial_dir")
@@ -5061,6 +5111,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
             conf = cm.get_conf("wechat")
             new_conf = clear_wechat_bound_session(conf)
+            # 解绑后旧凭据对应的 iLink context_token 已失效，立即释放缓存。
+            wechat_channel = cm.get_channel("wechat")
+            release = getattr(wechat_channel, "release_context_tokens", None)
+            if callable(release):
+                release()
             await reset_wechat_login_ui_state()
             # 若 YAML 里 bot_token 本就为空，仅删凭据文件时 dict 与上次相同，
             # _should_restart_channel 不会重启，扫码 UI 会一直停在 idle
@@ -5191,34 +5246,31 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
         ``cc.get_job`` 返回的是字典。后面再对一次用户，是为了测试里的假控制器
         即使忽略筛选参数，也不能让别的用户改这条任务。
+
+        判定本身在 ``cron_access.CronOwnershipChecker``；这里只把连接身份与路由身份装进
+        授权请求，并把结论映射回原来的返回：放行给任务记录，其余给 None。
         """
         raw = params if isinstance(params, dict) else {}
         filled = _fill_cron_tenant_ids(ws, raw, user_id) if ws is not None else dict(raw)
         if user_id and "user_id" not in filled:
             filled["user_id"] = str(user_id).strip()
-        job = await cc.get_job(
-            job_id,
-            project_id=(str(raw.get("project_id") or "") if "project_id" in raw else None),
-            user_id=str(filled.get("user_id") or user_id or ""),
-            group_id=str(filled.get("group_id") or ""),
-            bot_id=str(filled.get("bot_id") or ""),
+        request = ownership_request(
+            job_id=job_id,
+            operation=OWNED_OPERATION,
+            owner=str(user_id or "").strip(),
+            tenant_ids={
+                "user_id": str(filled.get("user_id") or user_id or ""),
+                "group_id": str(filled.get("group_id") or ""),
+                "bot_id": str(filled.get("bot_id") or ""),
+            },
+            project_id=str(raw.get("project_id") or "") if "project_id" in raw else None,
         )
-        owner = str(user_id or "").strip()
-        if job is None:
-            return None
-        owner_field = (
-            job.get("user_id", "") if isinstance(job, dict) else getattr(job, "user_id", "")
-        )
-        if owner and str(owner_field or "").strip() != owner:
-            return None
-        return job
+        return owned_job_or_none(await evaluate_ownership(cc, request))
 
     def _is_local_cron_browser(ws, client) -> bool:
-        from agent_gateway.routing.e2a_proxy import is_legacy_shared_directory_client
-
         loopback = {"localhost", "127.0.0.1", "::1"}
         peer = getattr(ws, "remote_address", None)
-        if not is_legacy_shared_directory_client(client) or not peer or peer[0] not in loopback:
+        if not policies(client).personal_cron_browser or not peer or peer[0] not in loopback:
             return False
         local_address = getattr(ws, "local_address", None)
         # HTTP outbounds do not carry the accepted socket address.
@@ -5358,15 +5410,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
             return
         try:
-            from agent_gateway.routing.e2a_proxy import (
-                is_legacy_shared_directory_client,
-            )
-
             if session_id:
                 params["session_id"] = session_id
             # 企业版 HTTP 创建要 group/bot/user；前端常只放在请求头。
             # HTTP 入口写到 outbound._web_routing，这里回填进 params。
-            # 连接侧 user_id 仍优先；执行时透传给 faas 的 X-Session-Context，
+            # 连接侧 user_id 仍优先；执行时透传给 AgentOS 的 X-Session-Context，
             # 否则 CreateSandbox 拉不起 → 60s 超时（见 plan-cron-user-id）。
             params.update(_fill_cron_tenant_ids(ws, params, user_id))
             # 登录会话 id：服务端专有键，无条件覆盖客户端传值。controller 用它给
@@ -5378,7 +5426,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             # 仅共享目录单用户可由 Gateway 从 session metadata 补 project_dir。
             # 显式传空串 "" 等价于归默认项目，不可覆盖——用 key presence 区分。
             if (
-                is_legacy_shared_directory_client(_resolve(agent_client))
+                policies(_resolve(agent_client)).inherit_cron_project
                 and "project_dir" not in params
                 and session_id
             ):
@@ -5424,6 +5472,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                     params["project_id"] = resolve_default_project_id(bind_work_mode)
             job = await cc.create_job(params)
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
         except Exception as e:  # noqa: BLE001
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
 
@@ -5488,6 +5538,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             patch["_auth_session"] = getattr(ws, "_jiuwen_auth_session", "") or ""
             job = await cc.update_job(job_id, patch, **_cron_owner_ids(ws, user_id, params))
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
         except KeyError:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
         except Exception as e:  # noqa: BLE001
@@ -5575,6 +5627,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         try:
             job = await cc.toggle_job(job_id, enabled, **_cron_owner_ids(ws, user_id, params))
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
         except ValueError as e:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
         except KeyError:
@@ -5638,6 +5692,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 payload["awaiting_approval"] = True
                 payload["reused_pending_session"] = True
             await channel.send_response(ws, req_id, ok=True, payload=payload)
+        except LifecycleError as exc:
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
         except KeyError:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
         except ValueError as e:
@@ -5832,19 +5888,28 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     def _register_config_proxy(
         method_name, req_method, local_handler=None, *,
         preserve_error_payload=False,
+        enterprise_local=False,
     ):
         # A4g：个人版配置读写统一经目标 AgentServer 执行（与 develop 一致，
         # 不因 client 缺失回落 Gateway 本地）。企业版才走 local_handler：
         # RuntimeRouted / 无 client / legacy 共享目录（runtime HTTP 无
-        # config.get REST；企业 models.list 读 Gateway Manager 库）。
+        # config.get REST）。models.list 例外（enterprise_local=True）：
+        # 企业版目录统一读 Gateway Manager 库，与部署 client 形态解耦，
+        # 否则 E2A 形态下发 AgentServer config.yaml 目录，含前端无法解析
+        # 的占位条目（见 D-20261208-1232-enterprise-models-catalog）。
         # legacy 共享目录的外部 CLI 依赖安装门控仍保留在 gateway。
 
         async def _handler(ws, req_id, params, session_id, user_id=None):
-            from agent_gateway.routing.e2a_proxy import is_legacy_shared_directory_client
-
             resolved_client = _resolve(agent_client)
             # 仅企业版允许 Gateway 本地 config/models；个人版始终 E2A。
-            use_local_handler = _config_use_local_handler(resolved_client)
+            # enterprise_local 注册的方法（models.list）不看 gateway_owns_config：
+            # 企业目录必须与企业运行时模板体系（Manager 库）同源。
+            if enterprise_local and local_handler is not None:
+                from agent_gateway.enterprise import is_enterprise
+
+                use_local_handler = is_enterprise()
+            else:
+                use_local_handler = _config_use_local_handler(resolved_client)
             if local_handler is not None and use_local_handler:
                 await local_handler(ws, req_id, params, session_id)
                 return
@@ -5856,7 +5921,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 _ConfigReq.CONFIG_SET,
                 _ConfigReq.CONFIG_SAVE_ALL,
             ) and isinstance(params, dict):
-                if resolved_client is not None and is_legacy_shared_directory_client(resolved_client):
+                if resolved_client is not None and policies(resolved_client).install_external_cli:
                     install_payload = _external_cli_install_gate(params)
                     if install_payload is not None:
                         await channel.send_response(ws, req_id, ok=True, payload=install_payload)
@@ -5868,64 +5933,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         channel.register_method(method_name, _handler)
 
     from e2a.message import ReqMethod as _ConfigReq
-
-    async def _models_delete_with_references(
-        ws, req_id, params, session_id, user_id=None,
-    ):
-        """Delete a model only after the AS-side reference check succeeds."""
-        from agent_gateway.routing.e2a_proxy import fetch_agent_unary
-
-        resolved_client = _resolve(agent_client)
-        use_local = _config_use_local_handler(resolved_client)
-        if use_local:
-            await _model_resource_rpc(ws, req_id, params, session_id, "models.delete")
-            return
-
-        params = _config_forward_params(ws, params)
-        model_id = str((params or {}).get("model_id") or "").strip()
-        if not model_id:
-            await channel.send_response(
-                ws, req_id, ok=False,
-                error="model_id is required", code="BAD_REQUEST",
-            )
-            return
-
-        ok, refs_payload = await fetch_agent_unary(
-            agent_client=resolved_client,
-            req_method=_ConfigReq.MODELS_REFERENCES,
-            params=_config_forward_params(
-                ws, {"type": "model", "id": model_id}
-            ),
-            session_id=session_id,
-            user_id=user_id,
-            channel_id=channel.channel_id,
-            label="models.references",
-        )
-        if not isinstance(refs_payload, dict):
-            refs_payload = {}
-            ok = False
-        if not ok:
-            await channel.send_response(
-                ws, req_id, ok=False,
-                error=str(refs_payload.get("error") or "models.references failed"),
-                code=str(refs_payload.get("code") or "SERVICE_UNAVAILABLE"),
-            )
-            return
-
-        references = refs_payload.get("references") or []
-        if references:
-            await channel.send_response(
-                ws, req_id, ok=False,
-                error="resource is still referenced",
-                code="MODEL_SELECTION_REFERENCED",
-                payload={"references": references},
-            )
-            return
-
-        await _proxy_config_request(
-            ws, req_id, params, session_id, user_id,
-            req_method=_ConfigReq.MODELS_DELETE,
-        )
 
     multimodal_methods = (
         _ConfigReq.MULTIMODAL_MODELS_LIST, _ConfigReq.MULTIMODAL_MODELS_GET,
@@ -5956,14 +5963,17 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     _register_config_proxy("config.save_all", _ConfigReq.CONFIG_SAVE_ALL)
     _register_config_proxy("config.validate_model", _ConfigReq.CONFIG_VALIDATE_MODEL, _config_validate_model)
     _register_config_proxy("models.refresh_status", _ConfigReq.MODELS_REFRESH_STATUS)
-    _register_config_proxy("models.list", _ConfigReq.MODELS_LIST, _models_list)
+    _register_config_proxy(
+        "models.list", _ConfigReq.MODELS_LIST, _models_list, enterprise_local=True,
+    )
     _register_config_proxy("models.get", _ConfigReq.MODELS_GET,
                            lambda ws, rid, p, sid: _model_resource_rpc(ws, rid, p, sid, "models.get"))
     _register_config_proxy("models.replace_all", _ConfigReq.MODELS_REPLACE_ALL, _models_replace_all)
     _register_config_proxy("models.validate", _ConfigReq.MODELS_VALIDATE, _models_validate)
     _register_config_proxy("models.upsert", _ConfigReq.MODELS_UPSERT,
                            lambda *a: _model_resource_rpc(*a, "models.upsert"))
-    channel.register_method("models.delete", _models_delete_with_references)
+    _register_config_proxy("models.delete", _ConfigReq.MODELS_DELETE,
+                           lambda *a: _model_resource_rpc(*a, "models.delete"))
     _register_config_proxy("models.references", _ConfigReq.MODELS_REFERENCES,
                            lambda *a: _model_resource_rpc(*a, "models.references"))
     _register_config_proxy("model_groups.list", _ConfigReq.MODEL_GROUPS_LIST,
@@ -5979,11 +5989,14 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     async def _connection_status(ws, req_id, params, session_id):
         """返回 Gateway / AgentServer 就绪状态，供 Web 客户端探测后端链路。"""
         ac = _resolve(agent_client)
+        lifecycle_status = getattr(ac, "lifecycle_status", None)
+        status = lifecycle_status() if callable(lifecycle_status) else None
         await channel.send_response(
             ws,
             req_id,
             ok=True,
             payload={
+                **(status if isinstance(status, dict) else {}),
                 # 优先读 agent_ready（Runtime 能否执行）；老客户端没这个属性时
                 # 退回 server_ready，避免把"传输连通"当成"可执行"。
                 "agent_ready": ac is not None
@@ -6030,9 +6043,15 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("project.restore", _project_restore)
     from agent_gateway.channel_manager.web.lifecycle_handlers import (
         register_lifecycle_handlers,
+        release_session_context_hook,
     )
     register_lifecycle_handlers(
-        channel, lambda: _resolve(agent_client), lambda: _resolve(cron_controller),
+        channel,
+        lambda: _resolve(agent_client),
+        lambda: _resolve(cron_controller),
+        on_session_deleted=release_session_context_hook(
+            lambda: _resolve(message_handler)
+        ),
     )
     channel.register_method("project.pinned_sessions", _project_pinned_sessions)
 
@@ -6632,7 +6651,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         """Return (route, ambiguous), preserving Host/subscription/cache/default order."""
         from agent_gateway.routing.keys import AgentRef, RoutingKey
         from e2a.message import ReqMethod
-        from agent_gateway.routing.e2a_proxy import fetch_agent_unary, is_legacy_shared_directory_client
+        from agent_gateway.routing.e2a_proxy import fetch_agent_unary
 
         from agent_gateway.common.request_identity import apply_routing_metadata
 
@@ -6671,7 +6690,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 return None, True
             if len(matches) == 1:
                 agent_id = next(iter(matches))
-            elif is_legacy_shared_directory_client(ac):
+            elif policies(ac).restore_local_a4p_route:
                 # Preserve legacy local compatibility only with no candidate.
                 agent_id = "default"
         if isinstance(mode, str) and mode.strip() and isinstance(agent_id, str) and agent_id.strip():
@@ -6724,9 +6743,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 cached_routes = channel.a4p_pending_routes(routes, ws=ws, session_id=session_id)
                 if len(cached_routes) == 1:
                     route = next(iter(cached_routes))
-            from agent_gateway.routing.e2a_proxy import is_legacy_shared_directory_client
 
-            is_local = is_legacy_shared_directory_client(ac)
+            is_local = policies(ac).restore_local_a4p_route
             is_anonymous = channel.connection_user_id(ws) is None
             restore_session_query = session_query and (not is_anonymous or is_local)
             restore_legacy_session = is_local and (is_anonymous or len(cached_routes) > 1)
@@ -7104,6 +7122,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("harness.export", _harness_export_handler)
 
     real_agent_client = _resolve(agent_client)
+    channel.ag_ui_agent_client = real_agent_client
+    channel.ag_ui_message_handler = message_handler
     # Container file transfer is HTTP on the WebChannel port, not WS JSON-RPC.
     # not WS JSON-RPC. Bind any client that already exposes the container-file
     # methods so build_web_channel_app can mount /file-api/* at channel.start().

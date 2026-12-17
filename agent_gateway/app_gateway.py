@@ -24,7 +24,7 @@ import sys
 import time
 import uuid as uuid_module
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 # Include entry-module import/configuration work in later startup phase logs.
 # PyInstaller boot time is intentionally outside this boundary.
@@ -54,6 +54,10 @@ configure_process_logging(_mark_startup_import_phase)
 # it before spawning us and pass the marker to avoid duplicate disk work.
 prepare_group_workspace(_mark_startup_import_phase)
 
+from agent_gateway.common.openjiuwen_fs_rwlock_patch import (
+    install_fs_rwlock_task_affinity_patch,
+)
+
 _mark_startup_import_phase("openjiuwen_and_channel_base_imported")
 
 # --- Now safe to import jiuwenswarm modules ---
@@ -68,6 +72,7 @@ from agent_gateway.routing.protocol_runtime import (
 GatewayServer = ProtocolRuntime
 GatewayServerConfig = ProtocolRuntimeConfig
 
+from agent_gateway.common import env_names
 from agent_gateway.common.debug_dump import (
     install_async_dump_handler,
     install_crash_exit_handler,
@@ -77,10 +82,7 @@ from agent_gateway.common.paths import (
     get_env_file,
     get_user_workspace_dir,
 )
-from agent_gateway.common.process_supervision import (
-    GATEWAY_RESTART_EXIT_CODE,
-    SUPERVISOR_PID_ENV,
-)
+from agent_gateway.common.process_supervision import GATEWAY_RESTART_EXIT_CODE
 from agent_gateway.telemetry import shutdown_gateway_telemetry
 
 _mark_startup_import_phase("gateway_core_imports_loaded")
@@ -113,7 +115,6 @@ from agent_gateway.application.connection import (  # noqa: F401
     _stop_web_runtime,
     _wait_for_web_channel_listening,
 )
-from agent_gateway.application.services import _reject_removed_agent_client_type  # noqa: F401
 
 # IM 平台官方 API 域名（仅作为 config.yaml 缺字段时的加载兜底，不在 Config 类里硬编码）
 _FEISHU_DEFAULT_API_BASE = "https://open.feishu.cn"
@@ -121,12 +122,6 @@ _DINGTALK_DEFAULT_API_BASE = "https://api.dingtalk.com"    # 新版 v1.0 接口�
 _DINGTALK_DEFAULT_OAPI_BASE = "https://oapi.dingtalk.com"  # 旧版 media 接口域名
 _XIAOYI_DEFAULT_PUSH_URL = "https://hag.cloud.huawei.com/open-ability-agent/v1/agent-webhook"
 
-
-
-async def _normalize_and_forward_message(msg, channel_manager) -> bool:
-    return await MessagePreprocessor(
-        _refresh_expired_login_credential, _normalize_gateway_message, _inject_session_work_mode,
-    ).forward(msg, channel_manager)
 
 
 def _running_under_supervisor() -> bool:
@@ -138,7 +133,7 @@ def _running_under_supervisor() -> bool:
     PID necessarily belongs to a process younger than us, so requiring the
     parent to be live and not created after us rejects both cases.
     """
-    if os.environ.get(SUPERVISOR_PID_ENV) != str(os.getppid()):
+    if env_names.get(env_names.SUPERVISOR_PID) != str(os.getppid()):
         return False
     import psutil
 
@@ -157,7 +152,8 @@ def _exec_gateway_restart() -> None:
         # and the gateway lock.
         logger.info("[App] requesting Gateway restart from supervisor")
         os._exit(GATEWAY_RESTART_EXIT_CODE)  # pylint: disable=protected-access  # public API; underscore is historical
-    if os.environ.get(SUPERVISOR_PID_ENV):
+    supervisor_pid = env_names.lookup(env_names.SUPERVISOR_PID)
+    if supervisor_pid and supervisor_pid[1]:
         # Env says we were spawned by a supervisor, yet the parent check in
         # _running_under_supervisor failed. execv exits 0, which that live
         # supervisor reads as "Gateway stopped" and tears the WHOLE stack
@@ -173,8 +169,8 @@ def _exec_gateway_restart() -> None:
         logger.warning(
             "[App] %s=%s but parent pid %s is %s; execv restart will be read "
             "as a stop by the supervisor",
-            SUPERVISOR_PID_ENV,
-            os.environ.get(SUPERVISOR_PID_ENV),
+            supervisor_pid[0],
+            supervisor_pid[1],
             os.getppid(),
             parent_desc,
         )
@@ -239,6 +235,8 @@ async def _run(
         shutdown_event: asyncio.Event,
         web_ws_deflate: bool = False,
         required_client_type: str | tuple[str, ...] | None = None,
+        *,
+        restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
 ) -> None:
     """Retain the public entrypoint while delegating to the single host."""
     from agent_gateway.application.single import run_single
@@ -247,13 +245,12 @@ async def _run(
         agent_server_url=agent_server_url, web_host=web_host, web_port=web_port,
         web_path=web_path, shutdown_event=shutdown_event, web_ws_deflate=web_ws_deflate,
         required_client_type=required_client_type,
+        restart_agentserver=restart_agentserver,
         config_saved_factory=_build_config_saved_callback,
         restart_gateway=_exec_gateway_restart,
         process_start_t0=_PROCESS_START_T0,
         startup_import_phases=_STARTUP_IMPORT_PHASES,
-        preprocessor=MessagePreprocessor(
-            _refresh_expired_login_credential, _normalize_gateway_message, _inject_session_work_mode,
-        ),
+        preprocessor=MessagePreprocessor(),
         connect_with_retry=_connect_with_retry,
     )
 
@@ -286,6 +283,24 @@ async def _run_with_shutdown_signals(
 
 
 def main() -> None:
+    # openjiuwen acquires async file locks in child tasks, while filelock 4.x
+    # binds ownership to a task. Install the shim before services are built.
+    if not install_fs_rwlock_task_affinity_patch():
+        raise RuntimeError(
+            "Gateway could not activate the filelock 4.x task-affinity "
+            "compatibility patch"
+        )
+    # 审计日志复用进程 LoggerProvider。旧 foundation pin 尚无该 API 时安静跳过；
+    # 真正安装失败才 warning，避免启动日志被 ImportError 栈刷屏。
+    try:
+        from openjiuwen_runtime.foundation.audit import install_log_provider_from_env
+
+        install_log_provider_from_env("gateway")
+    except ImportError:
+        logger.debug("audit log provider API unavailable; skipping")
+    except Exception:
+        logger.warning("audit log provider install failed", exc_info=True)
+
     from agent_gateway.dotenv_early import get_parsed_dotenv
 
     parser = argparse.ArgumentParser(
@@ -357,6 +372,8 @@ def main() -> None:
 
     _install_session_metadata_remote()
     _install_mcp_registry_remote()
+    # 不反向依赖 jiuwenswarm：audit emit 未注册时走 foundation log_audit。
+    # AgentServer/Worker 进程各自调用 install_audit_emit_provider。
 
     default_host = os.getenv("AGENT_SERVER_HOST", "127.0.0.1")
     default_port = os.getenv("AGENT_SERVER_PORT") or os.getenv("AGENT_PORT", "18092")

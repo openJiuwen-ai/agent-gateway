@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import contextmanager
-from collections.abc import Iterator
 import logging
 import socket
+import ssl
+from collections.abc import Iterator
+from contextlib import contextmanager
 
-from starlette.types import ASGIApp
 import uvicorn
+from starlette.types import ASGIApp
 
+from agent_gateway.transport import collect_bound_addresses, stop_listener_task
 
 _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS = 5.0
 _STOP_TIMEOUT_SECONDS = _GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS + 1.0
 _CANCEL_TIMEOUT_SECONDS = 1.0
 _logger = logging.getLogger("gateway")
+
+
+def _fixed_ssl_context(context: ssl.SSLContext | None):
+    """uvicorn factory serving an already validated context, or ``None`` for plaintext."""
+    if context is None:
+        return None
+    return lambda _config, _default_factory: context
 
 
 class _EmbeddedServer(uvicorn.Server):
@@ -33,8 +42,8 @@ class _EmbeddedServer(uvicorn.Server):
 
     async def startup(self, sockets: list[socket.socket] | None = None) -> None:
         await super().startup(sockets=sockets)
-        self.bound_addresses = tuple(
-            (str(sock.getsockname()[0]), int(sock.getsockname()[1]))
+        self.bound_addresses = collect_bound_addresses(
+            sock
             for server in self.servers
             for sock in server.sockets or ()
         )
@@ -58,11 +67,17 @@ class UvicornListener:
         host: str,
         port: int,
         ws_per_message_deflate: bool,
+        ssl_context: ssl.SSLContext | None = None,
+        http_protocol: type[asyncio.Protocol] | None = None,
+        ws_enabled: bool = True,
     ) -> None:
         self._app = app
         self._host = host
         self._port = port
         self._ws_per_message_deflate = ws_per_message_deflate
+        self._ssl_context = ssl_context
+        self._http_protocol = http_protocol
+        self._ws_enabled = ws_enabled
         self._ready = asyncio.Event()
         self._server: _EmbeddedServer | None = None
         self._task: asyncio.Task[None] | None = None
@@ -104,29 +119,15 @@ class UvicornListener:
         task = self._task
         try:
             if task is not None:
-                try:
-                    await asyncio.wait_for(asyncio.shield(task), _STOP_TIMEOUT_SECONDS)
-                except asyncio.CancelledError:
-                    if not task.cancelled():
-                        raise
-                except TimeoutError:
-                    self._log_stop_timeout(task)
-                    self._close_bound_sockets()
-                    task.cancel()
-                    try:
-                        await asyncio.wait_for(asyncio.shield(task), _CANCEL_TIMEOUT_SECONDS)
-                    except asyncio.CancelledError:
-                        if not task.cancelled():
-                            raise
-                    except TimeoutError:
-                        _logger.warning(
-                            "[App] Uvicorn listener did not finish after cancellation; "
-                            "abandoning listener task"
-                        )
-                    except BaseException:
-                        pass
-                except BaseException:
-                    pass
+                await stop_listener_task(
+                    task,
+                    listener_name="Uvicorn listener",
+                    stop_timeout=_STOP_TIMEOUT_SECONDS,
+                    cancel_timeout=_CANCEL_TIMEOUT_SECONDS,
+                    bound_addresses=self.bound_addresses,
+                    logger=_logger,
+                    on_stop_timeout=self._close_bound_sockets,
+                )
         finally:
             self._ready.set()
 
@@ -136,19 +137,6 @@ class UvicornListener:
             return
         for bound_server in server.servers or ():
             bound_server.close()
-
-    def _log_stop_timeout(self, task: asyncio.Task[None]) -> None:
-        stack = "".join(
-            f"  {frame.f_code.co_filename}:{frame.f_lineno} in {frame.f_code.co_name}\n"
-            for frame in task.get_stack(limit=20)
-        )
-        _logger.warning(
-            "[App] Uvicorn listener stop timed out after %.2fs; "
-            "cancelling listener task (bound_addresses=%s)\n%s",
-            _STOP_TIMEOUT_SECONDS,
-            self.bound_addresses,
-            stack.rstrip(),
-        )
 
     async def _serve(self) -> None:
         try:
@@ -168,9 +156,10 @@ class UvicornListener:
                 ws_ping_interval=20.0,
                 ws_ping_timeout=60.0,
                 timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
-                http=guarded_http_protocol(),
-                ws=guarded_websockets_protocol(),
+                http=self._http_protocol or guarded_http_protocol(),
+                ws=guarded_websockets_protocol() if self._ws_enabled else "none",
                 ws_per_message_deflate=self._ws_per_message_deflate,
+                ssl_context_factory=_fixed_ssl_context(self._ssl_context),
             )
             self._server = _EmbeddedServer(config, self._ready)
             self._server.should_exit = self._stop_requested

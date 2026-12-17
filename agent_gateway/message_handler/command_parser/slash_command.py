@@ -55,10 +55,18 @@ class ModeSubcommand(str, Enum):
     AGENT_WORK_PLAN = "agent.work.plan"
     AGENT_CODE_NORMAL = "agent.code.normal"
     AGENT_CODE_PLAN = "agent.code.plan"
+    MINIMAL = "minimal"
     TEAM_WORK_NORMAL = "team.work.normal"
     TEAM_WORK_PLAN = "team.work.plan"
     TEAM_CODE_NORMAL = "team.code.normal"
     TEAM_CODE_PLAN = "team.code.plan"
+    PTC = "ptc"
+    PTC_WORK = "ptc.work"
+    PTC_CODE = "ptc.code"
+    PTC_WORK_NORMAL = "ptc.work.normal"
+    PTC_WORK_PLAN = "ptc.work.plan"
+    PTC_CODE_NORMAL = "ptc.code.normal"
+    PTC_CODE_PLAN = "ptc.code.plan"
 
 
 _VALID_MODE_LINES: frozenset[str] = frozenset(
@@ -95,6 +103,12 @@ CONTROL_MESSAGE_TEXTS: frozenset[str] = frozenset(
 
 # /join、/exit 的 session_ref 格式：team_<name>_session_<id>
 _SESSION_REF_RE: re.Pattern[str] = re.compile(r'^team_[\w-]+_session_[\w-]+$')
+
+# /persist 允许后续任务正文跨行，两个入口共用同一预编译表达式。
+_PERSIST_COMMAND_RE: re.Pattern[str] = re.compile(
+    r"^/persist(?=$|\s)",
+    re.IGNORECASE,
+)
 
 
 class ParsedControlAction(str, Enum):
@@ -187,7 +201,7 @@ def parse_channel_control_text(text: str) -> ParsedChannelControl:
         return ParsedChannelControl(ParsedControlAction.NONE)
     # /persist 是“创建会话 + 首条任务”的混合命令，任务正文允许换行。
     # 必须先于其它控制命令的单行限制解析。
-    persist_match = re.match(r"^/persist(?=$|\s)", text.strip(), flags=re.IGNORECASE)
+    persist_match = _PERSIST_COMMAND_RE.match(text.strip())
     if persist_match:
         task = text.strip()[persist_match.end():].strip()
         if not task:
@@ -326,7 +340,7 @@ def is_control_like_for_im_batching(text: str) -> bool:
     if not text:
         return False
     # Persist 的任务正文可以换行，但整条消息仍必须绕过 IM 合并窗口。
-    if re.match(r"^/persist(?=$|\s)", text.strip(), flags=re.IGNORECASE):
+    if _PERSIST_COMMAND_RE.match(text.strip()):
         return True
     if "\n" in text:
         return False

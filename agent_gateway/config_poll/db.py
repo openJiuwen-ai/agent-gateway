@@ -5,9 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from agent_gateway.config.enterprise.tables.application_config_models import (
-    POLL_REVISION_TABLES,
-)
+from agent_gateway.storage.revision import POLL_REVISION_TABLES
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +14,8 @@ POLL_TABLES: tuple[str, ...] = (
     "logging_config",
     "log_masking_rule",
     "audit_log_config",
+    "cluster_identity",
+    "content_masking_config",
 )
 if frozenset(POLL_TABLES) != POLL_REVISION_TABLES:
     raise RuntimeError(
@@ -37,7 +37,7 @@ def row_key(table: str, row: dict[str, Any]) -> str:
         return str(row.get("channel_id") or "").strip()
     if table == "log_masking_rule":
         return str(row.get("rule_id") or "").strip()
-    # logging_config / audit_log_config：单文档表
+    # logging_config / audit_log_config / cluster_identity：单文档表
     return str(row.get("id") or "default").strip()
 
 

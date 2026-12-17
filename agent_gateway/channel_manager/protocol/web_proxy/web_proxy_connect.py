@@ -10,7 +10,7 @@ shares that port; the query (then Cookie) selects the sandbox.
 
 The resolver returns a URL string (``http://...`` or ``ws://...``); this
 module is protocol-agnostic and contains no backend-specific
-(e.g. YuanRong) logic. Each proxied request acquires and releases the
+(e.g. ADX) logic. Each proxied request acquires and releases the
 sandbox hold. The listen port does not hold a sandbox.
 """
 
@@ -21,10 +21,11 @@ import hashlib
 import ipaddress
 import logging
 import os
+import ssl
 import time
 import urllib.parse
-import weakref
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from typing import Any
@@ -33,6 +34,7 @@ import aiohttp
 from fastapi import Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
+from agent_gateway.common.security.link_tls import server_tls_enabled
 from agent_gateway.extensions.auth.common import (
     extract_token_from_path_and_headers,
     headers_to_dict,
@@ -56,8 +58,11 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "te",
         "trailers",
         "upgrade",
-        # IAM credentials must not leak into the agent container.
+        # IAM credentials must not leak into the agent container. ``cookie``
+        # is dropped here, then ``_forward_headers`` re-adds what survives
+        # ``_filter_iam_cookies`` (see ``_IAM_COOKIE_NAMES``).
         "authorization",
+        "x-auth",
         "cookie",
         "x-token",
         "x-user-id",
@@ -79,10 +84,13 @@ _TOKEN_QUERY_KEYS = frozenset({"access_token", "token"})
 _WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::", "*"})
 _HTTP_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
-# IAM cookies that must NOT reach the agent container.
-_IAM_COOKIE_NAMES = frozenset(
-    {WEB_PROXY_COOKIE_NAME, WEB_PROXY_USER_COOKIE, "refresh_token"}
-)
+# IAM cookies stripped before the request reaches the agent container.
+# ``access_token`` is deliberately kept so 3rd-party agents can call
+# IAM-protected services (e.g. the DSH knowledge-base service); it is a
+# user-level bearer token the container can replay while valid — accepted.
+# ``refresh_token``/``user_id`` stay stripped: no token renewal, no claiming
+# another user's workspace.
+_IAM_COOKIE_NAMES = frozenset({WEB_PROXY_USER_COOKIE, "refresh_token"})
 
 # Browser query keys never forwarded upstream: the resolver-owned route
 # selectors (``instance``/``tenant_id``/``port``) plus IAM/session params the
@@ -101,24 +109,21 @@ _WEB_PROXY_REFRESH_TTL_SECONDS = 30.0
 _WEB_PROXY_REFRESH_FAILURE_TTL_SECONDS = 5.0
 _WEB_PROXY_REFRESH_CACHE: dict[str, tuple[str, float]] = {}
 _WEB_PROXY_REFRESH_FAILURES: dict[str, float] = {}
-# 锁只在刷新期间需要被共享；用完没有协程引用时由弱引用字典自动回收，
-# 避免按 refresh token 无限累积。
-_WEB_PROXY_REFRESH_LOCKS: weakref.WeakValueDictionary[str, asyncio.Lock] = (
-    weakref.WeakValueDictionary()
-)
+# key -> (lock, users). A lock is dropped as soon as its last user leaves, so
+# the table only holds refresh tokens that are refreshing right now.
+_WEB_PROXY_REFRESH_LOCKS: dict[str, tuple[asyncio.Lock, int]] = {}
 _WEB_PROXY_REFRESH_LOCKS_GUARD = asyncio.Lock()
 
 
-def _append_tail(upstream_url: str, tail: str) -> str:
-    """Join *tail* onto the upstream path; keep existing query as-is.
-
-    YuanRong frontend: ``/serverless/v1/http?instance=&port=&tenant_id=`` plus
-    ``api/foo`` becomes ``/serverless/v1/http/api/foo?instance=&port=&tenant_id=``.
-    """
+def _append_tail(upstream_url: str, tail: str) -> str | None:
+    """Join a decoded browser path while keeping the upstream service prefix."""
     if not tail:
         return upstream_url
     parsed = urllib.parse.urlsplit(upstream_url)
-    path = parsed.path.rstrip("/") + "/" + str(tail).lstrip("/")
+    parts = str(tail).lstrip("/").split("/")
+    if any(part in {".", ".."} for part in parts):
+        return None
+    path = parsed.path.rstrip("/") + "/" + urllib.parse.quote("/".join(parts), safe="/:@!$&'()*+,;=")
     return urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, path, parsed.query, parsed.fragment)
     )
@@ -351,18 +356,32 @@ def _refresh_cache_key(refresh_token: str) -> str:
     return hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
 
 
-async def _refresh_lock_for(key: str) -> asyncio.Lock:
-    """Get the per-refresh-token single-flight lock.
+@asynccontextmanager
+async def _refresh_lock(key: str) -> AsyncIterator[None]:
+    """Hold the per-refresh-token single-flight lock, then release its slot.
 
     The guard only protects dictionary access and is never held during the
     network call, so one slow refresh cannot block other users or agent ports.
+    Reference counting keeps a waiting refresh on the same lock object; the
+    entry is removed once the last user exits, which bounds the table by the
+    number of refreshes in flight instead of the number of tokens ever seen.
     """
     async with _WEB_PROXY_REFRESH_LOCKS_GUARD:
-        lock = _WEB_PROXY_REFRESH_LOCKS.get(key)
-        if lock is None:
-            lock = asyncio.Lock()
-            _WEB_PROXY_REFRESH_LOCKS[key] = lock
-        return lock
+        entry = _WEB_PROXY_REFRESH_LOCKS.get(key)
+        lock, users = entry if entry is not None else (asyncio.Lock(), 0)
+        _WEB_PROXY_REFRESH_LOCKS[key] = (lock, users + 1)
+    try:
+        async with lock:
+            yield
+    finally:
+        async with _WEB_PROXY_REFRESH_LOCKS_GUARD:
+            entry = _WEB_PROXY_REFRESH_LOCKS.get(key)
+            if entry is not None and entry[0] is lock:
+                remaining = entry[1] - 1
+                if remaining > 0:
+                    _WEB_PROXY_REFRESH_LOCKS[key] = (lock, remaining)
+                else:
+                    _WEB_PROXY_REFRESH_LOCKS.pop(key, None)
 
 
 async def _refresh_web_proxy_token(
@@ -388,8 +407,7 @@ async def _refresh_web_proxy_token(
     if failure_until is not None and failure_until > now:
         return None
 
-    lock = await _refresh_lock_for(key)
-    async with lock:
+    async with _refresh_lock(key):
         now = time.monotonic()
         cached = _WEB_PROXY_REFRESH_CACHE.get(key)
         if cached is not None and cached[1] > now:
@@ -510,17 +528,59 @@ async def _authenticate_web_proxy(
     return uid, token or None
 
 
-def new_web_proxy_client_session(*, force_close: bool = False) -> aiohttp.ClientSession:
+def _same_peer(target: urllib.parse.SplitResult, current: Any) -> bool:
+    """Compare effective peers, treating an omitted port as the scheme default."""
+    return target.hostname == current.host and (target.port or 443) == (current.port or 443)
+
+
+def _web_proxy_tls_trace() -> aiohttp.TraceConfig:
+    trace = aiohttp.TraceConfig()
+
+    async def require_tls(_session, _context, params) -> None:
+        if params.url.scheme not in {"https", "wss"}:
+            raise aiohttp.ClientConnectionError("web-proxy TLS requires an HTTPS or WSS URL")
+
+    async def check_redirect(_session, _context, params) -> None:
+        location = params.response.headers.get("Location") or params.response.headers.get("URI")
+        if not location:
+            return
+        try:
+            target = urllib.parse.urlsplit(urllib.parse.urljoin(str(params.url), location))
+            protected = target.scheme in {"https", "wss"}
+            same_peer = _same_peer(target, params.url)
+        except ValueError:
+            params.response.close()
+            raise aiohttp.ClientConnectionError("invalid web-proxy TLS redirect") from None
+        if not protected:
+            params.response.close()
+            raise aiohttp.ClientConnectionError("web-proxy TLS redirect to plaintext refused")
+        if not same_peer:
+            params.response.close()
+            raise aiohttp.ClientConnectionError("web-proxy TLS redirect to a different peer refused")
+
+    trace.on_request_start.append(require_tls)
+    trace.on_request_redirect.append(check_redirect)
+    return trace
+
+
+def new_web_proxy_client_session(
+    *, force_close: bool = False, ssl_context: ssl.SSLContext | None = None,
+) -> aiohttp.ClientSession:
     """Shared southbound session: no cookie storage, no auto-decompress.
 
     ``DummyCookieJar`` stops cross-user cookie replay; ``auto_decompress=False``
     keeps the upstream-encoded bytes so the proxy can pass ``Content-Encoding``
     through unchanged and the rebuilt headers match the bytes actually sent.
     """
-    connector = aiohttp.TCPConnector(force_close=True) if force_close else None
+    connector = None
+    if force_close or ssl_context is not None:
+        connector = aiohttp.TCPConnector(
+            force_close=force_close, ssl=ssl_context if ssl_context is not None else True,
+        )
     return aiohttp.ClientSession(
         cookie_jar=aiohttp.DummyCookieJar(),
         connector=connector,
+        trace_configs=[_web_proxy_tls_trace()] if ssl_context is not None else None,
         auto_decompress=False,
         timeout=aiohttp.ClientTimeout(
             total=None,
@@ -538,7 +598,7 @@ async def _ensure_proxy_session(channel: Any) -> aiohttp.ClientSession:
 async def _ensure_http_proxy_session(channel: Any) -> aiohttp.ClientSession:
     """HTTP session that closes the socket after each response.
 
-    YuanRong returns an empty 404 for the second request on a keep-alive
+    An upstream proxy may return an empty 404 for the second request on a keep-alive
     connection; see ``WebChannel.ensure_web_proxy_http_session`` for the
     force_close rationale. WebSocket must keep using
     :func:`_ensure_proxy_session`.
@@ -579,7 +639,7 @@ def _is_loopback_host(host: str) -> bool:
 
 
 def _filter_iam_cookies(cookie_header: str) -> str:
-    """Drop IAM cookies; keep the agent's own session cookies."""
+    """Drop the IAM cookies in ``_IAM_COOKIE_NAMES``; keep the rest."""
     kept: list[str] = []
     for chunk in (cookie_header or "").split(";"):
         name = chunk.split("=", 1)[0].strip()
@@ -681,7 +741,7 @@ def _forward_headers(
         if low in _HOP_BY_HOP_HEADERS:
             continue
         forwarded[key] = value
-    # YuanRong sets X-Forwarded-Proto; OpenClaw then requires a trusted
+    # The upstream proxy sets X-Forwarded-Proto; OpenClaw then requires a trusted
     # proxy plus a non-loopback client address that is not the sandbox
     # host's own IP (same-host curls use GATEWAY_HOST and get 403).
     peer = client_host.strip()
@@ -707,7 +767,7 @@ def _forward_ws_headers(
     client_host: str = "",
     user_id: str = "",
 ) -> dict[str, str]:
-    """Headers for the upstream WS handshake (YuanRong → OpenClaw)."""
+    """Headers for the upstream WS handshake (Gateway → OpenClaw)."""
     forwarded = _forward_headers(headers, client_host=client_host, user_id=user_id)
     for key in list(forwarded):
         if key.lower().startswith("sec-websocket-"):
@@ -727,7 +787,8 @@ def _forward_ws_headers(
             host = str(os.environ.get("GATEWAY_HOST") or "").strip()
             port = str(os.environ.get("WEB_PORT") or "19000").strip()
             if host:
-                origin = f"http://{host}:{port}"
+                scheme = "https" if server_tls_enabled("web") else "http"
+                origin = f"{scheme}://{host}:{port}"
         if origin:
             forwarded["Origin"] = origin
     return forwarded

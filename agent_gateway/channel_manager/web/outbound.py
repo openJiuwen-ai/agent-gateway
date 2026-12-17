@@ -17,6 +17,24 @@ logger = logging.getLogger(__name__)
 # Agent ``session.create`` rejects params.session_id (restore via session.switch).
 _METHODS_WITHOUT_PARAM_SESSION_ID = frozenset({"session.create"})
 
+# Session-agnostic read RPCs that may be called without a client session. Sharing
+# one per-user route session keeps a full runtime scope from blocking reads such
+# as ``session.list`` / ``team.list`` (the latter already calls bind_param=False).
+_SHARED_ROUTE_READ_METHODS = frozenset(
+    {
+        "session.list",
+        "session.archived.list",
+        "project.list",
+        "project.pinned_sessions",
+        "project.info",
+        "project.get_sessions",
+        "project.get_cron_sessions",
+        "config.get",
+        "models.list",
+        "locale.get_conf",
+    }
+)
+
 
 def _shared_user_route_session_id(params: dict[str, Any]) -> str:
     """没有客户端会话号的 HTTP 请求按用户共用一条路由会话。
@@ -53,7 +71,9 @@ def bind_http_session(
     # 不往 params 写会话号的调用只需要路由亲和。按用户复用，避免每次请求占一个名额。
     shared_sid = ""
     if not client_sid and (
-        str(method).startswith("agent_templates.") or not bind_param
+        str(method).startswith("agent_templates.")
+        or not bind_param
+        or method in _SHARED_ROUTE_READ_METHODS
     ):
         shared_sid = _shared_user_route_session_id(out)
     envelope = client_sid or shared_sid or f"webhttp_{uuid.uuid4().hex[:12]}"
@@ -62,6 +82,11 @@ def bind_http_session(
             out["session_id"] = client_sid
         else:
             out.pop("session_id", None)
+        return envelope, out
+    if shared_sid and method in _SHARED_ROUTE_READ_METHODS:
+        # 会话无关的只读调用只复用路由亲和，不把共享会话号写进 params，
+        # 否则 Agent 会把列表请求当成单会话查询。
+        out.pop("session_id", None)
         return envelope, out
     if not client_sid:
         out.setdefault("session_id", envelope)
@@ -132,6 +157,7 @@ class _HttpOutboundBase:
     """Shared fields for JSON / SSE HTTP outbounds."""
 
     is_http_outbound = True
+    _frames: asyncio.Queue[dict[str, Any] | None]
 
     def __init__(
         self,
@@ -198,7 +224,13 @@ class _HttpOutboundBase:
             self.accept_frame(frame)
 
     async def close(self) -> None:
+        if self.closed:
+            return
         self.closed = True
+        try:
+            self._frames.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
 
 
 class HttpJsonOutbound(_HttpOutboundBase):
@@ -208,13 +240,15 @@ class HttpJsonOutbound(_HttpOutboundBase):
         super().__init__(**kwargs)
         self._frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=256)
 
-    def accept_frame(self, frame: dict[str, Any]) -> None:
+    def accept_frame(self, frame: dict[str, Any]) -> bool:
         if self.closed:
-            return
+            return False
         try:
             self._frames.put_nowait(frame)
         except asyncio.QueueFull:  # pragma: no cover
             logger.warning("[WebHTTP] HttpJsonOutbound queue full; dropping frame")
+            return False
+        return True
 
     async def wait_response(
         self,
@@ -302,16 +336,6 @@ class HttpJsonOutbound(_HttpOutboundBase):
                         "payload": payload,
                     }
 
-    async def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            self._frames.put_nowait(None)
-        except asyncio.QueueFull:
-            pass
-
-
 class HttpSseOutbound(_HttpOutboundBase):
     """Queue outbound frames for SSE / history aggregation consumers."""
 
@@ -338,9 +362,9 @@ class HttpSseOutbound(_HttpOutboundBase):
                 return
             yield frame
 
-    def accept_frame(self, frame: dict[str, Any]) -> None:
+    def accept_frame(self, frame: dict[str, Any]) -> bool:
         if self.closed:
-            return
+            return False
         try:
             self._frames.put_nowait(frame)
         except asyncio.QueueFull:
@@ -348,6 +372,8 @@ class HttpSseOutbound(_HttpOutboundBase):
                 "[WebHTTP] HttpSseOutbound queue full outbound_id=%s; dropping frame",
                 self.outbound_id,
             )
+            return False
+        return True
 
     async def iter_sse_frames(
         self,
@@ -371,6 +397,8 @@ class HttpSseOutbound(_HttpOutboundBase):
         last_frame_at = loop.time()
         ping = max(float(keepalive), 0.5)
         while True:
+            if self.closed and self._frames.empty():
+                return
             now = loop.time()
             remaining = (deadline - now) if deadline is not None else None
             if remaining is not None and remaining <= 0:
@@ -416,12 +444,3 @@ class HttpSseOutbound(_HttpOutboundBase):
                 yield frame
                 if _is_sse_end_frame(frame, req_id):
                     return
-
-    async def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            self._frames.put_nowait(None)
-        except asyncio.QueueFull:
-            pass

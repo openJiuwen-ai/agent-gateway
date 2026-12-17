@@ -1,5 +1,7 @@
 <h1 align="center">Agent Gateway</h1>
 
+Web 控制服务启动不等待执行 SDK 或旧定时任务的模型迁移。迁移最多尝试三次，远端模型目录每次等待最多三秒；仍不可用时保留旧任务的 `model_name` 转发语义，并只启动一次调度器，兼容旧 AgentServer。修改和立即执行请求最多等待启动五秒，超时、启动失败或关闭时返回 `SERVICE_UNAVAILABLE`。扩展若在模块导入、初始化阶段不使用 SDK，可在清单中声明 `requires_sdk: false`；省略时保留原有 SDK 和日志初始化顺序。认证、加密、存储及选定的南向客户端仍在 Web 接收请求前完成初始化。延迟登记的回调保持原顺序，实际触发已登记事件时等待 SDK 就绪。
+
 <p align="center">
   <strong>所有客户端到 Agent 的统一网关：多频道接入、请求路由与调度</strong>
 </p>
@@ -38,7 +40,7 @@ Gateway 以独立 Python 包 `agent-gateway` 构建和运行，提供两个入�
 | 安全防护 | WebSocket Origin 校验、user_id 白名单、显式剔除客户端伪造的认证键，凭据只从已认证频道转发 |
 | 协议桥接 | ACP、A2A、SSH relay 与 web proxy 频道复用同一套路由层 |
 | 健康检查与心跳 | 周期性健康检查与心跳让 Gateway / AgentServer 状态可观测，便于守护进程拉起异常的一半 |
-| 多实例隔离 | `JIUWENSWARM_HOME` / `JIUWENSWARM_DATA_DIR` 隔离工作区，工作区锁避免两个 Gateway 服务同一实例 |
+| 多实例隔离 | `AGENT_GATEWAY_HOME` / `AGENT_GATEWAY_DATA_DIR` 隔离工作区，工作区锁避免两个 Gateway 服务同一实例 |
 
 ## 附件与文件引用
 
@@ -53,6 +55,8 @@ UTF-8 文本和代码可直接展开：每个文件默认最多 128 KiB 正文�
 `MessageHandler.resolve_at_file_references` 保留 `max_file_size` 参数，并新增仅关键字参数 `max_total_inline_bytes`。`max_file_size=None` 仅取消单文件限制，消息总预算仍然有效。这些限制不是模型 token 上限保证。
 
 ## 相关文档
+
+- [AG-UI 接入指南](docs/zh/AG-UI.md) —— Gateway 侧配置、会话与应用工具闭环
 
 - [文档导航](docs/README.md) —— 教程、操作指南、参考与架构说明
 - [示例](examples/README.md) —— 可运行的 Mock AgentServer 示例
@@ -81,6 +85,8 @@ uv run agent-gateway --help
 
 三方依赖已在 `pyproject.toml` 中完整声明；本包不依赖 `workswarm`，可独立安装运行。
 
+个人版和非企业版 AgentOS 使用默认安装。所有企业版部署均需安装额外依赖：`uv sync --extra enterprise`（wheel 安装时使用 `agent-gateway[enterprise]`）。
+
 若 `uv sync` 因网络失败或过慢，可先配置镜像：
 
 ```bash
@@ -107,7 +113,7 @@ uv run jiuwenswarm-agentserver --port 18092
 
 ```bash
 # 为本实例隔离工作区
-export JIUWENSWARM_HOME="$PWD/.local-home"
+export AGENT_GATEWAY_HOME="$PWD/.local-home"
 
 # 下游 AgentServer 与上游 WebChannel
 export AGENT_SERVER_HOST=127.0.0.1
@@ -124,7 +130,7 @@ uv run agent-gateway --port 19000
 - `Uvicorn running on http://127.0.0.1:19000` —— WebChannel 就绪
 - `[Cron] loaded N job(s) from ...` / `background_cleanup: started ...` —— cron 与后台清理启动
 
-若出现 `[App] Another Gateway is already serving this workspace`，说明同一工作区已有 Gateway 在运行，需先停止旧进程或更换 `JIUWENSWARM_HOME`。
+若出现 `[App] Another Gateway is already serving this workspace`，说明同一工作区已有 Gateway 在运行，需先停止旧进程或更换 `AGENT_GATEWAY_HOME`。
 
 完整自包含流程（Mock 下游 + `chat.send` 往返）见[快速开始](docs/zh/tutorial/01-quick-start.md)。
 
@@ -161,17 +167,19 @@ Gateway 不承担 Agent 执行：所有涉及工作区、模型凭据与工具�
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `JIUWENSWARM_HOME` | `~` | 工作区根目录，实例目录为 `.jiuwenswarm` |
-| `JIUWENSWARM_DATA_DIR` | 未设置 | 多实例隔离用的数据目录 |
+| `AGENT_GATEWAY_HOME` | `~` | 工作区根目录，实例目录为 `.jiuwenswarm` |
+| `AGENT_GATEWAY_DATA_DIR` | 未设置 | 多实例隔离用的数据目录 |
 | `AGENT_SERVER_URL` | 自动拼接 | AgentServer WebSocket URL（优先级最高） |
 | `AGENT_SERVER_HOST` / `AGENT_SERVER_PORT` | `127.0.0.1` / `18092` | 未设置 URL 时用于拼接 `ws://host:port` |
 | `WEB_HOST` / `WEB_PORT` / `WEB_PATH` | `127.0.0.1` / `19000` / `/ws` | WebChannel（uvicorn）监听地址 |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | `127.0.0.1` / `19001` | TUI 路由监听地址 |
 | `AGENT_CONNECT_RETRY` / `AGENT_CONNECT_RETRY_INTERVAL` | `20` / `3` | 下游连接重试次数 / 间隔（秒） |
 
+环境变量见[命令行与环境变量参考](docs/zh/reference/cli-and-environment.md)；仓库根目录的 `.env.example` 是独立部署时的配置模板。与 JiuwenSwarm AgentServer 一起部署时，请确保两边使用相同的数据目录和密钥。
+
 ### config.yaml
 
-配置文件位于 `$JIUWENSWARM_HOME/.jiuwenswarm/config/config.yaml`。首次独立启动时，Gateway 会在文件缺失时安装自带模板，保留已有用户配置。如需显式关闭所有 IM 频道：
+配置文件位于 `$AGENT_GATEWAY_HOME/.jiuwenswarm/config/config.yaml`。首次独立启动时，Gateway 会在文件缺失时安装自带模板，保留已有用户配置。如需显式关闭所有 IM 频道：
 
 ```yaml
 channels: {}

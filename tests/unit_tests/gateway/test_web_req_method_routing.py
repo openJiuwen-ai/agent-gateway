@@ -5,6 +5,7 @@
 import json
 
 import pytest
+from e2a.message import ReqMethod
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.req_method_routing import (
@@ -12,6 +13,8 @@ from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_FORWARD,
     ROUTE_FORWARD_UNKNOWN,
     ROUTE_LOCAL,
+    UNKNOWN_METHOD_FORWARD,
+    UNKNOWN_METHOD_LOCAL,
     route_req_method,
 )
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
@@ -63,8 +66,24 @@ def test_channel_config_sync_is_denied_even_if_marked_forward():
     )
 
 
-def test_channels_without_local_registry_keep_strict_behavior():
-    assert route_req_method("feature.new", forward_methods=set(), local_methods=None) == ROUTE_LOCAL
+def test_channel_declaring_local_policy_keeps_unknown_method_local():
+    assert (
+        route_req_method(
+            "feature.new", forward_methods=set(), local_methods=set(),
+            unknown_method=UNKNOWN_METHOD_LOCAL,
+        )
+        == ROUTE_LOCAL
+    )
+
+
+def test_forward_policy_defaults_to_passthrough():
+    assert (
+        route_req_method(
+            "feature.new", forward_methods=set(), local_methods=set(),
+            unknown_method=UNKNOWN_METHOD_FORWARD,
+        )
+        == ROUTE_FORWARD_UNKNOWN
+    )
 
 
 def test_env_switch_disables_passthrough(monkeypatch):
@@ -94,6 +113,10 @@ def test_personal_edition_does_not_register_team_control(monkeypatch):
 
     monkeypatch.setattr(edition, "is_enterprise", lambda: False)
     assert WebChannel._parse_req_method("team.create") is None
+
+
+def test_known_method_uses_registered_member():
+    assert WebChannel._parse_req_method(ReqMethod.CHAT_SEND.value) is ReqMethod.CHAT_SEND
 
 
 def test_enterprise_edition_registers_team_control(monkeypatch):

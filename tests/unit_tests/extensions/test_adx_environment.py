@@ -419,6 +419,48 @@ async def test_wait_running_honors_probe_deadline_beyond_connect_timeout(monkeyp
         await client.close()
 
 
+@pytest.mark.asyncio
+async def test_wait_running_poll_uses_shared_jitter(monkeypatch, tmp_path):
+    cfg = config(monkeypatch, tmp_path)
+    client = AdxControlClient(cfg)
+    client.get_agent_info = AsyncMock(side_effect=[{'status': 'creating'}, {'status': 'running'}])
+    sleep = AsyncMock()
+    monkeypatch.setattr(
+        'agent_gateway.extensions.adx.control_client.jittered_delay',
+        lambda base: base * 1.5,
+    )
+    monkeypatch.setattr('agent_gateway.extensions.adx.control_client.asyncio.sleep', sleep)
+    try:
+        deadline = asyncio.get_running_loop().time() + 10
+        assert await client.wait_until_running('test-alice', deadline=deadline) == {'status': 'running'}
+        interval = cfg.router.probes.wait_running_interval_seconds
+        sleep.assert_awaited_once_with(interval * 1.5)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_wait_running_poll_never_sleeps_past_deadline(monkeypatch, tmp_path):
+    cfg = config(monkeypatch, tmp_path)
+    client = AdxControlClient(cfg)
+    client.get_agent_info = AsyncMock(side_effect=[{'status': 'creating'}, {'status': 'running'}])
+    sleep = AsyncMock()
+    monkeypatch.setattr(
+        'agent_gateway.extensions.adx.control_client.jittered_delay',
+        lambda _base: 100.0,
+    )
+    monkeypatch.setattr('agent_gateway.extensions.adx.control_client.asyncio.sleep', sleep)
+    try:
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        deadline = started + 0.05
+        assert await client.wait_until_running('test-alice', deadline=deadline) == {'status': 'running'}
+        delay = sleep.await_args.args[0]
+        assert 0 <= delay <= deadline - started
+    finally:
+        await client.close()
+
+
 def test_built_in_prepared_local_rootfs_and_image_environment(monkeypatch, tmp_path):
     from dataclasses import replace
 
@@ -448,15 +490,32 @@ def test_built_in_prepared_local_rootfs_and_image_environment(monkeypatch, tmp_p
     }
 
 
-def test_declared_runtime_credential_requires_a_launch_value(monkeypatch):
-    from agent_gateway.common import runtime_settings
+@pytest.mark.asyncio
+@pytest.mark.parametrize('runtime_class', ['supervisor', 'runsc'])
+async def test_builtin_launch_injects_sdk_token_without_receiver_conversion(
+    monkeypatch, tmp_path, runtime_class,
+):
+    from dataclasses import replace
 
-    monkeypatch.setattr(runtime_settings, "runtime_settings",
-                        lambda: {"credentials": {"EXAMPLE_SOURCE": "EXAMPLE_TARGET"}})
-    monkeypatch.delenv("EXAMPLE_SOURCE", raising=False)
-
-    with pytest.raises(ValueError, match="EXAMPLE_SOURCE is missing for EXAMPLE_TARGET"):
-        runtime_settings.prepare_runtime_environment()
+    launch = {'process': {'commands': [['python', '-m', 'jiuwenswarm.server.app_agentserver']]},
+              'env': {'ADX_TOKEN': 'stale-sdk-token'}}
+    client = AdxControlClient(replace(config(monkeypatch, tmp_path),
+                                     runtime_class=runtime_class, builtin_launch=launch))
+    try:
+        body = client._creation_body('test', 'alice', '/users/alice', {}, {}, [], builtin=True)
+        assert body['env']['ADX_TOKEN'] == 'platform-secret'
+        settings = json.loads(body['env']['JIUWENSWARM_RUNTIME_SETTINGS'])
+        assert not settings.get('credentials')
+        assert {'ADX_TOKEN', 'JIUWENSWARM_ADX_NODE_INGRESS_URL',
+                'JIUWENSWARM_ADX_NODE_CONTEXT_FILE'} <= set(settings['preserve_env'])
+        sandbox = json.loads(body['env']['JIUWENSWARM_AGENTOS_SANDBOX_CONFIG'])
+        assert sandbox['managed_connection']['context_file_env'] == 'JIUWENSWARM_ADX_NODE_CONTEXT_FILE'
+        custom = client._creation_body('test', 'third', '/users/alice',
+                                       {'rootfs': {'imageurl': 'custom:1'}}, {}, [], builtin=False)
+        assert 'ADX_TOKEN' not in custom['env']
+        assert custom.get('process') != launch['process']
+    finally:
+        await client.close()
 
 
 def test_third_party_web_port_is_published_only_when_requested(monkeypatch, tmp_path):

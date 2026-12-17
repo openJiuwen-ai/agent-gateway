@@ -12,16 +12,13 @@ from weakref import ref
 
 import pytest
 
-from agent_gateway.channel_manager.base import RobotMessageRouter
-from agent_gateway.channel_manager.web.web_connect import (
-    WebChannel,
-    WebChannelConfig,
-)
+from agent_gateway.channel_manager.web.web_connect import WebChannel
 from agent_gateway.routing import base_ws_channel
+from tests.unit_tests.channel._web_channel_factory import make_web_channel
 
 
 def _channel() -> WebChannel:
-    return WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    return make_web_channel()
 
 
 @pytest.mark.asyncio

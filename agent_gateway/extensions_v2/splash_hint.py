@@ -32,7 +32,21 @@ def _installed(config: GatewayExtensionConfig | None, what: str,
         return []
     predicate = declares(config)
     providers: list[str] = []
-    for root in discover_package_roots(config.install_dir):
+    from agent_gateway.common.extension_packages import PreparedPackages
+
+    policy = PreparedPackages(config.install_dir)
+    if policy.prepared:
+        roots = [
+            policy.directory / row["package_id"] / row["version"]
+            for row in policy.state.read().get("packages", ())
+            if row.get("domain") == DOMAIN_GATEWAY and row.get("enabled")
+            and row["package_id"] not in policy.reserved
+        ]
+        roots = list(policy.selected(roots))
+        roots.extend(root for root, item in policy.roots if item["domain"] == DOMAIN_GATEWAY)
+    else:
+        roots = discover_package_roots(config.install_dir)
+    for root in roots:
         try:
             manifest = read_package_manifest(root)
             if manifest["domain"] != DOMAIN_GATEWAY:

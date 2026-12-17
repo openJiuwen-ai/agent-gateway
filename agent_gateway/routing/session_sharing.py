@@ -11,9 +11,13 @@ import uuid
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import dataclass, field
-from typing import Optional
 
-from agent_gateway.routing.keys import ChannelKey, DeliveryTarget, IdentityKey, RoutingKey
+from agent_gateway.routing.keys import (
+    ChannelKey,
+    DeliveryTarget,
+    IdentityKey,
+    RoutingKey,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +80,14 @@ class Subscription:
     def is_godview(self) -> bool:
         return self.member_name == SubRole.GODVIEW
 
+    def matches_identity(
+        self,
+        channel_id: str,
+        app_id: str,
+        user_id: str,
+    ) -> bool:
+        return self.identity == IdentityKey(channel_id, app_id, user_id)
+
 
 # ── LogicalTarget ──────────────────────────────────────────────
 # V1 概念：线协议上的逻辑投递目标，由 AgentServer team_helpers 产出，经 E2A metadata 传到 Gateway。
@@ -119,7 +131,7 @@ class RoutingTarget:
     delivery: DeliveryTarget | None = None   # 物理地址（容器级，与 routing_keys 配对）
 
     @classmethod
-    def from_logical(cls, target: LogicalTarget) -> "RoutingTarget":
+    def from_logical(cls, target: LogicalTarget) -> RoutingTarget:
         return cls(
             intent=target.intent,
             member_names=target.member_names,
@@ -181,7 +193,7 @@ class SessionSharingRegistry:
         )
         return sub
 
-    async def unregister(self, sub_id: str) -> Optional[_UnregisterResult]:
+    async def unregister(self, sub_id: str) -> _UnregisterResult | None:
         """按 sub_id 精确移除一条订阅."""
         async with self._lock:
             for sid, members in self._subs.items():
@@ -273,15 +285,11 @@ class SessionSharingRegistry:
                 for mname, subs in list(members.items()):
                     if member_name and mname != member_name:
                         continue
-                    removed = []
-                    for s in subs:
-                        if s.routing_key.channel_id != channel_id:
-                            continue
-                        if s.routing_key.app_id != app_id:
-                            continue
-                        if s.routing_key.user_id != user_id:
-                            continue
-                        removed.append(s)
+                    removed = [
+                        s
+                        for s in subs
+                        if s.matches_identity(channel_id, app_id, user_id)
+                    ]
                     for s in removed:
                         subs.remove(s)
                         slot_freed = not subs
@@ -298,6 +306,26 @@ class SessionSharingRegistry:
         return results
 
     # ── 查询 ──
+
+    def _iter_member_subscriptions(
+        self,
+        *,
+        session_id: str | None = None,
+        member_name: str | None = None,
+    ):
+        """遍历非 GodView 的真实席位订阅，产出 ``(session_id, member_name, sub)``。"""
+        sessions = (
+            ((session_id, self._subs.get(session_id, {})),)
+            if session_id is not None
+            else self._subs.items()
+        )
+        for sid, members in sessions:
+            for mname, subs in members.items():
+                if member_name and mname != member_name:
+                    continue
+                for sub in subs:
+                    if not sub.is_godview:
+                        yield sid, mname, sub
 
     def lookup_member(self, session_id: str, member_name: str) -> list[Subscription]:
         """取某 session 下某 member 的所有订阅."""
@@ -321,23 +349,14 @@ class SessionSharingRegistry:
         与注销方法共享命中范围，确保"校验放行的订阅"恰是"将被注销的订阅"。
         返回的 Subscription 可读 routing_key.agent_ref.id 反查真实 team_name。
         """
-        results: list[Subscription] = []
-        members = self._subs.get(session_id, {})
-        for mname, subs in members.items():
-            if member_name and mname != member_name:
-                continue
-            for s in subs:
-                if s.is_godview:
-                    continue
-                rk = s.routing_key
-                if rk.channel_id != channel_id:
-                    continue
-                if rk.app_id != app_id:
-                    continue
-                if rk.user_id != user_id:
-                    continue
-                results.append(s)
-        return results
+        return [
+            sub
+            for _sid, _mname, sub in self._iter_member_subscriptions(
+                session_id=session_id,
+                member_name=member_name,
+            )
+            if sub.matches_identity(channel_id, app_id, user_id)
+        ]
 
     def lookup_by_container(
         self, channel_id: str, app_id: str, container_id: str,
@@ -355,63 +374,40 @@ class SessionSharingRegistry:
         """
         if not container_id:
             return []
-        results: list[tuple[str, str, Subscription]] = []
-        for sid, members in self._subs.items():
-            for mname, subs in members.items():
-                for s in subs:
-                    if s.is_godview:
-                        continue
-                    if s.routing_key.channel_id != channel_id:
-                        continue
-                    if s.routing_key.app_id != app_id:
-                        continue
-                    if s.delivery.get_container_id() == container_id:
-                        results.append((sid, mname, s))
-        return results
+        target_channel = ChannelKey(channel_id, app_id)
+        return [
+            (sid, mname, sub)
+            for sid, mname, sub in self._iter_member_subscriptions()
+            if sub.routing_key.channel_key == target_channel
+            and sub.delivery.get_container_id() == container_id
+        ]
 
     def resolve_member_by_user(
         self, channel_id: str, app_id: str, user_id: str,
         chat_id: str = "",
-    ) -> Optional[tuple[str, str]]:
+    ) -> tuple[str, str] | None:
         """按物理用户信息反查 (session_id, member_name)。
 
         用于 MessageHandler 请求侧自动补 member_name。
         若同一用户在多个 chat 下有不同席位（如私聊 reviewer-1 / 群聊 reviewer-2），
         通过 chat_id 精确匹配当前对话应有的 member_name。
         """
-        # 第一遍：精确匹配 chat_id（群聊/私聊各自的上下文）
+        # 单遍扫描：优先返回精确匹配 chat_id 的订阅，同时记录首条兜底匹配。
         # GodView 是系统自动注册的外部调用者伪 member，不是 /join 认领的真实席位，
         # 不应被反查命中（否则会注入 member_name=GodView 触发 $GodView 前缀，
         # team 把它当 member 去 interact → human_agent_not_enabled）。
-        if chat_id:
-            for sid, members in self._subs.items():
-                for _mname, subs in members.items():
-                    for s in subs:
-                        if s.is_godview:
-                            continue
-                        rk = s.routing_key
-                        if (
-                            rk.channel_id == channel_id
-                            and rk.app_id == app_id
-                            and rk.user_id == user_id
-                        ):
-                            _cid = getattr(s.delivery, "get_container_id", lambda: "")()
-                            if _cid == chat_id:
-                                return (sid, s.member_name)
-        # 第二遍：兜底匹配（无 chat_id 或不匹配时回退）
-        for sid, members in self._subs.items():
-            for _mname, subs in members.items():
-                for s in subs:
-                    if s.is_godview:
-                        continue
-                    rk = s.routing_key
-                    if (
-                        rk.channel_id == channel_id
-                        and rk.app_id == app_id
-                        and rk.user_id == user_id
-                    ):
-                        return (sid, s.member_name)
-        return None
+        fallback: tuple[str, str] | None = None
+        for sid, mname, sub in self._iter_member_subscriptions():
+            if not sub.matches_identity(channel_id, app_id, user_id):
+                continue
+            if fallback is None:
+                fallback = (sid, mname)
+            if not chat_id:
+                return fallback
+            container_id = getattr(sub.delivery, "get_container_id", lambda: "")()
+            if container_id == chat_id:
+                return (sid, mname)
+        return fallback
 
 
 # ── 响应分发入口 ──────────────────────────────────────────────
@@ -545,7 +541,7 @@ class SessionDispatcher:
             return False
         try:
             await asyncio.wait_for(channel.send(msg), timeout=10.0)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(
                 "[dispatch] session live send timed out after 10s: app_id=%s session_id=%s",
                 app_id,
@@ -583,7 +579,7 @@ class SessionDispatcher:
     @staticmethod
     def _group_by_container(
         subs: list[Subscription],
-    ) -> list[tuple["_ContainerKey", DeliveryTarget, list[Subscription]]]:
+    ) -> list[tuple[_ContainerKey, DeliveryTarget, list[Subscription]]]:
         """按物理容器分组订阅，同一容器合并为一次投递.
 
         返回 [(container_key, delivery, [subs...]), ...]——delivery 取该组首条订阅的
@@ -606,7 +602,7 @@ class SessionDispatcher:
         msg,
         target: LogicalTarget,
         group_subs: list[Subscription],
-        container_key: "_ContainerKey",
+        container_key: _ContainerKey,
         channel_manager,
     ) -> bool:
         """向单个物理容器发送一条消息（组装 RoutingTarget 后调 channel.send）.
@@ -658,7 +654,7 @@ class SessionDispatcher:
                     channel.send(msg, routing_target=routing_target),
                     timeout=10.0,
                 )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             if operation is not None:
                 operation.record_outcome("incomplete", reason="fanout_timeout")
             logger.error(

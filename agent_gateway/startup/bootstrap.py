@@ -17,12 +17,12 @@ def configure_process_logging(mark: StageMarker) -> None:
     """Configure third-party logging before Gateway logging."""
     import logging
     from agent_gateway.common.openjiuwen_logging import (
-        configure_openjiuwen_core_logging,
         configure_openjiuwen_runtime_logging,
     )
 
     configure_openjiuwen_runtime_logging()
-    configure_openjiuwen_core_logging(suppress_level=logging.CRITICAL)
+    # Core logging is configured before the first SDK consumer. Importing it
+    # here imports the execution SDK before the Web control listener exists.
     mark("third_party_logging_pinned")
 
     from agent_gateway.common.logging_setup import setup_gateway_logger
@@ -33,14 +33,14 @@ def configure_process_logging(mark: StageMarker) -> None:
 
 def prepare_group_workspace(mark: StageMarker) -> None:
     """Prepare workspace resources unless the parent already prepared them."""
-    import os
+    from agent_gateway.common import env_names
     from agent_gateway.common.paths import (
         cleanup_stale_openjiuwen_descs,
         prepare_runtime_workspace,
     )
 
     cleanup_stale_openjiuwen_descs()
-    if os.environ.get("JIUWENSWARM_RUNTIME_WORKSPACE_READY") != "1":
+    if env_names.get(env_names.RUNTIME_WORKSPACE_READY) != "1":
         prepare_runtime_workspace(cleanup_stale_descs=False)
     mark("runtime_workspace_ready")
 

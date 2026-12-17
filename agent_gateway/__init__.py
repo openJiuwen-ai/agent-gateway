@@ -16,11 +16,13 @@ from typing import TYPE_CHECKING, Any
 
 from agent_gateway.common.protocol_compat import (
     ensure_gateway_event_types,
+    ensure_gateway_modes,
     ensure_gateway_req_methods,
 )
 
 ensure_gateway_req_methods()
 ensure_gateway_event_types()
+ensure_gateway_modes()
 
 if TYPE_CHECKING:  # 静态分析(mypy/IDE)仍然可见全部导出名
     from agent_gateway.channel_manager import ChannelManager

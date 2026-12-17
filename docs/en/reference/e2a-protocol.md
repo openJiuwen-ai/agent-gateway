@@ -47,6 +47,26 @@ Business requests already sent are never replayed automatically, avoiding side
 effects such as duplicate session creation. This is Gateway transport behavior;
 it changes neither the E2A wire protocol nor Agent Runtime readiness semantics.
 
+For a fixed personal deployment with an injected recovery adapter, Gateway
+consumes `runtime.state` with `payload.instance_state=terminal_failed` and requests
+recovery in the background. Gateway sends its own Web `connection.ack` during
+recovery. `connection.status` retains `agent_ready` and adds
+`agentserver_connected`, `runtime_ready`, `runtime_state`, `instance_state`, and
+`recovery_state` (`restarting`, `recovery_failed`, `ready`, or `null`). Gateway
+neither queues nor replays chat requests during recovery. A disconnect without
+a terminal signal follows the existing connection logic without restarting the process.
+
+End-to-end recovery also requires Swarm integration. The launcher must inject
+the recovery callback, and AgentServer Front must publish
+`payload.agentserver_instance_id` in `connection.ack` and
+`payload.instance_state=terminal_failed` in `runtime.state`. At the same address,
+the replacement must report a new instance ID and execution readiness using
+`payload.readiness` in the ACK or `payload.runtime_state` in a state event. A
+connected WebSocket alone does not establish execution readiness. This change
+implements only the Gateway consumer; it does not include the Swarm producer
+or end-to-end validation. After a recovery failure, Gateway reconnects with
+backoff without calling process recovery again.
+
 ---
 
 ## 1.1 TUI session interface contract
@@ -132,6 +152,10 @@ The same field **`method`** means different things by origin. It is **not** two 
 | Role | JSON-RPC session | Task / Message / Card | Unified envelope; externals **adapt in** |
 | `method` | JSON-RPC method | Abstract op (binding maps) | See **§2** |
 | Extension | `_meta` | `metadata` | Gateway uses normalized fields; `a2a_metadata` / `acp_meta` for interop only |
+
+The gateway tracks in-flight ACP prompts by `sessionId`. Different sessions can run in parallel on one connection. A new prompt replaces earlier work in its own session, and `session/cancel` interrupts only the named session.
+
+`session/cancel` only affects an in-flight prompt owned by the calling connection. Cancellation from another connection is ignored, and a JSON-RPC request still receives `result: null`. A prompt's `stopReason: cancelled` acknowledges that the gateway has finished that prompt; the subsequent AgentServer interrupt is best-effort and does not guarantee that backend work has stopped.
 
 ---
 
@@ -442,6 +466,11 @@ Every outbound record from Agent → Gateway → client (including each streamin
 - Normal completion: **exactly one** record has **`is_final: true`**.
 - Abnormal cases (disconnect, crash): an `is_final` frame may be missing; use timeouts and connection state—this spec does not require a synthetic final frame.
 
+Gateway consumes an `is_complete: true` transport completion marker without publishing a client business event.
+The marker may carry a Runtime-injected `execution_id`; it must not produce an extra empty `chat.final`.
+Explicitly typed business events, including an empty `chat.final`, still pass through. Payloads with content, errors, or other business fields are not discarded as completion markers.
+An execution-tagged completion marker received through server push is consumed without cancelling an active RPC stream. Legacy abort markers without `execution_id` retain their existing stream cancellation behavior.
+
 ### 12.4 L1: envelope fields
 
 | Field | Type | Required | Description |
@@ -530,6 +559,30 @@ The same `error_type` field appears at the top level of the persisted
 as cancellation rather than being classified as a `chat.error`.
 
 ---
+
+### Team pause acceptance and results
+
+The Web `chat.interrupt` response `accepted=true` only acknowledges receipt. For a normal Team
+session, the Gateway sends `chat.interrupt_result` after the AgentServer replies. The Gateway closes
+only the target streams recorded when sending the pause, and only if `ok` and the pause result's
+`success` are both `true`, with `work_stopped` also `true` when present. A legacy reply without
+`event_type`, `intent`, or `work_stopped` can still confirm a pause. A `null` event type or intent
+is treated as missing; non-null values must be `chat.interrupt_result` or `pause`, respectively.
+A targeted request or stop result (marked by `target_request_id` or `stop_confirmed`) or a reply
+that only confirms cancellation of queued work (`queued=true`) does not confirm a Team pause.
+Rejected, timed-out, or unconfirmed pauses leave streams open and explicitly return
+`work_stopped=false` and `resumable=false` so clients keep showing live work. A confirmed pause
+preserves the server's `outcome`, `has_active_task`, and `resumable` fields. For legacy replies
+without task state, only matching execution streams still running at cleanup count as active.
+Observation-only subscriptions and read-only streams do not count. A targeted
+stop reports success only when the server confirms the matching target. Its receipt includes
+`target_request_id` and `stop_confirmed` and does not change the team's pause state.
+
+A later cancel, resume, pause, or new turn in the same session supersedes the earlier pause's
+session-level result and idle events, even if the new turn has already finished. The originating
+HTTP request still receives a final response without `event_type` to prevent client replay.
+On a confirmed pause, the Gateway ends only the affected SSE replies. New replies and live
+session subscriptions remain open. AgentServer supplies the Web session's processing state.
 
 ## 13. Security notes
 

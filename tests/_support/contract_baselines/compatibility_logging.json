@@ -1,0 +1,22 @@
+{
+  "log_files": [
+    "logs/agent/agent_server.log",
+    "logs/agent/channel.log",
+    "logs/agent/full.log",
+    "logs/agent/gateway.log",
+    "logs/agent/permissions.log"
+  ],
+  "logger_routes": {
+    "agent_gateway.channel_manager.web": {
+      "console": true,
+      "files": []
+    },
+    "gateway": {
+      "console": true,
+      "files": [
+        "logs/agent/gateway.log"
+      ]
+    }
+  },
+  "masked_token": "token=******(fp:0b3b684b)"
+}

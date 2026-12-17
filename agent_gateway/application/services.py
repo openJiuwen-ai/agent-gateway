@@ -24,18 +24,6 @@ from agent_gateway.telemetry import configure_gateway_telemetry
 
 logger = logging.getLogger("gateway")
 
-_REMOVED_AGENT_CLIENT_TYPES = frozenset({"yuanrong"})
-
-
-def _reject_removed_agent_client_type(agent_client_config: dict[str, Any]) -> None:
-    """已移除的 ``gateway.agent_client.type`` 直接拒绝，不静默回落 WebSocket."""
-    client_type = str(agent_client_config.get("type") or "").strip().lower()
-    if client_type in _REMOVED_AGENT_CLIENT_TYPES:
-        raise RuntimeError(
-            f"gateway.agent_client.type={client_type} 已移除（FaaS invoke 链路已删除），"
-            "请改用 agentos_router（YuanRong 部署）或 websocket（本地 AgentServer）"
-        )
-
 
 class MessageHandlerCredentialUpdateSink:
     """Publish through the exact handler owned by this service graph."""
@@ -54,7 +42,6 @@ class GatewayServices:
     client: Any
     third_agent: Any
     agent_server_ext: Any
-    using_adx_router: Any
     extension_registry: Any
     extension_manager: Any
     storage_ctx: Any
@@ -73,16 +60,50 @@ class GatewayServices:
     full_cfg: Any
     _hold_release_task: Any
     _cleanup_task: Any
+    cron_startup: Any
     auth_service_provider: Callable[[], AuthService] | None = None
     credential_access: CredentialAccess | None = None
     credential_update_sink: CredentialUpdateSink | None = None
     session_login_bindings: SessionLoginBindings | None = None
+    _callback_task: asyncio.Task | None = None
+
+    def start_preparation(self) -> None:
+        self.cron_startup.start()
+        if self._callback_task is None and self.extension_registry.has_deferred_callbacks:
+            async def prepare():
+                try:
+                    await asyncio.sleep(1)
+                    await self.extension_registry.prepare_callback_framework()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning("[App] callback preparation failed", exc_info=True)
+            self._callback_task = asyncio.create_task(prepare(), name="gateway-callback-preparation")
 
     async def stop(self) -> None:
+        await self.cron_startup.stop()
+        if self._callback_task is not None:
+            self._callback_task.cancel()
+            await asyncio.gather(self._callback_task, return_exceptions=True)
         await self.cron_scheduler.stop()
         await self.channel_manager.stop_dispatch()
         await self.heartbeat_service.stop()
         await self.message_handler.stop_forwarding()
+        await self.extension_manager.shutdown_all_extensions()
+        await self.extension_registry.aclose()
+        # 用户面门禁持有身份中心的连接池和 Manager 库的连接；关闭失败不影响其余的停止步骤。
+        from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
+
+        if user_plane_enabled():
+            from agent_gateway.enterprise.user_plane_auth.user_plane_gate import close_user_plane_gate
+
+            try:
+                await close_user_plane_gate()
+            except Exception:  # noqa: BLE001
+                logger.exception("[App] user plane gate close failed")
+        from agent_gateway.extensions.registry import ExtensionRegistry
+        if ExtensionRegistry._instance is self.extension_registry:
+            ExtensionRegistry.reset_instance()
         await self.client.disconnect()
 
         if self.storage_ctx is not None:
@@ -117,8 +138,8 @@ async def assemble_services(
     startup_t0: float,
     connect_with_retry: Callable[..., Awaitable[None]] = _connect_with_retry,
     required_client_type: str | tuple[str, ...] | None = None,
+    restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
 ) -> GatewayServices:
-    from openjiuwen.core.runner import Runner
     from agent_gateway.channel_manager.channel_manager import ChannelManager
     from agent_gateway.cleanup import start_background_cleanup
     from agent_gateway.common.config import get_config
@@ -130,27 +151,64 @@ async def assemble_services(
     from agent_gateway.health_check import GatewayHealthCheckService, HealthCheckConfig
     from agent_gateway.heartbeat import HeartbeatControllerProxy
     from agent_gateway.message_handler.message_handler import MessageHandler
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
-    from agent_gateway.southbound.orchestration.client import SouthboundAgentClient, build_static_client
+    from agent_gateway.southbound.orchestration.client import assemble_client
 
-    callback_framework = Runner.callback_framework
-    extension_registry = ExtensionRegistry.create_instance(
-        callback_framework=callback_framework,
-        config={},
-        logger=logger,
-    )
+    from agent_gateway.common.cron_settings import load_cron_store_settings
+    from agent_gateway.common.etcd.client import etcd_ssl_context
+    from agent_gateway.common.security.link_tls import ClientTLS
+
+    # Validate before creating resources or starting optional watchers, which
+    # otherwise isolate their errors and could keep invalid TLS settings alive.
+    startup_config = get_config() or {}
+    etcd_ssl_context(load_cron_store_settings(startup_config).endpoints)
+
     from agent_gateway.agent_client_mode import (
         _validate_agent_client_registration,
         read_agent_client_mode,
-        resolve_agent_server_client,
         validate_agent_client_configuration,
     )
 
+    # Reject an invalid client selection before the process-wide registry exists,
+    # so a retry does not see a half-initialized singleton.
     agent_client_mode = read_agent_client_mode()
-    validate_agent_client_configuration(get_config() or {}, mode=agent_client_mode)
-    extension_manager = ExtensionManager(registry=extension_registry)
-    log_stage("extension_manager_created")
-    await extension_manager.load_all_extensions()
+    validate_agent_client_configuration(startup_config, mode=agent_client_mode)
+
+    # 企业版用户面认证依赖身份中心和 Manager 库，配置不完整时在启动期报错。
+    from agent_gateway.enterprise.user_plane_auth.enabled import (
+        validate_user_plane_configuration,
+    )
+
+    validate_user_plane_configuration()
+
+    from agent_gateway.application.preparation import callback_framework, preload_callback_modules
+    extension_registry = ExtensionRegistry.create_instance(
+        callback_framework=None,
+        callback_framework_factory=callback_framework,
+        callback_module_preloader=preload_callback_modules,
+        config={},
+        logger=logger,
+    )
+    extension_manager = None
+    try:
+        extension_manager = ExtensionManager(registry=extension_registry)
+        log_stage("extension_manager_created")
+        await extension_manager.load_all_extensions()
+    except BaseException:
+        try:
+            if extension_manager is not None:
+                try:
+                    await extension_manager.shutdown_all_extensions()
+                except Exception:
+                    logger.exception("[App] extension shutdown after load failure failed")
+            close_registry = getattr(extension_registry, "aclose", None)
+            if callable(close_registry):
+                try:
+                    await close_registry()
+                except Exception:
+                    logger.exception("[App] extension registry close after load failure failed")
+        finally:
+            ExtensionRegistry.reset_instance()
+        raise
     logger.info(
         "[App] extensions loaded: %d (elapsed %.2fs)",
         len(extension_manager.list_extensions()),
@@ -183,29 +241,27 @@ async def assemble_services(
 
     # 从扩展注册表获取 AgentServerClient（WebSocket 或其他扩展实现）
     agent_server_ext = extension_registry.get_agent_server_client_extension()
+    agent_server_tls = ClientTLS.from_env("agent_server")
+    if agent_server_ext is None:
+        agent_server_ssl_context = agent_server_tls.ssl_context(agent_server_url)
+    else:
+        agent_server_ssl_context = None
+        if agent_server_tls.configured:
+            logger.warning(
+                "AGENT_GATEWAY_AGENT_SERVER_TLS_* is ignored: %s owns the AgentServer client",
+                type(agent_server_ext).__name__,
+            )
     full_cfg = get_config()
     _validate_agent_client_registration(full_cfg, agent_server_ext, required_type=required_client_type)
     configure_gateway_telemetry(
         full_cfg or {},
         user_id_formatter=lambda value: mask_sensitive(f"user_id={value}").removeprefix("user_id="),
     )
-    gateway_config = full_cfg.get("gateway") or {}
-    agent_client_config = gateway_config.get("agent_client") or {}
-    _reject_removed_agent_client_type(agent_client_config)
-    using_adx_router = str(agent_client_config.get("type") or "").strip().lower() == "adx_router"
-    if using_adx_router:
-        if agent_server_ext is None or agent_server_ext.metadata.id != "adx_router":
-            raise RuntimeError("Selected adx_router extension failed to load; check gateway.adx configuration")
-    client = resolve_agent_server_client(
-        agent_server_ext,
-        mode=agent_client_mode,
-        websocket_factory=lambda: (
-            WebSocketAgentServerClient(ping_interval=20.0, ping_timeout=600.0)
-            if is_enterprise() else build_static_client(agent_server_url, shared_directory_layout=True)
-        ),
+    client = assemble_client(
+        agent_server_ext, mode=agent_client_mode, enterprise=is_enterprise(), uri=agent_server_url,
+        ssl_context=agent_server_ssl_context,
+        restart_agentserver=restart_agentserver,
     )
-    if isinstance(client, WebSocketAgentServerClient):
-        client.shared_directory_layout = agent_server_ext is None and not is_enterprise()
     if agent_server_ext is not None:
         logger.info("[App] using extension AgentServerClient: %s", agent_server_ext.metadata.name)
 
@@ -218,17 +274,33 @@ async def assemble_services(
     else:
         third_agent = get_unsupported_third_agent()
 
-    # 如果是 WebSocket 客户端，需要连接；如果是 YuanrongFrontendAgentClient，无需连接
-    if isinstance(client, (WebSocketAgentServerClient, SouthboundAgentClient)):
-        await connect_with_retry(
-            client,
-            agent_server_url,
-            max_retries=max_retries,
-            interval=retry_interval,
-        )
-    else:
-        # YuanrongFrontendAgentClient 是 HTTP 客户端，无需连接
-        await client.connect("")
+    # 固定目标需要启动握手；动态路由客户端按需连接目标。
+    from agent_gateway.application.preparation import preload_web_modules
+
+    async def connect():
+        if getattr(client, "requires_initial_connection", False) is True:
+            await connect_with_retry(
+                client, agent_server_url,
+                max_retries=max_retries, interval=retry_interval,
+            )
+        else:
+            await client.connect("")
+
+    connection_task = asyncio.create_task(connect(), name="gateway-front-connect")
+    web_import_task = asyncio.create_task(asyncio.to_thread(preload_web_modules), name="gateway-web-import")
+    try:
+        await asyncio.gather(connection_task, asyncio.shield(web_import_task))
+    except BaseException:
+        connection_task.cancel()
+        await asyncio.gather(connection_task, web_import_task, return_exceptions=True)
+        await client.disconnect()
+        await extension_manager.shutdown_all_extensions()
+        await extension_registry.aclose()
+        ExtensionRegistry.reset_instance()
+        if storage_ctx is not None:
+            from agent_gateway.storage_assembly.setup import teardown_gateway_storage_repositories
+            await teardown_gateway_storage_repositories(storage_ctx)
+        raise
     log_stage("agent_server_connected")
 
     from agent_gateway.auth.local_credential_access import LocalCredentialAccess
@@ -247,45 +319,14 @@ async def assemble_services(
     await message_handler.start_forwarding()
 
     # IM Pipeline 初始化（数字分身）
-    from agent_gateway.im_pipeline.im_inbound import IMInboundPipeline
-    from agent_gateway.im_pipeline.im_outbound import IMOutboundPipeline
+    from agent_gateway.im_pipeline.inbound import IMInboundPipeline
+    from agent_gateway.im_pipeline.outbound import IMOutboundPipeline
     im_inbound = IMInboundPipeline()
     im_outbound = IMOutboundPipeline()
     message_handler.set_inbound_pipeline(im_inbound)
     message_handler.set_outbound_pipeline(im_outbound)
 
     cron_store = await create_gateway_cron_store()
-    from agent_gateway.common.model_migration import migrate_legacy_cron_selections
-    from agent_gateway.runtime.cron.factory import load_cron_store_settings
-
-    # Shared etcd jobs need the target user's catalog; that migration runs on
-    # the per-user resource/reference boundary, never using Gateway's catalog.
-    if load_cron_store_settings(get_config()).backend == "file":
-        try:
-            from agent_gateway.common.remote_model_catalog import (
-                RemoteModelCatalog,
-                fetch_agent_model_rows,
-            )
-
-            rows = await fetch_agent_model_rows(
-                agent_client=client,
-                channel_id="gateway-cron-migration",
-            )
-            if rows is None:
-                logger.warning(
-                    "Cron model-selection migration skipped: "
-                    "AgentServer models.list is unavailable; "
-                    "will retry on the next Gateway startup"
-                )
-            else:
-                await migrate_legacy_cron_selections(
-                    cron_store,
-                    catalog=RemoteModelCatalog(rows),
-                    user_id=None,
-                    remote_validated=True,
-                )
-        except Exception:  # noqa: BLE001
-            logger.warning("Cron model-selection migration deferred", exc_info=True)
     cron_scheduler = CronSchedulerService(
         store=cron_store,
         agent_client=client,
@@ -295,6 +336,14 @@ async def assemble_services(
     cron_controller = CronController.get_instance(store=cron_store, scheduler=cron_scheduler)
     cron_controller.set_credential_access(credential_access)
     cron_controller.bind_agent_client(client)
+    from agent_gateway.application.cron_startup import CronStartup
+    from agent_gateway.runtime.cron.factory import load_cron_store_settings
+
+    cron_startup = CronStartup(
+        cron_store, cron_scheduler, cron_controller, client,
+        migrate_file=load_cron_store_settings(get_config()).backend == "file",
+    )
+    cron_controller.bind_startup_waiter(cron_startup.wait_ready)
     message_handler.set_cron_controller(cron_controller)
     # gateway 自有的 cron 工厂注册进注入点：common 的 model_resource 处理
     # 器经 provider("cron_store_factory") 创建 gateway 侧 cron store
@@ -402,7 +451,11 @@ async def assemble_services(
     # suppressing every later channel or terminating the Gateway.
     from agent_gateway.channel_manager.persistent_output import resolve_output_file
 
-    channel_manager = ChannelManager(message_handler, config={})
+    from agent_gateway.application.client_policies import select_im_attachment_guard
+
+    channel_manager = ChannelManager(
+        message_handler, config={}, im_attachment_guard=select_im_attachment_guard(client)
+    )
     channel_manager.set_persistent_output_file_resolver(resolve_output_file)
     # 回填引用：MessageHandler 实例化早于 ChannelManager，广播全局事件时需经它取 web channel。
     message_handler.set_channel_manager(channel_manager)
@@ -412,7 +465,6 @@ async def assemble_services(
         client=client,
         third_agent=third_agent,
         agent_server_ext=agent_server_ext,
-        using_adx_router=using_adx_router,
         extension_registry=extension_registry,
         extension_manager=extension_manager,
         storage_ctx=storage_ctx,
@@ -431,6 +483,7 @@ async def assemble_services(
         full_cfg=full_cfg,
         _hold_release_task=_hold_release_task,
         _cleanup_task=_cleanup_task,
+        cron_startup=cron_startup,
         auth_service_provider=auth_service_provider,
         credential_access=credential_access,
         credential_update_sink=credential_update_sink,

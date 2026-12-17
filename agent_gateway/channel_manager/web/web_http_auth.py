@@ -43,11 +43,11 @@ from agent_gateway.auth.model_catalog import (
 )
 from agent_gateway.auth.service import ModelAuthRequired, get_auth_service, resolve_id_token
 from agent_gateway.auth.session_store import AuthSession
+from agent_gateway.common.request_identity import AUTH_SESSION_COOKIE
 
 logger = logging.getLogger(__name__)
 
 _OPENAPI_TAG = "auth"
-AUTH_SESSION_COOKIE = "jiuwenswarm_auth"
 AUTH_SESSION_HEADER = "x-auth-session"
 #: 回调落地页广播给应用标签页的频道名和消息类型，前端按它们识别（authClient.ts）。
 AUTH_CALLBACK_CHANNEL = "jiuwenswarm:auth"

@@ -11,12 +11,9 @@ import pytest
 from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpChannel, AcpChannelConfig
-
-
-class DummyBus:
-    @staticmethod
-    async def publish_user_messages(msg):
-        return None
+from tests._support.contract_snapshot import assert_contract_baseline
+from tests.unit_tests.channel._acp_stdio import FakeStdoutBuffer, FakeStdout
+from tests.unit_tests.channel._dummy_bus import DummyBus
 
 
 class FakeStdinBuffer:
@@ -32,27 +29,6 @@ class FakeStdinBuffer:
 class FakeStdin:
     def __init__(self, lines):
         self.buffer = FakeStdinBuffer(lines)
-
-
-class FakeStdoutBuffer:
-    def __init__(self):
-        self.parts = []
-
-    def write(self, data):
-        self.parts.append(data)
-
-    @staticmethod
-    def flush():
-        return None
-
-    def json_lines(self):
-        raw = b"".join(self.parts).decode("utf-8")
-        return [json.loads(line) for line in raw.splitlines() if line.strip()]
-
-
-class FakeStdout:
-    def __init__(self):
-        self.buffer = FakeStdoutBuffer()
 
 
 class AcpChannelHarness(AcpChannel):
@@ -216,6 +192,7 @@ async def test_jsonrpc_initialize_and_session_new(monkeypatch):
     assert capabilities.get("mcpCapabilities") == {"http": False, "sse": False}
     assert "fs" not in capabilities
     assert "terminal" not in capabilities
+    assert_contract_baseline("acp_initialize", responses)
 
     new_result = responses[1].get("result")
     assert isinstance(new_result, dict)
@@ -275,6 +252,7 @@ async def test_jsonrpc_session_load_is_rejected_when_capability_is_disabled(monk
             },
         }
     ]
+    assert_contract_baseline("acp_capability_error", fake_stdout.buffer.json_lines())
 
 
 @pytest.mark.asyncio
@@ -2149,3 +2127,45 @@ async def test_reasoning_and_todo_events_cancel_idle_finalize(monkeypatch):
         ),
         41,
     )
+
+
+@pytest.mark.asyncio
+async def test_gateway_interrupt_event_finishes_the_replaced_prompt(monkeypatch):
+    session_id = "sess-replaced"
+    fake_stdin = FakeStdin([
+        json_line({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/prompt",
+            "params": {"sessionId": session_id, "prompt": [{"type": "text", "text": "go"}]},
+        })
+        for request_id in (1, 2)
+    ])
+    fake_stdout = FakeStdout()
+    channel = AcpChannelHarness(AcpChannelConfig(enabled=True), DummyBus())
+    monkeypatch.setattr("sys.stdin", fake_stdin)
+    monkeypatch.setattr("agent_gateway.channel_manager.protocol.acp.acp_connect._ACP_STDOUT", fake_stdout)
+
+    forwarded = []
+
+    async def on_message(msg):
+        forwarded.append(msg.id)
+        if len(forwarded) == 2:
+            await channel.handle_gateway_frame_for_test({
+                "type": "event", "id": forwarded[0], "event": "chat.interrupt_result",
+                "payload": {"session_id": session_id, "intent": "cancel", "success": True},
+            })
+            await channel.handle_gateway_frame_for_test({
+                "type": "event", "id": forwarded[0], "event": "chat.delta",
+                "payload": {"session_id": session_id, "content": "late old text"},
+            })
+            await channel.handle_gateway_frame_for_test({
+                "type": "res", "id": forwarded[1], "ok": True, "payload": {},
+            })
+
+    channel.on_message(on_message)
+    await channel.start()
+    replies = fake_stdout.buffer.json_lines()
+    assert [(reply["id"], reply["result"]["stopReason"]) for reply in replies] == [
+        (1, "cancelled"), (2, "end_turn"),
+    ]

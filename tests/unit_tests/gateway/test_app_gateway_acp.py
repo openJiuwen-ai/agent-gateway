@@ -9,12 +9,18 @@ import pytest
 from websockets.exceptions import ConnectionClosedError
 from e2a.message import EventType, Message, ReqMethod
 
+from agent_gateway.channel_manager.protocol.acp.acp_connect import (
+    AcpGatewayBridge,
+    AcpGatewayRequestContext,
+)
 from agent_gateway.app_gateway import (
     GatewayServer,
     GatewayServerConfig,
     RouteConfig,
     _normalize_gateway_message,
 )
+from agent_gateway.common import env_names
+from agent_gateway.common.process_supervision import SUPERVISOR_PID_ENV
 
 
 class DummyBus:
@@ -75,33 +81,14 @@ class IterableFakeWebSocket(FakeWebSocket):
 
 
 class GatewayServerProbe(GatewayServer):
-    def __init__(self, config: GatewayServerConfig, router) -> None:
-        super().__init__(config, router)
-        self._probe_on_message = None
-
-    def on_message(self, callback) -> None:
-        self._probe_on_message = callback
-        super().on_message(callback)
-
     def bind_request_client(self, request_id: str, ws, *, channel_id: str = "acp") -> None:
         self._request_to_client[(channel_id, request_id)] = ws
 
     def bind_session_client(self, session_id: str, ws, *, channel_id: str = "acp") -> None:
         self._session_to_client[(channel_id, session_id)] = ws
 
-    def bind_request_client_ws(self, request_id: str, ws, *, channel_id: str = "acp") -> None:
-        self._request_to_client[(channel_id, request_id)] = ws
-
     async def handle_raw_message_public(self, ws, raw: str, *, path: str = "/acp") -> None:
         await self._handle_raw_message(ws, raw, path, self.config.routes[path])
-
-    async def dispatch_public_message(self, msg: Any) -> bool:
-        if self._probe_on_message is None:
-            return False
-        result = self._probe_on_message(msg)
-        if hasattr(result, "__await__"):
-            result = await result
-        return bool(result)
 
     def get_acp_pending_request_contexts_for_test(self) -> list[Any]:
         return list(self._acp_bridge.request_contexts)
@@ -230,7 +217,23 @@ def test_exec_gateway_restart_exits_to_supervisor(monkeypatch):
     _install_fake_os(monkeypatch, gateway_module, exit_codes, execv_calls)
     # The real parent (pytest) is alive and older than us, so the live
     # supervisor check passes without stubbing psutil.
-    monkeypatch.setenv(gateway_module.SUPERVISOR_PID_ENV, str(os.getppid()))
+    monkeypatch.setenv(SUPERVISOR_PID_ENV, str(os.getppid()))
+
+    with pytest.raises(_ProcessExited):
+        gateway_module._exec_gateway_restart()
+
+    assert exit_codes == [gateway_module.GATEWAY_RESTART_EXIT_CODE]
+    assert execv_calls == []
+
+
+def test_exec_gateway_restart_reads_the_new_supervisor_pid_name(monkeypatch):
+    import agent_gateway.app_gateway as gateway_module
+
+    exit_codes = []
+    execv_calls = []
+    _install_fake_os(monkeypatch, gateway_module, exit_codes, execv_calls)
+    monkeypatch.delenv(SUPERVISOR_PID_ENV, raising=False)
+    monkeypatch.setenv(env_names.SUPERVISOR_PID.name, str(os.getppid()))
 
     with pytest.raises(_ProcessExited):
         gateway_module._exec_gateway_restart()
@@ -247,10 +250,10 @@ def test_exec_gateway_restart_execs_without_its_supervisor(monkeypatch, supervis
     execv_calls = []
     _install_fake_os(monkeypatch, gateway_module, exit_codes, execv_calls)
     if supervisor_pid is None:
-        monkeypatch.delenv(gateway_module.SUPERVISOR_PID_ENV, raising=False)
+        monkeypatch.delenv(SUPERVISOR_PID_ENV, raising=False)
     else:
         # A PID leaked through a saved environment must not be mistaken for our parent.
-        monkeypatch.setenv(gateway_module.SUPERVISOR_PID_ENV, supervisor_pid)
+        monkeypatch.setenv(SUPERVISOR_PID_ENV, supervisor_pid)
 
     gateway_module._exec_gateway_restart()
 
@@ -269,7 +272,7 @@ def test_exec_gateway_restart_execs_when_the_supervisor_pid_is_dead(monkeypatch)
     exit_codes = []
     execv_calls = []
     _install_fake_os(monkeypatch, gateway_module, exit_codes, execv_calls)
-    monkeypatch.setenv(gateway_module.SUPERVISOR_PID_ENV, str(os.getppid()))
+    monkeypatch.setenv(SUPERVISOR_PID_ENV, str(os.getppid()))
 
     def dead_process(pid=None):
         raise psutil.NoSuchProcess(pid if pid is not None else 0)
@@ -292,7 +295,7 @@ def test_exec_gateway_restart_execs_when_the_supervisor_pid_was_recycled(monkeyp
     exit_codes = []
     execv_calls = []
     _install_fake_os(monkeypatch, gateway_module, exit_codes, execv_calls)
-    monkeypatch.setenv(gateway_module.SUPERVISOR_PID_ENV, str(os.getppid()))
+    monkeypatch.setenv(SUPERVISOR_PID_ENV, str(os.getppid()))
 
     class _RecycledProcess:
         def __init__(self, pid=None):
@@ -532,6 +535,7 @@ async def test_gateway_server_send_event_targets_session_client():
     frame = ws.sent_frames[0]
     assert frame == {
         "type": "event",
+        "id": "req-2",
         "event": "chat.delta",
         "payload": {
             "content": "hello",
@@ -541,11 +545,16 @@ async def test_gateway_server_send_event_targets_session_client():
 
 
 @pytest.mark.asyncio
-async def test_gateway_server_falls_back_to_session_client_when_request_ws_closed():
+async def test_gateway_server_drops_when_request_ws_closed():
+    """请求级目标已关闭时不再降级到会话级：失效请求不得投给同 session 的另一窗口。
+
+    重连后的在途续投由请求级关联的收养路径（``_adopt_detached_tui_session`` /
+    ``_tui_request_outbound``）承担，不依赖这里的会话级兜底。
+    """
     server = build_server()
     old_ws = ClosedSendWebSocket()
     new_ws = FakeWebSocket()
-    server.bind_request_client_ws("req-closed", old_ws, channel_id="tui")
+    server.bind_request_client("req-closed", old_ws, channel_id="tui")
     server.bind_session_client("sess-reconnected", new_ws, channel_id="tui")
 
     await server.send(
@@ -562,16 +571,7 @@ async def test_gateway_server_falls_back_to_session_client_when_request_ws_close
         )
     )
 
-    assert new_ws.sent_frames == [
-        {
-            "type": "event",
-            "event": "chat.delta",
-            "payload": {
-                "content": "still running",
-                "session_id": "sess-reconnected",
-            },
-        }
-    ]
+    assert new_ws.sent_frames == []
 
 
 @pytest.mark.asyncio
@@ -2568,3 +2568,371 @@ async def test_gateway_agent_switch_rejects_missing_session_id():
     assert len(ws.sent_frames) == 1
     assert ws.sent_frames[0]["ok"] is False
     assert ws.sent_frames[0].get("code") == "BAD_REQUEST"
+
+
+@pytest.mark.asyncio
+async def test_acp_jsonrpc_cancel_forwards_only_the_callers_session():
+    server = build_server()
+    ws = FakeWebSocket()
+    other_ws = FakeWebSocket()
+    seen = []
+
+    async def on_message(msg):
+        seen.append(msg)
+
+    server.on_message(on_message)
+
+    async def send(client, request_id, method, session_id, **params):
+        await server.handle_raw_message_public(
+            client,
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": {"sessionId": session_id, **params},
+            }),
+        )
+
+    for session_id in ("session-a", "session-b"):
+        await send(ws, session_id, "session/prompt", session_id, text=session_id)
+
+    await send(other_ws, "foreign-cancel", "session/cancel", "session-a")
+    assert other_ws.sent_frames == [
+        {"jsonrpc": "2.0", "id": "foreign-cancel", "result": None},
+    ]
+    assert not any(msg.req_method == ReqMethod.CHAT_CANCEL for msg in seen)
+    assert [ctx.session_id for ctx in server.get_acp_pending_request_contexts_for_test()] == [
+        "session-a", "session-b",
+    ]
+    await send(ws, "cancel-a", "session/cancel", "session-a")
+
+    cancels = [msg for msg in seen if msg.req_method == ReqMethod.CHAT_CANCEL]
+    assert [msg.session_id for msg in cancels] == ["session-a"]
+    assert [ctx.session_id for ctx in server.get_acp_pending_request_contexts_for_test()] == ["session-b"]
+    assert {"jsonrpc": "2.0", "id": "session-a", "result": {"stopReason": "cancelled"}} in ws.sent_frames
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt_during_dispatch", [False, True])
+async def test_acp_jsonrpc_cancel_finishes_prompt_once(interrupt_during_dispatch: bool) -> None:
+    server = build_server()
+    ws = FakeWebSocket()
+    prompts: list[Message] = []
+
+    async def on_message(msg: Message) -> None:
+        if msg.req_method == ReqMethod.CHAT_SEND:
+            prompts.append(msg)
+        elif msg.req_method == ReqMethod.CHAT_CANCEL and interrupt_during_dispatch:
+            prompt = prompts[0]
+            await server.send(Message(
+                id=prompt.id, type="event", channel_id="acp", session_id=prompt.session_id,
+                params={}, timestamp=time.time(), ok=True,
+                payload={"intent": "cancel", "success": True},
+                event_type=EventType.CHAT_INTERRUPT_RESULT,
+            ))
+
+    server.on_message(on_message)
+    for request_id, method in (("prompt", "session/prompt"), ("cancel", "session/cancel")):
+        await server.handle_raw_message_public(ws, json.dumps({
+            "jsonrpc": "2.0", "id": request_id, "method": method,
+            "params": {"sessionId": "session-a", "text": "go"},
+        }))
+
+    assert [frame for frame in ws.sent_frames if "result" in frame] == [
+        {"jsonrpc": "2.0", "id": "prompt", "result": {"stopReason": "cancelled"}},
+        {"jsonrpc": "2.0", "id": "cancel", "result": None},
+    ]
+    assert not server.get_acp_pending_request_contexts_for_test()
+
+
+@pytest.mark.asyncio
+async def test_raw_acp_interrupt_finishes_only_the_replaced_prompt():
+    server = build_server()
+    ws = FakeWebSocket()
+    prompts = []
+    server.on_message(prompts.append)
+
+    for request_id in (1, 2):
+        await server.handle_raw_message_public(ws, json.dumps({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "method": "session/prompt",
+            "params": {"sessionId": "session-a", "text": "go"},
+        }))
+
+    old, current = prompts
+    for prompt, event, payload in (
+        (old, EventType.CHAT_INTERRUPT_RESULT, {"intent": "cancel", "success": True}),
+        (old, EventType.CHAT_DELTA, {"content": "late old text"}),
+        (current, EventType.CHAT_FINAL, {"content": "new text"}),
+        (current, EventType.CHAT_PROCESSING_STATUS, {"is_processing": False}),
+    ):
+        await server.send(Message(
+            id=prompt.id, type="event", channel_id="acp", session_id=prompt.session_id,
+            params={}, timestamp=time.time(), ok=True, payload=payload, event_type=event,
+        ))
+
+    assert [
+        (frame["id"], frame["result"]["stopReason"])
+        for frame in ws.sent_frames if "result" in frame
+    ] == [(1, "cancelled"), (2, "end_turn")]
+    assert sum(
+        frame.get("params", {}).get("update", {}).get("content", {}).get("text") == "new text"
+        for frame in ws.sent_frames
+    ) == 1
+    assert not any(
+        frame.get("method") == "session/update" and "late old text" in json.dumps(frame)
+        for frame in ws.sent_frames
+    )
+    assert not server.get_acp_pending_request_contexts_for_test()
+
+
+def _acp_processing_status(parent_id: str, child_ids: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=parent_id,
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"normalized_request_ids": child_ids},
+        session_id="s1",
+    )
+
+
+async def test_acp_normalized_child_ids_must_belong_to_parent():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=1, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+
+    await bridge.send_message(_acp_processing_status("acp-1", [
+        "acp-1:normalized:0",
+        "acp-1:normalized:1",
+        "other:normalized:0",
+        "acp-1:normalized:x",
+        7,
+        "acp-1:normalized:0",
+    ]), None)
+
+    assert parent.child_request_ids == {"acp-1:normalized:0", "acp-1:normalized:1"}
+    assert set(bridge._request_ctx_by_request_id) == {
+        "acp-1", "acp-1:normalized:0", "acp-1:normalized:1",
+    }
+    assert bridge._request_ctx_by_request_id["acp-1:normalized:1"].parent_request_id == "acp-1"
+
+
+async def test_acp_normalized_child_id_conflict_keeps_existing_owner():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=1, session_id="s1")
+    other = AcpGatewayRequestContext(jsonrpc_id=2, session_id="s2", parent_request_id="other")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    bridge._request_ctx_by_request_id["acp-1:normalized:0"] = other
+
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+
+    assert parent.child_request_ids == set()
+    assert bridge._request_ctx_by_request_id["acp-1:normalized:0"] is other
+    assert other.parent_request_id == "other"
+
+
+async def test_acp_normalized_child_ids_merge_repeated_status_events():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=1, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+
+    await bridge.send_message(_acp_processing_status("acp-1", [
+        "acp-1:normalized:0",
+        "acp-1:normalized:1",
+    ]), None)
+    # 重复状态只带子 0 时不得覆盖仍在途的子 1。
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+    assert parent.child_request_ids == {"acp-1:normalized:0", "acp-1:normalized:1"}
+
+    # 已清理的子上下文从集合剔除，避免父请求永远无法收尾。
+    bridge._request_ctx_by_request_id.pop("acp-1:normalized:1")
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+    assert parent.child_request_ids == {"acp-1:normalized:0"}
+
+
+async def test_acp_completed_normalized_child_is_not_recreated_by_repeated_status():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=1, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+
+    await bridge.send_message(_acp_processing_status("acp-1", [
+        "acp-1:normalized:0",
+        "acp-1:normalized:1",
+    ]), None)
+    await bridge._complete_prompt("acp-1:normalized:1", FakeWebSocket())
+
+    assert parent.child_request_ids == {"acp-1:normalized:0"}
+    assert parent.completed_child_ids == {"acp-1:normalized:1"}
+
+    # 子 1 已完成后重复发布状态，不得重建其上下文或重新并入父集合。
+    await bridge.send_message(_acp_processing_status("acp-1", [
+        "acp-1:normalized:0",
+        "acp-1:normalized:1",
+    ]), None)
+    assert parent.child_request_ids == {"acp-1:normalized:0"}
+    assert "acp-1:normalized:1" not in bridge._request_ctx_by_request_id
+
+
+@pytest.mark.parametrize("child_ids", [[], ["other:normalized:0"], ["acp-1:normalized:x"]])
+async def test_acp_empty_normalized_status_still_finalizes_parent_on_idle(child_ids):
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=7, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    # 归一化状态为空或全部被过滤时不应吞掉同事件的 is_processing=false。
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"normalized_request_ids": child_ids, "is_processing": False},
+        session_id="s1",
+    ), ws)
+
+    assert [
+        (frame["id"], frame["result"]["stopReason"])
+        for frame in ws.sent_frames if "result" in frame
+    ] == [(7, "end_turn")]
+    assert "acp-1" not in bridge._request_ctx_by_request_id
+
+
+async def test_acp_normalized_status_with_live_children_ignores_idle_until_children_done():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=7, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={
+            "normalized_request_ids": ["acp-1:normalized:0"],
+            "is_processing": False,
+        },
+        session_id="s1",
+    ), ws)
+
+    assert not any("result" in frame for frame in ws.sent_frames)
+    assert parent.child_request_ids == {"acp-1:normalized:0"}
+
+
+async def test_acp_parent_idle_without_normalized_list_waits_for_live_children():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=7, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+    # 不带 normalized_request_ids 的收尾状态不能直接完成仍有子请求的父请求。
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"is_processing": False},
+        session_id="s1",
+    ), ws)
+
+    assert not any("result" in frame for frame in ws.sent_frames)
+    assert parent.pending_stop_reason == "end_turn"
+    assert "acp-1:normalized:0" in bridge._request_ctx_by_request_id
+
+    # 最后一个子请求完成时统一回复父请求结果。
+    await bridge._complete_prompt("acp-1:normalized:0", ws)
+    assert [
+        (frame["id"], frame["result"]["stopReason"])
+        for frame in ws.sent_frames if "result" in frame
+    ] == [(7, "end_turn")]
+    assert not bridge._request_ctx_by_request_id
+
+
+async def test_acp_normalized_processing_true_cancels_scheduled_idle_finalize():
+    bridge = AcpGatewayBridge(None, idle_finalize_seconds=0.05)
+    parent = AcpGatewayRequestContext(
+        jsonrpc_id=7, session_id="s1", assistant_text="partial",
+    )
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"is_processing": False},
+        session_id="s1",
+    ), ws)
+    assert parent.idle_finalize_task is not None
+
+    # 登记子请求的 is_processing=true 仍要取消已调度的 idle 收尾。
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={
+            "normalized_request_ids": ["acp-1:normalized:0"],
+            "is_processing": True,
+        },
+        session_id="s1",
+    ), ws)
+
+    assert parent.idle_finalize_task is None
+    assert parent.saw_processing_idle is False
+    await asyncio.sleep(0.15)
+    assert not any("result" in frame for frame in ws.sent_frames)
+    assert "acp-1:normalized:0" in bridge._request_ctx_by_request_id
+
+
+async def test_acp_scheduled_idle_finalize_defers_when_children_arrive():
+    bridge = AcpGatewayBridge(None, idle_finalize_seconds=0.05)
+    parent = AcpGatewayRequestContext(
+        jsonrpc_id=7, session_id="s1", assistant_text="partial",
+    )
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1",
+        type="event",
+        event_type=EventType.CHAT_PROCESSING_STATUS,
+        payload={"is_processing": False},
+        session_id="s1",
+    ), ws)
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+    await asyncio.sleep(0.15)
+
+    # 定时器到期时子请求仍在途，只能记录收尾意图，不能递归清掉子上下文。
+    assert not any("result" in frame for frame in ws.sent_frames)
+    assert parent.pending_stop_reason == "end_turn"
+    assert "acp-1:normalized:0" in bridge._request_ctx_by_request_id
+
+
+async def test_acp_intermediate_child_final_keeps_child_until_complete():
+    bridge = AcpGatewayBridge(None)
+    parent = AcpGatewayRequestContext(jsonrpc_id=7, session_id="s1")
+    bridge._request_ctx_by_request_id["acp-1"] = parent
+    ws = FakeWebSocket()
+    await bridge.send_message(_acp_processing_status("acp-1", ["acp-1:normalized:0"]), None)
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1:normalized:0",
+        type="event",
+        event_type=EventType.CHAT_FINAL,
+        payload={"content": "part", "is_complete": False},
+        session_id="s1",
+    ), ws)
+    assert "acp-1:normalized:0" in bridge._request_ctx_by_request_id
+    assert not any("result" in frame for frame in ws.sent_frames)
+
+    await bridge.send_message(SimpleNamespace(
+        id="acp-1:normalized:0",
+        type="event",
+        event_type=EventType.CHAT_FINAL,
+        payload={"content": "done", "is_complete": True},
+        session_id="s1",
+    ), ws)
+    assert not bridge._request_ctx_by_request_id
+    assert [
+        (frame["id"], frame["result"]["stopReason"])
+        for frame in ws.sent_frames if "result" in frame
+    ] == [(7, "end_turn")]

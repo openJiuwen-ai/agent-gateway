@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 from agent_gateway.common.hooks_config import HookEvent, HooksConfig
 from agent_gateway.hooks.executor import HookExecutor
@@ -28,101 +29,81 @@ class GatewayHookHandler:
         self._gateway_timeout = 10
         self._active_sessions: set[str] = set()
 
+    async def _dispatch_event_hooks(
+        self,
+        event: HookEvent,
+        *,
+        query: str = "",
+        hook_input: dict[str, Any],
+    ) -> None:
+        hook_configs = [
+            {**cfg, "timeout": cfg.get("timeout", self._gateway_timeout)}
+            for cfg in self._config.match(event.value, query=query)
+        ]
+        if not hook_configs:
+            return
+
+        try:
+            await self._executor.run_all(hook_configs, hook_input=hook_input)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "GatewayHookHandler: %s hook failed: %s",
+                event.value,
+                exc,
+            )
+
     async def on_session_start(self, session_id: str, source: str = "startup") -> None:
         """会话开始时触发 SessionStart hooks."""
         if session_id in self._active_sessions:
             return
         self._active_sessions.add(session_id)
 
-        hook_configs = self._config.match(
-            HookEvent.SESSION_START.value, query=source,
+        await self._dispatch_event_hooks(
+            HookEvent.SESSION_START,
+            query=source,
+            hook_input={
+                "event": HookEvent.SESSION_START.value,
+                "source": source,
+                "session_id": session_id,
+                "cwd": str(Path.cwd()),
+            },
         )
-        if not hook_configs:
-            return
-
-        for cfg in hook_configs:
-            cfg.setdefault("timeout", self._gateway_timeout)
-
-        try:
-            await self._executor.run_all(
-                hook_configs,
-                hook_input={
-                    "event": "SessionStart",
-                    "source": source,
-                    "session_id": session_id,
-                    "cwd": str(Path.cwd()),
-                },
-            )
-        except Exception as e:
-            logger.warning("GatewayHookHandler: SessionStart hook failed: %s", e)
 
     async def on_user_prompt_submit(self, session_id: str, prompt: str) -> None:
         """用户提交消息时触发 UserPromptSubmit hooks."""
-        hook_configs = self._config.match(HookEvent.USER_PROMPT_SUBMIT.value)
-        if not hook_configs:
-            return
-
-        for cfg in hook_configs:
-            cfg.setdefault("timeout", self._gateway_timeout)
-
-        try:
-            await self._executor.run_all(
-                hook_configs,
-                hook_input={
-                    "event": "UserPromptSubmit",
-                    "prompt": prompt,
-                    "session_id": session_id,
-                },
-            )
-        except Exception as e:
-            logger.warning("GatewayHookHandler: UserPromptSubmit hook failed: %s", e)
+        await self._dispatch_event_hooks(
+            HookEvent.USER_PROMPT_SUBMIT,
+            hook_input={
+                "event": HookEvent.USER_PROMPT_SUBMIT.value,
+                "prompt": prompt,
+                "session_id": session_id,
+            },
+        )
 
     async def on_session_end(self, session_id: str, reason: str = "clear") -> None:
         """会话结束时触发 SessionEnd hooks."""
         self._active_sessions.discard(session_id)
 
-        hook_configs = self._config.match(
-            HookEvent.SESSION_END.value, query=reason,
+        await self._dispatch_event_hooks(
+            HookEvent.SESSION_END,
+            query=reason,
+            hook_input={
+                "event": HookEvent.SESSION_END.value,
+                "reason": reason,
+                "session_id": session_id,
+            },
         )
-        if not hook_configs:
-            return
-
-        for cfg in hook_configs:
-            cfg.setdefault("timeout", self._gateway_timeout)
-
-        try:
-            await self._executor.run_all(
-                hook_configs,
-                hook_input={
-                    "event": "SessionEnd",
-                    "reason": reason,
-                    "session_id": session_id,
-                },
-            )
-        except Exception as e:
-            logger.warning("GatewayHookHandler: SessionEnd hook failed: %s", e)
 
     async def on_notification(self, notification_type: str, message: str,
                               session_id: str = "") -> None:
         """通知发送时触发 Notification hooks."""
-        hook_configs = self._config.match(
-            HookEvent.NOTIFICATION.value, query=notification_type,
+        await self._dispatch_event_hooks(
+            HookEvent.NOTIFICATION,
+            query=notification_type,
+            hook_input={
+                "event": HookEvent.NOTIFICATION.value,
+                "notification_type": notification_type,
+                "message": message,
+                "session_id": session_id,
+            },
         )
-        if not hook_configs:
-            return
-
-        for cfg in hook_configs:
-            cfg.setdefault("timeout", self._gateway_timeout)
-
-        try:
-            await self._executor.run_all(
-                hook_configs,
-                hook_input={
-                    "event": "Notification",
-                    "notification_type": notification_type,
-                    "message": message,
-                    "session_id": session_id,
-                },
-            )
-        except Exception as e:
-            logger.warning("GatewayHookHandler: Notification hook failed: %s", e)

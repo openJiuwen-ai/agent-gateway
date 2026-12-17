@@ -1,9 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """Startup clean-slate: list registry instances and destroy leftover sandboxes.
 
-Gateway memory is empty after restart. YuanRong sandboxes and registry rows
+Gateway memory is empty after restart. Environment sandboxes and registry rows
 from the previous process are still there. This module lists every instance
-from the registry and, asynchronously, deletes the YuanRong sandbox (by
+from the registry and, asynchronously, deletes the Environment sandbox (by
 ``instance_id``) then unregisters the row.
 
 Live runtimes created after connect are skipped so a concurrent first request
@@ -20,7 +20,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from contextlib import AbstractAsyncContextManager, nullcontext
 
-from agent_gateway.extensions.agentos.agentos_router.agent_manager import AgentManager
+from agent_gateway.southbound.orchestration.managed.agent_manager import AgentManager
 from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 from agent_gateway.telemetry import (
     bind_cleanup_trace, get_cleanup_result, record_cleanup_result, trace_operation,
@@ -56,6 +56,18 @@ async def cleanup_stale_sandboxes(
         records = await registry.list_instances(include_unhealthy=True)
     except Exception:  # noqa: BLE001 - startup must not fail closed
         logger.exception("[AgentOS] sandbox.cleanup.list.fail")
+        # Registry unreachable at startup is the main failure source; stay silent
+        # here and the startup level would read 0, breaking the three-level
+        # comparison. Report the pass with processed=0 and an explicit error.
+        log_agentos(
+            logger,
+            logging.INFO,
+            "sandbox.cleanup.triggered",
+            cleanup_level="startup",
+            processed=0,
+            records=0,
+            error="list_instances_failed",
+        )
         return 0
 
     log_agentos(
@@ -83,6 +95,17 @@ async def cleanup_stale_sandboxes(
                 record.service_id,
             )
         processed += 1
+    # Unified cleanup trigger event, so the three cleanup levels can be compared
+    # with a single grep. ``sandbox.cleanup.startup`` above is kept for
+    # backward compatibility.
+    log_agentos(
+        logger,
+        logging.INFO,
+        "sandbox.cleanup.triggered",
+        cleanup_level="startup",
+        processed=processed,
+        records=len(records),
+    )
     return processed
 
 

@@ -19,9 +19,10 @@ from pathlib import Path
 from typing import Any
 
 from openjiuwen.core.events import PackageInstallOutcome
-from openjiuwen.core.extension.manifest import load_manifest
+from openjiuwen.core.extension.manifest import has_manifest, load_manifest
 from openjiuwen.core.extension.versions import specifier_matches
 
+from agent_gateway.common.extension_packages import STATE_VERSION, PreparedPackages, bundle_blocked
 from agent_gateway.extensions_v2.management.install_state import (
     ActiveInstance,
     BundleMemberRecord,
@@ -29,7 +30,7 @@ from agent_gateway.extensions_v2.management.install_state import (
     ExtensionInstallRecord,
     ExtensionInstallState,
 )
-from agent_gateway.extensions_v2.manifest import DOMAIN_GATEWAY
+from agent_gateway.extensions_v2.manifest import DOMAIN_AGENT_SERVER, DOMAIN_GATEWAY
 
 logger = logging.getLogger(__name__)
 
@@ -60,27 +61,64 @@ def register_active_managed_roots(manager: Any) -> None:
     reconcile = getattr(store, "reconcile_claims", None)
     if reconcile is not None:
         reconcile()
+    policy = PreparedPackages(manager.install_dir)
     for bundle in store.bundles():
-        if not bundle.active:
+        if not bundle.active or bundle_blocked(bundle, policy.reserved):
             continue
         for member in bundle.member_records:
-            if member.domain != DOMAIN_GATEWAY or not member.active:
+            if member.domain not in {DOMAIN_GATEWAY, DOMAIN_AGENT_SERVER} or not member.active:
                 continue
             claim = store.active_instance(member.package_id)
-            if (
-                claim is None
-                or claim.kind != "bundle"
-                or claim.bundle_id != bundle.bundle_id
-                or claim.bundle_version != bundle.version
-                or claim.version != member.version
-            ):
+            if claim is None or claim.kind != "bundle":
+                continue
+            if claim.bundle_id != bundle.bundle_id or claim.bundle_version != bundle.version:
+                continue
+            if claim.version != member.version:
                 continue
             root = Path(member.root) if member.root else (
                 Path(manager.install_dir) / bundle.bundle_id / bundle.version
                 / "plugins" / member.package_id
             )
-            if root.is_dir():
-                register(member.package_id, member.version, root)
+            if not root.is_dir():
+                continue
+            # Whichever host starts first builds the order for both domains.
+            # Only the owner loads the member after the order is published.
+            register_member = (
+                register if member.domain == DOMAIN_GATEWAY else getattr(manager, "register_peer_startup_root", None)
+            )
+            if register_member is None:
+                continue
+            try:
+                manifest = load_manifest(root, require_domain=True)
+                if manifest.domain == member.domain and policy.enabled(root, manifest):
+                    register_member(member.package_id, member.version, root)
+            except Exception:  # noqa: BLE001 - isolate an invalid copy from the rest of startup
+                logger.warning("[GatewayExtensions] cannot register bundle member %s", member.package_id, exc_info=True)
+
+
+async def sync_removals(manager: Any, store: ExtensionInstallState) -> bool:
+    """While the peer is starting, apply explicit removals only. Never promote a standby copy."""
+    await _finalize_uninstalls(manager, store)
+    await _finalize_bundle_uninstalls(manager, store, Path(manager.install_dir))
+    active = {item.package_id: item for item in manager.active_records()}
+    retry = False
+    for instance in _instances(store, Path(manager.install_dir)):
+        if instance.enabled or instance.status != "disabled":
+            continue
+        loaded = active.get(instance.package_id)
+        if loaded is None or loaded.version != instance.version:
+            continue
+        if Path(loaded.root).resolve() != instance.root.resolve():
+            continue
+        report = await manager.disable_version(instance.package_id, instance.version)
+        if report.status != "SUCCESS":
+            retry = True
+            logger.warning("[GatewayExtensions] pending disable for %s", instance.package_id)
+        elif instance.kind == "bundle":
+            await asyncio.to_thread(
+                manager.unregister_managed_root, instance.package_id, instance.version, root=instance.root,
+            )
+    return retry
 
 
 async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trigger) -> list[Any]:
@@ -94,7 +132,10 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
     by_package: dict[str, list[_Instance]] = {}
     for instance in instances:
         by_package.setdefault(instance.package_id, []).append(instance)
-    package_ids = set(by_package) | set(active)
+    policy = PreparedPackages(manager.install_dir)
+    # Built-ins have no ordinary claim. They must survive every reconciliation.
+    package_ids = (set(by_package) | set(active)) - policy.reserved
+    blocked = {bundle.bundle_id for bundle in store.bundles() if bundle_blocked(bundle, policy.reserved)}
     for package_id in sorted(package_ids):
         loaded = active.get(package_id)
         claim = store.active_instance(package_id)
@@ -102,6 +143,8 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
             claim = _recover_standby_claim(store, by_package.get(package_id, ()))
         target = _instance_for_claim(instances, claim) if claim is not None else None
         if target is not None and target.kind == "bundle":
+            if target.bundle_id in blocked:
+                continue
             bundle = store.get_bundle(target.bundle_id, target.bundle_version)
             # A pending container is the version the AgentServer is installing
             # right now; its member claim is the request to load. Only an
@@ -126,16 +169,14 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
                     )
             continue
 
-        if not _enabled_on_disk(target) and target.status not in {"standby", "pending"}:
-            # Restore/disable writes manifest.enable; never load such a copy
-            # from the sync path. Standby/pending copies are seeded unloaded
-            # but remain loadable when promoted.
+        enabled = target.enabled if policy.prepared else _enabled_on_disk(target)
+        if not enabled and target.status not in {"standby", "pending"}:
             if loaded is not None:
                 await _release_runtime(manager, store, package_id, loaded.version)
             await _mark_instance_disabled(store, target)
             continue
 
-        state = _dependency_state(store, target.root)
+        state = _dependency_state(store, target.root, policy.reserved)
         if state == "waiting":
             continue
         if state == "failed":
@@ -151,6 +192,13 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
             loaded_root = getattr(loaded, "root", None)
             same_root = loaded_root is None or Path(loaded_root).resolve() == target.root.resolve()
             if same_root:
+                if not has_manifest(target.root):
+                    # The copy was deleted by hand while the runtime still holds
+                    # it; release it and clear the stale report row before the
+                    # next install admission can reject the id.
+                    await _release_runtime(manager, store, package_id, target.version)
+                    await _mark_instance_disabled(store, target)
+                    continue
                 member = (
                     store.get_bundle_member(target.bundle_id, target.bundle_version, package_id)
                     if target.kind == "bundle"
@@ -178,6 +226,11 @@ async def sync_members(manager: Any, store: ExtensionInstallState, trigger: Trig
             if accept is not None:
                 await asyncio.to_thread(accept, package_id, target.version)
 
+        discard = getattr(manager, "discard_stale_report_row", None)
+        if callable(discard):
+            # A copy deleted by hand leaves the report row "active"; the install
+            # admission would reject the id before this host could reload it.
+            await discard(package_id)
         outcome = await trigger(
             "install", package_id, target.version, target.bundle_id, target.bundle_version,
         )
@@ -480,11 +533,12 @@ def record_install_outcome(
     version = request.version
     bundle_id = getattr(request, "container_id", "") or ""
     bundle_version = getattr(request, "container_version", "") or ""
+    keep_choice = store.shared.read().get("schema_version") == STATE_VERSION
     if bundle_id:
         previous = store.get_bundle_member(bundle_id, bundle_version, package_id)
         store.mark_bundle_member(
             bundle_id, bundle_version, package_id,
-            enabled=success,
+            enabled=success or (keep_choice and previous is not None and previous.enabled),
             active=success,
             status="active" if success else "failed",
             error="" if success else error,
@@ -509,11 +563,14 @@ def record_install_outcome(
             asset_id=previous.asset_id if previous is not None else "",
             install_path=previous.install_path if previous is not None else "",
             active=success,
-            enabled=success,
+            enabled=success or (keep_choice and previous is not None and previous.enabled),
             domain=DOMAIN_GATEWAY,
             status="active" if success else "failed",
             error="" if success else error,
             digest=previous.digest if previous is not None else "",
+            # Hub content time is stamped into the shared record by AgentServer's
+            # install adapter (_stamp_market_update_time); keep it on this host's write.
+            update_time=previous.update_time if previous is not None else 0,
         )
         store.upsert(record)
         if success:
@@ -634,7 +691,7 @@ def frontend_status(store: ExtensionInstallState, record: ExtensionBundleRecord 
         return "enabled"
     if failed and active == 0:
         return "failed"
-    if pending or standby or failed:
+    if any((active, pending, standby, failed)):
         return "partial"
     if installed == total:
         return "disabled"
@@ -664,10 +721,13 @@ def _requirements(root: Path) -> tuple[tuple[str, str], ...]:
     )
 
 
-def _dependency_state(store: ExtensionInstallState, root: Path) -> str:
+def _dependency_state(store: ExtensionInstallState, root: Path, reserved: frozenset[str] = frozenset()) -> str:
     """Return ready / waiting / failed for one instance's dependencies."""
 
     for package_id, spec in _requirements(root):
+        if package_id in reserved:
+            # Core checks the running owner and version in the shared report.
+            continue
         claim = store.active_instance(package_id)
         if claim is None:
             failed = any(
@@ -714,3 +774,7 @@ async def _release_runtime(
     unregister = getattr(manager, "unregister_managed_root", None)
     if unregister is not None and version:
         await asyncio.to_thread(unregister, package_id, version)
+    discard = getattr(manager, "discard_stale_report_row", None)
+    if callable(discard) and version:
+        # ``disable_version`` cannot clear the row when the copy is already gone.
+        await discard(package_id)

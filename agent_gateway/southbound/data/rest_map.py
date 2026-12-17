@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -12,6 +13,7 @@ from urllib.parse import quote, urljoin
 
 from e2a.models import E2AEnvelope
 
+from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 from agent_gateway.common.protocol_methods import TEAM_CONTROL_METHODS
 from agent_gateway.enterprise.edition import is_enterprise
 
@@ -31,6 +33,9 @@ _METHODS_WITHOUT_PARAM_SESSION_ID = frozenset({"session.create"})
 _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("media.persist", "POST", "/sessions/{session_id}/media"),
     ("media.discard", "DELETE", "/sessions/{session_id}/media"),
+    *(
+        (method, "POST", path) for method, path in ASSET_PUBLISH_PATHS.items()
+    ),
     ("session.assets.list", "GET", "/sessions/{session_id}/assets"),
     ("session.assets.register", "POST", "/sessions/{session_id}/assets"),
     ("session.assets.rename", "PATCH", "/sessions/{session_id}/assets/{asset_id}"),
@@ -61,6 +66,10 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     # 避免两个方法抢同一个网址。
     ("session.pin", "POST", "/sessions/{session_id}/actions/pin"),
     ("session.switch", "POST", "/sessions/{session_id}/actions/switch"),
+    # 企业版模型下拉持久化：北向缺行前端 METHOD_NOT_FOUND；南向缺行 HttpMethodNotHandled。
+    ("session.selection.set", "POST", "/sessions/{session_id}/actions/selection"),
+    # 企业南向：缺行则 recommendation.job 走 HTTP 时 HttpMethodNotHandled。
+    ("recommendation.job", "POST", "/sessions/{session_id}/recommendation"),
     ("session.fork", "POST", "/sessions/{session_id}/actions/fork"),
     ("session.rewind", "POST", "/sessions/{session_id}/actions/rewind"),
     ("session.rewind_and_restore", "POST", "/sessions/{session_id}/actions/rewind-restore"),
@@ -73,6 +82,7 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("chat.steer", "POST", "/chat/{session_id}/actions/steer"),
     ("chat.steer.status", "POST", "/chat/{session_id}/actions/steer/status"),
     ("chat.user_answer", "POST", "/chat/{session_id}/actions/answer"),
+    ("chat.swarmflow_reply", "POST", "/chat/{session_id}/actions/swarmflow-reply"),
     ("command.session", "POST", "/sessions/{session_id}/commands"),
     ("command.compact", "POST", "/sessions/{session_id}/commands/compact"),
     ("command.compact_partial", "POST", "/sessions/{session_id}/commands/compact-partial"),
@@ -95,6 +105,7 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("mcp.disconnect", "POST", "/mcp/actions/disconnect"),
     ("mcp.register_custom", "POST", "/mcp/actions/register-custom"),
     ("mcp.delete_custom", "POST", "/mcp/actions/delete-custom"),
+    ("mcp.import_local", "POST", "/mcp/actions/import-local"),
     ("mcp.save_credentials", "POST", "/mcp/actions/save-credentials"),
     # Enterprise connector square needs source_id from providers before mcp.list.
     ("mcp.sources.providers", "POST", "/mcp/actions/sources-providers"),
@@ -191,11 +202,6 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("skills.source.install", "POST", "/skills/sources/install"),
     ("skills.updates.check", "GET", "/skills/updates"),
     ("skills.update", "POST", "/skills/actions/update"),
-    ("skills.enterprise.list", "GET", "/skills/enterprise"),
-    ("skills.enterprise.install", "POST", "/skills/enterprise/install"),
-    ("skills.enterprise.uninstall", "POST", "/skills/enterprise/actions/uninstall"),
-    ("skills.enterprise.source.providers", "GET", "/skills/enterprise/sources"),
-    ("skills.enterprise.source.search", "GET", "/skills/enterprise/sources/search"),
     ("skills.files.list", "GET", "/skills/{name}/files"),
     ("skills.files.get", "GET", "/skills/{name}/files/content"),
     ("skills.versions.list", "GET", "/skills/{name}/versions"),
@@ -213,6 +219,11 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("plugins.uninstall", "DELETE", "/plugins/{name}"),
     ("plugins.enable", "POST", "/plugins/{name}/actions/enable"),
     ("plugins.disable", "POST", "/plugins/{name}/actions/disable"),
+    # 统一资产导入导出：包体经 /file-api/assets/upload-temp 上传、
+    # /file-api/download 短效链接下载，此处只登记控制面 RPC。
+    # assets.stage_local 有意不声明：桌面本机路径暂存为 WS 专用入口。
+    ("assets.export", "POST", "/assets/export"),
+    ("assets.import", "POST", "/assets/import"),
     ("schedule.check_config", "GET", "/schedule/config"),
     ("schedule.update_config", "PATCH", "/schedule/config"),
     ("schedule.list", "GET", "/schedule/tasks"),
@@ -622,6 +633,16 @@ def assemble_rest_request(envelope: E2AEnvelope, *, base_url: str) -> AssembledR
 
     accept = "text/event-stream" if envelope.is_stream else "application/json"
     headers = identity_headers(envelope, accept=accept)
+    if (
+        method in ASSET_PUBLISH_PATHS
+        and (envelope.channel_context or {}).get("transport") == "web-http"
+    ):
+        from agent_gateway.telemetry import inject_request_headers
+
+        headers = inject_request_headers(headers)
+        token = os.getenv("JIUWENSWARM_GATEWAY_INTERNAL_TOKEN", "").strip()
+        if token:
+            headers["X-Jiuwen-Gateway-Internal"] = token
     json_body: dict[str, Any] | None = None
     query: dict[str, str] | None = None
     if verb == "GET" or template.endswith("/history/stream"):

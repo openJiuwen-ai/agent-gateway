@@ -176,8 +176,28 @@ async def test_acp_passthrough_switch_off_restores_unknown_method_error(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_tui_unknown_method_is_still_rejected(monkeypatch):
+async def test_tui_unknown_method_is_forwarded_as_opaque_string(monkeypatch):
     monkeypatch.delenv("AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS", raising=False)
+    server = build_server()
+    ws = FakeWebSocket()
+    seen = []
+
+    async def on_message(msg):
+        seen.append(msg)
+
+    server.on_message(on_message)
+
+    await server.handle_raw_message_public(ws, _request_frame("team.run"), path="/tui")
+
+    assert ws.sent_frames == []
+    assert len(seen) == 1
+    assert seen[0].channel_id == "tui"
+    assert seen[0].req_method == "team.run"
+
+
+@pytest.mark.asyncio
+async def test_tui_passthrough_switch_off_restores_unknown_method_error(monkeypatch):
+    monkeypatch.setenv("AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS", "0")
     server = build_server()
     ws = FakeWebSocket()
     seen = []
@@ -192,6 +212,35 @@ async def test_tui_unknown_method_is_still_rejected(monkeypatch):
     assert seen == []
     assert len(ws.sent_frames) == 1
     assert ws.sent_frames[0]["error"] == "unknown method: team.run"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("edition", "method"),
+    [
+        ("enterprise", "agents.create"),
+        ("personal", "team.create"),
+    ],
+)
+async def test_tui_unknown_write_guard_is_applied(monkeypatch, edition, method):
+    monkeypatch.delenv("AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS", raising=False)
+    from agent_gateway.channel_manager.web import invoke as invoke_module
+
+    monkeypatch.setattr(invoke_module, "is_enterprise", lambda: edition == "enterprise")
+    server = build_server()
+    ws = FakeWebSocket()
+    seen = []
+
+    async def on_message(msg):
+        seen.append(msg)
+
+    server.on_message(on_message)
+
+    await server.handle_raw_message_public(ws, _request_frame(method), path="/tui")
+
+    assert seen == []
+    assert len(ws.sent_frames) == 1
+    assert ws.sent_frames[0]["code"] == "FORBIDDEN"
 
 
 def test_normalize_gateway_message_accepts_opaque_string_method():

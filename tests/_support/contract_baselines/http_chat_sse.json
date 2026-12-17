@@ -1,0 +1,1 @@
+"id: r\nevent: web.response\ndata: {\"accepted\": true}\n\nid: r\nevent: chat.delta\ndata: {\"content\": \"hi\"}\n\nid: r\nevent: chat.final\ndata: {\"content\": \"hi\"}\n\n"

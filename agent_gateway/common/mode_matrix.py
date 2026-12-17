@@ -34,18 +34,25 @@ NEW_AGENT_WORK_NORMAL = "agent.work.normal"
 NEW_AGENT_WORK_PLAN = "agent.work.plan"
 NEW_AGENT_CODE_NORMAL = "agent.code.normal"
 NEW_AGENT_CODE_PLAN = "agent.code.plan"
+MINIMAL_MODE = "minimal"
 NEW_TEAM_WORK_NORMAL = "team.work.normal"
 NEW_TEAM_WORK_PLAN = "team.work.plan"
 NEW_TEAM_CODE_NORMAL = "team.code.normal"
 NEW_TEAM_CODE_PLAN = "team.code.plan"
 # Designer 团队模式：design 画布会话专属，environment 段=design 直通 team manager。
 NEW_TEAM_DESIGN = "team.design"
+# PTC（程序化工具调用）四态 canonical 模式（D-20261202-1105-ptc-mode）。
+NEW_PTC_WORK_NORMAL = "ptc.work.normal"
+NEW_PTC_WORK_PLAN = "ptc.work.plan"
+NEW_PTC_CODE_NORMAL = "ptc.code.normal"
+NEW_PTC_CODE_PLAN = "ptc.code.plan"
 
-# Web 组合模式覆盖单 agent 和 Team 的 work/code profile。其余取值一律按历史完整
+# Web 组合模式覆盖单 agent、PTC 和 Team 的 work/code profile。其余取值一律按历史完整
 # 模式处理。Team 不支持独立的 Web Plan，但 ``team + code`` 必须进入与 TUI
 # ``team.code`` 相同的 code-team profile。
 WEB_BASE_AGENT: str = "agent"
 WEB_PLAN_AGENT: str = "agent.plan"
+WEB_BASE_PTC: str = "ptc"
 
 # P6.4：把 Web 前端 wireMode.ts 产出的新三段命名串（agent.work.normal /
 # agent.work.plan）也纳入 Web 组合分支，使 resolve_request_mode 的组合路径
@@ -55,9 +62,12 @@ WEB_COMPOSABLE_MODES: frozenset[str] = frozenset(
     {
         WEB_BASE_AGENT,
         WEB_PLAN_AGENT,
+        WEB_BASE_PTC,
         "team",
         NEW_AGENT_WORK_NORMAL,
         NEW_AGENT_WORK_PLAN,
+        NEW_PTC_WORK_NORMAL,
+        NEW_PTC_WORK_PLAN,
     }
 )
 
@@ -74,10 +84,14 @@ MODE_ALIASES: dict[str, str] = {
     "team.normal": NEW_TEAM_WORK_NORMAL,
     "agent.work": NEW_AGENT_WORK_NORMAL,
     "agent.code": NEW_AGENT_CODE_NORMAL,
+    "ptc": NEW_PTC_WORK_NORMAL,
+    "ptc.work": NEW_PTC_WORK_NORMAL,
+    "ptc.code": NEW_PTC_CODE_NORMAL,
 }
 
 NEW_CANONICAL_MODES: frozenset[str] = frozenset(
     {
+        MINIMAL_MODE,
         NEW_AGENT_WORK_NORMAL,
         NEW_AGENT_WORK_PLAN,
         NEW_AGENT_CODE_NORMAL,
@@ -87,6 +101,10 @@ NEW_CANONICAL_MODES: frozenset[str] = frozenset(
         NEW_TEAM_CODE_NORMAL,
         NEW_TEAM_CODE_PLAN,
         NEW_TEAM_DESIGN,
+        NEW_PTC_WORK_NORMAL,
+        NEW_PTC_WORK_PLAN,
+        NEW_PTC_CODE_NORMAL,
+        NEW_PTC_CODE_PLAN,
     }
 )
 
@@ -119,15 +137,30 @@ TEAM_CANONICAL_MODES: frozenset[str] = frozenset(
     }
 )
 
+# 所有表示"PTC（程序化工具调用）"的 canonical 模式。
+PTC_CANONICAL_MODES: frozenset[str] = frozenset(
+    {
+        NEW_PTC_WORK_NORMAL,
+        NEW_PTC_WORK_PLAN,
+        NEW_PTC_CODE_NORMAL,
+        NEW_PTC_CODE_PLAN,
+    }
+)
+
 # Modes whose traces are eligible for the first-phase single-Agent trajectory
 # UI. This is deliberately an allowlist: future modes must opt in explicitly
 # instead of becoming readable merely because they are not known Team modes.
 SINGLE_AGENT_CANONICAL_MODES: frozenset[str] = frozenset(
     {
+        MINIMAL_MODE,
         NEW_AGENT_WORK_NORMAL,
         NEW_AGENT_WORK_PLAN,
         NEW_AGENT_CODE_NORMAL,
         NEW_AGENT_CODE_PLAN,
+        NEW_PTC_WORK_NORMAL,
+        NEW_PTC_WORK_PLAN,
+        NEW_PTC_CODE_NORMAL,
+        NEW_PTC_CODE_PLAN,
     }
 )
 
@@ -142,6 +175,8 @@ PLAN_CANONICAL_MODES: frozenset[str] = frozenset(
         NEW_AGENT_CODE_PLAN,
         NEW_TEAM_WORK_PLAN,
         NEW_TEAM_CODE_PLAN,
+        NEW_PTC_WORK_PLAN,
+        NEW_PTC_CODE_PLAN,
     }
 )
 
@@ -155,6 +190,8 @@ _PLAN_EXIT_MODES: dict[str, str] = {
     NEW_AGENT_CODE_PLAN: NEW_AGENT_CODE_NORMAL,
     NEW_TEAM_WORK_PLAN: NEW_TEAM_WORK_NORMAL,
     NEW_TEAM_CODE_PLAN: NEW_TEAM_CODE_NORMAL,
+    NEW_PTC_WORK_PLAN: NEW_PTC_WORK_NORMAL,
+    NEW_PTC_CODE_PLAN: NEW_PTC_CODE_NORMAL,
 }
 
 # (mode, work_mode) -> (manager_mode, sub_mode, canonical_mode)
@@ -166,10 +203,14 @@ _WEB_MODE_TABLE: dict[tuple[str, str], tuple[str, str | None, str]] = {
     (WEB_PLAN_AGENT, "work"): ("agent", "plan", "agent.plan"),
     (WEB_BASE_AGENT, "code"): ("code", "normal", "code.normal"),
     (WEB_PLAN_AGENT, "code"): ("code", "plan", "code.plan"),
+    (WEB_BASE_PTC, "work"): ("ptc", "work", NEW_PTC_WORK_NORMAL),
+    (WEB_BASE_PTC, "code"): ("ptc", "code", NEW_PTC_CODE_NORMAL),
     ("team", "work"): ("team", None, "team"),
     ("team", "code"): ("code", "team", "code.team"),
     (NEW_AGENT_WORK_NORMAL, "work"): ("agent", None, NEW_AGENT_WORK_NORMAL),
     (NEW_AGENT_WORK_PLAN, "work"): ("agent", "plan", NEW_AGENT_WORK_PLAN),
+    (NEW_PTC_WORK_NORMAL, "work"): ("ptc", "work", NEW_PTC_WORK_NORMAL),
+    (NEW_PTC_WORK_PLAN, "work"): ("ptc", "work.plan", NEW_PTC_WORK_PLAN),
 }
 
 # 新三段命名 canonical → 按 ``.`` 直接切分的原始三段 ``(role, environment, state)``。
@@ -179,6 +220,8 @@ _WEB_MODE_TABLE: dict[tuple[str, str], tuple[str, str | None, str]] = {
 #   agent.work.plan   ↔ ("agent", "work", "plan")     team.work.plan   ↔ ("team", "work", "plan")
 #   agent.code.normal ↔ ("agent", "code", "normal")   team.code.normal ↔ ("team", "code", "normal")
 #   agent.code.plan   ↔ ("agent", "code", "plan")     team.code.plan   ↔ ("team", "code", "plan")
+#   ptc.work.normal   ↔ ("ptc", "work", "normal")     ptc.code.normal  ↔ ("ptc", "code", "normal")
+#   ptc.work.plan     ↔ ("ptc", "work", "plan")       ptc.code.plan    ↔ ("ptc", "code", "plan")
 NEW_CANONICAL_MODE_RESOLUTION: dict[str, tuple[str, str, str]] = {
     NEW_AGENT_WORK_NORMAL: ("agent", "work", "normal"),
     NEW_AGENT_WORK_PLAN: ("agent", "work", "plan"),
@@ -189,6 +232,10 @@ NEW_CANONICAL_MODE_RESOLUTION: dict[str, tuple[str, str, str]] = {
     NEW_TEAM_CODE_NORMAL: ("team", "code", "normal"),
     NEW_TEAM_CODE_PLAN: ("team", "code", "plan"),
     NEW_TEAM_DESIGN: ("team", "design", "normal"),
+    NEW_PTC_WORK_NORMAL: ("ptc", "work", "normal"),
+    NEW_PTC_WORK_PLAN: ("ptc", "work", "plan"),
+    NEW_PTC_CODE_NORMAL: ("ptc", "code", "normal"),
+    NEW_PTC_CODE_PLAN: ("ptc", "code", "plan"),
 }
 
 
@@ -268,6 +315,11 @@ def is_team_mode(canonical_mode: Any) -> bool:
     return canonicalize_mode_text(canonical_mode) in TEAM_CANONICAL_MODES
 
 
+def is_ptc_mode(canonical_mode: Any) -> bool:
+    """canonical 模式是否为 PTC（程序化工具调用）模式。"""
+    return canonicalize_mode_text(canonical_mode) in PTC_CANONICAL_MODES
+
+
 def is_single_agent_mode(canonical_mode: Any) -> bool:
     """Return whether *mode* is explicitly eligible for single-Agent flows."""
     return canonicalize_mode_text(canonical_mode) in SINGLE_AGENT_CANONICAL_MODES
@@ -279,12 +331,29 @@ def supports_single_agent_permission_profile(
     """Allow only known independent normal/plan profiles for Smart permissions."""
     if not str(getattr(mode, "value", mode) or "").strip():
         return False
+    raw_text = normalize_mode_text(mode)
     text = canonicalize_mode_text(mode)
     sub = str(sub_mode or "").strip().lower()
     work = str(work_mode or "").strip().lower()
     if work not in {"", "work", "code"}:
         return False
-    if text in {"agent", "code"}:
+    if text == MINIMAL_MODE:
+        return not sub
+    if raw_text == WEB_BASE_PTC:
+        if sub in {"work", "work.plan", "code", "code.plan"}:
+            text = f"ptc.{sub}" if sub.endswith(".plan") else f"ptc.{sub}.normal"
+        elif sub == "plan":
+            env = work or "work"
+            text = f"ptc.{env}.plan"
+        elif sub in {"", "normal"}:
+            env = work or "work"
+            text = f"ptc.{env}.normal"
+        else:
+            return False
+    elif text in PTC_CANONICAL_MODES:
+        if sub and sub not in {"normal", "plan", "work", "code", "work.plan", "code.plan"}:
+            return False
+    elif text in {"agent", "code"}:
         allowed = {"", "normal", "plan", "fast"} if text == "agent" else {"", "normal", "plan"}
         if sub not in allowed:
             return False
@@ -324,6 +393,8 @@ def is_code_profile_mode(mode: Any) -> bool:
         NEW_AGENT_CODE_PLAN,
         NEW_TEAM_CODE_NORMAL,
         NEW_TEAM_CODE_PLAN,
+        NEW_PTC_CODE_NORMAL,
+        NEW_PTC_CODE_PLAN,
     }
 
 
@@ -392,11 +463,16 @@ def resolve_new_canonical_mode(mode: Any) -> tuple[str, str | None, str] | None:
         ``(manager_mode, sub_mode, canonical_mode)``；非新 canonical 时返回 None。
     """
     text = canonicalize_mode_text(mode)
+    if text == MINIMAL_MODE:
+        return "minimal", None, MINIMAL_MODE
     segments = NEW_CANONICAL_MODE_RESOLUTION.get(text)
     if segments is None:
         return None
     role, environment, state = segments
-    if role == "team" and environment == "code":
+    if role == "ptc":
+        manager_mode = "ptc"
+        sub_mode = f"{environment}.plan" if state == "plan" else environment
+    elif role == "team" and environment == "code":
         manager_mode, sub_mode = "code", "team"
     elif environment == "code":
         manager_mode, sub_mode = "code", state
@@ -432,17 +508,27 @@ def resolve_request_mode(
         解析后的 :class:`ResolvedMode`。
     """
     raw_mode = params.get("mode") if isinstance(params, Mapping) else None
+    raw_mode_text = normalize_mode_text(raw_mode)
     mode_text = canonicalize_mode_text(raw_mode)
     work_mode = normalize_work_mode(work_mode) or read_request_work_mode(params)
 
-    if work_mode is not None and is_web_composable_mode(mode_text):
-        composed = compose_web_mode(mode_text, work_mode)
+    if mode_text == MINIMAL_MODE:
+        return ResolvedMode(
+            manager_mode="minimal", sub_mode=None, canonical_mode=MINIMAL_MODE,
+            work_mode=work_mode, is_plan=False, is_team=False,
+            is_code_profile=False, profile="minimal", normal_mode=MINIMAL_MODE,
+            from_web_composition=False,
+        )
+
+    web_lookup_key = raw_mode_text if is_web_composable_mode(raw_mode_text) else mode_text
+    if work_mode is not None and is_web_composable_mode(web_lookup_key):
+        composed = compose_web_mode(web_lookup_key, work_mode)
         if composed is not None:
             manager_mode, sub_mode, canonical_mode = composed
             logger.debug(
                 "resolve_request_mode: web-composed mode='%s' work_mode='%s' -> "
                 "manager='%s' sub='%s' canonical='%s' is_plan=%s is_team=%s",
-                mode_text, work_mode, manager_mode, sub_mode,
+                web_lookup_key, work_mode, manager_mode, sub_mode,
                 canonical_mode,
                 canonical_mode in PLAN_CANONICAL_MODES,
                 canonical_mode in TEAM_CANONICAL_MODES,
@@ -471,6 +557,7 @@ def resolve_request_mode(
         canonical_mode in PLAN_CANONICAL_MODES,
         canonical_mode in TEAM_CANONICAL_MODES,
     )
+    code_profile = manager_mode == "code" or is_code_profile_mode(canonical_mode)
     return ResolvedMode(
         manager_mode=manager_mode,
         sub_mode=sub_mode,
@@ -478,15 +565,21 @@ def resolve_request_mode(
         work_mode=work_mode,
         is_plan=canonical_mode in PLAN_CANONICAL_MODES,
         is_team=canonical_mode in TEAM_CANONICAL_MODES,
-        is_code_profile=manager_mode == "code",
-        profile="code" if manager_mode == "code" else "normal",
+        is_code_profile=code_profile,
+        profile="code" if code_profile else "normal",
         normal_mode=base_mode_without_plan(canonical_mode),
         from_web_composition=False,
     )
 
 
 __all__ = [
+    "MINIMAL_MODE",
+    "NEW_PTC_CODE_NORMAL",
+    "NEW_PTC_CODE_PLAN",
+    "NEW_PTC_WORK_NORMAL",
+    "NEW_PTC_WORK_PLAN",
     "PLAN_CANONICAL_MODES",
+    "PTC_CANONICAL_MODES",
     "SINGLE_AGENT_CANONICAL_MODES",
     "MODE_ALIASES",
     "DEPRECATION_MAP",
@@ -495,6 +588,7 @@ __all__ = [
     "TEAM_PLAN_CODE_MODE",
     "TEAM_PLAN_NORMAL_MODE",
     "TEAM_CANONICAL_MODES",
+    "WEB_BASE_PTC",
     "WEB_COMPOSABLE_MODES",
     "base_mode_without_plan",
     "canonicalize_mode_text",
@@ -504,6 +598,7 @@ __all__ = [
     "is_code_profile_mode",
     "is_new_canonical_mode",
     "is_plan_mode",
+    "is_ptc_mode",
     "is_team_plan_mode",
     "is_team_mode",
     "is_web_composable_mode",

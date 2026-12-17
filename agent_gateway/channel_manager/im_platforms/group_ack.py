@@ -13,6 +13,8 @@ import requests
 logger = logging.getLogger(__name__)
 
 DEFAULT_GROUP_ACK = "好的，我知道了，会跟进处理。"
+_GROUP_ACK_LINE_BREAK = re.compile(r"[\r\n]+")
+_GROUP_ACK_WHITESPACE = re.compile(r"\s+")
 _FORBIDDEN_PHRASES = (
     "已提醒", "已通知", "私下通知", "私聊", "转告", "提醒了",
     "通知了", "告诉了", "帮你", "帮您", "代为",
@@ -21,8 +23,8 @@ _FORBIDDEN_PHRASES = (
 
 def normalize_group_ack_text(target_name: str, text: str) -> str:
     """Keep a short first-person reply and reject bot-style narration."""
-    normalized = re.split(r"[\r\n]+", (text or "").strip(), maxsplit=1)[0]
-    normalized = re.sub(r"\s+", " ", normalized).strip(' "\'\u201c\u201d\u2018\u2019「」')
+    normalized = _GROUP_ACK_LINE_BREAK.split((text or "").strip(), 1)[0]
+    normalized = _GROUP_ACK_WHITESPACE.sub(" ", normalized).strip(' "\'\u201c\u201d\u2018\u2019「」')
     if not normalized or (target_name and target_name in normalized):
         return ""
     if any(phrase in normalized for phrase in _FORBIDDEN_PHRASES):

@@ -8,14 +8,33 @@ import base64
 import json
 import logging
 import mimetypes
+import re
 import time
+import uuid
 from collections.abc import Awaitable, Callable
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any, Mapping
 from urllib.parse import quote
 
+import anyio
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from agent_gateway.telemetry import (
+    bind_request_trace,
+    current_request_trace,
+    start_request_trace,
+)
+from agent_gateway.trace_context import trace_context_from_headers
+
+from agent_gateway.routing.container_files import (
+    AgentOSFileTransferError,
+    parse_single_byte_range,
+    upload_size_error,
+    validate_file_mode,
+)
 
 if TYPE_CHECKING:
     from agent_gateway.channel_manager.web.web_connect import WebChannel
@@ -28,6 +47,70 @@ _STREAM_CHUNK = 65536
 _VERIFIED_ASSET_TOKEN_KIND = "verified_asset_v1"
 # Keep the verified-download wire chunk bound aligned with AgentServer.
 _VERIFIED_DOWNLOAD_CHUNK_MAX_BYTES = 512 * 1024
+
+
+async def _close_file_transfer(transfer):
+    try:
+        with anyio.CancelScope(shield=True):
+            await transfer.__aexit__(None, None, None)
+    except Exception:
+        logger.warning("Failed to close native file transfer", exc_info=True)
+
+
+class _FileStreamingResponse(StreamingResponse):
+    """Close the upstream and release runtime activity even on client abort."""
+    def __init__(self, content, *, transfer, status_code=200, media_type=None, headers=None):
+        super().__init__(content, status_code=status_code, media_type=media_type, headers=headers)
+        self._transfer = transfer
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await _close_file_transfer(self._transfer)
+
+
+async def _native_file_response(client, *, request, user_id, path, session_id, agent_type=None,
+                                attachment=False):
+    transfer = client.open_container_file(
+        user_id=user_id, path=path, session_id=session_id, agent_type=agent_type,
+        byte_range=request.headers.get('Range'),
+    )
+    upstream = await transfer.__aenter__()
+    streaming = False
+    try:
+        headers = {'Cache-Control': 'no-store'}
+        for name in ('Content-Range', 'Accept-Ranges'):
+            if name in upstream.headers:
+                headers[name] = upstream.headers[name]
+        if upstream.status_code == 416:
+            return Response(status_code=416, headers=headers)
+        if 'Content-Length' in upstream.headers:
+            headers['Content-Length'] = upstream.headers['Content-Length']
+        if attachment:
+            filename = path.rsplit('/', 1)[-1] or 'download'
+            headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
+        media_type = mimetypes.guess_type(path)[0] or 'application/octet-stream'
+        upstream_type = upstream.headers.get('Content-Type', '')
+        if upstream_type and upstream_type.split(';', 1)[0].strip().lower() != 'application/octet-stream':
+            headers['Content-Type'] = upstream_type
+        if request.method == 'HEAD':
+            if 'Content-Length' not in headers:
+                if upstream.status_code == 206:
+                    content_range = re.fullmatch(r'bytes (\d+)-(\d+)/(?:\d+|\*)', headers.get('Content-Range', ''))
+                    if content_range is None or int(content_range[2]) < int(content_range[1]):
+                        raise AgentOSFileTransferError('Invalid ADX Content-Range', code='SERVICE_UNAVAILABLE')
+                    headers['Content-Length'] = str(int(content_range[2]) - int(content_range[1]) + 1)
+                elif 'adx_file_size' in upstream.extensions:
+                    headers['Content-Length'] = str(upstream.extensions['adx_file_size'])
+            return Response(status_code=upstream.status_code, media_type=media_type, headers=headers)
+        response = _FileStreamingResponse(upstream.aiter_bytes(chunk_size=_STREAM_CHUNK), transfer=transfer,
+                                          status_code=upstream.status_code, media_type=media_type, headers=headers)
+        streaming = True
+        return response
+    finally:
+        if not streaming:
+            await _close_file_transfer(transfer)
 
 
 class RawFileQuery(BaseModel):
@@ -79,6 +162,7 @@ class UploadForm(BaseModel):
     session_id: str = ""
     user_id: str | None = None
     agent_type: str | None = None
+    mode: str | None = None
 
 
 class MkdirQuery(BaseModel):
@@ -92,7 +176,7 @@ class MkdirQuery(BaseModel):
     recursive: bool = False
 
 
-def _status_for_transfer_code(code: str) -> int:
+def _status_for_transfer_code(code: str, upstream_status: int | None = None) -> int:
     normalized = str(code or "").strip().upper()
     if normalized in {
         "BAD_REQUEST",
@@ -115,11 +199,17 @@ def _status_for_transfer_code(code: str) -> int:
         return 403
     if normalized in {"NOT_FOUND", "INSTANCE_NOT_FOUND", "FILE_NOT_FOUND"}:
         return 404
+    if normalized == "CONFLICT":
+        return 409
     if normalized in {"PAYLOAD_TOO_LARGE", "FILE_TOO_LARGE"}:
         return 413
     if normalized in {"LIST_NOT_SUPPORTED", "NOT_IMPLEMENTED"}:
         return 501
-    return 502
+    return upstream_status if upstream_status is not None and 400 <= upstream_status < 500 else 502
+
+
+def _transfer_error_response(exc: AgentOSFileTransferError) -> JSONResponse:
+    return _error_json(error=str(exc), code=exc.code, status_code=_status_for_transfer_code(exc.code, exc.status_code))
 
 
 def _error_json(*, error: str, code: str | None = None, status_code: int | None = None) -> JSONResponse:
@@ -249,6 +339,75 @@ def _file_api_ids(request: Request) -> tuple[str, str]:
     return uid, sid
 
 
+def _incoming_trace_context(request: Request) -> dict[str, str]:
+    """Collect caller trace headers; traceparent wins in telemetry extraction."""
+    return trace_context_from_headers(request.headers)
+
+
+@asynccontextmanager
+async def _bind_file_api_request_trace(request: Request):
+    """Continue a caller trace for file-api HTTP requests.
+
+    The file upload path creates the user sandbox, so the request trace must be
+    bound before the route handler runs.  ``start_request_trace`` gives
+    ``traceparent`` priority and falls back to ``X-Trace-Id`` / ``trace_id``.
+    """
+    existing = current_request_trace()
+    if existing is not None:
+        yield existing
+        return
+    carrier = _incoming_trace_context(request)
+    if not carrier:
+        yield None
+        return
+    operation = start_request_trace(
+        str(request.headers.get("x-request-id") or "").strip()
+        or f"file-api-{uuid.uuid4().hex}",
+        request.method.lower(),
+        channel="file-api",
+        connection_id=_request_remote(request),
+        user_id=_header_user_id(request),
+        trace_context=carrier,
+    )
+    if operation is None:
+        yield None
+        return
+    with bind_request_trace(operation):
+        try:
+            yield operation
+        except BaseException as exc:
+            operation.record_outcome(
+                "timeout" if isinstance(exc, TimeoutError) else "failed",
+                reason="file_api_exception",
+            )
+            raise
+        finally:
+            operation.complete()
+
+
+class _FileApiTraceMiddleware:
+    """Bind the caller trace outside ``BaseHTTPMiddleware``.
+
+    ``BaseHTTPMiddleware`` runs the endpoint in a child task.  Without an
+    outer pure-ASGI bind, ``current_request_trace()`` can be empty in the
+    route task even though the access-log middleware saw the header.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if (
+            scope.get("type") != "http"
+            or not str(scope.get("path") or "").startswith(FILE_API_PREFIX)
+        ):
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive)
+        async with _bind_file_api_request_trace(request):
+            await self.app(scope, receive, send)
+
+
 _FILE_API_DONE_KEYS = (
     "user_id",
     "session_id",
@@ -318,7 +477,7 @@ def _truthy_bool(value: Any) -> bool:
 
 
 def map_container_list_entry(item: Mapping[str, Any]) -> dict[str, Any]:
-    """Map a YuanRong list entry to Gateway ``list-files`` shape."""
+    """Map a remote file entry to Gateway ``list-files`` shape."""
     name = str(item.get("name") or "")
     path = str(item.get("path") or "")
     is_directory = _truthy_bool(item.get("is_directory", item.get("isDirectory")))
@@ -425,30 +584,6 @@ def _decode_download_token_location(token: str) -> tuple[str, str] | None:
     return path.strip(), session_id.strip()
 
 
-def _parse_single_byte_range(
-    range_header: str,
-    file_size: int,
-) -> tuple[int, int] | None:
-    """Parse one HTTP byte range without accepting multipart ranges."""
-    if file_size <= 0 or not range_header.startswith("bytes=") or "," in range_header:
-        return None
-    value = range_header[6:]
-    if "-" not in value:
-        return None
-    start_text, end_text = value.split("-", 1)
-    if not start_text:
-        if not end_text.isdecimal() or int(end_text) <= 0:
-            return None
-        return max(0, file_size - int(end_text)), file_size - 1
-    if not start_text.isdecimal() or (end_text and not end_text.isdecimal()):
-        return None
-    start = int(start_text)
-    if start >= file_size:
-        return None
-    end = min(int(end_text), file_size - 1) if end_text else file_size - 1
-    return (start, end) if end >= start else None
-
-
 def _decode_verified_chunk(
     payload: Mapping[str, Any],
     *,
@@ -533,10 +668,33 @@ async def serve_verified_download(
     return await serve_file_chunks(request, _verified_chunk)
 
 
+# HTML/XHTML 产物按不可信内容内联渲染：允许脚本渲染（图表类自包含报告依赖内联 JS）。
+# 缺省 allow-same-origin 使文档处于不透明来源，读不到应用 Cookie/storage/DOM；
+# default-src 'none' + connect-src 'none' + img-src data:/blob: 阻止脚本外发请求与
+# 加载外部资源（含跟踪像素），base-uri/form-action 阻断二次跳转与表单提交。
+# 已知残余（本响应头无法根治，需独立预览 origin 才能彻底消除）：
+#   - allow-popups 允许 window.open，弹窗继承 sandbox 标志但不继承本文档 CSP，
+#     可把用户带离到任意外部站点（弹出式钓鱼面）；
+#   - 文档自导航（location.href= / <meta http-equiv=refresh>）始终被浏览器允许。
+# 严禁加入 allow-same-origin / allow-top-navigation / allow-popups-to-escape-sandbox。
+_DOCUMENT_INLINE_CSP = (
+    "sandbox allow-scripts allow-popups; "
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "img-src data: blob:; "
+    "connect-src 'none'; "
+    "base-uri 'none'; "
+    "form-action 'none'"
+)
+
+
 async def serve_file_chunks(
     request: Request,
     read_chunk: Callable[[int, int], Awaitable[tuple[bytes, int, str, str, bool] | JSONResponse]],
-    *, inline: bool | None = None,
+    *,
+    inline: bool | None = None,
+    inline_media_by_default: bool = False,
 ) -> Response:
     """Stream a bounded AgentServer reader with shared HEAD/Range semantics."""
 
@@ -546,7 +704,7 @@ async def serve_file_chunks(
     _, total_size, file_name, mime_type, _ = first_result
     range_header = str(request.headers.get("Range") or "").strip()
     byte_range = (
-        _parse_single_byte_range(range_header, total_size)
+        parse_single_byte_range(range_header, total_size)
         if range_header
         else None
     )
@@ -565,11 +723,19 @@ async def serve_file_chunks(
     content_length = 0 if total_size == 0 else end - start + 1
     if inline is None:
         inline = str(request.query_params.get("inline") or "").strip().lower() in {"1", "true"}
-    safe_inline = mime_type.startswith(("image/", "audio/", "video/")) and mime_type != "image/svg+xml"
-    disposition = "inline" if inline and safe_inline else "attachment"
+    is_document = mime_type in ("text/html", "application/xhtml+xml")
+    is_media = (
+        mime_type.startswith(("image/", "audio/", "video/"))
+        and mime_type != "image/svg+xml"
+    )
+    safe_inline = is_media or is_document
+    # 文档（HTML/XHTML）始终需要显式 inline=1 才内联；安全媒体在 raw-file 语义下可默认内联。
+    effective_inline = inline or (inline_media_by_default and is_media)
+    disposition = "inline" if effective_inline and safe_inline else "attachment"
+    sandbox_csp = _DOCUMENT_INLINE_CSP if effective_inline and is_document else "sandbox"
     headers = {
         "X-Content-Type-Options": "nosniff",
-        "Content-Security-Policy": "sandbox",
+        "Content-Security-Policy": sandbox_csp,
         "Cache-Control": "no-store",
         "Accept-Ranges": "bytes",
         "Content-Length": str(content_length),
@@ -619,15 +785,12 @@ async def serve_file_chunks(
 
 def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
     """Mount ``/file-api`` when channel has an AgentOSRouterClient backend."""
-    from agent_gateway.extensions.agentos.agentos_router.router_client import (
-        AgentOSFileTransferError,
-        AgentOSRouterClient,
-    )
-    from agent_gateway.routing.e2a_proxy import is_agentos_routing_client
     from agent_gateway.extensions.auth.common import headers_to_dict
 
-    client = getattr(channel, "container_file_client", None)
-    if not isinstance(client, AgentOSRouterClient) and not is_agentos_routing_client(client):
+    from agent_gateway.application.client_policies import select_container_file_backend
+
+    client = select_container_file_backend(getattr(channel, "container_file_client", None))
+    if client is None:
         return
 
     prefix = FILE_API_PREFIX
@@ -643,32 +806,33 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
         if not str(request.url.path or "").startswith(prefix):
             return await call_next(request)
         started = time.monotonic()
-        denied = await _authenticate_file_api(request)
-        if denied is not None:
-            status = int(getattr(denied, "status_code", 401) or 401)
+        async with _bind_file_api_request_trace(request):
+            denied = await _authenticate_file_api(request)
+            if denied is not None:
+                status = int(getattr(denied, "status_code", 401) or 401)
+                _log_file_api_done(
+                    request,
+                    status=status,
+                    latency_ms=max(0, int((time.monotonic() - started) * 1000)),
+                    error="user_mismatch" if status == 403 else "unauthorized",
+                )
+                return denied
+            try:
+                response = await call_next(request)
+            except Exception as exc:
+                _log_file_api_done(
+                    request,
+                    status=500,
+                    latency_ms=max(0, int((time.monotonic() - started) * 1000)),
+                    error=type(exc).__name__,
+                )
+                raise
             _log_file_api_done(
                 request,
-                status=status,
+                status=int(getattr(response, "status_code", 500) or 500),
                 latency_ms=max(0, int((time.monotonic() - started) * 1000)),
-                error="user_mismatch" if status == 403 else "unauthorized",
             )
-            return denied
-        try:
-            response = await call_next(request)
-        except Exception as exc:
-            _log_file_api_done(
-                request,
-                status=500,
-                latency_ms=max(0, int((time.monotonic() - started) * 1000)),
-                error=type(exc).__name__,
-            )
-            raise
-        _log_file_api_done(
-            request,
-            status=int(getattr(response, "status_code", 500) or 500),
-            latency_ms=max(0, int((time.monotonic() - started) * 1000)),
-        )
-        return response
+            return response
 
     async def _authenticate_file_api(request: Request) -> JSONResponse | None:
         path = str(request.url.path or "")
@@ -729,7 +893,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                 session_id=sid,
             )
         except AgentOSFileTransferError as exc:
-            return _error_json(error=str(exc), code=exc.code)
+            return _transfer_error_response(exc)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[file-api/list] failed: %s", exc)
             return _error_json(error=str(exc), code="INTERNAL_ERROR", status_code=500)
@@ -752,7 +916,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
     ) -> JSONResponse:
         return await _list_container_dir(request, params, markdown_only=True)
 
-    @app.get(f"{prefix}/raw-file")
+    @app.api_route(f"{prefix}/raw-file", methods=["GET", "HEAD"])
     async def raw_file_get(
         request: Request,
         params: Annotated[RawFileQuery, Query()],
@@ -802,6 +966,11 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                     headers={"Cache-Control": "no-store"},
                 )
 
+            if getattr(client, 'native_file_streaming', False) is True:
+                return await _native_file_response(
+                    client, request=request, user_id=uid, path=path, session_id=sid, agent_type=agent_type,
+                )
+
             # Peek first chunk for Content-Type, then stream remaining chunks.
             first = await _one_chunk(0, _STREAM_CHUNK)
 
@@ -825,7 +994,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                 headers={"Cache-Control": "no-store"},
             )
         except AgentOSFileTransferError as exc:
-            return _error_json(error=str(exc), code=exc.code)
+            return _transfer_error_response(exc)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[file-api/raw-file] failed: %s", exc)
             return _error_json(error=str(exc), code="INTERNAL_ERROR", status_code=500)
@@ -856,6 +1025,10 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
 
         file_path, session_id = location
         try:
+            if getattr(client, 'native_file_streaming', False) is True:
+                return await _native_file_response(
+                    client, request=request, user_id=uid, path=file_path, session_id=session_id, attachment=True,
+                )
             first = await client.download_container_file(
                 user_id=uid,
                 path=file_path,
@@ -864,7 +1037,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                 session_id=session_id,
             )
         except AgentOSFileTransferError as exc:
-            return _error_json(error=str(exc), code=exc.code)
+            return _transfer_error_response(exc)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[file-api/download] failed: %s", exc)
             return _error_json(error=str(exc), code="INTERNAL_ERROR", status_code=500)
@@ -934,7 +1107,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
             raw = b"".join(parts)
             text, used = _decode_text(raw, params.encoding)
         except AgentOSFileTransferError as exc:
-            return _error_json(error=str(exc), code=exc.code)
+            return _transfer_error_response(exc)
         except OSError as exc:
             return _error_json(error=str(exc), code="INTERNAL_ERROR", status_code=500)
         except Exception as exc:  # noqa: BLE001
@@ -953,6 +1126,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
         form = UploadForm.model_validate(
             {
                 "dir": str(form_data.get("dir") or ""),
+                "mode": str(form_data.get("mode") or ""),
                 "session_id": str(form_data.get("session_id") or ""),
                 "user_id": (
                     str(form_data.get("user_id")).strip()
@@ -992,16 +1166,40 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
 
         for item in uploads:
             filename = str(item.filename or "upload.bin")
+            # Multipart parsing records the actual file size; reject before
+            # activating an AgentServer or forwarding bytes to its backend.
+            if error := upload_size_error(item.size):
+                errors.append({"filename": filename, "error": error})
+                await item.close()
+                continue
             try:
-                content = await item.read()
-                result = await client.upload_container_file(
-                    user_id=uid,
-                    path=filename,
-                    dir_prefix=upload_dir,
-                    content=content,
-                    agent_type=form.agent_type if isinstance(form.agent_type, str) else None,
-                    session_id=sid,
-                )
+                mode = validate_file_mode(form.mode)
+                if getattr(client, 'native_file_streaming', False) is True:
+                    stream_upload = getattr(client, 'upload_container_file_stream', None)
+                    if not callable(stream_upload):
+                        raise AgentOSFileTransferError("File client does not implement upload_container_file_stream")
+
+                    async def chunks():
+                        while True:
+                            chunk = await item.read(_STREAM_CHUNK)
+                            if not chunk:
+                                return
+                            yield chunk
+                    result = await stream_upload(
+                        user_id=uid, path=filename, dir_prefix=upload_dir, chunks=chunks(),
+                        agent_type=form.agent_type if isinstance(form.agent_type, str) else None, session_id=sid,
+                        mode=mode,
+                    )
+                    size = result.get("size") if isinstance(result, Mapping) else None
+                    if type(size) is not int or size < 0:
+                        raise AgentOSFileTransferError("Streaming upload response must include a non-negative integer size")
+                else:
+                    content = await item.read()
+                    result = await client.upload_container_file(
+                        user_id=uid, path=filename, dir_prefix=upload_dir, content=content,
+                        agent_type=form.agent_type if isinstance(form.agent_type, str) else None, session_id=sid,
+                    )
+                    size = int(result.get('size') or len(content))
                 out_path = str(result.get("path") or "")
                 mime, _ = mimetypes.guess_type(filename)
                 ok_files.append(
@@ -1009,11 +1207,11 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                         "filename": filename,
                         "path": out_path,
                         "mime_type": mime or "application/octet-stream",
-                        "size_bytes": int(result.get("size") or len(content)),
+                        "size_bytes": size,
                     }
                 )
             except AgentOSFileTransferError as exc:
-                errors.append({"filename": filename, "error": str(exc)})
+                errors.append({"filename": filename, "error": str(exc), "code": exc.code})
             except Exception as exc:  # noqa: BLE001
                 logger.exception("[file-api/upload] failed for %s: %s", filename, exc)
                 errors.append({"filename": filename, "error": str(exc)})
@@ -1059,7 +1257,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                 session_id=sid,
             )
         except AgentOSFileTransferError as exc:
-            return _error_json(error=str(exc), code=exc.code)
+            return _transfer_error_response(exc)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[file-api/file-content POST] failed: %s", exc)
             return _error_json(error=str(exc), code="INTERNAL_ERROR", status_code=500)
@@ -1091,7 +1289,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                 session_id=sid,
             )
         except AgentOSFileTransferError as exc:
-            return _error_json(error=str(exc), code=exc.code)
+            return _transfer_error_response(exc)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[file-api/mkdir] failed: %s", exc)
             return _error_json(error=str(exc), code="INTERNAL_ERROR", status_code=500)
@@ -1105,6 +1303,10 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                 "created": bool(created),
             }
         )
+
+    # Keep the caller trace visible to the endpoint task, not only to the
+    # BaseHTTPMiddleware access-log task.
+    app.add_middleware(_FileApiTraceMiddleware)
 
     logger.info(
         "WebChannel /file-api enabled: upload, raw-file, file-content, list-files, list-markdown, mkdir",

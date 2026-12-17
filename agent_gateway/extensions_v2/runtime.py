@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import json
 import logging
 import shutil
 import time
@@ -52,12 +53,32 @@ from agent_gateway.extensions_v2.config import GatewayExtensionConfig
 from agent_gateway.extensions_v2.loader import LoadedPackage, load_gateway_packages, release_package_modules
 from agent_gateway.extensions_v2.registry import HandlerDeclaration
 from agent_gateway.extensions_v2.models import (
+    EVENT_GATEWAY_CONNECT,
+    EVENT_GATEWAY_FRAME,
+    EVENT_GATEWAY_HANDSHAKE,
+    EVENT_GATEWAY_HEARTBEAT,
+    EVENT_GATEWAY_RECONNECT,
     EVENT_GATEWAY_REQUEST,
     EVENT_GATEWAY_DISCONNECT,
+    EVENT_GATEWAY_RESPONSE,
+    EVENT_GATEWAY_STREAM,
+    GatewayConnectInput,
+    GatewayConnectOutput,
     GatewayDisconnectInput,
+    GatewayFrameInput,
+    GatewayFrameOutput,
+    GatewayHandshakeInput,
+    GatewayHandshakeOutput,
+    GatewayHeartbeatInput,
+    GatewayReconnectInput,
+    GatewayReconnectOutput,
     GatewayRequestInput,
     GatewayRequestOutput,
+    GatewayResponseInput,
+    GatewayResponseOutput,
     GatewayRoute,
+    GatewayStreamInput,
+    GatewayStreamOutput,
     gateway_session_id,
 )
 from agent_gateway.extensions_v2.state import UiStateStore
@@ -76,8 +97,25 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+
+class GatewayHttpDenyInjectionError(RuntimeError):
+    """A denied HTTP request could not be answered; the caller must fail the request."""
+
+
 #: A frame must never be blocked by an extension for longer than this.
 REQUEST_TIMEOUT_S = 5.0
+CONNECT_TIMEOUT_S = 2.0
+RECONNECT_TIMEOUT_S = 2.0
+#: Outbound and streaming paths run on the hot path: keep budgets tiny.
+RESPONSE_TIMEOUT_S = 0.05
+STREAM_TIMEOUT_S = 0.01
+FRAME_TIMEOUT_S = 0.005
+HEARTBEAT_TIMEOUT_S = 0.05
+
+#: Close codes an extension may request through ``ops.gateway.close``.
+ALLOWED_CLOSE_CODES = frozenset({1000, 1001, 1008, 1011})
+#: Largest ``event`` payload ``ops.gateway.send`` accepts.
+MAX_OPS_EVENT_BYTES = 256 * 1024
 
 
 def _has_pending_gateway_work(store: ExtensionInstallState) -> bool:
@@ -136,7 +174,8 @@ class GatewayRuntime:
         self._closed = False
         self._management: Any = None
         self._package_retry_task: asyncio.Task[None] | None = None
-        self._package_recovery_task: asyncio.Task[None] | None = None
+        self._release_pending = False
+        self._member_sync_tasks: set[asyncio.Task[list[Any]]] = set()
         self._package_sync_lock = asyncio.Lock()
         self._started = False
         self.browser = BrowserBridge(self)
@@ -170,7 +209,7 @@ class GatewayRuntime:
         self.browser.splash_preferences.load()
         self.browser.appearance_order.load()
         await self.bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
-        if self.config.report_path is not None:
+        if self.config.report_path is not None or self.packages.prepared_packages.prepared:
             await self.packages.init(host_version=_host_version())
             from agent_gateway.extensions_v2.management import containers
 
@@ -185,7 +224,8 @@ class GatewayRuntime:
                 )
             # Recovery loads members through the same sync path as install, but
             # must not delay the channel becoming available.
-            self._package_recovery_task = asyncio.create_task(self._recover_container_members())
+            if self.config.report_path is not None:
+                self.request_member_sync()
         else:
             for package in load_gateway_packages(self.config.install_dir):
                 try:
@@ -208,15 +248,14 @@ class GatewayRuntime:
     async def shutdown(self) -> None:
         """Unregister every handler and drop in-process state."""
 
-        for attribute in ("_package_retry_task", "_package_recovery_task"):
-            task = getattr(self, attribute)
-            if task is not None and not task.done():
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
-            setattr(self, attribute, None)
+        tasks = list(self._member_sync_tasks)
+        if self._package_retry_task is not None:
+            tasks.append(self._package_retry_task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._package_retry_task = None
         if self._management is not None:
             try:
                 await self._management.begin_shutdown()
@@ -267,6 +306,19 @@ class GatewayRuntime:
 
         return sum(len(activation.registered) for activation in self._activations.values())
 
+    def has_user_handler(self, event_type: str) -> bool:
+        """True when one published package declared a USER handler for ``event_type``.
+
+        The transport-boundary events sit on hot paths; skipping them when nobody
+        observes the specific type keeps the native path as cheap as before.
+        """
+
+        return any(
+            declaration.event_type == event_type
+            for activation in self._activations.values()
+            for declaration in activation.package.handlers
+        )
+
     @property
     def packages(self) -> Any:
         """Package management over the shared store (lazy, import-cycle free)."""
@@ -292,17 +344,23 @@ class GatewayRuntime:
 
     # ── container member sync (local, independent of the AgentServer) ─────
 
-    async def _recover_container_members(self) -> None:
-        """Run startup container reconciliation in the background."""
+    def request_member_sync(self) -> asyncio.Task[list[Any]]:
+        """Run a fresh reconciliation after the request's claim, even if its caller leaves."""
+        task = asyncio.create_task(self._recover_container_members())
+        self._member_sync_tasks.add(task)
+        task.add_done_callback(self._member_sync_tasks.discard)
+        return task
+
+    async def _recover_container_members(self) -> list[Any]:
+        """Reconcile at startup or after an enable; shutdown owns cancellation."""
 
         try:
-            await self.sync_container_members()
+            return await self.sync_container_members()
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - recovery must not affect availability
             logger.warning("[GatewayExtensions] container recovery failed", exc_info=True)
-        finally:
-            self._package_recovery_task = None
+            return []
 
     async def sync_container_members(self, *, schedule: bool = True) -> list[Any]:
         """Load or unload Gateway members through local package events."""
@@ -314,7 +372,17 @@ class GatewayRuntime:
         from agent_gateway.extensions_v2.management import containers
         from agent_gateway.extensions_v2.management.install_state import ExtensionInstallState
 
+        self._release_pending = False
         store = ExtensionInstallState.for_install_dir(self.config.install_dir)
+        if self.packages.startup_pending:
+            if self.packages.local_startup_pending:
+                logger.debug("[GatewayExtensions] deferring member sync until local startup completes")
+                return []
+            logger.debug("[GatewayExtensions] deferring loads while the peer resolves startup conflicts")
+            self._release_pending = await containers.sync_removals(self.packages, store)
+            if schedule and (self._release_pending or _has_pending_gateway_work(store)):
+                self._schedule_package_retry()
+            return []
 
         async def trigger(operation: str, package_id: str, version: str, container_id: str, container_version: str):
             return await self.bus.trigger(
@@ -365,7 +433,7 @@ class GatewayRuntime:
                     from agent_gateway.extensions_v2.management.install_state import ExtensionInstallState
 
                     store = ExtensionInstallState.for_install_dir(self.config.install_dir)
-                    if not _has_pending_gateway_work(store):
+                    if not self._release_pending and not _has_pending_gateway_work(store):
                         return
             except asyncio.CancelledError:
                 raise
@@ -701,6 +769,65 @@ class GatewayRuntime:
             return []
         return [declaration.event_type for declaration in activation.package.handlers]
 
+    # ── trigger point: gateway.handshake ──────────────────────────────────
+
+    async def handshake(
+        self,
+        *,
+        path: str,
+        headers: Mapping[str, str] | None = None,
+        query: Mapping[str, str] | None = None,
+        remote_addr: str = "",
+        channel_id: str | None = None,
+        transport: str = "websocket",
+    ) -> GatewayHandshakeOutput | None:
+        """Run one Upgrade attempt through ``gateway.handshake``.
+
+        Returns the decision, or ``None`` when no USER handler takes an
+        opinion (or the chain fails). ``None`` means the caller keeps the V1
+        hook path, never "allow" on its own.
+        """
+
+        if not self.active:
+            return None
+        request = GatewayHandshakeInput(
+            path=path,
+            headers=_normalized_headers(headers),
+            query=_text_mapping(query),
+            remote_addr=remote_addr,
+            channel_id=channel_id or self._channel_id(),
+            transport=transport,
+        )
+        try:
+            result = await asyncio.wait_for(
+                self.bus.trigger(
+                    Event(EVENT_GATEWAY_HANDSHAKE, request),
+                    SessionContext(
+                        gateway_session_id("handshake"),
+                        None,
+                        {
+                            "channel_id": request.channel_id,
+                            "transport": request.transport,
+                            "entry": "handshake",
+                        },
+                    ),
+                ),
+                timeout=REQUEST_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[GatewayExtensions] gateway.handshake timed out after %.1fs: channel=%s",
+                REQUEST_TIMEOUT_S,
+                request.channel_id,
+            )
+            return None
+        except Exception as exc:  # noqa: BLE001 - a broken chain falls back to V1
+            logger.warning("[GatewayExtensions] gateway.handshake failed: %s", exc)
+            return None
+        if not isinstance(result, GatewayHandshakeOutput):
+            return None
+        return result
+
     # ── trigger point: gateway.request ────────────────────────────────────
 
     async def intercept(
@@ -731,6 +858,7 @@ class GatewayRuntime:
         connection_id = await self._connection_id(ws)
         if not connection_id:
             return False, dict(params)
+        connection_context = getattr(ws, "_jiuwen_connection_context", None)
         request = GatewayRequestInput(
             method=method,
             params=MappingProxyType(dict(params)),
@@ -741,6 +869,13 @@ class GatewayRuntime:
             headers=_normalized_headers(headers if headers is not None else (request_context or {}).get("headers")),
             request_context=MappingProxyType(dict(request_context or {})),
             request_id=req_id,
+            routing=self._routing_identity(ws),
+            entry="ws_frame",
+            connection_context=(
+                MappingProxyType(dict(connection_context))
+                if isinstance(connection_context, Mapping)
+                else MappingProxyType({})
+            ),
         )
         if platform:
             # Host lifecycle frames carry no user input and bypass request policy (S_09).
@@ -770,6 +905,368 @@ class GatewayRuntime:
             return False, dict(params)
         return await self._apply(ws, req_id, request, result)
 
+    # ── trigger points: transport boundary ────────────────────────────────
+
+    async def connect(
+        self,
+        ws: Any,
+        *,
+        session_id: str | None = None,
+        user_id: str | None = None,
+        app_id: str = "default",
+        agent_mode: str = "agent",
+        agent_id: str = "default",
+        remote: str = "",
+        path: str = "",
+        query: Mapping[str, str] | None = None,
+        auth_session_id: str | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> GatewayConnectOutput | None:
+        """Run one registered connection through ``gateway.connect`` before ``connection.ack``."""
+
+        if not self.active or not self.has_user_handler(EVENT_GATEWAY_CONNECT):
+            return None
+        connection_id = await self._connection_id(ws)
+        if not connection_id:
+            return None
+        request = GatewayConnectInput(
+            connection_id=connection_id,
+            session_id=session_id,
+            user_id=user_id if user_id is not None else self._user_id(ws),
+            app_id=app_id,
+            agent_mode=agent_mode,
+            agent_id=agent_id,
+            remote=remote,
+            path=path,
+            query=MappingProxyType(dict(query or {})),
+            auth_session_id=auth_session_id,
+            headers=_normalized_headers(headers),
+        )
+        verdict = await self._trigger_output(
+            EVENT_GATEWAY_CONNECT,
+            request,
+            GatewayConnectOutput,
+            CONNECT_TIMEOUT_S,
+            {"connection_id": connection_id, "user_id": request.user_id, "path": path},
+        )
+        if verdict is not None and isinstance(verdict.context, Mapping):
+            # Written once per connection; later ``gateway.request`` frames read it.
+            setattr(ws, "_jiuwen_connection_context", dict(verdict.context))
+        return verdict
+
+    async def response(
+        self,
+        ws: Any,
+        *,
+        kind: str,
+        request_id: str = "",
+        method: str | None = None,
+        session_id: str | None = None,
+        ok: bool = True,
+        payload: Mapping[str, Any] | None = None,
+        error: str | None = None,
+        code: str | None = None,
+        stream_id: str | None = None,
+        seq: int | None = None,
+    ) -> GatewayResponseOutput | None:
+        """Let extensions observe or rewrite one outbound ``res``/``event`` frame."""
+
+        if not self.active or not self.has_user_handler(EVENT_GATEWAY_RESPONSE):
+            return None
+        connection_id = str(getattr(ws, "_jiuwen_ws_id", "") or "")
+        if not connection_id:
+            return None
+        request = GatewayResponseInput(
+            connection_id=connection_id,
+            kind=kind,
+            request_id=request_id,
+            method=method,
+            session_id=session_id,
+            user_id=self._user_id(ws),
+            ok=ok,
+            payload=MappingProxyType(dict(payload or {})),
+            error=error,
+            code=code,
+            stream_id=stream_id,
+            seq=seq,
+        )
+        return await self._trigger_output(
+            EVENT_GATEWAY_RESPONSE,
+            request,
+            GatewayResponseOutput,
+            RESPONSE_TIMEOUT_S,
+            {"connection_id": connection_id, "user_id": request.user_id, "kind": kind, "request_id": request_id},
+        )
+
+    async def frame(
+        self,
+        ws: Any,
+        *,
+        size_bytes: int,
+        preview: str = "",
+        remote: str = "",
+    ) -> GatewayFrameOutput | None:
+        """Run one raw frame through ``gateway.frame`` before JSON parsing."""
+
+        if not self.active or not self.has_user_handler(EVENT_GATEWAY_FRAME):
+            return None
+        connection_id = str(getattr(ws, "_jiuwen_ws_id", "") or "")
+        if not connection_id:
+            return None
+        request = GatewayFrameInput(
+            connection_id=connection_id,
+            size_bytes=int(size_bytes),
+            preview=preview,
+            remote=remote,
+        )
+        return await self._trigger_output(
+            EVENT_GATEWAY_FRAME,
+            request,
+            GatewayFrameOutput,
+            FRAME_TIMEOUT_S,
+            {"connection_id": connection_id, "user_id": self._user_id(ws)},
+        )
+
+    async def stream(
+        self,
+        connection_id: str,
+        *,
+        event: str,
+        payload: Mapping[str, Any] | None = None,
+        session_id: str | None = None,
+        done: bool = False,
+        chunk_index: int = 0,
+        method: str | None = None,
+    ) -> GatewayStreamOutput | None:
+        """Run one streamed chat chunk through ``gateway.stream``."""
+
+        if not self.active or not self.has_user_handler(EVENT_GATEWAY_STREAM):
+            return None
+        if not str(connection_id or "").strip():
+            # Frames routed outside a browser connection (HTTP/SSE projection)
+            # have no connection to scope the event to.
+            return None
+        request = GatewayStreamInput(
+            connection_id=str(connection_id or ""),
+            session_id=session_id,
+            event=event,
+            chunk_index=int(chunk_index),
+            delta=MappingProxyType(dict(payload or {})),
+            done=bool(done),
+            method=method,
+        )
+        metadata: dict[str, object] = {"connection_id": request.connection_id, "event": event}
+        owner = self._connection_by_id(request.connection_id)
+        if owner is not None:
+            owner_id = self._user_id(owner)
+            if owner_id:
+                metadata["user_id"] = owner_id
+        return await self._trigger_output(
+            EVENT_GATEWAY_STREAM,
+            request,
+            GatewayStreamOutput,
+            STREAM_TIMEOUT_S,
+            metadata,
+        )
+
+    async def reconnect(
+        self,
+        ws: Any,
+        *,
+        previous_connection_id: str = "",
+        user_id: str | None = None,
+        session_id: str | None = None,
+        path: str = "",
+        query: Mapping[str, str] | None = None,
+    ) -> GatewayReconnectOutput | None:
+        """Run a rebinding connection through ``gateway.reconnect`` before registration."""
+
+        if not self.active or not self.has_user_handler(EVENT_GATEWAY_RECONNECT):
+            return None
+        connection_id = await self._connection_id(ws)
+        if not connection_id:
+            return None
+        request = GatewayReconnectInput(
+            connection_id=connection_id,
+            previous_connection_id=previous_connection_id,
+            user_id=user_id if user_id is not None else self._user_id(ws),
+            session_id=session_id,
+            path=path,
+            query=MappingProxyType(dict(query or {})),
+        )
+        return await self._trigger_output(
+            EVENT_GATEWAY_RECONNECT,
+            request,
+            GatewayReconnectOutput,
+            RECONNECT_TIMEOUT_S,
+            {"connection_id": connection_id, "user_id": request.user_id, "session_id": session_id or ""},
+        )
+
+    async def heartbeat(self, request: GatewayHeartbeatInput) -> None:
+        """Observe one heartbeat relay; the native broadcast is never affected."""
+
+        if not self.active or not self.has_user_handler(EVENT_GATEWAY_HEARTBEAT):
+            return
+        try:
+            await asyncio.wait_for(
+                self.bus.trigger(
+                    Event(EVENT_GATEWAY_HEARTBEAT, request),
+                    SessionContext(
+                        gateway_session_id(request.connection_id),
+                        None,
+                        {"connection_id": request.connection_id},
+                    ),
+                ),
+                timeout=HEARTBEAT_TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001 - observation only
+            logger.warning("[GatewayExtensions] gateway.heartbeat failed: %s", exc)
+
+    async def _trigger_output(
+        self,
+        event_type: str,
+        request: Any,
+        expected: type,
+        timeout: float,
+        metadata: Mapping[str, object],
+    ) -> Any:
+        connection_id = str(getattr(request, "connection_id", "") or "")
+        try:
+            result = await asyncio.wait_for(
+                self.bus.trigger(
+                    Event(event_type, request),
+                    SessionContext(gateway_session_id(connection_id), None, dict(metadata)),
+                ),
+                timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail open to the native path
+            logger.warning("[GatewayExtensions] %s failed, keeping native path: %s", event_type, exc)
+            return None
+        return result if isinstance(result, expected) else None
+
+    # ── Ops support ───────────────────────────────────────────────────────
+
+    def connection_views(self, user_id: str | None = None) -> list[dict[str, Any]]:
+        """Read-only snapshot of online connections, scoped to one user when given."""
+
+        clients = getattr(self.channel, "clients", None)
+        if not isinstance(clients, (set, frozenset, list, tuple)):
+            return []
+        views: list[dict[str, Any]] = []
+        for ws in list(clients):
+            if getattr(ws, "closed", False):
+                continue
+            connection_id = str(getattr(ws, "_jiuwen_ws_id", "") or "")
+            if not connection_id:
+                continue
+            owner = self._user_id(ws)
+            if user_id and owner != user_id:
+                continue
+            routing = getattr(ws, "_web_routing", None)
+            routing = routing if isinstance(routing, Mapping) else {}
+            views.append({
+                "connection_id": connection_id,
+                "user_id": owner,
+                "session_id": getattr(ws, "_jiuwen_initial_sid", None),
+                "app_id": routing.get("app_id") or getattr(ws, "_jiuwen_app_id", None),
+                "agent_mode": routing.get("agent_mode"),
+                "agent_id": routing.get("agent_id"),
+            })
+        return views
+
+    def connection_identity(self, connection_id: str | None) -> dict[str, Any]:
+        """Return the identity of an online connection; an unknown id is never given a caller's identity."""
+
+        wanted = str(connection_id or "")
+        ws = self._connection_by_id(wanted) if wanted else None
+        if ws is None:
+            return {
+                "connection_id": wanted,
+                "user_id": None,
+                "claims": {},
+                "found": False,
+                "identity_source": "none",
+            }
+        claims = getattr(ws, "verified_claims", None)
+        verified_user = getattr(ws, "verified_user_id", None)
+        verified = isinstance(verified_user, str) and bool(verified_user.strip())
+        return {
+            "connection_id": wanted,
+            "user_id": self._user_id(ws),
+            "claims": dict(claims) if isinstance(claims, Mapping) else {},
+            "found": True,
+            "identity_source": "verified" if verified else "upstream-declared",
+        }
+
+    async def send_connection_event(
+        self,
+        connection_id: str,
+        event: str,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Push one ``event`` frame to an online connection; ``res`` frames are not allowed."""
+
+        ws = self._connection_by_id(connection_id)
+        if ws is None or getattr(ws, "closed", False):
+            return {"ok": False, "code": "CONNECTION_NOT_FOUND"}
+        if not isinstance(event, str) or not event.strip():
+            return {"ok": False, "code": "INVALID_EVENT"}
+        try:
+            body = dict(payload or {})
+        except (TypeError, ValueError):
+            return {"ok": False, "code": "INVALID_PAYLOAD"}
+        try:
+            encoded = json.dumps(body, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return {"ok": False, "code": "INVALID_PAYLOAD"}
+        if len(encoded.encode("utf-8")) > MAX_OPS_EVENT_BYTES:
+            return {"ok": False, "code": "PAYLOAD_TOO_LARGE"}
+        sender = getattr(self.channel, "send_event", None)
+        if not callable(sender):
+            return {"ok": False, "code": "UNSUPPORTED"}
+        await sender(ws, event.strip(), body)
+        return {"ok": True, "code": None}
+
+    async def close_connection(self, connection_id: str, code: int = 1000, reason: str = "") -> dict[str, Any]:
+        """Close one online connection through an allowed close code."""
+
+        ws = self._connection_by_id(connection_id)
+        if ws is None or getattr(ws, "closed", False):
+            return {"ok": False, "code": "CONNECTION_NOT_FOUND"}
+        try:
+            close_code = int(code)
+        except (TypeError, ValueError):
+            return {"ok": False, "code": "INVALID_CLOSE_CODE"}
+        if close_code not in ALLOWED_CLOSE_CODES:
+            return {"ok": False, "code": "INVALID_CLOSE_CODE"}
+        close = getattr(ws, "close", None)
+        if not callable(close):
+            return {"ok": False, "code": "UNSUPPORTED"}
+        logger.info(
+            "[GatewayExtensions] ops.gateway.close connection_id=%s close_code=%s",
+            connection_id,
+            close_code,
+        )
+        await close(code=close_code, reason=str(reason or ""))
+        return {"ok": True, "code": None}
+
+    def _connection_by_id(self, connection_id: str | None) -> Any | None:
+        key = str(connection_id or "").strip()
+        if not key:
+            return None
+        lookup = getattr(self.channel, "ws_by_id", None)
+        if callable(lookup):
+            try:
+                return lookup(key)
+            except Exception:  # noqa: BLE001 - an unavailable registry means "not online"
+                return None
+        clients = getattr(self.channel, "clients", None)
+        if isinstance(clients, (set, frozenset, list, tuple)):
+            for ws in clients:
+                if str(getattr(ws, "_jiuwen_ws_id", "") or "") == key:
+                    return ws
+        return None
+
     async def _apply(
         self,
         ws: Any,
@@ -793,6 +1290,141 @@ class GatewayRuntime:
             return True, params
         await self._answer_locally(ws, req_id, request)
         return True, params
+
+    async def intercept_http(
+        self,
+        *,
+        method: str,
+        params: Mapping[str, Any],
+        headers: Mapping[str, str] | None = None,
+        session_id: str | None = None,
+        request_id: str = "",
+        routing: Mapping[str, str] | None = None,
+        user_id: str | None = None,
+        connection_id: str = "",
+        channel_id: str = "web",
+        outbound: Any = None,
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        """Run one HTTP business dispatch through ``gateway.request`` (P4).
+
+        Returns ``(handled, params, verified_user_id)``. ``handled=True`` means
+        a synthetic response frame was injected into ``outbound`` and the
+        native dispatch must be skipped. ``verified_user_id`` is set only when
+        the handler returns ``identity_source="verified"`` and a non-empty
+        principal; the dispatcher then overwrites ``X-User-Id``.
+        """
+
+        if not self.active:
+            return False, dict(params), None
+        request = GatewayRequestInput(
+            method=method,
+            params=MappingProxyType(dict(params)),
+            session_id=session_id or _session_of(params),
+            connection_id=connection_id,
+            user_id=user_id,
+            channel_id=channel_id or "web",
+            headers=_normalized_headers(headers),
+            transport="http",
+            request_id=request_id,
+            routing=_routing_mapping(routing),
+            entry="http_dispatch",
+        )
+        try:
+            result = await asyncio.wait_for(
+                self.bus.trigger(
+                    Event(EVENT_GATEWAY_REQUEST, request),
+                    self._session_context(request),
+                ),
+                timeout=REQUEST_TIMEOUT_S,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[GatewayExtensions] gateway.request (http_dispatch) timed out after %.1fs: method=%s",
+                REQUEST_TIMEOUT_S,
+                method,
+            )
+            return False, dict(params), None
+        except Exception as exc:  # noqa: BLE001 - HTTP falls back to the native path
+            logger.warning("[GatewayExtensions] gateway.request (http_dispatch) failed: method=%s err=%s", method, exc)
+            return False, dict(params), None
+        return self._apply_http(outbound, request_id, request, result)
+
+    def _apply_http(
+        self,
+        outbound: Any,
+        request_id: str,
+        request: GatewayRequestInput,
+        result: object,
+    ) -> tuple[bool, dict[str, Any], str | None]:
+        params = dict(request.params)
+        if not isinstance(result, GatewayRequestOutput):
+            return False, params, None
+        route = GatewayRoute.parse(result.route)
+        if route is None or route is GatewayRoute.FORWARD:
+            forwarded = dict(result.params) if isinstance(result.params, Mapping) else params
+            return False, forwarded, _verified_identity(result)
+        if route is GatewayRoute.CONSUME:
+            injected = self._inject_http_frame(
+                outbound, request_id=request_id, ok=True, payload=result.response,
+            )
+            return injected, params, None
+        if route is GatewayRoute.DENY:
+            injected = self._inject_http_frame(
+                outbound, request_id=request_id, ok=False, error=result.error,
+            )
+            if not injected:
+                # A denied request must never fall through to the native handler.
+                logger.error(
+                    "[GatewayExtensions] cannot answer denied http_dispatch request: method=%s request_id=%s",
+                    request.method,
+                    request_id,
+                )
+                raise GatewayHttpDenyInjectionError(
+                    f"cannot answer denied http_dispatch request: method={request.method} request_id={request_id}",
+                )
+            return True, params, None
+        # ``local`` has no HTTP native equivalent; keep the native dispatch.
+        return False, params, None
+
+    @staticmethod
+    def _inject_http_frame(
+        outbound: Any,
+        *,
+        request_id: str,
+        ok: bool,
+        payload: Mapping[str, Any] | None = None,
+        error: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Write the synthetic ``res`` frame; ``False`` means the native path must run."""
+
+        accept = getattr(outbound, "accept_frame", None)
+        if not callable(accept):
+            return False
+        code: str | None = None
+        message: str | None = None
+        if isinstance(error, Mapping):
+            raw_code = error.get("code")
+            if isinstance(raw_code, str) and raw_code:
+                code = raw_code
+            raw_message = error.get("message")
+            if isinstance(raw_message, str) and raw_message:
+                message = raw_message
+        frame: dict[str, Any] = {
+            "type": "res",
+            "id": request_id,
+            "ok": ok,
+            "payload": dict(payload or {}),
+        }
+        if not ok:
+            frame["error"] = message or "request failed"
+            if code:
+                frame["code"] = code
+        try:
+            accepted = accept(frame)
+        except Exception as exc:  # noqa: BLE001 - a broken outbound must not break the frame
+            logger.warning("[GatewayExtensions] cannot inject http_dispatch response: %s", exc)
+            return False
+        return accepted is not False
 
     async def _answer_locally(
         self,
@@ -848,13 +1480,30 @@ class GatewayRuntime:
     async def on_disconnect(self, ws: Any, session_ids: Any = None) -> None:
         """Drop connection-scoped state when the browser socket closes."""
 
-        del session_ids
         connection_id = str(getattr(ws, "_jiuwen_ws_id", "") or "")
         if not connection_id:
             return
+        sessions: tuple[str, ...] = ()
+        if isinstance(session_ids, (set, frozenset, list, tuple)):
+            sessions = tuple(sorted(str(sid) for sid in session_ids if str(sid or "").strip()))
+        routing = getattr(ws, "_web_routing", None)
+        connected_at = getattr(ws, "_jiuwen_connected_at", None)
+        lifetime_ms: int | None = None
+        if isinstance(connected_at, (int, float)):
+            lifetime_ms = max(0, int((time.monotonic() - connected_at) * 1000))
+        close_code = getattr(ws, "_close_code", None)
+        request = GatewayDisconnectInput(
+            connection_id=connection_id,
+            session_ids=sessions,
+            user_id=self._user_id(ws),
+            routing_key=MappingProxyType(dict(routing)) if isinstance(routing, Mapping) else MappingProxyType({}),
+            close_code=close_code if isinstance(close_code, int) else None,
+            reason=str(getattr(ws, "_close_reason", "") or ""),
+            lifetime_ms=lifetime_ms,
+        )
         try:
             await asyncio.wait_for(self.bus.trigger(
-                Event(EVENT_GATEWAY_DISCONNECT, GatewayDisconnectInput(connection_id)),
+                Event(EVENT_GATEWAY_DISCONNECT, request),
                 SessionContext(gateway_session_id(connection_id), None, {"connection_id": connection_id}),
             ), timeout=REQUEST_TIMEOUT_S)
         finally:
@@ -884,6 +1533,17 @@ class GatewayRuntime:
     def _channel_id(self) -> str:
         return str(getattr(self.channel, "channel_id", "web") or "web")
 
+    def _routing_identity(self, ws: Any) -> Mapping[str, str]:
+        """Read the trusted routing scope cached at connect time."""
+
+        resolve = getattr(self.channel, "routing_identity", None)
+        if callable(resolve):
+            try:
+                return _routing_mapping(resolve(ws))
+            except Exception as exc:  # noqa: BLE001 - missing routing must not break the frame
+                logger.warning("[GatewayExtensions] cannot read connection routing: %s", exc)
+        return _routing_mapping(getattr(ws, "_web_routing", None))
+
     @staticmethod
     def _session_context(request: GatewayRequestInput) -> SessionContext:
         metadata: dict[str, object] = {
@@ -891,11 +1551,15 @@ class GatewayRuntime:
             "channel_id": request.channel_id,
             "method": request.method,
             "request_id": request.request_id,
+            "transport": request.transport,
+            "entry": request.entry,
         }
         if request.user_id:
             metadata["user_id"] = request.user_id
         if request.session_id:
             metadata["session_id"] = request.session_id
+        if request.routing:
+            metadata["routing"] = dict(request.routing)
         return SessionContext(gateway_session_id(request.connection_id), None, metadata)
 
 
@@ -906,16 +1570,60 @@ def _session_of(params: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _normalized_headers(headers: Mapping[str, str] | None) -> Mapping[str, str]:
-    """Lower-case header names so lookups stay case-insensitive."""
+def _normalized_headers(headers: Any) -> Mapping[str, str]:
+    """Lower-case header names so lookups stay case-insensitive.
 
-    if not isinstance(headers, Mapping):
+    Accepts any multi-dict with ``items()`` (Starlette ``Headers`` is not a
+    ``Mapping`` on every supported version).
+    """
+
+    items = getattr(headers, "items", None)
+    if not callable(items):
         return MappingProxyType({})
     normalized: dict[str, str] = {}
-    for name, value in headers.items():
+    for name, value in items():
         if isinstance(name, str) and isinstance(value, str):
             normalized[name.strip().lower()] = value
     return MappingProxyType(normalized)
+
+
+def _text_mapping(values: Any) -> Mapping[str, str]:
+    """Freeze a query mapping, keeping only text keys and values."""
+
+    items = getattr(values, "items", None)
+    if not callable(items):
+        return MappingProxyType({})
+    cleaned = {str(key): str(value) for key, value in items() if value is not None}
+    return MappingProxyType(cleaned)
+
+
+#: Routing dimensions that describe the tenant scope; ``user_id`` has its own field.
+_ROUTING_FIELDS = ("group_id", "bot_id", "gateway_id")
+
+
+def _routing_mapping(routing: Any) -> Mapping[str, str]:
+    """Keep only the trusted routing fields, dropping ``user_id`` and empty values."""
+
+    if not isinstance(routing, Mapping):
+        return MappingProxyType({})
+    cleaned: dict[str, str] = {}
+    for field in _ROUTING_FIELDS:
+        value = routing.get(field)
+        text = value.strip() if isinstance(value, str) else ""
+        if text:
+            cleaned[field] = text
+    return MappingProxyType(cleaned)
+
+
+def _verified_identity(result: GatewayRequestOutput) -> str | None:
+    """Return the principal a handler verified, or None to keep ``client_trust``."""
+
+    source = str(result.identity_source or "").strip().lower()
+    if source != "verified":
+        return None
+    value = result.user_id
+    text = str(value).strip() if value is not None else ""
+    return text or None
 
 
 @dataclass(frozen=True, eq=False)
@@ -1001,6 +1709,11 @@ def _async_handler(handler: Callable[..., Any], activation: _Activation) -> Call
             return await event_next(event)
         activation.enter(ops)
         try:
+            from agent_gateway.extensions_v2.business_models import EVENT_CONTRACTS
+            from agent_gateway.extensions_v2.business_runtime import run_business_handler
+
+            if event.event_type in EVENT_CONTRACTS:
+                return await run_business_handler(handler, activation, event, ops, event_next)
             result = handler(event, ops, event_next)
             if inspect.isawaitable(result):
                 return await result

@@ -4,27 +4,32 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, TypeVar
 
-from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
-    DEFAULT_AGENT_KEY_FIELDS,
-    normalize_agent_key_fields,
-)
-from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
-from agent_gateway.extensions.agentos.agentos_router.registry_client import RegistryConfig
-from agent_gateway.extensions.agentos.agentos_router.ssh_relay import (
-    YuanrongSshSettings,
-    load_yuanrong_ssh_settings,
-)
-from agent_gateway.extensions.yuanrong_frontend_client import (
+from agent_gateway.extensions.agentos.agentos_router.backend import (
     DEFAULT_RUNTIME_PROBE_SETTINGS,
     DEFAULT_THIRD_AGENT_PROBE_SETTINGS,
     RuntimeProbeSettings,
 )
+from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
+from agent_gateway.extensions.agentos.agentos_router.registry_client import (
+    RegistryConfig,
+)
+from agent_gateway.extensions.agentos.agentos_router.ssh_relay import (
+    SshSettings,
+    load_ssh_settings,
+)
+from agent_gateway.southbound.orchestration.managed.agent_manager import (
+    DEFAULT_AGENT_KEY_FIELDS,
+    normalize_agent_key_fields,
+)
 
 DEFAULT_AGENT_WORKSPACE_ROOT = "/home/agentos/users"
+# ``gateway.agentos.max_instances_per_node``: 0 = 不限制本 Gateway 进程可同时
+# 存在的 agent 实例数。计数与准入由生命周期侧实现，本模块只负责取值与校验。
+DEFAULT_MAX_INSTANCES_PER_NODE = 0
 # Env override for the startup seed of the Agent Sandbox idle timeout. At runtime the management-plane
 # (etcd) value applied by ConfigUpdater outranks this.
 SANDBOX_IDLE_TIMEOUT_ENV = "SANDBOX_IDLE_TIMEOUT_SECONDS"
@@ -33,16 +38,16 @@ SANDBOX_IDLE_TIMEOUT_ENV = "SANDBOX_IDLE_TIMEOUT_SECONDS"
 BUILTIN_AGENT_CPU_ENV = "AGENTOS_BUILTIN_AGENT_CPU"
 BUILTIN_AGENT_MEMORY_ENV = "AGENTOS_BUILTIN_AGENT_MEMORY"
 # Env seeds for the Tool Sandbox. These names must match what AgentServer reads
-# when it builds the yuanrong tool sandbox (``sysop_builder._TOOL_SANDBOX_ENV_OVERRIDES``);
+# when it builds the remote tool sandbox (``sysop_builder._TOOL_SANDBOX_ENV_OVERRIDES``);
 # the same constants are re-emitted into a newly created AgentServer sandbox.
 # Tool Sandbox idle timeout is integer seconds: the tool-sandbox provider
-# (yuanrong/jiuwenbox) coerces ``extra_params["idle_timeout"]`` with ``int()``.
+# (sandbox) coerces ``extra_params["idle_timeout"]`` with ``int()``.
 TOOL_SANDBOX_IDLE_TIMEOUT_ENV = "TOOL_SANDBOX_IDLE_TIMEOUT"
 TOOL_SANDBOX_CPU_ENV = "TOOL_SANDBOX_CPU"
 TOOL_SANDBOX_MEMORY_ENV = "TOOL_SANDBOX_MEMORY"
 # Env override for gateway.agentos.disconnect_cleanup_timeout_seconds.
 DISCONNECT_CLEANUP_TIMEOUT_ENV = "DISCONNECT_CLEANUP_TIMEOUT_SECONDS"
-# Env overrides for YuanRong TCP probes / GET wait (win over yaml).
+# Env overrides for Environment TCP probes / GET wait (win over yaml).
 WAIT_RUNNING_TIMEOUT_ENV = "AGENTOS_WAIT_RUNNING_TIMEOUT_SECONDS"
 WAIT_RUNNING_INTERVAL_ENV = "AGENTOS_WAIT_RUNNING_INTERVAL_SECONDS"
 PROBE_STARTUP_INITIAL_DELAY_ENV = "AGENTOS_PROBE_STARTUP_INITIAL_DELAY_SECONDS"
@@ -53,6 +58,7 @@ PROBE_LIVENESS_TIMEOUT_ENV = "AGENTOS_PROBE_LIVENESS_TIMEOUT_SECONDS"
 PROBE_LIVENESS_FAILURE_THRESHOLD_ENV = "AGENTOS_PROBE_LIVENESS_FAILURE_THRESHOLD"
 
 logger = logging.getLogger(__name__)
+_NumberT = TypeVar("_NumberT", int, float)
 
 
 @dataclass(frozen=True)
@@ -66,27 +72,23 @@ class SshChannelEndpoint:
 
 @dataclass(frozen=True)
 class RouterConfig:
-    frontend_endpoint: str
-    function_version_urn: str
     registry: RegistryConfig
     agent_namespace: str = "default"
-    agent_timeout_s: float = 300.0
     creating_timeout_seconds: float = 60.0
     agent_key_fields: tuple[str, ...] = DEFAULT_AGENT_KEY_FIELDS
     workspace_root: str = DEFAULT_AGENT_WORKSPACE_ROOT
-    # Idle sandbox reclamation: delete the YuanRong instance once an agent
+    # Idle sandbox reclamation: delete the Environment instance once an agent
     # has no held tasks (chat/SSH/web) for this long. <= 0 disables reclamation.
     sandbox_idle_timeout_seconds: float = 600.0
-    # Builtin jiuwenswarm agent sandbox resources, passed to the YuanRong
-    # ``/api/agent`` create call as ``runtime_spec.cpu`` / ``memory``. Only
-    # affect sandboxes created after the value changes.
+    # Builtin AgentServer resources are applied to backend create requests.
+    # Changes affect only newly created environments.
     agent_sandbox_cpu: int = 2000
     agent_sandbox_memory: int = 4096
     # Tool Sandbox settings are not consumed by Gateway. They are forwarded to
     # each newly created AgentServer instance as environment values; the
     # AgentServer/tool provider decides how to use them.
     # idle_timeout is integer seconds: the tool-sandbox provider coerces it
-    # with ``int()`` (yuanrong/jiuwenbox sandbox providers).
+    # with ``int()`` (sandbox sandbox providers).
     tool_sandbox_idle_timeout_seconds: int = 600
     tool_sandbox_cpu: int = 2000
     tool_sandbox_memory: int = 4096
@@ -97,12 +99,15 @@ class RouterConfig:
     # pop_if_idle safety check as the idle reaper (READY + task_count==0 +
     # last_active_at beyond this window). <= 0 disables disconnect cleanup.
     disconnect_cleanup_timeout_seconds: float = 60.0
+    # 单节点 agent 实例上限：本 Gateway 进程可同时存在的 agent 实例数
+    # （内置 + 第三方 agent、所有用户）。0 = 不限制。只读，生命周期侧在创建前读取。
+    max_instances_per_node: int = DEFAULT_MAX_INSTANCES_PER_NODE
     # Web/TUI connect warmup: create the builtin jiuwenswarm sandbox and open
     # the instance WS in the background so the first chat is not blocked on
     # create + cold-start 502 retries. Failure never drops the connection.
     connect_warmup_enabled: bool = True
     probes: RuntimeProbeSettings = DEFAULT_RUNTIME_PROBE_SETTINGS
-    ssh: YuanrongSshSettings = YuanrongSshSettings()
+    ssh: SshSettings = SshSettings()
     ssh_channel: SshChannelEndpoint | None = None
     auth_service_url: str = ""
     # Auth total budget (seconds, including retries); capped at 8 s so it
@@ -113,10 +118,7 @@ class RouterConfig:
 
 def agentos_router_selected(config: dict[str, Any]) -> bool:
     agent_client = read_mapping_path(config, "gateway", "agent_client")
-    return (
-        str(agent_client.get("type") or "websocket").strip().lower()
-        == "agentos_router"
-    )
+    return str(agent_client.get("type") or "websocket").strip().lower() == "agentos_router"
 
 
 def load_ssh_channel_endpoint(config: dict[str, Any]) -> SshChannelEndpoint | None:
@@ -124,11 +126,8 @@ def load_ssh_channel_endpoint(config: dict[str, Any]) -> SshChannelEndpoint | No
 
     Returns ``None`` when the channel is disabled or listen address is incomplete.
     """
-    channels = config.get("channels") if isinstance(config, dict) else None
-    if not isinstance(channels, dict):
-        return None
-    ssh = channels.get("ssh")
-    if not isinstance(ssh, dict):
+    ssh = read_mapping_path(config, "channels", "ssh")
+    if not ssh:
         return None
     if not bool(ssh.get("enabled", False)):
         return None
@@ -139,8 +138,8 @@ def load_ssh_channel_endpoint(config: dict[str, Any]) -> SshChannelEndpoint | No
         return None
     if not ip or port <= 0:
         return None
-    auth = ssh.get("auth")
-    auth_enabled = bool(auth.get("enabled", False)) if isinstance(auth, dict) else False
+    auth = read_mapping_path(ssh, "auth")
+    auth_enabled = bool(auth.get("enabled", False))
     return SshChannelEndpoint(ip=ip, port=port, auth_enabled=auth_enabled)
 
 
@@ -154,22 +153,26 @@ def read_mapping_path(config: Any, *path: str) -> Mapping[str, Any]:
     return current if isinstance(current, Mapping) else {}
 
 
-def read_optional_float(section: Any, key: str) -> float | None:
-    """Read an optional float from a mapping; missing or blank returns None."""
+def _read_optional_number(
+    section: Any,
+    key: str,
+    parser: Callable[[Any], _NumberT],
+) -> _NumberT | None:
     mapping = section if isinstance(section, Mapping) else {}
     raw = mapping.get(key)
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return None
-    return float(raw)
+    return parser(raw)
+
+
+def read_optional_float(section: Any, key: str) -> float | None:
+    """Read an optional float from a mapping; missing or blank returns None."""
+    return _read_optional_number(section, key, float)
 
 
 def read_optional_int(section: Any, key: str) -> int | None:
     """Read an optional int from a mapping; missing or blank returns None."""
-    mapping = section if isinstance(section, Mapping) else {}
-    raw = mapping.get(key)
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return None
-    return int(raw)
+    return _read_optional_number(section, key, int)
 
 
 def _read_float(section: Mapping[str, Any], key: str, default: float) -> float:
@@ -178,15 +181,22 @@ def _read_float(section: Mapping[str, Any], key: str, default: float) -> float:
     return default if value is None else value
 
 
-def _read_float_env(name: str) -> float | None:
-    """Parse a float env var; empty / unset → None; invalid → raise ValueError."""
+def _read_number_env(
+    name: str,
+    parser: Callable[[str], _NumberT],
+) -> _NumberT | None:
     raw = os.getenv(name)
     if raw is None:
         return None
     text = str(raw).strip()
     if not text:
         return None
-    return float(text)
+    return parser(text)
+
+
+def _read_float_env(name: str) -> float | None:
+    """Parse a float env var; empty / unset → None; invalid → raise ValueError."""
+    return _read_number_env(name, float)
 
 
 def resolve_float_setting(
@@ -215,26 +225,59 @@ def _read_bool(section: Mapping[str, Any], key: str, default: bool) -> bool:
 
 def _read_int(section: Mapping[str, Any], key: str, default: int) -> int:
     """Read an int honoring explicit ``0`` (``or default`` would swallow it)."""
+    value = read_optional_int(section, key)
+    return default if value is None else value
+
+
+def _read_non_negative_int(
+    section: Mapping[str, Any], key: str, default: int, *, field: str
+) -> int:
+    """Read a non-negative integer count; invalid values raise ``ValueError``.
+
+    Accepts ints, integral floats and numeric strings (values templated from
+    env vars arrive as strings). Booleans, non-integral numbers, non-numeric
+    strings and negative numbers are rejected instead of being coerced.
+    """
     raw = section.get(key)
     if raw is None or (isinstance(raw, str) and not raw.strip()):
         return default
-    return int(raw)
+    if isinstance(raw, bool):
+        # bool 是 int 子类, ``True`` -> 1 这种隐式转换在配置文件里几乎肯定是误写。
+        raise ValueError(f"{field} must be an integer, not a boolean")
+    if isinstance(raw, int):
+        number = raw
+    elif isinstance(raw, float):
+        if not raw.is_integer():
+            raise ValueError(f"{field} must be an integer, got {raw!r}")
+        number = int(raw)
+    elif isinstance(raw, str):
+        try:
+            number = int(raw.strip())
+        except ValueError as exc:
+            raise ValueError(f"{field} must be an integer, got {raw!r}") from exc
+    else:
+        raise ValueError(f"{field} must be an integer, got {raw!r}")
+    _require_non_negative(number, name=field)
+    return number
 
 
 def _read_int_env(name: str) -> int | None:
     """Parse an int env var; empty / unset → None; invalid → raise ValueError."""
-    raw = os.getenv(name)
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    return int(text)
+    return _read_number_env(name, int)
 
 
 def _overlay_int_env(current: int, name: str) -> int:
     override = _read_int_env(name)
     return current if override is None else override
+
+
+def _resolve_int_setting(
+    section: Mapping[str, Any],
+    key: str,
+    env_name: str,
+    default: int,
+) -> int:
+    return _overlay_int_env(_read_int(section, key, default), env_name)
 
 
 def _require_non_negative(value: int | float, *, name: str) -> None:
@@ -250,79 +293,58 @@ def _require_positive(value: int | float, *, name: str) -> None:
 def _load_probe_settings(agentos: Mapping[str, Any]) -> RuntimeProbeSettings:
     """Load ``gateway.agentos.probes``; env wins over yaml."""
     defaults = DEFAULT_RUNTIME_PROBE_SETTINGS
-    probes = agentos.get("probes")
-    if not isinstance(probes, Mapping):
-        probes = {}
-    startup = probes.get("startup")
-    if not isinstance(startup, Mapping):
-        startup = {}
-    liveness = probes.get("liveness")
-    if not isinstance(liveness, Mapping):
-        liveness = {}
+    startup = read_mapping_path(agentos, "probes", "startup")
+    liveness = read_mapping_path(agentos, "probes", "liveness")
 
-    wait_running_env = _read_float_env(WAIT_RUNNING_TIMEOUT_ENV)
-    wait_running_timeout_seconds = (
-        wait_running_env
-        if wait_running_env is not None
-        else _read_float(
-            agentos,
-            "wait_running_timeout_seconds",
-            defaults.wait_running_timeout_seconds,
-        )
+    wait_running_timeout_seconds = resolve_float_setting(
+        agentos,
+        "wait_running_timeout_seconds",
+        WAIT_RUNNING_TIMEOUT_ENV,
+        defaults.wait_running_timeout_seconds,
     )
-    wait_interval_env = _read_float_env(WAIT_RUNNING_INTERVAL_ENV)
-    wait_running_interval_seconds = (
-        wait_interval_env
-        if wait_interval_env is not None
-        else _read_float(
-            agentos,
-            "wait_running_interval_seconds",
-            defaults.wait_running_interval_seconds,
-        )
+    wait_running_interval_seconds = resolve_float_setting(
+        agentos,
+        "wait_running_interval_seconds",
+        WAIT_RUNNING_INTERVAL_ENV,
+        defaults.wait_running_interval_seconds,
     )
 
     settings = RuntimeProbeSettings(
-        startup_initial_delay_seconds=_overlay_int_env(
-            _read_int(
-                startup,
-                "initial_delay_seconds",
-                defaults.startup_initial_delay_seconds,
-            ),
+        startup_initial_delay_seconds=_resolve_int_setting(
+            startup,
+            "initial_delay_seconds",
             PROBE_STARTUP_INITIAL_DELAY_ENV,
+            defaults.startup_initial_delay_seconds,
         ),
-        startup_period_seconds=_overlay_int_env(
-            _read_int(
-                startup, "period_seconds", defaults.startup_period_seconds
-            ),
+        startup_period_seconds=_resolve_int_setting(
+            startup,
+            "period_seconds",
             PROBE_STARTUP_PERIOD_ENV,
+            defaults.startup_period_seconds,
         ),
-        startup_timeout_seconds=_overlay_int_env(
-            _read_int(
-                startup, "timeout_seconds", defaults.startup_timeout_seconds
-            ),
+        startup_timeout_seconds=_resolve_int_setting(
+            startup,
+            "timeout_seconds",
             PROBE_STARTUP_TIMEOUT_ENV,
+            defaults.startup_timeout_seconds,
         ),
-        startup_failure_threshold=_overlay_int_env(
-            _read_int(
-                startup,
-                "failure_threshold",
-                defaults.startup_failure_threshold,
-            ),
+        startup_failure_threshold=_resolve_int_setting(
+            startup,
+            "failure_threshold",
             PROBE_STARTUP_FAILURE_THRESHOLD_ENV,
+            defaults.startup_failure_threshold,
         ),
-        liveness_timeout_seconds=_overlay_int_env(
-            _read_int(
-                liveness, "timeout_seconds", defaults.liveness_timeout_seconds
-            ),
+        liveness_timeout_seconds=_resolve_int_setting(
+            liveness,
+            "timeout_seconds",
             PROBE_LIVENESS_TIMEOUT_ENV,
+            defaults.liveness_timeout_seconds,
         ),
-        liveness_failure_threshold=_overlay_int_env(
-            _read_int(
-                liveness,
-                "failure_threshold",
-                defaults.liveness_failure_threshold,
-            ),
+        liveness_failure_threshold=_resolve_int_setting(
+            liveness,
+            "failure_threshold",
             PROBE_LIVENESS_FAILURE_THRESHOLD_ENV,
+            defaults.liveness_failure_threshold,
         ),
         wait_running_timeout_seconds=wait_running_timeout_seconds,
         wait_running_interval_seconds=wait_running_interval_seconds,
@@ -379,24 +401,11 @@ def _load_probe_settings(agentos: Mapping[str, Any]) -> RuntimeProbeSettings:
 
 
 def load_router_config(
-    config: dict[str, Any], *, require_frontend_endpoint: bool = True,
-    tool_sandbox_defaults: Mapping[str, Any] | None = None,
+    config: dict[str, Any], *, tool_sandbox_defaults: Mapping[str, Any] | None = None,
 ) -> RouterConfig:
     agent_client = read_mapping_path(config, "gateway", "agent_client")
     agentos = read_mapping_path(config, "gateway", "agentos")
     registry = read_mapping_path(config, "gateway", "agentos", "registry")
-
-    frontend_endpoint = str(agent_client.get("frontend_endpoint") or "").strip()
-    function_version_urn = str(
-        agent_client.get("function_version_urn") or ""
-    ).strip()
-    if require_frontend_endpoint and (
-        not frontend_endpoint or not function_version_urn
-    ):
-        raise ValueError(
-            "gateway.agent_client.frontend_endpoint and function_version_urn "
-            "are required in agentos_router mode"
-        )
 
     auth_service_url = str(agentos.get("auth_service_url") or "").strip()
     timeout = float(agentos.get("timeout") or 10)
@@ -415,28 +424,41 @@ def load_router_config(
     agent_sandbox_cpu = _overlay_int_env(2000, BUILTIN_AGENT_CPU_ENV)
     agent_sandbox_memory = _overlay_int_env(4096, BUILTIN_AGENT_MEMORY_ENV)
     tool_defaults = tool_sandbox_defaults or {}
-    tool_sandbox_idle_timeout_seconds = _overlay_int_env(
-        _read_int(tool_defaults, "idle_timeout", 600), TOOL_SANDBOX_IDLE_TIMEOUT_ENV,
+    tool_sandbox_idle_timeout_seconds = _resolve_int_setting(
+        tool_defaults,
+        "idle_timeout",
+        TOOL_SANDBOX_IDLE_TIMEOUT_ENV,
+        600,
     )
-    tool_sandbox_cpu = _overlay_int_env(
-        _read_int(tool_defaults, "cpu", 2000), TOOL_SANDBOX_CPU_ENV,
+    tool_sandbox_cpu = _resolve_int_setting(
+        tool_defaults,
+        "cpu",
+        TOOL_SANDBOX_CPU_ENV,
+        2000,
     )
-    tool_sandbox_memory = _overlay_int_env(
-        _read_int(tool_defaults, "memory", 4096), TOOL_SANDBOX_MEMORY_ENV,
+    tool_sandbox_memory = _resolve_int_setting(
+        tool_defaults,
+        "memory",
+        TOOL_SANDBOX_MEMORY_ENV,
+        4096,
     )
 
-    disconnect_cleanup_env = _read_float_env(DISCONNECT_CLEANUP_TIMEOUT_ENV)
-    disconnect_cleanup_timeout_seconds = (
-        disconnect_cleanup_env
-        if disconnect_cleanup_env is not None
-        else _read_float(agentos, "disconnect_cleanup_timeout_seconds", 60.0)
+    disconnect_cleanup_timeout_seconds = resolve_float_setting(
+        agentos,
+        "disconnect_cleanup_timeout_seconds",
+        DISCONNECT_CLEANUP_TIMEOUT_ENV,
+        60.0,
+    )
+    # 手动配置项：只在启动时读取，改完需重启 Gateway；不做运行期热更新。
+    max_instances_per_node = _read_non_negative_int(
+        agentos,
+        "max_instances_per_node",
+        DEFAULT_MAX_INSTANCES_PER_NODE,
+        field="gateway.agentos.max_instances_per_node",
     )
 
     return RouterConfig(
-        frontend_endpoint=frontend_endpoint,
-        function_version_urn=function_version_urn,
         agent_namespace=str(agent_client.get("agent_namespace") or "default").strip() or "default",
-        agent_timeout_s=float(agent_client.get("agent_timeout_s") or 300.0),
         registry=RegistryConfig(
             endpoint=str(registry.get("endpoint") or "").strip(),
             request_timeout_s=float(registry.get("request_timeout_s") or 10.0),
@@ -462,9 +484,10 @@ def load_router_config(
             agentos, "sandbox_idle_check_interval_seconds", 30.0
         ),
         disconnect_cleanup_timeout_seconds=disconnect_cleanup_timeout_seconds,
+        max_instances_per_node=max_instances_per_node,
         connect_warmup_enabled=_read_bool(agentos, "connect_warmup_enabled", True),
         probes=_load_probe_settings(agentos),
-        ssh=load_yuanrong_ssh_settings(agentos.get("ssh")),
+        ssh=load_ssh_settings(agentos.get("ssh")),
         ssh_channel=load_ssh_channel_endpoint(config),
         auth_service_url=auth_service_url,
         timeout=timeout,

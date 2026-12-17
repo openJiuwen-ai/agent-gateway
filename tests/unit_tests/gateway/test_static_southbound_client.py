@@ -6,23 +6,41 @@ from contextlib import aclosing
 from unittest.mock import AsyncMock
 
 import pytest
-from websockets.exceptions import ConnectionClosedError
-
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.constants import E2A_WIRE_SERVER_PUSH_KEY
 from e2a.message import ReqMethod
 from e2a.models import E2AEnvelope
 from e2a.wire_codec import encode_agent_chunk_for_wire, encode_agent_response_for_wire
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosedError, InvalidHandshake, InvalidStatus
+from websockets.http11 import Response
 
-from agent_gateway.routing.e2a_proxy import _agent_unavailable, fetch_agent_unary, is_legacy_shared_directory_client
-from agent_gateway.southbound.orchestration.client import build_static_client
-from agent_gateway.southbound.contracts import ConnectionTarget, Source, TransportKind
+from agent_gateway.routing.e2a_proxy import (
+    _agent_unavailable,
+    fetch_agent_unary,
+    is_legacy_shared_directory_client,
+)
+from agent_gateway.southbound.contracts import (
+    ConnectionTarget,
+    DeliveryState,
+    Source,
+    TransportError,
+    TransportKind,
+)
 from agent_gateway.southbound.control.local import FixedTargetControl
-from agent_gateway.southbound.data.websocket import AgentServerUnaryTimeout, DuplicateRequestIdError
+from agent_gateway.southbound.data.websocket import (
+    AgentServerUnaryTimeout,
+    DuplicateRequestIdError,
+)
 from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
-from agent_gateway.southbound.orchestration.interfaces import RouteRequest
-from agent_gateway.southbound.orchestration.static_router import StaticRouter
-
+from agent_gateway.southbound.orchestration.static.client import (
+    StaticAgentClient,
+    build_static_client,
+)
+from agent_gateway.southbound.orchestration.static.router import (
+    RouteRequest,
+    StaticRouter,
+)
 
 URL = "ws://agentserver:18092"
 
@@ -73,6 +91,140 @@ def sockets(monkeypatch):
 
     monkeypatch.setattr("websockets.legacy.client.connect", connect)
     return created
+
+
+@pytest.mark.parametrize("instance_id", [None, "old"])
+async def test_terminal_failure_recovers_without_replaying_requests(sockets, instance_id, monkeypatch):
+    from websockets.legacy import client as ws_client
+    accepted = asyncio.Event()
+    finish_restart = asyncio.Event()
+
+    async def restart(instance_id):
+        accepted.set()
+        await finish_restart.wait()
+        sockets[0].frames.put_nowait(ConnectionClosedError(None, None))
+
+    original_connect = ws_client.connect
+    transient_errors = iter([TimeoutError("opening timed out"), InvalidHandshake("still starting")])
+
+    async def connect_with_identity(uri, **kwargs):
+        if sockets:
+            error = next(transient_errors, None)
+            if error is not None:
+                raise error
+        socket = await original_connect(uri, **kwargs)
+        if instance_id is not None:
+            ack = json.loads(socket.frames.get_nowait())
+            ack["payload"]["agentserver_instance_id"] = "old" if len(sockets) == 1 else "new"
+            socket.frames.put_nowait(json.dumps(ack))
+        return socket
+
+    monkeypatch.setattr("websockets.legacy.client.connect", connect_with_identity)
+    restart_adapter = AsyncMock(side_effect=restart)
+    client = build_static_client(URL, restart_agentserver=restart_adapter)
+    try:
+        await client.connect(URL)
+        frame = json.dumps({"event": "runtime.state", "payload": {
+            "instance_state": "terminal_failed",
+        }})
+        sockets[0].frames.put_nowait(frame)
+        sockets[0].frames.put_nowait(frame)
+        await asyncio.wait_for(accepted.wait(), timeout=2)
+        assert client.lifecycle_status()["recovery_state"] == "restarting"
+        assert not client.agent_ready
+        request = E2AEnvelope(method="chat.send", request_id="during", channel="web")
+        with pytest.raises(RuntimeError, match="unavailable during lifecycle recovery"):
+            await client.send_request(request)
+        finish_restart.set()
+        async with asyncio.timeout(3):
+            while not client.agent_ready:
+                await asyncio.sleep(0.01)
+        restart_adapter.assert_awaited_once_with(instance_id)
+        assert client.lifecycle_status()["runtime_ready"] is True
+        assert len(sockets) == 2
+        assert all(not socket.sent for socket in sockets)
+        await client.send_request(request)
+        assert len(sockets[1].sent) == 1
+    finally:
+        await client.disconnect()
+
+
+async def test_worker_failure_does_not_restart_and_adapter_failure_is_visible(sockets):
+    restart = AsyncMock(side_effect=OSError("control unavailable"))
+    client = build_static_client(URL, restart_agentserver=restart)
+    try:
+        await client.connect(URL)
+        sockets[0].frames.put_nowait(json.dumps({
+            "event": "runtime.state", "payload": {"runtime_state": "failed"},
+        }))
+        await asyncio.sleep(0)
+        assert client.lifecycle_status()["runtime_state"] == "failed"
+        assert not client.agent_ready
+        restart.assert_not_awaited()
+
+        sockets[0].frames.put_nowait(json.dumps({
+            "event": "runtime.state", "payload": {"instance_state": "terminal_failed"},
+        }))
+        async with asyncio.timeout(2):
+            while client.lifecycle_status()["recovery_state"] != "recovery_failed":
+                await asyncio.sleep(0.01)
+        restart.assert_awaited_once_with(None)
+        assert not client.agent_ready
+        sockets[0].frames.put_nowait(ConnectionClosedError(None, None))
+        async with asyncio.timeout(3):
+            while not client.agent_ready:
+                await asyncio.sleep(0.01)
+        assert client.lifecycle_status()["recovery_state"] == "ready"
+        restart.assert_awaited_once_with(None)
+    finally:
+        await client.disconnect()
+
+
+class LegacyHandshakeStatus(InvalidHandshake):
+    status_code = 401
+
+
+@pytest.mark.parametrize("error", ["legacy-401", "modern-401", "unexpected"])
+async def test_recovery_keeps_reconnecting_after_handshake_rejection(sockets, monkeypatch, error):
+    from websockets.legacy import client as ws_client
+
+    original_connect = ws_client.connect
+    failures = iter({
+        "legacy-401": [LegacyHandshakeStatus("Unauthorized")] * 2,
+        "modern-401": [InvalidStatus(Response(401, "Unauthorized", Headers()))] * 2,
+        "unexpected": [RuntimeError("Connection setup unavailable")] * 2,
+    }[error])
+
+    async def restart(_instance_id):
+        sockets[0].frames.put_nowait(ConnectionClosedError(None, None))
+
+    async def connect(uri, **kwargs):
+        if sockets:
+            failure = next(failures, None)
+            if failure is not None:
+                raise failure
+        return await original_connect(uri, **kwargs)
+
+    monkeypatch.setattr("websockets.legacy.client.connect", connect)
+    restart_adapter = AsyncMock(side_effect=restart)
+    client = build_static_client(URL, restart_agentserver=restart_adapter)
+    try:
+        await client.connect(URL)
+        sockets[0].frames.put_nowait(json.dumps({
+            "event": "runtime.state", "payload": {"instance_state": "terminal_failed"},
+        }))
+        async with asyncio.timeout(2):
+            while client.lifecycle_status()["recovery_state"] != "recovery_failed":
+                await asyncio.sleep(0.01)
+        assert not client.agent_ready
+        async with asyncio.timeout(5):
+            while not client.agent_ready:
+                await asyncio.sleep(0.01)
+        restart_adapter.assert_awaited_once_with(None)
+        assert client.lifecycle_status()["recovery_state"] == "ready"
+        assert len(sockets) == 2
+    finally:
+        await client.disconnect()
 
 
 @pytest.mark.parametrize("shared_directory_layout", [False, True])
@@ -195,3 +347,46 @@ async def test_request_errors_cancellation_and_shutdown_are_compatible(sockets):
         first.cancel()
         await asyncio.gather(first, return_exceptions=True)
         await client.disconnect()
+
+
+@pytest.mark.parametrize("with_cause", [True, False])
+async def test_static_client_unwraps_transport_error_for_unary_and_stream(with_cause: bool):
+    target = ConnectionTarget(TransportKind.WEBSOCKET, URL)
+    control = FixedTargetControl(target)
+    router = StaticRouter(control)
+    envelope = E2AEnvelope(method="chat.send", request_id="err", channel="web")
+
+    def build_error() -> TransportError:
+        err = TransportError(
+            "request transport failed",
+            delivery=DeliveryState.NOT_SENT,
+            source=Source(target, "err", None),
+        )
+        if with_cause:
+            err.__cause__ = ValueError("underlying cause")
+        return err
+
+    class FailingTransport:
+        server_ready = True
+        agent_ready = True
+        can_reconnect = False
+
+        async def send_request(self, _target, _envelope, *, timeout=None):
+            _ = timeout
+            raise build_error()
+
+        async def send_request_stream(self, _target, _envelope):
+            if False:
+                yield None
+            raise build_error()
+
+    client = StaticAgentClient(control, router, FailingTransport())  # type: ignore[arg-type]
+    expected_exc = ValueError if with_cause else TransportError
+    expected_match = "underlying cause" if with_cause else "request transport failed"
+
+    with pytest.raises(expected_exc, match=expected_match):
+        await client.send_request(envelope)
+
+    with pytest.raises(expected_exc, match=expected_match):
+        async with aclosing(client.send_request_stream(envelope)) as stream:
+            await anext(stream)

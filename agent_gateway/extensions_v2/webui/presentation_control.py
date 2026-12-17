@@ -11,10 +11,15 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
-from agent_gateway.extensions_v2.webui.constants import FRAME_PRESENTATION_START
+from agent_gateway.extensions_v2.webui.constants import (
+    FRAME_PRESENTATION_START,
+    SlotScope,
+)
 from agent_gateway.extensions_v2.webui.models import RenderTarget, valid_instance_key
 
 START_EVENT = FRAME_PRESENTATION_START
+PRESENTATION_SLOT = "application.presentation"
+PRESENTATION_COMPONENT = "ApplicationSurface"
 RESULT_METHOD = "webui.presentation.result"
 RESULT_CODES = frozenset({"STARTED", "DESKTOP_REQUIRED", "TARGET_INACTIVE", "BUSY", "OPEN_FAILED"})
 
@@ -37,15 +42,23 @@ class PresentationControl:
         self.timeout = timeout
         self.pending: dict[str, PendingStart] = {}
 
+    def _is_active_presentation(self, record: Any, activation: Any) -> bool:
+        if record is None or record.root is None or activation is None:
+            return False
+        target = record.target
+        return (
+            target.slot_id == PRESENTATION_SLOT
+            and target.resolved_scope == SlotScope.APPLICATION.value
+            and record.root.component == PRESENTATION_COMPONENT
+            and self.runtime.current_activation(target.package_id) is activation
+            and self.runtime.channel.ws_by_id(target.connection_id) is not None
+        )
+
     def _current(self, pending: PendingStart) -> bool:
         record = self.runtime.registry.get(pending.target)
         return (
-            self.runtime.current_activation(pending.target.package_id) is pending.activation
-            and pending.activation is not None
-            and record is not None and record.root is not None
-            and record.root.component == "ApplicationSurface"
+            self._is_active_presentation(record, pending.activation)
             and record.revision == pending.revision
-            and self.runtime.channel.ws_by_id(pending.target.connection_id) is not None
         )
 
     def query(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -59,9 +72,7 @@ class PresentationControl:
             target = record.target
             activation = self.runtime.current_activation(target.package_id)
             if (
-                target.slot_id != "application.presentation" or target.resolved_scope != "application"
-                or record.root is None or record.root.component != "ApplicationSurface"
-                or activation is None or self.runtime.channel.ws_by_id(target.connection_id) is None
+                not self._is_active_presentation(record, activation)
                 or ("package_id" in params and target.package_id != params["package_id"])
             ):
                 continue
@@ -84,8 +95,12 @@ class PresentationControl:
         ):
             return _result("INVALID_PARAMS")
         target = RenderTarget(
-            session_id="", slot_id="application.presentation", package_id=params["package_id"],
-            instance_key=params["instance_key"], scope="application", connection_id=params["connection_id"],
+            session_id="",
+            slot_id=PRESENTATION_SLOT,
+            package_id=params["package_id"],
+            instance_key=params["instance_key"],
+            scope=SlotScope.APPLICATION.value,
+            connection_id=params["connection_id"],
         )
         pending = PendingStart(target, params["revision"], self.runtime.current_activation(target.package_id),
                                asyncio.get_running_loop().create_future())

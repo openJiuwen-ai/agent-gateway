@@ -8,7 +8,7 @@ Control/Acceptor、IPC、fd 交接、用户亲和或 Cron 分片，不改变 HTT
 
 `startup/bootstrap.py` 提供显式的环境、第三方日志、Gateway 日志与工作区准备阶段。
 导入 helper 不执行这些阶段；入口仍按原顺序调用。父进程设置的
-`JIUWENSWARM_RUNTIME_WORKSPACE_READY` 继续跳过重复准备，不恢复已删除的媒体能力迁移。
+`AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` 继续跳过重复准备，不恢复已删除的媒体能力迁移。
 
 `startup/lifecycle.py` 保留原工作区 OS 锁：重复实例以状态码 1 退出，正常和异常退出释放锁。
 SIGINT/SIGTERM 设置同一个退出事件，恢复已安装的信号处理器并等待遥测清理，包括部分信号
@@ -68,7 +68,7 @@ GatewayServer、GatewayServerConfig 兼容导出仍是同一类对象的别名�
   留在本地，拒绝前缀不外发，未知 Web 方法默认仍可透传。
   `/acp` 复用同一套判定：拒绝前缀回 `METHOD_NOT_ALLOWED`，未登记方法按原方法名透传，
   其余方法（含已登记转发）先过企业版禁写判定，未登记方法再按原方法名透传；
-  `/tui` 仍只转发已登记方法。
+  `/tui` 复用同一套判定；未登记方法默认按原方法名透传，严格模式开关可恢复白名单。
 - `single.py` 在 dispatch/Cron 前启动 Web，保留配置轮询启停顺序和 TUI/ACP 装配前的原让步阶段。
   Web 就绪预算默认与进程冷启动预算一致，可用 `GATEWAY_WEB_READY_TIMEOUT_SECONDS` 覆盖。
   `0` 表示不等待，仅已经 ready 的监听可以通过检查。
@@ -80,7 +80,6 @@ GatewayServer、GatewayServerConfig 兼容导出仍是同一类对象的别名�
 | `configure_gateway_telemetry` | `agent_gateway.application.services.configure_gateway_telemetry` |
 | `_agent_prewarm_enabled` / `_AGENT_PREWARM_EXCLUDED_CHANNELS` | `agent_gateway.application.single` |
 | `_stop_web_runtime` / `_wait_for_web_channel_listening` | `agent_gateway.application.connection` |
-| `_reject_removed_agent_client_type` | `agent_gateway.application.services` |
 | `_build_acp_route_binding` / `_build_route_config_map` | `agent_gateway.application.tui_acp` |
 | 入站预处理 helper | `agent_gateway.application.inbound` |
 

@@ -90,8 +90,9 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 
 | 检查项 | 条件与默认 | 失败结果 |
 |--------|-----------|---------|
-| Origin 校验 | 仅当环境变量 `JIUWENSWARM_ENABLE_ORIGIN_CHECK=1` 开启（默认关闭）；白名单为 `JIUWENSWARM_WS_ALLOWED_ORIGIN_HOSTS`（逗号分隔 hostname，含 `none` 可放行无 Origin 客户端）（`common/security/ws_origin.py:12-41`） | HTTP 403 `Forbidden: Origin not allowed`（`web_channel_app.py:153-186`） |
+| Origin 校验 | 仅当环境变量 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 开启（默认关闭）；白名单为 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS`（逗号分隔 hostname，含 `none` 可放行无 Origin 客户端）（`common/security/ws_origin.py:16-40`） | HTTP 403 `Forbidden: Origin not allowed`（`web_channel_app.py:153-186`） |
 | 握手鉴权 | 由 `AgentOSRouterClient.set_handshake_auth` 注册（`extensions/agentos/agentos_router/router_client.py:548-558`），**仅 AgentOS 多用户部署启用**；token 取 URL `?token=` → `Authorization: Bearer` → `X-Token`（`extensions/agentos/auth/common.py:33-60`）；IAM 启用时，连接声明的 user_id（query `user_id` 与 `X-User-Id` 头，凡出现者）必须是该 token 的 username，否则拒绝握手（`USER_MISMATCH`；未声明则放行）。声明 IAM user_id（UUID）同样拒绝：连接身份按 username 建模，这一点比 `/file-api` 严格；IAM 未返回 username 时无名字可绑定，任何声明都拒绝；两处各至多声明一次，重复的 query 参数或头一律拒绝（`AMBIGUOUS_USER_ID`）；普通单用户部署不注册钩子，握手放行 | HTTP 401 `Unauthorized`（`web_channel_app.py:195-222`） |
+| **企业版用户面认证** | 企业版（`JIUWENSWARM_EDITION=enterprise`）且 `GATEWAY_AGENT_CLIENT_MODE=runtime` 时启用。握手在被接受之前依次完成：用凭据调身份中心校验平台会话（凭据取 `Authorization` 请求头，没有时取 cookie `openjiuwen_user_access_token`）；核对声明的 `user_id`、`group_id`、`bot_id`（请求头、query，同一个字段值必须一致）；路径不是 `/ws/git` 时必须带 `bot_id`；确认用户获准使用本实例（读 Manager 库视图 `user_access_instance_grant`）。通过后连接身份取认证出的用户，客户端声明的 `user_id` 只用于核对（`channel_manager/web/web_channel_app.py`、`enterprise/user_plane_auth/`） | 没有凭据或会话无效：HTTP 401；声明不一致、组织不属于用户、缺少 `bot_id`、未获实例准入：HTTP 403；身份中心或 Manager 库不可用：HTTP 503 |
 | query `session_id` 合法性 | 若携带必须通过 `validate_session_id`（§2.3） | WS close 1008（`web_connect.py:1372-1386`） |
 | path 不匹配（非 `/ws`、`/ws/git`） | — | WS close 1008 `unsupported path`（`web_connect.py:1354-1360`） |
 
@@ -100,6 +101,8 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 - `user_id`：query `?user_id=`（用户名）优先，其次 `X-User-Id` 头（`web_connect.py:433-458`）。该值由客户端声明，决定 RoutingKey 的 user_id 维度与多用户隔离（§3.5）；未声明时回退 `remote`（`ip:port`）。IAM 启用时握手已校验它属于 token（见上表“握手鉴权”），Web 连接直接使用握手记下的这个值，不再重读 query 或头；单用户部署不校验。
 - **登录会话**：`X-Auth-Session` 头优先，其次 cookie `jiuwenswarm_auth`，再次 query `?auth_session=`（鸿蒙 WebView 场景）（`web_connect.py:70-102`），仅握手读取一次。**登录态变化后前端必须重连**（前端 `webClient.reconnect`，`channels/web/frontend/src/services/webClient.ts:213-225`）。
 - IAM 认证身份（UUID）只作认证门禁，不参与工作区身份推导（用户目录按 username 布局，`web_connect.py:450-458` 注释）。
+
+**企业版用户面的上行复核**：上述场景下，连接上每条上行消息在转发之前都会用握手时的凭据重新校验会话，确认握手时的 `group_id` 仍是用户的组织、用户仍获准使用本实例。复核不通过时这条消息不转发，连接以 1008 关闭；身份中心或 Manager 库不可用时连接以 1011 关闭。下行消息不受影响。
 
 **握手成功后**：Gateway 以 query 中的 `app_id`（默认 `default`）/`mode`（默认 `agent`）/`agent_id`（默认 `default`）/`session_id`（缺省合成 `sess_<hex时间戳>_<6hex>`，`web_connect.py:1931-1936`）构造 5 维 `RoutingKey(user_id, channel_id, app_id, AgentRef(mode,id), session_id)` 并注册连接（`web_connect.py:1368-1404`）。AgentServer 就绪时前端立即收到 `connection.ack` 事件（§3.6）。
 
@@ -194,20 +197,23 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 
 | 开关 | 默认 | 影响的接口行为 |
 |------|------|---------------|
-| `JIUWENSWARM_ENABLE_ORIGIN_CHECK` | 关闭（仅 `=1` 开启） | WS 握手 Origin 校验（§2.1）：开启后 Origin 不在白名单 → 403 |
-| `JIUWENSWARM_WS_ALLOWED_ORIGIN_HOSTS` | 空 | Origin 白名单（逗号分隔 hostname，含 `none` 可放行无 Origin 客户端） |
+| `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK` | 关闭（仅 `=1` 开启） | WS 握手 Origin 校验（§2.1）：开启后 Origin 不在白名单 → 403 |
+| `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` | 空 | Origin 白名单（逗号分隔 hostname，含 `none` 可放行无 Origin 客户端） |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | `127.0.0.1` / `19001` | GatewayServer（`/tui`、`/acp` 辅助路由）监听地址 |
 | `AGENT_CONNECT_RETRY` / `AGENT_CONNECT_RETRY_INTERVAL` | 20 / 3s | 启动时连接 AgentServer 的重试次数与间隔（重试耗尽前转发方法回 `SERVICE_UNAVAILABLE`） |
 | `trajectory_ui.enabled`（config） | 关 | `/api/trajectory/*` 全部 503 `TRAJECTORY_DISABLED`（§9.3） |
 | `ASR_API_BASE` / `ASR_API_KEY` / `ASR_MODEL_NAME`（env） | 未配置 | `task.asr.transcribe` 未配置/非法 → `ASR_NOT_CONFIGURED` / `ASR_BAD_CONFIG`（§10.2） |
 | `HEALTH_CHECK_INTERVAL` / `HEARTBEAT_INTERVAL`（env）→ config `health_check.every` | 60s | 探活周期；`target` / `active_hours` 见 §8.4 |
 | `HEARTBEAT_JOBS_*`（env）→ config `heartbeat.jobs.*` | 每 session ≤5、全局 ≤100、interval ≥60s | heartbeat.job 资源限制（§8.2） |
-| `gateway.cron.store_backend`（config） | `file`（`~/.jiuwenswarm/agent/home/cron_jobs.json`） | `etcd` 时 cron 任务改存 etcd（HA） |
+| `gateway.cron.store_backend`（config） | `file`（`~/.jiuwenswarm/profile/gateway/cron/cron_jobs.json`） | `etcd` 时 cron 任务改存 etcd（HA） |
 | `proactive_recommendation.enabled`（config） | — | 主动推荐；开关变化自动创建/删除内置 `proactive-tick-auto` cron 任务（§8.1.6 拒绝面板删除） |
 | `JIUWENSWARM_TASK_TEXT_LIMIT`（env） | 4096 字符 | `team.snapshot` 与 `team.task` 事件的 title/content 截断上限 |
 | `GIT_PUSH_TIMEOUT_SEC`（env） | 60s | `project.git.push` 的命令超时 |
 | 登录开关（部署侧） | 未开启 | `/api/v1/auth/authorize` 等 → 404 `login_disabled`；登录模型凭据链路不可用 |
 | 部署形态：单用户 vs AgentOS | 单用户 | 握手鉴权启用与否、`/file-api` 挂载与否、接口数据隔离方式（§3.5） |
+| `JIUWENSWARM_EDITION=enterprise` + `GATEWAY_AGENT_CLIENT_MODE=runtime` | 未启用 | 企业版用户面认证（§2.1、§3.5）：`/api/v1`、`/file-api`、`/api/trajectory` 的请求和 `/ws` 握手都要求平台会话，`/api/v1/health` 和 `/api/v1/connection/status` 除外，这两个探活接口可以不带凭据。企业版部署模式为 `off` 时不启用。启用时下面三项为必填，缺失则启动报错 |
+| `GATEWAY_IDENTITY_CENTER_URL` | 无 | 身份中心地址；默认要求 HTTPS，回环地址可用 HTTP。非回环 HTTP 需显式设置 `GATEWAY_IDENTITY_CENTER_ALLOW_INSECURE_HTTP=1`，否则发布鉴权返回 `PUBLISH_AUTH_UNAVAILABLE`。可选 `GATEWAY_IDENTITY_CENTER_TIMEOUT`（15 秒，等待应答的超时）、`GATEWAY_IDENTITY_CENTER_CONNECT_TIMEOUT`（5 秒，建立连接的超时，不得大于前者，否则启动报错） |
+| `GATEWAY_MANAGER_DB_TYPE` | 无 | Manager 库类型：`postgresql`、`mysql` 或 `sqlite`。网络库还需 `GATEWAY_MANAGER_DB_HOST` / `_PORT` / `_USER` / `_PASSWORD` / `_NAME`，PostgreSQL 可选 `GATEWAY_MANAGER_PG_SCHEMA`（默认 `public`）；`sqlite` 需 `GATEWAY_MANAGER_DB_SQLITE_PATH`。账号只需读取视图 `user_access_instance_grant`；可选 `GATEWAY_MANAGER_DB_QUERY_TIMEOUT`（5 秒） |
 
 ---
 
@@ -229,6 +235,8 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | `CONFLICT` | 状态冲突 | heartbeat job update 冲突；project.create 目录/名称冲突；session.create 对已有 `persist_session` 会话变更 |
 | `SESSION_BUSY` | 会话/项目执行中，拒绝写操作 | `/ws/git` discard/redo；`project.remove` 存在运行中会话 |
 | `UNSUPPORTED` | 平台能力不支持 | 原生目录/文件选择器在当前平台不可用 |
+
+**企业版用户面认证的码**（仅在 `JIUWENSWARM_EDITION=enterprise` 且 `GATEWAY_AGENT_CLIENT_MODE=runtime` 时出现；HTTP 入口按表中状态码返回）：`UNAUTHORIZED`（401，没有凭据或平台会话无效）、`USER_MISMATCH`（403，声明的用户与认证出的用户不一致）、`AMBIGUOUS_USER_ID`（403，同一个身份字段声明了不同的值）、`GROUP_NOT_MEMBER`（403，声明的组织不属于用户；不属于任何组织的用户使用占位组织 `__none__`）、`AGENT_SCOPE_REQUIRED`（403，必须带 `bot_id` 的请求没有带）、`INSTANCE_NOT_ADMITTED`（403，用户未获准使用本实例）；`SERVICE_UNAVAILABLE`（503，身份中心或 Manager 库不可用，不视为拒绝）。
 
 **领域专用码**（详见各节）：流式错误（`AGENT_SERVER_ERROR` / `AGENT_SERVER_CONNECTION_CLOSED`，§4.9.4）、会话生命周期（`SESSION_ARCHIVED` / `OPERATION_IN_PROGRESS` / `ALREADY_EXISTS`，§6.4）、cron（`CRON_STOP_FAILED` 等，§8）、Git（`PROJECT_NOT_FOUND` / `NO_TURN_TO_DISCARD` / `DIFF_HISTORY_EXPIRED` 等，§7）、ASR（`ASR_*` 前缀族，§10）、HTTP auth（`auth_header_required` / `login_disabled` / `session_expired` 等，§9.1）、文件传输（`USER_MISMATCH` / `FILE_TOO_LARGE` 等，§9.2）、轨迹（`TRAJECTORY_DISABLED` 等，§9.3）。完整清单见附录 C。
 
@@ -284,6 +292,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 - **AgentOS 多用户部署**：`AgentOSRouterClient` 按连接 user_id（username）把 E2A 请求路由到每用户独立的 AgentServer 运行时（工作区 `/home/agentos/users/<username>`，`extensions/agentos/agentos_router/router_client.py:450-462`）。**数据隔离靠"每用户一个注入目录的 AgentServer"实现**，session/project/team 数据天然只落在该用户目录。
 - **越权表现**：跨用户访问通常表现为 `NOT_FOUND`（查不到）；明确拒绝的：cron/heartbeat 归属校验 `FORBIDDEN`/`NOT_FOUND`、`/file-api` 的 `USER_MISMATCH`(403)、group 的 ownership 校验（以 `NOT_FOUND` 隐藏存在性）。
 - **声明身份与 token 绑定**：Web/TUI 连接、`/file-api` 与 web proxy 的身份都是客户端声明的 user_id（用户名）。IAM 启用时三者都要求声明值属于 token，否则拒绝：WebSocket 握手 401，`/file-api` 与 web proxy 403 `USER_MISMATCH`。Web/TUI 连接只接受 token 的 username（IAM 未返回 username 时不接受任何声明）；`/file-api` 与 web proxy 接受 IAM user_id 或 username。会话归属校验（如 `mode.set`）比较的就是这个已绑定的名字；单用户部署无 token，可声明任意名字。
+- **企业版用户面**（企业版且 `GATEWAY_AGENT_CLIENT_MODE=runtime`）：Gateway 自己认证请求，不信任请求头里的身份。每个 HTTP 请求（`/api/v1`、`/file-api`、`/api/trajectory`，`/api/v1/health` 和 `/api/v1/connection/status` 除外）和每次 `/ws` 握手都要有平台会话凭据（`Authorization` 请求头或 cookie `openjiuwen_user_access_token`），用户取身份中心返回的结果；请求里声明的 `user_id`、`group_id`、`bot_id` 只用于核对，不再作为身份来源。未获准使用本实例的用户被拒绝。Agent 准入另要求 `group_id` 属于用户的组织列表。
 - **登录模型凭据**：`credential_ref` 与路由 user_id 是两套体系；凭据只能来自服务端登录会话（`_auth_session` 无条件覆盖客户端传值，`app_web_handlers.py:4883`）。登出时经 `auth.credentials.update` 撤销 AgentServer 侧凭据（`web_http_auth.py:140-152`）。
 
 ### 3.6 连接生命周期
@@ -1600,7 +1609,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 - **执行模型**：每次触发**预建独立执行会话**（`session.create` 带 `cron_id`、`create_token="cron:<run_id>"`），随后以 `chat.send`（强制流式）发送 job.description；单 agent 模式执行渠道固定 `__cron__`，team 模式走 team 流并把结果按 `targets` 渠道回传。中断类事件（ask_user_question 等）无人可答，立即失败收场。
 - **结果推送**：执行完成以带 `cron` 块的 `chat.final` 事件推送（按 `payload.user_id` 限定接收者，支持关 tab/换设备后重连收取；企业版恒按连接 user_id 过滤）；**web 渠道不再推占位"正在执行中"**（占位仅 IM 渠道，`cron/scheduler.py:3393-3399`）。
 - **崩溃恢复**：boot 后 60s 宽限期内已过期的 wake 跳过重排（宁丢结果不重复执行）。
-- **持久化**：`~/.jiuwenswarm/agent/home/cron_jobs.json`（文件锁）；HA 可选 etcd 后端。
+- **持久化**：个人版文件后端默认使用 `~/.jiuwenswarm/profile/gateway/cron/cron_jobs.json`（文件锁），也可配置 etcd；企业版使用数据库。
 
 ### 8.2 heartbeat.job.*（AgentServer Rail 运行时，Gateway 代理）
 
@@ -1872,15 +1881,15 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 |------|------|------|
 | `models.get` **E2A 代理** | `model_id`（必填） | 完整条目 + `source/is_agentos/read_only/write_only_fields`；服务端分支 defaults 源非登录模型时**下发明文 api_key**；agentos 源不出 key 且 read_only；`MODEL_SELECTION_NOT_FOUND` |
 | `models.upsert` **E2A 代理** | `model`（dict 必填；扁平或嵌套 model_client_config/model_config_obj 均可） | 合并语义（未提交字段保留；api_key 空或未变保留原值、变更则加密）；`model_id` 缺省生成 `mdl_`；`is_default:true` 独占；agentos 模型 → `MODEL_SELECTION_FORBIDDEN`"AgentOS models are read-only" |
-| `models.delete` **E2A 代理** | `model_id`（必填） | 先查引用（组路由/session/agents/team/cron）→ 有引用 `MODEL_SELECTION_REFERENCED`（payload 带 references）；agentos → FORBIDDEN；删除时级联剪路由、空组移除 |
-| `models.references` **E2A 代理** | `ModelSelection` 本体（整个 params 作 schema） | `{references:[{scope, scope_id}]}`，scope ∈ model_group/session/cron/agent/team；元数据不可读 → `MODEL_RUNTIME_UNAVAILABLE` |
+| `models.delete` **E2A 代理** | `model_id`（必填） | 个人版直接转发 AgentServer 删除，网关不按 session/agent/team 等引用拒绝（旧会话/任务由运行时回退或提示重选）；企业版本地 handler 仍保留引用检查；agentos → FORBIDDEN；删除时级联剪路由、空组移除 |
+| `models.references` **E2A 代理** | `ModelSelection` 本体（整个 params 作 schema） | `{references:[{scope, scope_id}]}`，scope ∈ model_group/session/cron/agent/team；仅用于展示引用信息，不构成删除门禁；元数据不可读 → `MODEL_RUNTIME_UNAVAILABLE` |
 
 #### model_groups.list / upsert / delete
 
 > **网关处理**：**E2A 代理**——_register_config_proxy / _model_resource_rpc；**A4g 个人版恒 E2A**；转发前删客户端 _auth_session 键、注入连接登录会话。
 - **list**：无参数；组公开键 `model_group_id/display_name/enabled/is_default/routes/request_config` + 可选 `routing`（仅三个超时键，其余剥离）。
 - **upsert**：`group`（dict；`model_group_id` 缺省生成 `mgp_`、route_id 缺省 `rte_`）；**enabled 组须含至少一条 enabled 路由**否则 `MODEL_GROUP_INVALID`；候选整体校验。
-- **delete**：`model_group_id` 必填；引用检查同 models.delete。
+- **delete**：`model_group_id` 必填；个人版直接转发 AgentServer 删除，企业版本地 handler 仍做引用检查。
 - 错误外壳：`ModelSelectionError` → `error+code+payload`；其余 `BAD_REQUEST`。
 
 #### multimodal.models.list / get / upsert / delete、multimodal.tools.update、multimodal.config.apply（多模态模型目录，E2A 代理）
@@ -2072,8 +2081,8 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 | 渠道 | 关键字段（默认） |
 |------|----------------|
-| feishu | `app_id/app_secret`、`encrypt_key/verification_token`、`allow_from(["0.0.0.0/0"])`、`enabled(true)/is_default`、`name`、`enable_streaming(true)`、`my_user_id/bot_name`、`group_digital_avatar/enable_memory(false)` |
-| xiaoyi | `ak/sk`、`agent_id/api_id/app_id/uid/api_key/push_id`、`ws_url1/ws_url2`（华为 HAG）、`push_url/file_upload_url`、`enable_streaming(true)`、`phone_tools_enabled(false)` |
+| feishu | `app_id/app_secret`、`encrypt_key/verification_token`、`allow_from`（当前不参与入站校验）、`enabled(true)/is_default`、`name`、`enable_streaming(true)`、`my_user_id/bot_name`、`group_digital_avatar/enable_memory(false)` |
+| xiaoyi | `ak/sk`、`agent_id/api_id/app_id/uid/api_key/push_id`、`allow_from`（按入站 `agentId` 匹配；空列表=放行所有）、`ws_url1/ws_url2`（华为 HAG）、`push_url/file_upload_url`、`enable_streaming(true)`、`phone_tools_enabled(false)` |
 | telegram | `enabled(false)`、`bot_token`、`allow_from`、`parse_mode("Markdown")`、`group_chat_mode("mention")` |
 | dingtalk | app 级 `client_id/client_secret/persistent_agent_id/robot_code/allow_from`（空列表=放行所有）/`enabled`（缺省"有凭证即启用"）；共享段 `api_base/oapi_base` + 文件族 `max_download_size/download_timeout/send_file_allowed/enable_file_download/workspace_dir` |
 | whatsapp | `enabled(false)`、`bridge_ws_url("ws://127.0.0.1:19600/ws")`、`allow_from/default_jid`、`auto_start_bridge(false)`、`bridge_command/bridge_workdir/bridge_env` |
@@ -2385,7 +2394,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 以下方法在 `_FORWARD_REQ_METHODS` 白名单中、无本地 handler，经 E2A 转发 AgentServer（`app_web_handlers.py:459-696`），传输层契约同 §3.2（成功透传、失败透传 payload.code 缺省 BAD_REQUEST）。**注意两域特例**：a4p 转发带网关前置检查（`AGENT_NOT_READY` / `A4P_WEB_SESSION_REQUIRED`，`app_web_handlers.py:5826-5859`）；rsi.\* 一律由网关注入 `session_id`（`rsi.artifact.download` 另注入 `_download_user_id`）。
 
-其中 §10.6.1-§10.6.5（skills）与 §10.6.9（专家团/装备包）为**逐参数契约**（参数表含类型/必填/默认与校验/说明 + 响应字段 + 错误码），依据 AgentServer 仓 develop `475e3a3b64` 的 handler 实现逐行核对——这些小节内的行号引用相对该仓 `server/` 目录。布尔参数普遍为 Python 真值判断（`bool(params.get(...))`）：WS 路径无字符串布尔强转，**传字符串 "false" 会被当作 true**；严格布尔与宽松字符串解析的例外已在参数行逐处标注。另有 11 个白名单在册方法（`session.assets.remove`、`skills.enterprise/source` 系列、`skills.update/updates.check`）因钉定协议包缺枚举成员**当前不可达**（帧级 METHOD_NOT_FOUND，附录 F.1），无接口章节。
+其中 §10.6.1-§10.6.5（skills）与 §10.6.9（专家团/装备包）为**逐参数契约**（参数表含类型/必填/默认与校验/说明 + 响应字段 + 错误码），依据 AgentServer 仓 develop `475e3a3b64` 的 handler 实现逐行核对——这些小节内的行号引用相对该仓 `server/` 目录。布尔参数普遍为 Python 真值判断（`bool(params.get(...))`）：WS 路径无字符串布尔强转，**传字符串 "false" 会被当作 true**；严格布尔与宽松字符串解析的例外已在参数行逐处标注。另有 6 个白名单在册方法（`session.assets.remove`、`skills.source.*`、`skills.update/updates.check`）因钉定协议包缺枚举成员**当前不可达**（帧级 METHOD_NOT_FOUND，附录 F.1），无接口章节。
 
 #### 10.6.1 skills 基础
 
@@ -2496,14 +2505,14 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 #### skills.uninstall
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
+> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。企业版 HTTP 映射路径（`POST /api/v1/skills/actions/uninstall`）会先组装南向 `DELETE /skills/{name}`，缺参在组装阶段即退出，不会进入下方业务失败体。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
-| `name` | string | 是 | 空 → `{success:false, detail:"缺少参数: name"}`；`_safe_path_name` 失败时回退从 origin 尾段提取再校验 | 技能名 |
+| `name` | string | 是 | **HTTP 映射路径**：缺失 / `null` / 空串 → HTTP **400**、`ok=false`、`error.code=BAD_REQUEST`（消息含 `REST 路径缺占位符 ['name']`，由 `RestAssemblyError` 映射，不到达 AgentServer）；**WS/RPC 已进入 skill_manager 时**：空 → `{success:false, detail:"缺少参数: name"}`；`_safe_path_name` 失败时回退从 origin 尾段提取再校验 | 技能名 |
 | `origin` | string | 否 | 缺省 null；strip | 企业版按 origin 精确删除同名多条中的指定一条——文档早期版本漏列 |
 
 - **响应**：普通路径 `{success:true, restorable:bool}`；企业 entity 路径 `{success:true, name}`——**两种形态字段不一致**（`skill_manager.py:4971,5069`）。
-- **错误/特殊**：prebuilt（及企业版 builtin）→ `{success:false, error_code:"prebuilt_not_removable"}`；源码内置 → `{success:false, detail:"内置技能不允许删除"}`（无码）；被有效 SkillPack 引用 → `code:"SKILL_REFERENCED_BY_PACK"` + `referencing_skillpacks[]`（`:4974-4985`）；锁忙 → `SKILL_INVENTORY_BUSY`。
+- **错误/特殊**：HTTP 映射缺 `name` → **400 / BAD_REQUEST**（见上，与业务体 `{success:false, detail}` 不同）；prebuilt（及企业版 builtin）→ `{success:false, error_code:"prebuilt_not_removable"}`；源码内置 → `{success:false, detail:"内置技能不允许删除"}`（无码）；被有效 SkillPack 引用 → `code:"SKILL_REFERENCED_BY_PACK"` + `referencing_skillpacks[]`（`:4974-4985`）；锁忙 → `SKILL_INVENTORY_BUSY`。
 - **副作用**：内置校验通过后先做**成员备份**到包内 `_member_backup/`（`_` 前缀使扫描跳过；失败仅告警，restorable=false，`skillpack.py:505-523`）；成功后仅轻量刷新 skill rails、**不重建实例**（`interface.py:2609-2615`）。
 
 #### 10.6.2 skills 导入 / 知识转技能 / 市场源
@@ -4323,7 +4332,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 > 方法级「透传 / 网关处理 / 不可达」标注与自动化透传验证见**附录 F**。
 
-当前全集 495 个 WS 方法（个人版 488；企业版另注册 team 控制面 7 个，见 §5.2）。相对旧基线的新增域：`multimodal.*`（6 个，E2A 代理 + preserve_error_payload，§10.1）、`jiuwenmate.*`（46 个转发 + 1 个本地）、`client.*`、`mcp_app.*`、`group.execution.*` / `group.file.*` / `group.history.clear`、`skills.source.*` / `skills.update` / `skills.updates.check`（企业版另有 `skills.enterprise.*`）、`channel.feishu|dingtalk.bind_agent/unbind_agent`、`channel.feishu.get_bindings/revoke`、`channel.welink.*`（7 个，均 local_only 不经转发）。应用插件（extensions registry）还可动态注册额外方法，插件禁用时统一回 `APPLICATION_PLUGIN_DISABLED`。
+当前全集 495 个 WS 方法（个人版 488；企业版另注册 team 控制面 7 个，见 §5.2）。相对旧基线的新增域：`multimodal.*`（6 个，E2A 代理 + preserve_error_payload，§10.1）、`jiuwenmate.*`（46 个转发 + 1 个本地）、`client.*`、`mcp_app.*`、`group.execution.*` / `group.file.*` / `group.history.clear`、`skills.source.*` / `skills.update` / `skills.updates.check`、`channel.feishu|dingtalk.bind_agent/unbind_agent`、`channel.feishu.get_bindings/revoke`、`channel.welink.*`（7 个，均 local_only 不经转发）。应用插件（extensions registry）还可动态注册额外方法，插件禁用时统一回 `APPLICATION_PLUGIN_DISABLED`。
 
 ## 附录 B. 事件类型总表（EventType，协议包 `e2a/message.py` + 网关 shim `common/protocol_compat.py`，共 50 个）
 
@@ -4853,7 +4862,7 @@ ws.addEventListener('open', async () => {
 | 网关薄包装转发 | 10 | topic_starters.\*（8）、prompt_suggestion.\*（2） | RPC 名改写为 `action` 字段经 `recommendation.job` 转发（注入 auth_session）；与纯本地/纯透传均不同 |
 
 > **逐方法标注**：全量 495 个方法的分类与处理要点见 **F.6 逐方法标注总表**（程序化生成，与注册表同口径）。
-| **不可达** | 11 | session.assets.remove、skills.enterprise.{list,install,uninstall,source.providers,source.search}、skills.source.{providers,search,install}、skills.update、skills.updates.check | 白名单在册但钉定协议包 `ReqMethod` 无对应成员 → 帧级即 `METHOD_NOT_FOUND`；ST 用例锁定该集合，协议包补枚举后用例失败以提醒同步文档 |
+| **不可达** | 6 | session.assets.remove、skills.source.{providers,search,install}、skills.update、skills.updates.check | 白名单在册但钉定协议包 `ReqMethod` 无对应成员 → 帧级即 `METHOD_NOT_FOUND`；ST 用例锁定该集合，协议包补枚举后用例失败以提醒同步文档 |
 | 企业版专用 | 7 | team.create / team.get / team.stop / team.member.join / leave / team.members.list / team.quota.get | 个人版从白名单与注册表双双剔除 → `METHOD_NOT_FOUND`；HTTP 路由同步过滤。名单在 `agent_gateway/common/enterprise_methods.py` 定义一次，TUI 转发名单、Web 转发名单与 HTTP 路由表共用 |
 | /ws/git 封闭协议 | 6 | project.git.diff_watch / diff_files_watch / diff_detail_watch / diff_unwatch / discard_turn_changes / redo_turn_changes | 独立分发：网关 busy 预检 + 转发 + `preserve_error_payload` |
 | local_only（注册但不转发） | 14 | channel.feishu/dingtalk.bind_agent/unbind_agent、channel.feishu.get_bindings/revoke、channel.welink.\*（7）、jiuwenmate.colleague.delete | 网关本地执行；企业版拦截为 **handler 内自检**（区别于 invoke 管道统一写保护的拦截位置——两者同为 WS/HTTP 双入口，§1.3）：绑定/撤销与 welink 全部方法 → FORBIDDEN（feishu.get_bindings 放行） |
@@ -4892,7 +4901,7 @@ ws.addEventListener('open', async () => {
 2. chat 族 6 方法断言 F.3 的文档化改写（cancel 重构与定位参数透传、resume 的 intent setdefault、强制流式）；
 3. rsi.session_id 注入断言（未携带时注入连接会话 id）；
 4. 帧级拒绝负例（mode 非字符串 / session_id 非法 / group_id 不匹配 / swarmflow run_id 不一致 → `BAD_REQUEST` 且不触达 AgentServer）；未知方法与个人版 team 控制面 → `METHOD_NOT_FOUND`；
-5. 不可达集合硬校验（11 方法；协议包补枚举后测试失败以提醒同步本文档）。
+5. 不可达集合硬校验（6 方法；协议包补枚举后测试失败以提醒同步本文档）。
 
 运行：`python -m pytest st_test/testcases_gateway --no-cov`。
 
@@ -5524,6 +5533,7 @@ ws.addEventListener('open', async () => {
 | `mcp.delete_custom` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.disconnect` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.install` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
+| `mcp.import_local` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.list` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.oauth.start` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `mcp.register_custom` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
@@ -5804,11 +5814,6 @@ ws.addEventListener('open', async () => {
 | `skills.clawhub.search` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `skills.clawhub.set_token` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `skills.create_from_knowledge` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
-| `skills.enterprise.install` | **不可达** | 白名单在册但协议枚举缺失 → 帧级 METHOD_NOT_FOUND |
-| `skills.enterprise.list` | **不可达** | 白名单在册但协议枚举缺失 → 帧级 METHOD_NOT_FOUND |
-| `skills.enterprise.source.providers` | **不可达** | 白名单在册但协议枚举缺失 → 帧级 METHOD_NOT_FOUND |
-| `skills.enterprise.source.search` | **不可达** | 白名单在册但协议枚举缺失 → 帧级 METHOD_NOT_FOUND |
-| `skills.enterprise.uninstall` | **不可达** | 白名单在册但协议枚举缺失 → 帧级 METHOD_NOT_FOUND |
 | `skills.evolution.get` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `skills.evolution.save` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `skills.evolution.status` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
@@ -6002,4 +6007,3 @@ ws.addEventListener('open', async () => {
 
 - [返回文档首页](../../README.md)
 - [返回项目首页](../../../README.zh.md)
-

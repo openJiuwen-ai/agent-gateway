@@ -6,30 +6,37 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import os
 import socket
+import ssl
 import time
 import urllib.parse
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 import aiohttp
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import PlainTextResponse, RedirectResponse, Response, StreamingResponse
-
-from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
-    AgentRuntime,
-    is_third_party_agent_type,
+from fastapi.responses import (
+    PlainTextResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
 )
+
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     _HTTP_METHODS,
     _TEST_NET_1,
     _WILDCARD_HOSTS,
+    WEB_PROXY_USER_COOKIE,
+    WebProxyAuthError,
     WebProxyChannelConfig,
     _append_tail,
-    _authenticate_web_proxy,
     _auth_error_response,
+    _authenticate_web_proxy,
     _client_remote,
     _cookie_max_age,
     _cookie_named,
@@ -48,8 +55,17 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     _retry_after_seconds,
     _sandbox_creating_response,
     _set_session_cookie,
-    WEB_PROXY_USER_COOKIE,
-    WebProxyAuthError,
+)
+from agent_gateway.southbound.orchestration.managed.agent_manager import (
+    AgentCreateFailed,
+    AgentRuntime,
+    AgentSandboxCleanupExhausted,
+    is_third_party_agent_type,
+)
+from agent_gateway.telemetry import trace_operation
+from agent_gateway.trace_context import (
+    trace_context_from_headers,
+    trace_id_from_headers,
 )
 
 logger = logging.getLogger(__name__)
@@ -86,6 +102,38 @@ def _proxy_config(channel: Any) -> WebProxyChannelConfig:
 
 def _is_wildcard_host(host: str) -> bool:
     return (host or "").strip().lower() in _WILDCARD_HOSTS
+
+
+@asynccontextmanager
+async def _bind_web_proxy_trace(headers: Any, *, protocol: str, user_id: str):
+    """Bind the upstream W3C carrier while resolving a sandbox endpoint."""
+    carrier = trace_context_from_headers(headers)
+    if not any(carrier.get(key) for key in ("traceparent", "x-trace-id", "trace_id")):
+        yield None
+        return
+    with trace_operation(
+        "gw.web_proxy.request",
+        trace_context=carrier,
+        attributes={"protocol": protocol, "user_id": user_id},
+    ) as operation:
+        yield operation
+
+
+def _resolver_trace_kwargs(resolver: Any, trace_id: str) -> dict[str, str]:
+    """Pass trace_id only to resolvers that can accept it."""
+    if not trace_id:
+        return {}
+    try:
+        parameters = inspect.signature(resolver).parameters.values()
+    except (TypeError, ValueError):
+        return {}
+    if any(
+        parameter.name == "trace_id"
+        or parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters
+    ):
+        return {"trace_id": trace_id}
+    return {}
 
 
 def _outbound_ip() -> str:
@@ -131,11 +179,25 @@ def resolve_advertise_host(channel: Any) -> str:
     return "127.0.0.1"
 
 
-def build_web_url(*, host: str, port: int, user_id: str, token: str = "") -> str:
+def build_web_url(*, host: str, port: int, user_id: str, token: str = "", secure: bool = False) -> str:
     query: dict[str, str] = {"user_id": user_id}
     if token:
         query["token"] = token
-    return f"http://{host}:{port}/?{urllib.parse.urlencode(query)}"
+    scheme = "https" if secure else "http"
+    return f"{scheme}://{host}:{port}/?{urllib.parse.urlencode(query)}"
+
+
+def _listener_ssl_context(channel: Any) -> ssl.SSLContext | None:
+    """The WebChannel certificate also serves its web-proxy ports.
+
+    The proxy ports are browser-facing, so prefer their one-way context; fall
+    back to the 19000 context for callers that only configured one.
+    """
+    config = getattr(channel, "config", None)
+    context = getattr(config, "web_proxy_listener_ssl_context", None)
+    if not isinstance(context, ssl.SSLContext):
+        context = getattr(config, "ssl_context", None)
+    return context if isinstance(context, ssl.SSLContext) else None
 
 
 def _bind_listen_socket(host: str, port: int) -> socket.socket | None:
@@ -332,6 +394,7 @@ async def _start_listener(
     import uvicorn
 
     app = build_agent_port_app(channel, agent_type)
+    ssl_context = _listener_ssl_context(channel)
     config = uvicorn.Config(
         app,
         host=listen_host,
@@ -339,6 +402,9 @@ async def _start_listener(
         log_level="warning",
         access_log=False,
         timeout_graceful_shutdown=2,
+        ssl_context_factory=(
+            (lambda _config, _default_factory: ssl_context) if ssl_context is not None else None
+        ),
     )
     server = uvicorn.Server(config)
     task = asyncio.create_task(
@@ -442,13 +508,78 @@ async def _activity_begin(app: FastAPI) -> bool:
     return await binding.begin()
 
 
+async def _proxy_inbound_active(app: FastAPI, channel: Any) -> bool:
+    if not getattr(channel, "web_proxy_enabled", False):
+        return False
+    return await _activity_begin(app)
+
+
+async def _authenticate_inbound_request(
+    channel: Any,
+    inbound: Request | WebSocket,
+) -> tuple[str, str | None]:
+    referer = inbound.headers.get("referer") or ""
+    query_user_id = (inbound.query_params.get("user_id") or "").strip()
+    if not query_user_id:
+        query_user_id = _cookie_named(inbound.headers, WEB_PROXY_USER_COOKIE)
+    auth_path = _full_request_path(
+        str(inbound.url.path or ""),
+        str(inbound.url.query or ""),
+    )
+    return await _authenticate_web_proxy(
+        channel,
+        path=auth_path,
+        headers=inbound.headers,
+        remote=_client_remote(inbound.client),
+        query_user_id=query_user_id,
+        referer=referer,
+    )
+
+
+async def _resolve_upstream_endpoint(
+    resolver: Any,
+    *,
+    headers: Any,
+    protocol: str,
+    user_id: str,
+    agent_type: str,
+) -> tuple[str, Any]:
+    trace_id = trace_id_from_headers(headers)
+    async with _bind_web_proxy_trace(
+        headers,
+        protocol=protocol,
+        user_id=user_id,
+    ) as operation:
+        if operation is not None and operation.trace_id:
+            trace_id = str(UUID(hex=operation.trace_id))
+        resolved = await resolver(
+            user_id,
+            agent_type,
+            protocol,
+            **_resolver_trace_kwargs(resolver, trace_id),
+        )
+    if isinstance(resolved, tuple):
+        endpoint, hold = resolved
+        return str(endpoint or ""), hold
+    return str(resolved or ""), None
+
+
+def _build_upstream_target_url(
+    endpoint: str,
+    tail: str,
+    query: str,
+) -> str | None:
+    upstream_url = _append_tail(endpoint, tail)
+    if upstream_url is None:
+        return None
+    return _merge_request_query(upstream_url, query)
+
+
 async def _handle_http_proxy(app: FastAPI, request: Request, *, tail: str) -> Response:
     channel = app.state.channel
     agent_type = str(app.state.agent_type or "")
     tail = (tail or "").strip("/")
-    if not getattr(channel, "web_proxy_enabled", False):
-        return PlainTextResponse("not found", status_code=404)
-    if not await _activity_begin(app):
+    if not await _proxy_inbound_active(app, channel):
         return PlainTextResponse("not found", status_code=404)
 
     prepared = await _prepare_http(channel, request, agent_type=agent_type, tail=tail)
@@ -474,19 +605,9 @@ async def _prepare_http(
     tail: str,
 ) -> Response | tuple[str, str | None, str]:
     del agent_type
-    referer = request.headers.get("referer") or ""
-    query_user_id = (request.query_params.get("user_id") or "").strip()
-    if not query_user_id:
-        query_user_id = _cookie_named(request.headers, WEB_PROXY_USER_COOKIE)
-    auth_path = _full_request_path(str(request.url.path or ""), str(request.url.query or ""))
     try:
-        user_id, session_token = await _authenticate_web_proxy(
-            channel,
-            path=auth_path,
-            headers=request.headers,
-            remote=_client_remote(request.client),
-            query_user_id=query_user_id,
-            referer=referer,
+        user_id, session_token = await _authenticate_inbound_request(
+            channel, request
         )
     except WebProxyAuthError as exc:
         return _auth_error_response(exc)
@@ -545,6 +666,36 @@ def _request_target_summary(
     return kind, len(tail or ""), len(query), digest
 
 
+def _agent_create_failed_response(exc: AgentCreateFailed) -> PlainTextResponse:
+    failure = getattr(exc, "failure", None)
+    code = str(getattr(failure, "code", "") or "CREATE_FAILED")
+    message = str(getattr(failure, "message", "") or exc)
+    retryable = bool(getattr(failure, "retryable", False))
+    headers = {"Retry-After": "5"} if retryable else None
+    return PlainTextResponse(
+        f"agent creation failed [{code}]: {message}",
+        status_code=503 if retryable else 502,
+        headers=headers,
+    )
+
+
+def _sandbox_cleanup_exhausted_response(
+    exc: AgentSandboxCleanupExhausted,
+) -> PlainTextResponse:
+    seconds = _retry_after_seconds(exc) or 60
+    return PlainTextResponse(
+        "agent sandbox cleanup exhausted",
+        status_code=503,
+        headers={"Retry-After": str(seconds)},
+    )
+
+
+def _agent_create_failed_ws_reason(exc: AgentCreateFailed) -> str:
+    failure = getattr(exc, "failure", None)
+    code = str(getattr(failure, "code", "") or "CREATE_FAILED")
+    return f"agent creation failed [{code}]"[:120]
+
+
 async def _proxy_http(
     app: FastAPI,
     channel: Any,
@@ -562,15 +713,24 @@ async def _proxy_http(
     held = False
     hold = None
     defer_release = False
+    headers = getattr(request, "headers", None)
     try:
         try:
-            endpoint = await resolver(user_id, agent_type, "http")
+            endpoint, hold = await _resolve_upstream_endpoint(
+                resolver,
+                headers=headers,
+                protocol="http",
+                user_id=user_id,
+                agent_type=agent_type,
+            )
+        except AgentSandboxCleanupExhausted as exc:
+            return _sandbox_cleanup_exhausted_response(exc)
+        except AgentCreateFailed as exc:
+            return _agent_create_failed_response(exc)
         except Exception as exc:
             if _retry_after_seconds(exc) is not None:
                 return _sandbox_creating_response(exc)
             raise
-        if isinstance(endpoint, tuple):
-            endpoint, hold = endpoint
         if not endpoint:
             return PlainTextResponse(
                 f"agent not found or no http endpoint: user={user_id} agent_type={agent_type}",
@@ -578,10 +738,13 @@ async def _proxy_http(
             )
         held = True
         session = await _ensure_http_proxy_session(channel)
-        upstream_url = _append_tail(endpoint, tail)
-        upstream_url = _merge_request_query(
-            upstream_url, str(request.url.query or "")
+        upstream_url = _build_upstream_target_url(
+            endpoint,
+            tail,
+            str(request.url.query or ""),
         )
+        if upstream_url is None:
+            return PlainTextResponse("invalid service path", status_code=400)
         target_kind, path_length, query_length, target_digest = (
             _request_target_summary(tail, upstream_url)
         )
@@ -707,10 +870,7 @@ async def _handle_ws_proxy(app: FastAPI, websocket: WebSocket, *, tail: str) -> 
     channel = app.state.channel
     agent_type = str(app.state.agent_type or "")
     tail = (tail or "").strip("/")
-    if not getattr(channel, "web_proxy_enabled", False):
-        await websocket.close(code=1008, reason="not found")
-        return
-    if not await _activity_begin(app):
+    if not await _proxy_inbound_active(app, channel):
         await websocket.close(code=1008, reason="not found")
         return
     await _proxy_ws(channel, websocket, agent_type=agent_type, tail=tail)
@@ -723,19 +883,9 @@ async def _proxy_ws(
     agent_type: str,
     tail: str,
 ) -> None:
-    referer = websocket.headers.get("referer") or ""
-    query_user_id = (websocket.query_params.get("user_id") or "").strip()
-    if not query_user_id:
-        query_user_id = _cookie_named(websocket.headers, WEB_PROXY_USER_COOKIE)
-    auth_path = _full_request_path(str(websocket.url.path or ""), str(websocket.url.query or ""))
     try:
-        user_id, _session_token = await _authenticate_web_proxy(
-            channel,
-            path=auth_path,
-            headers=websocket.headers,
-            remote=_client_remote(websocket.client),
-            query_user_id=query_user_id,
-            referer=referer,
+        user_id, _session_token = await _authenticate_inbound_request(
+            channel, websocket
         )
     except WebProxyAuthError:
         await websocket.close(code=1008, reason="unauthorized")
@@ -750,22 +900,44 @@ async def _proxy_ws(
 
     held = False
     hold = None
+    headers = getattr(websocket, "headers", None)
     try:
         try:
-            endpoint = await resolver(user_id, agent_type, "ws")
+            endpoint, hold = await _resolve_upstream_endpoint(
+                resolver,
+                headers=headers,
+                protocol="ws",
+                user_id=user_id,
+                agent_type=agent_type,
+            )
+        except AgentSandboxCleanupExhausted:
+            await websocket.close(
+                code=1013, reason="agent sandbox cleanup exhausted",
+            )
+            return
+        except AgentCreateFailed as exc:
+            await websocket.close(
+                code=1011, reason=_agent_create_failed_ws_reason(exc),
+            )
+            return
         except Exception as exc:
             if _retry_after_seconds(exc) is not None:
                 await websocket.close(code=1013, reason="agent sandbox is creating")
                 return
             raise
-        if isinstance(endpoint, tuple):
-            endpoint, hold = endpoint
         if not endpoint:
             await websocket.close(code=1008, reason="agent not found")
             return
         held = True
         session = await _ensure_proxy_session(channel)
-        upstream_url = _append_tail(endpoint, tail)
+        upstream_url = _build_upstream_target_url(
+            endpoint,
+            tail,
+            str(websocket.url.query or ""),
+        )
+        if upstream_url is None:
+            await websocket.close(code=1008, reason="invalid service path")
+            return
         ws_headers = _forward_ws_headers(
             websocket.headers,
             client_host=str(getattr(websocket.client, "host", "") or ""),
@@ -1031,7 +1203,10 @@ async def handle_3rdagent_web(
             held = True
 
         host = resolve_advertise_host(channel)
-        url = build_web_url(host=host, port=bound_port, user_id=uid, token=token)
+        url = build_web_url(
+            host=host, port=bound_port, user_id=uid, token=token,
+            secure=_listener_ssl_context(channel) is not None,
+        )
         logger.info("[WebProxy] 3rdagent.web: agent=%s port=%s", agent_type, bound_port)
         await channel.send_response(
             ws,

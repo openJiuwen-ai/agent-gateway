@@ -1,0 +1,23 @@
+[
+  {
+    "event": "client.declarations",
+    "payload": {
+      "clientProtocolVersion": 1,
+      "connectionEpoch": "<dynamic>",
+      "gatewayInstanceId": "<dynamic>",
+      "packages": []
+    },
+    "type": "event"
+  },
+  {
+    "code": "METHOD_NOT_FOUND",
+    "error": "unknown method: st.no.such.method",
+    "id": "st-unknown-forwarded",
+    "ok": false,
+    "payload": {
+      "code": "METHOD_NOT_FOUND",
+      "error": "unknown method: st.no.such.method"
+    },
+    "type": "res"
+  }
+]

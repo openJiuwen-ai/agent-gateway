@@ -38,21 +38,16 @@ def test_fresh_workspace_installs_own_template_without_overwriting_user_config()
     assert config.read_text() == "custom: retained\n"
 
 
-def test_legacy_logs_and_checkpoints_migrate_once_without_replacing_new_data(monkeypatch):
+def test_legacy_logs_migrate_once_without_replacing_new_data(monkeypatch):
     root = paths.get_user_workspace_dir()
-    legacy = root / ".checkpoint"
-    legacy.mkdir(parents=True)
-    (legacy / "state").write_text("old state")
     logs = root / ".logs"
     logs.mkdir(parents=True)
     (logs / "old.log").write_text("old logs")
     monkeypatch.setattr(paths, "_legacy_migration_done", False)
     paths._migrate_legacy_checkpoint_and_logs()
-    assert (root / "profile/agent/.checkpoint/state").read_text() == "old state"
     assert (root / "logs/agent/old.log").read_text() == "old logs"
     paths._migrate_legacy_checkpoint_and_logs()
-    assert legacy.samefile(root / "profile/agent/.checkpoint")
-    assert legacy.resolve() == root / "profile/agent/.checkpoint"
+    assert (root / "logs/agent/old.log").read_text() == "old logs"
 
 
 def _write_file(path: Path, content: str) -> Path:

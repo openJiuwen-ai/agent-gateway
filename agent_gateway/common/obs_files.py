@@ -20,14 +20,17 @@ from minio import Minio
 from minio.error import S3Error
 from urllib3 import PoolManager, Timeout
 
+from agent_gateway.common import env_names
+
 logger = logging.getLogger(__name__)
 
 MAX_FILE_BYTES = 50 * 1024 * 1024
 DOWNLOAD_TTL_SECONDS = 7 * 24 * 60 * 60
+_HEX32_PATTERN = re.compile(r"[0-9a-f]{32}")
 
 
 def download_object_key(tenant_key: str, asset_id: str, filename: str) -> str:
-    asset_id_ok = bool(re.fullmatch(r"[0-9a-f]{32}", asset_id))
+    asset_id_ok = bool(_HEX32_PATTERN.fullmatch(asset_id))
     filename_ok = (
         bool(filename)
         and filename not in {".", ".."}
@@ -52,7 +55,7 @@ class _DigestReader:
 
 def skill_approvals_object_key(tenant_key: str, upload_id: str, filename: str) -> str:
     """Object key for the administrator-downloadable copy of a staged Skill."""
-    bad_scope = not tenant_key or not re.fullmatch(r"[0-9a-f]{32}", upload_id)
+    bad_scope = not tenant_key or not _HEX32_PATTERN.fullmatch(upload_id)
     bad_name = not filename or filename in {".", ".."}
     bad_char = any(char in filename for char in "/\\\0")
     if bad_scope or bad_name or bad_char:
@@ -77,14 +80,16 @@ def _obs_http_client() -> PoolManager:
     # falls back to the default. An explicit opt-out must warn once: this pool
     # carries both SDK uploads and presigned-URL downloads.
     global _ssl_verify_warned
-    verify = os.getenv("JIUWENSWARM_SSL_VERIFY", "true").strip().lower() not in {
+    found = env_names.lookup(env_names.SSL_VERIFY)
+    verify = (found[1] if found else "true").strip().lower() not in {
         "0", "false", "no", "off",
     }
     if not verify and not _ssl_verify_warned:
         _ssl_verify_warned = True
         logger.warning(
-            "OBS TLS certificate verification disabled via JIUWENSWARM_SSL_VERIFY; "
-            "on-path attackers can tamper with OBS uploads/downloads"
+            "OBS TLS certificate verification disabled via %s; "
+            "on-path attackers can tamper with OBS uploads/downloads",
+            found[0] if found else env_names.SSL_VERIFY.name,
         )
     return PoolManager(
         timeout=Timeout(connect=5, read=60), retries=False,
@@ -265,7 +270,7 @@ class AttachmentStore:
         key = self._object_key(url)
         suffix = key.removeprefix(prefix).split("/")
         name = suffix[1] if len(suffix) == 2 else ""
-        uuid_ok = bool(re.fullmatch(r"[0-9a-f]{32}", suffix[0])) if len(suffix) == 2 else False
+        uuid_ok = bool(_HEX32_PATTERN.fullmatch(suffix[0])) if len(suffix) == 2 else False
         name_ok = (
             bool(name)
             and name not in {".", ".."}

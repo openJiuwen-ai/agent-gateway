@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -335,3 +336,116 @@ async def test_watch_triggers_scheduler_reload():
         assert svc._jobs[job.id].name == "watched"
     finally:
         await svc.stop()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_retries_failed_reload_without_another_etcd_change(monkeypatch):
+    from agent_gateway.cron.scheduler import CronSchedulerService
+
+    monkeypatch.delenv("AGENTOS_WORKSPACE_AFFINITY", raising=False)
+    monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
+    monkeypatch.setattr("agent_gateway.runtime.cron.etcd_store._CONNECT_INITIAL_DELAY", 0)
+    store, client = _store()
+    midnight = datetime(2026, 12, 1, tzinfo=timezone.utc).timestamp()
+    scheduler = CronSchedulerService(
+        store=store, agent_client=AsyncMock(), message_handler=AsyncMock(), now_fn=lambda: midnight,
+    )
+    job = await store.create_job(
+        name="daily", cron_expr="0 9 * * *", timezone="UTC", description="daily", targets="web",
+    )
+
+    def push_times():
+        return [at for at, _, event in scheduler._events if event.kind == "push" and event.job_id == job.id]
+
+    await scheduler.start()
+    try:
+        await asyncio.wait_for(client.watch_started.wait(), timeout=2)
+        assert push_times() == [midnight + 9 * 3600]
+        client.watch_started.clear()
+        await store.update_job(job.id, {"cron_expr": "0 10 * * *"})
+        original_list = store.list_jobs
+        attempts = 0
+
+        async def list_jobs():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise RuntimeError("transient reload failure")
+            return await original_list()
+
+        monkeypatch.setattr(store, "list_jobs", list_jobs)
+        await client.watch_queue.put([EtcdKv(key=store._job_key(job.id), value=b"{}", mod_revision=client.revision)])
+        await asyncio.wait_for(client.watch_started.wait(), timeout=2)
+        assert attempts == 2
+        assert push_times() == [midnight + 10 * 3600]
+    finally:
+        await scheduler.stop()
+
+
+@pytest.mark.asyncio
+async def test_watch_skips_reload_when_etcd_read_fails():
+    """An unreachable etcd must not look like "every job was deleted".
+
+    A watch-driven reload that reads an empty table makes the scheduler cancel
+    all in-flight runs. The read failure has to be distinguished from a
+    genuinely empty store, otherwise a transient outage wipes the schedule.
+    """
+    store, fake = _store()
+    hits: list[int] = []
+
+    async def _cb() -> None:
+        hits.append(1)
+
+    original_range = fake.range
+
+    async def failing_range(key, *, range_end=None):
+        raise EtcdError("etcd unreachable")
+
+    task = asyncio.create_task(store.watch(_cb))
+    await asyncio.wait_for(fake.watch_started.wait(), timeout=2)
+    assert hits == [1], "initial reload should run while etcd is readable"
+
+    fake.range = failing_range
+    await fake.watch_queue.put([EtcdKv(key=b"k", value=b"v", mod_revision=2)])
+    await asyncio.sleep(0.05)
+
+    assert hits == [1], "reload must be skipped when etcd cannot be read"
+    fake.range = original_range
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_read_failure_safe_raises_on_unreachable_etcd():
+    """The probe read must raise instead of returning an empty table."""
+    store, fake = _store()
+
+    async def failing_range(key, *, range_end=None):
+        raise EtcdError("etcd unreachable")
+
+    fake.range = failing_range
+    with pytest.raises(EtcdError):
+        await store.list_jobs_read_failure_safe()
+
+
+@pytest.mark.asyncio
+async def test_read_failure_safe_tolerates_single_corrupt_entry():
+    """One corrupt entry must not stop the other jobs from loading.
+
+    ``list_jobs(strict=True)`` would raise here and disable the scheduler;
+    this variant keeps the per-entry tolerance of ``parse_cron_jobs``.
+    """
+    store, fake = _store()
+    job = await store.create_job(
+        name="good",
+        cron_expr="0 0 9 * * ? *",
+        timezone="UTC",
+        description="x",
+        targets="web",
+    )
+    fake.kvs[b"/jiuwenswarm/cron/jobs/broken"] = (b"not-json", 2)
+
+    jobs = await store.list_jobs_read_failure_safe()
+
+    assert [j.id for j in jobs] == [job.id]

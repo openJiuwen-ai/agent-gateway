@@ -10,7 +10,6 @@ from copy import copy
 import inspect
 import json
 import logging
-import re
 import time
 import uuid as uuid_module
 from dataclasses import dataclass, field, replace
@@ -24,6 +23,8 @@ from agent_gateway.channel_manager.base import BaseWebChannel
 from agent_gateway.channel_manager.web.req_method_routing import (
     ROUTE_DENIED,
     ROUTE_FORWARD_UNKNOWN,
+    UNKNOWN_METHOD_FORWARD,
+    UnknownMethodPolicy,
     route_req_method,
 )
 from agent_gateway.common.request_method import parse_request_method
@@ -33,14 +34,28 @@ from agent_gateway.common.ws_diagnostics import (
     describe_ws_peer,
     format_ws_diagnostics,
 )
+from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing.agent_request_timeout import (
     AGENT_SERVER_TIMEOUT_CODE,
     AGENT_SERVER_TIMEOUT_ERROR,
     coerce_client_timeout_ms,
     resolve_agent_request_timeout_seconds,
 )
-from agent_gateway.common.request_identity import apply_routing_metadata, normalize_routing_identity
+from agent_gateway.routing.outbound_policy import allows_session_less_broadcast
+from agent_gateway.routing.outbound_resolution import (
+    REATTACH_GRACE_SECONDS,
+    OutboundOutcome,
+    OutboundResolution,
+    TargetLevel,
+    log_outbound_resolution,
+)
 from agent_gateway.routing.session_sharing import RoutingTarget
+from agent_gateway.routing.tui_authenticator import (
+    SAFE_USER_ID_RE,
+    TuiDeclaredAuthenticator,
+    tui_routing_scope,
+)
+from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 
 if TYPE_CHECKING:
     from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpGatewayBridge
@@ -48,7 +63,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("gateway")
 
-_SAFE_USER_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
 # Keep gateway idle-finalize fallback aligned with ACP channel default.
 _PROMPT_IDLE_FINALIZE_SECONDS = 3.0
 
@@ -62,17 +76,25 @@ _REQUEST_REFERENCE_FIELDS = ("request_id", "turn_request_id", "source_request_id
 # that reply win. The fallback applies when the timeout policy sets no limit.
 _TUI_SWITCH_DEADLINE_MARGIN_SECONDS = 10.0
 _TUI_SWITCH_DEADLINE_FALLBACK_SECONDS = 55.0
-# Answered unary TUI requests whose correlation is kept per socket, so follow-up
-# requests and late events can still reference recent ones.
+# Answered TUI requests whose correlation is kept per socket, so follow-up
+# requests and late events can still reference recent ones. Unary requests settle
+# at their reply, streamed ones at their terminal event.
 _TUI_ANSWERED_ORIGINS_KEPT = 256
+# Events that end a streamed turn. Until one arrives the correlation must stay so
+# the turn's output keeps routing; afterwards it moves to the answered window.
+_TUI_STREAM_END_EVENTS = TERMINAL_ERROR_EVENT_TYPES | frozenset({"chat.final", "team.completed"})
 # A TUI socket that drops mid-turn normally reconnects within seconds. Its Sessions
 # and in-flight request correlations are held this long for the same user's next
 # socket. Shorter than MessageHandler's 60 s disconnect cancel, so a re-attach that
 # is still allowed always comes before that cancel fires.
-_TUI_REATTACH_GRACE_SECONDS = 55.0
+_TUI_REATTACH_GRACE_SECONDS = REATTACH_GRACE_SECONDS
 _TUI_FOREGROUND_METHODS = frozenset({
     "session.create", "session.switch", "history.get", "chat.send", "chat.resume",
 })
+
+# TUI 连接身份/作用域门禁。只接 TUI 一个入口，按决策 2 的第一步零行为变化表达；
+# 放行日志用 DEBUG，避免每连接多一条 INFO（握手本身已有汇总日志）。
+_TUI_DECLARED_GATE = UnifiedGate(TuiDeclaredAuthenticator(), allow_level=logging.DEBUG)
 
 
 def _build_event_frame(msg) -> dict[str, Any]:
@@ -84,7 +106,10 @@ def _build_event_frame(msg) -> dict[str, Any]:
         payload.setdefault("session_id", msg.session_id)
     else:
         payload = {"session_id": msg.session_id, "content": str(msg.payload or "")}
-    return {"type": "event", "event": event_name, "payload": payload}
+    frame = {"type": "event", "event": event_name, "payload": payload}
+    if msg.channel_id == "acp":
+        frame["id"] = msg.id
+    return frame
 
 
 @dataclass
@@ -96,6 +121,8 @@ class RouteConfig:
     forward_methods: frozenset[str] = frozenset()
     forward_no_local_handler_methods: frozenset[str] = frozenset()
     local_handlers: dict[str, Callable[..., Awaitable[None]]] = field(default_factory=dict)
+    #: 未登记方法的显式策略；ACP/TUI 声明为透传，环境变量只做全局回滚。
+    unknown_method: UnknownMethodPolicy = UNKNOWN_METHOD_FORWARD
     inbound_interceptor: Callable[..., Awaitable[bool]] | None = None
     outbound_interceptor: Callable[..., Awaitable[bool]] | None = None
     cleanup_handler: Callable[..., Any] | None = None
@@ -109,19 +136,21 @@ class RouteConfig:
     ws_channel: Any = None
 
 
-def _acp_route_decision(route: RouteConfig, method: str) -> str | None:
-    """ACP 通道的转发判定。
+def _forward_route_decision(route: RouteConfig, method: str) -> str | None:
+    """ACP/TUI 通道的转发判定。
 
-    ACP 的方法集合归 AgentServer，网关只回答两个问题：这个方法是不是网关
-    自己要处理的、要不要拦截；其余方法一律当作不透明字符串传给上游。
-    未登记的方法按 ``AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS`` 决定是否透传。
+    这两个通道的方法集合归 AgentServer，网关只回答两个问题：这个方法是不是网关
+    自己要处理的、要不要拦截；其余方法由 ``RouteConfig.unknown_method`` 显式声明，
+    默认当作不透明字符串传给上游。``AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS`` 只作为
+    全局灰度/回滚开关。
     """
-    if route.channel_id != "acp":
+    if route.channel_id not in {"acp", "tui"}:
         return None
     return route_req_method(
         method,
         forward_methods=route.forward_methods,
         local_methods=frozenset(route.local_handlers),
+        unknown_method=route.unknown_method,
     )
 
 
@@ -244,7 +273,7 @@ class ProtocolRuntime(BaseWebChannel):
         raw = get_header_value(headers, "X-User-Id")
         if raw is not None:
             text = str(raw).strip()
-            if text and _SAFE_USER_ID_RE.match(text):
+            if text and SAFE_USER_ID_RE.match(text):
                 return text
 
         raw_path = (
@@ -257,13 +286,13 @@ class ProtocolRuntime(BaseWebChannel):
             user_ids = qs.get("user_id", [])
             if user_ids:
                 candidate = str(user_ids[0]).strip()
-                if candidate and _SAFE_USER_ID_RE.match(candidate):
+                if candidate and SAFE_USER_ID_RE.match(candidate):
                     return candidate
         return None
 
     @staticmethod
     def _connection_user_id(ws: Any) -> str | None:
-        """返回连接建立时缓存的 user_id（来自握手 Header）。"""
+        """返回握手时确定的连接 user_id。"""
         uid = getattr(ws, "_gateway_user_id", None)
         if uid is None:
             return None
@@ -321,41 +350,78 @@ class ProtocolRuntime(BaseWebChannel):
             if isinstance(key, tuple) and key[0] == channel_id and not getattr(client_ws, "closed", False)
         ]
 
-    def _lookup_client(
+    def _lookup_client_resolution(
         self,
         table: dict[tuple, Any],
         channel_id: str | None,
         scope: str | None,
         agent_ref: Any = None,
-    ) -> Any | None:
-        """按 (channel, scope, agent_ref?) 查找客户端 ws，2↔3 元组双向兜底。
+        *,
+        level: TargetLevel = TargetLevel.REQUEST,
+    ) -> tuple[Any | None, OutboundResolution]:
+        """唯一候选解析：精确 → 3→2 降级 → 2→3 唯一候选。
 
-        - 优先精确匹配（agent_ref 非空时 3 元组，否则 2 元组）。
-        - 3 元组 MISS → 降级 2 元组（响应侧丢 agent_ref 时仍能命中）。
-        - 2 元组 MISS → 升级扫描所有以 (channel, scope) 开头的 3 元组
-          （注册侧有 agent_ref、查找侧丢 agent_ref 时仍能命中）。
-        - 裸 scope 字符串兜底。
-        防御性双向兜底，避免链路某环节丢 agent_ref 导致响应 dropped（设计 §6.3）。
+        不读裸 scope 键；2→3 命中多个开放候选时返回 ``ambiguous`` 而不是任取第一条。
+        调用方负责按结果决定是否投递。
         """
+        channel = str(channel_id or "")
         key = self._client_route_key(channel_id, scope, agent_ref)
         if key is None:
-            return None
+            return None, OutboundResolution(
+                OutboundOutcome.NO_TARGET, level, channel, "invalid-key",
+            )
         ws = table.get(key)
         if ws is not None:
-            return ws
-        # 3 → 2 降级
+            return ws, self._resolution_for_ws(ws, channel, level, "exact")
         if len(key) >= 3:
             ws = table.get((key[0], key[1]))
             if ws is not None:
-                return ws
-        # 2 → 3 升级扫描
+                return ws, self._resolution_for_ws(ws, channel, level, "3-to-2")
         if len(key) == 2:
-            for k, v in table.items():
-                # (channel, scope, agent_ref) 三元组，前两段与 (channel, scope) 匹配
-                if isinstance(k, tuple) and len(k) == 3 and k[:2] == key:
-                    return v
-        # 裸 scope 兜底
-        return table.get(scope)
+            # 同一 socket 可因切 mode 在不同 agent_ref 键下重复出现，候选按目标
+            # socket 身份去重后再判歧义，避免单一目标被误判成多目标。
+            candidates = {
+                id(v): v for k, v in table.items()
+                if isinstance(k, tuple) and len(k) == 3 and k[:2] == key
+            }
+            opened = {i: v for i, v in candidates.items() if self._ws_is_open(v)}
+            if len(opened) > 1:
+                return None, OutboundResolution(
+                    OutboundOutcome.AMBIGUOUS, level, channel,
+                    f"2-to-3 candidates={len(opened)}",
+                )
+            if opened:
+                return next(iter(opened.values())), OutboundResolution(
+                    OutboundOutcome.DELIVERED, level, channel, "2-to-3",
+                )
+            if candidates:
+                # 候选全部已关闭：按「命中但已断开」返回，调用方不得降级到会话级。
+                return next(iter(candidates.values())), OutboundResolution(
+                    OutboundOutcome.DISCONNECTED, level, channel, "2-to-3-closed",
+                )
+        return None, OutboundResolution(OutboundOutcome.NO_TARGET, level, channel, "miss")
+
+    def _resolution_for_ws(
+        self, ws: Any, channel: str, level: TargetLevel, detail: str,
+    ) -> OutboundResolution:
+        outcome = OutboundOutcome.DELIVERED if self._ws_is_open(ws) else OutboundOutcome.DISCONNECTED
+        return OutboundResolution(outcome, level, channel, detail)
+
+    @staticmethod
+    def _log_outbound_resolution(msg: Any, resolution: OutboundResolution) -> None:
+        log_outbound_resolution(logger, "[GatewayServer]", msg, resolution)
+
+    def _session_holder_open(self, channel_id: str, session_id: str) -> bool:
+        """会话是否仍被任一开放连接持有（含 3 元组候选）."""
+        key = self._client_route_key(channel_id, session_id)
+        if key is None:
+            return False
+        if self._ws_is_open(self._session_to_client.get(key)):
+            return True
+        return any(
+            isinstance(k, tuple) and len(k) == 3 and k[:2] == key and self._ws_is_open(v)
+            for k, v in self._session_to_client.items()
+        )
 
     def is_session_bound_to_client(self, channel_id: str, session_id: str, ws: Any) -> bool:
         session_key = self._client_route_key(channel_id, session_id)
@@ -491,8 +557,10 @@ class ProtocolRuntime(BaseWebChannel):
             return False
         if any(pending.ws is ws for pending in self._pending_tui_switches.values()):
             return False
-        holder = self._lookup_client(self._session_to_client, "tui", session_id)
-        return not self._ws_is_open(holder) and self._pending_tui_switch_owner(session_id) is None
+        return (
+            not self._session_holder_open("tui", session_id)
+            and self._pending_tui_switch_owner(session_id) is None
+        )
 
     def _adopt_detached_tui_session(self, session_id: str, ws: Any) -> None:
         """A new binding ends a Session's detached state. The same user's socket in
@@ -519,7 +587,7 @@ class ProtocolRuntime(BaseWebChannel):
         window holds are left alone for the same reason.
         """
         def held(session_id: str) -> bool:
-            return self._ws_is_open(self._lookup_client(self._session_to_client, "tui", session_id))
+            return self._session_holder_open("tui", session_id)
 
         request_sessions = getattr(ws, "_tui_stale_request_sessions", None) or {}
         return (
@@ -627,7 +695,16 @@ class ProtocolRuntime(BaseWebChannel):
     async def _complete_tui_session_switch(self, msg: Any) -> bool:
         if getattr(msg, "type", None) != "res" or getattr(msg, "channel_id", None) != "tui":
             return False
-        pending = self._lookup_client(self._pending_tui_switches, "tui", msg.id, getattr(msg, "agent_ref", None))
+        pending, resolution = self._lookup_client_resolution(
+            self._pending_tui_switches, "tui", msg.id, getattr(msg, "agent_ref", None),
+        )
+        if resolution.outcome is OutboundOutcome.AMBIGUOUS:
+            # 任取一条会提交到错误的窗口；该回复已被消费，不再落入通用帧发送。
+            logger.warning(
+                "GatewayServer ambiguous TUI session.switch reply: id=%s detail=%s",
+                msg.id, resolution.detail,
+            )
+            return True
         if pending is None:
             return False
         # The reply arrived: the deadline must not fire while it is being committed.
@@ -750,7 +827,8 @@ class ProtocolRuntime(BaseWebChannel):
         origin = self._tui_request_origins.get(msg.id)
         if origin is None:
             return None
-        owner = self._lookup_client(self._request_to_client, "tui", msg.id, getattr(msg, "agent_ref", None))
+        # 关联条目的持有者由 origin.request_key 精确决定，不再做 2↔3 兜底。
+        owner = self._request_to_client.get(origin.request_key)
         if owner is not origin.ws or self._connection_user_id(owner) != origin.user_id:
             return None
         response_user = getattr(msg, "user_id", None)
@@ -771,23 +849,39 @@ class ProtocolRuntime(BaseWebChannel):
         return outgoing
 
     def _note_tui_request_answered(self, upstream_id: str, origin: _TuiRequestOrigin) -> None:
-        """Bound the correlations kept for a socket's answered unary requests.
+        """Bound the correlations kept for a socket's settled requests.
 
         Without this every forwarded request stays in ``_tui_request_origins`` and
         ``_request_to_client`` until disconnect, and the TUI's periodic requests
-        make both grow for as long as the window is open. Stream origins are kept:
-        the gateway cannot see where a stream ends, and there is one per turn.
+        make both grow for as long as the window is open. A stream settles at its
+        terminal event instead of a reply, and lands in the same window.
         """
-        if origin.is_stream:
+        ws = origin.ws
+        if ws is None:
             return
-        answered = getattr(origin.ws, "_tui_answered_requests", None)
+        answered = getattr(ws, "_tui_answered_requests", None)
         if answered is None:
-            answered = origin.ws._tui_answered_requests = deque()
-        answered.append(upstream_id)
+            answered = ws._tui_answered_requests = deque()
+        if upstream_id not in answered:
+            answered.append(upstream_id)
         while len(answered) > _TUI_ANSWERED_ORIGINS_KEPT:
             evicted = self._tui_request_origins.pop(answered.popleft(), None)
             if evicted is not None:
                 self._request_to_client.pop(evicted.request_key, None)
+
+    @staticmethod
+    def _tui_stream_end_event(msg: Any) -> bool:
+        """Whether an outbound frame is the last one of a streamed turn."""
+        if getattr(msg, "type", None) != "event":
+            return False
+        event_type = getattr(msg, "event_type", None)
+        name = getattr(event_type, "value", event_type)
+        if not isinstance(name, str) or not name:
+            payload = getattr(msg, "payload", None)
+            if isinstance(payload, dict):
+                raw = payload.get("event_type")
+                name = getattr(raw, "value", raw)
+        return isinstance(name, str) and name in _TUI_STREAM_END_EVENTS
 
     def _tui_request_outbound(self, msg: Any) -> tuple[Any, Any] | None:
         origin = self._tui_request_origin(msg)
@@ -799,6 +893,9 @@ class ProtocolRuntime(BaseWebChannel):
                 return None, None
             outgoing = self._tui_client_message(msg, origin)
             if is_reply:
+                if not origin.is_stream:
+                    self._note_tui_request_answered(msg.id, origin)
+            elif origin.is_stream and self._tui_stream_end_event(msg):
                 self._note_tui_request_answered(msg.id, origin)
             return origin.ws, outgoing
         if str(msg.id or "").startswith(_TUI_REQUEST_PREFIX):
@@ -849,8 +946,8 @@ class ProtocolRuntime(BaseWebChannel):
             route.outbound_interceptor = route.outbound_interceptor or self._acp_bridge.outbound_intercept
             route.cleanup_handler = route.cleanup_handler or self._acp_bridge.cleanup
 
-    async def _process_request(self, *args: Any) -> Any:
-        """Reject hooked upgrades (TUI) before 101 when IAM fails."""
+    async def _process_request(self, *args: Any, connection: Any = None) -> Any:
+        """Reject failed IAM upgrades or bind the verified username to the TUI connection."""
         path, request_headers = extract_handshake_request(args)
         request_path = urlparse(path or "").path or (path or "")
         route, _matched = self._resolve_route(request_path)
@@ -858,9 +955,21 @@ class ProtocolRuntime(BaseWebChannel):
             self._bind_tui_ws_channel_handlers(route)
         ws_channel = getattr(route, "ws_channel", None) if route is not None else None
         channel_name = str(getattr(route, "channel_id", "") or "")
-        if ws_channel is None or not await ws_channel.handshake_auth_denied(
+        if ws_channel is None:
+            return None
+        result = await ws_channel.authenticate_handshake(
             path=path, headers=request_headers, channel=channel_name
-        ):
+        )
+        if result is None:
+            return None
+        if bool(getattr(result, "success", True)):
+            if connection is None and args and not isinstance(args[0], str):
+                connection = args[0]
+            if channel_name == "tui" and connection is not None:
+                extensions = getattr(result, "extensions", None)
+                username = extensions.get("username") if isinstance(extensions, dict) else None
+                if isinstance(username, str) and username.strip():
+                    connection._gateway_iam_username = username.strip()
             return None
         logger.warning(
             "GatewayServer 握手拒绝 path=%s channel=%s reason=unauthorized",
@@ -950,6 +1059,7 @@ class ProtocolRuntime(BaseWebChannel):
             host=self.config.host,
             port=self.config.port,
             process_request=self._process_request,
+            legacy_pass_connection=True,
         )
         self._listener = listener
         await listener.start()
@@ -986,65 +1096,80 @@ class ProtocolRuntime(BaseWebChannel):
     async def send(self, msg, *, routing_target: RoutingTarget | None = None) -> None:
         if await self._complete_tui_session_switch(msg):
             return
-        # V2: 提取 agent_ref，优先 3 元组查找，2↔3 双向兜底（_lookup_client）。
+        # V2: 提取 agent_ref；目标解析统一走唯一候选，歧义不投递。
         _agent_ref = getattr(msg, "agent_ref", None) or None
         _send_cid = getattr(msg, "channel_id", None)
         _send_sid = getattr(msg, "session_id", None)
         _send_id = getattr(msg, "id", None)
         ws: Any = None
+        resolution: OutboundResolution | None = None
         if _send_cid == "tui" and (routing_target is None or getattr(msg, "type", None) == "res"):
             resolved = self._tui_request_outbound(msg)
             if resolved is not None:
                 ws, msg = resolved
                 if not self._ws_is_open(ws):
+                    self._log_outbound_resolution(msg, OutboundResolution(
+                        OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST,
+                        str(_send_cid or ""), "tui-origin-closed",
+                    ))
                     return
-        # 三级级联 fallback 查找投递目标 ws：任一级命中可用（非 None 且未关闭）ws 即短路，
-        # 不再执行后续更低优先级的查找。三级依次为：
-        #   1) routing_target（team fan_out 投递，经 dispatch_to_session 调用）
-        #   2) request_id 精确回响应（常规 res/event 回到发起请求的 ws）
-        #   3) session_id 兜底（同 session 任意活跃 ws，或无 session_id 时广播）
+                resolution = OutboundResolution(
+                    OutboundOutcome.DELIVERED, TargetLevel.REQUEST, str(_send_cid or ""), "tui-origin",
+                )
+        # 三级级联：routing_target（连接级）→ request_id（请求级）→ session_id（会话级），
+        # 任一级命中开放 ws 即短路；歧义一律不投递，未命中才降级。
 
         # ── 第 1 级：fan_out 投递（team 模式经 dispatch_to_session 调用）──
-        # GatewayServer 不像 BaseWsChannel 维护 ws_id 物理索引，这里按
-        # routing_target.routing_keys 的 session_id 维度查 _session_to_client，
-        # 命中任一仍活跃的 ws 即投递。保证 TUI/ACP 误入 team 路径时 GodView/
-        # mention fan_out 不会因签名不符而静默丢弃。
         if routing_target is not None and ws is None:
             _rt_keys = getattr(routing_target, "routing_keys", None) or []
             for _rk in _rt_keys:
                 _rk_sid = getattr(_rk, "session_id", None)
                 if not _rk_sid:
                     continue
-                _cand = self._lookup_client(
+                _cand, _res = self._lookup_client_resolution(
                     self._session_to_client,
                     getattr(_rk, "channel_id", None) or _send_cid,
                     _rk_sid,
                     getattr(_rk, "agent_ref", None),
+                    level=TargetLevel.CONNECTION,
                 )
-                if _cand is not None and not bool(getattr(_cand, "closed", False)):
-                    ws = _cand
+                if _res.outcome is OutboundOutcome.AMBIGUOUS:
+                    # 单个 key 歧义只跳过该 key：其余 key 的合法目标与后续层级仍可投递。
+                    self._log_outbound_resolution(msg, _res)
+                    continue
+                if _cand is not None and self._ws_is_open(_cand):
+                    ws, resolution = _cand, _res
                     break
         # ── 第 2 级：request_id 精确回响应（回到发起该请求的 ws）──
         if ws is None:
-            ws = self._lookup_client(
-                self._request_to_client,
-                _send_cid,
-                _send_id,
-                _agent_ref,
+            _cand, _res = self._lookup_client_resolution(
+                self._request_to_client, _send_cid, _send_id, _agent_ref,
             )
-        # ── 第 3 级：session_id 兜底（同 session 任意活跃 ws）──
-        # 前级返回 None 或已关闭的 ws 时，仍尝试按 session 路由。
-        if ws is None or bool(getattr(ws, "closed", False)):
-            ws = self._lookup_client(
-                self._session_to_client,
-                _send_cid,
-                _send_sid,
-                _agent_ref,
+            if _res.outcome is OutboundOutcome.AMBIGUOUS:
+                self._log_outbound_resolution(msg, _res)
+                return
+            if _cand is not None:
+                ws, resolution = _cand, _res
+                if _res.outcome is OutboundOutcome.DISCONNECTED:
+                    # 请求级目标已关闭：不降级到会话级，否则这条回复会投给并非
+                    # 发起者的另一个窗口。
+                    self._log_outbound_resolution(msg, _res)
+                    return
+        # ── 第 3 级：session_id 兜底（同 session 唯一活跃 ws）──
+        if ws is None:
+            _cand, _res = self._lookup_client_resolution(
+                self._session_to_client, _send_cid, _send_sid, _agent_ref,
+                level=TargetLevel.SESSION,
             )
-        if ws is None or bool(getattr(ws, "closed", False)):
+            if _res.outcome is OutboundOutcome.AMBIGUOUS:
+                self._log_outbound_resolution(msg, _res)
+                return
+            if _cand is not None:
+                ws, resolution = _cand, _res
+        if ws is None or not self._ws_is_open(ws):
             if ws is None:
                 channel_id = getattr(msg, "channel_id", None)
-                # 多 TUI 窗口：有 session_id 时精确路由；无 session_id 时广播（如 cron 推送到 TUI）。
+                # 多 TUI 窗口：有 session_id 时精确路由；无 session_id 时只允许显式广播策略。
                 if channel_id and channel_id != "acp":
                     if msg.type == "res":
                         payload_data = dict(msg.payload or {}) if isinstance(msg.payload, dict) else {}
@@ -1054,26 +1179,33 @@ class ProtocolRuntime(BaseWebChannel):
 
                     session_id = self._extract_routing_session_id(msg, include_top_level=False)
                     if session_id:
-                        session_key = self._client_route_key(channel_id, session_id)
-                        if session_key:
-                            client = self._session_to_client.get(session_key)
-                            if client is not None and not bool(getattr(client, "closed", False)):
-                                data = json.dumps(frame, ensure_ascii=False)
-                                try:
-                                    await client.send(data)
-                                except Exception:
-                                    logger.debug(
-                                        "[GatewayServer] session-routed send failed: session_id=%s",
-                                        session_id,
-                                        exc_info=True,
-                                    )
-                                return
-                    elif not self._extract_routing_session_id(msg, include_top_level=True):
+                        client, _res = self._lookup_client_resolution(
+                            self._session_to_client, channel_id, session_id,
+                            level=TargetLevel.SESSION,
+                        )
+                        if _res.outcome is OutboundOutcome.AMBIGUOUS:
+                            self._log_outbound_resolution(msg, _res)
+                            return
+                        if client is not None and self._ws_is_open(client):
+                            data = json.dumps(frame, ensure_ascii=False)
+                            try:
+                                await client.send(data)
+                            except Exception:
+                                logger.debug(
+                                    "[GatewayServer] session-routed send failed: session_id=%s",
+                                    session_id,
+                                    exc_info=True,
+                                )
+                            return
+                    elif (
+                        not self._extract_routing_session_id(msg, include_top_level=True)
+                        and allows_session_less_broadcast(msg)
+                    ):
                         clients = self._find_channel_clients(channel_id)
                         if clients:
                             data = json.dumps(frame, ensure_ascii=False)
                             logger.info(
-                                "[GatewayServer] broadcast fallback (no session_id): "
+                                "[GatewayServer] broadcast policy (no session_id): "
                                 "channel_id=%s clients=%d id=%s type=%s",
                                 channel_id, len(clients), getattr(msg, "id", None), msg.type,
                             )
@@ -1092,16 +1224,30 @@ class ProtocolRuntime(BaseWebChannel):
                     [str(k) for k in self._session_to_client.keys()],
                 )
             else:
+                # 层级取自实际命中的一级（请求级 / 连接级 / 会话级），不再固定报请求级。
                 logger.warning(
-                    "[GatewayServer] ws already closed, drop: channel_id=%s id=%s session_id=%s ws=%s",
+                    "[GatewayServer] ws already closed, drop: channel_id=%s id=%s session_id=%s"
+                    " ws=%s level=%s",
                     _send_cid, _send_id, _send_sid, hex(id(ws)),
+                    resolution.level.value if resolution is not None else TargetLevel.REQUEST.value,
                 )
             return
+
+        if resolution is None:
+            resolution = OutboundResolution(
+                OutboundOutcome.DELIVERED, TargetLevel.SESSION,
+                str(_send_cid or ""), "resolved",
+            )
+        self._log_outbound_resolution(msg, resolution)
 
         if getattr(msg, "channel_id", None) == "acp":
             handled = await self._acp_bridge.send_message(msg, ws)
             if handled:
                 return
+            logger.info(
+                "[GatewayServer] ACP outbound without request context: id=%s session_id=%s",
+                _send_id, _send_sid,
+            )
 
         # 让 route 的 outbound_interceptor 有机会拦截
         for route in self.config.routes.values():
@@ -1234,7 +1380,10 @@ class ProtocolRuntime(BaseWebChannel):
                 )
 
     async def _connection_handler(self, ws: Any, path: str | None = None) -> None:
-        raw_path = path if path is not None else getattr(ws, "path", "")
+        raw_path = path if path is not None else (
+            getattr(ws, "path", "")
+            or getattr(getattr(ws, "request", None), "path", "")
+        )
         parsed = urlparse(raw_path)
         request_path = parsed.path or raw_path
         remote = getattr(ws, "remote_address", None)
@@ -1245,8 +1394,51 @@ class ProtocolRuntime(BaseWebChannel):
             return
 
         self._clients.add(ws)
-
-        ws_user_id = self._extract_ws_user_id(ws)
+        iam_username = getattr(ws, "_gateway_iam_username", None)
+        tui_identity = None
+        tui_headers = None
+        tui_query: dict[str, str] = {}
+        if route.channel_id == "tui":
+            # 握手事实快照：头与 query 只在握手时读取一次，连接钩子不得改写它们；
+            # 主体与作用域以门禁结论为准，钩子改写连接身份时再按最终主体重算。
+            tui_headers = (
+                getattr(getattr(ws, "request", None), "headers", None)
+                or getattr(ws, "request_headers", None)
+            )
+            tui_query = {
+                name: values[0]
+                for name, values in parse_qs(parsed.query).items()
+                if values
+            }
+            try:
+                tui_identity = await _TUI_DECLARED_GATE.decide(
+                    GateRequest(
+                        entry=GateEntry.WS_HANDSHAKE,
+                        channel="tui",
+                        path=raw_path,
+                        query=tui_query,
+                        headers=tui_headers,
+                        remote=remote,
+                        connection_user_id=iam_username if isinstance(iam_username, str) else None,
+                    )
+                )
+            except Exception:
+                # 门禁异常按既有语义原样上抛；这里只保证连接不滞留在 _clients。
+                self._clients.discard(ws)
+                raise
+            if not tui_identity.allowed or tui_identity.identity is None:
+                logger.warning(
+                    "[Gateway] TUI 握手被门禁拒绝 path=%s code=%s",
+                    request_path,
+                    tui_identity.code,
+                )
+                self._clients.discard(ws)
+                await ws.close(code=1008, reason="unauthorized")
+                return
+            ws_user_id = tui_identity.identity.user_id
+        else:
+            # ACP 等入口保持接入前口径，不经过 TUI 门禁。
+            ws_user_id = iam_username if isinstance(iam_username, str) else self._extract_ws_user_id(ws)
         setattr(ws, "_gateway_user_id", ws_user_id)
         setattr(ws, "_gateway_agent_type", "jiuwenswarm")
         uid_marker = "" if ws_user_id else " uid_empty=yes"
@@ -1256,7 +1448,7 @@ class ProtocolRuntime(BaseWebChannel):
         except Exception:
             handshake_sid = ""
         logger.info(
-            "[Gateway] WS handshake X-User-Id: user_id=%r%s channel=%s path=%s session_id=%s",
+            "[Gateway] WS handshake: user_id=%r%s channel=%s path=%s session_id=%s",
             ws_user_id,
             uid_marker,
             route.channel_id,
@@ -1306,14 +1498,14 @@ class ProtocolRuntime(BaseWebChannel):
                     reporter(ws)
 
             if route.channel_id == "tui":
-                # Routing scope: the authenticated user, then group/bot/gateway (headers over URL query).
-                headers = getattr(getattr(ws, "request", None), "headers", None) or getattr(ws, "request_headers", None)
-                query, fields = parse_qs(parsed.query), ("group_id", "bot_id", "gateway_id")
-                ws._web_routing = normalize_routing_identity(
-                    {"user_id": self._connection_user_id(ws)},
-                    {field: get_header_value(headers, "X-" + field.replace("_", "-").title()) for field in fields},
-                    {field: (query.get(field) or [""])[0] for field in fields},
-                )
+                # 作用域以门禁结论为准；连接钩子改写了连接身份时按最终主体重算，
+                # 保持接入前「钩子之后取最终身份」的口径。
+                identity = tui_identity.identity
+                final_user_id = self._connection_user_id(ws)
+                if final_user_id == (identity.user_id or None):
+                    ws._web_routing = dict(identity.scope)
+                else:
+                    ws._web_routing = tui_routing_scope(tui_headers, tui_query, final_user_id)
         except Exception:
             logger.warning(
                 "GatewayServer pre-ack connection setup failed: channel_id=%s path=%s",
@@ -1405,17 +1597,19 @@ class ProtocolRuntime(BaseWebChannel):
             )
             return
 
-        acp_decision = _acp_route_decision(route, method)
-        if acp_decision == ROUTE_DENIED:
+        forward_decision = _forward_route_decision(route, method)
+        if forward_decision == ROUTE_DENIED:
             await self.send_response(
                 ws, req_id, ok=False,
                 error=f"method not allowed: {method}", code="METHOD_NOT_ALLOWED",
             )
             return
-        # ACP 的所有方法都要过企业版禁写，已登记转发与未登记透传一视同仁；
-        # 判定复用 Web 入口，避免 ACP 绕过管理面。非 ACP 通道为 None。
-        if acp_decision is not None:
-            from agent_gateway.channel_manager.web.invoke import is_enterprise_write_forbidden
+        # ACP/TUI 的所有方法都要过版本禁写，已登记转发与未登记透传一视同仁；
+        # 判定复用 Web 入口，避免本地通道绕过管理面。
+        if forward_decision is not None:
+            from agent_gateway.channel_manager.web.invoke import (
+                is_enterprise_write_forbidden,
+            )
 
             if is_enterprise_write_forbidden(method):
                 await self.send_response(
@@ -1437,8 +1631,8 @@ class ProtocolRuntime(BaseWebChannel):
         )
 
         # 1. forward 优先：方法在 forward_methods 中则转发到 MessageHandler。
-        # ACP 的未登记方法也走这里，按不透明字符串透传（除非显式关闭）。
-        forward_unknown = acp_decision == ROUTE_FORWARD_UNKNOWN
+        # ACP/TUI 的未登记方法也走这里，按不透明字符串透传（除非显式关闭）。
+        forward_unknown = forward_decision == ROUTE_FORWARD_UNKNOWN
         if method in route.forward_methods or forward_unknown:
             if forward_unknown:
                 # 方法枚举归 AgentServer；网关不认识时保持原字符串。
@@ -1584,25 +1778,35 @@ class ProtocolRuntime(BaseWebChannel):
                         route.channel_id, session_id, exc_info=True,
                     )
 
-            # 从 params 中提取 cwd/project_dir，注入到 metadata 中
-            # cwd 供 message_handler 解析 @file 引用；project_dir 供 session.list 按项目过滤
-            metadata = apply_routing_metadata({"method": method}, getattr(ws, "_web_routing", None))
+            # 从 params 中提取 cwd/project_dir 等入口专属键；身份投影统一走
+            # build_message_metadata，TUI 的身份事实来自握手缓存 + 头（不接门禁）。
+            from agent_gateway.common.request_identity import build_message_metadata
+
+            extra: dict[str, Any] = {"method": method}
             if _ws_id_for_metadata:
-                metadata["ws_id"] = _ws_id_for_metadata
+                extra["ws_id"] = _ws_id_for_metadata
             cwd = params.get("cwd")
             if cwd and isinstance(cwd, str) and cwd.strip():
-                metadata["cwd"] = cwd.strip()
+                extra["cwd"] = cwd.strip()
             project_dir = params.get("project_dir")
             if project_dir and isinstance(project_dir, str) and project_dir.strip():
-                metadata["project_dir"] = project_dir.strip()
+                extra["project_dir"] = project_dir.strip()
                 # 记录会话首条消息时所在的 git 分支，供 /resume 按分支过滤（Ctrl+B）。
                 # 非 git/detached/失败时为哨兵 "HEAD"。
                 from agent_gateway.common.paths import resolve_git_branch
 
-                metadata["git_branch"] = resolve_git_branch(project_dir.strip())
+                extra["git_branch"] = resolve_git_branch(project_dir.strip())
             client_timeout_ms = coerce_client_timeout_ms(data.get("timeout_ms"))
             if route.channel_id == "tui" and client_timeout_ms is not None:
-                metadata["client_timeout_ms"] = client_timeout_ms
+                extra["client_timeout_ms"] = client_timeout_ms
+
+            metadata = build_message_metadata(
+                # 只有 TUI 把连接身份投影进 metadata；ACP 没有主体身份，
+                # 不得因 Message.user_id 存在就新增 metadata.user_id。
+                user_id=req_user_id if route.channel_id == "tui" else None,
+                routing=getattr(ws, "_web_routing", None),
+                extra=extra,
+            )
 
             is_stream = bool(data.get("is_stream", False))
 
@@ -1636,10 +1840,9 @@ class ProtocolRuntime(BaseWebChannel):
                         self._release_pending_tui_switch(pending_switch)
                     raise
 
-            # ACP route may receive legacy ``type=req`` frames from some clients.
-            # They should be forwarded upstream without falling through to the
-            # generic "unknown method" error path.
-            if route.channel_id == "acp":
+            # Forwarded unknown methods must not fall through to the generic
+            # "unknown method" error after the upstream callback accepted them.
+            if route.channel_id == "acp" or forward_unknown:
                 return
 
             # 如果在 forward_no_local_handler_methods 中，不需要本地 ack

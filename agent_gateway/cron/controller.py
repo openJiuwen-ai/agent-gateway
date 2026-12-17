@@ -16,10 +16,6 @@ from agent_gateway.common.work_mode import (
 )
 from agent_gateway.auth.credential_access import CredentialAccess
 from agent_gateway.enterprise import is_enterprise
-from agent_gateway.cron.cron_expr import (
-    clamp_wake_offset_for_delay_seconds,
-    normalize_cron_expr,
-)
 from agent_gateway.cron.models import (
     CRON_JOB_DESCRIPTION_MAX_LENGTH,
     CRON_JOB_NAME_MAX_LENGTH,
@@ -36,8 +32,12 @@ from agent_gateway.cron.models import (
 )
 from agent_gateway.cron.proactive_cron_sync import PROACTIVE_JOB_ID
 from agent_gateway.cron.scheduler import CronSchedulerService, _cron_next_push_dt
-from agent_gateway.cron.store_base import CronJobStoreBackend
+from agent_gateway.runtime.cron.cron_expr import (
+    clamp_wake_offset_for_delay_seconds,
+    normalize_cron_expr,
+)
 from agent_gateway.runtime.cron.cron_job_mutations import strip_sticky_identity_fields
+from agent_gateway.runtime.cron.store_base import CronJobStoreBackend
 
 logger = logging.getLogger(__name__)
 
@@ -109,6 +109,7 @@ def _serialize_mutation(method):
 
     @wraps(method)
     async def serialized(self, *args, **kwargs):
+        await self._wait_for_startup()
         async with self.mutation_lock:
             return await method(self, *args, **kwargs)
 
@@ -128,10 +129,19 @@ class CronController:
         self.mutation_lock = scheduler._lifecycle_mutation_lock
         self._target_channel: CronTargetChannel | None = None
         self._agent_client: Any = None
+        self._startup_waiter = None
         self._credential_access: CredentialAccess | None = None
         # 准入闸门是跨进程 RPC,列表时按项目去重后并发查询,这里限制并发上限,
         # 避免任务/项目很多时一次性打出上百个请求。
         self._gate_concurrency = asyncio.Semaphore(_GATE_QUERY_CONCURRENCY)
+
+    def bind_startup_waiter(self, waiter) -> None:
+        self._startup_waiter = waiter
+
+    async def _wait_for_startup(self) -> None:
+        waiter = getattr(self, "_startup_waiter", None)
+        if waiter is not None:
+            await waiter()
 
     async def _gate_allowed(
         self,
@@ -546,6 +556,7 @@ class CronController:
         # Keep admission closed until the AgentServer commits hidden=True.
         self._scheduler.close_project_admission(project_id)
         enabled_job_ids: list[str] = []
+        commit_started = False
         try:
             jobs = [job for job in await self._store.list_jobs() if job.project_id == project_id]
             enabled_job_ids = [job.id for job in jobs if job.enabled]
@@ -559,22 +570,45 @@ class CronController:
             await self._scheduler.reload()
             await self._scheduler.stop_project_runs(project_id)
             if commit is not None:
+                commit_started = True
                 await commit()
             return {"stopped_cron_jobs": len(jobs)}
-        except Exception:
+        except (Exception, asyncio.CancelledError) as exc:
+            # Once the remote commit starts, cancellation cannot tell us whether
+            # the project was hidden. Do not reactivate jobs on an unknown outcome.
+            if isinstance(exc, asyncio.CancelledError) and commit_started:
+                logging.getLogger(__name__).warning(
+                    "Project %s hide cancelled during remote commit; outcome unknown, jobs remain disabled",
+                    project_id,
+                )
+                raise
             # A rejected AgentServer commit must not leave visible-project jobs
             # disabled. Restore only jobs that were enabled before this attempt.
-            try:
+            async def restore_jobs():
                 for job_id in enabled_job_ids:
                     await self._store.update_job(job_id, {"enabled": True})
                 if enabled_job_ids:
                     await self._scheduler.reload()
+
+            restoration = asyncio.create_task(restore_jobs())
+            cancelled = exc if isinstance(exc, asyncio.CancelledError) else None
+            try:
+                while not restoration.done():
+                    try:
+                        await asyncio.shield(restoration)
+                    except asyncio.CancelledError as interrupted:
+                        cancelled = interrupted
+                restoration.result()
             except Exception:
                 logging.getLogger(__name__).exception(
                     "failed to restore cron jobs after project remove failure: %s",
                     project_id,
                 )
+                if cancelled is not None:
+                    raise cancelled
                 raise
+            if cancelled is not None:
+                raise cancelled
             raise
         finally:
             self._scheduler.reopen_project_admission(project_id)
@@ -1038,6 +1072,7 @@ class CronController:
         bot_id: str = "",
         skip_ownership: bool = False,
     ) -> bool:
+        await self._wait_for_startup()
         existing = await self._store.get_job(job_id)
         if existing is None:
             return False
@@ -1134,6 +1169,7 @@ class CronController:
         """
         if is_enterprise():
             _require_enterprise_cron_identity(group_id, bot_id, user_id)
+        await self._wait_for_startup()
         job = await self._store.get_job(job_id)
         if job is None or not self._matches_tenant(
             job, user_id=user_id, group_id=group_id, bot_id=bot_id
@@ -1142,6 +1178,7 @@ class CronController:
         return await self._scheduler.trigger_run_now(job_id)
 
     async def run_now_info(self, job_id: str) -> dict[str, Any]:
+        await self._wait_for_startup()
         return await self._scheduler.trigger_run_now_info(job_id)
 
     def mark_permission_resume_succeeded(self, session_id: str) -> None:

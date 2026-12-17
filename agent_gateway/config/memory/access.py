@@ -8,11 +8,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from agent_gateway.config.memory.repository import MemoryConfigRepository
-from agent_gateway.storage.async_bridge import run_awaitable
+from agent_gateway.storage.async_bridge import schedule_awaitable
 
 _repo: MemoryConfigRepository | None = None
 
@@ -31,12 +30,7 @@ def clear_memory_config_repository() -> None:
 
 
 def schedule_memory_config(awaitable: Any) -> None:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        run_awaitable(awaitable)
-        return
-    loop.create_task(awaitable)
+    schedule_awaitable(awaitable)
 
 
 def _require_repository() -> MemoryConfigRepository:

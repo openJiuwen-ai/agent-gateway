@@ -21,20 +21,16 @@ from agent_gateway.common.updater import (
     DEFAULT_SOURCE_CONFIG,
     UpdaterService,
 )
-from agent_gateway.common.upgrade_executor import PipExecutor
 from agent_gateway.common.version_source import (
     PYPI_INDEX_URL,
     PyPIVersionSource,
     normalize_pypi_index_url,
     pypi_project_url,
 )
+from tests._support.updater_harness import build_install_args
 
 LEGACY_MIRROR = "https://mirrors.aliyun.com/pypi"
 MIGRATED_MIRROR = "https://mirrors.aliyun.com/pypi/simple/"
-
-
-def _noop_callback(_: dict) -> None:
-    return None
 
 
 class TestNormalizePypiIndexUrl:
@@ -179,11 +175,9 @@ class TestUpdaterLoadConfig:
 
 class TestPipExecutorInstallArgs:
     def _build(self, monkeypatch, mirror, uv_cmd=None):
-        monkeypatch.setattr(
-            PipExecutor, "_resolve_uv_command", staticmethod(lambda: uv_cmd)
+        return build_install_args(
+            monkeypatch, {"pypi_mirror": mirror}, uv_cmd=uv_cmd
         )
-        executor = PipExecutor({"pypi_mirror": mirror}, _noop_callback)
-        return executor._build_install_args("workswarm", 20)
 
     def test_legacy_saved_mirror_is_migrated_for_uv(self, monkeypatch):
         args = self._build(monkeypatch, LEGACY_MIRROR, uv_cmd="/usr/bin/uv")

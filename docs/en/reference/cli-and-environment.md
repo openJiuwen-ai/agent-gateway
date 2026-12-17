@@ -30,6 +30,10 @@ Entry points: `agent-gateway` (gateway + channels) and `agent-gateway-acp` (ACP 
 
 ### Upstream entry points
 
+AG-UI is enabled by default on WebChannel and accepts any origin by default. Set `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` to apply the WebSocket origin policy to both preflight and run requests at `/api/ag-ui/run`. List permitted hostnames in `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS`, separated by commas. Include `none` to permit requests without an Origin header. Rejected requests return HTTP 403 with `ORIGIN_NOT_ALLOWED`.
+
+With origin checks off and no authentication configured, any webpage that can reach Gateway can invoke the agent anonymously and read its SSE responses. Configure authentication in production. Use the shared origin check or a reverse proxy to restrict browser origins as needed. Require valid credentials when exposing the endpoint to public or untrusted networks.
+
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel bind host |
@@ -39,7 +43,7 @@ Entry points: `agent-gateway` (gateway + channels) and `agent-gateway-acp` (ACP 
 | `GATEWAY_HOST` | `127.0.0.1` | TUI route bind host |
 | `GATEWAY_PORT` | `19001` | TUI route port; a fixed default, assign a distinct port when running several instances on one host |
 | `GATEWAY_URL` | unset | Gateway public URL used by some extensions |
-| `AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS` | On | Whether the Web (`/ws`) and ACP (`/acp`) entry points forward methods the Gateway has not registered to AgentServer under their original name. AgentServer owns the method set; the Gateway only blocks reserved prefixes and enterprise write-protected methods. Set to `0` / `false` / `no` / `off` to restore the strict "static allowlist only" mode for staged rollout and rollback; `/tui` is not affected by this switch |
+| `AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS` | On | Whether the Web (`/ws`), ACP (`/acp`) and TUI (`/tui`) entry points forward methods the Gateway has not registered to AgentServer under their original name. AgentServer owns the method set; the Gateway only blocks reserved prefixes, enterprise write-protected methods and personal-edition team-control methods. Set to `0` / `false` / `no` / `off` to restore the strict "static allowlist only" mode for staged rollout and rollback |
 | `A2A_SERVER_ENABLED` | disabled | Set to `1` / `true` to enable A2A ingress |
 | `A2A_SERVER_HOST` | `127.0.0.1` | A2A bind host |
 | `A2A_SERVER_PORT` | `19100` | A2A port |
@@ -47,14 +51,16 @@ Entry points: `agent-gateway` (gateway + channels) and `agent-gateway-acp` (ACP 
 | `A2A_SERVER_CARD_PATH` | `/.well-known/agent-card.json` | Agent Card path |
 | `A2A_SERVER_EXTENDED_CARD_PATH` | `/agent/authenticatedExtendedCard` | Extended Agent Card path |
 | `A2A_SERVER_PROTOCOL_VERSION` | `1.0.0` | A2A protocol version |
+| `A2A_SERVER_REQUEST_TIMEOUT_SEC` | `600` | Idle timeout in seconds while waiting for messages of one A2A request; every non-terminal message restarts the countdown and the task ends as failed on timeout. Invalid or non-positive values fall back to the default |
 
 ### Workspace and runtime
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `JIUWENSWARM_HOME` | user home | User home; the instance root is `.jiuwenswarm` under it |
-| `JIUWENSWARM_DATA_DIR` | unset | Directly sets the instance root; takes priority over `JIUWENSWARM_HOME` |
-| `JIUWENSWARM_RUNTIME_WORKSPACE_READY` | unset | Internal marker; set by parent processes such as the desktop app to skip duplicate workspace initialization |
+| `AGENT_GATEWAY_HOME` | user home | User home; the instance root is `.jiuwenswarm` under it. |
+| `AGENT_GATEWAY_DATA_DIR` | unset | Directly sets the instance root; takes priority over `AGENT_GATEWAY_HOME`. |
+| `AGENT_GATEWAY_RUNTIME_WORKSPACE_READY` | unset | Internal marker; set by parent processes such as the desktop app to skip duplicate workspace initialization |
+| `AGENT_GATEWAY_CONFIG_DIR` | unset | Gateway-only config directory; the file name is always `config.yaml`, defaulting to `<config_dir>/config.yaml`; relative paths resolve against the config directory; must be set before the Gateway process starts. |
 | `BROWSER_PROFILE_NAME` | `jiuwenclaw` | Profile name for browser-related features |
 
 ### Health check / heartbeat
@@ -65,9 +71,24 @@ Entry points: `agent-gateway` (gateway + channels) and `agent-gateway-acp` (ACP 
 | `HEALTH_CHECK_TIMEOUT` | unset | Timeout per check in seconds |
 | `HEALTH_CHECK_RELAY_CHANNEL_ID` / `HEARTBEAT_RELAY_CHANNEL_ID` | `health_check.target` from `config.yaml`, else `web` | Channel that receives the result |
 
+### Compatibility
+
+For existing deployments, Gateway still reads the legacy variable names; new deployments should use `AGENT_GATEWAY_*`.
+
+- When both names are set to different values, path variables fail at startup; other variables use the new name and log one warning. Blank values count as unset and fall back to the next name.
+- When deployed together with the JiuwenSwarm AgentServer, make sure both sides use the same data directory, file download secret, and other shared values.
+- When deployed with another harness, set Gateway's data directory explicitly with `AGENT_GATEWAY_DATA_DIR`. Set any `JIUWENSWARM_*` variables the harness itself uses (for example `JIUWENSWARM_DATA_DIR`, which agent-core reads) only for the harness process, not for Gateway.
+- JWS-specific variables that Gateway injects into the AgentServer keep their original names.
+
+`.env.example` at the repository root is a reference for a standalone deployment or another harness, not the JiuwenSwarm `.env` template. To make it effective, copy it to `<data root>/config/.env` (default `~/.jiuwenswarm/config/.env`) or start Gateway with `--dotenv <path>`; exporting the variables also works. For the personal edition the location follows `AGENT_GATEWAY_DATA_DIR` / `AGENT_GATEWAY_HOME`, not `AGENT_GATEWAY_CONFIG_DIR`. AgentOS deployments load `<workspace>/config/.env`, shared with the AgentServer. JiuwenSwarm deployments should use JiuwenSwarm's own `.env.template` and launcher.
+
 ## Configuration file
 
-Default path: `$JIUWENSWARM_DATA_DIR/config/config.yaml`; when `JIUWENSWARM_DATA_DIR` is unset, `$JIUWENSWARM_HOME/.jiuwenswarm/config/config.yaml`.
+Default path: `$AGENT_GATEWAY_DATA_DIR/config/config.yaml`; when `AGENT_GATEWAY_DATA_DIR` is unset, `$AGENT_GATEWAY_HOME/.jiuwenswarm/config/config.yaml`.
+
+Gateway can point at a dedicated config directory with `AGENT_GATEWAY_CONFIG_DIR`; the file name is always `config.yaml`. A missing file is initialized from the bundled `config.yaml` template, and an existing file is never overwritten. `logging.yaml` is still read from the config directory and does not follow this variable.
+
+Set this variable before the Gateway process starts (a systemd drop-in, the launch command, or an early `--dotenv`). `agent_gateway.common.config` binds the config path at import time, so changing the variable while the process runs is not supported and can make reads and writes disagree.
 
 If the file is missing, configuration reads fall back to Gateway’s bundled template. A standalone start installs that template without overwriting existing configuration. Common settings:
 
@@ -86,9 +107,9 @@ health_check:
 | `<root>/profile/agent/sessions/` | Session data (written by the AgentServer) |
 | `<root>/logs/agent/` | Gateway, AgentServer, and combined logs |
 | `<root>/.gateway.lock` | Workspace singleton lock |
-| `<root>/profile/agent/home/cron_jobs.json` | Cron job store (maintained by the gateway) |
+| `<root>/profile/gateway/cron/cron_jobs.json` | Cron job store (maintained by the gateway) |
 
-`<root>` is `JIUWENSWARM_DATA_DIR` when set, otherwise `JIUWENSWARM_HOME/.jiuwenswarm`.
+`<root>` is `AGENT_GATEWAY_DATA_DIR` when set, otherwise `AGENT_GATEWAY_HOME/.jiuwenswarm`.
 
 Enterprise deployments mount only `<root>/profile/` on shared PVC/NFS storage; system
 paths such as `config/`, `logs/`, `auth/`, and `runtime/` stay in the flat data root and

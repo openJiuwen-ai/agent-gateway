@@ -8,12 +8,11 @@ from unittest.mock import AsyncMock
 import pytest
 from e2a.message import Message
 
-from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.app_web_handlers import (
     WebHandlersBindParams, _register_web_handlers,
 )
-from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 from agent_gateway.routing.keys import AgentRef, RoutingKey
+from tests.unit_tests.channel._web_channel_factory import make_web_channel
 
 
 class Socket:
@@ -34,7 +33,7 @@ def route(mode, user="alice"):
 @pytest.mark.parametrize("legacy_session", [None, "new", "archived-session"])
 @pytest.mark.parametrize("operation,config", [("get", {}), ("update", {"enabled": True})])
 async def test_a4p_config_websocket_without_chat_route(operation, config, legacy_session):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={"enabled": True})))
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
@@ -77,7 +76,7 @@ async def test_a4p_config_http_without_chat_route(monkeypatch, legacy_session):
     from agent_gateway.extensions.runtime_management_extension.pod_rest_map import assemble_rest_request
 
     monkeypatch.setenv("GATEWAY_WEB_HTTP_TRUST_CLIENT_HEADERS", "1")
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={"enabled": True})))
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
@@ -128,7 +127,7 @@ async def test_a4p_config_http_without_chat_route(monkeypatch, legacy_session):
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("reconnect", [False, True])
 async def test_approval_preserves_request_identity(method, reverse, reconnect):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={})))
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
@@ -167,7 +166,7 @@ async def test_approval_preserves_request_identity(method, reverse, reconnect):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["complete", "pending", "reject"])
 async def test_unknown_request_cannot_guess_between_routes(method):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock())
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
     channel.send_response = AsyncMock()
@@ -188,7 +187,7 @@ async def test_unknown_request_cannot_guess_between_routes(method):
 
 @pytest.mark.asyncio
 async def test_single_code_route_without_event_is_not_polluted():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={})))
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
@@ -212,7 +211,7 @@ async def test_single_code_route_without_event_is_not_polluted():
 def test_request_hint_is_scoped_to_user_app_and_session():
     from dataclasses import replace
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     code = route("agent.code.normal")
     channel._remember_a4p_route(Message(
         id="event", type="event", channel_id="web", session_id="s", params={},
@@ -234,7 +233,7 @@ def test_request_hint_is_scoped_to_user_app_and_session():
     (None, "default", "s", False),
 ])
 async def test_fresh_connection_can_complete_only_its_cached_request(user, app, session, allowed, method):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={})))
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
@@ -283,7 +282,7 @@ async def test_chunk_missing_identity_uses_only_unique_source_route(multiple, ex
     import logging
     from agent_gateway.message_handler.message_handler import MessageHandler
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     ws = Socket()
     code = route("agent.code.normal")
     await channel.register_ws(ws, code)
@@ -311,7 +310,7 @@ async def test_chunk_missing_identity_uses_only_unique_source_route(multiple, ex
 def test_missing_identity_without_source_is_logged(caplog):
     import logging
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     with caplog.at_level(logging.DEBUG):
         channel._remember_a4p_route(Message(
             id="event", type="event", channel_id="web", session_id="s", params={},
@@ -329,15 +328,15 @@ def test_missing_identity_without_source_is_logged(caplog):
 async def test_anonymous_refresh_restores_only_local_host_session(monkeypatch, method, mode, local, found):
     from agent_gateway.routing import e2a_proxy
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={})))
+    client.shared_directory_layout = local
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
     channel.send_response = AsyncMock()
     channel.on_message(lambda msg: None)
     fetch = AsyncMock(return_value=(found, {"mode": mode} if found else {}))
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
-    monkeypatch.setattr(e2a_proxy, "is_legacy_shared_directory_client", lambda ac: local)
     old = Socket()
     old._web_connection_user_id = None
     await channel.register_ws(old, route(mode, user=str(old.remote_address)))
@@ -375,9 +374,10 @@ async def test_anonymous_refresh_restores_only_local_host_session(monkeypatch, m
 @pytest.mark.parametrize("lookup", ["code", "missing", "failed", "exception"])
 async def test_pending_metadata_failure_never_uses_default_route(monkeypatch, lookup, ambiguous):
     from agent_gateway.routing import e2a_proxy
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={})))
+    client.shared_directory_layout = True
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
     channel.send_response = AsyncMock()
     ws = SimpleNamespace(_web_connection_user_id=None, _jiuwen_app_id="default")
@@ -391,7 +391,6 @@ async def test_pending_metadata_failure_never_uses_default_route(monkeypatch, lo
     if lookup == "exception":
         fetch.side_effect = TimeoutError()
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
-    monkeypatch.setattr(e2a_proxy, "is_legacy_shared_directory_client", lambda ac: True)
     await channel._method_handlers["a4p.authorization.pending"](ws, "rpc", {}, "s")
     if lookup != "code":
         client.send_request.assert_not_called()
@@ -405,7 +404,7 @@ async def test_pending_metadata_failure_never_uses_default_route(monkeypatch, lo
 @pytest.mark.parametrize("method", ["complete", "reject", "reprepare"])
 @pytest.mark.parametrize("success", [True, False])
 async def test_request_cache_cleanup_requires_business_success(method, success):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(return_value=SimpleNamespace(
         ok=True, payload={"ok": success, "pending": {"requestId": "replacement"}})))
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
@@ -427,7 +426,7 @@ async def test_request_cache_cleanup_requires_business_success(method, success):
 
 
 def test_terminal_event_cleans_only_its_request_scope():
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     code = route("agent.code.normal")
     for user in ["alice", "bob"]:
         channel._a4p_request_routes[(user, "default", "s", "approval")] = route("agent.code.normal", user)
@@ -446,9 +445,10 @@ def test_terminal_event_cleans_only_its_request_scope():
 async def test_pending_restores_host_identity_without_request_hint(monkeypatch, existing_routes):
     from agent_gateway.routing import e2a_proxy
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={"pending": []})))
+    client.shared_directory_layout = False
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
     channel.send_response = AsyncMock()
     channel.on_message(lambda msg: None)
@@ -459,7 +459,6 @@ async def test_pending_restores_host_identity_without_request_hint(monkeypatch, 
         "agent_ref": {"mode": "agent.code.normal", "id": "special-coder"},
     }))
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
-    monkeypatch.setattr(e2a_proxy, "is_legacy_shared_directory_client", lambda ac: False)
     try:
         for mode in existing_routes:
             await channel.register_ws(ws, route(mode))
@@ -488,7 +487,7 @@ async def test_pending_restores_host_identity_without_request_hint(monkeypatch, 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["session.get_metadata", "history.get", "session.switch"])
 async def test_reading_code_session_keeps_legacy_registration(method):
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     channel.on_message(lambda msg: None)
     channel.register_method(method, AsyncMock())
     ws = Socket()
@@ -519,9 +518,10 @@ async def test_missing_agent_id_defaults_only_without_candidates(monkeypatch, id
     from dataclasses import replace
     from agent_gateway.routing import e2a_proxy
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={})))
+    client.shared_directory_layout = True
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
     channel.send_response = AsyncMock()
     ws = Socket()
@@ -536,7 +536,6 @@ async def test_missing_agent_id_defaults_only_without_candidates(monkeypatch, id
     if host_id:
         meta["agent_id"] = host_id
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", AsyncMock(return_value=(True, meta)))
-    monkeypatch.setattr(e2a_proxy, "is_legacy_shared_directory_client", lambda ac: True)
     await channel._method_handlers["a4p.authorization.pending"](ws, "rpc", {}, "s", user_id="alice")
     if expected is None:
         client.send_request.assert_not_called()
@@ -557,9 +556,10 @@ async def test_pending_uses_cached_mode_identity_before_default(monkeypatch, cac
     from dataclasses import replace
     from agent_gateway.routing import e2a_proxy
 
-    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel = make_web_channel()
     client = SimpleNamespace(server_ready=True, send_request=AsyncMock(
         return_value=SimpleNamespace(ok=True, payload={})))
+    client.shared_directory_layout = True
     _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
     channel.send_response = AsyncMock()
     ws = Socket()
@@ -577,7 +577,6 @@ async def test_pending_uses_cached_mode_identity_before_default(monkeypatch, cac
     if host_id:
         meta["agent_id"] = host_id
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", AsyncMock(return_value=(True, meta)))
-    monkeypatch.setattr(e2a_proxy, "is_legacy_shared_directory_client", lambda ac: True)
     await channel._method_handlers["a4p.authorization.pending"](ws, "rpc", {}, "s", user_id="alice")
     if expected is None:
         client.send_request.assert_not_called()

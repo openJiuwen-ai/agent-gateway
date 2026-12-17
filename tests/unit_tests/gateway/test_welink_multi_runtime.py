@@ -30,43 +30,91 @@ def test_history_keeps_original_time():
 
 
 @pytest.mark.asyncio
-async def test_binding_update_preserves_existing_socket_and_reader(tmp_path, monkeypatch):
-    from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import WelinkRuntime
-    from agent_gateway.channel_manager.channel_manager import ChannelManager
-    from agent_gateway.channel_manager.im_platforms.welink.welink_reader import WelinkReader
+async def test_shared_reader_keeps_stable_view_across_binding_changes(tmp_path, monkeypatch):
     import asyncio
+
+    from agent_gateway.channel_manager.im_platforms.welink.welink_reader import WelinkReader
+    from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import (
+        WelinkReaderSettings,
+        WelinkRuntime,
+    )
 
     async def wait_forever(self):
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(WelinkChannel, 'start', wait_forever)
     monkeypatch.setattr(WelinkReader, 'run', wait_forever)
-    manager = ChannelManager(SimpleNamespace())
-    runtime = WelinkRuntime(manager, object(), AsyncMock())
-    conf = {'account':'reader', 'cli_authorized':True, 'reader_credential_dir':str(tmp_path/'reader'),
-            'bindings':[{'persistent_agent_id':'a', 'assistant_credential_id':'ak-a', 'assistant_secret':'secret-a',
-                         'credential_dir':str(tmp_path/'a'), 'enabled':True}]}
+    runtime = WelinkRuntime()
+    settings = WelinkReaderSettings(account='reader', credential_dir=str(tmp_path / 'reader'))
+    first = SimpleNamespace(config=SimpleNamespace(agent_id='a'))
+    runtime.replace_channels({'ak-a': first})
+    await runtime.reconcile_reader(settings)
+    reader, task = runtime.reader, runtime.reader_task
+    assert reader.channels is runtime.channel_view
     try:
-        await runtime.apply(conf)
-        first = runtime.channels['ak-a']
-        task = first.start_task
-        reader = runtime.reader
-        conf['bindings'].append({'persistent_agent_id':'b', 'assistant_credential_id':'ak-b', 'assistant_secret':'secret-b',
-                                 'credential_dir':str(tmp_path/'b'), 'enabled':True})
-        await runtime.apply(conf)
-        assert runtime.channels['ak-a'] is first and first.start_task is task
+        # binding 局部变化：原地更新视图，reader/task 身份不变。
+        second = SimpleNamespace(config=SimpleNamespace(agent_id='b'))
+        runtime.replace_channels({'ak-a': first, 'ak-b': second})
+        await runtime.reconcile_reader(settings)
+        assert runtime.reader is reader and runtime.reader_task is task
+        assert runtime.channel_view == {'ak-a': first, 'ak-b': second}
+        assert first._shared_binding_count == second._shared_binding_count == 2
+        # 替换同 credential 的 Channel：视图指向新对象，reader 不变。
+        replacement = SimpleNamespace(config=SimpleNamespace(agent_id='a'))
+        runtime.replace_channels({'ak-a': replacement, 'ak-b': second})
+        assert runtime.channel_view['ak-a'] is replacement
         assert runtime.reader is reader
-        conf['bindings'].pop()
-        await runtime.apply(conf)
-        assert runtime.channels['ak-a'] is first and runtime.reader is reader
-        assert not task.cancelled()
-        conf['bindings'][0]['assistant_secret'] = 'rotated'
-        await runtime.apply(conf)
-        assert runtime.channels['ak-a'] is not first
-        assert runtime.reader is reader
+        # reader 设置变化：重建 reader，仍持有同一稳定视图对象。
+        other = WelinkReaderSettings(
+            account='reader', credential_dir=str(tmp_path / 'reader'), poll_interval_seconds=8,
+        )
+        await runtime.reconcile_reader(other)
+        assert runtime.reader is not reader and runtime.reader_task is not task
+        assert runtime.reader.channels is runtime.channel_view
+        # 无有效实例：停止 reader。
+        runtime.replace_channels({})
+        await runtime.reconcile_reader(other)
+        assert runtime.reader is None and runtime.reader_task is None
     finally:
         await runtime.stop()
     assert task.done()
+
+
+@pytest.mark.asyncio
+async def test_late_reader_done_callback_keeps_replacement_task(tmp_path, monkeypatch):
+    import asyncio
+
+    from agent_gateway.channel_manager.im_platforms.welink.welink_reader import WelinkReader
+    from agent_gateway.channel_manager.im_platforms.welink.welink_runtime import (
+        WelinkReaderSettings,
+        WelinkRuntime,
+    )
+
+    async def wait_forever(self):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(WelinkReader, 'run', wait_forever)
+    runtime = WelinkRuntime()
+    settings = WelinkReaderSettings(account='reader', credential_dir=str(tmp_path / 'reader'))
+    runtime.replace_channels({'ak-a': SimpleNamespace(config=SimpleNamespace(agent_id='a'))})
+    await runtime.reconcile_reader(settings)
+    old, old_reader = runtime.reader_task, runtime.reader
+    assert old is not None
+    old.cancel()
+    try:
+        await old
+    except asyncio.CancelledError:
+        pass
+    # 回放“旧任务已结束、但其 done 回调尚未执行”的窗口。
+    runtime.reader_task, runtime.reader = old, old_reader
+    await runtime.reconcile_reader(settings)
+    replacement = runtime.reader_task
+    assert replacement is not None and replacement is not old
+    # 迟到的旧回调不得清掉新任务引用，否则新 reader 无法再被 stop_reader 取消。
+    runtime._on_reader_done(old)
+    assert runtime.reader_task is replacement
+    assert runtime.reader is not None
+    await runtime.stop()
+    assert replacement.done()
 
 
 @pytest.mark.asyncio

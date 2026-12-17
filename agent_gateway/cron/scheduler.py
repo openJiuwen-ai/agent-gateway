@@ -32,10 +32,11 @@ from agent_gateway.cron.models import (
     normalize_cron_job_mode,
     resolve_cron_job_timeout_seconds,
 )
-from agent_gateway.cron.store_base import CronJobStoreBackend
 from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.routing.agent_client import AgentServerClient, AgentServerUnaryTimeout
 from agent_gateway.runtime.cron.cron_expr import is_croniter_no_next_date, next_cron_datetime
+from agent_gateway.runtime.cron.models import CRON_MAX_TIMEOUT_SECONDS
+from agent_gateway.runtime.cron.store_base import CronJobStoreBackend
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
 from agent_gateway.common.request_identity import apply_routing_metadata
 
@@ -74,9 +75,9 @@ def _cron_lifecycle_source(store: object) -> Path:
     source = getattr(store, "path", None)
     if isinstance(source, Path) and _is_local_cron_path(source):
         return source
-    from agent_gateway.common.paths import get_cron_jobs_path
+    from agent_gateway.common.paths import get_legacy_cron_jobs_path
 
-    return get_cron_jobs_path()
+    return get_legacy_cron_jobs_path()
 
 
 def _is_web_cron_job(job: CronJob) -> bool:
@@ -383,6 +384,15 @@ class _Event:
 class CronSchedulerService:
     """Async scheduler that wakes agent and pushes results to channels."""
 
+    # 认领记录的最短存活窗口：run_id 里带着这一趟的 push 时间，正常按
+    # 「push 时间 + 执行超时上界」判定过期；解析不出 push 时间的 run_id 才退回
+    # 固定保留期。固定值不能用来判活，因为认领发生在 wake、推送发生在 push_dt，
+    # 两者间隔等于 job 的 wake_offset_seconds，月度任务可以接近 30 天。
+    _CLAIM_FALLBACK_RETENTION_SECONDS = 7 * 24 * 3600
+    # 一趟从 push 到终态补发之间的最长耗时：执行超时在入库处钳在
+    # CRON_MAX_TIMEOUT_SECONDS，补发排在这一趟结束之后。
+    _CLAIM_PUSH_GRACE_SECONDS = CRON_MAX_TIMEOUT_SECONDS
+
     def __init__(
         self,
         *,
@@ -414,8 +424,10 @@ class CronSchedulerService:
         self._lifecycle_owner_store = LifecycleOwners(_cron_lifecycle_source(store))
         self._runs: dict[str, CronRunState] = {}  # run_id -> state
         self._run_tasks: dict[str, asyncio.Task] = {}
-        # 企业版库表认领成功的 run_id。推送时只放行这些，避免没抢到的机器也推结果。
-        self._claimed_run_ids: set[str] = set()
+        # 企业版库表认领成功的 run_id -> 认领时间。推送时只放行这些，避免没抢到的机器也推结果。
+        # run_id 形如 ``<job_id>:<fire_ts>``，一趟一生、不会复用；旧条目按保留期回收，
+        # 否则每个任务每次到点都在这里留一条，进程跑得越久集合越大。
+        self._claimed_run_ids: dict[str, float] = {}
         # run_id -> job_id.  A run skipped during crash recovery must stay
         # suppressed across later store reloads; otherwise a reload after the
         # boot grace period could schedule the same orphaned wake again.
@@ -428,9 +440,90 @@ class CronSchedulerService:
         # 任务编号 -> (到期时间, 还在等的会话)。人还没点完时，到点不再开一轮。
         # 三份网关同时在跑，本机这份记不住别的机器上停住的题，所以再抄一份到 Redis。
         self._permission_hold: dict[str, tuple[float, str]] = {}
+        from agent_gateway.extensions.agentos.workspace_affinity import (
+            workspace_ownership_from_env,
+        )
+
+        self._workspace_ownership = workspace_ownership_from_env()
+        self._workspace_ownership_by_owner: dict[str, bool | None] = {}
+        self._workspace_ownership_snapshot_at = 0.0
+        self._workspace_ownership_refresh_interval = 30.0
+        self._local_job_ids: set[str] = set()
 
     def set_credential_access(self, access: CredentialAccess) -> None:
         self._credential_access = access
+
+    @staticmethod
+    def _job_owner(job: CronJob) -> str:
+        return str(getattr(job, "user_id", "") or "").strip()
+
+    async def _workspace_owner_allowed(self, owner: str) -> bool | None:
+        """Ask the authority for a fresh answer and update the snapshot."""
+        provider = self._workspace_ownership
+        if provider is None:
+            return True
+        owner = str(owner or "").strip()
+        first_lookup = owner not in self._workspace_ownership_by_owner
+        previous = self._workspace_ownership_by_owner.get(owner)
+        try:
+            owned = bool(await provider.owns(owner))
+        except Exception as exc:  # noqa: BLE001
+            if previous is not None or first_lookup:
+                logger.warning(
+                    "[Cron] workspace ownership lookup failed owner=%s: %s",
+                    owner,
+                    exc,
+                )
+            self._workspace_ownership_by_owner[owner] = None
+            return None
+        if previous is None and owned:
+            logger.info("[Cron] workspace ownership recovered owner=%s", owner)
+        self._workspace_ownership_by_owner[owner] = owned
+        return owned
+
+    async def _resolve_local_job_ids(self, jobs: list[CronJob]) -> set[str]:
+        """Return the globally existing jobs this gateway may schedule."""
+        if self._workspace_ownership is None:
+            return {job.id for job in jobs}
+        now = self._now_fn()
+        refresh = (
+            now - self._workspace_ownership_snapshot_at
+            >= self._workspace_ownership_refresh_interval
+        )
+        owners = {self._job_owner(job) for job in jobs}
+        if refresh:
+            self._workspace_ownership_by_owner = {
+                owner: owned
+                for owner, owned in self._workspace_ownership_by_owner.items()
+                if owner in owners
+            }
+        for owner in owners:
+            if refresh or owner not in self._workspace_ownership_by_owner:
+                await self._workspace_owner_allowed(owner)
+        if refresh:
+            self._workspace_ownership_snapshot_at = now
+        return {
+            job.id for job in jobs
+            if self._workspace_ownership_by_owner.get(self._job_owner(job)) is True
+        }
+
+    async def _retry_workspace_ownership(self) -> bool:
+        if self._workspace_ownership is None:
+            return False
+        now = self._now_fn()
+        refresh = (
+            now - self._workspace_ownership_snapshot_at
+            >= self._workspace_ownership_refresh_interval
+        )
+        changed = False
+        for owner, before in list(self._workspace_ownership_by_owner.items()):
+            if before is True and not refresh:
+                continue
+            if await self._workspace_owner_allowed(owner) != before:
+                changed = True
+        if refresh:
+            self._workspace_ownership_snapshot_at = now
+        return changed
 
     async def _login_model_auth_for_bound_job(self, job: CronJob) -> dict[str, Any] | None:
         from agent_gateway.auth.login_credentials import is_credential_ref
@@ -860,8 +953,11 @@ class CronSchedulerService:
         self._last_store_mtime = float(revision)
 
     async def _check_store_changed(self) -> bool:
-        """If the job store changed externally, reload and return True."""
+        """If the job store or workspace ownership changed, reload."""
         if bool(getattr(self._store, "supports_watch", False)):
+            if await self._retry_workspace_ownership():
+                await self.reload()
+                return True
             return False
         try:
             revision = int(await self._store.get_revision())
@@ -887,6 +983,9 @@ class CronSchedulerService:
                     self._last_store_revision,
                     revision,
                 )
+            await self.reload()
+            return True
+        if await self._retry_workspace_ownership():
             await self.reload()
             return True
         return False
@@ -1036,19 +1135,38 @@ class CronSchedulerService:
         # 可能超过 grace 窗口（初始化耗时长），此时崩溃重启后的首次 reload
         # 不应被误判为运行期而恢复原先要避免的重复执行风险。
         self._boot_time = self._now_fn()
-        await self.reload()
-        self._task = asyncio.create_task(self._loop(), name="cron-scheduler")
-        if bool(getattr(self._store, "supports_watch", False)):
-            self._watch_task = asyncio.create_task(
-                self._watch_store(),
-                name="cron-store-watch",
-            )
-        logger.info("[Cron] scheduler started")
+        try:
+            try:
+                await self.reload()
+            except Exception as exc:  # noqa: BLE001
+                if self._workspace_ownership is None:
+                    raise
+                logger.warning(
+                    "[Cron] initial store load failed; scheduler will retry: %s",
+                    exc,
+                )
+            self._task = asyncio.create_task(self._loop(), name="cron-scheduler")
+            if bool(getattr(self._store, "supports_watch", False)):
+                self._watch_task = asyncio.create_task(
+                    self._watch_store(),
+                    name="cron-store-watch",
+                )
+            logger.info("[Cron] scheduler started")
+        except BaseException:
+            self._running = False
+            tasks = [task for task in (self._watch_task, self._task) if task is not None]
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            self._watch_task = self._task = None
+            raise
 
     async def _watch_store(self) -> None:
         watch = getattr(self._store, "watch", None)
         if watch is None:
             return
+
         try:
             await watch(self.reload)
         except Exception as exc:  # noqa: BLE001
@@ -1091,7 +1209,10 @@ class CronSchedulerService:
         are cancelled and their state cleaned up, preventing "ghost" tasks that
         continue executing and pushing results despite having no persistent record.
         """
-        jobs = await self._store.list_jobs()
+        if self._workspace_ownership is not None:
+            jobs = await self._store.list_jobs(strict=True)
+        else:
+            jobs = await self._store.list_jobs()
         store_label = self._store_label()
         # A scheduler holding zero jobs is otherwise indistinguishable from a
         # healthy one, which is how a relocated store goes unnoticed.
@@ -1105,7 +1226,14 @@ class CronSchedulerService:
                 store_path.exists() if store_path is not None else "n/a",
             )
         self._jobs = {j.id: j for j in jobs}
-        new_job_ids = set(self._jobs.keys())
+        new_global_job_ids = set(self._jobs.keys())
+        self._local_job_ids = await self._resolve_local_job_ids(jobs)
+        if len(self._local_job_ids) != len(jobs):
+            logger.info(
+                "[Cron] workspace ownership admitted %d/%d job(s)",
+                len(self._local_job_ids),
+                len(jobs),
+            )
 
         # 保留飞行中的 push_update 事件，但仅限于仍存在于 store 中的 job。
         # 不存在的 job 的 push_update 不应继续推送：store 已无记录意味着
@@ -1114,7 +1242,7 @@ class CronSchedulerService:
         pending_push_updates = [
             (at_ts, seq, ev)
             for at_ts, seq, ev in self._events
-            if ev.kind == "push_update" and ev.job_id in new_job_ids
+            if ev.kind == "push_update" and ev.job_id in new_global_job_ids
         ]
         # 已到点但尚未被主循环消费的 wake/push 事件必须原样保留。
         # 运行期 reload 可能恰好落在触发边界之后、事件被消费之前——
@@ -1132,7 +1260,7 @@ class CronSchedulerService:
         due_unconsumed_events = [
             (at_ts, seq, ev)
             for at_ts, seq, ev in self._events
-            if ev.kind in ("wake", "push") and at_ts <= now_ts and ev.job_id in new_job_ids
+            if ev.kind in ("wake", "push") and at_ts <= now_ts and ev.job_id in new_global_job_ids
         ]
         due_unconsumed_job_ids = {ev.job_id for _, _, ev in due_unconsumed_events}
         self._events.clear()
@@ -1161,7 +1289,7 @@ class CronSchedulerService:
         # 仍会继续执行 LLM 请求（用户看到的"后台还在派发"现象）。
         ghost_run_ids = [
             rid for rid, state in self._runs.items()
-            if state.job_id not in new_job_ids
+            if state.job_id not in new_global_job_ids
         ]
         for rid in ghost_run_ids:
             state = self._runs[rid]
@@ -1191,9 +1319,16 @@ class CronSchedulerService:
         self._crash_recovery_skipped_runs = {
             run_id: job_id
             for run_id, job_id in self._crash_recovery_skipped_runs.items()
-            if job_id in new_job_ids
+            if job_id in new_global_job_ids
         }
         for job in jobs:
+            if job.id not in self._local_job_ids:
+                logger.debug(
+                    "[Cron] skipping non-owned job=%s owner=%s",
+                    job.id,
+                    self._job_owner(job),
+                )
+                continue
             if not is_scheduled_task_supported(job.targets):
                 logger.info(
                     "[Cron] skipping unsupported target job=%s target=%s",
@@ -1517,6 +1652,13 @@ class CronSchedulerService:
         job = self._jobs.get(job_id) or await self._store.get_job(job_id)
         if job is None:
             raise KeyError("job not found")
+        ownership = await self._workspace_owner_allowed(self._job_owner(job))
+        if ownership is None:
+            raise RuntimeError(
+                "cron workspace ownership unavailable; refusing new run (fail-closed)"
+            )
+        if not ownership:
+            raise ValueError("cron job is not owned by this workspace")
         # Reject before allocating a session: the wake handler drops disabled
         # jobs, so accepting here would leave an empty execution session behind.
         # The Web panel already disables these buttons; the API/TUI callers need
@@ -1535,6 +1677,7 @@ class CronSchedulerService:
         # 新建任务后立刻「立即执行」：本机 _jobs 可能还没 reload。
         # 先塞进字典，否则马上到期的 wake 会在 _handle_event 里因查不到而静默丢掉。
         self._jobs[job.id] = job
+        self._local_job_ids.add(job.id)
         if (
             not self._use_db_schedule()
             and not await self.project_execution_allowed(
@@ -1858,11 +2001,11 @@ class CronSchedulerService:
         用户点「立即执行」不抢，避免和到点那一趟互相挤掉。
         """
         if not self._use_db_schedule():
-            self._claimed_run_ids.add(run_id)
+            self._claim_run_id(run_id)
             return True
         state = self._runs.get(run_id)
         if state is not None and state.manually_triggered:
-            self._claimed_run_ids.add(run_id)
+            self._claim_run_id(run_id)
             logger.info(
                 "[Cron] db schedule claim bypassed (manual run_now) job=%s run_id=%s",
                 job.id,
@@ -1888,7 +2031,7 @@ class CronSchedulerService:
         if is_oneshot_job(job):
             ok = await claim_oneshot_run(job, fire_at)
             if ok:
-                self._claimed_run_ids.add(run_id)
+                self._claim_run_id(run_id)
                 self._jobs.pop(job.id, None)
             else:
                 logger.warning(
@@ -1900,7 +2043,7 @@ class CronSchedulerService:
             return ok
         ok = await claim_periodic_run(job, fire_at)
         if ok:
-            self._claimed_run_ids.add(run_id)
+            self._claim_run_id(run_id)
             next_push = compute_next_push_after_fire(job, fire_at)
             if next_push is not None:
                 job.next_run_at = next_push.timestamp()
@@ -1914,6 +2057,35 @@ class CronSchedulerService:
                 getattr(job, "next_run_at", None),
             )
         return ok
+
+    @staticmethod
+    def _run_id_push_ts(run_id: str) -> float | None:
+        """从 ``<job_id>:<push_ts>`` 里取出 push 时间戳；形状不符时返回 None。"""
+        _job_id, sep, raw = run_id.rpartition(":")
+        if not sep or not raw.isdigit():
+            return None
+        return float(int(raw))
+
+    def _claim_run_id(self, run_id: str) -> None:
+        """记下本机认领的这一趟，并顺带回收已经不可能再推送的旧记录。"""
+        self._prune_claimed_run_ids()
+        push_ts = self._run_id_push_ts(run_id)
+        self._claimed_run_ids[run_id] = (
+            push_ts + self._CLAIM_PUSH_GRACE_SECONDS
+            if push_ts is not None
+            else self._now_fn() + self._CLAIM_FALLBACK_RETENTION_SECONDS
+        )
+
+    def _prune_claimed_run_ids(self) -> None:
+        """回收 push 与终态补发窗口都已过去的认领记录，避免 run_id 只进不出。"""
+        current = self._now_fn()
+        stale = [
+            run_id
+            for run_id, expires_at in self._claimed_run_ids.items()
+            if current > expires_at
+        ]
+        for run_id in stale:
+            self._claimed_run_ids.pop(run_id, None)
 
     def _push_allowed(self, run_id: str) -> bool:
         """没抢到这一趟的机器不推结果。个人版始终可以推。"""
@@ -1979,6 +2151,29 @@ class CronSchedulerService:
                     ev.kind,
                     ev.run_id,
                 )
+        state = self._runs.get(ev.run_id)
+        owner = ""
+        if ev.kind == "push_update" and state is not None:
+            owner = str(state.exec_user_id or "").strip()
+        if not owner and job is not None:
+            owner = self._job_owner(job)
+        ownership = await self._workspace_owner_allowed(owner)
+        if ownership is None:
+            if ev.kind == "push_update":
+                pending = self._runs.get(ev.run_id)
+                if pending is not None and pending.result_text and not pending.pushed_final:
+                    retry_at = datetime.fromtimestamp(
+                        self._now_fn() + self._workspace_ownership_refresh_interval, tz=ZoneInfo("UTC"),
+                    )
+                    self._schedule_event(retry_at, ev.kind, ev.job_id, ev.run_id)
+            return
+        if not ownership:
+            logger.info(
+                "[Cron] %s skipped: job=%s is not owned by this workspace",
+                ev.kind,
+                ev.job_id,
+            )
+            return
         if job is not None and not is_scheduled_task_supported(job.targets):
             logger.info(
                 "[Cron] dropping unsupported target event job=%s target=%s",
@@ -2336,6 +2531,7 @@ class CronSchedulerService:
             state.status = "running"
             state.started_at = self._now_fn()
             ok = False
+            record_session = False
             is_cancelled_ghost = False
             is_cancelled_run = False
             mode = state.exec_mode or CRON_JOB_DEFAULT_MODE
@@ -2458,7 +2654,7 @@ class CronSchedulerService:
                     registered_stream = True
                 if not str(job.user_id or "").strip():
                     logger.warning(
-                        "[Cron] job has no user_id, faas X-Session-Context will be omitted: "
+                        "[Cron] job has no user_id, AgentOS X-Session-Context will be omitted: "
                         "job_id=%s",
                         job.id,
                     )
@@ -2472,7 +2668,8 @@ class CronSchedulerService:
                         timeout_seconds=timeout_seconds,
                         state=state,
                     )
-                    stream_completed = ok
+                    # Keep team writeback tied to a successful team result.
+                    record_session = ok
                 else:
                     timeout_seconds = resolve_cron_job_timeout_seconds(job)
                     # Some model adapters acknowledge a unary request with an
@@ -2482,7 +2679,7 @@ class CronSchedulerService:
                     # result.  Keep normal user chats unchanged; only cron
                     # execution uses the stream completion signal.
                     envelope.is_stream = True
-                    text, ok, stream_completed = await self._run_stream_cron_job(
+                    text, ok, record_session = await self._run_stream_cron_job(
                         envelope=envelope,
                         timeout_seconds=timeout_seconds,
                         state=state,
@@ -2504,9 +2701,7 @@ class CronSchedulerService:
                         job.id, exec_session_id,
                     )
                 else:
-                    # Completion and visible output are independent: an empty
-                    # completed stream is still the latest resumable session.
-                    if stream_completed:
+                    if record_session and ok:
                         await self._mark_last_session_ready(job, exec_session_id)
                     state.result_text = text
                     state.status = "succeeded" if ok else "failed"
@@ -2582,6 +2777,9 @@ class CronSchedulerService:
                         await self._message_handler.finish_background_stream(envelope, exec_session_id)
                     except Exception:
                         logger.warning("[Cron] background stream cleanup failed: run_id=%s", run_id, exc_info=True)
+                if record_session and not ok and not cancelled_lifecycle:
+                    # Pollers can see the failed session once history and stream cleanup have run.
+                    await self._mark_last_session_ready(job, exec_session_id)
                 if not is_cancelled_ghost:
                     await self._notify_web_run(
                         job, state, phase="paused" if state.status == "awaiting_approval" else "finished",
@@ -2948,7 +3146,12 @@ class CronSchedulerService:
         timeout_seconds: float,
         state: CronRunState,
     ) -> tuple[str, bool, bool]:
-        """Return ``(text, ok, completed)``; completion does not require text."""
+        """Return the result text, success flag, and whether to record the session.
+
+        Record normal stream completion (including empty output) and interaction
+        interrupts handled by failing fast. Stream errors, early EOF and timeouts
+        retain the previous session. The caller records approval pauses separately.
+        """
         stream_gen = self._agent_client.send_request_stream(envelope)
         interrupted = False
         paused = False
@@ -3026,9 +3229,7 @@ class CronSchedulerService:
                     rid,
                     sid,
                 )
-                # 与函数约定一致：返回 (text, ok, completed)。少一个值会被上层
-                # unpack 成 ValueError，status 被改成 failed，Redis 纸条写不上，
-                # 再点「立即执行」就会新开会话，而不是复用等待确认的那个。
+                # The caller records the session as part of parking the run.
                 return "", True, False
             if interrupted:
                 logger.warning(
@@ -3036,7 +3237,8 @@ class CronSchedulerService:
                     "request_id=%s",
                     getattr(envelope, "request_id", ""),
                 )
-                return CRON_INTERRUPT_RESULT_TEXT, False, False
+                # The interaction confirms that the execution session was reached.
+                return CRON_INTERRUPT_RESULT_TEXT, False, True
             if error_text:
                 return error_text, False, False
             if not saw_complete:

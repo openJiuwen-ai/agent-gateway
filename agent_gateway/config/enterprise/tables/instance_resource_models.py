@@ -9,11 +9,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
 
 INSTANCE_AGENT_RESOURCE_TABLE_DEF = TableDefinition(
     table_name="instance_agent_resource",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -32,7 +33,7 @@ INSTANCE_AGENT_RESOURCE_TABLE_DEF = TableDefinition(
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["resource_id"], unique=True),
     ],

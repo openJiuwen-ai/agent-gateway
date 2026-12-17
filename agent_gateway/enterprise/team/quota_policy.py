@@ -11,13 +11,18 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from agent_gateway.common.match_expr import coerce_match_expr
 from agent_gateway.common.paths import get_profile_data_dir
 from agent_gateway.config.enterprise.expressions import matches, validate_match_expr
+from agent_gateway.enterprise.policy_selection import (
+    expr_mentions_bot,
+    is_org_policy,
+    is_unconditional_match,
+    policy_rank,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -28,14 +33,24 @@ class OwnerIdentity:
     ``group_id`` / ``bot_id`` are the enterprise routing scope; together with
     ``user_id`` they are what the gateway derives ``service_id`` / ``agent_id`` /
     ``workspace_key`` from. Personal edition leaves group/bot empty.
+
+    ``agent_id`` is the per-instance agent resource identifier (issue #124);
+    empty means identity does not carry agent scope (``agent_id in (...)``
+    expressions will not match, mirroring workspace quota semantics).
     """
 
     user_id: str = ""
     group_id: str = ""
     bot_id: str = ""
+    agent_id: str = ""
 
     def as_dict(self) -> dict[str, str]:
-        return {"user_id": self.user_id, "group_id": self.group_id, "bot_id": self.bot_id}
+        return {
+            "user_id": self.user_id,
+            "group_id": self.group_id,
+            "bot_id": self.bot_id,
+            "agent_id": self.agent_id,
+        }
 
     def same_scope(self, other: "OwnerIdentity") -> bool:
         """Phase-1 "same tenant" check: same routing scope (group + bot)."""
@@ -116,31 +131,12 @@ def leader_spawn_names(leader_member_name: str = "") -> tuple[str, ...]:
     names = {_clean(leader_member_name), DEFAULT_LEADER_MEMBER_NAME}
     return tuple(n for n in names if n)
 
-def _updated_at_rank(raw: Any) -> str:
-    """Normalize ``updated_at`` so a later save sorts after an earlier one."""
-    if raw is None or raw == "":
-        return ""
-    if isinstance(raw, datetime):
-        return raw.strftime("%Y-%m-%d %H:%M:%S.%f")
-    return str(raw).strip().replace("T", " ").replace("Z", "")
-
-def _policy_rank(row: dict[str, Any]) -> tuple[int, str]:
-    """Higher priority wins. The same priority keeps the later ``updated_at``."""
-    return (int(row.get("priority") or 0), _updated_at_rank(row.get("updated_at")))
-
-def _is_unconditional(expr: Any) -> bool:
-    canon = coerce_match_expr(expr)
-    if canon in (None, [], ""):
-        return True
-    if isinstance(canon, str):
-        return not any(marker in canon for marker in ("==", "!=", " in "))
-    return False
-
 def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> QuotaLimits:
     ident = {
         "user_id": identity.user_id,
         "group_id": identity.group_id,
         "bot_id": identity.bot_id,
+        "agent_id": identity.agent_id,
     }
     hits: list[dict[str, Any]] = []
     for row in policies:
@@ -155,7 +151,9 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
     default_teams = DEFAULT_MAX_TEAMS_PER_USER
     default_teammates = DEFAULT_MAX_TEAMMATES_PER_TEAM
     for row in policies:
-        if bool(row.get("enabled", True)) and _is_unconditional(row.get("match_expr")):
+        if bool(row.get("enabled", True)) and is_unconditional_match(
+            row.get("match_expr")
+        ):
             default_teams = max(1, int(row.get("max_teams_per_user") or default_teams))
             default_teammates = max(1, int(row.get("max_teammates_per_team") or default_teammates))
             break
@@ -166,28 +164,22 @@ def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> Q
             default_teams=default_teams,
             default_teammates=default_teammates,
         )
-    hits.sort(key=_policy_rank, reverse=True)
+    hits.sort(key=policy_rank, reverse=True)
     top = hits[0]
-    return QuotaLimits(
+    limits = QuotaLimits(
         max_teams_per_user=max(1, int(top.get("max_teams_per_user") or default_teams)),
         max_teammates_per_team=max(1, int(top.get("max_teammates_per_team") or default_teammates)),
         default_teams=default_teams,
         default_teammates=default_teammates,
         policy_id=_clean(top.get("policy_id")),
     )
-
-def _expr_blob(expr: Any) -> str:
-    canon = coerce_match_expr(expr)
-    if canon in (None, [], ""):
-        return ""
-    if isinstance(canon, list):
-        return "\n".join(str(item) for item in canon)
-    return str(canon)
-
-def _is_org_policy(expr: Any) -> bool:
-    """Z ignores policies that name a user or a bot."""
-    blob = _expr_blob(expr)
-    return "user_id" not in blob and "bot_id" not in blob
+    # Surface the matched policy's Z so callers can fall back to it when no
+    # org-scoped policy exists. A policy that names a bot (agent-scoped) is
+    # not a user/workspace policy, so its Z must not be widened into an org
+    # cap; only policies without bot_id participate in the fallback.
+    if not expr_mentions_bot(top.get("match_expr")):
+        limits.max_teams_per_org = _org_limit_value(top)
+    return limits
 
 def _org_limit_value(row: dict[str, Any]) -> int:
     raw = row.get("max_teams_per_org")
@@ -201,8 +193,16 @@ def _org_limit_value(row: dict[str, Any]) -> int:
         return 0
     return min(value, 1000)
 
-def _select_org_limit(policies: list[dict[str, Any]], group_id: str) -> tuple[int, int]:
-    """Return ``(limit, default)``. 0 means unlimited.
+def _select_org_limit(
+    policies: list[dict[str, Any]], group_id: str
+) -> tuple[int, int, bool]:
+    """Return ``(limit, default, found)``. 0 means unlimited.
+
+    ``found`` is False only when no enabled org-scoped policy matched this
+    group; callers use it to decide whether to fall back to a user-policy Z.
+    A policy that explicitly sets Z=0 is ``found`` with ``limit == 0``, so an
+    explicit "no org cap" is honored instead of being tightened by the
+    fallback.
 
     Only unconditional policies and policies that do not mention ``user_id`` or
     ``bot_id`` participate. Highest priority among those that match this org wins.
@@ -212,16 +212,18 @@ def _select_org_limit(policies: list[dict[str, Any]], group_id: str) -> tuple[in
         match_expr = row.get("match_expr")
         if not bool(row.get("enabled", True)):
             continue
-        if not _is_unconditional(match_expr):
+        if not is_unconditional_match(match_expr):
             continue
-        if not _is_org_policy(match_expr):
+        if not is_org_policy(match_expr):
             continue
         default_org = _org_limit_value(row)
         break
-    ident = {"user_id": "", "group_id": group_id, "bot_id": ""}
+    ident = {"user_id": "", "group_id": group_id, "bot_id": "", "agent_id": ""}
     hits: list[dict[str, Any]] = []
     for row in policies:
-        if not bool(row.get("enabled", True)) or not _is_org_policy(row.get("match_expr")):
+        if not bool(row.get("enabled", True)) or not is_org_policy(
+            row.get("match_expr")
+        ):
             continue
         expr = coerce_match_expr(row.get("match_expr"))
         try:
@@ -230,9 +232,9 @@ def _select_org_limit(policies: list[dict[str, Any]], group_id: str) -> tuple[in
         except Exception:  # noqa: BLE001
             logger.debug("[TeamQuota] skip invalid org match_expr policy=%s", row.get("policy_id"))
     if not hits:
-        return default_org, default_org
-    hits.sort(key=_policy_rank, reverse=True)
-    return _org_limit_value(hits[0]), default_org
+        return default_org, default_org, False
+    hits.sort(key=policy_rank, reverse=True)
+    return _org_limit_value(hits[0]), default_org, True
 
 def _coerce_org_limit(body: dict[str, Any]) -> int:
     if "max_teams_per_org" not in body or body.get("max_teams_per_org") is None:
@@ -254,7 +256,6 @@ CREATE TABLE IF NOT EXISTS team_quota_policy (
     max_teams_per_org INTEGER NOT NULL DEFAULT 0,
     enabled INTEGER NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT 'manual',
-    data TEXT,
     created_at TEXT NOT NULL,
     created_by TEXT,
     updated_at TEXT NOT NULL,
@@ -304,14 +305,6 @@ CREATE TABLE IF NOT EXISTS team_entity (
 );
 """
 
-def _ensure_sqlite_org_column(conn: sqlite3.Connection) -> None:
-    """Existing files keep the old policy table. CREATE IF NOT EXISTS will not add a column."""
-    cols = {row[1] for row in conn.execute("PRAGMA table_info(team_quota_policy)")}
-    if "max_teams_per_org" not in cols:
-        conn.execute(
-            "ALTER TABLE team_quota_policy ADD COLUMN max_teams_per_org INTEGER NOT NULL DEFAULT 0"
-        )
-
 class TeamQuotaPolicyStore:
     """Manage policies and read usage without loading the team executor."""
 
@@ -354,7 +347,6 @@ class TeamQuotaPolicyStore:
                 pass
             conn.execute("PRAGMA busy_timeout=5000")
             conn.executescript(_SQLITE_SCHEMA)
-            _ensure_sqlite_org_column(conn)
             self._conn = conn
         return self._conn
 
@@ -382,7 +374,17 @@ class TeamQuotaPolicyStore:
                 default_teams=DEFAULT_MAX_TEAMS_PER_USER,
                 default_teammates=DEFAULT_MAX_TEAMMATES_PER_TEAM,
             )
-        org_limit, org_default = _select_org_limit(rows, identity.group_id)
+        org_limit, org_default, found = _select_org_limit(rows, identity.group_id)
+        if not found:
+            # No org-scoped policy matched this group. Fall back to the Z of
+            # the policy that matched this user (surfaced by _select_limits) so
+            # a single user/workspace policy that sets both X and Z still
+            # enforces the organization team cap. An explicit org-scoped Z=0
+            # ("no org cap") is ``found`` and is honored as-is. The fallback Z
+            # applies per request because a user-scoped policy cannot constrain
+            # the whole group; the correct way to cap the org is an org-scoped
+            # policy.
+            org_limit = limits.max_teams_per_org
         limits.max_teams_per_org = org_limit
         limits.default_org_teams = org_default
         return limits
@@ -425,7 +427,6 @@ class TeamQuotaPolicyStore:
             "max_teams_per_org": z,
             "enabled": enabled,
             "source": _clean(body.get("source")) or "manual",
-            "data": body.get("data"),
             "created_at": now_iso,
             "created_by": _clean(body.get("created_by")) or None,
             "updated_at": now_iso,
@@ -445,8 +446,6 @@ class TeamQuotaPolicyStore:
             async def _op() -> None:
                 payload = dict(row)
                 payload["match_expr"] = json.dumps(expr, ensure_ascii=False)
-                data = payload["data"]
-                payload["data"] = None if data is None else json.dumps(data, ensure_ascii=False)
                 payload["enabled"] = policy_enabled_value(enabled)
                 payload["created_at"] = now_mysql
                 payload["updated_at"] = now_mysql
@@ -463,21 +462,20 @@ class TeamQuotaPolicyStore:
             conn.execute(
                 "INSERT INTO team_quota_policy ("
                 "policy_id, policy_name, policy_desc, match_expr, priority, "
-                "max_teams_per_user, max_teammates_per_team, max_teams_per_org, enabled, source, data, "
+                "max_teams_per_user, max_teammates_per_team, max_teams_per_org, enabled, source, "
                 "created_at, created_by, updated_at, updated_by"
-                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(policy_id) DO UPDATE SET "
                 "policy_name=excluded.policy_name, policy_desc=excluded.policy_desc, "
                 "match_expr=excluded.match_expr, priority=excluded.priority, "
                 "max_teams_per_user=excluded.max_teams_per_user, "
                 "max_teammates_per_team=excluded.max_teammates_per_team, "
                 "max_teams_per_org=excluded.max_teams_per_org, "
-                "enabled=excluded.enabled, source=excluded.source, data=excluded.data, "
+                "enabled=excluded.enabled, source=excluded.source, "
                 "updated_at=excluded.updated_at, updated_by=excluded.updated_by",
                 (
                     pid, name, row["policy_desc"], json.dumps(expr, ensure_ascii=False),
                     priority, x, y, z, 1 if enabled else 0, row["source"],
-                    json.dumps(row["data"], ensure_ascii=False) if row["data"] is not None else None,
                     now_iso, row["created_by"], now_iso, row["updated_by"],
                 ),
             )
@@ -516,6 +514,9 @@ class TeamQuotaPolicyStore:
             grouped.setdefault(key, []).append(row)
         items = []
         for (uid, gid, bid), leases in grouped.items():
+            # DB 行不含 agent_id 列（team 配额表无该字段），故此处 agent_id=""。
+            # request-sourced 构造（jiuwenswarm team/handlers.py）才会填充 agent_id，
+            # 使 agent 维度团队配额策略命中（PR #426 检视 P3）。
             ident = OwnerIdentity(user_id=uid, group_id=gid, bot_id=bid)
             limits = self.resolve_limits(ident)
             team_ids = [_clean(r.get("team_id")) for r in leases if _clean(r.get("team_id"))]

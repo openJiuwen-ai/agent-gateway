@@ -10,14 +10,16 @@ openid，登录凭据只能来自创建连接的服务端登录会话（``_auth_
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pytest
 
 from agent_gateway.auth import model_catalog as _model_catalog
 from agent_gateway.auth.model_catalog import LoginModel
-from agent_gateway.cron.controller import CronController
 from agent_gateway.cron.store import CronJobStore
+from tests.unit_tests.gateway._cron_controller_stub import (
+    cron_job_params as _job_params,
+    make_cron_controller as _make_controller,
+)
 
 _LOGIN_REF = "0123456789abcdef0123456789abcdef"
 _AUTH_SESSION = "auth-session-1"
@@ -99,27 +101,6 @@ def _patch_project_binding(monkeypatch: pytest.MonkeyPatch) -> None:
     保留该 helper 以最小改动既有用例。
     """
     del monkeypatch
-
-
-def _make_controller(tmp_path) -> tuple[CronController, CronJobStore]:
-    store = CronJobStore(path=tmp_path / "cron_jobs.json")
-    scheduler = SimpleNamespace(
-        reload=AsyncMock(),
-        project_execution_allowed=AsyncMock(return_value=True),
-    )
-    return CronController(store=store, scheduler=scheduler), store
-
-
-def _job_params(**overrides) -> dict:
-    params: dict = {
-        "name": "job",
-        "cron_expr": "0 0 9 * * ? *",
-        "timezone": "Asia/Shanghai",
-        "description": "reminder",
-        "targets": "web",
-    }
-    params.update(overrides)
-    return params
 
 
 @pytest.mark.asyncio

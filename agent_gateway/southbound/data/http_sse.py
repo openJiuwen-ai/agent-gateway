@@ -8,8 +8,9 @@ import asyncio
 import json
 import logging
 import os
+import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -26,8 +27,9 @@ from e2a.wire_codec import (
     parse_agent_server_wire_chunk,
 )
 
-from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+from agent_gateway.enterprise.plane import require_gateway_link_profile
 from agent_gateway.southbound.data.rest_map import (
+    AssembledRestRequest,
     HttpMethodNotHandled,
     RestAssemblyError,
     assemble_rest_request,
@@ -35,7 +37,66 @@ from agent_gateway.southbound.data.rest_map import (
 )
 from agent_gateway.southbound.data.constants import AGENT_REQUEST_TIMEOUT_SECONDS
 
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
+
 logger = logging.getLogger(__name__)
+
+
+# 主机名 → IP；进程内缓存，避免每次 http_agent_send 都同步 DNS。
+_AUDIT_PEER_IP_CACHE: dict[str, str] = {}
+
+
+def _audit_peer_resolution_enabled() -> bool:
+    """仅企业版且审计开关打开时才解析对端 IP，避免热路径无谓 DNS。"""
+    try:
+        from agent_gateway.enterprise import is_enterprise
+
+        if not is_enterprise():
+            return False
+        from agent_gateway.enterprise.capabilities.audit.audit_gate import (
+            is_audit_config_enabled,
+        )
+
+        return bool(is_audit_config_enabled())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _audit_peer_ip(url: str) -> str:
+    """对端地址。已经是 IP 时直接用，主机名再解析；失败记 ``-``。"""
+    host = str(urlsplit(url).hostname or "").strip().strip("[]")
+    if not host:
+        return "-"
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+            return host
+        except OSError:
+            continue
+    cached = _AUDIT_PEER_IP_CACHE.get(host)
+    if cached is not None:
+        return cached
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        _AUDIT_PEER_IP_CACHE[host] = "-"
+        return "-"
+    for info in infos:
+        address = info[4][0] if info and info[4] else ""
+        if address:
+            resolved = str(address)
+            _AUDIT_PEER_IP_CACHE[host] = resolved
+            return resolved
+    _AUDIT_PEER_IP_CACHE[host] = "-"
+    return "-"
+
+
+async def _audit_peer_ip_async(url: str) -> str:
+    """异步路径解析 DSTIP：未开审计直接 ``-``；否则 offload 到线程避免阻塞事件循环。"""
+    if not _audit_peer_resolution_enabled():
+        return "-"
+    return await asyncio.to_thread(_audit_peer_ip, url)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -63,23 +124,20 @@ _PUSH_TERMINATED_EVENT_TYPE = "gateway.push_terminated"
 _CANCELLED_RID_TTL_SECONDS = 2.0
 
 
-def _http_method_not_handled(envelope: E2AEnvelope, message: str) -> AgentResponse:
-    """没有专用网址时直接回给调用方，不再发往 Agent。"""
+def _error_agent_response(envelope: E2AEnvelope, message: str, code: str) -> AgentResponse:
     return AgentResponse(
         request_id=str(envelope.request_id or ""),
         channel_id=str(envelope.channel or "web"),
         ok=False,
-        payload={"error": message, "code": "HTTP_METHOD_NOT_HANDLED"},
+        payload={"error": message, "code": code},
     )
 
 
-def _http_method_not_handled_chunk(
-    envelope: E2AEnvelope, message: str
-) -> AgentResponseChunk:
+def _error_agent_chunk(envelope: E2AEnvelope, message: str, code: str) -> AgentResponseChunk:
     return AgentResponseChunk(
         request_id=str(envelope.request_id or ""),
         channel_id=str(envelope.channel or "web"),
-        payload={"error": message, "code": "HTTP_METHOD_NOT_HANDLED"},
+        payload={"error": message, "code": code},
         is_complete=True,
     )
 
@@ -174,10 +232,11 @@ class HttpSseConnection:
         *,
         timeout_s: float = AGENT_REQUEST_TIMEOUT_SECONDS,
         http_client: httpx.AsyncClient | None = None,
-        link_mtls_config: LinkMTLSConfig | None = None,
+        link_profile: LinkProfile | None = None,
         retry_push_connect: bool = True,
         extra_headers: dict[str, str] | None = None,
     ) -> None:
+        require_gateway_link_profile(link_profile)
         self._timeout_s = float(timeout_s)
         self._http = http_client
         self._owns_http = http_client is None
@@ -199,16 +258,11 @@ class HttpSseConnection:
         # 事件循环只持 task 弱引用：清理任务必须在此留引用，否则 GC 提前回收
         # 后 rid 永不 discard，同名 request_id 的后续帧会被永久丢弃。
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
-        self._link_mtls = link_mtls_config
+        self._link_profile = link_profile
         # False：连续 TCP 失败后停（企业按 Pod IP）。True：继续重连（开源固定 URL）。
         self._retry_push_connect = retry_push_connect
         self._push_connect_failures = 0
         self._extra_headers = dict(extra_headers or {})
-
-    def _link_config(self) -> LinkMTLSConfig:
-        if self._link_mtls is None:
-            self._link_mtls = LinkMTLSConfig.from_env()
-        return self._link_mtls
 
     async def _assemble_request(self, envelope: E2AEnvelope, api_root: str):
         return assemble_rest_request(envelope, base_url=api_root)
@@ -216,7 +270,8 @@ class HttpSseConnection:
     def _request_headers(self, headers: dict[str, str] | None = None) -> dict[str, str]:
         merged = dict(self._extra_headers)
         merged.update(headers or {})
-        merged.update(self._link_config().binding_headers())
+        if self._link_profile is not None:
+            merged.update(self._link_profile.headers())
         return merged
 
     def set_or_update_server_config(
@@ -268,7 +323,7 @@ class HttpSseConnection:
 
     def _ensure_http(self) -> httpx.AsyncClient:
         if self._http is None:
-            link_mtls = self._link_config()
+            profile = self._link_profile
             max_conns = _env_int("GATEWAY_AGENT_HTTP_MAX_CONNECTIONS", 200)
             max_keepalive = _env_int("GATEWAY_AGENT_HTTP_MAX_KEEPALIVE", 20)
             self._http = httpx.AsyncClient(
@@ -276,7 +331,7 @@ class HttpSseConnection:
                 limits=httpx.Limits(max_connections=max_conns, max_keepalive_connections=max_keepalive),
                 follow_redirects=False,
                 trust_env=False,
-                **link_mtls.client_kwargs(role="agentserver"),
+                **(profile.client_kwargs(role="agentserver") if profile is not None else {}),
             )
             self._owns_http = True
         return self._http
@@ -285,14 +340,16 @@ class HttpSseConnection:
         if base_url:
             # 企业路由可能直接给某个 Pod 的地址，不先走 connect。
             # 强制模式时这里同样改地址，避免用明文 HTTP 绕过。
-            base_url = self._link_config().resolve_endpoint(base_url, role="agentserver")
+            if self._link_profile is not None:
+                base_url = self._link_profile.endpoint(base_url, role="agentserver")
             return normalize_agent_http_base(base_url)
         if not self._running or not self._api_root:
             raise RuntimeError("未连接 AgentServer HTTP，请先调用 connect(uri)")
         return self._api_root
 
     async def connect(self, uri: str) -> None:
-        uri = self._link_config().resolve_endpoint(uri, role="agentserver")
+        if self._link_profile is not None:
+            uri = self._link_profile.endpoint(uri, role="agentserver")
         if self._running:
             await self.disconnect()
         scheme = (urlsplit(uri).scheme or "").lower()
@@ -303,7 +360,6 @@ class HttpSseConnection:
             )
         self._base_url = uri.rstrip("/")
         self._api_root = normalize_agent_http_base(uri)
-        self._link_config().require_secure_url(uri, label="AgentServer URL")
         self._ensure_http()
         health_url = f"{self._api_root}/health"
         logger.info("[HttpSseAgentServerClient] 正在连接: %s", health_url)
@@ -367,6 +423,41 @@ class HttpSseConnection:
         self._cancelled_request_ids.clear()
         logger.info("[HttpSseAgentServerClient] 已断开")
 
+    async def _prepare_rest_call(
+        self, envelope: E2AEnvelope, base_url: str | None, is_stream: bool,
+    ) -> AssembledRestRequest | tuple[str, str]:
+        api_root = self._resolve_api_root(base_url)
+        envelope.is_stream = is_stream
+        try:
+            assembled = await self._assemble_request(envelope, api_root)
+        except HttpMethodNotHandled as exc:
+            logger.info(
+                "[E2A][out][http][%s] request_id=%s method=%s 没有 HTTP 处理",
+                "stream" if is_stream else "unary",
+                envelope.request_id,
+                envelope.method,
+            )
+            return str(exc), "HTTP_METHOD_NOT_HANDLED"
+        except RestAssemblyError as exc:
+            logger.info(
+                "[E2A][out][http][%s] request_id=%s method=%s REST 组装失败: %s",
+                "stream" if is_stream else "unary",
+                envelope.request_id,
+                envelope.method,
+                exc,
+            )
+            return str(exc), "BAD_REQUEST"
+        logger.info(
+            "[E2A][out][http][%s] request_id=%s method=%s %s %s rpc=%s",
+            "stream" if is_stream else "unary",
+            str(envelope.request_id or ""),
+            envelope.method,
+            assembled.verb,
+            assembled.url,
+            assembled.used_rpc_fallback,
+        )
+        return assembled
+
     async def send_request(
         self,
         envelope: E2AEnvelope,
@@ -374,58 +465,72 @@ class HttpSseConnection:
         base_url: str | None = None,
         timeout: float | None = None,
     ) -> AgentResponse:
-        api_root = self._resolve_api_root(base_url)
-        envelope.is_stream = False
-        try:
-            assembled = await self._assemble_request(envelope, api_root)
-        except HttpMethodNotHandled as exc:
-            logger.info(
-                "[E2A][out][http][unary] request_id=%s method=%s 没有 HTTP 处理",
-                envelope.request_id,
-                envelope.method,
-            )
-            return _http_method_not_handled(envelope, str(exc))
-        except RestAssemblyError as exc:
-            logger.info(
-                "[E2A][out][http][unary] request_id=%s method=%s REST 组装失败: %s",
-                envelope.request_id,
-                envelope.method,
-                exc,
-            )
-            return AgentResponse(
-                request_id=str(envelope.request_id or ""),
-                channel_id=str(envelope.channel or "web"),
-                ok=False,
-                payload={"error": str(exc), "code": "BAD_REQUEST"},
-            )
+        prepared = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=False)
+        if isinstance(prepared, tuple):
+            message, code = prepared
+            return _error_agent_response(envelope, message=message, code=code)
+        assembled = prepared
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
-        logger.info(
-            "[E2A][out][http][unary] request_id=%s method=%s %s %s rpc=%s",
-            rid,
-            envelope.method,
-            assembled.verb,
-            assembled.url,
-            assembled.used_rpc_fallback,
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import (
+            AuditTimer,
+            emit_audit_evt,
+            emit_audit_ua,
         )
-        response = await http.request(
-            assembled.verb,
-            assembled.url,
-            headers=self._request_headers(assembled.headers),
-            json=assembled.json_body,
-            params=assembled.query,
-            **(
-                {"timeout": httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT_SECONDS)}
-                if timeout is not None
-                else {}
-            ),
+
+        uid = str(getattr(envelope, "user_id", None) or "").strip()
+        sid = str(getattr(envelope, "session_id", None) or "").strip()
+        identity = {
+            **({"UID": uid} if uid else {}),
+            **({"session_id": sid} if sid else {}),
+        }
+        peer_ip = await _audit_peer_ip_async(assembled.url)
+        method = str(envelope.method or "")
+        timer = AuditTimer()
+        timer.__enter__()
+        try:
+            response = await http.request(
+                assembled.verb,
+                assembled.url,
+                headers=self._request_headers(assembled.headers),
+                json=assembled.json_body,
+                params=assembled.query,
+                **(
+                    {"timeout": httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT_SECONDS)}
+                    if timeout is not None
+                    else {}
+                ),
+            )
+            _raise_for_pod_http_error(response, base_url=base_url)
+            payload = _response_json(response, request_id=rid)
+            result = http_unary_to_agent_response(
+                payload, channel_id=channel_id, request_id=rid
+            )
+        except Exception as exc:
+            timer.__exit__(None, None, None)
+            emit_audit_evt(
+                SUBMDL="api_client",
+                PROC="http_agent_send",
+                MSG=str(exc),
+                EVT="http_agent_send_failed",
+                request_id=rid,
+                method=method,
+                DSTIP=peer_ip,
+                **identity,
+            )
+            raise
+        timer.__exit__(None, None, None)
+        emit_audit_ua(
+            SUBMDL="api_client",
+            PROC="http_agent_send",
+            COST=timer.cost_ms,
+            request_id=rid,
+            method=method,
+            DSTIP=peer_ip,
+            **identity,
         )
-        _raise_for_pod_http_error(response, base_url=base_url)
-        payload = _response_json(response, request_id=rid)
-        return http_unary_to_agent_response(
-            payload, channel_id=channel_id, request_id=rid
-        )
+        return result
 
     def _is_stream_cancelled(self, rid: str) -> bool:
         return bool(rid) and rid in self._cancelled_request_ids
@@ -474,43 +579,15 @@ class HttpSseConnection:
     async def send_request_stream(
         self, envelope: E2AEnvelope, *, base_url: str | None = None
     ) -> AsyncIterator[AgentResponseChunk]:
-        api_root = self._resolve_api_root(base_url)
-        envelope.is_stream = True
-        try:
-            assembled = await self._assemble_request(envelope, api_root)
-        except HttpMethodNotHandled as exc:
-            logger.info(
-                "[E2A][out][http][stream] request_id=%s method=%s 没有 HTTP 处理",
-                envelope.request_id,
-                envelope.method,
-            )
-            yield _http_method_not_handled_chunk(envelope, str(exc))
+        prepared = await self._prepare_rest_call(envelope, base_url=base_url, is_stream=True)
+        if isinstance(prepared, tuple):
+            message, code = prepared
+            yield _error_agent_chunk(envelope, message=message, code=code)
             return
-        except RestAssemblyError as exc:
-            logger.info(
-                "[E2A][out][http][stream] request_id=%s method=%s REST 组装失败: %s",
-                envelope.request_id,
-                envelope.method,
-                exc,
-            )
-            yield AgentResponseChunk(
-                request_id=str(envelope.request_id or ""),
-                channel_id=str(envelope.channel or "web"),
-                payload={"error": str(exc), "code": "BAD_REQUEST"},
-                is_complete=True,
-            )
-            return
+        assembled = prepared
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
-        logger.info(
-            "[E2A][out][http][stream] request_id=%s method=%s %s %s rpc=%s",
-            rid,
-            envelope.method,
-            assembled.verb,
-            assembled.url,
-            assembled.used_rpc_fallback,
-        )
         # Concurrent streams for the same session must coexist (parent chat +
         # steer short receipt). Never cancel a peer stream when opening another.
         timeout = httpx.Timeout(_STREAM_READ_TIMEOUT, connect=_CONNECT_TIMEOUT_SECONDS)

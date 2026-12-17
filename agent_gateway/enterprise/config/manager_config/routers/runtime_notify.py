@@ -10,11 +10,14 @@ import asyncio
 import logging
 import os
 import uuid
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
-from agent_gateway.common.security.link_mtls import LinkMTLSConfig
+from agent_gateway.enterprise.plane import load_gateway_link_profile
+
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
 
 
 def _read_env(name: str, default: str = "") -> str:
@@ -52,8 +55,8 @@ def trigger_runtime_config_update() -> None:
     base = _read_env("GATEWAY_RUNTIME_MANAGER_URL")
     if not base:
         try:
-            link = LinkMTLSConfig.from_env()
-            if link.profile and "runtime" in link.profile.current().get("endpoints", {}):
+            profile = load_gateway_link_profile()
+            if profile is not None and "runtime" in profile.current().get("endpoints", {}):
                 base = "link://runtime"
         except Exception:
             logger.exception("[ManagerConfigReceiver] invalid runtime link profile")
@@ -100,11 +103,11 @@ def _schedule_agentserver_refresh() -> None:
 
 
 async def _request_agentserver_refresh(
-    link_mtls_config: LinkMTLSConfig | None = None,
+    link_profile: LinkProfile | None = None,
 ) -> None:
     base = _read_env("GATEWAY_RUNTIME_MANAGER_URL").rstrip("/")
-    link_mtls = link_mtls_config or LinkMTLSConfig.from_env()
-    if not base and link_mtls.profile:
+    profile = link_profile if link_profile is not None else load_gateway_link_profile()
+    if not base and profile is not None:
         base = "link://runtime"
     if not base:
         return
@@ -125,18 +128,19 @@ async def _request_agentserver_refresh(
         "rawdata": {},
     }
     try:
-        base = link_mtls.resolve_endpoint(base, role="runtime")
-        url = f"{base}/api/session/config_refresh"
+        if profile is not None:
+            base = profile.endpoint(base, role="runtime")
+            url = f"{base}/api/session/config_refresh"
         async with httpx.AsyncClient(
             timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
             follow_redirects=False,
             trust_env=False,
-            **link_mtls.client_kwargs(role="runtime"),
+            **(profile.client_kwargs(role="runtime") if profile is not None else {}),
         ) as client:
             resp = await client.post(
                 url,
                 json=body,
-                headers=link_mtls.binding_headers(),
+                headers=profile.headers() if profile is not None else {},
             )
         if resp.status_code != 200:
             logger.warning(

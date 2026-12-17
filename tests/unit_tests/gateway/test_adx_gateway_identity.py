@@ -6,56 +6,38 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_gateway.extensions.adx.config import load_router_config
-from agent_gateway.extensions.adx.router_client import AdxRouterClient
 
+@pytest.mark.asyncio
+async def test_extension_registers_only_when_adx_backend_is_selected(monkeypatch):
+    from agent_gateway.extensions.agentos.agentos_router import extension
 
-def _client(monkeypatch):
-    monkeypatch.setenv("ADX_TEST_PLATFORM", "platform-key")
-    return AdxRouterClient(load_router_config({"gateway": {"adx": {
-        "ingress_url": "https://adx.example", "tenant": "appliance",
-        "token_env": "ADX_TEST_PLATFORM",
-    }}}))
-
-
-@pytest.mark.parametrize("backend", ["adx_router", "agentos_router"])
-async def test_extension_registers_only_when_adx_backend_is_selected(monkeypatch, backend):
-    from agent_gateway.extensions.adx import extension
-
-    # A Yuanrong deployment must start without any ADX settings or credentials.
-    settings = {"gateway": {"agent_client": {"type": backend}}}
-    if backend == "adx_router":
-        monkeypatch.setenv("ADX_TEST_PLATFORM", "platform-key")
-        settings["gateway"]["adx"] = {
-            "ingress_url": "https://adx.example", "tenant": "appliance", "token_env": "ADX_TEST_PLATFORM",
-        }
-    monkeypatch.setattr(extension, "get_config", lambda: settings)
+    # The selected case runs through the real loader in
+    # tests/unit_tests/extensions/test_adx_router.py::test_loader_registers_one_canonical_router_for_adx_backend.
     registered = []
     third_agents = []
     registry = SimpleNamespace(register_agent_server_client=registered.append,register_third_agent=third_agents.append)
-    extensions = await extension.register_extensions(registry)
-    if backend == "agentos_router":
-        assert extensions == registered == []
-        return
-    assert len(extensions) == 1 and extensions == registered == third_agents
-    assert extensions[0].metadata.id == "adx_router"
-    assert isinstance(extensions[0].get_client(), AdxRouterClient)
-    await extensions[0].shutdown()
+    monkeypatch.setattr(extension, "get_config", lambda: {"gateway": {"agent_client": {"type": "websocket"}}})
+    assert await extension.register_extensions(registry) == []
+    assert registered == [] and third_agents == []
 
 
+
+
+@pytest.mark.asyncio
 async def test_extension_reuses_agentos_business_authenticator(monkeypatch):
-    from agent_gateway.extensions.adx import extension
+    from agent_gateway.extensions.agentos.agentos_router import extension
 
     monkeypatch.setenv("ADX_TEST_PLATFORM", "platform-key")
     created = []
 
     class FakeAuthenticator:
-        def __init__(self, url, timeout):
+        def __init__(self, url, timeout, *, ssl_context=None):
+            assert ssl_context is None
             created.append((url, timeout, self))
 
     monkeypatch.setattr(extension, "AgentOSAuthenticator", FakeAuthenticator)
     monkeypatch.setattr(extension, "get_config", lambda: {"gateway": {
-        "agent_client": {"type": "adx_router"},
+        "agent_client": {"type": "agentos_router"},
         "agentos": {"auth_enabled": "true", "auth_service_url": "http://agentos-iam", "timeout": 7},
         "adx": {"ingress_url": "https://adx.example", "tenant": "appliance",
                 "token_env": "ADX_TEST_PLATFORM"},

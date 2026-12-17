@@ -1,86 +1,91 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""Apply only changed WeLink assistant bindings; retain the shared reader."""
+"""Own the shared WeLink reader; channel instances belong to the unified lifecycle."""
 from __future__ import annotations
 
 import asyncio
-
-from .welink_binding import learn_assistant_account, normalize_welink_section
-from .welink_cli import WelinkCli
-from .welink_connect import WelinkChannel, WelinkConfig
-from .welink_reader import WelinkReader
+from dataclasses import dataclass
+import logging
 from pathlib import Path
+from typing import Any
+
+from .welink_cli import WelinkCli
+from .welink_reader import WelinkReader
+
+logger = logging.getLogger("gateway")
+
+
+@dataclass(frozen=True)
+class WelinkReaderSettings:
+    """Family-level shared reader configuration，不随单个 binding 变化。"""
+
+    account: str
+    credential_dir: str
+    cli_path: str = "welink-cli"
+    env: str = "pro"
+    poll_interval_seconds: float = 4
 
 
 class WelinkRuntime:
-    def __init__(self, manager, router, handler):
-        self.manager = manager
-        self.router = router
-        self.handler = handler
-        self.channels: dict[str, WelinkChannel] = {}
-        self.reader = None
-        self.reader_task = None
-        self._reader_settings = None
+    """Keep only the shared reader and a stable channel view.
 
-    async def _stop_channel(self, key: str) -> None:
-        from agent_gateway.channel_manager.channel_manager import ChannelKey
-        channel = self.channels.pop(key)
-        self.manager.unregister_channel(ChannelKey('welink', key))
-        task = getattr(channel, 'start_task', None)
-        if task is not None:
-            task.cancel()
-        await channel.stop()
-        if task is not None:
-            await asyncio.gather(task, return_exceptions=True)
+    Channel creation、注册和停止统一由公共生命周期负责；这里只向 reader 暴露
+    一个由 `_runtimes` 派生、原地同步的只读视图，不拥有 Channel 实例真源。
+    """
 
-    async def _stop_reader(self) -> None:
+    def __init__(self) -> None:
+        # 稳定映射对象：reader 整个生命周期持有同一引用，binding 变化只原地更新。
+        self.channel_view: dict[str, Any] = {}
+        self.reader: WelinkReader | None = None
+        self.reader_task: asyncio.Task | None = None
+        self.reader_settings: WelinkReaderSettings | None = None
+
+    def replace_channels(self, channels: dict[str, Any]) -> None:
+        """原地同步 live view，不换入另一个 dict。"""
+        self.channel_view.clear()
+        self.channel_view.update(channels)
+        for channel in channels.values():
+            channel._shared_binding_count = len(channels)
+
+    async def reconcile_reader(self, settings: WelinkReaderSettings | None) -> None:
+        """仅在 reader 设置变化或 0↔N 时重建，binding 局部变化不触发重建。"""
+        if settings != self.reader_settings:
+            await self.stop_reader()
+            self.reader_settings = settings
+        if settings is None or not self.channel_view:
+            await self.stop_reader()
+            return
+        if self.reader_task is not None and not self.reader_task.done():
+            return
+        cli = WelinkCli(settings.cli_path, Path(settings.credential_dir), env_name=settings.env)
+        self.reader = WelinkReader(
+            cli, settings.account, settings.credential_dir,
+            float(settings.poll_interval_seconds), self.channel_view,
+        )
+        self.reader_task = asyncio.create_task(self.reader.run(), name="welink-shared-reader")
+        self.reader_task.add_done_callback(self._on_reader_done)
+
+    def _on_reader_done(self, task: asyncio.Task) -> None:
+        # done 回调可能晚于新 reader 创建（任务已结束但回调尚未调度）：
+        # 只清理仍指向本次任务的引用，避免误清已被替换的新任务。
+        if self.reader_task is task:
+            self.reader_task = None
+            self.reader = None
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("[Welink] shared reader stopped with error: %s", exc)
+
+    async def stop_reader(self) -> None:
         if self.reader_task is not None:
             self.reader_task.cancel()
             await asyncio.gather(self.reader_task, return_exceptions=True)
         self.reader_task = None
         self.reader = None
 
-    async def apply(self, section) -> None:
-        conf = normalize_welink_section(section)
-        settings = (conf.get('account'), conf.get('reader_credential_dir'), conf.get('cli_path', 'welink-cli'),
-                    conf.get('env', 'pro'), conf.get('poll_interval_seconds', 4))
-        configs = {}
-        if conf.get('enabled') and conf.get('cli_authorized'):
-            for binding in conf['bindings']:
-                if not binding.get('enabled'):
-                    continue
-                config = WelinkConfig(enabled=True, account=settings[0], agent_id=binding['persistent_agent_id'],
-                    credential_dir=binding['credential_dir'], reader_credential_dir=settings[1],
-                    cli_path=settings[2], env_name=settings[3], poll_interval_seconds=float(settings[4]),
-                    assistant_credential_id=binding['assistant_credential_id'], assistant_secret=binding['assistant_secret'],
-                    assistant_account=binding.get('assistant_account', ''), shared_reader=True,
-                    legacy_identity_fallback=bool(binding.get('legacy_identity_fallback')))
-                configs[config.assistant_credential_id] = config
-        if settings != self._reader_settings or not configs:
-            await self._stop_reader()
-        for key in tuple(self.channels):
-            if key not in configs or self.channels[key].config != configs[key]:
-                await self._stop_channel(key)
-        for key, config in configs.items():
-            if key in self.channels:
-                continue
-            channel = WelinkChannel(config, self.router)
-            channel.remember_account = (
-                lambda account, agent_id=config.agent_id, credential_id=config.assistant_credential_id:
-                learn_assistant_account(agent_id, credential_id, account)
-            )
-            channel.set_inbound_handler(self.handler)
-            self.channels[key] = channel
-            self.manager.register_channel(channel)
-            channel.start_task = asyncio.create_task(channel.start(), name=f'welink-assistant-{config.agent_id}')
-        for channel in self.channels.values():
-            channel._shared_binding_count = len(self.channels)
-        if self.channels and self.reader_task is None:
-            cli = WelinkCli(settings[2], Path(settings[1]), env_name=settings[3])
-            self.reader = WelinkReader(cli, settings[0], settings[1], float(settings[4]), self.channels)
-            self.reader_task = asyncio.create_task(self.reader.run(), name='welink-shared-reader')
-        self._reader_settings = settings
-
     async def stop(self) -> None:
-        await self._stop_reader()
-        for key in tuple(self.channels):
-            await self._stop_channel(key)
+        await self.stop_reader()
+        self.channel_view.clear()
+
+
+__all__ = ["WelinkReaderSettings", "WelinkRuntime"]

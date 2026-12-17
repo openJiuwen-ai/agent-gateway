@@ -9,34 +9,42 @@ import hashlib
 import json
 import logging
 import math
+import ssl
 import uuid
+from collections import OrderedDict
+from functools import lru_cache
 from typing import Any
 from urllib.parse import quote, urljoin
 from weakref import WeakValueDictionary
 
 import httpx
 
+from agent_gateway.common.retry import jittered_delay
 from agent_gateway.extensions.adx.config import AdxRouterConfig, validate_local_rootfs
 from agent_gateway.extensions.agentos.agentos_router.backend import (
     SandboxInfo, AgentApiError, AgentTimeoutError,
     AGENT_GENERATION_ENV, AgentNotFoundError, AgentNotVisibleError,
     AgentGenerationMismatchError, AgentFailedError, AgentCreateUncertainError,
-    TRACE_ID_HEADER, apply_trace_header, bind_southbound_trace_id,
+    TRACE_ID_HEADER, bind_southbound_trace_id,
 )
-from agent_gateway.telemetry import inject_request_headers
+from agent_gateway.telemetry import trace_operation
+from agent_gateway.trace_context import outbound_trace_headers, resolve_trace_id
 
 
 logger = logging.getLogger(__name__)
+# Eviction only causes a later policy refresh. Uncertain operations keep their IDs.
+_MAX_APPLIED_NETWORK_POLICIES = 1024
 
 
 def trace_headers(headers: dict[str, str], trace_id: str | None = None) -> dict[str, str]:
     """Propagate business tracing independently of ADX operation identities."""
-    carrier = inject_request_headers(headers)
-    return apply_trace_header(carrier, carrier.get(TRACE_ID_HEADER) or trace_id)
+    carrier = outbound_trace_headers(headers, trace_id)
+    carrier[TRACE_ID_HEADER] = bind_southbound_trace_id(carrier[TRACE_ID_HEADER])
+    return carrier
 
 
 def _resolve_trace_id(trace_id: str | None = None) -> str:
-    return bind_southbound_trace_id(inject_request_headers({}).get(TRACE_ID_HEADER) or trace_id)
+    return bind_southbound_trace_id(resolve_trace_id(trace_id))
 
 
 class AdxControlError(AgentApiError):
@@ -65,7 +73,8 @@ class AdxEnvironmentNotFoundError(AdxControlError, AgentNotFoundError):
 
 
 class AdxControlClient:
-    def __init__(self, config: AdxRouterConfig, *, transport: httpx.AsyncBaseTransport | None = None) -> None:
+    def __init__(self, config: AdxRouterConfig, *, transport: httpx.AsyncBaseTransport | None = None,
+                 ssl_context: ssl.SSLContext | None = None) -> None:
         self.config = config
         self.agent_namespace = config.router.agent_namespace
         self.ingress_url = config.ingress_url
@@ -74,11 +83,15 @@ class AdxControlClient:
         self.agent_idle_timeout_seconds = config.router.sandbox_idle_timeout_seconds
         self.http = httpx.AsyncClient(
             timeout=config.connect_timeout_seconds, follow_redirects=False, transport=transport,
+            verify=ssl_context if ssl_context is not None else True,
         )
         self._creates: dict[str, tuple[str, str]] = {}
         self._deletes: dict[str, str] = {}
         # Active and waiting operations keep the shared lock alive.
         self._environment_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+        self._network_applied: OrderedDict[str, str] = OrderedDict()
+        self._network_pending: dict[str, tuple[str, str, dict]] = {}
+        self._compile_network_policy = lru_cache(maxsize=128)(self._compile_network_policy)
 
     async def connect(self, uri: str) -> None:
         del uri
@@ -89,6 +102,7 @@ class AdxControlClient:
         await self.close()
 
     async def close(self) -> None:
+        self._compile_network_policy.cache_clear()
         await self.http.aclose()
 
     @staticmethod
@@ -99,6 +113,28 @@ class AdxControlClient:
     async def _request(self, method: str, path: str, *, body: dict | None = None,
                        request_id: str | None = None, operation_id: str | None = None, params: dict | None = None,
                        missing_ok: bool = False, trace_id: str | None = None) -> Any:
+        # Own a client span so ADX sees a parent that really exists on this side.
+        # No ``root``: inherit the current Gateway span when one is bound, so the
+        # ADX call stays inside the caller's trace; only background work falls
+        # back to its own root.
+        with trace_operation(
+            'adx.control.request',
+            attributes={'http.request.method': method, 'adx.path': path},
+        ) as operation:
+            if operation is not None:
+                if request_id:
+                    operation.set_attribute('adx.request_id', str(request_id))
+                if operation_id:
+                    operation.set_attribute('adx.operation_id', str(operation_id))
+            return await self._request_impl(
+                method, path, body=body, request_id=request_id, operation_id=operation_id,
+                params=params, missing_ok=missing_ok, trace_id=trace_id, operation=operation,
+            )
+
+    async def _request_impl(self, method: str, path: str, *, body: dict | None = None,
+                            request_id: str | None = None, operation_id: str | None = None,
+                            params: dict | None = None, missing_ok: bool = False,
+                            trace_id: str | None = None, operation: Any = None) -> Any:
         headers = trace_headers({'Authorization': 'Bearer ' + self.config.token}, trace_id)
         if request_id:
             headers['X-Request-Id'] = request_id
@@ -111,6 +147,8 @@ class AdxControlClient:
             error = AdxCreateTimeout if method == 'POST' and path.endswith('/environments') else AdxControlError
             raise error('ADX operation outcome is unknown; reuse the same instance', outcome='unknown') from exc
         status = response.status_code
+        if operation is not None:
+            operation.set_attribute('http.response.status_code', status)
         if missing_ok and status == 404:
             return None
         try:
@@ -151,6 +189,7 @@ class AdxControlClient:
         value = await self._request('GET', '/api/instances', params={'instance_id': instance},
                                     missing_ok=True, trace_id=trace_id)
         if value is None or value == []:
+            self._network_applied.pop(instance, None)
             if observed_delete is not None:
                 # Release only the deletion observed before the authoritative GET.
                 async with self._environment_locks.setdefault(instance, asyncio.Lock()):
@@ -189,6 +228,12 @@ class AdxControlClient:
         generation = result.get('stdout')
         return generation.strip() or None if isinstance(generation, str) else None
 
+    async def _wait_before_next_status_poll(self, expires: float) -> None:
+        """Spread status polls without sleeping beyond the shared deadline."""
+        remaining = max(0.0, expires - asyncio.get_running_loop().time())
+        interval = self.config.router.probes.wait_running_interval_seconds
+        await asyncio.sleep(min(jittered_delay(interval), remaining))
+
     async def wait_until_running(self, instance_id: str, *, trace_id: str | None = None,
                                  expected_generation: str | None = None, deadline: float | None = None,
                                  confirmed_runtime_id: str | None = None) -> dict:
@@ -205,10 +250,20 @@ class AdxControlClient:
                     except AdxEnvironmentNotFoundError:
                         if expected_generation is None:
                             raise
-                        await asyncio.sleep(self.config.router.probes.wait_running_interval_seconds)
+                        await self._wait_before_next_status_poll(expires)
                         continue
                     observed = True
-                    terminal = value.get('status') in ('failed', 'deleted', 'deleting')
+                    status = value.get('status')
+                    terminal = status in ('deleted', 'deleting') or (
+                        status == 'failed' and not value.get('restart_pending')
+                    )
+                    # Computed once so every terminal raise below reports the same reason.
+                    # An ADX version may return a non-dict failure; never let a shape
+                    # mismatch escape as AttributeError from this wait loop.
+                    reason = status or 'unknown'
+                    failure = value.get('failure')
+                    if isinstance(failure, dict) and failure.get('reason'):
+                        reason = str(failure['reason'])
                     if expected_generation is not None:
                         generation_pending = True
                         actual = await self._instance_generation(instance_id, value, trace_id=trace_id)
@@ -217,19 +272,26 @@ class AdxControlClient:
                             raise AgentGenerationMismatchError('ADX Environment generation mismatch')
                         if actual is None and terminal:
                             if confirmed_runtime_id and confirmed_runtime_id == value.get('runtime_id'):
-                                raise AgentFailedError('ADX replacement Environment is not available')
+                                raise AgentFailedError(
+                                    f'ADX replacement Environment is not available: {reason}'
+                                )
                             # This name alone cannot authorize deletion of another incarnation.
-                            raise AdxCreateUncertain('Terminal ADX Environment ownership is unknown', outcome='unknown')
+                            raise AdxCreateUncertain(
+                                f'Terminal ADX Environment ownership is unknown: {reason}',
+                                outcome='unknown',
+                            )
                         if actual is None:
-                            await asyncio.sleep(self.config.router.probes.wait_running_interval_seconds)
+                            await self._wait_before_next_status_poll(expires)
                             continue
-                    if value.get('status') in ('running', 'paused', 'pausing', 'resuming'):
+                    if status in ('running', 'paused', 'pausing', 'resuming'):
                         return value
                     if terminal:
                         if expected_generation is not None:
-                            raise AgentFailedError('ADX replacement Environment is not available')
-                        raise AdxControlError('ADX Environment is not available')
-                    await asyncio.sleep(self.config.router.probes.wait_running_interval_seconds)
+                            raise AgentFailedError(
+                                f'ADX replacement Environment is not available: {reason}'
+                            )
+                        raise AdxControlError(f'ADX Environment is not available: {reason}')
+                    await self._wait_before_next_status_poll(expires)
         except TimeoutError as exc:
             if expected_generation is not None and not observed:
                 raise AgentNotVisibleError('ADX replacement Environment is not visible yet') from exc
@@ -339,6 +401,9 @@ class AdxControlClient:
                 if len(set(options)) != len(options) or 'rw' not in options or 'ro' in options:
                     raise ValueError(error)
                 body['mounts'][0]['options'] = ['rbind', *options]
+            if 'network' in launch:
+                _, policy = self._builtin_network_policy(workspace)
+                body['network'] = copy.deepcopy(policy)
             body['process'] = copy.deepcopy(launch['process'])
             body['mounts'].extend(copy.deepcopy(launch.get('mounts', [])))
             body['env'] = {**copy.deepcopy(launch.get('image_env', {})), **body['env'],
@@ -347,15 +412,70 @@ class AdxControlClient:
             from agent_gateway.extensions.adx.runtime_config import (
                 managed_sandbox_settings, runtime_environment_settings,
             )
+            # The built-in AgentServer only reads the JIUWENSWARM_* names; keep them.
             body['env']['JIUWENSWARM_RUNTIME_SETTINGS'] = json.dumps(runtime_environment_settings())
             body['env']['JIUWENSWARM_AGENTOS_SANDBOX_CONFIG'] = json.dumps(managed_sandbox_settings())
             body['env']['HOME'] = self.config.workspace_target
             body['env']['JIUWENSWARM_HOME'] = self.config.workspace_target
             # The built-in AgentServer authenticates tool requests to the node.
-            body['env']['JIUWENSWARM_ADX_API_TOKEN'] = self.config.token
+            body['env']['ADX_TOKEN'] = self.config.token
         if local_rootfs is not None and not body.get('process', {}).get('commands'):
             raise ValueError('Local Agent rootfs requires process commands in its launch specification')
         return body
+
+    def _compile_network_policy(self, model_origins: tuple[str, ...]) -> tuple[str, dict]:
+        from agent_gateway.extensions.adx.network import agent_policy, http_policy
+
+        network = self.config.builtin_launch['network']
+        policy = http_policy(agent_policy(
+            {'ingress_url': network['ingress_url'], 'ingress_policy_peer': network.get('ingress_policy_peer')},
+            model_origins, network.get('allowed_internal_origins', []),
+            profile=network.get('profile', 'N2'), blocked_cidrs=network.get('blocked_cidrs', []),
+        ))
+        return self._policy_digest(policy), policy
+
+    @staticmethod
+    def _policy_digest(policy: dict) -> str:
+        return hashlib.sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
+
+    def _remember_applied_policy(self, instance: str, digest: str) -> None:
+        self._network_applied[instance] = digest
+        self._network_applied.move_to_end(instance)
+        if len(self._network_applied) > _MAX_APPLIED_NETWORK_POLICIES:
+            self._network_applied.popitem(last=False)
+
+    def _builtin_network_policy(self, workspace: str) -> tuple[str, dict]:
+        from agent_gateway.extensions.adx.network import workspace_model_origins
+
+        return self._compile_network_policy(tuple(workspace_model_origins(workspace)))
+
+    async def ensure_builtin_network(self, instance: str, workspace: str) -> None:
+        launch = self.config.builtin_launch or {}
+        if 'network' not in launch:
+            return
+        async with self._environment_locks.setdefault(instance, asyncio.Lock()):
+            digest, desired = self._builtin_network_policy(workspace)
+            # Reconcile an ambiguous previous replacement before submitting a
+            # different policy. A model switch must not reorder old mutations.
+            if instance in self._network_pending:
+                await self._apply_pending_network(instance)
+            if self._network_applied.get(instance) == digest:
+                self._network_applied.move_to_end(instance)
+                return
+            self._network_pending[instance] = (digest, 'network-' + uuid.uuid4().hex, desired)
+            await self._apply_pending_network(instance)
+
+    async def _apply_pending_network(self, instance: str) -> None:
+        digest, operation, policy = self._network_pending[instance]
+        try:
+            await self._request('PUT', f'/api/environment/v1/environments/{quote(instance, safe="")}/network',
+                                body=policy, request_id=operation, operation_id=operation)
+        except AdxControlError as error:
+            if error.outcome in ('terminal', 'not_started') or error.code in ('INVALID_ARGUMENT', 'PERMISSION_DENIED', 'NOT_FOUND'):
+                self._network_pending.pop(instance, None)
+            raise
+        self._remember_applied_policy(instance, digest)
+        self._network_pending.pop(instance, None)
 
     async def create_sandbox(self, *, namespace: str, name: str, workspace: str, runtime_spec: dict,
                              env_vars: dict | None = None, mounts: list | None = None,
@@ -404,6 +524,8 @@ class AdxControlClient:
                                      status_code=error.status_code) from error
         if not isinstance(result, dict) or result.get('environmentId') != instance:
             raise AdxCreateUncertain('ADX create returned an unexpected Environment ID', outcome='unknown')
+        if 'network' in body:
+            self._remember_applied_policy(instance, self._policy_digest(body['network']))
         return await self._ready_sandbox_info(instance, trace_id=trace_id)
 
     async def _ready_sandbox_info(self, instance: str, *, trace_id: str | None = None) -> SandboxInfo:
@@ -422,6 +544,8 @@ class AdxControlClient:
     def _forget_environment(self, instance: str) -> None:
         self._creates.pop(instance, None)
         self._deletes.pop(instance, None)
+        self._network_applied.pop(instance, None)
+        self._network_pending.pop(instance, None)
 
     async def delete_sandbox(self, sandbox_id: str, *, trace_id: str | None = None) -> None:
         trace_id = _resolve_trace_id(trace_id)
@@ -438,6 +562,16 @@ class AdxControlClient:
 
     async def invoke(self, environment: str, action: str, args: dict, *, trace_id: str | None = None) -> dict:
         rid = 'invoke-' + uuid.uuid4().hex
+        with trace_operation(
+            'adx.control.invoke',
+            attributes={'adx.action': action, 'adx.environment': environment},
+        ) as operation:
+            if operation is not None:
+                operation.set_attribute('adx.request_id', rid)
+            return await self._invoke_impl(environment, action, args, rid, trace_id, operation)
+
+    async def _invoke_impl(self, environment: str, action: str, args: dict, rid: str,
+                           trace_id: str | None, operation: Any) -> dict:
         try:
             response = await self.http.post(
                 urljoin(self.config.ingress_url, f'/direct/{quote(environment, safe="")}/invoke'),
@@ -446,6 +580,8 @@ class AdxControlClient:
             )
         except httpx.RequestError as exc:
             raise AdxControlError('ADX operation outcome is unknown; operation was not replayed') from exc
+        if operation is not None:
+            operation.set_attribute('http.response.status_code', response.status_code)
         try:
             result = response.json()
         except ValueError as exc:
@@ -453,9 +589,20 @@ class AdxControlClient:
         if not isinstance(result, dict):
             raise AdxControlError('Invalid ADX operation response')
         if result.get('error') and response.status_code in (200, 400, 404):
-            message = str(result['error'])
-            missing = 'not found' in message.lower() or 'no such file' in message.lower()
-            raise AdxControlError(message, code='NOT_FOUND' if missing else 'INTERNAL_ERROR')
+            error = result['error']
+            message = str(error.get('message') or result.get('message') or error) if isinstance(error, dict) else str(error)
+            error_code = str(error.get('code') or '') if isinstance(error, dict) else str(result.get('error_code') or '')
+            if error_code.upper() == 'FILE_NOT_FOUND':
+                code = 'file_not_found'
+            elif isinstance(error, dict) and error_code.upper() in ('NOT_FOUND', 'INSTANCE_NOT_FOUND'):
+                code = 'instance_not_found'
+            elif (action.startswith('file.') and response.status_code in (200, 400)
+                  and ('not found' in message.lower() or 'no such file' in message.lower())):
+                # Older Execd file actions report path errors without a structured code.
+                code = 'file_not_found'
+            else:
+                code = error_code or 'INTERNAL_ERROR'
+            raise AdxControlError(message, code=code)
         if response.status_code >= 300:
             raise AdxControlError(f'ADX operation returned HTTP {response.status_code}')
         return result

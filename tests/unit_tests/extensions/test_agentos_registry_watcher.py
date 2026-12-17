@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 
 import pytest
 
@@ -19,7 +20,8 @@ from agent_gateway.extensions.agentos.registry_watcher.decode import (
     decode_record,
     web_svc_port,
 )
-from agent_gateway.common.etcd.client import EtcdKv, EtcdRangeResult
+from agent_gateway.common.etcd.client import EtcdKv
+from tests.unit_tests.extensions._fake_etcd import FakeEtcd
 
 # Registry contract: ``{namespace}/images/image_<sid>`` (no leading slash,
 # ``access_mode`` nested under ``data``).
@@ -45,48 +47,6 @@ def _record(name: str, *, web_svc=None, web=None) -> str:
             "data": {"access_mode": rows},
         }
     )
-
-
-class FakeEtcd:
-    """Minimal stand-in for EtcdJsonClient (prefix range + watch)."""
-
-    def __init__(self) -> None:
-        self.kvs: dict[bytes, bytes] = {}
-        self.revision = 1
-        self.watch_queue: asyncio.Queue[list[EtcdKv] | None] = asyncio.Queue()
-        self.watch_started = asyncio.Event()
-        self.watch_start_revisions: list[int | None] = []
-        self.closed = False
-
-    def _matches(self, key: bytes, range_end: bytes | None) -> list[bytes]:
-        if range_end is None:
-            return [key] if key in self.kvs else []
-        return sorted(item for item in self.kvs if key <= item < range_end)
-
-    async def range(self, key: bytes, *, range_end: bytes | None = None) -> EtcdRangeResult:
-        found = [
-            EtcdKv(key=item, value=self.kvs[item], mod_revision=self.revision)
-            for item in self._matches(key, range_end)
-        ]
-        return EtcdRangeResult(kvs=found, revision=self.revision)
-
-    async def watch_prefix(self, prefix: bytes, *, start_revision: int | None = None):
-        self.watch_start_revisions.append(start_revision)
-        self.watch_started.set()
-        while True:
-            batch = await self.watch_queue.get()
-            if batch is None:
-                return
-            yield batch
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-    def set(self, key: str, value: str) -> None:
-        self.kvs[key.encode()] = value.encode()
-
-    def forget(self, key: str) -> None:
-        self.kvs.pop(key.encode(), None)
 
 
 def _client(fake: FakeEtcd, **kwargs) -> RegistryWatcherClient:
@@ -249,3 +209,49 @@ async def test_watch_loop_repulls_after_stream_ends(monkeypatch):
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
+
+
+async def test_watch_loop_treats_reconcile_as_normal_recycle(monkeypatch, caplog):
+    """A periodic reconcile must not look like a failure to the caller.
+
+    Without dedicated handling the clean stream end hits
+    ``raise RuntimeError("etcd watch stream ended")``, producing a WARNING and a
+    backoff sleep on a perfectly healthy watch.
+    """
+    from agent_gateway.common.etcd.client import EtcdWatchReconciled
+
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.registry_watcher.client._CONNECT_INITIAL_DELAY",
+        0.01,
+    )
+    fake = FakeEtcd()
+    fake.set(_key("dsh"), _record("dsh", web_svc=19101))
+    snaps: list[dict[str, int]] = []
+    reconciles = {"n": 0}
+
+    async def on_change(desired):
+        snaps.append(dict(desired))
+
+    async def watch_prefix(prefix, *, start_revision=None):
+        reconciles["n"] += 1
+        if reconciles["n"] > 2:
+            # Hold the stream open so the test can settle; the yield stays
+            # reachable inside the loop, so this is a real async generator.
+            while True:
+                await asyncio.sleep(3600)
+                yield []
+        raise EtcdWatchReconciled("reconcile")
+
+    monkeypatch.setattr(fake, "watch_prefix", watch_prefix)
+
+    with caplog.at_level(logging.WARNING):
+        task = asyncio.create_task(_client(fake).watch_loop(on_change))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert reconciles["n"] >= 2, "reconcile did not trigger a reconnect"
+    assert snaps, "no full re-read happened"
+    retry_warnings = [r for r in caplog.records if "retry in" in r.getMessage()]
+    assert not retry_warnings, f"reconcile logged as failure: {retry_warnings}"

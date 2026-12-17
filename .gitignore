@@ -23,3 +23,6 @@ logs/
 .local-home/
 # 无用户工作区时运行期在仓库根生成的配置/锁文件
 /config/
+
+# Local design testing material is not versioned.
+/.agents/agent-docs/designs/testing/

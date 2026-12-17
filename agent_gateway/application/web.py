@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Callable
 import inspect
 import logging
+import ssl
 import time
 from typing import Any, TYPE_CHECKING
 
@@ -20,6 +21,7 @@ from e2a.message import (
     TOPIC_STARTERS_READY_EVENT, TOPIC_STARTERS_CONTROL_CHANGED_EVENT,
 )
 from agent_gateway.channel_manager.web.media import normalize_chat_media_attachments
+from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
 from agent_gateway.application.inbound import MessagePreprocessor
 
 logger = logging.getLogger("gateway")
@@ -44,6 +46,8 @@ def assemble_web(
     log_stage: Callable[[str], None],
     auth_service_provider: Callable[[], AuthService] | None = None,
     credential_update_sink: CredentialUpdateSink | None = None,
+    ssl_context: ssl.SSLContext | None = None,
+    web_proxy_listener_ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[Any, asyncio.Event]:
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import register_3rdagent_web_method
     from agent_gateway.channel_manager.web.app_web_handlers import (
@@ -61,10 +65,20 @@ def assemble_web(
         port=web_port,
         path=web_path,
         ws_permessage_deflate=web_ws_deflate,
+        ssl_context=ssl_context,
+        web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
     )
+    from agent_gateway.application.client_policies import (
+        select_attachment_overwrite,
+        select_web_handler_policies,
+        select_web_frame_projector,
+    )
+
     web_channel = WebChannel(
         web_config, _DummyBus(), agent_client=client,
         auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink,
+        frame_projector=select_web_frame_projector(client),
+        attachment_overwrite=select_attachment_overwrite(client),
     )
     register_3rdagent_web_method(web_channel)
 
@@ -130,6 +144,7 @@ def assemble_web(
             cron_controller=cron_controller,
             heartbeat_controller=heartbeat_controller,
             updater_service=updater_service,
+            handler_policies=select_web_handler_policies(client),
         )
     )
 
@@ -154,6 +169,7 @@ def assemble_web(
         # 本地 handler 注册表即本地白名单：不在转发表内的已注册方法留在本地，
         # 其余未知方法默认透传给 AgentServer。视图是实时的，后注册方法同样生效。
         local_methods=web_channel.registered_methods(),
+        unknown_method=UNKNOWN_METHOD_FORWARD,
     )
     channel_manager.register_channel_with_inbound(web_channel, web_norm_and_forward)
 

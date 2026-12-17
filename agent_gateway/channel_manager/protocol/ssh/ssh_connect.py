@@ -3,7 +3,7 @@
 """SshChannel - northbound SSH server channel into MessageHandler.
 
 SSH client -> SshChannel -> MessageHandler (``ssh.relay``) ->
-AgentOS Router / YuanRong southbound PTY relay.
+AgentOS Router / ADX southbound PTY relay.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from agent_gateway.extensions.auth.ssh_key_issuer import AgentOSSshKeyIssuer, Ss
 from agent_gateway.extensions.auth.ssh_key_registry import KeyRegistry
 from agent_gateway.channel_manager.protocol.ssh.config import proxy_config_from_dict
 from agent_gateway.channel_manager.protocol.ssh.server import SSHAgentHooks, SSHProxy
+from agent_gateway.routing.session_sharing import RoutingTarget
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +39,7 @@ class SshRelaySession:
     # Used for AgentOS agent_type selection and southbound exec forwarding.
     command: str | None = None
     # Background southbound relay task (set by AgentOS Router); cancelled on
-    # northbound timeout or disconnect so the YuanRong SSH connection is
+    # northbound timeout or disconnect so the ADX SSH connection is
     # torn down instead of lingering until relay_timeout_sec / TCP timeout.
     relay_task: asyncio.Task[Any] | None = None
 
@@ -356,7 +357,12 @@ class SshChannel(BaseChannel):
         if asyncio.iscoroutine(result):
             await result
 
-    async def send(self, msg: Message) -> None:
+    async def send(
+        self,
+        msg: Message,
+        *,
+        routing_target: RoutingTarget | None = None,
+    ) -> None:
         logger.debug(
             "[SSHChannel] outbound message ignored (PTY relay channel): %s",
             getattr(msg, "id", ""),

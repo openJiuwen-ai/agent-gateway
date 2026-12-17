@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
+from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 
 
 @dataclass(frozen=True)
@@ -364,25 +365,6 @@ _SKILLS_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         bind_session_param=True,
     ),
     WebHttpMappedRoute(
-        "GET", "/skills/enterprise", "skills.enterprise.list",
-        "skills", "企业租户已装技能（Gateway 本地表）",
-        query_keys=_TENANT_QUERY,
-    ),
-    WebHttpMappedRoute(
-        "POST", "/skills/enterprise/actions/install", "skills.enterprise.install",
-        "skills", "企业租户安装",
-        query_keys=_TENANT_QUERY,
-        accept_body=True,
-        bind_session_param=True,
-    ),
-    WebHttpMappedRoute(
-        "POST", "/skills/enterprise/actions/uninstall", "skills.enterprise.uninstall",
-        "skills", "企业租户卸载",
-        query_keys=_TENANT_QUERY,
-        accept_body=True,
-        bind_session_param=True,
-    ),
-    WebHttpMappedRoute(
         "GET", "/skills/marketplace", "skills.marketplace.list",
         "skills", "技能市场列表",
         query_keys=_SKILL_SESSION_QUERY,
@@ -519,25 +501,6 @@ _SKILLS_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     WebHttpMappedRoute(
         "POST", "/skills/actions/update", "skills.update",
         "skills", "更新已安装技能",
-        query_keys=_TENANT_QUERY,
-        accept_body=True,
-        bind_session_param=True,
-    ),
-    WebHttpMappedRoute(
-        "GET", "/skills/enterprise/sources", "skills.enterprise.source.providers",
-        "skills", "列出企业技能源",
-        query_keys=_TENANT_QUERY + _SKILL_SESSION_QUERY,
-        bind_session_param=True,
-    ),
-    WebHttpMappedRoute(
-        "GET", "/skills/enterprise/sources/search", "skills.enterprise.source.search",
-        "skills", "搜索企业技能源",
-        query_keys=("source_id", "q", "page", "page_size") + _TENANT_QUERY + _SKILL_SESSION_QUERY,
-        bind_session_param=True,
-    ),
-    WebHttpMappedRoute(
-        "POST", "/skills/enterprise/sources/actions/search", "skills.enterprise.source.search",
-        "skills", "搜索企业技能源（含扩展筛选）",
         query_keys=_TENANT_QUERY,
         accept_body=True,
         bind_session_param=True,
@@ -766,6 +729,71 @@ _PROJECT_QUERY = ("filter", "work_mode", "include_hidden", "limit", "cron_id")
 # 会话归档/恢复/归档列表（企业版 HTTP 默认传输；WebSocket 仍走 register_method）
 _SESSION_LIFECYCLE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/actions/selection", "session.selection.set",
+        "sessions", "持久化会话模型选择（body.model_selection）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+    ),
+    WebHttpMappedRoute(
+        "GET", "/sessions/{session_id}/prompt-suggestions", "prompt_suggestion.get",
+        "sessions", "读当前会话输入框推荐词",
+        path_to_param={"session_id": "session_id"},
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/prompt-suggestions/events", "prompt_suggestion.event",
+        "sessions", "上报推荐词展示/采纳/忽略",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    # 企业 HTTP：缺这些行时 ChatPanel / 设置页会在客户端直接 METHOD_NOT_FOUND。
+    WebHttpMappedRoute(
+        "GET", "/sessions/{session_id}/topic-starters", "topic_starters.get",
+        "sessions", "读当前会话话题推荐卡片",
+        path_to_param={"session_id": "session_id"},
+        bind_session_param=True,
+        # policy_id / project_id 必须透传：缺 policy_id 时 AgentServer 会落入 v4
+        # 历史链路并返回 model_unavailable，欢迎页话题卡片永远出不来。
+        query_keys=(
+            "visit_id", "slate_id", "context_scope", "work_mode",
+            "policy_id", "project_id",
+        ),
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/topic-starters/events", "topic_starters.event",
+        "sessions", "上报话题推荐展示/点击/忽略等事件",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    # SwarmFlow 运行控制（详情面板任务进度的暂停/恢复/停止）：企业 HTTP 传输的
+    # 北向入口，缺行时前端请求 404，控制到不了 AgentServer。南向 rest_map 已有
+    # 同 method 三行（gateway→AgentServer 组装），北向必须成对提供。
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/pause", "swarmflow.pause",
+        "sessions", "暂停 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/resume", "swarmflow.resume",
+        "sessions", "恢复暂停的 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/swarmflow/actions/stop", "swarmflow.stop",
+        "sessions", "停止 swarmflow 运行（body.run_id）",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    # 不挂 status / select_model：那是个人版「话题专用模型」设置（含 api_key 回显），
+    # 企业版模型走 Manager 模板 template_id；个人版仍走 WebSocket 同名 RPC。
+    WebHttpMappedRoute(
         "POST", "/sessions/actions/archive", "session.archive",
         "sessions", "归档会话（body.session_ids）",
         accept_body=True,
@@ -975,9 +1003,36 @@ _MCP_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         accept_body=True, query_keys=_TENANT_QUERY,
     ),
     WebHttpMappedRoute(
+        "POST", "/mcp/actions/import-local", "mcp.import_local",
+        "mcp", "导入本地 MCP 包",
+        accept_body=True, query_keys=_TENANT_QUERY,
+    ),
+    WebHttpMappedRoute(
         "POST", "/mcp/actions/save-credentials", "mcp.save_credentials",
         "mcp", "保存 MCP 凭证",
         accept_body=True, query_keys=_TENANT_QUERY,
+    ),
+)
+
+# 统一资产导入导出（专家/专家团/技能等）：包体经 /file-api/assets/upload-temp
+# 上传、/file-api/download 短效链接下载；此处只挂控制面 RPC。
+# HTTP 北向仅企业版挂载（mapped_routes_for_edition + _ENTERPRISE_HTTP_ONLY_ASSET_METHODS）；
+# 与 ENTERPRISE_TEAM_CONTROL_METHODS 分离（资产传输方法不进 team 控制面集合）。
+# assets.stage_local 有意不挂：HTTP 北向不暴露本机路径暂存。
+_ENTERPRISE_HTTP_ONLY_ASSET_METHODS = frozenset({
+    "assets.export",
+    "assets.import",
+})
+_ASSET_TRANSFER_ROUTES: tuple[WebHttpMappedRoute, ...] = (
+    WebHttpMappedRoute(
+        "POST", "/assets/export", "assets.export",
+        "assets", "导出资产包（返回短效 download_url）",
+        accept_body=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/assets/import", "assets.import",
+        "assets", "从受控暂存导入资产包",
+        accept_body=True,
     ),
 )
 
@@ -989,6 +1044,7 @@ WORKSPACE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *_MCP_ROUTES,
     *_HARNESS_ROUTES,
     *WORKSPACE_FILE_ROUTES,
+    *_ASSET_TRANSFER_ROUTES,
 )
 
 _TEAM_ROUTES: tuple[WebHttpMappedRoute, ...] = (
@@ -1081,21 +1137,41 @@ _TEAM_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     ),
 )
 
+_ASSET_PUBLISH_ROUTES: tuple[WebHttpMappedRoute, ...] = (
+    WebHttpMappedRoute("GET", "/marketplace/auth-mode", "marketplace.auth_mode", "marketplace", "发布鉴权模式"),
+    *(
+        WebHttpMappedRoute(
+            "POST", ASSET_PUBLISH_PATHS[method], method, "marketplace", summary, accept_body=True,
+        )
+        for method, summary in (
+            ("assets.publish.describe", "读取发布信息"),
+            ("assets.publish.prepare", "准备发布包"),
+            ("assets.publish.commit", "提交发布"),
+            ("assets.publish.status", "查询发布状态"),
+            ("assets.publish.records", "查询发布记录"),
+            ("assets.publish.local_status", "查询本地发布状态"),
+        )
+    ),
+)
+
+
 # All table-driven routes. Core chat/session routes stay hand-written in web_http_routes.py.
 MAPPED_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *SETTINGS_ROUTES,
     *WORKSPACE_ROUTES,
     *_TEAM_ROUTES,
+    *_ASSET_PUBLISH_ROUTES,
 )
 
 
 def mapped_routes_for_edition(*, enterprise: bool) -> tuple[WebHttpMappedRoute, ...]:
     routes = MAPPED_ROUTES
     if not enterprise:
+        hidden = ENTERPRISE_TEAM_CONTROL_METHODS | _ENTERPRISE_HTTP_ONLY_ASSET_METHODS
         return tuple(
             route
             for route in routes
-            if route.rpc_method not in ENTERPRISE_TEAM_CONTROL_METHODS
+            if route.rpc_method not in hidden
         )
     from agent_gateway.enterprise.capabilities.experts.http_routes import northbound_routes
 
@@ -1123,6 +1199,7 @@ CORE_ROUTE_CATALOG: tuple[tuple[str, str, str, str], ...] = (
     ("POST", "/chat/resume", "chat.resume", "恢复中断对话"),
     ("POST", "/chat/{session_id}/actions/interrupt", "chat.interrupt", "中断生成"),
     ("POST", "/chat/{session_id}/actions/user_answer", "chat.user_answer", "回答 Agent 追问"),
+    ("POST", "/chat/{session_id}/actions/swarmflow-reply", "chat.swarmflow_reply", "SwarmFlow 人工轮回复"),
 )
 
 

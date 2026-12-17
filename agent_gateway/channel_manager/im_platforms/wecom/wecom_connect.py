@@ -26,12 +26,16 @@ from agent_gateway.channel_manager.base import (
 from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.group_ack import (
     DEFAULT_GROUP_ACK,
     generate_group_ack_text,
     normalize_group_ack_text,
 )
-from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.inbound_pipeline import (
+    InboundAdmission,
+    build_inbound_message,
+)
 from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
 from agent_gateway.channel_manager.im_platforms.thinking_content import (
     is_thinking_only_content,
@@ -101,7 +105,7 @@ class WecomChannel(BaseChannel):
         self._message_callback: Callable[[Message], None] | None = None
         self._connect_task: asyncio.Task | None = None
         self._pending_streams: dict[str, dict[str, Any]] = {}
-        self._message_deduplicator = MessageDeduplicator()
+        self._inbound_admission = InboundAdmission()
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._pending_message_batches: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_message_lock = asyncio.Lock()
@@ -110,7 +114,7 @@ class WecomChannel(BaseChannel):
         self._stopping = False
         self._stream_text_buffers: dict[str, str] = {}
         self._stream_completed_requests: set[str] = set()
-        self._message_storage = MessageStore(api_client=None)
+        self._message_storage = MessageStore()
         self._im_platform_adapter: Any = im_platform_adapter
         # 文件服务
         self._file_service: Any = None
@@ -753,7 +757,7 @@ class WecomChannel(BaseChannel):
                     metadata["principal_user_id"] = principal_id
                     metadata["dm_pending_interaction_id"] = pi.interaction_id
 
-                    resume_msg = Message(
+                    msg = Message(
                         id=f"{self.name}:resume:{int(time.time() * 1000)}",
                         type="req",
                         channel_id=self.name,
@@ -768,34 +772,32 @@ class WecomChannel(BaseChannel):
                         enable_memory=self.config.enable_memory,
                         enable_streaming=False,
                     )
-                    if self._message_callback:
-                        self._message_callback(resume_msg)
-                    else:
-                        await self.bus.route_user_message(resume_msg)
+                    await dispatch_inbound_message(
+                        msg,
+                        router=self.bus,
+                        callback=self._message_callback,
+                    )
                     return
 
         effective_group_digital_avatar = self.config.group_digital_avatar and is_group_chat
-        msg = Message(
-            id=metadata.get("message_id") or f"wecom_{int(time.time() * 1000)}",
-            type="req",
+        msg = build_inbound_message(
             channel_id=self.name,
+            message_id=metadata.get("message_id") or f"wecom_{int(time.time() * 1000)}",
             session_id=chat_id,
-            params={"content": content, "query": content},
-            timestamp=time.time(),
-            ok=True,
-            req_method=ReqMethod.CHAT_SEND,
+            content=content,
+            metadata=metadata,
             is_stream=is_stream,
             chat_id=chat_id,
-            metadata=metadata,
             group_digital_avatar=effective_group_digital_avatar,
             enable_memory=self.config.enable_memory,
             enable_streaming=msg_enable_streaming,
         )
 
-        if self._message_callback:
-            self._message_callback(msg)
-        else:
-            await self.bus.route_user_message(msg)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     async def _handle_incoming_message(self, frame: dict) -> None:
         """处理 SDK 收到的消息，转换为 jiuwenswarm Message 并分发。"""
@@ -817,10 +819,9 @@ class WecomChannel(BaseChannel):
             )
             return
 
-        if self._message_deduplicator.is_duplicate(req_id or chatid):
+        if self._inbound_admission.reject_duplicate(req_id or chatid):
             logger.debug("[WecomChannel] 消息去重: message_id=%s", req_id)
             return
-
         if not self.is_allowed(chatid):
             logger.warning("[WecomChannel] 发送者 %s 未被允许", chatid)
             return
@@ -1737,10 +1738,11 @@ class WecomChannel(BaseChannel):
             },
         )
 
-        if self._message_callback:
-            self._message_callback(msg)
-        else:
-            await self.bus.route_user_message(msg)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     # ==================== 文件发送方法 ====================
 

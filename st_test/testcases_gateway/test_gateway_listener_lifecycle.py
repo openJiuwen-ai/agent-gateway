@@ -24,6 +24,7 @@ from testcases_support.process import (
     stop_process,
     wait_tcp,
 )
+from tests._support.contract_snapshot import assert_contract_baseline
 
 
 @pytest.fixture(autouse=True)
@@ -135,6 +136,7 @@ def test_gateway_listener_lifecycle_with_live_connections_and_restart(
             assert ack["payload"]["protocol_version"] == "1.0"
         assert first_acks[1]["payload"]["transport"] == "tui"
         assert first_acks[2]["payload"]["transport"] == "acp"
+        assert_contract_baseline("listener_connection_acks", first_acks)
 
         first.send_signal(signal.SIGTERM)
         try:

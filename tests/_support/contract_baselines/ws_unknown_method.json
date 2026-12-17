@@ -1,0 +1,63 @@
+{
+  "e2a": {
+    "a2a_metadata": {},
+    "acp_meta": {},
+    "agent_ref": null,
+    "auth": null,
+    "channel": "web",
+    "channel_context": {
+      "app_id": "default",
+      "auth_session": "",
+      "method": "no.such.method",
+      "query": {},
+      "user_id": null,
+      "ws_id": "<dynamic>"
+    },
+    "chat_id": null,
+    "context_id": null,
+    "correlation_id": null,
+    "expected_output_modes": [],
+    "ext_method": null,
+    "identity_origin": "user",
+    "is_stream": false,
+    "jsonrpc_id": null,
+    "message_id": null,
+    "method": "no.such.method",
+    "params": {},
+    "protocol_version": "1.0",
+    "provenance": {
+      "converted_at": null,
+      "converter": null,
+      "details": {},
+      "source_protocol": "e2a"
+    },
+    "request_id": "st-unknown",
+    "session_id": "<generated-session>",
+    "session_update_kind": null,
+    "source_agent_id": null,
+    "task_id": null,
+    "timestamp": "<dynamic>",
+    "traceparent": null,
+    "user_id": null
+  },
+  "frames": [
+    {
+      "event": "client.declarations",
+      "payload": {
+        "clientProtocolVersion": 1,
+        "connectionEpoch": "<dynamic>",
+        "gatewayInstanceId": "<dynamic>",
+        "packages": []
+      },
+      "type": "event"
+    },
+    {
+      "id": "st-unknown",
+      "ok": true,
+      "payload": {
+        "echo_method": "no.such.method"
+      },
+      "type": "res"
+    }
+  ]
+}

@@ -1,7 +1,8 @@
+import asyncio
 import time
 
 import pytest
-from e2a.message import EventType, Message
+from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.protocol.a2a.a2a_connect import (
     A2A_THOUGHT_METADATA_KEY,
@@ -9,12 +10,8 @@ from agent_gateway.channel_manager.protocol.a2a.a2a_connect import (
     A2AChannelConfig,
     _A2AAgentExecutor,
 )
-
-
-class DummyBus:
-    @staticmethod
-    async def publish_user_messages(msg):
-        return None
+from tests._support.contract_snapshot import assert_contract_baseline
+from tests.unit_tests.channel._dummy_bus import DummyBus
 
 
 class DummyPart:
@@ -76,6 +73,7 @@ def test_map_a2a_parts_to_params_text_and_files():
     # raw-only part should still produce a normalized synthetic filename.
     assert files[2]["filename"] == "a2a_part_3"
     assert files[2]["raw"] == "opaque-bytes"
+    assert_contract_baseline("a2a_parts", {"query": query, "files": files})
 
 
 def test_message_to_a2a_parts_filters_completion_sentinel_text():
@@ -173,6 +171,35 @@ def test_is_terminal_message_rules():
     assert A2AChannel.is_terminal_message(non_terminal) is False
 
 
+def test_message_to_a2a_parts_maps_file_parts():
+    pytest.importorskip("a2a.types")
+
+    file_msg = Message(
+        id="file-1",
+        type="event",
+        channel_id="a2a",
+        session_id="s1",
+        params={},
+        timestamp=time.time(),
+        ok=True,
+        payload={
+            "files": [
+                {
+                    "name": "doc.txt",
+                    "type": "text/plain",
+                    "uri": "https://example.com/doc.txt",
+                }
+            ]
+        },
+        event_type=EventType.CHAT_FINAL,
+    )
+    file_parts = A2AChannel.message_to_a2a_parts(file_msg, fallback_to_text=False)
+    assert len(file_parts) == 1
+    assert file_parts[0].url == "https://example.com/doc.txt"
+    assert file_parts[0].filename == "doc.txt"
+    assert file_parts[0].media_type == "text/plain"
+
+
 @pytest.mark.asyncio
 async def test_dispatch_a2a_request_requires_on_message_callback():
     channel = build_channel()
@@ -224,6 +251,20 @@ async def test_dispatch_a2a_request_and_send_queue_roundtrip():
     await channel.send(inbound)
     queued = await pending.queue.get()
     assert queued.payload["content"] == "ok"
+    assert_contract_baseline(
+        "a2a_dispatch_roundtrip",
+        {
+            "outbound": {
+                "id": outbound.id,
+                "type": outbound.type,
+                "channel_id": outbound.channel_id,
+                "session_id": outbound.session_id,
+                "params": outbound.params,
+                "metadata": outbound.metadata,
+            },
+            "inbound": queued.payload,
+        },
+    )
 
 
 @pytest.mark.asyncio
@@ -437,6 +478,8 @@ def _thought_status_updates(events) -> list:
 
 @pytest.mark.asyncio
 async def test_executor_streams_reasoning_as_thought_status_updates_by_default():
+    from google.protobuf.json_format import MessageToDict
+
     pytest.importorskip("a2a.types")
     from a2a.types import TaskArtifactUpdateEvent
 
@@ -452,6 +495,10 @@ async def test_executor_streams_reasoning_as_thought_status_updates_by_default()
     thought_parts = list(thought_updates[0].status.message.parts)
     assert thought_parts[0].text == "let me think"
     assert dict(thought_parts[0].metadata)[A2A_THOUGHT_METADATA_KEY] is True
+    assert_contract_baseline(
+        "a2a_task_stream",
+        [MessageToDict(event) for event in event_queue.events],
+    )
 
 
 @pytest.mark.asyncio
@@ -500,3 +547,84 @@ async def test_executor_terminal_reasoning_chunk_does_not_leak_into_artifact():
         if not isinstance(e, TaskArtifactUpdateEvent)
     ]
     assert TaskState.TASK_STATE_COMPLETED in final_states
+
+
+@pytest.mark.asyncio
+async def test_executor_times_out_when_terminal_message_never_arrives():
+    pytest.importorskip("a2a.types")
+    from a2a.types import TaskState, TaskStatusUpdateEvent
+
+    channel = A2AChannel(
+        A2AChannelConfig(enabled=False, request_timeout_sec=0.05),
+        DummyBus(),
+    )
+    sent: list[Message] = []
+
+    async def on_message(msg: Message):
+        sent.append(msg)
+
+    channel.on_message(on_message)
+    event_queue = _FakeEventQueue()
+    await _A2AAgentExecutor(channel).execute(_FakeContext(), event_queue)
+
+    assert event_queue.closed is True
+    statuses = [e for e in event_queue.events if isinstance(e, TaskStatusUpdateEvent)]
+    assert statuses[-1].status.state == TaskState.TASK_STATE_FAILED
+    assert "timed out" in statuses[-1].status.message.parts[0].text
+    assert [msg.req_method for msg in sent] == [ReqMethod.CHAT_SEND, ReqMethod.CHAT_CANCEL]
+    assert channel._pending == {}
+
+
+@pytest.mark.asyncio
+async def test_executor_idle_timeout_restarts_on_non_terminal_stream():
+    pytest.importorskip("a2a.types")
+    from a2a.types import TaskState, TaskStatusUpdateEvent
+
+    channel = A2AChannel(
+        A2AChannelConfig(enabled=False, request_timeout_sec=0.1),
+        DummyBus(),
+    )
+    template = _make_message(
+        payload={"content": "partial"},
+        event_type=EventType.CHAT_DELTA,
+    )
+    stop_pump = asyncio.Event()
+    pump_task: asyncio.Task | None = None
+
+    async def on_message(msg: Message):
+        nonlocal pump_task
+        if msg.req_method != ReqMethod.CHAT_SEND:
+            return
+
+        async def pump():
+            while not stop_pump.is_set():
+                await asyncio.sleep(0.02)
+                await channel.send(Message(**{**template.__dict__, "id": msg.id}))
+
+        pump_task = asyncio.create_task(pump())
+
+    channel.on_message(on_message)
+    event_queue = _FakeEventQueue()
+    executor_task = asyncio.create_task(
+        _A2AAgentExecutor(channel).execute(_FakeContext(), event_queue)
+    )
+    try:
+        await asyncio.sleep(0.3)
+        assert executor_task.done() is False
+        stop_pump.set()
+        if pump_task is not None:
+            await pump_task
+        await asyncio.wait_for(executor_task, timeout=0.5)
+    finally:
+        stop_pump.set()
+        if pump_task is not None and not pump_task.done():
+            pump_task.cancel()
+            await asyncio.gather(pump_task, return_exceptions=True)
+        if not executor_task.done():
+            executor_task.cancel()
+            await asyncio.gather(executor_task, return_exceptions=True)
+
+    assert event_queue.closed is True
+    statuses = [e for e in event_queue.events if isinstance(e, TaskStatusUpdateEvent)]
+    assert statuses[-1].status.state == TaskState.TASK_STATE_FAILED
+    assert channel._pending == {}

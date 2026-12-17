@@ -5,12 +5,23 @@
 import re
 
 
+_THINK_BLOCK_RE: re.Pattern[str] = re.compile(
+    r"<think>[\s\S]*?</think>",
+    re.IGNORECASE,
+)
+_TRAILING_THINK_RE: re.Pattern[str] = re.compile(
+    r"<think>[\s\S]*$",
+    re.IGNORECASE,
+)
+_THINKING_PLACEHOLDER_RE: re.Pattern[str] = re.compile(r"[.\uFF0E\u3002\u2026\s]+")
+
+
 def strip_think_tags(text: object) -> str:
     """Remove complete and trailing unclosed think blocks from response text."""
     if not isinstance(text, str):
         return ""
-    text = re.sub(r"<think>[\s\S]*?</think>", "", text, flags=re.IGNORECASE)
-    return re.sub(r"<think>[\s\S]*$", "", text, flags=re.IGNORECASE)
+    text = _THINK_BLOCK_RE.sub("", text)
+    return _TRAILING_THINK_RE.sub("", text)
 
 
 def is_thinking_only_content(text: object) -> bool:
@@ -18,4 +29,4 @@ def is_thinking_only_content(text: object) -> bool:
     if not isinstance(text, str):
         return True
     stripped = text.strip()
-    return not stripped or re.fullmatch(r"[.\uFF0E\u3002\u2026\s]+", stripped) is not None
+    return not stripped or _THINKING_PLACEHOLDER_RE.fullmatch(stripped) is not None

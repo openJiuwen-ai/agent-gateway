@@ -3,11 +3,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from agent_gateway.config.permissions.repository import PermissionsConfigRepository
-from agent_gateway.storage.async_bridge import run_awaitable
+from agent_gateway.storage.async_bridge import schedule_awaitable
 
 _repo: PermissionsConfigRepository | None = None
 
@@ -28,12 +27,7 @@ def clear_permissions_config_repository() -> None:
 
 
 def schedule_permissions_config(awaitable: Any) -> None:
-    try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        run_awaitable(awaitable)
-        return
-    loop.create_task(awaitable)
+    schedule_awaitable(awaitable)
 
 
 async def update_permissions_enabled_in_config(value: bool) -> None:

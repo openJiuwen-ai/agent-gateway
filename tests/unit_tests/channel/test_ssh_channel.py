@@ -6,6 +6,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from e2a.message import Message
 
 from agent_gateway.channel_manager.protocol.ssh.config import proxy_config_from_dict
 from agent_gateway.extensions.auth.ssh_key_registry import (
@@ -308,6 +309,27 @@ def test_issue_ephemeral_key_registers_fingerprint():
     assert entry.user_id == "u1"
     assert entry.source == "tui_switch"
     assert entry.session_id == "sess-9"
+
+
+@pytest.mark.asyncio
+async def test_send_accepts_routing_target_keyword():
+    channel = SshChannel(
+        SshChannelConfig(enabled=True),
+        router=SimpleNamespace(),
+        key_registry=KeyRegistry(),
+    )
+    msg = Message(
+        id="ssh_out_1",
+        type="res",
+        channel_id="ssh",
+        session_id="sess-1",
+        params={},
+        timestamp=time.time(),
+        ok=True,
+    )
+    # SessionDispatcher fans out with ``routing_target=``; the PTY relay
+    # channel ignores the payload but must accept the keyword.
+    await channel.send(msg, routing_target=SimpleNamespace(intent="private"))
 
 
 @pytest.mark.asyncio

@@ -5,11 +5,14 @@ from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,
     IndexDefinition,
     TableDefinition,
+    with_reserve_columns,
 )
+
+from agent_gateway.storage.revision import POLL_REVISION_TABLES as POLL_REVISION_TABLES
 
 CHANNEL_CONFIG_TABLE_DEF = TableDefinition(
     table_name="channel_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -40,7 +43,7 @@ CHANNEL_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["channel_id"], unique=True),
     ],
@@ -48,7 +51,7 @@ CHANNEL_CONFIG_TABLE_DEF = TableDefinition(
 
 LOG_MASKING_RULE_TABLE_DEF = TableDefinition(
     table_name="log_masking_rule",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -80,15 +83,37 @@ LOG_MASKING_RULE_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["rule_id"], unique=True),
     ],
 )
 
+CONTENT_MASKING_CONFIG_TABLE_DEF = TableDefinition(
+    table_name="content_masking_config",
+    columns=with_reserve_columns([
+        ColumnDefinition(
+            "id",
+            "integer",
+            primary_key=True,
+            autoincrement=True,
+            nullable=False,
+        ),
+        ColumnDefinition("enabled", "boolean", nullable=False, default=False),
+        # 网页出站脱敏规则：``[{"title": str, "pattern": str}]``，与个人版
+        # config.yaml::sensitive_mask.rules 同构。
+        ColumnDefinition("rules", "json", nullable=False),
+        ColumnDefinition("source", "string", length=16, nullable=False, default="manager"),
+        ColumnDefinition("revision", "integer", nullable=False, default=1),
+        ColumnDefinition("created_at", "datetime", nullable=False),
+        ColumnDefinition("updated_at", "datetime", nullable=False),
+    ]),
+    indexes=[],
+)
+
 LOGGING_CONFIG_TABLE_DEF = TableDefinition(
     table_name="logging_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -102,16 +127,18 @@ LOGGING_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("channel", "string", length=16, nullable=True),
         ColumnDefinition("agent_server", "string", length=16, nullable=True),
         ColumnDefinition("full", "string", length=16, nullable=True),
+        # openjiuwen core 根级别。不参与 gateway / agent_server 文件级别。
+        ColumnDefinition("harness", "string", length=16, nullable=True),
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 TASK_MEMORY_CONFIG_TABLE_DEF = TableDefinition(
     table_name="task_memory_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -128,13 +155,13 @@ TASK_MEMORY_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("summary_algo", "string", length=64, nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 MEMORY_CONFIG_TABLE_DEF = TableDefinition(
     table_name="memory_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -147,15 +174,13 @@ MEMORY_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
-# 高级配置合集表：管理面下发的 agent 级开关/段配置（对应本地 config.yaml 同名键）。
-# 一行绑定一个 agent_template；复杂段用 JSON，扩展字段进 data。
-ADVANCED_CONFIG_TABLE_DEF = TableDefinition(
-    table_name="advanced_config",
-    columns=[
+CLUSTER_IDENTITY_TABLE_DEF = TableDefinition(
+    table_name="cluster_identity",
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -163,57 +188,21 @@ ADVANCED_CONFIG_TABLE_DEF = TableDefinition(
             autoincrement=True,
             nullable=False,
         ),
-        ColumnDefinition(
-            "agent_template_id",
-            "string",
-            length=100,
-            nullable=False,
-        ),
-        ColumnDefinition(
-            "progressive_tool_enabled",
-            "boolean",
-            nullable=False,
-            default=True,
-        ),
-        ColumnDefinition(
-            "progressive_tool_optimize",
-            "boolean",
-            nullable=False,
-            default=False,
-        ),
-        # 对应 config.yaml: a4p.enabled
-        ColumnDefinition(
-            "a4p_enabled",
-            "boolean",
-            nullable=False,
-            default=False,
-        ),
-        ColumnDefinition(
-            "auto_memory_enabled",
-            "boolean",
-            nullable=False,
-            default=False,
-        ),
-        # 对应 config.yaml: kv_cache_affinity_config.enable_kv_cache_affinity
-        ColumnDefinition(
-            "enable_kv_cache_affinity",
-            "boolean",
-            nullable=False,
-            default=False,
-        ),
-        # 预留扩展：后续高级配置可先塞进 data，再按需升列
+        # 一库一行：本 Gateway 库即一个集群，不再另加实例隔离列。
+        ColumnDefinition("cluster_id", "string", length=64, nullable=False),
+        ColumnDefinition("cluster_name", "string", length=128, nullable=False, default=""),
+        ColumnDefinition("namespace", "string", length=64, nullable=False, default="default"),
+        ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
-    indexes=[
-        IndexDefinition(["agent_template_id"], unique=True),
-    ],
+    ]),
+    indexes=[],
 )
 
 CRON_POLICY_TABLE_DEF = TableDefinition(
     table_name="cron_policy",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -225,13 +214,13 @@ CRON_POLICY_TABLE_DEF = TableDefinition(
         ColumnDefinition("max_jobs_per_user", "integer", nullable=False, default=5),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 AUDIT_LOG_CONFIG_TABLE_DEF = TableDefinition(
     table_name="audit_log_config",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -262,13 +251,13 @@ AUDIT_LOG_CONFIG_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[],
 )
 
 USER_PREFERENCE_TABLE_DEF = TableDefinition(
     table_name="user_preference",
-    columns=[
+    columns=with_reserve_columns([
         ColumnDefinition(
             "id",
             "integer",
@@ -289,17 +278,8 @@ USER_PREFERENCE_TABLE_DEF = TableDefinition(
         ColumnDefinition("revision", "integer", nullable=False, default=1),
         ColumnDefinition("created_at", "datetime", nullable=False),
         ColumnDefinition("updated_at", "datetime", nullable=False),
-    ],
+    ]),
     indexes=[
         IndexDefinition(["user_id"], unique=True),
     ],
 )
-
-# config_poll 用 revision 发现变更。更新由数据库执行 revision = revision + 1。
-# user_preference 不进此集合：禁止全表 poll，由懒缓存点查同步（见 UserPreferenceService）。
-POLL_REVISION_TABLES = frozenset({
-    CHANNEL_CONFIG_TABLE_DEF.table_name,
-    LOG_MASKING_RULE_TABLE_DEF.table_name,
-    LOGGING_CONFIG_TABLE_DEF.table_name,
-    AUDIT_LOG_CONFIG_TABLE_DEF.table_name,
-})

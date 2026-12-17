@@ -65,6 +65,30 @@ _TRACESTATE_MEMBER = re.compile(
     r"=([\x20-\x2b\x2d-\x3c\x3e-\x7e]{0,255}[\x21-\x2b\x2d-\x3c\x3e-\x7e])",
 )
 
+# Span name for one accepted request; the plane sampler keys off it.
+_REQUEST_SPAN_NAME = "gw.session.message"
+
+
+# Control-plane RPCs that must never open a sampled trace: page bootstrap,
+# polling, listing, connection lifecycle. Everything else is user work and
+# stays sampled so real user turns are never silently dropped.
+CONTROL_PLANE_TRACE_METHODS = frozenset({
+    "command.goal",
+    "command.status",
+    "webui.connection.closed",
+    "models.list",
+    "session.get_metadata",
+    "session.list",
+    "session.switch",
+    "skills.list",
+    "mcp.list",
+    "agents.list",
+    "config.get",
+    "history.get",
+    "project.list",
+    "project.get_sessions",
+})
+
 
 def create_request_id_generator() -> object:
     """Use a supplied root trace ID only during request span creation."""
@@ -82,7 +106,9 @@ def create_request_id_generator() -> object:
 def _create_request_sampler() -> object:
     """Apply the server root policy to browser parents, regardless of flags."""
     from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
-    from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ALWAYS_ON, ParentBased, TraceIdRatioBased
+    from opentelemetry.sdk.trace.sampling import (
+        ALWAYS_OFF, ALWAYS_ON, Decision, ParentBased, Sampler, SamplingResult, TraceIdRatioBased,
+    )
 
     name = os.environ.get("OTEL_TRACES_SAMPLER", "parentbased_always_on").lower()
     if name in ("always_on", "parentbased_always_on"):
@@ -90,7 +116,12 @@ def _create_request_sampler() -> object:
     elif name in ("always_off", "parentbased_always_off"):
         root = ALWAYS_OFF
     elif name in ("traceidratio", "parentbased_traceidratio"):
-        rate = float(os.environ.get("OTEL_TRACES_SAMPLER_ARG", "1.0"))
+        try:
+            rate = float(os.environ.get("OTEL_TRACES_SAMPLER_ARG", "1.0"))
+        except ValueError as exc:
+            raise ValueError(
+                "OTEL_TRACES_SAMPLER_ARG must be a number between 0 and 1"
+            ) from exc
         if not 0 <= rate <= 1:
             raise ValueError("Invalid gateway trace sampling ratio")
 
@@ -107,7 +138,56 @@ def _create_request_sampler() -> object:
         root = ServerRatioSampler(rate)
     else:
         raise ValueError("Unsupported gateway trace sampler")
-    return ParentBased(root, remote_parent_sampled=root, remote_parent_not_sampled=root)
+
+    class PlaneSampler(Sampler):
+        """Cap control-plane RPCs so they can never open a sampled trace.
+
+        Only conversation methods carry a user turn, so only they may reach a
+        sampled root. Control-plane RPCs keep whatever the configured policy
+        allows up to RECORD_ONLY: a span that is still recorded locally, so
+        operators keep attributes, events and a usable parent context, but is
+        never exported and propagates an unsampled context, so ParentBased
+        samplers downstream skip the whole trace instead of recording spans
+        whose parent was never exported. An operator policy that records
+        nothing stays untouched.
+
+        Southbound spans are deliberately left alone. Capping parentless ADX
+        roots looks like a cheap way to hide background polling, but sandbox
+        creation also runs detached, so the rule removed ADX spans from real
+        user traces while saving only a handful of traces per interval.
+        """
+
+        def __init__(self, delegate: object) -> None:
+            self._delegate = delegate
+
+        def should_sample(
+            self, parent_context: object, trace_id: int, name: str,
+            kind: object | None = None, attributes: dict | None = None,
+            links: object | None = None, trace_state: object | None = None,
+        ) -> object:
+            result = self._delegate.should_sample(
+                parent_context, trace_id, name, kind, attributes, links, trace_state,
+            )
+            if not self._must_stay_unsampled(name, attributes):
+                return result
+            if result.decision == Decision.RECORD_AND_SAMPLE:
+                return SamplingResult(Decision.RECORD_ONLY, result.attributes, result.trace_state)
+            return result
+
+        @staticmethod
+        def _must_stay_unsampled(name: str, attributes: dict | None) -> bool:
+            if name != _REQUEST_SPAN_NAME:
+                return False
+            method = str((attributes or {}).get("method") or "")
+            return bool(method) and method in CONTROL_PLANE_TRACE_METHODS
+
+        def get_description(self) -> str:
+            return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
+
+    plane = PlaneSampler(root)
+    # Browser parents must not decide sampling either: the server owns the
+    # plane decision regardless of the incoming flags.
+    return ParentBased(plane, remote_parent_sampled=plane, remote_parent_not_sampled=plane)
 
 
 def _trace_context_warning(reason: str) -> None:
@@ -627,7 +707,7 @@ def start_request_trace(
             attrs["user_id"] = safe_user_id
         token = _root_trace_id.set(root_trace_id)
         try:
-            span = _runtime.tracer.start_span("gw.session.message", context=parent_context, attributes=attrs)
+            span = _runtime.tracer.start_span(_REQUEST_SPAN_NAME, context=parent_context, attributes=attrs)
         finally:
             _root_trace_id.reset(token)
         if root_trace_id and span.get_span_context().trace_id != root_trace_id:
@@ -686,14 +766,42 @@ def current_response_trace() -> TraceOperation | None:
 def start_gateway_trace(
     name: str, *, attributes: dict | None = None, parent: TraceOperation | None = None,
     root: bool = False, links: list[TraceOperation] | None = None,
+    trace_context: dict | None = None,
 ) -> TraceOperation | None:
-    """Start a Gateway operation with explicit parentage and safe scalar facts."""
+    """Start a Gateway operation with explicit parentage and safe scalar facts.
+
+    ``trace_context`` carries the caller's W3C carrier. A valid ``traceparent``
+    makes this operation a child of the upstream span; otherwise its trace id
+    pins the operation to the caller trace as a root, so southbound requests
+    still keep a real Gateway parent span.
+    """
     if not _runtime or not _runtime.tracer:
         return None
     try:
         from opentelemetry import context, trace
 
         owner = None if root else parent or current_request_trace()
+        upstream_context = None
+        explicit_trace = 0
+        if trace_context:
+            parent_context, supplied_trace, source = _extract_request_context(trace_context)
+            if source == "traceparent":
+                upstream_context = parent_context
+            elif supplied_trace:
+                explicit_trace = supplied_trace
+        pinned = False
+        if upstream_context is not None:
+            owner = None
+        elif explicit_trace:
+            owner_trace = 0
+            if owner is not None:
+                try:
+                    owner_trace = owner.span.get_span_context().trace_id
+                except Exception:
+                    owner_trace = 0
+            if owner_trace != explicit_trace:
+                owner = None
+                pinned = True
         attrs = {key: value for key, value in (attributes or {}).items()
                  if isinstance(value, (str, int, float, bool))}
         user_id = attrs.pop("user_id", "")
@@ -719,10 +827,31 @@ def start_gateway_trace(
                 attrs.setdefault("session_id", session_id)
         sdk_links = [trace.Link(operation.span.get_span_context()) for operation in (links or [])
                      if operation is not None and operation.span.get_span_context().is_valid]
-        span = _runtime.tracer.start_span(
-            name, context=owner.context if owner is not None else context.Context(),
-            attributes=attrs, links=sdk_links,
-        )
+        if upstream_context is not None:
+            span = _runtime.tracer.start_span(
+                name, context=upstream_context, attributes=attrs, links=sdk_links,
+            )
+        elif pinned:
+            token = _root_trace_id.set(explicit_trace)
+            try:
+                span = _runtime.tracer.start_span(
+                    name, context=context.Context(), attributes=attrs, links=sdk_links,
+                )
+            finally:
+                _root_trace_id.reset(token)
+            if span.get_span_context().trace_id != explicit_trace:
+                # A provider without the Gateway id generator cannot honor a
+                # caller trace; keep the operation observable in a new trace.
+                span.end()
+                _trace_context_warning("incompatible_id_generator")
+                span = _runtime.tracer.start_span(
+                    name, context=context.Context(), attributes=attrs, links=sdk_links,
+                )
+        else:
+            span = _runtime.tracer.start_span(
+                name, context=owner.context if owner is not None else context.Context(),
+                attributes=attrs, links=sdk_links,
+            )
         if not span.get_span_context().is_valid:
             span.end()
             return None
@@ -740,10 +869,13 @@ def start_gateway_trace(
 @contextmanager
 def trace_operation(
     name: str, *, attributes: dict | None = None, root: bool = False,
-    links: list[TraceOperation] | None = None,
+    links: list[TraceOperation] | None = None, trace_context: dict | None = None,
 ):
     """Observe an existing operation without changing its exception policy."""
-    operation = start_gateway_trace(name, attributes=attributes, root=root, links=links)
+    operation = start_gateway_trace(
+        name, attributes=attributes, root=root, links=links,
+        trace_context=trace_context,
+    )
     if operation is None:
         yield None
         return
@@ -1157,6 +1289,30 @@ def inject_request_headers(headers: dict[str, str]) -> dict[str, str]:
     except Exception:
         logger.debug("Unable to inject gateway HTTP trace", exc_info=True)
         return headers
+
+
+def current_trace_env() -> dict[str, str]:
+    """Return the current W3C trace context as environment variables.
+
+    Child processes (for example an AgentServer launched inside a sandbox)
+    read ``TRACEPARENT`` / ``TRACESTATE`` to continue the same trace.
+    """
+    operation = current_request_trace()
+    if operation is None or operation.finished:
+        return {}
+    try:
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+        carrier: dict[str, str] = {}
+        TraceContextTextMapPropagator().inject(carrier, context=operation.context)
+    except Exception:
+        logger.debug("Unable to expose gateway trace context", exc_info=True)
+        return {}
+    env = {}
+    if carrier.get("traceparent"):
+        env["TRACEPARENT"] = carrier["traceparent"]
+    if carrier.get("tracestate"):
+        env["TRACESTATE"] = carrier["tracestate"]
+    return env
 
 
 def inject_request_trace(envelope) -> None:

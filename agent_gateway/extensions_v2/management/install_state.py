@@ -13,15 +13,14 @@ Gateway-side copy: keep behavior in step with
 
 from __future__ import annotations
 
-import json
 from collections.abc import Collection, Iterable, Sequence
-import tempfile
-import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-import portalocker
+from openjiuwen.core.extension.install_state import InstallState
+
+from agent_gateway.common.extension_packages import STATE_VERSION, save_records, state_path
 
 _LOCK_TIMEOUT = 5.0
 _PACKAGE_STATUSES = {"pending", "active", "standby", "disabled", "failed", "uninstalling"}
@@ -47,6 +46,8 @@ class ExtensionInstallRecord:
     error: str = ""
     #: Content fingerprint used to reject the same id+version with different bytes.
     digest: str = ""
+    #: Hub content update time (Unix ms); 0 when unknown or locally installed.
+    update_time: int = 0
 
     @classmethod
     def from_dict(cls, value: dict) -> "ExtensionInstallRecord | None":
@@ -67,6 +68,7 @@ class ExtensionInstallRecord:
         active = value.get("active")
         enabled = value.get("enabled")
         status = value.get("status")
+        raw_update_time = value.get("update_time")
         return cls(
             package_id=package_id.strip(),
             version=version.strip(),
@@ -80,6 +82,7 @@ class ExtensionInstallRecord:
             status=status if status in _PACKAGE_STATUSES else "active",
             error=text("error"),
             digest=text("digest"),
+            update_time=raw_update_time if isinstance(raw_update_time, int) and raw_update_time > 0 else 0,
         )
 
 
@@ -187,6 +190,8 @@ class ExtensionBundleRecord:
     error: str = ""
     #: True for the one installed version whose members are loaded.
     active: bool = False
+    #: Hub content update time (Unix ms); 0 when unknown or locally installed.
+    update_time: int = 0
 
     @classmethod
     def from_dict(cls, value: dict) -> "ExtensionBundleRecord | None":
@@ -213,6 +218,7 @@ class ExtensionBundleRecord:
         installed_at = value.get("installed_at")
         error = value.get("error")
         active = value.get("active")
+        raw_update_time = value.get("update_time")
         raw_member_records = value.get("member_records")
         parsed_member_records: list[BundleMemberRecord] = []
         if isinstance(raw_member_records, list):
@@ -234,6 +240,7 @@ class ExtensionBundleRecord:
             error=error.strip() if isinstance(error, str) else "",
             # A record written before multi-version bundles existed is active.
             active=active if isinstance(active, bool) else True,
+            update_time=raw_update_time if isinstance(raw_update_time, int) and raw_update_time > 0 else 0,
         )
 
 
@@ -248,24 +255,21 @@ class ExtensionInstallState:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self.shared = InstallState(self.path, timeout=_LOCK_TIMEOUT)
 
     @classmethod
     def for_install_dir(cls, install_dir: Path) -> "ExtensionInstallState":
-        root = Path(install_dir).expanduser().resolve()
-        return cls(root.parent / "extension" / "system_plugin_install_state.json")
+        return cls(state_path(install_dir))
 
     # ── file access ───────────────────────────────────────────────────────
 
     def _load(self) -> tuple[dict[str, ExtensionInstallRecord], dict[str, ExtensionBundleRecord]]:
-        source = self.path
-        if not source.is_file():
-            return {}, {}
-        try:
-            payload = json.loads(source.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}, {}
-        if not isinstance(payload, dict):
-            return {}, {}
+        # Core returns {} only for a missing file. A failed read must stop reconciliation
+        # before it mistakes live packages for uninstalled copies.
+        return self._decode(self.shared.read())
+
+    @staticmethod
+    def _decode(payload: dict) -> tuple[dict[str, ExtensionInstallRecord], dict[str, ExtensionBundleRecord]]:
         packages: dict[str, ExtensionInstallRecord] = {}
         raw_packages = payload.get("packages")
         if isinstance(raw_packages, list):
@@ -286,51 +290,19 @@ class ExtensionInstallState:
                     bundles[_key(record.bundle_id, record.version)] = record
         return packages, bundles
 
-    def _write(
-        self,
-        records: dict[str, ExtensionInstallRecord],
-        bundles: dict[str, ExtensionBundleRecord],
-    ) -> None:
-        payload: dict[str, list[dict]] = {"packages": [asdict(records[key]) for key in sorted(records)]}
-        if bundles:
-            payload["bundles"] = [asdict(bundles[key]) for key in sorted(bundles)]
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.path.parent,
-                prefix=f".{self.path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                temp_path = Path(stream.name)
-                json.dump(payload, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-            for attempt in range(5):
-                try:
-                    temp_path.replace(self.path)
-                    break
-                except OSError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(0.02 * (attempt + 1))
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
-
     def _transaction(self, change) -> object:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
-        with portalocker.Lock(
-            str(lock_path), mode="a+b", timeout=_LOCK_TIMEOUT, check_interval=0.05,
-        ):
-            packages, bundles = self._load()
+        result = None
+
+        def apply(data: dict) -> bool:
+            nonlocal result
+            packages, bundles = self._decode(data)
             result, write = change(packages, bundles)
             if write:
-                self._write(packages, bundles)
-            return result
+                save_records(data, packages, bundles)
+            return write
+
+        self.shared.update(apply)
+        return result
 
     # ── package records ───────────────────────────────────────────────────
 
@@ -342,6 +314,12 @@ class ExtensionInstallState:
         ]
         if not records:
             return None
+        data = self.shared.read()
+        if data.get("schema_version") == STATE_VERSION:
+            last = data.get("last_active_version", {}).get(package_id)
+            return max(records, key=lambda item: (
+                item.active, item.enabled, item.version == last, _version_text_key(item.version),
+            ))
         return max(records, key=_record_preference)
 
     def record_snapshot(self) -> tuple[Collection[ExtensionInstallRecord], Collection[ExtensionBundleRecord]]:
@@ -411,6 +389,7 @@ class ExtensionInstallState:
                 status="active",
                 error="",
                 digest=updated.digest or (previous.digest if previous else ""),
+                update_time=updated.update_time or (previous.update_time if previous else 0),
             )
             return None, True
 
@@ -436,6 +415,7 @@ class ExtensionInstallState:
                     status=status if status in _PACKAGE_STATUSES else record.status,
                     error=error,
                     digest=record.digest,
+                    update_time=record.update_time,
                 )
                 changed = True
             return None, changed
@@ -796,6 +776,7 @@ class ExtensionInstallState:
                 installed_at=record.installed_at or (previous.installed_at if previous else "") or _timestamp(),
                 error=record.error,
                 active=record.active or (previous.active if previous else False),
+                update_time=record.update_time or (previous.update_time if previous else 0),
             )
             return None, True
 
@@ -879,6 +860,7 @@ def _with_defaults(record: ExtensionInstallRecord) -> ExtensionInstallRecord:
         status=record.status if record.status in _PACKAGE_STATUSES else "active",
         error=record.error,
         digest=record.digest,
+        update_time=record.update_time,
     )
 
 
@@ -896,6 +878,7 @@ def _retired(record: ExtensionInstallRecord) -> ExtensionInstallRecord:
         status=record.status,
         error=record.error,
         digest=record.digest,
+        update_time=record.update_time,
     )
 
 
@@ -913,6 +896,7 @@ def _updated(previous: ExtensionInstallRecord, record: ExtensionInstallRecord) -
         status=record.status if record.status in _PACKAGE_STATUSES else previous.status,
         error=record.error,
         digest=record.digest or previous.digest,
+        update_time=record.update_time or previous.update_time,
     )
 
 

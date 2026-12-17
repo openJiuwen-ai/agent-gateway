@@ -21,6 +21,7 @@ from uuid import uuid4
 from openjiuwen.core.events import Event, EventHandlerOps, EventHandlerOpsBuilder, SessionContext
 
 from agent_gateway.extensions_v2.event_types.matching import match_pattern_subset
+from agent_gateway.extensions_v2.handler_ops import make_ops_build_handler
 from agent_gateway.extensions_v2.models import (
     EVENT_UI_APPEARANCE, EVENT_UI_DOWNLOAD, EVENT_UI_SPLASH_PREVIEW,
     GatewayRequestInput, GatewayRequestOutput, WEBUI_DISPATCH_METHOD, gateway_session_id,
@@ -786,11 +787,7 @@ class BrowserBridge:
                                           lambda package_id: UiDownloadInput(package_id, path, filename))
         async def splash_preview(ops):
             return await self._run_action(ops, EVENT_UI_SPLASH_PREVIEW, UiSplashPreviewInput)
-        async def build(event, ops, next_handler):
-            del ops
-            builder = await next_handler(event)
-            if not isinstance(builder, EventHandlerOpsBuilder):
-                raise TypeError("ops.build must return EventHandlerOpsBuilder")
+        def configure(builder: EventHandlerOpsBuilder) -> None:
             builder.add_method("ui", "asset_url", asset_url)
             builder.add_method("ui", "download", download)
             builder.add_namespace("client")
@@ -801,8 +798,7 @@ class BrowserBridge:
             builder.add_method("appearance", "apply", appearance_apply)
             builder.add_namespace("splash")
             builder.add_method("splash", "preview", splash_preview)
-            return builder
-        return build
+        return make_ops_build_handler(configure)
 
     async def _run_action(self, ops: EventHandlerOps, event_name: str, make_input) -> dict[str, Any]:
         """Trigger one host action chain for the calling activation and translate its answer.

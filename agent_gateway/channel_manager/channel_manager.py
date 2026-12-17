@@ -10,10 +10,15 @@ import inspect
 import logging
 import time
 from abc import ABC
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
+from agent_gateway.channel_manager.base import ChannelType
+from agent_gateway.channel_manager.catalog import (
+    Capability,
+    iter_descriptors,
+)
 from agent_gateway.telemetry import (
     attach_message_trace, bind_message_trace, bind_request_trace, get_message_trace,
     release_queued_message_traces, release_response_trace,
@@ -24,6 +29,45 @@ logger = logging.getLogger(__name__)
 
 # 同一 session 的 fan_out 回退告警最小间隔（秒），见 _should_warn_fanout_fallback。
 _FANOUT_FALLBACK_LOG_INTERVAL_SECONDS = 60.0
+
+# 持久结果/思考提示的统一响应契约字段。
+_RESPONSE_OUTCOME = "outcome"
+_RESPONSE_ERROR_CODE = "error_code"
+# 投递结果状态值。unknown 仅限 outcome 语义；inspect 响应的 status 含义不同，保留字面量。
+_OUTCOME_FAILED = "failed"
+_OUTCOME_PENDING = "pending"
+_OUTCOME_UNKNOWN = "unknown"
+# fan_out 分发失败原因。
+_DELIVERY_FAILED = "delivery_failed"
+
+def _persistent_delivery_channels() -> frozenset[str]:
+    """持久结果回投直接接受的载荷 channel，由目录能力派生。
+
+    企业飞书通过 ``feishu`` 载荷通道投递到 ``feishu_enterprise:<app>`` 实例，
+    因此不作为独立载荷通道。
+    """
+    return frozenset(
+        descriptor.family
+        for descriptor in iter_descriptors()
+        if Capability.PERSISTENT_DELIVERY in descriptor.capabilities
+        and descriptor.family != ChannelType.FEISHU_ENTERPRISE.value
+    )
+
+
+_PERSISTENT_DELIVERY_CHANNELS = _persistent_delivery_channels()
+
+
+def _delivery_failed(error_code: str) -> dict[str, Any]:
+    return {_RESPONSE_OUTCOME: _OUTCOME_FAILED, _RESPONSE_ERROR_CODE: error_code}
+
+
+def _delivery_pending(error_code: str) -> dict[str, Any]:
+    return {_RESPONSE_OUTCOME: _OUTCOME_PENDING, _RESPONSE_ERROR_CODE: error_code}
+
+
+def _delivery_unknown(error_code: str) -> dict[str, Any]:
+    return {_RESPONSE_OUTCOME: _OUTCOME_UNKNOWN, _RESPONSE_ERROR_CODE: error_code}
+
 
 if TYPE_CHECKING:
     from e2a.message import Message
@@ -66,6 +110,7 @@ class ChannelEvent:
     event_type: str  # "connected" | "disconnected"
     channel_type: str  # "tui" | "web" | ...
     user_id: str
+    trace_context: dict[str, str] = field(default_factory=dict)
 
 
 def _build_mention_target(names: list[str]) -> dict[str, Any]:
@@ -93,8 +138,12 @@ class ChannelManager(ABC):
         message_handler: "MessageHandler",
         config: dict[str, Any] | None = None,
         on_config_updated: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+        *,
+        im_attachment_guard: Callable[[], None] | None = None,
     ) -> None:
         self._message_handler = message_handler
+        self._im_attachment_guard = im_attachment_guard
+        self._im_attachment_client = getattr(message_handler, "agent_client", None)
         set_delivery_handler = getattr(message_handler, "set_result_delivery_handler", None)
         if callable(set_delivery_handler):
             set_delivery_handler(self.deliver_persistent_result)
@@ -106,6 +155,10 @@ class ChannelManager(ABC):
             set_group_handler(self.inspect_feishu_group)
         self._output_file_resolver = None
         self._channels: dict[ChannelKey, "BaseChannel"] = {}
+        # 首次注册顺序：逐实例重启会先注销再注册，保留键的原始位置，避免按
+        # channel_id 兜底选择与列表顺序随重启漂移。
+        self._channel_order: dict[ChannelKey, int] = {}
+        self._next_channel_order = 0
         self._dispatch_task: asyncio.Task | None = None
         self._running = False
         # 统一管理 Channel 相关配置（例如 FeishuChannel / XiaoyiChannel 等）。
@@ -155,29 +208,29 @@ class ChannelManager(ABC):
         A file delivery names the Agent's shared output by a logical workspace key;
         Gateway resolves and verifies that file without receiving an absolute path.
         """
-        channel_id = payload.get("channel", "feishu")
-        if channel_id not in {"feishu", "dingtalk", "welink"}:
-            return {"outcome": "failed", "error_code": "INVALID_DELIVERY_CHANNEL"}
+        channel_id = payload.get("channel", ChannelType.FEISHU.value)
+        if channel_id not in _PERSISTENT_DELIVERY_CHANNELS:
+            return _delivery_failed("INVALID_DELIVERY_CHANNEL")
         app_id = payload.get("app_id")
         chat_id = payload.get("chat_id")
         text = payload.get("text")
         idempotency_key = payload.get("idempotency_key")
         file = payload.get("file")
         # DingTalk file uploads are group-scoped; @ handoffs are still unsupported.
-        if channel_id == "dingtalk" and payload.get("mention_targets"):
-            return {"outcome": "failed", "error_code": "DINGTALK_DELIVERY_UNSUPPORTED"}
-        if channel_id == "dingtalk" and isinstance(file, dict):
+        if channel_id == ChannelType.DINGTALK.value and payload.get("mention_targets"):
+            return _delivery_failed("DINGTALK_DELIVERY_UNSUPPORTED")
+        if channel_id == ChannelType.DINGTALK.value and isinstance(file, dict):
             if file.get("share_mode") not in {"upload", "attachment"}:
-                return {"outcome": "failed", "error_code": "DINGTALK_DELIVERY_UNSUPPORTED"}
+                return _delivery_failed("DINGTALK_DELIVERY_UNSUPPORTED")
             if file.get("share_mode") == "upload" and payload.get("is_direct_message") is True:
-                return {"outcome": "failed", "error_code": "DINGTALK_GROUP_UPLOAD_REQUIRED"}
+                return _delivery_failed("DINGTALK_GROUP_UPLOAD_REQUIRED")
         required = (app_id, chat_id, idempotency_key)
         if not isinstance(file, dict):
             required = (*required, text)
-        if channel_id == "welink":
+        if channel_id == ChannelType.WELINK.value:
             return await self._deliver_welink_result(payload, app_id, chat_id, text, idempotency_key, file)
         if not all(isinstance(value, str) and value.strip() for value in required):
-            return {"outcome": "failed", "error_code": "INVALID_DELIVERY_ROUTE"}
+            return _delivery_failed("INVALID_DELIVERY_ROUTE")
         file_args: dict[str, Any] = {}
         if isinstance(file, dict):
             file_key = file.get("file_key")
@@ -187,41 +240,44 @@ class ChannelManager(ABC):
                 resolver = self._output_file_resolver
                 path = resolver(file.get("key"), file.get("file_ref"), file.get("size")) if resolver else None
                 if path is None:
-                    return {"outcome": "failed", "error_code": "OUTPUT_FILE_MISSING"}
+                    return _delivery_failed("OUTPUT_FILE_MISSING")
                 file_args = {"file_path": str(path), "file_key": None}
-            if channel_id == "dingtalk":
+            if channel_id == ChannelType.DINGTALK.value:
                 file_args["share_mode"] = file.get("share_mode")
                 file_args["file_name"] = file.get("name")
             text = text if isinstance(text, str) and text.strip() else None
 
-        if channel_id == "dingtalk":
+        if channel_id == ChannelType.DINGTALK.value:
             # The default DingTalk app is keyed "default"; match the receiving application itself.
             matches = [
                 channel
                 for key, channel in self._channels.items()
-                if key.channel_id == "dingtalk" and getattr(channel, "persistent_app_id", None) == app_id
+                if key.channel_id == ChannelType.DINGTALK.value and getattr(channel, "persistent_app_id", None) == app_id
                 and callable(getattr(channel, "send_persistent_result", None))
             ]
             if not matches and not self._dingtalk_app_enabled(app_id):
                 # A removed or disabled app will not come back for this delivery; do not retry it.
-                return {"outcome": "failed", "error_code": "DINGTALK_APP_NOT_CONFIGURED"}
+                return _delivery_failed("DINGTALK_APP_NOT_CONFIGURED")
         else:
             matches = [
                 channel
                 for key, channel in self._channels.items()
-                if (key.channel_id == "feishu" or key.channel_id.startswith("feishu_enterprise:"))
+                if (
+                    key.channel_id == ChannelType.FEISHU.value
+                    or key.channel_id.startswith(f"{ChannelType.FEISHU_ENTERPRISE.value}:")
+                )
                 and key.app_id == app_id
                 and callable(getattr(channel, "send_persistent_result", None))
             ]
         if not matches:
-            return {"outcome": "pending", "error_code": f"{channel_id.upper()}_APP_NOT_CONNECTED"}
+            return _delivery_pending(f"{channel_id.upper()}_APP_NOT_CONNECTED")
         if len(matches) != 1:
-            return {"outcome": "failed", "error_code": f"{channel_id.upper()}_APP_AMBIGUOUS"}
+            return _delivery_failed(f"{channel_id.upper()}_APP_AMBIGUOUS")
 
         try:
             mention_targets = (
                 await self._feishu_mention_targets(payload.get("mention_targets"), matches[0])
-                if channel_id == "feishu" else []
+                if channel_id == ChannelType.FEISHU.value else []
             )
             send_kwargs: dict[str, Any] = {
                 "chat_id": chat_id,
@@ -232,7 +288,7 @@ class ChannelManager(ABC):
                 "idempotency_key": idempotency_key,
                 **file_args,
             }
-            if channel_id == "dingtalk":
+            if channel_id == ChannelType.DINGTALK.value:
                 send_kwargs["is_direct_message"] = payload.get("is_direct_message", True)
                 sender_staff_id = payload.get("sender_staff_id")
                 if isinstance(sender_staff_id, str) and sender_staff_id.strip():
@@ -246,7 +302,7 @@ class ChannelManager(ABC):
                 app_id,
                 type(exc).__name__,
             )
-            return {"outcome": "unknown", "error_code": f"{channel_id.upper()}_SEND_ERROR"}
+            return _delivery_unknown(f"{channel_id.upper()}_SEND_ERROR")
 
     def _dingtalk_app_enabled(self, app_id: str) -> bool:
         from agent_gateway.channel_manager.im_platforms.dingtalk.configuration import dingtalk_apps
@@ -268,9 +324,9 @@ class ChannelManager(ABC):
         idempotency_key = payload.get("idempotency_key")
         required = (channel_id, chat_id, text, idempotency_key)
         if not all(isinstance(value, str) and value.strip() for value in required):
-            return {"outcome": "failed", "error_code": "INVALID_THINKING_NOTICE"}
+            return _delivery_failed("INVALID_THINKING_NOTICE")
         if app_id is not None and not (isinstance(app_id, str) and app_id.strip()):
-            return {"outcome": "failed", "error_code": "INVALID_THINKING_NOTICE"}
+            return _delivery_failed("INVALID_THINKING_NOTICE")
         # A route names its receiving app; the default DingTalk app is keyed "default" but keeps its client_id.
         matches = [
             channel
@@ -279,13 +335,13 @@ class ChannelManager(ABC):
             and (app_id is None or getattr(channel, "persistent_app_id", key.app_id) == app_id)
         ]
         if not matches:
-            return {"outcome": "pending", "error_code": "CHANNEL_NOT_CONNECTED"}
+            return _delivery_pending("CHANNEL_NOT_CONNECTED")
         if len(matches) != 1:
-            return {"outcome": "failed", "error_code": "CHANNEL_AMBIGUOUS"}
+            return _delivery_failed("CHANNEL_AMBIGUOUS")
         channel = matches[0]
         source_message_id = payload.get("source_message_id")
         if source_message_id is not None and not isinstance(source_message_id, str):
-            return {"outcome": "failed", "error_code": "INVALID_THINKING_NOTICE"}
+            return _delivery_failed("INVALID_THINKING_NOTICE")
         persistent = getattr(channel, "send_persistent_result", None)
         if callable(persistent):
             try:
@@ -295,7 +351,7 @@ class ChannelManager(ABC):
                     "source_message_id": source_message_id,
                     "idempotency_key": idempotency_key,
                 }
-                if channel_id == "dingtalk":
+                if channel_id == ChannelType.DINGTALK.value:
                     send_kwargs["is_direct_message"] = payload.get("is_direct_message", True)
                 result = await persistent(**send_kwargs)
             except Exception as exc:
@@ -304,9 +360,9 @@ class ChannelManager(ABC):
                     channel_id,
                     type(exc).__name__,
                 )
-                return {"outcome": "unknown", "error_code": "THINKING_NOTICE_SEND_ERROR"}
+                return _delivery_unknown("THINKING_NOTICE_SEND_ERROR")
             return result if isinstance(result, dict) else {
-                "outcome": "delivered",
+                _RESPONSE_OUTCOME: "delivered",
                 "external_message_id": idempotency_key,
             }
         try:
@@ -320,8 +376,8 @@ class ChannelManager(ABC):
                 channel_id,
                 type(exc).__name__,
             )
-            return {"outcome": "unknown", "error_code": "THINKING_NOTICE_SEND_ERROR"}
-        return {"outcome": "delivered", "external_message_id": idempotency_key}
+            return _delivery_unknown("THINKING_NOTICE_SEND_ERROR")
+        return {_RESPONSE_OUTCOME: "delivered", "external_message_id": idempotency_key}
 
     async def _deliver_welink_result(
         self,
@@ -341,35 +397,39 @@ class ChannelManager(ABC):
             if isinstance(chat_id, str) and chat_id and isinstance(targets, list) and len(targets) == 1 and isinstance(targets[0], dict):
                 target_id = targets[0].get("agent_id")
                 channels = [channel for key, channel in self._channels.items()
-                            if key.channel_id == "welink" and getattr(channel.config, "agent_id", "") == target_id]
+                            if key.channel_id == ChannelType.WELINK.value and getattr(channel.config, "agent_id", "") == target_id]
                 if len(channels) == 1:
                     try:
                         valid = bool(await asyncio.to_thread(channels[0]._allowed_assistants, chat_id, force_refresh=True))
                     except Exception:
                         valid = None
-            return {"outcome": "unknown", "handoff_target_valid": valid}
+            return {_RESPONSE_OUTCOME: _OUTCOME_UNKNOWN, "handoff_target_valid": valid}
         if isinstance(file, dict):
-            return {"outcome": "failed", "error_code": "WELINK_FILE_UNSUPPORTED"}
+            return _delivery_failed("WELINK_FILE_UNSUPPORTED")
         required = (app_id, chat_id, idempotency_key) if reconcile else (app_id, chat_id, text, idempotency_key)
         if not all(isinstance(value, str) and value.strip() for value in required):
-            return {"outcome": "failed", "error_code": "INVALID_DELIVERY_ROUTE"}
+            return _delivery_failed("INVALID_DELIVERY_ROUTE")
         matches = [
             channel
             for key, channel in self._channels.items()
-            if key.channel_id == "welink" and key.app_id == app_id and callable(getattr(channel, "send_group_text", None))
+            if key.channel_id == ChannelType.WELINK.value and key.app_id == app_id and callable(getattr(channel, "send_group_text", None))
         ]
         if not matches and reconcile:
             # Legacy account-key rows may only inspect an existing receipt; never send via an alias.
             for key, channel in self._channels.items():
-                if key.channel_id != "welink" or getattr(channel.config, "account", "").casefold() != app_id.casefold():
+                if key.channel_id != ChannelType.WELINK.value or getattr(channel.config, "account", "").casefold() != app_id.casefold():
                     continue
                 journal = getattr(channel, "_delivery_journal", None)
                 if callable(journal) and await asyncio.to_thread(journal().get, idempotency_key) is not None:
                     matches.append(channel)
         if not matches:
-            return {"outcome": "unknown" if reconcile else "pending", "error_code": "WELINK_ACCOUNT_NOT_CONNECTED"}
+            return (
+                _delivery_unknown("WELINK_ACCOUNT_NOT_CONNECTED")
+                if reconcile
+                else _delivery_pending("WELINK_ACCOUNT_NOT_CONNECTED")
+            )
         if len(matches) != 1:
-            return {"outcome": "failed", "error_code": "WELINK_ACCOUNT_AMBIGUOUS"}
+            return _delivery_failed("WELINK_ACCOUNT_AMBIGUOUS")
         try:
             if _payload.get("is_direct_message") is True and not reconcile:
                 source_message_id = _payload.get("source_message_id")
@@ -391,7 +451,7 @@ class ChannelManager(ABC):
             )
         except Exception:
             logger.warning("[ChannelManager] WeLink send outcome unknown: account=%s", app_id)
-            return {"outcome": "unknown", "error_code": "WELINK_SEND_ERROR"}
+            return _delivery_unknown("WELINK_SEND_ERROR")
 
     async def _feishu_mention_targets(self, value: Any, sender_channel: Any) -> list[dict[str, Any]]:
         """Map validated employee IDs to one connected Bot identity without guessing."""
@@ -452,7 +512,7 @@ class ChannelManager(ABC):
 
     def _try_wire_persistent_group_fanout(self, channel: Any) -> None:
         """Wire the platform-specific JM callback only for explicitly bound apps."""
-        if channel.channel_id == "dingtalk":
+        if channel.channel_id == ChannelType.DINGTALK.value:
             setter = getattr(channel, "set_persistent_inbound_callback", None)
             callback = getattr(self._message_handler, "handle_persistent_dingtalk_event", None)
         else:
@@ -483,15 +543,17 @@ class ChannelManager(ABC):
         return app_id or "default"
 
     def _get_channel_by_id(self, channel_id: str) -> "BaseChannel | None":
-        """根据 channel_id 字符串查找 Channel（O(n) 扫描，渐进式兼容用）。"""
-        for key, ch in self._channels.items():
-            if key.channel_id == channel_id:
-                return ch
-        return None
+        """按 channel_id 返回首个注册实例；逐实例重启不改变该选择。"""
+        candidates = [
+            (self._channel_order.get(key, 0), channel)
+            for key, channel in self._channels.items()
+            if key.channel_id == channel_id
+        ]
+        return min(candidates, key=lambda item: item[0])[1] if candidates else None
 
     def _personal_feishu_channels(self) -> list["BaseChannel"]:
         return [
-            channel for channel in self.get_channels_by_id("feishu")
+            channel for channel in self.get_channels_by_id(ChannelType.FEISHU.value)
             if not str(getattr(getattr(channel, "config", None), "agent_id", "") or "").strip()
         ]
 
@@ -572,24 +634,40 @@ class ChannelManager(ABC):
             )
             return False
 
+    def resolve_channel_key(self, channel: "BaseChannel") -> ChannelKey:
+        """按通道对象推导注册键（兼容入口；统一生命周期应显式传入 ChannelKey）。"""
+        return ChannelKey(channel.channel_id, self._resolve_app_id(channel))
+
     def register_channel(self, channel: "BaseChannel") -> None:
         """注册 Channel，并为其注册「收到消息时转发给 MessageHandler」的回调."""
-        cid = channel.channel_id
-        key = ChannelKey(cid, self._resolve_app_id(channel))
+        self.register_channel_by_key(self.resolve_channel_key(channel), channel)
+
+    def register_channel_by_key(self, key: ChannelKey, channel: "BaseChannel") -> None:
+        """按显式 ChannelKey 注册 Channel 并接线默认入站回调。"""
+        self._remember_channel_order(key)
         self._channels[key] = channel
         channel.on_message(self._on_channel_message)
         self._try_wire_persistent_group_fanout(channel)
         self._try_set_event_reporter(channel)
         self._try_wire_file_persist_hook(channel)
-        logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", cid, len(self._channels))
+        logger.info("[ChannelManager] 已注册 Channel: channel_id=%s, 当前共 %d 个", key.channel_id, len(self._channels))
+
+    def _remember_channel_order(self, key: ChannelKey) -> None:
+        """首次注册时记录顺序；同键重启保留原位置，不追加到末尾。"""
+        if key not in self._channel_order:
+            self._channel_order[key] = self._next_channel_order
+            self._next_channel_order += 1
 
     def register_channel_with_inbound(
         self,
         channel: "BaseChannel",
         on_message: Callable[["Message"], Any],
+        *,
+        key: ChannelKey | None = None,
     ) -> None:
         """登记 Channel 并使用自定义入站回调（不替换为默认 _on_channel_message）。"""
-        key = ChannelKey(channel.channel_id, self._resolve_app_id(channel))
+        key = key if key is not None else self.resolve_channel_key(channel)
+        self._remember_channel_order(key)
         self._channels[key] = channel
         channel.on_message(on_message)
         self._try_wire_persistent_group_fanout(channel)
@@ -611,24 +689,12 @@ class ChannelManager(ABC):
         agent_client = getattr(self._message_handler, "agent_client", None)
         if agent_client is None:
             return
-        # IM AgentOS routing is explicitly deferred.  In particular, the
-        # attachment hook has no authenticated per-message user_id, so routing
-        # its HTTP/E2A upload by a Gateway-local default would target the wrong
-        # user.  Leave the existing single-user IM path untouched until the IM
-        # channel carries that route context end to end.
-        from agent_gateway.routing.e2a_proxy import is_agentos_routing_client
+        from agent_gateway.application.client_policies import select_im_attachment_guard
 
-        # IM 的 AgentOS 多用户路由尚未实现。绝不能让 FileService 因此回退到
-        # Gateway 的部署目录；安装一个明确失败的 hook，让上层返回可重试附件
-        # 错误，直至入站 IM 协议具备受认证的 user_id 路由键。
-        if is_agentos_routing_client(agent_client):
-            async def _agentos_route_required(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
-                raise RuntimeError(
-                    "IM attachment routing requires an authenticated AgentOS user_id"
-                )
-
-            setter(_agentos_route_required)
-            return
+        # Bind the guard to the same client captured by the persistence hook.
+        guard = self._im_attachment_guard
+        if guard is None or agent_client is not self._im_attachment_client:
+            guard = select_im_attachment_guard(agent_client)
         # A1g：legacy 单用户也装真 hook（E2A IM_FILE_PERSIST 落 AgentServer
         # 注入目录，server 侧 docstring 明言"Gateway 不再直写"决策 D6）——
         # 本地回落仅为无 AgentServer 上下文的测试场景保留（hook 未注入时）。
@@ -642,6 +708,7 @@ class ChannelManager(ABC):
         ).strip("_") or "im"
 
         async def _persist_hook(content: Any, category: str, filename: str) -> dict[str, Any]:
+            guard()
             import base64 as _base64
 
             from e2a.message import ReqMethod
@@ -725,6 +792,7 @@ class ChannelManager(ABC):
             key = channel_id
         else:
             key = ChannelKey(channel_id, self._resolve_app_id(channel))
+        self._remember_channel_order(key)
         self._channels[key] = channel
 
     async def deliver_to_message_handler(self, msg: "Message") -> None:
@@ -749,6 +817,9 @@ class ChannelManager(ABC):
                     msg.channel_id,
                 )
             channel = self._get_channel_by_id(msg.channel_id)
+            # 可选能力适配：``reject_inbound`` 只有交互式通道（当前为 Web）实现，
+            # 且这些通道都是单实例，按 channel_id 取首个实例即可精确回执；
+            # 多实例族（IM）不实现该能力，继续在队列上背压而不丢消息。
             reject = getattr(channel, "reject_inbound", None)
             if callable(reject) and await self._reject_inbound_busy(msg, reject):
                 return
@@ -773,12 +844,17 @@ class ChannelManager(ABC):
         event_type: str,
         channel_type: str,
         user_id: str,
+        trace_context: dict[str, str] | None = None,
     ) -> None:
         """上报 Channel 连接事件，通知所有订阅者。"""
         event = ChannelEvent(
             event_type=event_type,
             channel_type=channel_type,
             user_id=user_id,
+            trace_context={
+                str(key): str(value)
+                for key, value in dict(trace_context or {}).items()
+            },
         )
         for cb in self._channel_event_callbacks:
             asyncio.create_task(cb(event))
@@ -829,12 +905,21 @@ class ChannelManager(ABC):
         多应用场景下同一 channel_id（如 "feishu"）对应多个 app 实例，
         _get_channel_by_id 只返回第一个，此方法返回全部，供 fan-out 使用。
         """
-        return [ch for k, ch in self._channels.items() if k.channel_id == channel_id]
+        return [
+            channel
+            for key, channel in sorted(
+                self._channels.items(), key=lambda item: self._channel_order.get(item[0], 0),
+            )
+            if key.channel_id == channel_id
+        ]
 
     @property
     def enabled_channels(self) -> list[str]:
-        """当前已注册的 Channel 标识（channel_id 字符串）列表."""
-        return [k.channel_id for k in self._channels.keys()]
+        """当前已注册的 Channel 标识（channel_id 字符串）列表，按首次注册顺序。"""
+        return [
+            key.channel_id
+            for key in sorted(self._channels, key=lambda key: self._channel_order.get(key, 0))
+        ]
 
     # ----- 配置管理接口 -----
 
@@ -842,6 +927,15 @@ class ChannelManager(ABC):
         """返回指定 channel_id 的配置浅拷贝；不存在则返回空 dict."""
         conf = self._config.get(channel_id)
         return dict(conf) if isinstance(conf, dict) else {}
+
+    def get_conf_section(self, channel_id: str) -> dict[str, Any] | None:
+        """返回指定 channel_id 的配置浅拷贝；该族未出现在配置中时返回 None。
+
+        与 get_conf 的区别：get_conf 用空 dict 兜底，无法区分“未配置”与“空段”，
+        而 wechat/whatsapp 等族会把空段判为启用，装配方需要按“未配置”停用。
+        """
+        conf = self._config.get(channel_id)
+        return dict(conf) if isinstance(conf, dict) else None
 
     def get_conf_revision(self, channel_id: str) -> int:
         """Return the revision of configuration writes for one channel."""
@@ -966,7 +1060,7 @@ class ChannelManager(ABC):
                                 timeout=15.0,
                             )
                         except asyncio.TimeoutError:
-                            delivery_reason = "delivery_failed"
+                            delivery_reason = _DELIVERY_FAILED
                             logger.error(
                                 "[ChannelManager] dispatch_to_session timed out after 15s:"
                                 " session=%s id=%s — skipping to unblock dispatch loop",
@@ -974,7 +1068,7 @@ class ChannelManager(ABC):
                             )
                             continue
                         except Exception:
-                            delivery_reason = "delivery_failed"
+                            delivery_reason = _DELIVERY_FAILED
                             logger.exception(
                                 "[ChannelManager] dispatch_to_session failed:"
                                 " session=%s id=%s",
@@ -1005,16 +1099,9 @@ class ChannelManager(ABC):
                 # ── 企业飞书（feishu_enterprise:<app_id>）不进此分支：一 channel_id 一 bot 无需 fan-out，
                 # 且其 cron 推送的 feishu_chat_id 是创建任务时绑定的特定群（来自 routing_sid 的
                 # feishu::chat_id::bot_id::...，见 scheduler._push_to_targets），清掉会误投到 last_* 的群。
-                from e2a.message import EventType as _EventType
-                _is_feishu_fanout = (
-                    isinstance(msg.channel_id, str)
-                    and msg.channel_id == "feishu"
-                    and (
-                        (getattr(msg, "id", "") or "").startswith("cron-push-")
-                        or getattr(msg, "event_type", None) == _EventType.HEALTH_CHECK_RELAY
-                    )
-                )
-                if _is_feishu_fanout:
+                from agent_gateway.routing.outbound_policy import is_feishu_family_fanout
+
+                if is_feishu_family_fanout(msg):
                     targets = self._personal_feishu_channels()
                     if not targets:
                         delivery_reason = "no_channel"
@@ -1041,7 +1128,7 @@ class ChannelManager(ABC):
                         try:
                             await ch.send(fanout_msg)
                         except Exception as e:
-                            delivery_reason = "delivery_failed"
+                            delivery_reason = _DELIVERY_FAILED
                             logger.error(
                                 "[ChannelManager] 飞书 fan-out 投递失败: channel_id=%s app=%s id=%s: %s",
                                 msg.channel_id, getattr(ch, "app_id", "?"),
@@ -1060,7 +1147,7 @@ class ChannelManager(ABC):
                             "[ChannelManager] 精确路由 ChannelKey(%s, %s) -> %s",
                             msg.channel_id, app_id, getattr(channel, "channel_id", type(channel).__name__),
                         )
-                if channel is None and msg.channel_id == "feishu":
+                if channel is None and msg.channel_id == ChannelType.FEISHU.value:
                     personal = self._personal_feishu_channels()
                     default_id = next((
                         app.get("app_id")
@@ -1071,7 +1158,7 @@ class ChannelManager(ABC):
                         (app for app in personal if self._resolve_app_id(app) == default_id),
                         personal[0] if personal else None,
                     )
-                elif channel is None and msg.channel_id != "dingtalk":
+                elif channel is None and msg.channel_id != ChannelType.DINGTALK.value:
                     # Multiple DingTalk apps share the channel ID; only the exact key is safe.
                     channel = self._get_channel_by_id(msg.channel_id)
                 # 出站派发节点：定位"队列堆积/前端无输出"时，开启 DEBUG 可确认 chunk 是否
@@ -1095,7 +1182,7 @@ class ChannelManager(ABC):
                                 event_type,
                             )
                     except Exception as e:
-                        delivery_reason = "delivery_failed"
+                        delivery_reason = _DELIVERY_FAILED
                         logger.error("send to channel %s: %s", msg.channel_id, e, exc_info=True)
                         if msg.id and msg.id.startswith("cron-push-"):
                             await self._notify_cron_delivery_error(msg, e)
@@ -1109,7 +1196,7 @@ class ChannelManager(ABC):
                 delivery_reason = "delivery_cancelled"
                 break
             except Exception:
-                delivery_reason = "delivery_failed"
+                delivery_reason = _DELIVERY_FAILED
                 logger.exception(
                     "[ChannelManager] dispatch loop iteration error (continuing): id=%s channel_id=%s",
                     getattr(msg, "id", None), getattr(msg, "channel_id", None),

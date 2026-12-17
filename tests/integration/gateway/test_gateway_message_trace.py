@@ -22,6 +22,8 @@ from e2a.wire_codec import encode_agent_response_for_wire, encode_agent_chunk_fo
 from e2a.message import ReqMethod
 
 from agent_gateway import app_gateway, telemetry
+from agent_gateway.application import inbound
+from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
@@ -47,6 +49,10 @@ async def wait_for(predicate):
         while not predicate():
             await asyncio.sleep(0.001)
     await asyncio.wait_for(poll(), 5)
+
+
+def _build_test_preprocessor():
+    return MessagePreprocessor()
 
 
 @pytest.fixture
@@ -263,11 +269,12 @@ async def test_registered_unary_exports_after_actual_client_write(
             "received", "send.returned", "response.received", "client.written",
         }
         assert all(path == "/v1/traces" for path, _ in requests)
-        assert len(socket.sent) == 1
-        assert socket.sent[0]["id"] == "rpc-example"
-        assert socket.sent[0]["ok"] is response_ok
+        responses = [frame for frame in socket.sent if frame["type"] == "res"]
+        assert len(responses) == 1
+        assert responses[0]["id"] == "rpc-example"
+        assert responses[0]["ok"] is response_ok
         if response_ok:
-            assert socket.sent[0] == {
+            assert responses[0] == {
                 "type": "res", "id": "rpc-example", "ok": True, "payload": {"models": []},
             }
         assert agent.requests[0].traceparent
@@ -301,7 +308,7 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
     async def no_refresh(_msg):
         pass
 
-    monkeypatch.setattr(app_gateway, '_refresh_expired_login_credential', no_refresh)
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', no_refresh)
 
     async def no_hook(_self, _msg):
         pass
@@ -326,8 +333,10 @@ async def test_stream_trace_waits_for_producer_and_web_writer(collector, monkeyp
         agent_ref=AgentRef(mode='agent', id='default'), session_id='session',
     ))
 
+    preprocessor = _build_test_preprocessor()
+
     async def forward(msg):
-        await app_gateway._normalize_and_forward_message(msg, manager)
+        await preprocessor.forward(msg, manager)
         return True
 
     async def ack(ws, req_id, params, session_id, *, user_id=None):
@@ -424,7 +433,7 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, monke
     async def no_refresh(_msg):
         pass
 
-    monkeypatch.setattr(app_gateway, '_refresh_expired_login_credential', no_refresh)
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', no_refresh)
 
     async def no_hook(_self, _msg):
         pass
@@ -450,8 +459,10 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(collector, monke
         agent_ref=AgentRef(mode='agent', id='default'), session_id='session',
     ))
 
+    preprocessor = _build_test_preprocessor()
+
     async def forward(msg):
-        await app_gateway._normalize_and_forward_message(msg, manager)
+        await preprocessor.forward(msg, manager)
         return True
 
     manager.register_channel_with_inbound(channel, forward)
@@ -531,7 +542,7 @@ async def test_stream_business_delivery_without_tracing(collector, monkeypatch, 
     async def no_refresh(_msg):
         pass
 
-    monkeypatch.setattr(app_gateway, '_refresh_expired_login_credential', no_refresh)
+    monkeypatch.setattr(inbound, '_refresh_expired_login_credential', no_refresh)
 
     async def no_hook(_self, _msg):
         pass
@@ -556,8 +567,10 @@ async def test_stream_business_delivery_without_tracing(collector, monkeypatch, 
         agent_ref=AgentRef(mode='agent', id='default'), session_id='session',
     ))
 
+    preprocessor = _build_test_preprocessor()
+
     async def forward(msg):
-        await app_gateway._normalize_and_forward_message(msg, manager)
+        await preprocessor.forward(msg, manager)
         return True
 
     async def ack(ws, req_id, params, session_id, *, user_id=None):
@@ -701,7 +714,8 @@ async def test_three_provider_wire_acceptance_and_request_isolation(collector, m
             assert one[1] == two[1] == format(browser_context.trace_id, '032x')
             assert one[2] != two[2]
             assert independent[1] != one[1]
-            assert one[3] == two[3] == ('01' if mode == 'sampled' else '00')
+            # OpenTelemetry 1.45.2 marks locally generated trace IDs with 0x02.
+            assert one[3] == two[3] == ('03' if mode == 'sampled' else '02')
             roots = [span for name, span in found if name == 'jiuwenswarm-gateway' and span.name == 'gw.session.message']
             if mode == 'unsampled':
                 assert not roots

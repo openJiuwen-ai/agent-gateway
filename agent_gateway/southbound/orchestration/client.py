@@ -1,98 +1,64 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Northbound client facade for the fixed-target southbound assembly."""
+"""Common client capabilities and deployment assembly."""
 
-from contextlib import aclosing
-from typing import Any, AsyncIterator, Awaitable, Callable
+import ssl
+from typing import Any
 
-from e2a.agent_models import AgentResponse, AgentResponseChunk
-from e2a.models import E2AEnvelope
-
+from agent_gateway.agent_client_mode import resolve_agent_server_client
 from agent_gateway.common.client.agent_client import AgentServerClient
-from agent_gateway.southbound.contracts import ConnectionTarget, PushEvent, TransportError, TransportKind
-from agent_gateway.southbound.control.interfaces import StaticControl
-from agent_gateway.southbound.control.local import FixedTargetControl
-from agent_gateway.southbound.data.transport import StaticWebSocketTransport
-from agent_gateway.southbound.orchestration.interfaces import RoutePolicy, RouteRequest
-from agent_gateway.southbound.orchestration.static_router import StaticRouter
+from agent_gateway.southbound.control.local import RestartAgentServer
 
 
 class SouthboundAgentClient(AgentServerClient):
-    """Personal-mode orchestration using an immutable local target."""
+    """Common northbound entry point with explicit deployment capabilities.
 
-    def __init__(self, control: StaticControl, router: RoutePolicy, transport: StaticWebSocketTransport,
-                 *, shared_directory_layout: bool = False) -> None:
-        self._control = control
-        self._router = router
-        self._transport = transport
-        self.shared_directory_layout = shared_directory_layout
+    agent_client_mode identifies the mode for application assembly and
+    deployment configuration validation.
+    Extension registration still validates configuration against extension IDs.
 
-    @property
-    def server_ready(self) -> bool:
-        return self._transport.server_ready
+    shared_directory_layout indicates a shared single-user directory and is
+    consumed during application business-policy selection.
+    requires_initial_connection tells application.services to connect to the
+    configured URI with retries during startup.
+    managed_routing identifies managed per-user routing when selecting
+    application policies.
+    """
 
-    @property
-    def agent_ready(self) -> bool:
-        return self._transport.agent_ready
+    agent_client_mode: str | None = None
 
-    @property
-    def can_reconnect(self) -> bool:
-        return self._transport.can_reconnect
-
-    async def connect(self, uri: str) -> None:
-        target = self._control.get_target()
-        if uri != target.endpoint:
-            raise ValueError("connection URL does not match the configured AgentServer")
-        await self._transport.start()
-        try:
-            await self._transport.connect(target)
-        except BaseException:
-            await self._transport.close()
-            raise
-
-    async def disconnect(self) -> None:
-        await self._transport.close()
-
-    def set_or_update_server_config(self, *, config: dict[str, Any],
-                                    env: dict[str, str] | None = None) -> None:
-        """The fixed local AgentServer does not consume config snapshots."""
-
-    def set_server_push_handler(self, handler: Callable[[dict[str, Any]], Awaitable[None]] | None) -> None:
-        if handler is None:
-            self._transport.set_push_handler(None)
-            return
-
-        async def receive(event: PushEvent) -> None:
-            await handler(event.payload)
-
-        self._transport.set_push_handler(receive)
-
-    async def send_request(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
-        async with self._router.resolve(RouteRequest(envelope, allow_create=False)) as route:
-            try:
-                result = await self._transport.send_request(route.targets[0], envelope, timeout=timeout)
-            except TransportError as exc:
-                if exc.__cause__ is not None:
-                    raise exc.__cause__
-                raise
-            return result.payload
-
-    async def send_request_stream(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
-        async with self._router.resolve(RouteRequest(envelope, allow_create=False)) as route:
-            try:
-                async with aclosing(self._transport.send_request_stream(route.targets[0], envelope)) as stream:
-                    async for result in stream:
-                        yield result.payload
-            except TransportError as exc:
-                if exc.__cause__ is not None:
-                    raise exc.__cause__
-                raise
+    shared_directory_layout = False
+    requires_initial_connection = False
+    managed_routing = False
 
 
-def build_static_client(uri: str, *, shared_directory_layout: bool = False) -> SouthboundAgentClient:
-    target = ConnectionTarget(TransportKind.WEBSOCKET, uri)
-    control = FixedTargetControl(target)
-    return SouthboundAgentClient(
-        control, StaticRouter(control), StaticWebSocketTransport(target),
-        shared_directory_layout=shared_directory_layout,
-    )
+def assemble_client(
+    extension: Any, *, mode: str, enterprise: bool, uri: str,
+    ssl_context: ssl.SSLContext | None = None,
+    restart_agentserver: RestartAgentServer | None = None,
+) -> AgentServerClient:
+    """Reuse extension-owned clients and select the default fixed deployment.
+
+    Preserve extension-declared layout capabilities, except for the legacy
+    WebSocket client whose layout is determined by deployment assembly.
+    """
+    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+
+    def websocket_factory() -> AgentServerClient:
+        if not enterprise:
+            from agent_gateway.southbound.orchestration.static.client import build_static_client
+
+            return build_static_client(
+                uri, shared_directory_layout=True, ssl_context=ssl_context,
+                restart_agentserver=restart_agentserver,
+            )
+        client = WebSocketAgentServerClient(
+            ping_interval=20.0, ping_timeout=600.0, ssl_context=ssl_context,
+        )
+        client.shared_directory_layout = False
+        return client
+
+    client = resolve_agent_server_client(extension, mode=mode, websocket_factory=websocket_factory)
+    if extension is not None and isinstance(client, WebSocketAgentServerClient):
+        client.shared_directory_layout = False
+    return client

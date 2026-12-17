@@ -17,6 +17,13 @@ from pydantic import (
     model_validator,
 )
 
+from .advanced_config_fields import DEFAULT_ADVANCED_CONFIG_SWITCHES
+from .a2ui_fields import DEFAULT_A2UI_PROTOCOL_VERSION, DEFAULT_A2UI_SWITCHES
+from .recommendation_fields import (
+    DEFAULT_RECOMMENDATION_MODEL,
+    DEFAULT_RECOMMENDATION_SWITCHES,
+    RECOMMENDATION_MODEL_MAX_LENGTH,
+)
 from .safe_text import SafeTextMixin
 
 
@@ -388,6 +395,80 @@ class ExecutionGuardTemplateCreateRequest(ExecutionGuardTemplateUpdateRequest):
     )
 
 
+class AdvancedConfigTemplateUpdateRequest(SafeTextMixin):
+    """对齐 advanced_config_template：NOT NULL 列用 ``T = Field(default=None)``。"""
+
+    template_name: str = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    enabled: bool = Field(default=None)
+    progressive_tool_enabled: bool = Field(default=None)
+    progressive_tool_optimize: bool = Field(default=None)
+    a4p_enabled: bool = Field(default=None)
+    enable_kv_cache_affinity: bool = Field(default=None)
+    data: dict[str, Any] | None = None
+
+
+class AdvancedConfigTemplateCreateRequest(AdvancedConfigTemplateUpdateRequest):
+    template_id: str = Field(..., min_length=1, max_length=100)
+    template_name: str = Field(..., min_length=1, max_length=128)
+    progressive_tool_enabled: bool = Field(
+        default=DEFAULT_ADVANCED_CONFIG_SWITCHES["progressive_tool_enabled"]
+    )
+    progressive_tool_optimize: bool = Field(
+        default=DEFAULT_ADVANCED_CONFIG_SWITCHES["progressive_tool_optimize"]
+    )
+    a4p_enabled: bool = Field(default=DEFAULT_ADVANCED_CONFIG_SWITCHES["a4p_enabled"])
+    enable_kv_cache_affinity: bool = Field(
+        default=DEFAULT_ADVANCED_CONFIG_SWITCHES["enable_kv_cache_affinity"]
+    )
+
+
+class RecommendationTemplateUpdateRequest(SafeTextMixin):
+    """对齐 recommendation_template。``enabled`` 是配方是否启用。"""
+
+    template_name: str = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    enabled: bool = Field(default=None)
+    topic_enabled: bool = Field(default=None)
+    prompt_enabled: bool = Field(default=None)
+    model: str = Field(default=None, max_length=RECOMMENDATION_MODEL_MAX_LENGTH)
+    data: dict[str, Any] | None = None
+
+
+class RecommendationTemplateCreateRequest(RecommendationTemplateUpdateRequest):
+    template_id: str = Field(..., min_length=1, max_length=100)
+    template_name: str = Field(..., min_length=1, max_length=128)
+    topic_enabled: bool = Field(default=DEFAULT_RECOMMENDATION_SWITCHES["topic_enabled"])
+    prompt_enabled: bool = Field(default=DEFAULT_RECOMMENDATION_SWITCHES["prompt_enabled"])
+    model: str = Field(default=DEFAULT_RECOMMENDATION_MODEL, max_length=RECOMMENDATION_MODEL_MAX_LENGTH)
+
+
+class A2UITemplateUpdateRequest(SafeTextMixin):
+    """对齐 a2ui_template。``enabled`` 是配方是否启用，``a2ui_enabled`` 才是界面开关。"""
+
+    template_name: str = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    enabled: bool = Field(default=None)
+    a2ui_enabled: bool = Field(default=None)
+    protocol_version: str = Field(default=None, min_length=1, max_length=16)
+    stream_validation_enabled: bool = Field(default=None)
+    dev_smoke_tools_enabled: bool = Field(default=None)
+    data: dict[str, Any] | None = None
+
+
+class A2UITemplateCreateRequest(A2UITemplateUpdateRequest):
+    template_id: str = Field(..., min_length=1, max_length=100)
+    template_name: str = Field(..., min_length=1, max_length=128)
+    a2ui_enabled: bool = Field(default=DEFAULT_A2UI_SWITCHES["a2ui_enabled"])
+    protocol_version: str = Field(default=DEFAULT_A2UI_PROTOCOL_VERSION, max_length=16)
+    stream_validation_enabled: bool = Field(
+        default=DEFAULT_A2UI_SWITCHES["stream_validation_enabled"]
+    )
+    dev_smoke_tools_enabled: bool = Field(
+        default=DEFAULT_A2UI_SWITCHES["dev_smoke_tools_enabled"]
+    )
+
+
 class ReactTemplateUpdateRequest(SafeTextMixin):
     """对齐 react_template：body 为传输格式，落库时整段写入 data JSON 列。"""
 
@@ -565,6 +646,9 @@ class ExpertPackageTemplateUpdateRequest(SafeTextMixin):
     template_name: str = Field(default=None, min_length=1, max_length=128)
     description: str | None = Field(default=None, max_length=512)
     packages: list[ExpertPackageItem] | None = Field(default=None, min_length=1)
+    # Swarmflow 企业策略（企业最小接入设计方案 §4.2）：JSON 对象，键为
+    # allowed / default_enabled / max_workflows / agents_per_run / max_agents_total / swarmflow_budget。
+    swarmflow: dict[str, Any] | None = Field(default=None)
     enabled: bool = Field(default=None)
 
 
@@ -572,3 +656,85 @@ class ExpertPackageTemplateCreateRequest(ExpertPackageTemplateUpdateRequest):
     template_id: str = Field(..., min_length=1, max_length=100)
     template_name: str = Field(..., min_length=1, max_length=128)
     packages: list[ExpertPackageItem] = Field(..., min_length=1)
+
+
+SOURCE_CONFIG_KINDS = frozenset({"skill", "connector", "plugin"})
+
+
+def validate_source_kind(kind: str) -> str:
+    value = str(kind or "").strip().lower()
+    if value not in SOURCE_CONFIG_KINDS:
+        raise ValueError(
+            "kind must be one of: " + ", ".join(sorted(SOURCE_CONFIG_KINDS))
+        )
+    return value
+
+
+def validate_source_entry(entry: dict[str, Any]) -> dict[str, Any]:
+    """Normalize one SPI source entry (skill/connector/plugin)."""
+    if not isinstance(entry, dict):
+        raise ValueError("source_entry must be a JSON object")
+    normalized = dict(entry)
+    source_id = str(normalized.get("source_id") or "").strip()
+    provider_type = str(normalized.get("provider_type") or "").strip()
+    if not source_id:
+        raise ValueError("source_entry.source_id is required")
+    if not provider_type:
+        raise ValueError("source_entry.provider_type is required")
+    normalized["source_id"] = source_id
+    normalized["provider_type"] = provider_type
+    if "enabled" in normalized:
+        normalized["enabled"] = bool(normalized.get("enabled"))
+    if "priority" in normalized and normalized["priority"] is not None:
+        try:
+            normalized["priority"] = int(normalized["priority"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("source_entry.priority must be an integer") from exc
+    if "capabilities" in normalized and normalized["capabilities"] is not None:
+        caps = normalized["capabilities"]
+        if not isinstance(caps, (list, tuple, set, frozenset)):
+            raise ValueError("source_entry.capabilities must be an array")
+        normalized["capabilities"] = [
+            str(item).strip() for item in caps if str(item).strip()
+        ]
+    if "options" in normalized and normalized["options"] is not None:
+        if not isinstance(normalized["options"], dict):
+            raise ValueError("source_entry.options must be an object")
+    if "download_policy" in normalized and normalized["download_policy"] is not None:
+        if not isinstance(normalized["download_policy"], dict):
+            raise ValueError("source_entry.download_policy must be an object")
+    if "verify_ssl" in normalized and normalized["verify_ssl"] is not None:
+        normalized["verify_ssl"] = bool(normalized["verify_ssl"])
+    if "allow_insecure_http" in normalized and normalized["allow_insecure_http"] is not None:
+        if not isinstance(normalized["allow_insecure_http"], bool):
+            raise ValueError("source_entry.allow_insecure_http must be a boolean")
+    for key in ("endpoint_ref", "auth_ref"):
+        if key in normalized and normalized[key] is not None:
+            normalized[key] = str(normalized[key]).strip() or None
+    return normalized
+
+
+class SourceConfigTemplateUpdateRequest(SafeTextMixin):
+    """对齐 source_config_template：NOT NULL 列用 ``T = Field(default=None)``。"""
+
+    template_name: str = Field(default=None, min_length=1, max_length=128)
+    description: str | None = Field(default=None, max_length=512)
+    kind: str = Field(default=None, min_length=1, max_length=32)
+    source_entry: dict[str, Any] = Field(default=None)
+    enabled: bool = Field(default=None)
+    data: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def _validate_entry(self) -> SourceConfigTemplateUpdateRequest:
+        if self.kind is not None:
+            self.kind = validate_source_kind(self.kind)
+        if self.source_entry is not None:
+            self.source_entry = validate_source_entry(self.source_entry)
+        return self
+
+
+class SourceConfigTemplateCreateRequest(SourceConfigTemplateUpdateRequest):
+    template_id: str = Field(..., min_length=1, max_length=100)
+    template_name: str = Field(..., min_length=1, max_length=128)
+    kind: str = Field(..., min_length=1, max_length=32)
+    source_entry: dict[str, Any]

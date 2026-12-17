@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 HOST_DIR = "host"
 SPLASH_FILE = "splash.json"
 APPEARANCE_FILE = "appearance.json"
+RECORD_VERSION = 1
 METHOD_SPLASH_SETTINGS = "webui.splash.settings"
 METHOD_SPLASH_UPDATE = "webui.splash.settings.update"
 METHOD_UPLOAD_BEGIN = "webui.upload.begin"
@@ -65,44 +66,67 @@ def _replace_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
-class AppearanceOrder:
-    """Install order of application packages: the layer order of appearance parts (S_08 section 5).
+class _HostOrderRecord:
+    """Shared version-1 JSON persistence and package install-order bookkeeping."""
 
-    A package is appended when it is first published, so a later install is a higher layer; reloads,
-    upgrades and restarts keep its place, and uninstalling forgets it.
-    """
+    _record_label: str = "host settings"
 
-    def __init__(self, data_dir: Path) -> None:
-        self.path = Path(data_dir) / HOST_DIR / APPEARANCE_FILE
+    def __init__(self, data_dir: Path, filename: str) -> None:
+        self.path = Path(data_dir) / HOST_DIR / filename
         self.installed: list[str] = []
 
-    def load(self) -> None:
-        """Read the saved record; an unreadable record counts as empty."""
-        self.installed = []
+    def _read_versioned_record(self) -> dict[str, Any] | None:
         if not self.path.exists():
-            return
+            return None
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-            installed = _ids(raw.get("installed")) if isinstance(raw, dict) and raw.get("version") == 1 else None
-            if installed is None:
-                raise ValueError("unexpected appearance order")
+            if not isinstance(raw, dict) or raw.get("version") != RECORD_VERSION:
+                raise ValueError(f"unexpected {self._record_label}")
+            return raw
         except (OSError, UnicodeError, ValueError) as exc:
-            logger.warning("[GatewayExtensions] ignore appearance order %s: %s", self.path, exc)
-            return
-        self.installed = installed
+            logger.warning("[GatewayExtensions] ignore %s %s: %s", self._record_label, self.path, exc)
+            return None
+
+    def _payload(self) -> dict[str, Any]:
+        return {"version": RECORD_VERSION, "installed": self.installed}
 
     def _save(self) -> None:
-        """Persist the order; a failure is logged and the next change writes it again."""
+        """Persist bookkeeping; a failure is logged and retried by the next write."""
         try:
-            _replace_json(self.path, {"version": 1, "installed": self.installed})
+            _replace_json(self.path, self._payload())
         except OSError as exc:
-            logger.warning("[GatewayExtensions] cannot save appearance order %s: %s", self.path, exc)
+            logger.warning("[GatewayExtensions] cannot save %s %s: %s", self._record_label, self.path, exc)
 
     def note_installed(self, package_id: str) -> None:
         """Append a package the first time it is published."""
         if package_id not in self.installed:
             self.installed.append(package_id)
             self._save()
+
+
+class AppearanceOrder(_HostOrderRecord):
+    """Install order of application packages: the layer order of appearance parts (S_08 section 5).
+
+    A package is appended when it is first published, so a later install is a higher layer; reloads,
+    upgrades and restarts keep its place, and uninstalling forgets it.
+    """
+
+    _record_label = "appearance order"
+
+    def __init__(self, data_dir: Path) -> None:
+        super().__init__(data_dir, APPEARANCE_FILE)
+
+    def load(self) -> None:
+        """Read the saved record; an unreadable record counts as empty."""
+        self.installed = []
+        raw = self._read_versioned_record()
+        if raw is None:
+            return
+        installed = _ids(raw.get("installed"))
+        if installed is None:
+            logger.warning("[GatewayExtensions] ignore appearance order %s: unexpected appearance order", self.path)
+            return
+        self.installed = installed
 
     def forget(self, package_id: str) -> None:
         """Drop an uninstalled package."""
@@ -118,12 +142,13 @@ class AppearanceOrder:
             return -1
 
 
-class SplashPreferences:
+class SplashPreferences(_HostOrderRecord):
     """Install order, user order and disabled splash providers (S_10 section 4)."""
 
+    _record_label = "splash preferences"
+
     def __init__(self, data_dir: Path) -> None:
-        self.path = Path(data_dir) / HOST_DIR / SPLASH_FILE
-        self.installed: list[str] = []
+        super().__init__(data_dir, SPLASH_FILE)
         self.order: list[str] | None = None
         self.disabled: list[str] = []
 
@@ -135,36 +160,25 @@ class SplashPreferences:
     def load(self) -> None:
         """Read the saved record; an unreadable record counts as empty."""
         self.installed, self.order, self.disabled = [], None, []
-        if not self.path.exists():
+        raw = self._read_versioned_record()
+        if raw is None:
             return
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict) or raw.get("version") != 1:
-                raise ValueError("unexpected splash preferences")
-            installed, disabled, order = _ids(raw.get("installed")), _ids(raw.get("disabled")), raw.get("order")
-            if installed is None or disabled is None or (order is not None and _ids(order) is None):
-                raise ValueError("unexpected splash preferences")
-        except (OSError, UnicodeError, ValueError) as exc:
-            logger.warning("[GatewayExtensions] ignore splash preferences %s: %s", self.path, exc)
+        installed = _ids(raw.get("installed"))
+        disabled = _ids(raw.get("disabled"))
+        order = raw.get("order")
+        if installed is None or disabled is None or (order is not None and _ids(order) is None):
+            logger.warning("[GatewayExtensions] ignore splash preferences %s: unexpected splash preferences", self.path)
             return
         self.installed, self.order, self.disabled = installed, order, disabled
 
+    def _payload(self) -> dict[str, Any]:
+        return {"version": RECORD_VERSION, "installed": self.installed, "order": self.order, "disabled": self.disabled}
+
     def _write(self, installed: list[str], order: list[str] | None, disabled: list[str]) -> None:
         """Replace the saved record atomically; raises ``OSError`` and leaves the old file on failure."""
-        _replace_json(self.path, {"version": 1, "installed": installed, "order": order, "disabled": disabled})
-
-    def _save(self) -> None:
-        """Persist bookkeeping that is not a user choice; a failure is logged and retried by the next write."""
-        try:
-            self._write(self.installed, self.order, self.disabled)
-        except OSError as exc:
-            logger.warning("[GatewayExtensions] cannot save splash preferences %s: %s", self.path, exc)
-
-    def note_installed(self, package_id: str) -> None:
-        """Append a provider the first time it is published."""
-        if package_id not in self.installed:
-            self.installed.append(package_id)
-            self._save()
+        _replace_json(
+            self.path, {"version": RECORD_VERSION, "installed": installed, "order": order, "disabled": disabled}
+        )
 
     def forget(self, package_id: str) -> None:
         """Drop an uninstalled package from every record."""

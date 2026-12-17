@@ -48,6 +48,24 @@ logger = logging.getLogger(__name__)
 _LOG_FILE_MAX_BYTES = 20 * 1024 * 1024
 _LOG_FILE_BACKUP_COUNT = 20
 
+# Linux 上日志仅允许所有者读写：服务常以 root 启动，umask 派生的 0644
+# 会让本机任意用户读到业务日志。Windows ACL / macOS 权限语义不同，不在本次收紧范围。
+_LOG_FILE_MODE = 0o600
+_LOG_PERMISSIONS_RESTRICTED = sys.platform.startswith("linux")
+
+
+def _restrict_log_permissions(path: Path | str) -> None:
+    """Best-effort chmod on Linux; a permission failure must not break logging."""
+    if not _LOG_PERMISSIONS_RESTRICTED:
+        return
+    try:
+        os.chmod(path, _LOG_FILE_MODE)
+    except OSError as exc:
+        logger.warning(
+            "Failed to set %s permissions to %#o: %s",
+            path, _LOG_FILE_MODE, exc,
+        )
+
 
 @dataclass
 class LoggingLevels:
@@ -73,6 +91,39 @@ class SafeRotatingFileHandler(BaseRotatingHandler):
 
         if delay:
             self.stream = None
+
+        if _LOG_PERMISSIONS_RESTRICTED:
+            # Upgrade path: older releases honoured umask (0644); tighten the
+            # active log and rotated backups as soon as the handler starts.
+            self._restrict_existing_files()
+
+    def _restrict_existing_files(self) -> None:
+        """Tighten the active log and rotated backups left by older releases."""
+        base_path = Path(self.baseFilename)
+        if base_path.exists():
+            _restrict_log_permissions(base_path)
+        try:
+            backups = base_path.parent.glob(f"{base_path.stem}_*{base_path.suffix}")
+            for backup in backups:
+                if backup.is_file() and backup != base_path:
+                    _restrict_log_permissions(backup)
+        except OSError:
+            pass
+
+    def _open(self):
+        # Create with 0600 from the start (umask must not widen it), then
+        # tighten a file inherited from an older release.
+        if _LOG_PERMISSIONS_RESTRICTED:
+            os.close(
+                os.open(
+                    self.baseFilename,
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                    _LOG_FILE_MODE,
+                )
+            )
+        stream = super()._open()
+        _restrict_log_permissions(self.baseFilename)
+        return stream
 
     def shouldRollover(self, record):
         """
@@ -100,7 +151,11 @@ class SafeRotatingFileHandler(BaseRotatingHandler):
 
         try:
             if base_path.exists():
+                # copy2 preserves the source mode; tighten first so a log
+                # inherited from an older release cannot seed a 0644 backup.
+                _restrict_log_permissions(base_path)
                 shutil.copy2(base_path, backup_filename)
+                _restrict_log_permissions(backup_filename)
         except OSError as e:
             print(f"WARNING: Could not copy log file to backup: {e}", file=sys.stderr)
 

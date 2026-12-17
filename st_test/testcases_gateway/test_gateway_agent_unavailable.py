@@ -21,6 +21,8 @@ _RETRY_SECONDS = 15.0
 def test_agent_server_disconnect_returns_service_unavailable(gateway_factory) -> None:
     stub = StubAgentServer().start()
     gateway = gateway_factory(stub.url)
+    # stop() 会等端口真正不可达；若 stub 没死干净，这里会直接失败，
+    # 避免轮询阶段一直吃到固定成功包却误判成 gateway 契约坏了。
     stub.stop()
 
     client = GatewayWsClient(gateway.ws_url, expect_ack=False)

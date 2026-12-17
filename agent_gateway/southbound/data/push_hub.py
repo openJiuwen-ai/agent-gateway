@@ -2,14 +2,19 @@
 
 """Push provenance and Runtime-compatible per-endpoint subscriptions."""
 
+from __future__ import annotations
+
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
 from agent_gateway.southbound.contracts import ConnectionTarget, Source, Sourced
 from agent_gateway.southbound.data.interfaces import PushHandler
-from agent_gateway.southbound.data.http_sse import HttpSseConnection
+
+if TYPE_CHECKING:
+    from agent_gateway.southbound.data.http_sse import HttpSseConnection
 
 logger = logging.getLogger(__name__)
 

@@ -4,70 +4,15 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
 from agent_gateway.extensions.agentos.config_updater.client import ConfigUpdaterClient
-from agent_gateway.common.etcd.client import (
-    EtcdError,
-    EtcdKv,
-    EtcdRangeResult,
-)
+from agent_gateway.common.etcd.client import EtcdError, EtcdKv
+from tests.unit_tests.extensions._fake_etcd import FakeEtcd
 
 KEY = "/agentos/config/data-plane"
-
-
-class FakeEtcd:
-    """Minimal stand-in for EtcdJsonClient."""
-
-    def __init__(self) -> None:
-        self.kvs: dict[bytes, tuple[bytes, int]] = {}
-        self.revision = 1
-        self.watch_queue: asyncio.Queue[list[EtcdKv] | None] = asyncio.Queue()
-        self.watch_started = asyncio.Event()
-        self.watch_start_revisions: list[int | None] = []
-        self.range_calls = 0
-        self.closed = False
-        self.range_error: Exception | None = None
-
-    def _matches(self, key: bytes, range_end: bytes | None) -> list[bytes]:
-        if range_end is None:
-            return [key] if key in self.kvs else []
-        return [item for item in self.kvs if key <= item < range_end]
-
-    async def range(self, key: bytes, *, range_end: bytes | None = None) -> EtcdRangeResult:
-        self.range_calls += 1
-        if self.range_error is not None:
-            raise self.range_error
-        found: list[EtcdKv] = []
-        for item in self._matches(key, range_end):
-            value, mod_rev = self.kvs[item]
-            found.append(EtcdKv(key=item, value=value, mod_revision=mod_rev))
-        return EtcdRangeResult(kvs=found, revision=self.revision)
-
-    async def watch_prefix(
-        self,
-        prefix: bytes,
-        *,
-        start_revision: int | None = None,
-    ):
-        self.watch_start_revisions.append(start_revision)
-        self.watch_started.set()
-        while True:
-            batch = await self.watch_queue.get()
-            if batch is None:
-                return
-            yield batch
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-    def set(self, key: str, value: str, mod_rev: int) -> None:
-        self.kvs[key.encode()] = (value.encode(), mod_rev)
-        self.revision = max(self.revision, mod_rev)
-
-    def forget(self, key: str) -> None:
-        self.kvs.pop(key.encode(), None)
 
 
 def _client(fake: FakeEtcd, **kwargs) -> ConfigUpdaterClient:
@@ -286,3 +231,42 @@ async def test_watch_loop_uses_latest_exact_event_in_batch():
         await task
 
 
+
+
+async def test_watch_loop_treats_reconcile_as_normal_recycle(monkeypatch, caplog):
+    """A periodic reconcile must not look like a failure to the caller."""
+    from agent_gateway.common.etcd.client import EtcdWatchReconciled
+
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.config_updater.client._CONNECT_INITIAL_DELAY",
+        0.01,
+    )
+    fake = FakeEtcd()
+    seen: list[int] = []
+    reconciles = {"n": 0}
+
+    async def on_event(fetched):
+        seen.append(fetched.mod_revision)
+
+    async def watch_prefix(prefix, *, start_revision=None):
+        reconciles["n"] += 1
+        if reconciles["n"] > 2:
+            # Hold the stream open so the test can settle; the yield stays
+            # reachable inside the loop, so this is a real async generator.
+            while True:
+                await asyncio.sleep(3600)
+                yield []
+        raise EtcdWatchReconciled("reconcile")
+
+    monkeypatch.setattr(fake, "watch_prefix", watch_prefix)
+
+    with caplog.at_level(logging.WARNING):
+        task = asyncio.create_task(_client(fake).watch_loop(on_event))
+        await asyncio.sleep(0.2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert reconciles["n"] >= 2, "reconcile did not trigger a reconnect"
+    retry_warnings = [r for r in caplog.records if "retry in" in r.getMessage()]
+    assert not retry_warnings, f"reconcile logged as failure: {retry_warnings}"

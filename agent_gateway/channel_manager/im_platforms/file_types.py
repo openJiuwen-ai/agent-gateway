@@ -1,8 +1,14 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
-"""Shared file type detection for IM platform attachments."""
+"""Shared file type and local filename helpers for IM platform attachments."""
 
 from __future__ import annotations
+
+import re
+
+
+_UNSAFE_LOCAL_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_MAX_LOCAL_FILENAME_CHARS = 100
 
 
 FILE_SIGNATURES = {
@@ -76,3 +82,9 @@ def detect_file_extension(content: bytes) -> str:
 def get_mime_type(extension: str) -> str:
     """Return the MIME type for a file extension."""
     return MIME_TYPES.get(extension.lower(), 'application/octet-stream')
+
+
+def safe_local_filename(filename: str) -> str:
+    """Replace local-filesystem control characters and cap the name length."""
+    safe = _UNSAFE_LOCAL_FILENAME_CHARS.sub('_', filename)
+    return safe[:_MAX_LOCAL_FILENAME_CHARS]

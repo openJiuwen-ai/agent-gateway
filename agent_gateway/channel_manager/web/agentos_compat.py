@@ -10,13 +10,20 @@ import json
 from collections import Counter
 from typing import Any
 
-from agent_gateway.common.mode_matrix import DEPRECATION_MAP, is_single_agent_mode, is_team_mode
+from agent_gateway.common.mode_matrix import (
+    DEPRECATION_MAP,
+    is_ptc_mode,
+    is_single_agent_mode,
+    is_team_mode,
+)
 
 
 def _mode(value: Any) -> Any:
     if not isinstance(value, str):
         return value
     canonical = DEPRECATION_MAP.get(value.strip().lower(), value.strip().lower())
+    if is_ptc_mode(canonical):
+        return "ptc"
     if is_team_mode(canonical):
         return "team"
     if is_single_agent_mode(canonical):

@@ -7,11 +7,18 @@ import asyncio
 import base64
 import json
 import mimetypes
-from urllib.parse import quote, unquote, urlsplit
+from typing import Any
+from urllib.parse import quote
 
-from fastapi import FastAPI, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+from agent_gateway.channel_manager.web.container_file_http import (
+    _DOCUMENT_INLINE_CSP,
+    _VERIFIED_ASSET_TOKEN_KIND,
+    _decode_download_token_payload,
+    serve_verified_download,
+)
 from agent_gateway.common.attachment_safety import safe_upload_filename
 from agent_gateway.common.obs_files import (
     AttachmentStore,
@@ -23,7 +30,72 @@ from agent_gateway.common.tenant_key import build_tenant_key
 from agent_gateway.common.request_identity import normalize_routing_identity
 
 
+def _audit_file_upload(
+    *, success: bool, user_id: str = "", filename: str = "", message: str = "",
+) -> None:
+    """upload-obs 独立 HTTP。不补 trace_id / txn_seq。"""
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import (
+            emit_audit_evt,
+            emit_audit_ua,
+        )
+
+        fields: dict[str, Any] = {"MSG": message or ("uploaded" if success else "file_upload_failed")}
+        if user_id:
+            fields["UID"] = user_id
+        if filename:
+            fields["filename"] = filename
+        if success:
+            emit_audit_ua(SUBMDL="file", PROC="file_upload", UA="file_upload", **fields)
+        else:
+            emit_audit_evt(SUBMDL="file", PROC="file_upload", EVT="file_upload_failed", **fields)
+    except Exception:  # noqa: BLE001
+        return
+
+
+def _audit_file_download(
+    request: Request,
+    *,
+    success: bool,
+    filename: str = "",
+    message: str = "",
+    preview: bool = False,
+) -> None:
+    """只记用户点击的普通 GET。HEAD 过期探测与真正 inline 预览不打。
+
+    ``preview=True`` 仅在响应 Disposition 已判定为 inline（safe_inline）时传入；
+    不能只凭 ``inline=1`` 查询参数跳过——非预览类型仍按附件下载审计，失败路径也不跳过。
+    """
+    if request.method == "HEAD" or preview:
+        return
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import (
+            emit_audit_evt,
+            emit_audit_ua,
+        )
+
+        fields: dict[str, Any] = {}
+        if filename:
+            fields["filename"] = filename
+        if success:
+            emit_audit_ua(SUBMDL="file", PROC="file_download", UA="file_download", **fields)
+        else:
+            emit_audit_evt(
+                SUBMDL="file",
+                PROC="file_download",
+                EVT="file_download_failed",
+                MSG=message or "file_download_failed",
+                **fields,
+            )
+    except Exception:  # noqa: BLE001
+        return
+
+
 def file_routing_identity(request: Request) -> dict:
+    # 企业版用户面：用户取认证出的用户，组织和 Agent 取已经核对过的声明值。
+    bound = getattr(request.state, "user_plane_identity", None)
+    if bound is not None:
+        return normalize_routing_identity(bound.scope)
     return normalize_routing_identity(
         {key: request.headers.get(f"x-{key.replace('_', '-')}")
          for key in ("group_id", "bot_id", "user_id")},
@@ -31,15 +103,34 @@ def file_routing_identity(request: Request) -> dict:
     )
 
 
+class UserPlaneRejected(Exception):
+    """用户面门禁拒绝；由文件接口注册的异常处理器按结论里的状态码返回。"""
+
+    def __init__(self, verdict: Any) -> None:
+        super().__init__(verdict.message)
+        self.verdict = verdict
+
+
+async def require_user_plane(request: Request) -> None:
+    """文件接口的用户面门禁。作为路由依赖统一接入，处理函数不再各自判定。"""
+    from agent_gateway.channel_manager.web.web_http_dispatch import guard_user_plane_request
+
+    verdict = await guard_user_plane_request(request)
+    if verdict is not None and not verdict.allowed:
+        raise UserPlaneRejected(verdict)
+
+
 async def serve_presigned_download(request: Request, url: str, identity: dict) -> Response:
     """Proxy OBS's signed GET; no Gateway/AgentServer shared signing key."""
     try:
         store = AttachmentStore.from_env()
         tenant = build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"])
-        store.download_key(url, tenant)
+        key = store.download_key(url, tenant)
     except (ValueError, KeyError):
+        _audit_file_download(request, success=False, message="forbidden_download_url")
         return JSONResponse({"error": "forbidden_download_url"}, status_code=403)
     except RuntimeError:
+        _audit_file_download(request, success=False, message="object_store_unavailable")
         return JSONResponse({"error": "object_store_unavailable"}, status_code=503)
 
     transport = _obs_http_client()
@@ -83,23 +174,33 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         if upstream.status not in {200, 206}:
             status = upstream.status if upstream.status in {403, 404, 410, 416} else 502
             close()
+            _audit_file_download(request, success=False, message="obs_download_failed")
             return JSONResponse({"error": "obs_download_failed"}, status_code=status)
         session_id = request.query_params.get("session_id")
         if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
             close()
+            _audit_file_download(request, success=False, message="download_context_mismatch")
             return JSONResponse({"error": "download_context_mismatch"}, status_code=403)
-        name = safe_upload_filename(
-            request.query_params.get("name") or unquote(urlsplit(url).path.rsplit("/", 1)[-1]),
+        # mime 从可信对象名（签名 URL 验证过的真实对象 key 末段）推导，不信客户端可控的
+        # ?name=，否则 ?name=x.html 可把任意文本产物伪装成可执行 HTML（越权放大）。
+        object_name = key.rsplit("/", 1)[-1]
+        display_name = safe_upload_filename(
+            request.query_params.get("name") or object_name,
             fallback="download",
         )
-        mime = mimetypes.guess_type(name)[0] or "application/octet-stream"
+        mime = mimetypes.guess_type(object_name)[0] or "application/octet-stream"
         inline = request.query_params.get("inline", "").lower() in {"1", "true"}
-        safe_inline = mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml"
+        is_document = mime in ("text/html", "application/xhtml+xml")
+        safe_inline = (
+            (mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
+            or is_document
+        )
         disposition = "inline" if inline and safe_inline else "attachment"
+        sandbox_csp = _DOCUMENT_INLINE_CSP if inline and is_document else "sandbox"
         response_headers = {
-            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(name, safe='')}",
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
             "Accept-Ranges": "bytes", "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox",
+            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": sandbox_csp,
         }
         for key in ("Content-Length", "Content-Range"):
             if upstream.headers.get(key):
@@ -110,6 +211,7 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
             return Response(status_code=status, headers=response_headers, media_type=mime)
     except Exception:
         close()
+        _audit_file_download(request, success=False, message="obs_download_failed")
         return JSONResponse({"error": "obs_download_failed"}, status_code=502)
 
     async def stream():
@@ -122,11 +224,27 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         finally:
             close()
 
+    _audit_file_download(
+        request,
+        success=True,
+        filename=display_name,
+        message="file_download",
+        preview=(disposition == "inline"),
+    )
     return StreamingResponse(stream(), status_code=status, headers=response_headers, media_type=mime)
 
 
 def register_enterprise_file_routes(app: FastAPI, channel) -> None:
-    @app.api_route("/file-api/raw-file", methods=["GET", "HEAD"])
+    async def user_plane_rejected(_request: Request, exc: UserPlaneRejected) -> JSONResponse:
+        return JSONResponse(
+            {"ok": False, "error": exc.verdict.message, "code": exc.verdict.code},
+            status_code=exc.verdict.status,
+        )
+
+    app.add_exception_handler(UserPlaneRejected, user_plane_rejected)
+    router = APIRouter(dependencies=[Depends(require_user_plane)])
+
+    @router.api_route("/file-api/raw-file", methods=["GET", "HEAD"])
     async def raw_file(request: Request) -> Response:
         from agent_gateway.common.request_identity import apply_routing_metadata
         from agent_gateway.common.protocol_methods import ReqMethod
@@ -165,12 +283,14 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 {"error": "invalid_upload_response"}, status_code=502
             )
 
-        return await serve_file_chunks(request, read_chunk, inline=True)
+        return await serve_file_chunks(request, read_chunk, inline_media_by_default=True)
 
-    @app.post("/file-api/upload-obs")
+    @router.post("/file-api/upload-obs")
     async def upload(request: Request) -> JSONResponse:
         identity = file_routing_identity(request)
+        user_id = str(identity.get("user_id") or "")
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")):
+            _audit_file_upload(success=False, user_id=user_id, message="routing_identity_required")
             return JSONResponse(
                 {"ok": False, "error": "routing_identity_required"}, status_code=400
             )
@@ -179,6 +299,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         async for chunk in request.stream():
             body.extend(chunk)
             if len(body) > (MAX_FILE_BYTES * 4 // 3) + 8192:
+                _audit_file_upload(success=False, user_id=user_id, message="file_too_large")
                 return JSONResponse(
                     {"ok": False, "error": "file_too_large"}, status_code=413
                 )
@@ -200,6 +321,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             if not content or len(content) > MAX_FILE_BYTES:
                 raise ValueError("file must contain 1..50 MiB")
         except (ValueError, TypeError):
+            _audit_file_upload(success=False, user_id=user_id, message="invalid_upload")
             return JSONResponse(
                 {"ok": False, "error": "invalid_upload"}, status_code=400
             )
@@ -208,12 +330,19 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             result = await asyncio.to_thread(store.upload, content, filename, prefix)
         except Exception:
             # Never return object-store credentials, signed URLs or upstream error details.
+            _audit_file_upload(
+                success=False, user_id=user_id, filename=filename,
+                message="object_store_unavailable",
+            )
             return JSONResponse(
                 {"ok": False, "error": "object_store_unavailable"}, status_code=503
             )
+        _audit_file_upload(
+            success=True, user_id=user_id, filename=filename, message="uploaded",
+        )
         return JSONResponse({"ok": True, **result})
 
-    @app.delete("/file-api/upload-obs")
+    @router.delete("/file-api/upload-obs")
     async def remove_upload(request: Request) -> JSONResponse:
         identity = file_routing_identity(request)
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")):
@@ -246,9 +375,43 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             )
         return JSONResponse({"ok": True})
 
-    @app.api_route("/file-api/download", methods=["GET", "HEAD"])
+    @router.api_route("/file-api/download", methods=["GET", "HEAD"])
     async def download(request: Request) -> Response:
+        # Runtime 企业平面不挂 container_file token 路由；导出等 verified
+        # 下载与 OBS 附件共用此入口，按 query 分流。
+        token = str(request.query_params.get("token") or "").strip()
+        if token:
+            token_payload = _decode_download_token_payload(token)
+            if (
+                token_payload is None
+                or token_payload.get("kind") != _VERIFIED_ASSET_TOKEN_KIND
+            ):
+                return JSONResponse(
+                    {"error": "invalid_download_token"}, status_code=400
+                )
+            identity = file_routing_identity(request)
+            # Runtime admission needs the full group/bot/user triple.
+            if not all(
+                str(identity.get(key) or "").strip()
+                for key in ("group_id", "bot_id", "user_id")
+            ):
+                return JSONResponse(
+                    {"error": "routing_identity_required"}, status_code=400
+                )
+            uid = str(identity["user_id"]).strip()
+            return await serve_verified_download(
+                request,
+                channel,
+                uid,
+                token,
+                token_payload,
+                routing_identity=identity,
+            )
         url = request.query_params.get("url", "")
         if not url or len(url) > 16384:
             return JSONResponse({"error": "invalid_download_url"}, status_code=400)
-        return await serve_presigned_download(request, url, file_routing_identity(request))
+        return await serve_presigned_download(
+            request, url, file_routing_identity(request)
+        )
+
+    app.include_router(router)

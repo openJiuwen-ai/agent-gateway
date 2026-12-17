@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""agent-gateway 独立契约 ST：不依赖 jiuwenswarm / AgentServer / 沙箱 / 元戎。
+"""agent-gateway 独立契约 ST：不依赖 jiuwenswarm / AgentServer / 沙箱。
 
 启动方式：``agent-gateway --agent-server-url <stub>``，南向由
 ``StubAgentServer`` 提供固定应答；用例只验证 gateway 自身的传输与转发契约。

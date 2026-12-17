@@ -65,7 +65,7 @@ async def test_non_enterprise_passes_every_method(monkeypatch: pytest.MonkeyPatc
             params=_params(),
             request_id="req-non-enterprise",
             authorization="Bearer token",
-            jiuwenclaw_id="cluster_a",
+            cluster_id="cluster_a",
         )
         assert denial is None
 
@@ -84,14 +84,14 @@ async def test_import_upload_allowed_by_template_flag(
         params=params,
         request_id="req-template-allowed",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
         agent_template_id="tpl_a",
     )
 
     assert denial is None
     query.assert_awaited_once_with(
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
         agent_template_id="tpl_a",
     )
 
@@ -111,7 +111,7 @@ async def test_import_upload_rejects_disabled_template(
         params=params,
         request_id="req-template-disabled",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
         agent_template_id="tpl_a",
     )
 
@@ -130,7 +130,7 @@ async def test_import_upload_rejects_missing_template(
         params=_params(),
         request_id="req-missing-template",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is not None
@@ -152,7 +152,7 @@ async def test_import_upload_ignores_client_supplied_template_in_params(
         params=params,
         request_id="req-forged-template",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is not None
@@ -181,7 +181,7 @@ async def test_import_upload_policy_unavailable(
         params=params,
         request_id="req-policy-down",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
         agent_template_id="tpl_a",
     )
 
@@ -200,7 +200,7 @@ async def test_stage_only_needs_enterprise_allowlist(
         params={"path": "/tmp/demo.zip"},
         request_id="req-stage",
         authorization=None,
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is None
@@ -217,7 +217,7 @@ async def test_finalize_without_bearer_is_unavailable(
         params=_params(),
         request_id="req-no-token",
         authorization=None,
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is not None
@@ -240,7 +240,7 @@ async def test_finalize_rejects_pending_order(
         params=_params(),
         request_id="req-pending",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is not None
@@ -263,7 +263,7 @@ async def test_finalize_rejects_upload_id_mismatch(
         params=_params(),
         request_id="req-mismatch",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is not None
@@ -286,7 +286,7 @@ async def test_finalize_rejects_other_instance(
         params=_params(),
         request_id="req-other-instance",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is not None
@@ -311,7 +311,7 @@ async def test_finalize_fails_closed_without_approved_fields(
         params=params,
         request_id=f"req-missing-{field}",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is not None
@@ -340,7 +340,7 @@ async def test_finalize_overwrites_client_fields_and_reports_installed(
         params=params,
         request_id="req-approved",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is None
@@ -378,7 +378,7 @@ async def test_transient_failure_is_not_written_back(
         params=_params(),
         request_id="req-transient",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     await guard.report_pending_install_result(
         "req-transient",
@@ -407,7 +407,7 @@ async def test_deterministic_failure_marks_order_failed(
         params=_params(),
         request_id="req-digest-failed",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     await guard.report_pending_install_result(
         "req-digest-failed",
@@ -443,7 +443,7 @@ async def test_install_result_is_reported_only_once(
         params=_params(),
         request_id="req-once",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     await guard.report_pending_install_result(
         "req-once", ok=True, payload={"success": True}
@@ -474,7 +474,7 @@ async def test_ok_response_with_failure_payload_is_not_reported_installed(
         params=_params(),
         request_id="req-payload-failed",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     await guard.report_pending_install_result(
         "req-payload-failed",
@@ -504,7 +504,7 @@ async def test_ok_response_without_success_is_not_reported_installed(
         params=_params(),
         request_id="req-other-method",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     await guard.report_pending_install_result(
         "req-other-method", ok=True, payload={"skills": []}
@@ -536,7 +536,7 @@ async def test_finalize_rejects_request_id_bound_to_another_upload(
         params=_params(),
         request_id="req-bound",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     second = await guard.enterprise_skill_upload_denial(
         method="skills.upload.finalize",
@@ -547,7 +547,7 @@ async def test_finalize_rejects_request_id_bound_to_another_upload(
         },
         request_id="req-bound",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert first is None
@@ -572,7 +572,7 @@ async def test_finalize_allows_same_upload_to_refresh_request_id(
             params=_params(),
             request_id="req-same-upload",
             authorization="Bearer token",
-            jiuwenclaw_id="cluster_a",
+            cluster_id="cluster_a",
         )
         assert denial is None
 
@@ -595,7 +595,7 @@ async def test_expired_pending_result_is_not_written_back(
         params=_params(),
         request_id="req-expired",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     record = guard._PENDING_RESULTS["req-expired"]  # pylint: disable=protected-access
     record["created_at"] -= guard._PENDING_RESULT_TTL_S + 1  # pylint: disable=protected-access
@@ -629,7 +629,7 @@ async def test_expired_record_does_not_block_a_new_upload(
         params=_params(),
         request_id="req-reuse",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     record = guard._PENDING_RESULTS["req-reuse"]  # pylint: disable=protected-access
     record["created_at"] -= guard._PENDING_RESULT_TTL_S + 1  # pylint: disable=protected-access
@@ -643,7 +643,7 @@ async def test_expired_record_does_not_block_a_new_upload(
         },
         request_id="req-reuse",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert first is None
@@ -691,7 +691,7 @@ async def _writeback(
 ) -> None:
     await upload_client.report_install_result(
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
         order_num=f"apr_{UPLOAD_ID}",
         upload_id=UPLOAD_ID,
         digest="sha256:" + "1" * 64,
@@ -828,7 +828,7 @@ async def test_finalize_rejects_malformed_ids(
         params=params,
         request_id="req-malformed",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
 
     assert denial is not None
@@ -858,7 +858,7 @@ async def test_schedule_writeback_does_not_block_response(
         params=_params(),
         request_id="req-scheduled",
         authorization="Bearer token",
-        jiuwenclaw_id="cluster_a",
+        cluster_id="cluster_a",
     )
     guard.schedule_pending_install_result(
         "req-scheduled", ok=True, payload={"success": True}
@@ -895,7 +895,7 @@ async def test_http_entry_forwards_upload_credentials(
         params={},
         headers={
             "authorization": "Bearer header-token",
-            "cookie": "openjiuwen_access_token=cookie-token; jiuwenclaw_id=cluster_http",
+            "cookie": "openjiuwen_access_token=cookie-token; cluster_id=cluster_http",
         },
         request_id="req-http",
     )
@@ -903,7 +903,7 @@ async def test_http_entry_forwards_upload_credentials(
     kwargs = captured.await_args.kwargs
     assert kwargs["method"] == "skills.upload.finalize"
     assert kwargs["authorization"] == "Bearer header-token"
-    assert kwargs["jiuwenclaw_id"] == "cluster_http"
+    assert kwargs["cluster_id"] == "cluster_http"
 
 
 @pytest.mark.asyncio
@@ -926,7 +926,7 @@ async def test_ws_entry_runs_upload_gate(monkeypatch: pytest.MonkeyPatch) -> Non
 
     ws = SimpleNamespace(
         request_headers={
-            "cookie": "openjiuwen_access_token=cookie-token; jiuwenclaw_id=cluster_ws",
+            "cookie": "openjiuwen_access_token=cookie-token; cluster_id=cluster_ws",
         },
         closed=False,
     )
@@ -946,7 +946,7 @@ async def test_ws_entry_runs_upload_gate(monkeypatch: pytest.MonkeyPatch) -> Non
     denial.assert_awaited_once()
     kwargs = denial.await_args.kwargs
     assert kwargs["authorization"] == "Bearer cookie-token"
-    assert kwargs["jiuwenclaw_id"] == "cluster_ws"
+    assert kwargs["cluster_id"] == "cluster_ws"
     send_response.assert_awaited_once()
     assert send_response.await_args.kwargs["code"] == "SKILL_UPLOAD_NOT_APPROVED"
 

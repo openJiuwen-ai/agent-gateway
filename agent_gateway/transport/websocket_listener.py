@@ -7,6 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from agent_gateway.transport import collect_bound_addresses, stop_listener_task
 
 _STOP_TIMEOUT_SECONDS = 5.0
 _CANCEL_TIMEOUT_SECONDS = 1.0
@@ -23,11 +24,13 @@ class WebSocketListener:
         host: str,
         port: int,
         process_request: Callable[..., Awaitable[Any]],
+        legacy_pass_connection: bool = False,
     ) -> None:
         self._handler = handler
         self._host = host
         self._port = port
         self._process_request = process_request
+        self._legacy_pass_connection = legacy_pass_connection
         self._ready = asyncio.Event()
         self._start_done = asyncio.Event()
         self._closed = asyncio.Event()
@@ -87,35 +90,31 @@ class WebSocketListener:
             return
         if self._server is not None:
             self._server.close()
-        try:
-            await asyncio.wait_for(asyncio.shield(run_task), _STOP_TIMEOUT_SECONDS)
-        except asyncio.CancelledError:
-            if not run_task.cancelled():
-                raise
-        except TimeoutError:
-            self._log_stop_timeout(run_task)
-            run_task.cancel()
-            try:
-                await asyncio.wait_for(asyncio.shield(run_task), _CANCEL_TIMEOUT_SECONDS)
-            except asyncio.CancelledError:
-                if not run_task.cancelled():
-                    raise
-            except TimeoutError:
-                _logger.warning(
-                    "[App] WebSocket listener did not finish after cancellation; "
-                    "abandoning listener task"
-                )
-            except BaseException:
-                pass
-        except BaseException:
-            pass
+        await stop_listener_task(
+            run_task,
+            listener_name="WebSocket listener",
+            stop_timeout=_STOP_TIMEOUT_SECONDS,
+            cancel_timeout=_CANCEL_TIMEOUT_SECONDS,
+            bound_addresses=self._bound_addresses,
+            logger=_logger,
+        )
 
     async def _run(self) -> None:
         try:
+            serve_options: dict[str, Any] = {}
             try:
-                from websockets.legacy.server import serve
+                from websockets.legacy.server import WebSocketServerProtocol, serve
             except Exception:
                 from websockets import serve
+            else:
+                if self._legacy_pass_connection:
+                    process_request = self._process_request
+
+                    class _HandshakeProtocol(WebSocketServerProtocol):
+                        async def process_request(self, path: str, request_headers: Any) -> Any:
+                            return await process_request(path, request_headers, connection=self)
+
+                    serve_options["create_protocol"] = _HandshakeProtocol
 
             server = await serve(
                 self._handler,
@@ -125,15 +124,10 @@ class WebSocketListener:
                 ping_interval=20,
                 ping_timeout=600,
                 max_size=8 * 2**20,
+                **serve_options,
             )
             self._server = server
-            self._bound_addresses = tuple(
-                (
-                    str(sock.getsockname()[0]),
-                    int(sock.getsockname()[1]),
-                )
-                for sock in server.sockets or ()
-            )
+            self._bound_addresses = collect_bound_addresses(server.sockets or ())
             if self._stop_requested:
                 server.close()
                 await server.wait_closed()
@@ -161,19 +155,6 @@ class WebSocketListener:
                 await asyncio.wait_for(server.wait_closed(), _STOP_TIMEOUT_SECONDS)
             except Exception:
                 pass
-
-    def _log_stop_timeout(self, run_task: asyncio.Task[None]) -> None:
-        stack = "".join(
-            f"  {frame.f_code.co_filename}:{frame.f_lineno} in {frame.f_code.co_name}\n"
-            for frame in run_task.get_stack(limit=20)
-        )
-        _logger.warning(
-            "[App] WebSocket listener stop timed out after %.2fs; "
-            "cancelling listener task (bound_addresses=%s)\n%s",
-            _STOP_TIMEOUT_SECONDS,
-            self._bound_addresses,
-            stack.rstrip(),
-        )
 
     def _finish(self, run_task: asyncio.Task[None]) -> None:
         try:

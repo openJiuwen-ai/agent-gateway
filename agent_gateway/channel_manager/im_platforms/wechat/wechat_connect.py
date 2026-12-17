@@ -23,6 +23,8 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.channel_manager.im_platforms.thinking_content import (
     is_thinking_only_content,
     strip_think_tags,
@@ -342,6 +344,8 @@ def clear_wechat_bound_session(conf: dict[str, Any]) -> dict[str, Any]:
     out["bot_token"] = ""
     out["ilink_bot_id"] = ""
     out["ilink_user_id"] = ""
+    out["last_context_token"] = ""
+    out["last_user_id"] = ""
     return out
 
 
@@ -363,6 +367,7 @@ class WechatChannel(BaseChannel):
         self.config: WechatConfig = config
         self._http: aiohttp.ClientSession | None = None
         self._message_callback: Callable[[Message], Any] | None = None
+        self._message_deduplicator = MessageDeduplicator()
         self._poll_task: asyncio.Task | None = None
         self._poll_cursor: str = ""
         self._context_tokens: dict[str, str] = {}
@@ -455,6 +460,8 @@ class WechatChannel(BaseChannel):
             except asyncio.CancelledError:
                 pass
             self._poll_task = None
+
+        self.release_context_tokens()
 
         if self._http:
             await self._http.close()
@@ -832,17 +839,16 @@ class WechatChannel(BaseChannel):
             return False
         if payload.get("is_complete") is not True:
             return False
-        # 仅当是「纯哨兵」帧才视作流结束标记：AgentServer 流式终帧 payload 正是
-        # ``{"is_complete": True}``（见 interface.py 中 AgentServer 流式终帧 payload），正文已由前置 chat.delta 下发。
-        # 但 /skills list 等非流式通知经 _send_channel_notice 也会带 is_complete=True，
-        # 且其正文在 payload.content 里——若不在此排除，整段技能列表会被当哨兵丢弃。
+        # Runtime may add execution identity to a transport completion marker.
+        # Business notices (such as /skills list) also carry is_complete, so
+        # preserve frames with content, errors, explicit events or other fields.
         if payload.get("content") not in (None, ""):
             return False
         if payload.get("error") not in (None, ""):
             return False
         if payload.get("event_type"):
             return False
-        return set(payload.keys()) <= {"is_complete"}
+        return set(payload.keys()) <= {"is_complete", "execution_id"}
 
     @staticmethod
     def _is_stream_accept_ack_only(msg: Message) -> bool:
@@ -879,6 +885,13 @@ class WechatChannel(BaseChannel):
                 self._context_tokens[user_id] = token
                 return token
         return str(self._context_tokens.get(user_id) or "").strip()
+
+    def release_context_tokens(self, user_id: str | None = None) -> None:
+        """Drop cached iLink context tokens for one user, or all users when omitted."""
+        if user_id is None:
+            self._context_tokens.clear()
+            return
+        self._context_tokens.pop(str(user_id), None)
 
     def get_metadata(self) -> ChannelMetadata:
         token_preview = (
@@ -928,6 +941,7 @@ class WechatChannel(BaseChannel):
                     self.config.ilink_user_id = str(
                         data.get("ilinkUserId") or data.get("ilink_user_id") or ""
                     )
+                    self.release_context_tokens()
                     logger.info("WechatChannel 已加载本地凭据: %s", cred_path)
                     # 与扫码成功一致：告知前端凭据来源，便于填回表单并「保存」写入 config（而非画二维码）
                     await push_wechat_login_ui(
@@ -1012,6 +1026,7 @@ class WechatChannel(BaseChannel):
                     )
                     self.config.ilink_bot_id = str(status.get("ilink_bot_id") or "")
                     self.config.ilink_user_id = str(status.get("ilink_user_id") or "")
+                    self.release_context_tokens()
                     logger.info("WechatChannel 登录成功")
                     self._save_credentials()
                     await push_wechat_login_ui(
@@ -1182,6 +1197,12 @@ class WechatChannel(BaseChannel):
         if message_type != 1:
             return
 
+        # 轮询重启后服务端可能重放历史消息；去重必须先于缓存补发等副作用。
+        raw_message_id = str(wx_msg.get("message_id") or "").strip()
+        if raw_message_id and self._message_deduplicator.is_duplicate(raw_message_id):
+            logger.info("WechatChannel duplicate message ignored: id=%s", raw_message_id)
+            return
+
         user_id = str(wx_msg.get("from_user_id") or "").strip()
         if not user_id:
             return
@@ -1261,7 +1282,7 @@ class WechatChannel(BaseChannel):
         # 仅在无待发缓存时清空队列：用户新问题不应与旧缓存混发（有待发时已在上方分支处理）。
         self._pending_overflow_messages.pop(user_id, None)
 
-        req_id = str(wx_msg.get("message_id") or f"wechat_{int(time.time() * 1000)}")
+        req_id = raw_message_id or f"wechat_{int(time.time() * 1000)}"
         msg = Message(
             id=req_id,
             type="req",
@@ -1281,12 +1302,11 @@ class WechatChannel(BaseChannel):
             },
         )
 
-        if self._message_callback:
-            result = self._message_callback(msg)
-            if asyncio.iscoroutine(result):
-                await result
-        else:
-            await self.bus.route_user_message(msg)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     def _headers(self) -> dict[str, str]:
         if not self.config.bot_token:

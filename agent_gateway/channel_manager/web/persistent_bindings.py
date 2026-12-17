@@ -12,6 +12,7 @@ from filelock import Timeout
 from e2a.models import E2AEnvelope
 from e2a.message import ReqMethod
 
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.im_platforms.dingtalk.configuration import (
     dingtalk_apps,
     dingtalk_section_view,
@@ -44,7 +45,7 @@ def _binding_identity(app, key):
 
 def personal_channel_config(platform, conf, normalize_feishu):
     """Return the settings view without any employee-owned applications."""
-    if platform == "feishu":
+    if platform == ChannelType.FEISHU.value:
         view = {"apps": normalize_feishu(conf)["apps"]}
         if "send_file_allowed" in conf:
             view["send_file_allowed"] = conf["send_file_allowed"]
@@ -70,10 +71,10 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
         return normalize_feishu(current)["apps"]
 
     def apps_for(platform, current):
-        return feishu_apps(current) if platform == "feishu" else dingtalk_apps(current)
+        return feishu_apps(current) if platform == ChannelType.FEISHU.value else dingtalk_apps(current)
 
     def section(platform, current, apps):
-        if platform == "dingtalk":
+        if platform == ChannelType.DINGTALK.value:
             return merge_dingtalk_config(current, {"apps": apps})
         personal = [app for app in apps if not _binding_identity(app, "persistent_agent_id")]
         default = next((app for app in personal if app.get("is_default")), personal[0] if personal else None)
@@ -124,9 +125,9 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
             raise BindingError("CHANNEL_APPLY_FAILED", "configuration saved but the channel could not restart") from exc
         schedule_channel_config(client(), platform, runtime_conf)
         clear_cache(method)
-        if platform in {"feishu", "feishu_enterprise"}:
+        if platform in {ChannelType.FEISHU.value, ChannelType.FEISHU_ENTERPRISE.value}:
             def groups(current):
-                apps = feishu_apps(current) if platform == "feishu" else current.values()
+                apps = feishu_apps(current) if platform == ChannelType.FEISHU.value else current.values()
                 result = {}
                 for app in apps:
                     if isinstance(app, dict) and app.get("persistent_agent_id"):
@@ -155,13 +156,13 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
                     remaining.append(app)
             if not removed:
                 return current
-            if platform == "dingtalk":
+            if platform == ChannelType.DINGTALK.value:
                 remaining = [{"client_id": app["client_id"]} for app in remaining if app["client_id"]]
             return section(platform, current, remaining)
 
         saved = await edit_channel_body(platform, edit)
         if removed or any(selected(app) for app in apps_for(platform, before)):
-            if platform == "feishu":
+            if platform == ChannelType.FEISHU.value:
                 # The previous restart may have failed before the persisted app reached memory.
                 before = {"apps": [*feishu_apps(before), *resolve_env_vars(removed)]}
             return saved, before
@@ -190,7 +191,7 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
                 )
 
     async def modify(cm, platform, op, params):
-        id_key = "app_id" if platform == "feishu" else "client_id"
+        id_key = "app_id" if platform == ChannelType.FEISHU.value else "client_id"
         app_id = resolve_env_vars(_required(params, id_key)).strip()
         if not app_id:
             raise ValueError(f"{id_key} is required")
@@ -221,20 +222,20 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
                             "This channel is already bound to another colleague; unbind it first.",
                         )
                     fields = {**binding, id_key: app[id_key]}
-                    apps.append(fields if platform == "dingtalk" else {**app, **fields})
+                    apps.append(fields if platform == ChannelType.DINGTALK.value else {**app, **fields})
                     matched = True
                 elif owner != agent_id:
                     # Omit unchanged DingTalk fields so a malformed allowlist stays disabled.
-                    apps.append({id_key: app[id_key]} if platform == "dingtalk" else app)
+                    apps.append({id_key: app[id_key]} if platform == ChannelType.DINGTALK.value else app)
             if not matched:
-                if platform == "feishu":
+                if platform == ChannelType.FEISHU.value:
                     apps.append(normalize_feishu({"apps": [binding]})["apps"][0])
                 else:
                     apps.append({**binding, "allow_from": []})
             return section(platform, current, apps)
 
         async def prepare_binding():
-            secret_key = "app_secret" if platform == "feishu" else "client_secret"
+            secret_key = "app_secret" if platform == ChannelType.FEISHU.value else "client_secret"
             secret = _required(params, secret_key)
             config_id = _required(params, "config_id")
             connected = await request(ReqMethod.JIUWENMATE_CONNECTION_ATTACH, {
@@ -244,12 +245,12 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
             if not isinstance(agent_id, str) or not agent_id.strip():
                 raise BindingError("SERVICE_UNAVAILABLE", "colleague service did not return an agent ID")
             binding = {id_key: app_id, secret_key: secret, "persistent_agent_id": agent_id, "enabled": True}
-            if platform == "dingtalk" and "robot_code" in params:
+            if platform == ChannelType.DINGTALK.value and "robot_code" in params:
                 binding["robot_code"] = str(params.get("robot_code") or "").strip()
             owners = await binding_owners(platform, id_key, app_id, config_id, agent_id)
             return binding, agent_id, owners
 
-        if platform == "feishu":
+        if platform == ChannelType.FEISHU.value:
             if op == "unbind_agent":
                 async with lock:
                     await remove_bindings(cm, platform, unbind, method)
@@ -281,16 +282,16 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
     async def revoke(cm, params):
         agent_id = _required(params, "persistent_agent_id")
         found = False
-        for platform in ("feishu", "feishu_enterprise"):
+        for platform in (ChannelType.FEISHU.value, ChannelType.FEISHU_ENTERPRISE.value):
             def disable(current):
                 nonlocal found
-                entries = feishu_apps(current) if platform == "feishu" else current.values()
+                entries = feishu_apps(current) if platform == ChannelType.FEISHU.value else current.values()
                 if not any(isinstance(a, dict) and a.get("persistent_agent_id") == agent_id for a in entries):
                     return current
                 found = True
                 def disabled(app):
                     return {**app, "enabled": False} if isinstance(app, dict) and app.get("persistent_agent_id") == agent_id else app
-                if platform == "feishu":
+                if platform == ChannelType.FEISHU.value:
                     return section(platform, current, [disabled(a) for a in entries])
                 return {key: disabled(app) for key, app in current.items()}
 
@@ -340,8 +341,8 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
 
     async def save_apps(cm, platform, changes):
         """Replace only personal apps, using the on-disk state to check ownership."""
-        id_key = "app_id" if platform == "feishu" else "client_id"
-        legacy = platform == "dingtalk" and "apps" not in changes
+        id_key = "app_id" if platform == ChannelType.FEISHU.value else "client_id"
+        legacy = platform == ChannelType.DINGTALK.value and "apps" not in changes
         if legacy:
             _required(changes, id_key)
             apps = [changes]
@@ -378,8 +379,8 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
                     fields = {**app, id_key: existing[id_key]} if existing else dict(app)
                     if legacy and not existing:
                         fields.setdefault("allow_from", [])
-                    updated.append({**(existing or {}), **fields} if platform == "feishu" else fields)
-                if platform == "dingtalk":
+                    updated.append({**(existing or {}), **fields} if platform == ChannelType.FEISHU.value else fields)
+                if platform == ChannelType.DINGTALK.value:
                     # Do not revalidate or rewrite unchanged employee allowlists.
                     untouched = [{id_key: app[id_key]} for app in team]
                     return merge_dingtalk_config(current, {"apps": [*updated, *untouched]})
@@ -393,7 +394,7 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
                 return {**view, **view["apps"][0]}
             return view
 
-    for platform in ("feishu", "dingtalk"):
+    for platform in (ChannelType.FEISHU.value, ChannelType.DINGTALK.value):
         for op in ("bind_agent", "unbind_agent"):
             channel.register_method(f"channel.{platform}.{op}", partial(handle, platform, op), local_only=True)
     for op in ("get_bindings", "revoke"):
@@ -424,8 +425,10 @@ def register_persistent_bindings(channel, manager, client, normalize_feishu, cle
                 agents = {config_id} | {item["agent_id"] for item in listed.get("connections", [])
                                        if isinstance(item, dict) and isinstance(item.get("agent_id"), str)}
                 async with lock:
-                    for platform in ("feishu", "welink", "dingtalk"):
-                        if platform != "welink":
+                    for platform in (
+                        ChannelType.FEISHU.value, ChannelType.WELINK.value, ChannelType.DINGTALK.value,
+                    ):
+                        if platform != ChannelType.WELINK.value:
                             await remove_bindings(
                                 cm, platform, lambda app: _binding_identity(app, "persistent_agent_id") in agents,
                                 "jiuwenmate.colleague.delete",

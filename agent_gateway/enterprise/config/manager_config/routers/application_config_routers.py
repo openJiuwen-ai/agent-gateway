@@ -7,8 +7,11 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
-from ..core.application_config.advanced_config import AdvancedConfigService
 from ..core.application_config.audit_log_config import AuditLogConfigService
+from ..core.application_config.cluster_identity import ClusterIdentityService
+from ..core.application_config.content_masking_config import (
+    ContentMaskingConfigService,
+)
 from ..core.application_config.cron_policy import CronPolicyService
 from ..core.application_config.log_masking_rule import LogMaskingRuleService
 from ..core.application_config.logging_config import LoggingConfigService
@@ -18,8 +21,9 @@ from ..core.application_config.user_preference_default import (
     UserPreferenceDefaultService,
 )
 from ..schemas.application_config_schemas import (
-    AdvancedConfigUpsertRequest,
     AuditLogUpsertRequest,
+    ClusterIdentityUpsertRequest,
+    ContentMaskingConfigUpsertRequest,
     CronPolicyUpsertRequest,
     LoggingConfigUpsertRequest,
     LogMaskingRuleCreateRequest,
@@ -44,10 +48,10 @@ LoggingSyncBody = make_sync_body("LoggingSyncBody", LoggingConfigUpsertRequest)
 TaskMemorySyncBody = make_sync_body("TaskMemorySyncBody", TaskMemoryUpsertRequest)
 MemorySyncBody = make_sync_body("MemorySyncBody", MemoryConfigUpsertRequest)
 AuditLogSyncBody = make_sync_body("AuditLogSyncBody", AuditLogUpsertRequest)
-CronPolicySyncBody = make_sync_body("CronPolicySyncBody", CronPolicyUpsertRequest)
-AdvancedConfigSyncBody = make_sync_body(
-    "AdvancedConfigSyncBody", AdvancedConfigUpsertRequest
+ClusterIdentitySyncBody = make_sync_body(
+    "ClusterIdentitySyncBody", ClusterIdentityUpsertRequest
 )
+CronPolicySyncBody = make_sync_body("CronPolicySyncBody", CronPolicyUpsertRequest)
 UserPreferenceDefaultSyncBody = make_sync_body(
     "UserPreferenceDefaultSyncBody", UserPreferenceDefaultUpsertRequest
 )
@@ -56,6 +60,9 @@ LogMaskingCreateSyncBody = make_sync_body(
 )
 LogMaskingUpdateSyncBody = make_sync_body(
     "LogMaskingUpdateSyncBody", LogMaskingRuleUpdateRequest
+)
+ContentMaskingSyncBody = make_sync_body(
+    "ContentMaskingSyncBody", ContentMaskingConfigUpsertRequest
 )
 
 
@@ -172,6 +179,17 @@ def _without_hidden_hub_items(payload: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "items": kept}
 
 
+@application_config_router.put("/cluster-identity", response_model=ResponseModel)
+async def upsert_cluster_identity(
+    sync: Annotated[SyncContext, Depends(verify_sync(ClusterIdentitySyncBody))],
+):
+    try:
+        result = await ClusterIdentityService().upsert(sync.business)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, result))
+
+
 @application_config_router.put("/cron-policy", response_model=ResponseModel)
 async def upsert_cron_policy(
     sync: Annotated[SyncContext, Depends(verify_sync(CronPolicySyncBody))],
@@ -213,35 +231,6 @@ async def upsert_user_preference_default(
     return ResponseModel(code=200, message="success", data=sync_write_data(sync, result))
 
 
-@application_config_router.put("/advanced-config", response_model=ResponseModel)
-async def upsert_advanced_config(
-    sync: Annotated[SyncContext, Depends(verify_sync(AdvancedConfigSyncBody))],
-):
-    try:
-        result = await AdvancedConfigService().upsert(sync.business)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    trigger_runtime_config_update()
-    return ResponseModel(code=200, message="success", data=sync_write_data(sync, result))
-
-
-@application_config_router.delete(
-    "/advanced-config/{agent_template_id}", response_model=ResponseModel
-)
-async def delete_advanced_config(
-    agent_template_id: str,
-    sync: VerifySyncEnvelopeOnly,
-):
-    try:
-        await AdvancedConfigService().delete(agent_template_id)
-    except ValueError as exc:
-        detail = str(exc)
-        status = 404 if "not found" in detail else 400
-        raise HTTPException(status_code=status, detail=detail) from exc
-    trigger_runtime_config_update()
-    return ResponseModel(code=200, message="success", data=sync_write_data(sync, None))
-
-
 @application_config_router.put("/audit-log", response_model=ResponseModel)
 async def upsert_audit_log(
     sync: Annotated[SyncContext, Depends(verify_sync(AuditLogSyncBody))],
@@ -263,6 +252,28 @@ async def delete_audit_log(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     trigger_runtime_config_update()
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, None))
+
+
+@application_config_router.put("/content-masking", response_model=ResponseModel)
+async def upsert_content_masking(
+    sync: Annotated[SyncContext, Depends(verify_sync(ContentMaskingSyncBody))],
+):
+    try:
+        result = await ContentMaskingConfigService().upsert(**sync.business)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return ResponseModel(code=200, message="success", data=sync_write_data(sync, result))
+
+
+@application_config_router.delete("/content-masking", response_model=ResponseModel)
+async def delete_content_masking(
+    sync: VerifySyncEnvelopeOnly,
+):
+    try:
+        await ContentMaskingConfigService().delete()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return ResponseModel(code=200, message="success", data=sync_write_data(sync, None))
 
 

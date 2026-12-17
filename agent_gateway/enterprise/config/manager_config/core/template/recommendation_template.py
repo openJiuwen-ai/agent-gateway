@@ -1,0 +1,150 @@
+# Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved
+
+"""推荐模板：将 Manager 下发的 recommendation_templates 写入 Gateway 本地库。"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from agent_gateway.config.enterprise.repository import EnterpriseRecordRepository
+from agent_gateway.config.enterprise.tables.template_models import (
+    RECOMMENDATION_TEMPLATE_TABLE_DEF,
+)
+
+from ...infrastructure.repository_access import require_enterprise_repository
+from ...schemas.recommendation_fields import (
+    DEFAULT_RECOMMENDATION_MODEL,
+    DEFAULT_RECOMMENDATION_SWITCHES,
+    RECOMMENDATION_BOOL_FIELDS,
+    normalize_recommendation_model,
+    normalize_recommendation_switches,
+    validate_recommendation_data,
+)
+from ...schemas.template_schemas import RecommendationTemplateUpdateRequest
+from .persistence import (
+    apply_template_update,
+    delete_template_row,
+    get_template_row,
+    upsert_template_row,
+)
+from .template_id import normalize_template_id
+
+_TABLE = RECOMMENDATION_TEMPLATE_TABLE_DEF.table_name
+logger = logging.getLogger(__name__)
+
+
+async def update_recommendation_template(
+    repo: EnterpriseRecordRepository,
+    template_id: str,
+    request: RecommendationTemplateUpdateRequest,
+    *,
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    def _normalize_updates(updates: dict[str, Any]) -> None:
+        if "template_name" in updates:
+            name_raw = updates["template_name"]
+            if name_raw is None or not str(name_raw).strip():
+                raise ValueError(
+                    "recommendation_templates.update requires non-empty template_name"
+                )
+            updates["template_name"] = str(name_raw).strip()
+
+        bool_payload = {
+            key: updates[key]
+            for key in RECOMMENDATION_BOOL_FIELDS
+            if key in updates
+        }
+        if bool_payload:
+            updates.update(normalize_recommendation_switches(bool_payload))
+
+        if "model" in updates:
+            updates["model"] = normalize_recommendation_model(updates["model"])
+
+        if "data" in updates:
+            updates["data"] = validate_recommendation_data(updates["data"])
+
+    return await apply_template_update(
+        repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
+    )
+
+
+def _merge_switches_for_create(template: dict[str, Any]) -> dict[str, bool]:
+    payload = dict(DEFAULT_RECOMMENDATION_SWITCHES)
+    for key in RECOMMENDATION_BOOL_FIELDS:
+        if key in template:
+            payload[key] = template[key]
+    return normalize_recommendation_switches(payload, require_all=True)
+
+
+def _build_row_from_template(
+    template: dict[str, Any],
+    *,
+    now: Any,
+) -> dict[str, Any]:
+    switches = _merge_switches_for_create(template)
+    model_raw = template.get("model", DEFAULT_RECOMMENDATION_MODEL)
+    return {
+        "template_id": normalize_template_id(template.get("template_id")),
+        "template_name": str(template["template_name"]).strip(),
+        "description": template.get("description"),
+        "enabled": bool(template.get("enabled", True)),
+        **switches,
+        "model": normalize_recommendation_model(model_raw),
+        "data": validate_recommendation_data(template.get("data")),
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+class RecommendationTemplateService:
+
+    async def create(self, template: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(template, dict):
+            raise ValueError("recommendation_templates.create requires template object")
+        tid_raw = template.get("template_id")
+        name_raw = template.get("template_name")
+        if tid_raw is None or not str(tid_raw).strip():
+            raise ValueError("recommendation_templates.create requires template_id")
+        if name_raw is None or not str(name_raw).strip():
+            raise ValueError("recommendation_templates.create requires template_name")
+        repo = require_enterprise_repository(_TABLE)
+        await upsert_template_row(
+            repo,
+            template.get("template_id"),
+            lambda now: _build_row_from_template(template, now=now),
+        )
+        result = {"template_id": normalize_template_id(template.get("template_id"))}
+        logger.info(
+            "[ManagerConfigReceiver] recommendation_templates create template_id=%s",
+            result["template_id"],
+        )
+        return result
+
+    async def update(self, template_id: str, updates: dict[str, Any]) -> None:
+        if template_id is None:
+            raise ValueError("recommendation_templates.update requires template_id")
+        if not isinstance(updates, dict) or not updates:
+            raise ValueError("recommendation_templates.update requires non-empty updates")
+        req = RecommendationTemplateUpdateRequest.model_validate(updates)
+        tid = normalize_template_id(template_id)
+        repo = require_enterprise_repository(_TABLE)
+        existing = await get_template_row(repo, tid)
+        row = await update_recommendation_template(repo, tid, req, existing=existing)
+        if row is None:
+            raise ValueError(f"recommendation template template_id={tid!r} not found")
+        logger.info(
+            "[ManagerConfigReceiver] recommendation_templates update template_id=%s",
+            tid,
+        )
+
+    async def delete(self, template_id: str) -> None:
+        if template_id is None:
+            raise ValueError("recommendation_templates.delete requires template_id")
+        tid = normalize_template_id(template_id)
+        repo = require_enterprise_repository(_TABLE)
+        await delete_template_row(repo, tid)
+        logger.info(
+            "[ManagerConfigReceiver] recommendation_templates delete template_id=%s",
+            tid,
+        )

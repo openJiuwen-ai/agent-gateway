@@ -1,0 +1,10 @@
+{
+  "event": "connection.ack",
+  "payload": {
+    "mode": "BUILD",
+    "protocol_version": "1.0",
+    "session_id": "<generated-session>",
+    "tools": []
+  },
+  "type": "event"
+}

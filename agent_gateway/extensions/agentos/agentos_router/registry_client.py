@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-from contextlib import nullcontext
+import ssl
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
@@ -23,7 +25,7 @@ import httpx
 
 from agent_gateway.telemetry import current_request_trace, inject_request_headers, record_cleanup_result, trace_operation
 
-from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
+from agent_gateway.southbound.orchestration.managed.agent_manager import (
     BUILTIN_AGENT_TYPE,
 )
 from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, ImageInfo
@@ -39,6 +41,17 @@ KIND_JIUWEN = "九问"
 _JIUWEN_FRAMEWORKS = frozenset({"jiuwenswarm", "jiuwen-report"})
 # Offline registry stub default list when no framework filter is given.
 _LOCAL_STUB_FRAMEWORKS = frozenset({BUILTIN_AGENT_TYPE})
+
+
+@contextmanager
+def _traced_registry_http(span_name: str, method: str) -> Iterator[tuple[Any | None, dict[str, str] | None]]:
+    """Bind a registry HTTP span and inject outbound headers when traced."""
+    if current_request_trace() is None:
+        yield None, None
+        return
+    with trace_operation(span_name, attributes={"http.request.method": method}) as operation:
+        headers = inject_request_headers({}) if operation is not None else None
+        yield operation, headers
 
 
 @dataclass(frozen=True)
@@ -59,7 +72,7 @@ class LaunchSpec:
     """Image launch-spec from registry ``GET .../launch-spec``.
 
     Top-level response fields used for agent create:
-    ``runtime_spec`` (YuanRong RuntimeSpec) and ``env_vars``.
+    ``runtime_spec`` (Environment RuntimeSpec) and ``env_vars``.
     """
 
     framework: str
@@ -333,12 +346,55 @@ def _wrap_http_error(resp: httpx.Response) -> RegistryHTTPError:
     return RegistryHTTPError(message, status_code=status, payload=payload)
 
 
+def _extract_agent_registration_fields(info: AgentInfo) -> dict[str, str]:
+    """Map ``AgentInfo`` to registry instance fields.
+
+    Placement node is Environment node_ip, patched after running. Do not stamp
+    Gateway heartbeat IP (RegistryConfig.node) as the sandbox site. Placement
+    IP is patched after Environment get_agent_info. The first POST leaves
+    address empty, same as node, until that IP exists.
+    """
+    user = str(info.user_id or "").strip()
+    framework = str(info.agent_type or "").strip()
+    image_meta = info.metadata.get("image_info")
+    if not isinstance(image_meta, dict):
+        image_meta = {}
+    sandbox_meta = info.metadata.get("sandbox")
+    if not isinstance(sandbox_meta, dict):
+        sandbox_meta = {}
+    framework_version = str(
+        image_meta.get("framework_version")
+        or info.metadata.get("framework_version")
+        or "default"
+    ).strip()
+    node = str(info.metadata.get("node") or sandbox_meta.get("node") or "").strip()
+    address = str(info.metadata.get("address") or sandbox_meta.get("address") or "").strip()
+    instance_id = str(
+        info.sandbox_id
+        or info.metadata.get("instance_id")
+        or sandbox_meta.get("instance_id")
+        or ""
+    ).strip()
+    kind = str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip()
+    return {
+        "service_id": instance_service_id(user, framework),
+        "kind": kind,
+        "framework": framework,
+        "framework_version": framework_version,
+        "node": node,
+        "address": address,
+        "instance_id": instance_id,
+        "user": user,
+    }
+
+
 class RegistryClient:
     """httpx long-lived client for Agent OS registry (gateway write path)."""
 
-    def __init__(self, config: RegistryConfig) -> None:
+    def __init__(self, config: RegistryConfig, *, ssl_context: ssl.SSLContext | None = None) -> None:
         self._config = config
         self._base_url = _normalize_base_url(config.endpoint)
+        self._ssl_context = ssl_context
         self._http: httpx.AsyncClient | None = None
         # Local fallback / agent_id → service_id bookkeeping.
         self._registered_agents: dict[str, AgentInfo] = {}
@@ -377,9 +433,7 @@ class RegistryClient:
         params: dict[str, Any] = {}
         if version is not None and str(version).strip():
             params["version"] = str(version).strip()
-        with (trace_operation("registry.launch_spec", attributes={"http.request.method": "GET"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.launch_spec", "GET") as (_op, headers):
             data = await self._request_json(
                 "GET",
                 f"api/images/{_encode(fw)}/launch-spec",
@@ -462,9 +516,7 @@ class RegistryClient:
             )
         if not self.enabled:
             return InstanceRecord.from_dict({**body, "status": "运行", "dataset": "default"})
-        with (trace_operation("registry.register", attributes={"http.request.method": "POST"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.register", "POST") as (_op, headers):
             data = await self._request_json(
                 "POST", "api/instances", json=body,
                 headers=headers,
@@ -505,9 +557,7 @@ class RegistryClient:
             return InstanceRecord.from_dict(
                 {"service_id": sid, **body, "status": body.get("status") or "运行"}
             )
-        with (trace_operation("registry.register", attributes={"http.request.method": "PATCH"})
-              if current_request_trace() is not None else nullcontext(None)) as operation:
-            headers = inject_request_headers({}) if operation is not None else None
+        with _traced_registry_http("registry.register", "PATCH") as (_op, headers):
             data = await self._request_json(
                 "PATCH",
                 f"api/instances/{_encode(sid)}",
@@ -592,9 +642,7 @@ class RegistryClient:
             return {"service_id": sid, "dataset": "default", "deleted": True}
         params: dict[str, Any] | None = {"instance_id": expected} if expected else None
         try:
-            with (trace_operation("registry.unregister", attributes={"http.request.method": "DELETE"})
-                  if current_request_trace() is not None else nullcontext(None)) as operation:
-                headers = inject_request_headers({}) if operation is not None else None
+            with _traced_registry_http("registry.unregister", "DELETE") as (operation, headers):
                 try:
                     data = await self._request_json(
                         "DELETE",
@@ -751,54 +799,11 @@ class RegistryClient:
     async def register_agent(self, agent_info: AgentInfo) -> None:
         """Map ``AgentInfo`` → ``POST /api/instances`` (or local bookkeeping)."""
         info = agent_info.copy()
-        user = str(info.user_id or "").strip()
-        framework = str(info.agent_type or "").strip()
-        service_id = instance_service_id(user, framework)
-        image_meta = info.metadata.get("image_info")
-        if not isinstance(image_meta, dict):
-            image_meta = {}
-        sandbox_meta = info.metadata.get("sandbox")
-        if not isinstance(sandbox_meta, dict):
-            sandbox_meta = {}
-
-        framework_version = str(
-            image_meta.get("framework_version")
-            or info.metadata.get("framework_version")
-            or "default"
-        ).strip()
-        # Placement node is YuanRong node_ip, patched after running. Do not
-        # stamp Gateway heartbeat IP (RegistryConfig.node) as the sandbox site.
-        node = str(
-            info.metadata.get("node")
-            or sandbox_meta.get("node")
-            or ""
-        ).strip()
-        instance_id = str(
-            info.sandbox_id
-            or info.metadata.get("instance_id")
-            or sandbox_meta.get("instance_id")
-            or ""
-        ).strip()
-        # Placement IP is patched after YuanRong get_agent_info. The first
-        # POST leaves address empty, same as node, until that IP exists.
-        address = str(
-            info.metadata.get("address")
-            or sandbox_meta.get("address")
-            or ""
-        ).strip()
-        kind = str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip()
+        fields = _extract_agent_registration_fields(info)
+        service_id = fields["service_id"]
 
         if self.enabled:
-            record = await self.register_instance(
-                service_id=service_id,
-                kind=kind,
-                framework=framework,
-                framework_version=framework_version,
-                node=node,
-                address=address,
-                instance_id=instance_id,
-                user=user,
-            )
+            record = await self.register_instance(**fields)
             info.metadata["service_id"] = record.service_id
             info.metadata["registry_status"] = record.status
         else:
@@ -849,26 +854,9 @@ class RegistryClient:
 
     @staticmethod
     def _instance_record_from_agent(info: AgentInfo) -> InstanceRecord:
-        user = str(info.user_id or "").strip()
-        framework = str(info.agent_type or "").strip()
-        sandbox_meta = info.metadata.get("sandbox")
-        if not isinstance(sandbox_meta, dict):
-            sandbox_meta = {}
+        fields = _extract_agent_registration_fields(info)
         return InstanceRecord(
-            service_id=instance_service_id(user, framework),
-            kind=str(info.metadata.get("kind") or resolve_instance_kind(framework)).strip(),
-            framework=framework,
-            framework_version=str(info.metadata.get("framework_version") or "default").strip(),
-            node=str(
-                info.metadata.get("node") or sandbox_meta.get("node") or ""
-            ).strip(),
-            address=str(
-                info.metadata.get("address") or sandbox_meta.get("address") or ""
-            ).strip(),
-            instance_id=str(
-                info.sandbox_id or info.metadata.get("instance_id") or ""
-            ).strip(),
-            user=user,
+            **fields,
             status=str(info.metadata.get("registry_status") or "运行").strip(),
         )
 
@@ -896,6 +884,7 @@ class RegistryClient:
                 base_url=self._base_url,
                 timeout=timeout,
                 headers={"Accept": "application/json"},
+                verify=self._ssl_context if self._ssl_context is not None else True,
                 limits=httpx.Limits(
                     max_keepalive_connections=4,
                     max_connections=8,

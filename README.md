@@ -26,6 +26,17 @@
 
 The gateway builds and runs as its own Python package `agent-gateway` with two entry points: `agent-gateway` (gateway + channels) and `agent-gateway-acp` (ACP bridge).
 
+Web control startup does not wait for the execution SDK or legacy Cron model migration.
+Cron migration makes at most three attempts, with a three-second remote catalog timeout.
+If migration remains unavailable, existing jobs retain their legacy model names and the
+scheduler starts once, preserving compatibility with older AgentServers. Mutations and
+run-now requests wait at most five seconds for startup and receive `SERVICE_UNAVAILABLE`
+on timeout, startup failure or shutdown. Extension manifests may declare `requires_sdk: false`
+when their module import and initialization need no SDK. Omitted declarations retain
+the legacy SDK/logging initialization order. Authentication, crypto, storage and selected
+southbound clients are initialized before Web traffic in either case. Deferred callback
+registrations preserve order; triggering a registered event waits for SDK readiness.
+
 ## Core Features
 
 | Capability                     | Value                                                                                                                                                                                          |
@@ -38,7 +49,7 @@ The gateway builds and runs as its own Python package `agent-gateway` with two e
 | Security                       | WebSocket origin checks, user-id whitelist, explicit stripping of client-forged auth keys, and credentials forwarded only from authenticated channels                                            |
 | Protocol bridges               | ACP, A2A, SSH relay and web proxy channels share the same routing layer                                                                                                                        |
 | Health & heartbeat             | Periodic health checks and heartbeat keep the gateway/AgentServer pair observable and let the supervisor restart a stuck half                                                                   |
-| Multi-instance isolation       | `JIUWENSWARM_HOME` / `JIUWENSWARM_DATA_DIR` isolate workspaces, and a workspace lock prevents two gateways from serving the same instance                                                        |
+| Multi-instance isolation       | `AGENT_GATEWAY_HOME` / `AGENT_GATEWAY_DATA_DIR` isolate workspaces, and a workspace lock prevents two gateways from serving the same instance                                                        |
 
 ## Attachments and file references
 
@@ -57,6 +68,7 @@ The binary-text check rejects Unicode control characters (`Cc`, including C0, DE
 - [Documentation](docs/README_EN.md) — tutorial, how-to, reference, and explanation
 - [Examples](examples/README.md) — runnable mock AgentServer example
 - [Local Validation](docs/en/how-to/local-validation.md) — end-to-end validation walkthrough
+- [AG-UI integration guide (Chinese)](docs/zh/AG-UI.md) — Gateway setup, sessions, and application tools
 - [Release Notes](https://gitcode.com/openJiuwen/agent-gateway/releases)
 
 ## Requirements
@@ -80,6 +92,8 @@ uv run agent-gateway --help
 ```
 
 All third-party dependencies are declared in `pyproject.toml`; the package does not depend on `workswarm` and can be installed standalone.
+
+Personal and non-enterprise AgentOS deployments use the default installation. All enterprise deployments require `uv sync --extra enterprise` (or `agent-gateway[enterprise]` when installing a wheel).
 
 If `uv sync` is slow or fails on the git sources, configure an index mirror first:
 
@@ -107,7 +121,7 @@ Then start the gateway in another terminal:
 
 ```bash
 # Keep the workspace of this instance separate
-export JIUWENSWARM_HOME="$PWD/.local-home"
+export AGENT_GATEWAY_HOME="$PWD/.local-home"
 
 # AgentServer (southbound) and WebChannel (northbound)
 export AGENT_SERVER_HOST=127.0.0.1
@@ -124,7 +138,7 @@ Ready markers in the log:
 - `Uvicorn running on http://127.0.0.1:19000` — WebChannel is up
 - `[Cron] loaded N job(s) from ...` / `background_cleanup: started ...` — cron and background cleanup are running
 
-A `[App] Another Gateway is already serving this workspace` error means another gateway holds the workspace lock; stop it or use a different `JIUWENSWARM_HOME`.
+A `[App] Another Gateway is already serving this workspace` error means another gateway holds the workspace lock; stop it or use a different `AGENT_GATEWAY_HOME`.
 
 For a fully self-contained walkthrough (mock downstream + `chat.send` round trip), see [Quick Start](docs/en/tutorial/01-quick-start.md).
 
@@ -161,17 +175,19 @@ The gateway is stateless with respect to agent execution: everything that touche
 
 | Variable                                          | Default                     | Description                                                    |
 | ------------------------------------------------- | --------------------------- | -------------------------------------------------------------- |
-| `JIUWENSWARM_HOME`                                | `~`                         | Workspace root; the instance directory is `.jiuwenswarm`       |
-| `JIUWENSWARM_DATA_DIR`                            | unset                       | Data directory for multi-instance isolation                    |
+| `AGENT_GATEWAY_HOME`                              | `~`                         | Workspace root; the instance directory is `.jiuwenswarm`. |
+| `AGENT_GATEWAY_DATA_DIR`                          | unset                       | Data directory for multi-instance isolation. |
 | `AGENT_SERVER_URL`                                | derived                     | AgentServer WebSocket URL (highest priority)                   |
 | `AGENT_SERVER_HOST` / `AGENT_SERVER_PORT`         | `127.0.0.1` / `18092`       | Used to build `ws://host:port` when the URL is unset           |
 | `WEB_HOST` / `WEB_PORT` / `WEB_PATH`              | `127.0.0.1` / `19000` / `/ws` | WebChannel (uvicorn) listen address                          |
 | `GATEWAY_HOST` / `GATEWAY_PORT`                   | `127.0.0.1` / `19001`       | TUI route listen address                                       |
 | `AGENT_CONNECT_RETRY` / `AGENT_CONNECT_RETRY_INTERVAL` | `20` / `3`             | Southbound connection retries / interval in seconds            |
 
+See the [CLI and environment reference](docs/en/reference/cli-and-environment.md) for the environment variables; `.env.example` at the repository root is the template for a standalone deployment. When deployed together with the JiuwenSwarm AgentServer, make sure both sides use the same data directory and secrets.
+
 ### config.yaml
 
-The config file lives at `$JIUWENSWARM_HOME/.jiuwenswarm/config/config.yaml`. On a first standalone start, Gateway installs its bundled template when this file is missing; existing user configuration is preserved. To start with every IM channel disabled:
+The config file lives at `$AGENT_GATEWAY_HOME/.jiuwenswarm/config/config.yaml`. On a first standalone start, Gateway installs its bundled template when this file is missing; existing user configuration is preserved. To start with every IM channel disabled:
 
 ```yaml
 channels: {}

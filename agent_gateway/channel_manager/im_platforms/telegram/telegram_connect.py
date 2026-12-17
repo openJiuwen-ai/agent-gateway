@@ -18,6 +18,8 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
 
@@ -70,7 +72,8 @@ class TelegramChannel(BaseChannel):
         self._application: Any = None
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
+        self._message_deduplicator = MessageDeduplicator()
 
     @property
     def channel_id(self) -> str:
@@ -84,7 +87,7 @@ class TelegramChannel(BaseChannel):
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
         """ChannelManager 注册: 收到消息时调用 callback."""
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         """启动 Telegram Bot."""
@@ -302,6 +305,11 @@ class TelegramChannel(BaseChannel):
             message_id = update.message.message_id
             text = update.message.text or ""
 
+            # PTB 重投会复用 update_id；实例级去重避免同一条消息处理两次。
+            if self._message_deduplicator.is_duplicate(f"tg:{chat_id}:{update.update_id}"):
+                logger.info("Telegram duplicate update ignored: update_id=%s", update.update_id)
+                return
+
             # 检查权限
             if not self.is_allowed(str(user_id)):
                 logger.warning(f"Telegram message from unauthorized user: {user_id}")
@@ -388,12 +396,11 @@ class TelegramChannel(BaseChannel):
             )
 
             # 发送到 Gateway 或 Router
-            if self._on_message_cb:
-                result = self._on_message_cb(user_message)
-                if asyncio.iscoroutine(result):
-                    await result
-            else:
-                await self.bus.route_user_message(user_message)
+            await dispatch_inbound_message(
+                user_message,
+                router=self.bus,
+                callback=self._message_callback,
+            )
 
             logger.info(
                 f"Telegram message received: "

@@ -10,6 +10,7 @@ from typing import Any
 
 from e2a.message import Message
 
+from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
 from agent_gateway.common.protocol_methods import (
     SKILL_UPLOAD_FINALIZE,
     SKILL_UPLOAD_STAGE,
@@ -25,7 +26,7 @@ logger = logging.getLogger(__name__)
 # These methods are handled inside Gateway and therefore do not pass through
 # AgentServer's E2A normalization. Local handlers only receive ``params``, so
 # merge ``metadata.routing`` into the handler params copy (not Message.params).
-_LOCAL_ROUTING_IDENTITY_PREFIXES = ("cron.", "skills.enterprise.", "workspace.")
+_LOCAL_ROUTING_IDENTITY_PREFIXES = ("cron.", "workspace.")
 _LOCAL_ROUTING_IDENTITY_METHODS = frozenset({
     "models.list",
     "project.get_sessions",
@@ -66,18 +67,13 @@ _ENTERPRISE_SKILL_ALLOWED = frozenset({
     # 按包上传审批：stage 暂存、finalize 安装（finalize 另有 manager 复核）。
     SKILL_UPLOAD_STAGE,
     SKILL_UPLOAD_FINALIZE,
-    "skills.enterprise.list",
-    "skills.enterprise.install",
-    "skills.enterprise.uninstall",
-    "skills.enterprise.source.providers",
-    "skills.enterprise.source.search",
 })
 
 
 def is_enterprise_write_forbidden(method: str) -> bool:
-    """Central guard shared by WS and HTTP; Cron and locale remain user-writable."""
+    """Central write guard shared by Web, ACP and TUI ingress."""
     if not is_enterprise():
-        return False
+        return method in ENTERPRISE_TEAM_CONTROL_METHODS
     if method in _ENTERPRISE_BLOCKED_EXACT or method.startswith(_ENTERPRISE_BLOCKED_PREFIXES):
         return True
     if method.startswith("a2a."):
@@ -142,14 +138,14 @@ async def dispatch_web_request(
     session_id: str,
     user_message: Message,
     authorization: str | None = None,
-    jiuwenclaw_id: str | None = None,
+    cluster_id: str | None = None,
 ) -> None:
     """Run HANDLER_BEFORE → on_message (or bus) → local handler / METHOD_NOT_FOUND.
 
     ``outbound`` is the reply target: a real WebSocket peer or request-scoped
     HTTP Outbound (``HttpJsonOutbound`` / ``HttpSseOutbound``).
 
-    ``authorization`` / ``jiuwenclaw_id`` 只用于企业版上传资格校验，不写入
+    ``authorization`` / ``cluster_id``（Cookie ``cluster_id``）只用于企业版上传资格校验，不写入
     params 或 metadata，因此不会被转发到 AgentServer。
     """
     # 安装结果回写不在这里：finalize 的 res 无论是走 WS 还是 HTTP，都由
@@ -170,7 +166,7 @@ async def dispatch_web_request(
         params=params,
         request_id=request_id,
         authorization=authorization,
-        jiuwenclaw_id=jiuwenclaw_id,
+        cluster_id=cluster_id,
         agent_template_id=agent_template_id,
     )
     if denial is not None:

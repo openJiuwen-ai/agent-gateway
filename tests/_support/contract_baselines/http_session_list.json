@@ -1,0 +1,21 @@
+{
+  "body": {
+    "data": {
+      "limit": 20,
+      "offset": 0,
+      "sessions": [
+        {
+          "session_id": "s1"
+        }
+      ],
+      "total": 1
+    },
+    "metadata": {
+      "rpc_method": "session.list",
+      "transport": "web-http"
+    },
+    "ok": true,
+    "request_id": "session-list"
+  },
+  "status": 200
+}

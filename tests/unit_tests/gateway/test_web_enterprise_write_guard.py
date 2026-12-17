@@ -48,6 +48,13 @@ def test_skill_import_upload_bypasses_shared_write_guard(monkeypatch):
     assert web_invoke.is_enterprise_write_forbidden("skills.import_upload") is False
 
 
+def test_personal_edition_blocks_team_control_methods(monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+
+    assert web_invoke.is_enterprise_write_forbidden("team.create") is True
+    assert web_invoke.is_enterprise_write_forbidden("team.list") is False
+
+
 @pytest.mark.asyncio
 async def test_ws_import_upload_rejects_without_trusted_template(monkeypatch):
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")

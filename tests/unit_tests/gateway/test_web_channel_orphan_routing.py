@@ -1,9 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
-"""断开重连后，原连接已不在的在途事件投给同 session 的新连接。
+"""断开重连后，原连接的在途输出只沿同一主体的重连谱系续投。
 
-发起连接仍在时仍只投给该物理连接。A4P 改绑优先于 session 桶。
-原连接已断开且没有改绑时，按 session_id 落入仍打开的连接。
+发起连接仍在时只投给该物理连接；A4P 改绑优先于重连谱系。
+原连接已断开且没有改绑或谱系时，普通事件丢弃，心跳可定向回退到唯一合格连接。
 """
 
 from __future__ import annotations
@@ -34,7 +34,26 @@ def _make_channel() -> WebChannel:
     channel._ws_by_id = {}
     channel._send_queues = {}
     channel._a4p_rebound_ws = {}
+    channel._detached_origins = {}
     return channel
+
+
+def _bind_lineage(
+    channel: WebChannel,
+    old_ws_id: str,
+    successor: "_FakeWs",
+    session_id: str,
+    user_id: str | None = None,
+) -> None:
+    """Record the old socket's drop and let the new socket inherit its output."""
+    old_ws = _FakeWs(old_ws_id)
+    old_ws._web_connection_user_id = user_id
+    old_ws._web_registered_at = 1.0
+    successor._web_connection_user_id = user_id
+    successor._web_registered_at = 2.0
+    channel._ws_by_id[successor._jiuwen_ws_id] = successor
+    channel._remember_detached_origin(old_ws, {session_id})
+    channel._claim_detached_origin(successor, session_id)
 
 
 @pytest.mark.asyncio
@@ -112,8 +131,246 @@ async def _capture_broadcast(channel: WebChannel):
     return calls
 
 
+def _register_test_peer(
+    channel: WebChannel,
+    peer: _FakeWs,
+    *,
+    app_id: str = "app",
+    session_id: str = "sess-1",
+    agent_id: str = "default",
+    user_id: str | None = None,
+    routing: dict[str, str] | None = None,
+) -> None:
+    peer._web_connection_user_id = user_id
+    peer._web_routing = routing or {}
+    key = RoutingKey(
+        user_id=user_id or "anonymous", channel_id="web", app_id=app_id,
+        agent_ref=AgentRef(mode="agent", id=agent_id), session_id=session_id,
+    )
+    channel._clients_by_key.setdefault(key, []).append(peer)
+    channel._ws_by_id[peer._jiuwen_ws_id] = peer
+
+
+def _heartbeat_msg(
+    event_type: EventType = EventType.CHAT_PROCESSING_STATUS,
+    *,
+    app_id: str | None = "app",
+    user_id: str | None = None,
+    routing: dict[str, str] | None = None,
+    payload: dict | None = None,
+    heartbeat: bool = True,
+) -> Message:
+    metadata = {"ws_id": "original", "user_id": user_id, "routing": routing or {}}
+    if heartbeat:
+        metadata["automation"] = {"kind": "heartbeat", "job_id": "job", "run_id": "heartbeat-run"}
+    if payload is None:
+        payload = {"is_processing": False}
+    return Message(
+        id="heartbeat-run", type="event", channel_id="web", session_id="sess-1",
+        app_id=app_id, params={}, timestamp=time.time(), ok=True,
+        event_type=event_type,
+        payload={"event_type": event_type.value, **payload},
+        metadata=metadata,
+    )
+
+
+@pytest.mark.parametrize(
+    ("edition", "user_id", "routing"),
+    [
+        pytest.param("personal", None, {}, id="anonymous"),
+        pytest.param("enterprise", "owner", {"group_id": "group", "bot_id": "bot"}, id="tenant"),
+    ],
+)
+async def test_orphan_heartbeat_routes_to_one_matching_websocket(monkeypatch, edition, user_id, routing) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
+    channel = _make_channel()
+    recipient = _FakeWs("replacement")
+    _register_test_peer(channel, recipient, user_id=user_id, routing=routing)
+    _register_test_peer(channel, _FakeWs("other-user"), user_id="another-owner", routing=routing)
+
+    for name, scope in [
+        ("other-app", {"app_id": "other-app"}),
+        ("other-session", {"session_id": "sess-2"}),
+    ]:
+        _register_test_peer(channel, _FakeWs(name), user_id=user_id, routing=routing, **scope)
+    _register_test_peer(channel, _FakeWs("other-group"), user_id=user_id,
+                        routing={**routing, "group_id": "other-group"})
+    _register_test_peer(channel, _FakeWs("other-bot"), user_id=user_id,
+                        routing={**routing, "bot_id": "other-bot"})
+    _register_test_peer(channel, _FakeWs("closed", closed=True), user_id=user_id, routing=routing)
+    http_outbound = _FakeWs("http")
+    http_outbound.is_http_outbound = True
+    _register_test_peer(channel, http_outbound, user_id=user_id, routing=routing)
+
+    calls = await _capture_broadcast(channel)
+    await channel.send(_heartbeat_msg(user_id=user_id, routing=routing))
+
+    [(frame, peers)] = calls
+    assert peers == {recipient}
+    assert frame["payload"]["metadata"]["automation"]["kind"] == "heartbeat"
+
+
+async def test_heartbeat_deduplicates_route_keys_and_accepts_app_metadata(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    recipient = _FakeWs("replacement")
+    _register_test_peer(channel, recipient)
+    _register_test_peer(channel, recipient, agent_id="another-agent")
+    msg = _heartbeat_msg(app_id=None)
+    msg.metadata["app_id"] = "app"
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(msg)
+
+    [(_, peers)] = calls
+    assert peers == {recipient}
+
+
+@pytest.mark.parametrize(
+    ("app_id", "candidate_count"),
+    [
+        pytest.param(None, 1, id="missing-app"),
+        pytest.param("app", 0, id="no-candidate"),
+        pytest.param("app", 2, id="ambiguous"),
+    ],
+)
+async def test_orphan_heartbeat_drops_when_target_cannot_be_resolved(monkeypatch, app_id, candidate_count) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    for index in range(candidate_count):
+        _register_test_peer(channel, _FakeWs(f"window-{index}"))
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(app_id=app_id))
+
+    assert calls == []
+
+
+async def test_orphan_heartbeat_requires_complete_enterprise_identity(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    channel = _make_channel()
+    routing = {"group_id": "group"}
+    _register_test_peer(channel, _FakeWs("replacement"), user_id="owner", routing=routing)
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(user_id="owner", routing=routing))
+
+    assert calls == []
+
+
+async def test_live_heartbeat_keeps_its_original_target(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    original = _FakeWs("original")
+    _register_test_peer(channel, original)
+    _register_test_peer(channel, _FakeWs("another-window"))
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg())
+
+    [(_, peers)] = calls
+    assert peers == {original}
+
+
+async def test_orphan_ordinary_chat_cannot_use_heartbeat_fallback(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("replacement"))
+    msg = _chat_final_msg("original")
+    msg.app_id = "app"
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(msg)
+
+    assert calls == []
+
+
+async def test_orphan_processing_status_requires_heartbeat_marker(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("replacement"))
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(heartbeat=False))
+
+    assert calls == []
+
+
+async def test_default_user_id_does_not_match_anonymous_websocket(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("anonymous"))
+    recipient = _FakeWs("default-user")
+    _register_test_peer(channel, recipient, user_id="default")
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(user_id="default"))
+
+    [(_, peers)] = calls
+    assert peers == {recipient}
+
+
+async def test_heartbeat_payload_user_id_does_not_authorize_fallback(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("claimed-user"), user_id="owner")
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(payload={"is_processing": False, "user_id": "owner"}))
+
+    assert calls == []
+
+
+async def test_orphan_heartbeat_prefers_a4p_rebound_over_unique_candidate(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("replacement"))
+    rebound = _FakeWs("authorizing-window")
+    channel._ws_by_id[rebound._jiuwen_ws_id] = rebound
+    channel.record_a4p_rebound("sess-1", rebound._jiuwen_ws_id)
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg())
+
+    [(_, peers)] = calls
+    assert peers == {rebound}
+
+
+async def test_orphan_heartbeat_prefers_reconnect_lineage_over_unique_candidate(monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    _register_test_peer(channel, _FakeWs("replacement"))
+    successor = _FakeWs("reconnected-window")
+    # The existing lineage can route to this socket, but heartbeat fallback cannot.
+    _register_test_peer(channel, successor, app_id="other-app")
+    _bind_lineage(channel, "original", successor, "sess-1")
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg())
+
+    [(_, peers)] = calls
+    assert peers == {successor}
+
+
+@pytest.mark.parametrize("event_type", [EventType.CHAT_DELTA, EventType.CHAT_FINAL])
+async def test_orphan_heartbeat_routes_content_to_unique_candidate(monkeypatch, event_type) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = _make_channel()
+    recipient = _FakeWs("replacement")
+    _register_test_peer(channel, recipient)
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_heartbeat_msg(event_type, payload={"content": "heartbeat output"}))
+
+    [(frame, peers)] = calls
+    assert peers == {recipient}
+    assert frame["event"] == event_type.value
+    assert frame["payload"]["content"] == "heartbeat output"
+    assert frame["payload"]["metadata"]["automation"]["run_id"] == "heartbeat-run"
+
+
 async def test_orphan_stream_event_delivered_to_new_ws() -> None:
-    """旧连接已断开：迟到 chat.final 投给同 session 桶里的新连接。"""
+    """旧连接已断开：迟到 chat.final 投给同一主体的重连后继连接。"""
     channel = _make_channel()
     new_ws = _FakeWs("ws-new")
     rk = RoutingKey(
@@ -121,6 +378,7 @@ async def test_orphan_stream_event_delivered_to_new_ws() -> None:
         agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
     )
     channel._clients_by_key[rk] = [new_ws]
+    _bind_lineage(channel, "ws-old", new_ws, "sess-1", user_id="u1")
     # 旧 ws（ws-old）已 unregister：不在 _ws_by_id（也不在桶里）。
     calls = await _capture_broadcast(channel)
 
@@ -133,8 +391,24 @@ async def test_orphan_stream_event_delivered_to_new_ws() -> None:
     assert frame["payload"]["content"] == "旧请求的回复"
 
 
+async def test_orphan_event_without_lineage_is_dropped() -> None:
+    """发起连接已断开且没有同主体重连谱系：不得投给同会话的其他窗口。"""
+    channel = _make_channel()
+    other_window = _FakeWs("ws-other")
+    rk = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
+    )
+    channel._clients_by_key[rk] = [other_window]
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(_chat_final_msg(ws_id="ws-old"))
+
+    assert calls == []
+
+
 async def test_orphan_res_delivered_to_new_ws() -> None:
-    """发起连接断开后，res 同样落到同 session 的新连接。"""
+    """发起连接断开后，res 只沿同一主体的重连谱系续投。"""
     channel = _make_channel()
     new_ws = _FakeWs("ws-new")
     rk = RoutingKey(
@@ -142,6 +416,7 @@ async def test_orphan_res_delivered_to_new_ws() -> None:
         agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
     )
     channel._clients_by_key[rk] = [new_ws]
+    _bind_lineage(channel, "ws-old", new_ws, "sess-1", user_id="u1")
     calls = await _capture_broadcast(channel)
 
     msg = Message(
@@ -165,8 +440,8 @@ async def test_orphan_res_delivered_to_new_ws() -> None:
 
 
 @pytest.mark.parametrize("event_type", [EventType.CHAT_FINAL, EventType.CHAT_ERROR])
-async def test_orphan_terminal_delivered_to_live_session_sockets(event_type: EventType) -> None:
-    """原连接已断开的终态按 session_id 投给仍打开的连接，不投给已关闭连接和其他会话。"""
+async def test_orphan_terminal_delivered_to_lineage_successor_only(event_type: EventType) -> None:
+    """原连接已断开的终态只投给同主体、同会话的重连后继，不投给其他窗口或其他会话。"""
     channel = _make_channel()
     expected = _FakeWs("ws-new")
     other_user = _FakeWs("ws-other-user")
@@ -183,6 +458,9 @@ async def test_orphan_terminal_delivered_to_live_session_sockets(event_type: Eve
             agent_ref=AgentRef(mode="agent", id="default"), session_id=session,
         )
         channel._clients_by_key[route] = sockets
+    other_user._web_connection_user_id = "u2"
+    other_app._web_connection_user_id = "u1"
+    _bind_lineage(channel, "ws-old", expected, "sess-1", user_id="u1")
     calls = await _capture_broadcast(channel)
     msg = _chat_final_msg("ws-old")
     msg.event_type = event_type
@@ -192,7 +470,7 @@ async def test_orphan_terminal_delivered_to_live_session_sockets(event_type: Eve
     assert len(calls) == 1
     frame, clients = calls[0]
     assert frame["event"] == event_type.value
-    assert clients == {expected, other_user, other_app}
+    assert clients == {expected}
 
 
 async def test_orphan_delta_delivered_to_new_ws() -> None:
@@ -204,6 +482,7 @@ async def test_orphan_delta_delivered_to_new_ws() -> None:
         agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
     )
     channel._clients_by_key[route] = [socket]
+    _bind_lineage(channel, "ws-old", socket, "sess-1", user_id="local")
     calls = await _capture_broadcast(channel)
     msg = _chat_final_msg("ws-old")
     msg.event_type = EventType.CHAT_DELTA
@@ -239,6 +518,31 @@ async def test_live_request_ws_still_receives() -> None:
     assert clients == {live_ws}
     assert frame["event"] == "chat.final"
     assert frame["payload"]["content"] == "旧请求的回复"
+
+
+async def test_res_with_metadata_user_id_drift_still_routes_to_request_holder() -> None:
+    """响应 metadata.user_id 与连接身份不一致时仍投给发起请求的连接，不静默丢弃。"""
+    channel = _make_channel()
+    live_ws = _FakeWs("ws-live")
+    live_ws._web_connection_user_id = "u1"
+    channel._ws_by_id["ws-live"] = live_ws
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(Message(
+        id="req-1",
+        type="res",
+        channel_id="web",
+        session_id="sess-1",
+        params={},
+        timestamp=time.time(),
+        ok=True,
+        payload={"data": 1},
+        metadata={"ws_id": "ws-live", "user_id": "another-user"},
+    ))
+
+    assert len(calls) == 1
+    _, clients = calls[0]
+    assert clients == {live_ws}
 
 
 async def test_event_without_ws_id_keeps_session_fallback() -> None:
@@ -287,6 +591,47 @@ async def test_team_routing_target_fallthrough_keeps_session_fallback() -> None:
     await channel.send(_chat_final_msg(ws_id="ws-old"), routing_target=routing_target)
 
     assert len(calls) == 1, "team 回退语义不变：仍投 session 桶"
+    _, clients = calls[0]
+    assert clients == {new_ws}
+
+
+async def test_team_res_fallthrough_keeps_session_fallback() -> None:
+    """team fan_out 的 res 在 V2 未命中时同样回退会话桶，成员回执不被丢弃。"""
+    from agent_gateway.routing.keys import WebDeliveryTarget
+    from agent_gateway.routing.session_sharing import RoutingTarget
+
+    channel = _make_channel()
+    new_ws = _FakeWs("ws-new")
+    rk_legacy = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
+    )
+    channel._clients_by_key[rk_legacy] = [new_ws]
+    calls = await _capture_broadcast(channel)
+
+    rk_team = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="team", id="default"), session_id="sess-1",
+    )
+    routing_target = RoutingTarget(
+        intent="godview",
+        routing_keys=[rk_team],
+        delivery=WebDeliveryTarget(ws_id="ws-old"),
+    )
+    msg = Message(
+        id="req-old",
+        type="res",
+        channel_id="web",
+        session_id="sess-1",
+        params={},
+        timestamp=time.time(),
+        ok=True,
+        payload={"data": 1},
+        metadata={"ws_id": "ws-old"},
+    )
+    await channel.send(msg, routing_target=routing_target)
+
+    assert len(calls) == 1
     _, clients = calls[0]
     assert clients == {new_ws}
 
@@ -351,6 +696,7 @@ async def test_orphan_terminal_payload_event_type_only_delivered_to_new_ws() -> 
         agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
     )
     channel._clients_by_key[route] = [expected]
+    _bind_lineage(channel, "ws-old", expected, "sess-1", user_id="local")
     calls = await _capture_broadcast(channel)
 
     msg = _payload_only_terminal_msg("chat.final")

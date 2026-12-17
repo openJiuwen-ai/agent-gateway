@@ -10,11 +10,98 @@ from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed,
     AgentCreatingTimeout,
     AgentDeleted,
+    AgentInstanceLimitExceeded,
     AgentManager,
     AgentRuntime,
+    classify_failure,
+    format_failure,
     normalize_agent_key_fields,
 )
-from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, AgentStatus
+from agent_gateway.extensions.agentos.agentos_router.backend import (
+    AgentApiError,
+    AgentTimeoutError,
+)
+from agent_gateway.extensions.agentos.agentos_router.models import AgentFailure, AgentInfo, AgentStatus
+
+
+@pytest.mark.asyncio
+async def test_instance_limit_rejects_new_key_but_reuses_existing_key() -> None:
+    manager = AgentManager()
+    manager.bind_instance_limit(lambda: 1)
+    create_calls = 0
+
+    async def creator(agent: AgentInfo) -> AgentInfo:
+        nonlocal create_calls
+        create_calls += 1
+        return agent
+
+    existing = await manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+    reused = await manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+    assert reused.info.agent_id == existing.info.agent_id
+
+    with pytest.raises(AgentInstanceLimitExceeded, match="AGENT_INSTANCE_LIMIT_REACHED"):
+        await manager.get_or_create_agent("u2", "jiuwenswarm", creator=creator)
+
+    assert create_calls == 1
+    assert await manager.get_agent("u2", "jiuwenswarm") is None
+
+
+@pytest.mark.asyncio
+async def test_lowering_instance_limit_preserves_existing_and_allows_retry_after_release() -> None:
+    limit = 2
+    manager = AgentManager()
+    manager.bind_instance_limit(lambda: limit)
+
+    first = await manager.get_or_create_agent("u1", "jiuwenswarm")
+    second = await manager.get_or_create_agent("u2", "jiuwenswarm")
+    limit = 1
+
+    with pytest.raises(AgentInstanceLimitExceeded):
+        await manager.get_or_create_agent("u3", "jiuwenswarm")
+
+    assert (await manager.get_agent("u1", "jiuwenswarm")).info.agent_id == first.info.agent_id
+    assert (await manager.get_agent("u2", "jiuwenswarm")).info.agent_id == second.info.agent_id
+    assert [runtime.info.status for runtime in await manager.list_all_agents()] == [
+        AgentStatus.READY, AgentStatus.READY,
+    ]
+
+    await manager.delete_agent("u2", "jiuwenswarm")
+    with pytest.raises(AgentInstanceLimitExceeded):
+        await manager.get_or_create_agent("u3", "jiuwenswarm")
+
+    await manager.delete_agent("u1", "jiuwenswarm")
+    replacement = await manager.get_or_create_agent("u3", "jiuwenswarm")
+    assert replacement.is_ready()
+
+    with pytest.raises(AgentInstanceLimitExceeded):
+        await manager.get_or_create_agent("u4", "jiuwenswarm")
+
+    limit = 2
+    assert (await manager.get_or_create_agent("u4", "jiuwenswarm")).is_ready()
+
+
+@pytest.mark.asyncio
+async def test_instance_limit_counts_creating_keys_atomically() -> None:
+    manager = AgentManager()
+    manager.bind_instance_limit(lambda: 1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def creator(agent: AgentInfo) -> AgentInfo:
+        started.set()
+        await release.wait()
+        return agent
+
+    first = asyncio.create_task(manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        with pytest.raises(AgentInstanceLimitExceeded):
+            await manager.get_or_create_agent("u2", "third-party")
+    finally:
+        release.set()
+        await first
+
+    assert len(await manager.list_all_agents()) == 1
 
 
 @pytest.mark.asyncio
@@ -96,6 +183,73 @@ async def test_failed_create_does_not_retry() -> None:
     assert create_calls == 1
     failed = await agent_manager.list_user_agents("u1")
     assert failed[0].info.status is AgentStatus.FAILED
+
+
+@pytest.mark.asyncio
+async def test_failed_create_records_structured_failure() -> None:
+    agent_manager = AgentManager()
+
+    async def creator(agent: AgentInfo) -> AgentInfo:
+        del agent
+        raise AgentApiError("platform rejected the request", status_code=409)
+
+    with pytest.raises(AgentCreateFailed) as exc_info:
+        await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+
+    assert "[PLATFORM_REJECTED]" in str(exc_info.value)
+    assert "attempts=1" in str(exc_info.value)
+    assert "retryable=false" in str(exc_info.value)
+
+    failed = await agent_manager.list_user_agents("u1")
+    assert len(failed) == 1
+    info = failed[0].info
+    assert info.status is AgentStatus.FAILED
+    assert info.error == "platform rejected the request"
+    assert info.failure is not None
+    assert info.failure.code == "PLATFORM_REJECTED"
+    assert info.failure.message == "platform rejected the request"
+    assert info.failure.attempts == 1
+    assert info.failure.retryable is False
+    assert info.failure.occurred_at > 0
+
+    with pytest.raises(AgentCreateFailed, match=r"AGENT_CREATE_FAILED\[PLATFORM_REJECTED\]"):
+        await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+
+
+@pytest.mark.asyncio
+async def test_create_failed_from_creator_keeps_its_structured_failure() -> None:
+    agent_manager = AgentManager()
+    failure = AgentFailure(code="SANDBOX_CREATE_UNCERTAIN", message="uncertain", attempts=2, retryable=True)
+    raised = AgentCreateFailed("create uncertain", failure=failure)
+
+    async def creator(agent: AgentInfo) -> AgentInfo:
+        del agent
+        raise raised
+
+    with pytest.raises(AgentCreateFailed) as exc_info:
+        await agent_manager.get_or_create_agent("u1", "jiuwenswarm", creator=creator)
+
+    assert exc_info.value.failure is failure
+    assert exc_info.value.__cause__ is raised
+    failed = await agent_manager.list_user_agents("u1")
+    assert failed[0].info.failure is failure
+    assert failed[0].info.error == "uncertain"
+
+
+def test_classify_failure_marks_timeout_retryable() -> None:
+    failure = classify_failure(AgentTimeoutError("platform timed out"), attempts=3)
+    assert failure.code == "PLATFORM_TIMEOUT"
+    assert failure.attempts == 3
+    assert failure.retryable is True
+
+
+def test_format_failure_is_stable_and_readable() -> None:
+    failure = classify_failure(AgentApiError("quota exceeded", status_code=429))
+    message = format_failure(failure, key_desc="user+jiuwenswarm")
+    assert message.startswith("AGENT_CREATE_FAILED[PLATFORM_RATE_LIMITED]")
+    assert "user+jiuwenswarm:" in message
+    assert "quota exceeded" in message
+    assert "attempts=1, retryable=true" in message
 
 
 @pytest.mark.asyncio
@@ -379,6 +533,44 @@ async def test_pop_if_idle_respects_holds_and_staleness() -> None:
 
     # Missing key after pop.
     assert await agent_manager.pop_if_idle(key, 0.01) is None
+
+
+@pytest.mark.asyncio
+async def test_pop_if_idle_respects_expected_generation() -> None:
+    agent_manager = AgentManager()
+    first = await agent_manager.get_or_create_agent("u1", "jiuwenswarm")
+    assert await agent_manager.pop_agent(
+        "u1", "jiuwenswarm", expected_agent_id=first.info.agent_id,
+    ) is not None
+    second = await agent_manager.get_or_create_agent("u1", "jiuwenswarm")
+    await asyncio.sleep(0.05)
+
+    assert await agent_manager.pop_if_idle(
+        first.key, 0.01, expected_agent_id=first.info.agent_id,
+    ) is None
+    current = await agent_manager.get_agent("u1", "jiuwenswarm")
+    assert current is not None
+    assert current.info.agent_id == second.info.agent_id
+
+
+@pytest.mark.asyncio
+async def test_release_and_failed_pop_respect_expected_generation() -> None:
+    manager = AgentManager()
+    first = await manager.get_or_create_agent("u1", "jiuwenswarm")
+    await manager.pop_agent("u1", "jiuwenswarm", expected_agent_id=first.info.agent_id)
+    current = await manager.get_or_create_agent("u1", "jiuwenswarm", acquire=True)
+
+    await manager.release(current.key, expected_agent_id=first.info.agent_id)
+    held = await manager.get_agent("u1", "jiuwenswarm")
+    assert held is not None and held.task_count == 1
+    await manager.release(current.key)
+    released = await manager.get_agent("u1", "jiuwenswarm")
+    assert released is not None and released.task_count == 0
+
+    manager._runtimes[current.key].mark_failed(RuntimeError("boom"))
+    assert await manager.pop_failed_if_expired(current.key, 0, expected_agent_id=first.info.agent_id) is None
+    assert await manager.get_agent("u1", "jiuwenswarm") is not None
+    assert await manager.pop_failed_if_expired(current.key, 0) is not None
 
 
 @pytest.mark.asyncio

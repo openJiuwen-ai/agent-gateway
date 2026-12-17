@@ -1,12 +1,11 @@
 """Discord channel implementation based on discord.py."""
 
-import asyncio
 import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from e2a.message import EventType, Message, ReqMethod
+from e2a.message import Message, ReqMethod
 
 from agent_gateway.channel_manager.base import (
     BaseChannel,
@@ -14,7 +13,11 @@ from agent_gateway.channel_manager.base import (
     RobotMessageRouter,
     is_web_only_telemetry_event,
 )
-from agent_gateway.routing.keys import DeliveryTarget
+from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.outgoing_text import (
+    extract_im_outgoing_text,
+)
 from agent_gateway.routing.session_sharing import RoutingTarget
 
 logger = logging.getLogger(__name__)
@@ -48,7 +51,8 @@ class DiscordChannel(BaseChannel):
         super().__init__(config, router)
         self.config: DiscordChannelConfig = config
         self._client: Any = None
-        self._on_message_cb: Callable[[Message], Any] | None = None
+        self._message_callback: Callable[[Message], Any] | None = None
+        self._message_deduplicator = MessageDeduplicator()
 
     @property
     def channel_id(self) -> str:
@@ -59,7 +63,7 @@ class DiscordChannel(BaseChannel):
         return set()
 
     def on_message(self, callback: Callable[[Message], None]) -> None:
-        self._on_message_cb = callback
+        self._message_callback = callback
 
     async def start(self) -> None:
         if not DISCORD_AVAILABLE:
@@ -156,6 +160,12 @@ class DiscordChannel(BaseChannel):
         if message is None or getattr(message.author, "bot", False):
             return
 
+        # Reconnects replay unacknowledged events with the same message id.
+        message_id = str(getattr(message, "id", "") or "")
+        if message_id and self._message_deduplicator.is_duplicate(message_id):
+            logger.info("[Discord] duplicate message ignored id=%s", message_id)
+            return
+
         author_id = str(getattr(message.author, "id", "") or "")
         if not author_id:
             return
@@ -199,7 +209,7 @@ class DiscordChannel(BaseChannel):
         del add_emoji_exception
 
         session_id = f"discord_{channel_id}_{author_id}"
-        req = Message(
+        msg = Message(
             id=str(getattr(message, "id", f"discord-{int(time.time() * 1000)}")),
             type="req",
             channel_id=self.channel_id,
@@ -220,12 +230,11 @@ class DiscordChannel(BaseChannel):
             },
         )
 
-        if self._on_message_cb is not None:
-            result = self._on_message_cb(req)
-            if asyncio.iscoroutine(result):
-                await result
-        else:
-            await self.bus.route_user_message(req)
+        await dispatch_inbound_message(
+            msg,
+            router=self.bus,
+            callback=self._message_callback,
+        )
 
     def _extract_target_channel_id(self, msg: Message) -> int | None:
         meta = msg.metadata or {}
@@ -248,22 +257,7 @@ class DiscordChannel(BaseChannel):
 
     @staticmethod
     def _extract_outgoing_text(msg: Message) -> str:
-        payload = getattr(msg, "payload", None) or {}
-        if msg.event_type == EventType.HEALTH_CHECK_RELAY and isinstance(payload, dict):
-            health_check = payload.get("health_check")
-            if health_check:
-                return str(health_check).strip()
-
-        if isinstance(payload, dict) and "content" in payload:
-            content = payload.get("content")
-            if isinstance(content, dict):
-                return str(content.get("output", content)).strip()
-            return str(content or "").strip()
-        if msg.params and "content" in msg.params:
-            return str(msg.params.get("content") or "").strip()
-        if isinstance(msg.payload, str):
-            return msg.payload.strip()
-        return ""
+        return extract_im_outgoing_text(msg)
 
     @staticmethod
     async def _add_reaction_emoji(message: Any, emoji: str = "👀") -> Exception | None:

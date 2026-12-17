@@ -4,29 +4,39 @@
 
 from __future__ import annotations
 
+import ssl
 from contextlib import aclosing
-from typing import AsyncIterator, Callable
+from typing import TYPE_CHECKING, AsyncIterator, Callable
 
 from e2a.models import E2AEnvelope
-from agent_gateway.common.security.link_mtls import LinkMTLSConfig
 from agent_gateway.southbound.contracts import (
     ConnectionTarget, DeliveryState, Source, Sourced, StreamResult,
     TransportError, TransportKind, UnaryResult,
 )
 from agent_gateway.southbound.data.connection_pool import ConnectionPool
-from agent_gateway.southbound.data.http_sse import HttpSseConnection
 from agent_gateway.southbound.data.interfaces import PushHandler
 from agent_gateway.southbound.data.push_hub import sourced_push_handler
 from agent_gateway.southbound.data.websocket import DuplicateRequestIdError, RequestNotSentError, WebSocketConnection
 
-Connection = WebSocketConnection | HttpSseConnection
+if TYPE_CHECKING:
+    from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
+
+    from agent_gateway.southbound.data.http_sse import HttpSseConnection
+
+    Connection = WebSocketConnection | HttpSseConnection
 
 
 class AgentDataTransport:
     """No platform lookup, request replay or business retry decisions."""
 
-    def __init__(self, *, websocket_factory: Callable[[], WebSocketConnection] = WebSocketConnection) -> None:
+    def __init__(
+        self,
+        *,
+        websocket_factory: Callable[[], WebSocketConnection] = WebSocketConnection,
+        link_profile: LinkProfile | None = None,
+    ) -> None:
         self._websocket_factory = websocket_factory
+        self._link_profile = link_profile
         self._pool = ConnectionPool(self._open, self._disconnect)
 
     async def start(self) -> None:
@@ -38,10 +48,18 @@ class AgentDataTransport:
                 raise ValueError("WebSocket binding is not supported by this connection engine")
             client = self._websocket_factory()
         elif target.transport is TransportKind.HTTP_SSE:
-            config = LinkMTLSConfig.from_env()
-            if target.binding is not None and target.binding != config.identity:
+            from agent_gateway.southbound.data.http_sse import HttpSseConnection
+
+            profile = self._link_profile
+            binding = target.binding
+            if binding is not None and (
+                profile is None
+                or binding.mtls_deployment_id != profile.mtls_deployment_id
+                or binding.mtls_binding_id != profile.mtls_binding_id
+                or binding.mtls_binding_epoch != profile.mtls_binding_epoch
+            ):
                 raise ValueError("target binding does not match configured identity")
-            client = HttpSseConnection(link_mtls_config=config, extra_headers=dict(target.headers))
+            client = HttpSseConnection(link_profile=profile, extra_headers=dict(target.headers))
         else:
             raise ValueError("unsupported agent transport")
         try:
@@ -91,7 +109,7 @@ class AgentDataTransport:
         source = self._source(target, envelope)
         client = await self._get_for_request(target, source)
         try:
-            if isinstance(client, HttpSseConnection):
+            if target.transport is TransportKind.HTTP_SSE:
                 payload = await client.send_request(envelope, base_url=target.endpoint, timeout=timeout)
             else:
                 payload = await client.send_request(envelope, timeout=timeout)
@@ -104,7 +122,7 @@ class AgentDataTransport:
         source = self._source(target, envelope)
         client = await self._get_for_request(target, source)
         try:
-            if isinstance(client, HttpSseConnection):
+            if target.transport is TransportKind.HTTP_SSE:
                 iterator = client.send_request_stream(envelope, base_url=target.endpoint)
             else:
                 iterator = client.send_request_stream(envelope)
@@ -118,7 +136,7 @@ class AgentDataTransport:
     async def subscribe(self, target: ConnectionTarget, handler: PushHandler) -> None:
         client = await self._pool.get(target)
         client.set_server_push_handler(sourced_push_handler(target, handler))
-        if isinstance(client, HttpSseConnection):
+        if target.transport is TransportKind.HTTP_SSE:
             try:
                 await client.wait_push_ready()
             except BaseException:
@@ -135,9 +153,12 @@ class StaticWebSocketTransport(AgentDataTransport):
     """One fixed WebSocket connection with synchronous readiness and push hooks."""
 
     def __init__(self, target: ConnectionTarget, *, ping_interval: float = 20.0,
-                 ping_timeout: float = 600.0) -> None:
+                 ping_timeout: float = 600.0,
+                 ssl_context: ssl.SSLContext | None = None) -> None:
         self._target = target
-        self._connection = WebSocketConnection(ping_interval=ping_interval, ping_timeout=ping_timeout)
+        self._connection = WebSocketConnection(
+            ping_interval=ping_interval, ping_timeout=ping_timeout, ssl_context=ssl_context,
+        )
         super().__init__(websocket_factory=lambda: self._connection)
 
     async def _open(self, target: ConnectionTarget) -> Connection:
@@ -156,6 +177,15 @@ class StaticWebSocketTransport(AgentDataTransport):
     @property
     def can_reconnect(self) -> bool:
         return self._connection.can_reconnect
+
+    @property
+    def socket_connected(self) -> bool:
+        return self._connection.socket_connected
+
+    def set_runtime_state_handler(self, handler: Callable[[dict, bool], None],
+                                  admit_request: Callable[[], bool]) -> None:
+        self._connection.runtime_state_handler = handler
+        self._connection.admit_request = admit_request
 
     def set_push_handler(self, handler: PushHandler | None) -> None:
         self._connection.set_server_push_handler(
