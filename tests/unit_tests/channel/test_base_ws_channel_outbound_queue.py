@@ -12,7 +12,11 @@ from unittest.mock import AsyncMock, Mock
 from weakref import ref
 
 import pytest
+from opentelemetry import context, trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_ON
 
+from agent_gateway import telemetry
 from agent_gateway.channel_manager.web.web_connect import WebChannel
 from agent_gateway.routing import base_ws_channel, ws_outbound_buffer
 from tests.unit_tests.channel._web_channel_factory import make_web_channel
@@ -207,21 +211,25 @@ async def test_disconnected_queue_counts_do_not_survive_reconnect():
 
 
 class _Peer:
-    """Fake WebSocket: ``send`` waits for ``release``; ``close`` records the request."""
+    """Fake WebSocket: ``send`` waits for ``release`` and then for ``delay``; ``close`` records the request."""
 
-    def __init__(self, *, block: bool = False) -> None:
+    def __init__(self, *, block: bool = False, delay: float = 0.0) -> None:
         self.closed = False
         self.sent: list[dict] = []
         self.close_requests: list[tuple[int, str]] = []
         self.started = asyncio.Event()
         self.release = asyncio.Event()
+        self.delay = delay
         if not block:
             self.release.set()
 
     async def send(self, data: str) -> None:
         self.started.set()
         await self.release.wait()
-        await asyncio.sleep(0)
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        else:
+            await asyncio.sleep(0)
         self.sent.append(json.loads(data))
 
     async def close(self, code: int, reason: str) -> None:
@@ -335,6 +343,75 @@ async def test_optional_notice_is_dropped_when_the_normal_budget_is_full():
         # Both stream frames still count against the budget: one is being written, one is taken for the same round.
         assert buffer.pending_events == 2
         assert not channel._queued_moa_notices
+    finally:
+        await channel._shutdown_all_writers()
+
+
+class _Operation(telemetry.TraceOperation):
+    """A real trace operation for the request ``r1`` on ``peer``'s connection."""
+
+    def __init__(self, peer: _Peer) -> None:
+        provider = TracerProvider(sampler=ALWAYS_ON, shutdown_on_exit=False)
+        span = provider.get_tracer("test").start_span("request")
+        super().__init__(
+            "r1", "chat.send", "web", str(id(peer)), span,
+            trace.set_span_in_context(span, context.Context()), 0,
+        )
+
+    @property
+    def result(self) -> tuple[str, str] | None:
+        return (self.outcome, self.reason) if self.finished else None
+
+
+@pytest.mark.asyncio
+async def test_evicted_traced_notice_releases_its_delivery_count(monkeypatch):
+    channel = _channel()
+    peer = _Peer()
+    await _register(channel, peer, normal_events=2, reserve_events=0, reserve_bytes=0)
+    operation = _Operation(peer)
+    channel._track_request_trace(peer, operation)
+    monkeypatch.setattr(telemetry, "current_request_trace", lambda: operation)
+    try:
+        for status in ("started", "completed"):
+            channel._enqueue_send(peer, _event("chat.moa_status", status=status))
+        assert operation.pending_deliveries == 2
+        # The producer is done; only the two queued notices still hold the operation open.
+        operation.complete()
+
+        # A critical frame of another request displaces both notices.
+        channel._enqueue_send(peer, {"type": "event", "event": "chat.final", "payload": {"request_id": "other"}})
+
+        assert operation.pending_deliveries == 0
+        assert operation.dropped_frames == 2
+        assert operation.result == ("incomplete", "notice_evicted")
+    finally:
+        await channel._shutdown_all_writers()
+
+
+@pytest.mark.asyncio
+async def test_drain_time_limit_applies_to_every_frame(monkeypatch):
+    from agent_gateway.channel_manager.web import web_connect
+
+    # Each write takes 0.6s, so the second frame of a round would end 1.2s after the overload.
+    monkeypatch.setattr(web_connect, "_OUTBOUND_DRAIN_SECONDS", 1.0)
+    channel = _channel()
+    peer = _Peer(delay=0.6)
+    buffer = await _register(channel, peer, normal_events=3, reserve_events=0, reserve_bytes=0)
+    delta = {"type": "event", "event": "chat.delta", "payload": {"content": "a"}}
+    final = _event("chat.final", content="done")
+    try:
+        channel._enqueue_send(peer, delta)
+        channel._enqueue_send(peer, final)
+        channel._enqueue_send(peer, delta)
+        channel._enqueue_send(peer, delta)
+        assert buffer.stop_reason == "normal_budget_exhausted"
+
+        await _finish_writer(channel, peer)
+
+        # The first write fits in the drain time. The second one only gets the remaining
+        # 0.4s and is cut off, so the connection closes at the limit instead of after 1.2s.
+        assert peer.sent == [delta]
+        assert peer.close_requests == [(1013, "Outbound queue normal_budget_exhausted")]
     finally:
         await channel._shutdown_all_writers()
 

@@ -66,6 +66,7 @@ from agent_gateway.enterprise.capabilities.skill_upload.guard import schedule_pe
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing import outbound_policy
 from agent_gateway.routing.base_ws_channel import (
+    _SEND_TIMEOUT_SECONDS,
     _WRITE_EXIT,
     _WRITE_FRAME_DROPPED,
     BaseWsChannel,
@@ -176,6 +177,7 @@ _LOCAL_ONLY_METHODS: frozenset[str] = frozenset()
 _STREAM_COALESCE_EVENT_TYPES = frozenset({"chat.delta", "chat.reasoning"})
 _STREAM_COALESCE_MAX_FRAMES = 32
 # 连接过载后，writer 最多再用这么久发完已接纳的帧，然后关闭连接让客户端重连续传。
+# 时限从过载那一刻算起；过载时正在发送的那一帧仍按单帧超时结束。
 _OUTBOUND_DRAIN_SECONDS = 5.0
 # 关闭过载连接的等待上限：对端不读时 close 握手也发不出去，不能一直占着 writer。
 _OUTBOUND_CLOSE_TIMEOUT_SECONDS = 0.25
@@ -737,8 +739,15 @@ class WebChannel(BaseWsChannel):
 
     def _new_send_queue(self, ws: Any) -> Any:
         if self._outbound_flow_control:
-            return WsOutboundBuffer()
+            return WsOutboundBuffer(on_evicted=self._release_evicted_notice)
         return super()._new_send_queue(ws)
+
+    @staticmethod
+    def _release_evicted_notice(data: Any) -> None:
+        """被关键帧淘汰的可选提示不会再发送，结清它占用的追踪投递计数。"""
+        operation = getattr(data, "operation", None)
+        if operation is not None:
+            operation.release_delivery(reason="notice_evicted", count=getattr(data, "pending_count", 1))
 
     @staticmethod
     def _outbound_frame_class(data: Any) -> tuple[bool, bool]:
@@ -818,10 +827,17 @@ class WebChannel(BaseWsChannel):
             for frame in frames:
                 if frame is None:
                     return
+                # 停止接纳后，每一帧只能用剩余的排空时间，时限从过载那一刻算起。
+                timeout = _SEND_TIMEOUT_SECONDS
+                if buffer.stop_reason:
+                    remaining = buffer.stopped_at + _OUTBOUND_DRAIN_SECONDS - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    timeout = min(timeout, remaining)
                 # 这一轮没有和其他帧合并时，入队时编好的文本才能直接复用。
                 unchanged = frames == [data] and getattr(data, "pending_count", 1) == 1
                 wire = buffer.wire_of(frame) if unchanged else None
-                outcome = await self._write_frame(ws, ws_id, frame, wire)
+                outcome = await self._write_frame(ws, ws_id, frame, wire, timeout=timeout)
                 if outcome == _WRITE_EXIT:
                     return
                 if outcome == _WRITE_FRAME_DROPPED:

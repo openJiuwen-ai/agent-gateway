@@ -20,7 +20,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
@@ -77,10 +77,18 @@ class WsOutboundBuffer:
     the budget, and ``put_nowait(None)`` asks the writer to exit once drained.
     That request needs no free slot, so a full buffer can still be shut down.
     A frame counts against the budget until its write round finishes.
+
+    ``on_evicted`` receives the data of every optional notice that a critical
+    frame displaces, so the caller can settle what it attached to that frame.
     """
 
-    def __init__(self, budget: OutboundBudget | None = None) -> None:
+    def __init__(
+        self,
+        budget: OutboundBudget | None = None,
+        on_evicted: Callable[[Any], None] | None = None,
+    ) -> None:
         self.budget = budget or OutboundBudget()
+        self._on_evicted = on_evicted
         self._queued: deque[_Item] = deque()
         self._inflight: list[_Item] = []
         self._normal_events = 0
@@ -258,12 +266,20 @@ class WsOutboundBuffer:
         """Drop the queued optional notices and return whether any was dropped."""
         if not self._queued_notices:
             return False
+        retained: deque[_Item] = deque()
+        evicted: list[Any] = []
         for item in self._queued:
             if item.replaceable:
                 self._release(item)
                 self.dropped_notices += 1
-        self._queued = deque(item for item in self._queued if not item.replaceable)
+                evicted.append(item.data)
+            else:
+                retained.append(item)
+        self._queued = retained
         self._queued_notices = 0
+        if self._on_evicted is not None:
+            for data in evicted:
+                self._on_evicted(data)
         return True
 
     def _overload(self, reason: str, size: int) -> AdmitResult:

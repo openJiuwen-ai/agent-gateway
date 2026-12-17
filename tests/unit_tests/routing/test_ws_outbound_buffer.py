@@ -97,6 +97,22 @@ def test_critical_frame_evicts_queued_notices_before_overloading() -> None:
     assert buffer.qsize() == 2
 
 
+def test_evicted_notices_are_handed_to_the_caller() -> None:
+    evicted: list[dict] = []
+    buffer = WsOutboundBuffer(
+        _budget(normal_events=3, reserve_events=0, reserve_bytes=0), on_evicted=evicted.append,
+    )
+    for status in ("started", "completed"):
+        buffer.admit(_frame(status, "chat.moa_status"), replaceable=True)
+    buffer.admit(_frame("delta", "chat.delta"))
+
+    assert buffer.admit(_frame("final", "chat.final"), critical=True) is AdmitResult.NOTICES_EVICTION
+
+    # Only the notices are reported, in queue order, once each.
+    assert evicted == [_frame("started", "chat.moa_status"), _frame("completed", "chat.moa_status")]
+    assert [buffer.get_nowait(), buffer.get_nowait()] == [_frame("delta", "chat.delta"), _frame("final", "chat.final")]
+
+
 def test_optional_notice_is_dropped_without_stopping_the_connection() -> None:
     buffer = WsOutboundBuffer(_budget())
     for index in range(4):

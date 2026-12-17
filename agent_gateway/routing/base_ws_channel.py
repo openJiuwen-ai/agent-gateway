@@ -29,6 +29,8 @@ _BROADCAST_FALLBACK_CHANNEL_IDS: frozenset[str] = frozenset()
 # per-ws 出站队列硬顶：writer 正常时队列几乎恒空；触顶说明对端已停止读取，
 # 继续排队只堆内存。丢弃并告警（停滞 transport 由写停滞看门狗回收，issue #4946）。
 _SEND_QUEUE_MAX_FRAMES = 512
+# 单帧发送的超时上限；调用方在连接收尾等场景下可以传更短的值。
+_SEND_TIMEOUT_SECONDS = 10.0
 _TRACE_LIMIT = 1024
 # _write_frame 的返回值：这一帧处理完后 writer 是否还能继续。
 _WRITE_CONTINUE = 0
@@ -472,13 +474,16 @@ class BaseWsChannel(BaseWebChannel):
                 if await self._write_frame(ws, ws_id, frame) == _WRITE_EXIT:
                     return
 
-    async def _write_frame(self, ws: Any, ws_id: str, frame: Any, wire: str | None = None) -> int:
+    async def _write_frame(
+        self, ws: Any, ws_id: str, frame: Any, wire: str | None = None,
+        timeout: float = _SEND_TIMEOUT_SECONDS,
+    ) -> int:
         """序列化并发送一帧，返回 writer 是否还能继续。
 
         dict 帧可用调用方在入队时编好的 ``wire``，避免重复序列化；str/bytes
-        原样发送。序列化失败返回 ``_WRITE_CONTINUE``、发送超时返回
-        ``_WRITE_FRAME_DROPPED``，两者都只丢这一帧，不杀 writer；发送异常返回
-        ``_WRITE_EXIT``。
+        原样发送。``timeout`` 是这一帧 ``ws.send`` 的最长等待时间。序列化失败
+        返回 ``_WRITE_CONTINUE``、发送超时返回 ``_WRITE_FRAME_DROPPED``，两者都
+        只丢这一帧，不杀 writer；发送异常返回 ``_WRITE_EXIT``。
         """
         if isinstance(frame, dict):
             try:
@@ -495,7 +500,7 @@ class BaseWsChannel(BaseWebChannel):
             wire = frame
         try:
             send_started = time.monotonic()
-            await asyncio.wait_for(ws.send(wire), timeout=10.0)
+            await asyncio.wait_for(ws.send(wire), timeout=timeout)
             _record_traced_frame_sent(frame, send_started)
         except asyncio.TimeoutError:
             if isinstance(frame, _TraceFrame):
@@ -505,8 +510,8 @@ class BaseWsChannel(BaseWebChannel):
             # (e.g. command.workflows list) never reach the TUI and the
             # client reports ``request timeout`` despite AgentServer OK.
             logger.warning(
-                "[%s] ws.send timed out 10s, dropping frame ws_id=%s",
-                self.channel_id, ws_id,
+                "[%s] ws.send timed out %.1fs, dropping frame ws_id=%s",
+                self.channel_id, timeout, ws_id,
             )
             return _WRITE_FRAME_DROPPED
         except Exception as e:
