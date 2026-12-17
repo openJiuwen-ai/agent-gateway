@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess, CredentialUpdate, CredentialUpdateSink
     from agent_gateway.auth.service import AuthService
     from agent_gateway.auth.session_login_bindings import SessionLoginBindings
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
 
 from agent_gateway.application.configuration import _load_gateway_runtime_config
 from agent_gateway.application.connection import _connect_with_retry
@@ -139,6 +140,7 @@ async def assemble_services(
     connect_with_retry: Callable[..., Awaitable[None]] = _connect_with_retry,
     required_client_type: str | tuple[str, ...] | None = None,
     restart_agentserver: Callable[[str | None], Awaitable[None]] | None = None,
+    deployment_profile: DeploymentProfile | None = None,
 ) -> GatewayServices:
     from agent_gateway.channel_manager.channel_manager import ChannelManager
     from agent_gateway.cleanup import start_background_cleanup
@@ -153,32 +155,19 @@ async def assemble_services(
     from agent_gateway.message_handler.message_handler import MessageHandler
     from agent_gateway.southbound.orchestration.assembly import assemble_client, start_client
 
-    from agent_gateway.common.cron_settings import load_cron_store_settings
-    from agent_gateway.common.etcd.client import etcd_ssl_context
     from agent_gateway.common.security.link_tls import ClientTLS
 
-    # Validate before creating resources or starting optional watchers, which
-    # otherwise isolate their errors and could keep invalid TLS settings alive.
-    startup_config = get_config() or {}
-    etcd_ssl_context(load_cron_store_settings(startup_config).endpoints)
+    # Static deployment facts and fail-fast checks run before any service object exists.
+    if deployment_profile is None:
+        from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
-    from agent_gateway.southbound.orchestration.mode import (
-        _validate_agent_client_registration,
-        read_agent_client_mode,
-        validate_agent_client_configuration,
-    )
+        deployment_profile = resolve_deployment_profile(get_config() or {})
+    from agent_gateway.common.protocol_methods import register_edition_req_methods
 
-    # Reject an invalid client selection before the process-wide registry exists,
-    # so a retry does not see a half-initialized singleton.
-    agent_client_mode = read_agent_client_mode()
-    validate_agent_client_configuration(startup_config, mode=agent_client_mode)
+    register_edition_req_methods(enterprise=deployment_profile.is_enterprise)
+    agent_client_mode = deployment_profile.agent_client_mode
 
-    # 企业版用户面认证依赖身份中心和 Manager 库，配置不完整时在启动期报错。
-    from agent_gateway.enterprise.user_plane_auth.enabled import (
-        validate_user_plane_configuration,
-    )
-
-    validate_user_plane_configuration()
+    from agent_gateway.southbound.orchestration.mode import _validate_agent_client_registration
 
     from agent_gateway.application.preparation import callback_framework, preload_callback_modules
     extension_registry = ExtensionRegistry.create_instance(

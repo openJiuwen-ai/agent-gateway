@@ -165,12 +165,15 @@ async def run_single(
         else None
     )
     restart_request = GatewayRestartRequest()
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
+    deployment_profile = resolve_deployment_profile()
     services = await assemble_services(
         agent_server_url, log_stage=log_startup_stage, startup_t0=startup_t0,
         connect_with_retry=connect_with_retry,
         required_client_type=required_client_type,
         restart_agentserver=restart_agentserver,
+        deployment_profile=deployment_profile,
     )
     web_channel = web_task = tui_assembly = optional_channels = None
     protocol_runtime_task = prewarm_sync_task = prewarm_sync_debounce_task = None

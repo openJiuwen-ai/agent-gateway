@@ -50,15 +50,17 @@ def ensure_team_control_req_methods() -> None:
         _ensure_req_method(name, value)
 
 
-def register_edition_req_methods() -> None:
+def register_edition_req_methods(*, enterprise: bool | None = None) -> None:
     """按当前 edition 补齐协议包缺失的方法成员。
 
     必须在 dotenv 已加载之后调用（``JIUWENSWARM_EDITION`` 决定企业版语义），
     因此由启动流程（``apply_group_environment`` 之后）显式触发，不在 import 期执行。
     """
-    from agent_gateway.enterprise.edition import is_enterprise
+    if enterprise is None:
+        from agent_gateway.enterprise.edition import is_enterprise
 
-    if is_enterprise():
+        enterprise = is_enterprise()
+    if enterprise:
         ensure_team_control_req_methods()
 
 
