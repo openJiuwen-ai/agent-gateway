@@ -2066,7 +2066,7 @@
     },
     "/api/v1/locale": {
       "get": {
-        "description": "读 preferred_language",
+        "description": "读语言偏好：preferred_language；企业版另返回 model_response_language",
         "operationId": "webhttp_locale_get_conf_GET__locale_api_v1_locale_get",
         "responses": {
           "200": {
@@ -2078,13 +2078,13 @@
             "description": "Successful Response"
           }
         },
-        "summary": "读 preferred_language",
+        "summary": "读语言偏好：preferred_language；企业版另返回 model_response_language",
         "tags": [
           "locale"
         ]
       },
       "put": {
-        "description": "写 preferred_language（body.preferred_language=zh|en）",
+        "description": "写 preferred_language（zh|en）；企业版另可写 model_response_language（auto|zh|en）",
         "operationId": "webhttp_locale_set_conf_PUT__locale_api_v1_locale_put",
         "requestBody": {
           "content": {
@@ -2124,7 +2124,7 @@
             "description": "Validation Error"
           }
         },
-        "summary": "写 preferred_language（body.preferred_language=zh|en）",
+        "summary": "写 preferred_language（zh|en）；企业版另可写 model_response_language（auto|zh|en）",
         "tags": [
           "locale"
         ]
