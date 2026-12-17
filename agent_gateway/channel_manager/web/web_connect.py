@@ -2842,22 +2842,6 @@ class WebChannel(BaseWsChannel):
                     _initial_rk = replace(_initial_rk, session_id=candidate)
 
         await self.register_ws(ws, _initial_rk)
-        # 用户删除吊销：登记本连接（先 retain 再查失效，见 ConnectionIndex）。
-        # 已删除账户的连接在此关闭；IAM UUID 取握手认证出的值，未启用 IAM 的
-        # 部署（authenticated_user_id 为空）不登记也不检查。
-        gate = self._revocation_gate
-        gate_uuid = getattr(ws, "authenticated_user_id", None) if gate is not None else None
-        if gate is not None and gate_uuid:
-            if not gate.register(gate_uuid, ws):
-                logger.warning(
-                    "[WebChannel] revoked account rejected path=%s remote=%s",
-                    request_path,
-                    remote,
-                )
-                await self.unregister_ws(ws)
-                await ws.close(code=1008, reason="account revoked")
-                return
-            setattr(ws, _WEB_REVOKATION_UUID_ATTR, gate_uuid)
         # 将握手阶段占位 session_id 挂到 ws 上，供 _on_connect 等连接级钩子复用，
         # 确保 connection.ack 与 ws 在 _clients_by_key 中的注册 key 一致，
         # 否则 send() 按 session_id 反查会落空导致 ACK 丢弃。
@@ -2898,6 +2882,24 @@ class WebChannel(BaseWsChannel):
             await self.unregister_ws(ws)
             await ws.close(code=close_code, reason="connection rejected")
             return
+        # 用户删除吊销：登记本连接（先 retain 再查失效，见 ConnectionIndex）。
+        # 已删除账户的连接在此关闭；IAM UUID 取握手认证出的值，未启用 IAM 的
+        # 部署（authenticated_user_id 为空）不登记也不检查。
+        # 放在 gateway.connect 放行之后：被扩展拒绝的连接在此摘除引用，
+        # 不会在索引里留下永不释放的登记（检视意见）。
+        gate = self._revocation_gate
+        gate_uuid = getattr(ws, "authenticated_user_id", None) if gate is not None else None
+        if gate is not None and gate_uuid:
+            if not gate.register(gate_uuid, ws):
+                logger.warning(
+                    "[WebChannel] revoked account rejected path=%s remote=%s",
+                    request_path,
+                    remote,
+                )
+                await self.unregister_ws(ws)
+                await ws.close(code=1008, reason="account revoked")
+                return
+            setattr(ws, _WEB_REVOKATION_UUID_ATTR, gate_uuid)
         welcome = getattr(connect_verdict, "welcome", None) if connect_verdict is not None else None
         if isinstance(welcome, dict) and isinstance(welcome.get("event"), str):
             welcome_payload = welcome.get("payload")
@@ -3271,6 +3273,22 @@ class WebChannel(BaseWsChannel):
                     code="BAD_REQUEST",
                 )
                 return
+
+        # 用户删除吊销：与下面的企业版门禁同理，必须在扩展拦截前复核，
+        # 否则 gateway.request 扩展可抢先给出成功应答，绕过账户已删除的
+        # 拒绝（检视意见）。HTTP 侧在 dispatch_web_request 入口复核。
+        gate = self._revocation_gate
+        ws_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None) if gate is not None else None
+        if gate is not None and ws_uuid and gate.is_revoked(ws_uuid):
+            logger.warning(
+                "[WebChannel] request from revoked account denied method=%s request_id=%s",
+                method,
+                req_id,
+            )
+            await self.send_response(
+                ws, req_id, ok=False, error="account revoked", code="FORBIDDEN",
+            )
+            return
 
         # 企业版上传门禁与写保护必须在扩展拦截前执行。否则 gateway.request
         # 扩展可通过 consume/local 抢在企业门禁前给出成功应答，绕过管理面策略。

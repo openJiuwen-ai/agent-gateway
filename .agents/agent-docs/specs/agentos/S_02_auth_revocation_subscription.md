@@ -112,6 +112,7 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | `register(user_id, connection)` | 握手通过后 | 该账户未失效返回 `True`；已失效返回 `False` | 先 `retain_user` 再查 `is_revoked`；拒绝时不留引用。同一连接重复登记幂等（只占一个引用） |
 | `unregister(user_id, connection)` | 连接断开时 | 无 | 摘除连接并 `release_user`；未登记的摘除不做任何事 |
 | `connections(user_id)` | 任意 | 该账户的连接元组，按登记顺序 | 无 |
+| `is_revoked(user_id)` | 派发前复核 | 与订阅的 `is_revoked` 一致（归一后比较） | 无。入口用它复核，保证复核的闸与放行登记的闸是同一个对象 |
 | `user_ids()` | 任意 | 有连接的账户元组，排序 | 无 |
 
 UUID 大小写与订阅一致（归一后比较）。标记的删除条件（I-3）不受本组件影响：引用只是让标记活到引用全部释放。
@@ -123,8 +124,8 @@ UUID 大小写与订阅一致（归一后比较）。标记的删除条件（I-3
 
 | 检查点 | 调用条件 | 结果 | 副作用与异常 |
 | --- | --- | --- | --- |
-| 握手登记 | `register_ws` 成功后 | `register(uuid, ws)` 返回 `False`（账户已失效）即关闭 `1008 "account revoked"` 并结束连接 | 拒绝路径先 `unregister_ws` 摘除路由注册；登记自身的引用语义见 4.2a |
-| 派发复核 | `dispatch_web_request` 入口（WS 与 HTTP 共用） | 复核失效即回 `ok=False, error="account revoked", code="FORBIDDEN"`，不执行方法 | 复核用连接属性里的 UUID；无属性（未登记）不拦 |
+| 握手登记 | `gateway.connect` 放行之后（被扩展拒绝的连接不登记，不留引用） | `register(uuid, ws)` 返回 `False`（账户已失效）即关闭 `1008 "account revoked"` 并结束连接 | 拒绝路径先 `unregister_ws` 摘除路由注册；登记自身的引用语义见 4.2a |
+| 派发复核 | 两处：WS 在 `_handle_request_message` 的扩展拦截之前（`gateway.request` 扩展不得先于吊销给出应答）；HTTP 在 `dispatch_web_request` 入口 | 复核失效即回 `ok=False, error="account revoked", code="FORBIDDEN"`，不执行方法 | 复核用连接属性里的 UUID，经 4.2a 的 `is_revoked`；无属性（未登记）不拦 |
 | 断开摘除 | 连接收尾 | `unregister(uuid, ws)` | 在 `unregister_ws` 之前执行；未登记的摘除不做任何事 |
 
 ### 4.3 etcd 访问 `EtcdRevocationStore` 与 `EtcdWatchStream`

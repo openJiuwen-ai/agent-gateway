@@ -14,6 +14,8 @@ import inspect
 import json
 from typing import Any
 
+import pytest
+
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.web_connect import (
     WebChannel,
@@ -225,3 +227,127 @@ async def test_a_request_from_a_live_account_flows_through() -> None:
     first = await _wait_for_response(ws, "r1")
     assert first["ok"] is True
     assert first["payload"]["echo"] == "hi"
+
+
+# ── Review fixes ──────────────────────────────────────────────────────────────
+
+
+async def test_a_connection_denied_by_gateway_connect_is_not_registered(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # gateway.connect may reject a connection after register_ws; the gate
+    # registration must not leak a reference for a connection that never
+    # enters the message loop (review: reference leak on the deny path).
+    from agent_gateway import extensions_v2
+    from agent_gateway.extensions_v2.models import GatewayConnectOutput
+
+    gate = RecordingGate()
+    channel = _make_channel(gate)
+    _register_echo(channel)
+
+    async def _deny(_ws: Any, **_kwargs: Any) -> GatewayConnectOutput:
+        return GatewayConnectOutput(decision="deny", close_code=1008)
+
+    monkeypatch.setattr(extensions_v2, "apply_gateway_connect", _deny)
+    ws = _QueueWebSocket("/ws?user_id=alice", [])
+    ws.authenticated_user_id = ALICE
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    assert ws.closed  # gateway.connect denied the connection
+    assert gate.registered == []  # registration happens after the verdict.
+    assert gate.unregistered == []
+
+
+async def test_a_request_denied_before_extension_interception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # gateway.request extensions can answer a frame before native dispatch;
+    # the revocation re-check must sit in front of that interception, exactly
+    # like the enterprise write guard (review: extension bypass).
+    from agent_gateway import extensions_v2
+
+    gate = RecordingGate()
+    channel = _make_channel(gate)
+    _register_echo(channel)
+    intercepted: list[str] = []
+
+    async def _fake_intercept(ws, req_id, method, params, **_kwargs: Any):
+        intercepted.append(method)
+        return False, dict(params)
+
+    monkeypatch.setattr(extensions_v2, "intercept_gateway_frame", _fake_intercept)
+
+    async def _flip() -> None:
+        await _wait_for_response(ws, "r1")
+        gate.revoked.add(ALICE)
+
+    ws = _QueueWebSocket(
+        "/ws?user_id=alice",
+        [_request("r1", "hi"), _flip, _request("r2", "again")],
+    )
+    ws.authenticated_user_id = ALICE
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    first = await _wait_for_response(ws, "r1")
+    assert first["ok"] is True
+    denial = await _wait_for_response(ws, "r2")
+    assert denial["ok"] is False
+    assert denial.get("code") == "FORBIDDEN"
+    # The revoked request never reaches the extension runtime.
+    assert "test.echo" in intercepted
+
+
+async def test_the_dispatch_recheck_works_with_a_real_connection_index() -> None:
+    # The gate the assembly will inject is ConnectionIndex itself; its
+    # is_revoked must exist and answer, so the dispatch path cannot raise
+    # once PR9 wires the real index in (review: contract gap).
+    from agent_gateway.extensions.agentos.auth_revocation.connections import (
+        ConnectionIndex,
+    )
+
+    class _Subscription:
+        """Only what the index consults: reference counts and revocation."""
+
+        def __init__(self) -> None:
+            self.revoked: set[str] = set()
+            self.references: dict[str, int] = {}
+
+        def retain_user(self, user_id: str) -> None:
+            self.references[user_id] = self.references.get(user_id, 0) + 1
+
+        def release_user(self, user_id: str) -> None:
+            remaining = self.references.get(user_id, 0) - 1
+            if remaining > 0:
+                self.references[user_id] = remaining
+            else:
+                self.references.pop(user_id, None)
+
+        def is_revoked(self, user_id: str) -> bool:
+            return str(user_id).strip().lower() in self.revoked
+
+    subscription = _Subscription()
+    gate = ConnectionIndex(subscription)  # type: ignore[arg-type]
+    channel = _make_channel(gate)
+    _register_echo(channel)
+
+    async def _flip() -> None:
+        await _wait_for_response(ws, "r1")
+        subscription.revoked.add(ALICE)
+
+    ws = _QueueWebSocket(
+        "/ws?user_id=alice",
+        [_request("r1", "hi"), _flip, _request("r2", "again")],
+    )
+    ws.authenticated_user_id = ALICE
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    first = await _wait_for_response(ws, "r1")
+    assert first["ok"] is True
+    denial = await _wait_for_response(ws, "r2")
+    assert denial["ok"] is False
+    assert denial.get("code") == "FORBIDDEN"
+    # Teardown released the registration's reference.
+    assert subscription.references == {}

@@ -84,6 +84,15 @@ class ConnectionIndex(Generic[C]):
         """The connections registered for *user_id*, in registration order."""
         return tuple(self._by_user.get(_key(user_id), ()))
 
+    def is_revoked(self, user_id: str) -> bool:
+        """Whether *user_id*'s account is revoked, per the subscription.
+
+        Entrypoints that hold a registered connection re-check through the
+        index (the same object they registered with) before serving a request,
+        so the gate they consult cannot drift from the gate that admitted them.
+        """
+        return self._subscription.is_revoked(user_id)
+
     def user_ids(self) -> tuple[str, ...]:
         """Every account with at least one registered connection, sorted."""
         return tuple(sorted(self._by_user))
