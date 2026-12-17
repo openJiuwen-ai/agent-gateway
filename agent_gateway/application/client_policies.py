@@ -4,7 +4,7 @@
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from agent_gateway.agent_client_mode import is_runtime_agent_client
+from agent_gateway.southbound.orchestration.mode import is_runtime_agent_client
 from agent_gateway.routing import e2a_proxy
 
 

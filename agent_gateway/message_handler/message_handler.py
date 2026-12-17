@@ -40,7 +40,7 @@ from agent_gateway.telemetry import (
     release_response_trace, retain_request_continuation, trace_stage,
 )
 from agent_gateway.channel_manager.base import ChannelType
-from agent_gateway.common.client.agent_client import is_failed_agent_chunk
+from agent_gateway.southbound.client import is_failed_agent_chunk
 from agent_gateway.common.hooks_config import load_hooks_config
 from agent_gateway.common.host_services import (
     install_runtime_wake_handler,

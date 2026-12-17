@@ -475,7 +475,13 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
             self.shared_directory_layout = shared_directory_layout
     monkeypatch.setattr(static_client, 'build_static_client', StaticClient)
     selected = SimpleNamespace(connect=AsyncMock(side_effect=lambda uri: events.append('extension.connected')), set_or_update_server_config=Mock())
-    extension = SimpleNamespace(metadata=SimpleNamespace(id='external', name='external'), get_client=lambda: selected) if extension_client else None
+    config_updater = object()
+    create_config_updater = Mock(return_value=config_updater)
+    extension = SimpleNamespace(
+        metadata=SimpleNamespace(id='external', name='external'),
+        get_client=lambda: selected,
+        create_config_updater=create_config_updater,
+    ) if extension_client else None
     if extension_client:
         monkeypatch.setenv("AGENT_GATEWAY_AGENT_SERVER_TLS_CA_FILE", "/certs/ca")
     third = object()
@@ -555,9 +561,13 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         cm.start_dispatch.assert_not_awaited()
         assert events.index('telemetry') < events.index('handler.created')
         if extension_client:
+            assert value.config_updater is config_updater
+            create_config_updater.assert_called_once_with(snapshots, config_provider=config.get_config)
             retry.assert_not_awaited()
             selected.connect.assert_awaited_once_with('')
         else:
+            assert value.config_updater is None
+            create_config_updater.assert_not_called()
             retry.assert_awaited_once()
             assert retry.await_args.args == (value.client, 'ws://example/ws')
             value.client.connect.assert_not_awaited()

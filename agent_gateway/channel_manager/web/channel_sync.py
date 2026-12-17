@@ -12,7 +12,7 @@ import logging
 from typing import Any
 
 from agent_gateway.channel_manager.base import ChannelType
-from agent_gateway.common.client.agent_client import update_agent_channel_config
+from agent_gateway.southbound.client import update_agent_channel_config
 
 logger = logging.getLogger(__name__)
 

@@ -17,7 +17,7 @@ from e2a.models import E2AEnvelope
 from agent_gateway.common.agentos_runtime import is_agentos_runtime
 from agent_gateway.common.security.link_tls import ClientTLS
 from agent_gateway.routing.agent_client import WebSocketAgentServerClient
-from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+from agent_gateway.southbound.client import SouthboundAgentClient
 from agent_gateway.extensions.adx.ssh_relay import AdxSshRelay
 from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.extensions.adx.config import AdxRouterConfig

@@ -9,7 +9,7 @@ import os
 
 from agent_gateway.extensions.sdk.agent_server_client import AgentServerClientExtension
 from agent_gateway.extensions.types import ExtensionConfig
-from agent_gateway.common.client.agent_client import AgentServerClient
+from agent_gateway.southbound.client import AgentServerClient
 
 logger = logging.getLogger(__name__)
 

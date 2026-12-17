@@ -5,7 +5,7 @@
 import logging
 
 from e2a.models import E2AEnvelope
-from agent_gateway.common.client.agent_client import AgentServerClient
+from agent_gateway.southbound.client import AgentServerClient
 
 from agent_gateway.southbound.data.http_sse import (
     HttpSseConnection,

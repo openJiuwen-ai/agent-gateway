@@ -25,7 +25,7 @@ from e2a.wire_codec import (
 )
 from websockets.exceptions import ConnectionClosed, PayloadTooBig
 
-from agent_gateway.common.client.agent_client import is_failed_agent_chunk
+from agent_gateway.southbound.client import is_failed_agent_chunk
 from agent_gateway.common.moa_config import redact_moa_credentials
 from agent_gateway.common.ws_diagnostics import (
     describe_ws_exception,

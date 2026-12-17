@@ -151,7 +151,7 @@ async def assemble_services(
     from agent_gateway.health_check import GatewayHealthCheckService, HealthCheckConfig
     from agent_gateway.heartbeat import HeartbeatControllerProxy
     from agent_gateway.message_handler.message_handler import MessageHandler
-    from agent_gateway.southbound.orchestration.client import assemble_client
+    from agent_gateway.southbound.orchestration.assembly import assemble_client, start_client
 
     from agent_gateway.common.cron_settings import load_cron_store_settings
     from agent_gateway.common.etcd.client import etcd_ssl_context
@@ -162,7 +162,7 @@ async def assemble_services(
     startup_config = get_config() or {}
     etcd_ssl_context(load_cron_store_settings(startup_config).endpoints)
 
-    from agent_gateway.agent_client_mode import (
+    from agent_gateway.southbound.orchestration.mode import (
         _validate_agent_client_registration,
         read_agent_client_mode,
         validate_agent_client_configuration,
@@ -274,19 +274,15 @@ async def assemble_services(
     else:
         third_agent = get_unsupported_third_agent()
 
-    # 固定目标需要启动握手；动态路由客户端按需连接目标。
     from agent_gateway.application.preparation import preload_web_modules
 
-    async def connect():
-        if getattr(client, "requires_initial_connection", False) is True:
-            await connect_with_retry(
-                client, agent_server_url,
-                max_retries=max_retries, interval=retry_interval,
-            )
-        else:
-            await client.connect("")
-
-    connection_task = asyncio.create_task(connect(), name="gateway-front-connect")
+    connection_task = asyncio.create_task(
+        start_client(
+            client, agent_server_url, connect_with_retry=connect_with_retry,
+            max_retries=max_retries, interval=retry_interval,
+        ),
+        name="gateway-front-connect",
+    )
     web_import_task = asyncio.create_task(asyncio.to_thread(preload_web_modules), name="gateway-web-import")
     try:
         await asyncio.gather(connection_task, asyncio.shield(web_import_task))
@@ -376,23 +372,10 @@ async def assemble_services(
         env={env_key: (os.getenv(env_key) or "") for env_key in CONFIG_SET_ENV_MAP.values()},
     )
 
-    # Data-plane settings are AgentOS-only. A personal Gateway using etcd for
-    # cron must not start this service. Only agent_sandbox.idle_timeout is
-    # managed, so no user reload/fanout is needed.
-    config_updater = None
-    from agent_gateway.routing.e2a_proxy import is_agentos_routing_client
-    if is_agentos_routing_client(client) and callable(getattr(client, "apply_remote_overrides", None)):
-        from agent_gateway.extensions.agentos.config_updater.service import (
-            ConfigUpdaterService,
-        )
-        from agent_gateway.runtime.cron.factory import load_cron_store_settings
-
-        config_updater = ConfigUpdaterService(
-            etcd_endpoints=list(load_cron_store_settings(full_cfg).endpoints),
-            config=full_cfg,
-            config_provider=get_config,
-            overrides_handler=client.apply_remote_overrides,
-        )
+    create_config_updater = getattr(agent_server_ext, "create_config_updater", None)
+    config_updater = (
+        create_config_updater(full_cfg, config_provider=get_config) if callable(create_config_updater) else None
+    )
 
     if isinstance(health_check_cfg, dict):
         cfg_every = health_check_cfg.get("every")

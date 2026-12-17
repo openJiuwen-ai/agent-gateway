@@ -30,7 +30,7 @@ from agent_gateway.channel_manager.web.channel_sync import (
     merge_channel_snapshots,
     select_channel_snapshot,
 )
-from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+from agent_gateway.southbound.client import SouthboundAgentClient
 from agent_gateway.southbound.orchestration.managed.agent_manager import (
     BUILTIN_AGENT_TYPE,
     AgentCreateInterrupted,

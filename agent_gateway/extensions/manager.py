@@ -4,7 +4,7 @@ import importlib.util
 from pathlib import Path
 from typing import Any
 
-from agent_gateway.agent_client_mode import AgentClientModeError, read_agent_client_mode
+from agent_gateway.southbound.orchestration.mode import AgentClientModeError, read_agent_client_mode
 from agent_gateway.common.config import get_config
 from agent_gateway.common.paths import get_application_plugins_dir, logger
 from agent_gateway.common.security.link_tls import LinkTLSError

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ssl
+from collections.abc import Callable, Mapping
 from typing import Any
 
-from agent_gateway.common.client.agent_client import AgentServerClient
+from agent_gateway.southbound.client import AgentServerClient
 from agent_gateway.common.client.third_agent import ThirdAgent
 
 from agent_gateway.extensions.sdk.agent_server_client import AgentServerClientExtension
@@ -44,6 +45,22 @@ class AgentOSRouter(AgentServerClientExtension, ThirdAgentExtension):
 
     def get_client(self) -> AgentServerClient:
         return self._router_client
+
+    def create_config_updater(
+        self,
+        config: Mapping[str, Any],
+        *,
+        config_provider: Callable[[], Mapping[str, Any]],
+    ) -> Any:
+        from agent_gateway.extensions.agentos.config_updater.service import ConfigUpdaterService
+        from agent_gateway.common.cron_settings import load_cron_store_settings
+
+        return ConfigUpdaterService(
+            etcd_endpoints=list(load_cron_store_settings(dict(config)).endpoints),
+            config=config,
+            config_provider=config_provider,
+            overrides_handler=self._router_client.apply_remote_overrides,
+        )
 
     def get_third_agent(self) -> ThirdAgent:
         return self._third_agent

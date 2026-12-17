@@ -29,7 +29,7 @@ class UserPlaneConfigurationError(RuntimeError):
 
 def user_plane_enabled() -> bool:
     """用户面请求是否由 Gateway 认证和准入。"""
-    from agent_gateway.agent_client_mode import read_agent_client_mode
+    from agent_gateway.southbound.orchestration.mode import read_agent_client_mode
     from agent_gateway.enterprise.edition import is_enterprise
 
     return is_enterprise() and read_agent_client_mode() == RUNTIME_MODE

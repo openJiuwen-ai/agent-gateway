@@ -3,8 +3,7 @@
 """Legacy AgentServer client entry point; transport lives in southbound.data."""
 
 from e2a.models import E2AEnvelope
-from agent_gateway.common.client.agent_client import AgentServerClient
-from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+from agent_gateway.southbound.client import AgentServerClient, SouthboundAgentClient
 
 from agent_gateway.southbound.data.websocket import (
     AGENT_REQUEST_TIMEOUT_SECONDS,

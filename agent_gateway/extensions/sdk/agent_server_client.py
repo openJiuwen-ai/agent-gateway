@@ -2,7 +2,7 @@
 """AgentServerClient 扩展入口契约。
 
 归属：接口 ABC 不进 ``e2a``（协议仓只含纯数据），由 gateway
-实现侧持有；``AgentServerClient`` 的真源在 ``gateway.common.client.agent_client``。
+实现侧持有；``AgentServerClient`` 的真源在 ``gateway.southbound.client``。
 
 实现方各自持有具体 client，跨仓实例经组装期注入传递。
 """
@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from collections.abc import Callable, Mapping
+from typing import Any
 
-from agent_gateway.common.client.agent_client import AgentServerClient
+from agent_gateway.southbound.client import AgentServerClient
 from agent_gateway.extensions.sdk.base import BaseExtension
 
 
@@ -22,6 +24,15 @@ class AgentServerClientExtension(BaseExtension):
     def get_client(self) -> AgentServerClient:
         """返回与 AgentServer 通信使用的客户端实例。"""
         ...
+
+    def create_config_updater(
+        self,
+        config: Mapping[str, Any],
+        *,
+        config_provider: Callable[[], Mapping[str, Any]],
+    ) -> Any:
+        """Return a deployment-specific updater for the Gateway lifecycle."""
+        return None
 
     async def shutdown(self) -> None:
         """扩展关闭"""

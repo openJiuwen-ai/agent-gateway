@@ -28,7 +28,7 @@ from agent_gateway.southbound.control.runtime import (
     RuntimeTargetControl,
 )
 from agent_gateway.southbound.data.http_sse import HttpSseConnection
-from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+from agent_gateway.southbound.client import SouthboundAgentClient
 from agent_gateway.southbound.data.push_hub import EndpointPushPool
 
 if TYPE_CHECKING:

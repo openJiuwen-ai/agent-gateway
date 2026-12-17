@@ -4,7 +4,7 @@ import asyncio
 from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 
-from agent_gateway.agent_client_mode import AgentClientModeError
+from agent_gateway.southbound.orchestration.mode import AgentClientModeError
 from agent_gateway.extensions.callback_compat import unregister_callback_sync
 from agent_gateway.extensions.sdk.crypto_utility import CryptoUtility
 from agent_gateway.extensions.types import ExtensionConfig
@@ -13,7 +13,7 @@ from agent_gateway.extensions.base_crypto import CryptoProvider
 
 if TYPE_CHECKING:
     from openjiuwen.core.runner.callback.framework import AsyncCallbackFramework
-    from agent_gateway.common.client.agent_client import AgentServerClient
+    from agent_gateway.southbound.client import AgentServerClient
     from agent_gateway.common.client.third_agent import ThirdAgent
     from agent_gateway.extensions.sdk.agent_server_client import (
         AgentServerClientExtension,
