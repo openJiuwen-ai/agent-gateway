@@ -49,28 +49,46 @@ async def test_native_normalizes_once_before_real_agent_consumer(gateway, monkey
     assert "planner" in client.calls[0].params["query"]
 
 
-async def test_dispatched_normalization_defers_request_trace_completion(gateway, monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("count", [1, 2])
+async def test_dispatched_normalization_defers_request_trace_completion(gateway, monkeypatch, stream, count):
     handler, client = gateway
-    # Request trace completion only exists when telemetry is active; enable it so
-    # the assertion observes the completion target instead of an empty list.
     monkeypatch.setattr(telemetry, "_runtime", None)
     monkeypatch.delenv("OTEL_ENABLED", raising=False)
     telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
-    completed = []
-    monkeypatch.setattr(
-        module,
-        "complete_request_trace",
-        lambda target, outcome="success", **kwargs: completed.append(target),
-    )
-    original = message("trace")
-    await handler.publish_user_messages(original)
-    await receive(handler, "trace", event_type="chat.final")
-    for _ in range(100):
-        if completed:
-            break
-        await asyncio.sleep(0.01)
-    assert completed
-    assert all(target is not original for target in completed)
+
+    async def normalize(event, value, native):
+        return NormalizedMessages(tuple(BusinessMessage(str(i)) for i in range(count)))
+
+    monkeypatch.setattr(module, "invoke_business", normalize)
+    original = message("trace", stream=stream)
+    try:
+        await handler.publish_user_messages(original)
+        operation = telemetry.get_message_trace(original)
+        assert operation is not None
+        # Hold the first reply as a slow writer while every child finishes.
+        held = None
+        finals = set()
+        async with asyncio.timeout(5):
+            while len(finals) < count or handler._stream_tasks or handler._non_stream_chat_tasks:
+                reply = await handler.consume_robot_messages(timeout=0.01)
+                if reply is None:
+                    continue
+                if (reply.payload or {}).get("event_type") == "chat.final":
+                    assert telemetry.get_message_trace(reply) is operation
+                    finals.add(reply.id)
+                    if held is None:
+                        held = reply
+                        continue
+                telemetry.release_response_trace(reply)
+        while (reply := await handler.consume_robot_messages(timeout=0)) is not None:
+            telemetry.release_response_trace(reply)
+        assert operation.producer_done and not operation.finished
+        assert operation.pending_deliveries == 1
+        telemetry.release_response_trace(held)
+        assert operation.finished and operation.pending_deliveries == 0
+    finally:
+        await telemetry.shutdown_gateway_telemetry()
 
 
 @pytest.mark.parametrize("result", [Dropped("irrelevant"), Rejected("DENIED"), NormalizedMessages(())])
