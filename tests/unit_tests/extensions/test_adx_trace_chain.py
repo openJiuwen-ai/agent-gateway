@@ -13,6 +13,7 @@ from agent_gateway import telemetry
 from agent_gateway.extensions.adx.control_client import AdxControlClient, AdxControlError, AdxCreateTimeout
 from agent_gateway.extensions.agentos.agentos_router.backend import AgentNotVisibleError
 from tests.unit_tests.extensions.test_adx_router import _config
+from tests.unit_tests.extensions.test_adx_router_network import _network, _request
 
 TRACE_HEX = "6a945399111141118111111111111111"
 TRACEPARENT = f"00-{TRACE_HEX}-{'b' * 16}-01"
@@ -75,6 +76,237 @@ async def exporter(monkeypatch):
         yield sink
     finally:
         await telemetry.shutdown_gateway_telemetry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,flags", [("chat.send", "01"), ("session.list", "00")])
+async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch, exporter, method, flags):
+    """Replay the same creation after A is cancelled, with B's HTTP parents and sampling."""
+    async with _network(tmp_path, monkeypatch) as (router, _, _, _):
+        first_post = None
+        send = router._control.http.send
+
+        async def lose_first_response(request, **kwargs):
+            nonlocal first_post
+            if request.method == "POST" and first_post is None:
+                first_post = request
+                raise asyncio.CancelledError
+            return await send(request, **kwargs)
+
+        monkeypatch.setattr(router._control.http, "send", lose_first_response)
+        first = telemetry.start_request_trace("A", "chat.send", channel="web", connection_id="c")
+        with telemetry.bind_request_trace(first), pytest.raises(asyncio.CancelledError):
+            await router.send_request(_request(rid="A"))
+        first.finish("cancelled")
+        assert first_post is not None
+        router.test_api.requests.clear()
+
+        second = telemetry.start_request_trace("B", method, channel="web", connection_id="c")
+        envelope = _request(rid="B")
+        envelope.method = method
+        with telemetry.bind_request_trace(second):
+            assert (await router.send_request(envelope)).ok
+        second.finish("success")
+
+        replay, = (r for r in router.test_api.requests if r.method == "POST")
+        assert first_post.content == replay.content
+        assert first_post.headers["x-request-id"] == replay.headers["x-request-id"]
+        assert first_post.headers["traceparent"].split("-")[1] == first.trace_id
+        assert first.trace_id != second.trace_id
+        exported = {f"{s.context.span_id:016x}": s.name for s in exporter.get_finished_spans()
+                    if s.context.trace_id == int(second.trace_id, 16)}
+        for request in router.test_api.requests:
+            _, trace_id, parent_id, sampled = request.headers["traceparent"].split("-")
+            assert (trace_id, sampled) == (second.trace_id, flags)
+            assert UUID(request.headers["x-trace-id"]).hex == second.trace_id
+            if flags == "01":
+                assert exported[parent_id] in {"adx.control.request", "adx.environment.wait"}
+            else:
+                assert not exported
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [True, False])
+async def test_background_probe_and_pre_reconnect_are_unsampled(tmp_path, monkeypatch, exporter, enabled):
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client._PRE_RECONNECT_MAX_DELAY_SECONDS", 0,
+    )
+    if not enabled:
+        monkeypatch.setattr(telemetry, "_runtime", None)
+    async with _network(tmp_path, monkeypatch) as (router, messages, handshakes, _):
+        runtime = await router._resolve_agent(_request())
+        await asyncio.gather(*router._background_tasks)  # Finish registration before counting probes.
+        router._agent_manager.increment_user_connections("alice")
+        requests = router.test_api.requests
+        requests.clear()
+        exporter.clear()
+
+        await router._probe_ready_sandboxes_once()
+        probe, = requests
+        assert probe.headers["traceparent"].endswith("-00")
+        requests.clear()
+        info = runtime.info
+        await router._schedule_pre_reconnect(
+            user_id=info.user_id, agent_type=info.agent_type, session_id="",
+            instance_id=info.sandbox_id,
+        )
+        await router._pre_reconnect_tasks[info.sandbox_id]
+        (_, headers), = handshakes
+        assert requests and not exporter.get_finished_spans()
+        assert telemetry.current_request_trace() is None
+        reconnect_id = headers["traceparent"].split("-")[1]
+        assert reconnect_id != probe.headers["traceparent"].split("-")[1]
+        for carrier in [headers, *(r.headers for r in requests)]:
+            _, trace_id, _, flags = carrier["traceparent"].split("-")
+            assert (trace_id, flags) == (reconnect_id, "00")
+
+        if enabled:
+            owner = telemetry.start_request_trace("chat", "chat.send", channel="web", connection_id="c")
+            with telemetry.bind_request_trace(owner):
+                assert (await router.send_request(_request(rid="chat"))).ok
+            owner.finish("success")
+            assert len(handshakes) == 1
+            assert messages[-1]["traceparent"].split("-")[1] == owner.trace_id
+            assert any(s.name == "gw.e2a.request" for s in exporter.get_finished_spans())
+
+
+@pytest.mark.asyncio
+async def test_user_waiting_for_background_reconnect_keeps_own_trace(tmp_path, monkeypatch, exporter):
+    monkeypatch.setattr(
+        "agent_gateway.extensions.agentos.agentos_router.router_client._PRE_RECONNECT_MAX_DELAY_SECONDS", 0,
+    )
+    async with _network(tmp_path, monkeypatch) as (router, _, handshakes, _):
+        runtime = await router._resolve_agent(_request())
+        router._agent_manager.increment_user_connections("alice")
+        started, release = asyncio.Event(), asyncio.Event()
+        connect = router._connect_ws_until_ready
+
+        async def delayed_connect(**kwargs):
+            started.set()
+            await release.wait()
+            return await connect(**kwargs)
+
+        monkeypatch.setattr(router, "_connect_ws_until_ready", delayed_connect)
+        info = runtime.info
+        await router._schedule_pre_reconnect(
+            user_id=info.user_id, agent_type=info.agent_type, session_id="", instance_id=info.sandbox_id,
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        owner = telemetry.start_request_trace("chat", "chat.send", channel="web", connection_id="c")
+        with telemetry.bind_request_trace(owner):
+            # The background leader can connect once this request yields to wait on it.
+            asyncio.get_running_loop().call_soon(release.set)
+            await router._get_ws_client(runtime)
+        owner.finish("success")
+        (_, headers), = handshakes
+        assert headers["traceparent"].endswith("-00")
+        wait, = (s for s in exporter.get_finished_spans() if s.name == "gw.agent.ws.wait")
+        assert wait.parent.span_id == owner.span.get_span_context().span_id
+        assert f"{wait.context.trace_id:032x}" == owner.trace_id
+        assert f"{wait.links[0].context.trace_id:032x}" == headers["traceparent"].split("-")[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,flags", [("chat.send", "01"), ("session.list", "00")])
+async def test_adx_handshake_uses_connection_span_and_only_sampled_bit(tmp_path, monkeypatch, exporter, method, flags):
+    """Inspect the final WSS headers after the transport creates its own span."""
+    async with _network(tmp_path, monkeypatch) as (router, _, handshakes, _):
+        request = telemetry.start_request_trace(
+            "first", method, channel="web", connection_id="conn",
+            trace_context={"traceparent": f"00-{TRACE_HEX}-{'b' * 16}-03", "tracestate": "vendor=first"},
+        )
+        try:
+            with telemetry.bind_request_trace(request):
+                client = await router._connect_ws_until_ready(instance_id="test-alice", agent_port=18092)
+                await client.disconnect()
+        finally:
+            request.finish("success")
+
+        (_, headers), = handshakes
+        assert headers["authorization"] == "Bearer platform-secret"
+        assert UUID(headers["x-trace-id"]).hex == TRACE_HEX
+        _, trace_id, parent_id, sent_flags = headers["traceparent"].split("-")
+        assert (trace_id, sent_flags) == (TRACE_HEX, flags)
+        if flags == "00":
+            assert not exporter.get_finished_spans()
+        else:
+            assert headers["tracestate"] == "vendor=first"
+            span, = (s for s in exporter.get_finished_spans() if s.name == "gw.agent.ws.connect")
+            assert parent_id == f"{span.context.span_id:016x}"
+            assert span.parent.span_id == request.span.get_span_context().span_id
+
+
+@pytest.mark.asyncio
+async def test_adx_handshake_keeps_opaque_business_id_when_tracing_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    async with _network(tmp_path, monkeypatch) as (router, _, handshakes, _):
+        client = await router._connect_ws_until_ready(
+            instance_id="test-alice", agent_port=18092, trace_id="business-id",
+        )
+        await client.disconnect()
+        (_, headers), = handshakes
+        assert headers["x-trace-id"] == "business-id"
+        assert "traceparent" not in headers
+
+
+@pytest.mark.asyncio
+async def test_reconnect_does_not_reuse_background_parent_with_telemetry_off(tmp_path, monkeypatch):
+    """A user can reconnect a stale socket before the router evicts it."""
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    async with _network(tmp_path, monkeypatch) as (router, messages, handshakes, _):
+        with telemetry.unsampled_background_trace("gw.agent.ws.pre_reconnect"):
+            client = await router._connect_ws_until_ready(instance_id="test-alice", agent_port=18092)
+        client.set_disconnect_handler(None)
+        await client._ws.close()
+        await asyncio.wait_for(client._receiver_task, timeout=3)
+        try:
+            assert (await client.send_request(_request(rid="user"), timeout=3)).ok
+        finally:
+            await client.disconnect()
+
+        (_, background), (_, user) = handshakes
+        assert user["authorization"] == background["authorization"] == "Bearer platform-secret"
+        assert background["traceparent"].endswith("-00")
+        assert user["x-trace-id"] != background["x-trace-id"]
+        assert user["traceparent"].split("-")[1] == UUID(user["x-trace-id"]).hex
+        assert user["traceparent"].endswith("-01")
+        assert not messages[-1].get("traceparent")
+
+
+@pytest.mark.asyncio
+async def test_adx_reconnect_refreshes_handshake_without_changing_e2a_flags(tmp_path, monkeypatch, exporter):
+    async with _network(tmp_path, monkeypatch) as (router, requests, handshakes, _):
+        first = telemetry.start_request_trace(
+            "first", "chat.send", channel="web", connection_id="conn",
+            trace_context={"traceparent": TRACEPARENT, "tracestate": "vendor=first"},
+        )
+        with telemetry.bind_request_trace(first):
+            client = await router._connect_ws_until_ready(instance_id="test-alice", agent_port=18092)
+        first.finish("success")
+        # Exercise the transport's on-demand reconnect, without router eviction.
+        client.set_disconnect_handler(None)
+        await client._ws.close()
+        await asyncio.wait_for(client._receiver_task, timeout=3)
+        second = telemetry.start_request_trace(
+            "second", "chat.send", channel="web", connection_id="conn",
+            trace_context={"traceparent": f"00-{'c' * 32}-{'a' * 16}-03"},
+        )
+        try:
+            with telemetry.bind_request_trace(second):
+                assert (await client.send_request(_request(rid="second"), timeout=3)).ok
+        finally:
+            second.finish("success")
+            await client.disconnect()
+
+        (_, original), (_, headers) = handshakes
+        assert headers["authorization"] == original["authorization"] == "Bearer platform-secret"
+        assert "tracestate" not in headers
+        assert UUID(headers["x-trace-id"]).hex == second.trace_id != first.trace_id
+        spans = [s for s in exporter.get_finished_spans() if s.context.trace_id == int(second.trace_id, 16)]
+        connect, = (s for s in spans if s.name == "gw.agent.ws.connect")
+        assert headers["traceparent"] == f"00-{second.trace_id}-{connect.context.span_id:016x}-01"
+        delivery, = (s for s in spans if s.name == "gw.e2a.request")
+        assert requests[0]["traceparent"] == f"00-{second.trace_id}-{delivery.context.span_id:016x}-03"
 
 
 @pytest.mark.asyncio
