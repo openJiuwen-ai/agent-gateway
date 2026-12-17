@@ -7,18 +7,25 @@
 基于 TypeScript xiaoyi-media.ts 实现。
 """
 
+from __future__ import annotations
+
 import asyncio
 import ipaddress
 import logging
 import socket
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlparse
+from typing import TYPE_CHECKING, Any
 
 import aiohttp
+from aiohttp.helpers import is_ip_address
+from aiohttp.resolver import ThreadedResolver
+from yarl import URL
 
 from agent_gateway.common.paths import get_xy_tmp_dir
+
+if TYPE_CHECKING:
+    from aiohttp.abc import ResolveResult
 
 logger = logging.getLogger(__name__)
 
@@ -84,47 +91,40 @@ def _infer_placeholder(mime_type: str) -> str:
         return "<media:document>"
 
 
-def _validate_media_url(url: str) -> None:
-    """Validate remote media URL scheme and resolved IPs against SSRF."""
-    parsed = urlparse((url or "").strip())
+def _require_public_media_ip(address: str) -> None:
+    ip = ipaddress.ip_address(address)
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
+        raise ValueError(f"Blocked non-public media URL IP: {ip}")
+
+
+def _validate_media_url(url: str) -> URL:
+    """Validate URL syntax and IP literals, which bypass the connector resolver."""
+    parsed = URL((url or "").strip())
     if parsed.scheme not in {"http", "https"}:
         raise ValueError(f"Unsupported media URL scheme: {parsed.scheme!r}")
-    hostname = (parsed.hostname or "").strip()
-    if not hostname:
+    host = parsed.raw_host
+    if not host:
         raise ValueError("Media URL must include a hostname")
-    bare = hostname.strip("[]").lower()
+    bare = host.lower().rstrip(".")
     if bare in {"localhost", "localhost.localdomain"} or bare.endswith(".localhost"):
-        raise ValueError(f"Blocked non-public media URL host: {hostname!r}")
+        raise ValueError(f"Blocked non-public media URL host: {host!r}")
+    if is_ip_address(bare):
+        _require_public_media_ip(bare)
+    return parsed
 
-    def _check_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
-        if (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-        ):
-            raise ValueError(f"Blocked non-public media URL IP: {ip_obj}")
 
-    try:
-        _check_ip(ipaddress.ip_address(bare))
-        return
-    except ValueError as exc:
-        if "Blocked non-public media URL IP" in str(exc):
-            raise
+class _PublicMediaResolver(ThreadedResolver):
+    """Return only checked DNS answers to the connector that will dial them."""
 
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    try:
-        infos = socket.getaddrinfo(bare, port, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise RuntimeError(f"Failed to resolve media host {hostname!r}: {exc}") from exc
-    if not infos:
-        raise RuntimeError(f"No DNS records for media host {hostname!r}")
-    for info in infos:
-        sockaddr = info[4]
-        if sockaddr:
-            _check_ip(ipaddress.ip_address(sockaddr[0]))
+    async def resolve(
+        self, host: str, port: int = 0, family: socket.AddressFamily = socket.AF_INET
+    ) -> list[ResolveResult]:
+        addresses = await super().resolve(host, port, family)
+        if not addresses:
+            raise OSError(f"No DNS records for media host {host!r}")
+        for record in addresses:
+            _require_public_media_ip(record["host"])
+        return addresses
 
 
 def _safe_media_file_path(base_dir: Path, file_name: str) -> tuple[Path, str]:
@@ -157,13 +157,14 @@ async def _fetch_from_url(
     Returns:
         tuple[bytes, str]: (buffer, mime_type)
     """
-    _validate_media_url(url)
+    media_url = _validate_media_url(url)
     timeout = aiohttp.ClientTimeout(total=timeout_ms / 1000)
 
     try:
-        async with aiohttp.ClientSession() as session:
+        connector = aiohttp.TCPConnector(resolver=_PublicMediaResolver())
+        async with aiohttp.ClientSession(connector=connector) as session:
             async with session.get(
-                url,
+                media_url,
                 timeout=timeout,
                 allow_redirects=False,
                 headers={"User-Agent": "XiaoYi-Channel/1.0"}

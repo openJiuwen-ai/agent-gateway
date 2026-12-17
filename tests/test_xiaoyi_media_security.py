@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import socket
 import sys
 import tempfile
 import types
@@ -100,3 +101,17 @@ def test_download_and_save_media_allows_safe_filename(tmp_path: Path) -> None:
     assert Path(result.path) == (tmp_path / "photo.png").resolve()
     assert Path(result.path).read_bytes() == b"PNGDATA"
     assert result.file_name == "photo.png"
+
+
+@pytest.mark.asyncio
+async def test_media_connector_rejects_non_public_dns_results(monkeypatch):
+    resolver = AsyncMock(return_value=[
+        {"hostname": "media.example.com", "host": address, "port": 443,
+         "family": socket.AF_INET, "proto": socket.IPPROTO_TCP, "flags": 0}
+        for address in ("8.8.8.8", "127.0.0.1")
+    ])
+    monkeypatch.setattr(media.ThreadedResolver, "resolve", resolver)
+
+    with pytest.raises(ValueError, match="Blocked non-public media URL IP"):
+        await media._fetch_from_url("https://media.example.com/photo.png", 1024, 1000)
+    resolver.assert_awaited_once()
