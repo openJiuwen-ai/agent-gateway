@@ -278,9 +278,69 @@ def _move_if_absent(old: Path, new: Path) -> None:
         pass
 
 
+def _record_link_creation(link: Path, target_abs: Path, link_type: str) -> None:
+    """把链接创建信息追加到 ``logs/link_inventory.txt``（路径从数据根起记，含数据根锚段）.
+
+    背景：
+    - 客户/测试把 ``.jiuwenswarm`` 打成 Zip 包送开发重现问题时，Zip 归档会把
+      junction/symlink 展平成普通目录，链接拓扑随之丢失。
+    - 这份清单位于 ``logs/`` 下，会随包一起带回来，开发侧据此还原打包时的链接布局。
+
+    记录约定：
+    - 路径从数据根自身开始，保留数据根名字本身作为锚段（通常是 ``.jiuwenswarm``）；
+      锚段之前的客户目录一律不落盘，避免暴露客户目录信息。
+    - 链接目标约定始终在数据根内；解析到数据根之外（含 Windows 跨盘符）即属异常：
+      记作 ``(external)`` 并打 warning 日志。
+
+    失败处理：
+    - 记录失败一律吞掉，诊断绝不能破坏链接创建或迁移。
+    """
+    try:
+        from datetime import datetime, timezone
+
+        import portalocker
+
+        root = get_user_workspace_dir()
+        real_root = root.resolve()
+
+        def _rel(path: Path) -> str:
+            canonical = Path(os.path.realpath(path.parent)) / path.name
+            try:
+                rel = os.path.relpath(str(canonical), str(real_root))
+            except ValueError:
+                # Windows 上目标与数据根不同盘符时 relpath 会抛 ValueError，视为数据根之外
+                rel = None
+            if rel is None or rel == ".." or rel.startswith(".." + os.sep):
+                # 约定链接目标总在数据根内；外部即异常，warning 留痕并标记 (external)
+                logger.warning(
+                    "[Compat] link path resolves outside the data root: %s", path
+                )
+                return "(external)"
+            return f"{root.name}/{rel.replace(os.sep, '/')}"
+
+        line_format = "{0:<20} | {1:<8} | {2} -> {3}\n"
+        line = line_format.format(
+            datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ"),
+            link_type,
+            _rel(link),
+            _rel(target_abs),
+        )
+        inventory = get_user_workspace_dir() / "logs" / "link_inventory.txt"
+        inventory.parent.mkdir(parents=True, exist_ok=True)
+        first = not inventory.exists()
+        with portalocker.Lock(str(inventory), mode="a", timeout=2) as stream:
+            if first:
+                # 列名行与数据行共用同一格式串：前两列固定 20/8 列宽，天然左对齐
+                stream.write(line_format.format("timestamp", "type", "link", "target"))
+            stream.write(line)
+    except Exception:  # noqa: BLE001 - diagnostics must never break migration
+        logger.debug("link inventory record failed", exc_info=True)
+
+
 def _link_legacy_path(legacy: Path, current: Path) -> bool:
     if legacy.exists() or _is_directory_link(legacy) or not current.exists():
         return True
+    link_type = "junction" if (sys.platform == "win32" and current.is_dir()) else "symlink"
     try:
         if sys.platform == "win32" and current.is_dir():
             # Native directory junctions do not require symbolic-link privileges.
@@ -297,6 +357,7 @@ def _link_legacy_path(legacy: Path, current: Path) -> bool:
             "could not create legacy path link %s -> %s: %s", legacy, current, exc
         )
         return False
+    _record_link_creation(legacy, current, link_type)
     return True
 
 
