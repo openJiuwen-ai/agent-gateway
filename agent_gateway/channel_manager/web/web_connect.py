@@ -84,6 +84,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _WEB_CONNECTION_USER_ID_ATTR = "_web_connection_user_id"
+# 吊销登记使用的 IAM UUID（握手认证值）：断连时凭它注销引用。
+_WEB_REVOKATION_UUID_ATTR = "_web_revocation_uuid"
 # 连接注册时刻：断连清理晚于新连接注册时，用它区分「重连后继」与「早已在的其他窗口」。
 _WEB_REGISTERED_AT_ATTR = "_web_registered_at"
 # 断连窗口的重连宽限期：原连接的在途输出只允许沿同一主体、同一会话的
@@ -310,9 +312,14 @@ class WebChannel(BaseWsChannel):
         credential_update_sink: CredentialUpdateSink | None = None,
         frame_projector: Callable[[Any], Any] | None = None,
         attachment_overwrite: bool | None = None,
+        revocation_gate: Any | None = None,
     ):
         super().__init__(config, router)
         self.config: WebChannelConfig = config
+        # 用户删除吊销的连接登记（auth_revocation.ConnectionIndex）；None 表示
+        # 部署未启用，握手与派发的吊销检查全部旁路，行为与未引入时一致。
+        # 装配（后续 MR）负责把已启动的订阅接到这里。
+        self._revocation_gate = revocation_gate
         # Phase 2：注入 AgentServerClient，供 _process_files 文件导入 E2A 转发使用
         self._bind_agent_client(
             agent_client, frame_projector=frame_projector,
@@ -2835,6 +2842,22 @@ class WebChannel(BaseWsChannel):
                     _initial_rk = replace(_initial_rk, session_id=candidate)
 
         await self.register_ws(ws, _initial_rk)
+        # 用户删除吊销：登记本连接（先 retain 再查失效，见 ConnectionIndex）。
+        # 已删除账户的连接在此关闭；IAM UUID 取握手认证出的值，未启用 IAM 的
+        # 部署（authenticated_user_id 为空）不登记也不检查。
+        gate = self._revocation_gate
+        gate_uuid = getattr(ws, "authenticated_user_id", None) if gate is not None else None
+        if gate is not None and gate_uuid:
+            if not gate.register(gate_uuid, ws):
+                logger.warning(
+                    "[WebChannel] revoked account rejected path=%s remote=%s",
+                    request_path,
+                    remote,
+                )
+                await self.unregister_ws(ws)
+                await ws.close(code=1008, reason="account revoked")
+                return
+            setattr(ws, _WEB_REVOKATION_UUID_ATTR, gate_uuid)
         # 将握手阶段占位 session_id 挂到 ws 上，供 _on_connect 等连接级钩子复用，
         # 确保 connection.ack 与 ws 在 _clients_by_key 中的注册 key 一致，
         # 否则 send() 按 session_id 反查会落空导致 ACK 丢弃。
@@ -2953,6 +2976,10 @@ class WebChannel(BaseWsChannel):
                 ),
             )
         finally:
+            gate = self._revocation_gate
+            gate_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None) if gate is not None else None
+            if gate is not None and gate_uuid:
+                gate.unregister(gate_uuid, ws)
             await self.unregister_ws(ws)
 
             # 上报断连事件
