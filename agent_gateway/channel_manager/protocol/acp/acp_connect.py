@@ -307,11 +307,21 @@ class AcpGatewayBridge:
             )
 
     @staticmethod
-    async def _decide(event_type: str, current: Any, native: Any) -> Any:
+    def _active_business_runtime() -> Any:
         from agent_gateway.extensions_v2.assembly import get_gateway_runtime
 
         runtime = get_gateway_runtime()
-        if runtime is None or not runtime.config.enabled or not runtime._started:
+        if runtime is None or not runtime.config.enabled:
+            return None
+        if not runtime._started:
+            logger.warning("ACP business events skipped: extension runtime is not started")
+            return None
+        return runtime
+
+    @staticmethod
+    async def _decide(event_type: str, current: Any, native: Any) -> Any:
+        runtime = AcpGatewayBridge._active_business_runtime()
+        if runtime is None:
             return await native(current)
         return await invoke_business(event_type, current, native, runtime=runtime)
 
@@ -328,6 +338,8 @@ class AcpGatewayBridge:
     async def _route_request(
         self, owner: Any, method: str, params: dict[str, Any],
     ) -> tuple[str, Any]:
+        if self._active_business_runtime() is None:
+            return "route", (method, params)
         value = MethodRouteInput(
             self._business_context(owner, "method_route", params), method, deepcopy(params),
             {"channel_id": self._channel_id},
@@ -343,6 +355,12 @@ class AcpGatewayBridge:
             return "rejected", selected
         if isinstance(selected, DirectValue):
             return "direct", selected.value
+        if not isinstance(selected, (LocalRoute, SouthboundRoute)):
+            return "rejected", Rejected("INTERNAL_ERROR", "invalid method route result")
+        if not isinstance(selected.method, str) or not selected.method:
+            return "rejected", Rejected("INTERNAL_ERROR", "invalid method route result")
+        if not isinstance(selected.params, dict):
+            return "rejected", Rejected("NOT_SUPPORTED", "invalid method route params")
         if (
             isinstance(selected, LocalRoute)
             and (selected.executor != "acp" or selected.method == "session/prompt")
@@ -371,10 +389,11 @@ class AcpGatewayBridge:
             method, params = payload
             return await self._execute_native_jsonrpc(ws, rpc_id, method, params)
         except ValueError as exc:
-            await self._send_raw_jsonrpc_error(ws, rpc_id, -32602, str(exc))
-        except Exception as exc:  # noqa: BLE001
+            logger.warning("Gateway ACP JSON-RPC invalid params: method=%s error=%s", method, exc)
+            await self._send_raw_jsonrpc_error(ws, rpc_id, -32602, "Invalid params")
+        except Exception:  # noqa: BLE001
             logger.exception("Gateway ACP JSON-RPC handler failed: method=%s", method)
-            await self._send_raw_jsonrpc_error(ws, rpc_id, -32603, str(exc))
+            await self._send_raw_jsonrpc_error(ws, rpc_id, -32603, "Internal gateway error")
         return True
 
     async def _execute_native_jsonrpc(

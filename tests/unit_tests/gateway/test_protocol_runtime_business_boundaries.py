@@ -24,6 +24,7 @@ async def boundary(monkeypatch):
     await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
     extension = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
     monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: extension)
+    monkeypatch.setenv("AGENT_GATEWAY_FORWARD_UNKNOWN_METHODS", "1")
     from agent_gateway.app_gateway import GatewayServer, GatewayServerConfig
     local = AsyncMock()
     channel = SimpleNamespace(register_ws=AsyncMock())
@@ -76,6 +77,9 @@ async def test_native_and_next_preserve_execution(boundary, enabled, method):
         assert len(b.server._request_to_client) == 1
         b.channel.register_ws.assert_awaited_once()
         b.local.assert_not_awaited()
+        if method == "chat.send":
+            b.server._bind_request_session.assert_awaited_once()
+            assert b.server._bind_request_session.await_args.args[1] == "s1"
 
 
 @pytest.mark.parametrize("local", [False, True])
@@ -155,16 +159,42 @@ async def test_business_failure_returns_error_frame(boundary, monkeypatch):
 @pytest.mark.parametrize("stage", ["gateway.method_route", "gateway.authorization_decide"])
 async def test_invalid_decision_returns_error_frame(boundary, monkeypatch, stage):
     b = boundary
+    calls = []
 
     async def weird(event_type, value, native, **kwargs):
+        calls.append(event_type)
         if event_type == "gateway.method_route" and stage != "gateway.method_route":
             return LocalRoute("session.list", dict(value.params), "tui")
         return object()
 
     monkeypatch.setattr(business_runtime, "invoke_business", weird)
     await b.request()
+    assert calls == (
+        ["gateway.method_route"]
+        if stage == "gateway.method_route"
+        else ["gateway.method_route", "gateway.authorization_decide"]
+    )
     assert b.frames[0]["ok"] is False
     assert b.frames[0]["code"] == "INTERNAL_ERROR"
+    assert not b.forwarded
+    b.local.assert_not_awaited()
+    assert not b.server._request_to_client
+
+
+@pytest.mark.parametrize(("route", "code"), [
+    (LocalRoute("", {}, "tui"), "INTERNAL_ERROR"),
+    (LocalRoute("session.list", [], "tui"), "NOT_SUPPORTED"),
+])
+async def test_invalid_route_shape_returns_error_frame(boundary, route, code):
+    b = boundary
+
+    async def weird(event, ops, next_handler):
+        return route
+
+    b.bus.register_event_handler("gateway.method_route", weird, {})
+    await b.request()
+    assert b.frames[0]["ok"] is False
+    assert b.frames[0]["code"] == code
     assert not b.forwarded
     b.local.assert_not_awaited()
     assert not b.server._request_to_client
@@ -188,10 +218,12 @@ async def test_no_runtime_preserves_native_forward(boundary, monkeypatch):
     await boundary.request()
     assert len(boundary.forwarded) == 1
     boundary.local.assert_not_awaited()
+    boundary.server._bind_request_session.assert_awaited_once()
 
 
 async def test_continue_local_is_consumed_after_forward(boundary):
     b = boundary
+    b.route.forward_no_local_handler_methods = frozenset()
     order = []
     async def rewrite(event, ops, next_handler):
         return SouthboundRoute("chat.send", {"session_id": "s1", "query": "changed"}, continue_local=True)
@@ -202,6 +234,34 @@ async def test_continue_local_is_consumed_after_forward(boundary):
     assert order == ["forward", "local"]
     assert b.local.call_args.args[2]["query"] == "changed"
     b.channel.register_ws.assert_awaited_once()
+    b.server._bind_request_session.assert_awaited()
+    assert b.server._bind_request_session.await_args.args[1] == "s1"
+
+
+async def test_continue_local_does_not_bypass_forward_no_local_guard(boundary):
+    b = boundary
+
+    async def rewrite(event, ops, next_handler):
+        return SouthboundRoute("chat.send", {"session_id": "s1", "query": "changed"}, continue_local=True)
+
+    b.bus.register_event_handler("gateway.method_route", rewrite, {})
+    await b.request()
+    assert len(b.forwarded) == 1
+    b.local.assert_not_awaited()
+    assert not b.frames
+
+
+async def test_continue_local_does_not_bypass_forward_unknown_guard(boundary):
+    b = boundary
+
+    async def rewrite(event, ops, next_handler):
+        return SouthboundRoute("future.method", {"session_id": "s1"}, continue_local=True)
+
+    b.bus.register_event_handler("gateway.method_route", rewrite, {})
+    await b.request("future.method")
+    assert len(b.forwarded) == 1
+    b.local.assert_not_awaited()
+    assert not b.frames
 
 
 async def test_acp_interceptor_remains_before_business_boundaries(boundary):

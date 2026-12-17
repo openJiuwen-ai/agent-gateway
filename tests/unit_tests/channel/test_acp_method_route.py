@@ -108,23 +108,61 @@ async def test_direct_response_without_side_effects(boundary):
     assert not b.messages
     assert not b.bridge.request_contexts
     assert not b.bridge._known_sessions_for(b.ws)
+    assert not b.bridge._active_prompt_request_by_session
 
 
-@pytest.mark.parametrize("route", [
-    SouthboundRoute("future.method", {}),
-    SouthboundRoute("session/prompt", {}, True),
-    LocalRoute("session/prompt", {}, "acp"),
-    LocalRoute("session/new", {}, "other"),
+@pytest.mark.parametrize(("route", "method"), [
+    (SouthboundRoute("future.method", {}), "future.method"),
+    (SouthboundRoute("session/prompt", {}, True), "session/prompt"),
+    (LocalRoute("session/prompt", {}, "acp"), "session/prompt"),
+    (LocalRoute("session/new", {}, "other"), "session/new"),
 ])
-async def test_unimplemented_route_semantics_rejected(boundary, route):
+async def test_unimplemented_route_semantics_rejected(boundary, route, method):
     b = boundary
 
     async def select(event, ops, next_handler):
         return route
 
     b.bus.register_event_handler("gateway.method_route", select, {})
-    await b.request()
+    await b.request(method)
     assert b.frames[-1]["error"]["code"] == -32000
     assert b.frames[-1]["error"]["message"] == "Unsupported ACP route execution"
     b.bind.assert_not_called()
     assert not b.messages
+    assert not b.bridge.request_contexts
+    assert not b.bridge._known_sessions_for(b.ws)
+    assert not b.bridge._active_prompt_request_by_session
+
+
+async def test_invalid_route_shape_rejected(boundary):
+    b = boundary
+
+    async def select(event, ops, next_handler):
+        return LocalRoute("session/prompt", ["not", "a", "dict"], "acp")
+
+    b.bus.register_event_handler("gateway.method_route", select, {})
+    await b.request()
+    assert b.frames[-1]["error"]["code"] == -32000
+    assert b.frames[-1]["error"]["message"] == "invalid method route params"
+    b.bind.assert_not_called()
+    assert not b.messages
+    assert not b.bridge.request_contexts
+
+
+@pytest.mark.parametrize(("error", "code", "message"), [
+    (ValueError("secret invalid value"), -32602, "Invalid params"),
+    (RuntimeError("secret internal path /tmp/private"), -32603, "Internal gateway error"),
+])
+async def test_business_exception_does_not_leak_details(boundary, monkeypatch, error, code, message):
+    b = boundary
+
+    async def boom(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.protocol.acp.acp_connect.invoke_business", boom,
+    )
+    await b.request()
+    assert b.frames[-1]["error"]["code"] == code
+    assert b.frames[-1]["error"]["message"] == message
+    assert "secret" not in b.frames[-1]["error"]["message"]

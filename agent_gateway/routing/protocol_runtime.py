@@ -1610,7 +1610,12 @@ class ProtocolRuntime(BaseWebChannel):
                 business_runtime = get_gateway_runtime()
 
                 async def decide(event_type, current, native):
-                    if business_runtime is None or not business_runtime.config.enabled or not business_runtime._started:
+                    if business_runtime is None or not business_runtime.config.enabled:
+                        return await native(current)
+                    if not business_runtime._started:
+                        logger.warning(
+                            "Gateway TUI business events skipped: extension runtime is not started"
+                        )
                         return await native(current)
                     return await invoke_business(event_type, current, native, runtime=business_runtime)
 
@@ -1648,6 +1653,16 @@ class ProtocolRuntime(BaseWebChannel):
                 if not isinstance(selected_route, (LocalRoute, SouthboundRoute)):
                     await self.send_response(
                         ws, req_id, ok=False, error="invalid method route result", code="INTERNAL_ERROR",
+                    )
+                    return
+                if not isinstance(selected_route.method, str) or not selected_route.method:
+                    await self.send_response(
+                        ws, req_id, ok=False, error="invalid method route result", code="INTERNAL_ERROR",
+                    )
+                    return
+                if not isinstance(selected_route.params, dict):
+                    await self.send_response(
+                        ws, req_id, ok=False, error="invalid method route params", code="NOT_SUPPORTED",
                     )
                     return
                 method = selected_route.method
@@ -1935,7 +1950,11 @@ class ProtocolRuntime(BaseWebChannel):
             # Forwarded unknown methods must not fall through to the generic
             # "unknown method" error after the upstream callback accepted them.
             if selected_route is not None:
-                if not selected_route.continue_local:
+                if (
+                    not selected_route.continue_local
+                    or forward_unknown
+                    or method in route.forward_no_local_handler_methods
+                ):
                     return
             elif route.channel_id == "acp" or forward_unknown:
                 return
