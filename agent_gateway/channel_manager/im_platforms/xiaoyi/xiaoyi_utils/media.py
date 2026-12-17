@@ -8,9 +8,13 @@
 """
 
 import asyncio
+import ipaddress
 import logging
+import socket
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import aiohttp
 
@@ -80,6 +84,67 @@ def _infer_placeholder(mime_type: str) -> str:
         return "<media:document>"
 
 
+def _validate_media_url(url: str) -> None:
+    """Validate remote media URL scheme and resolved IPs against SSRF."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise ValueError(f"Unsupported media URL scheme: {parsed.scheme!r}")
+    hostname = (parsed.hostname or "").strip()
+    if not hostname:
+        raise ValueError("Media URL must include a hostname")
+    bare = hostname.strip("[]").lower()
+    if bare in {"localhost", "localhost.localdomain"} or bare.endswith(".localhost"):
+        raise ValueError(f"Blocked non-public media URL host: {hostname!r}")
+
+    def _check_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Blocked non-public media URL IP: {ip_obj}")
+
+    try:
+        _check_ip(ipaddress.ip_address(bare))
+        return
+    except ValueError as exc:
+        if "Blocked non-public media URL IP" in str(exc):
+            raise
+
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        infos = socket.getaddrinfo(bare, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise RuntimeError(f"Failed to resolve media host {hostname!r}: {exc}") from exc
+    if not infos:
+        raise RuntimeError(f"No DNS records for media host {hostname!r}")
+    for info in infos:
+        sockaddr = info[4]
+        if sockaddr:
+            _check_ip(ipaddress.ip_address(sockaddr[0]))
+
+
+def _safe_media_file_path(base_dir: Path, file_name: str) -> tuple[Path, str]:
+    """Resolve a sanitized single-segment filename strictly inside base_dir."""
+    raw = (file_name or "").strip()
+    if not raw or "\x00" in raw:
+        raise ValueError("Invalid media file_name")
+    if "/" in raw or "\\" in raw or raw in {".", ".."}:
+        raise ValueError(f"Unsafe media file_name (path traversal rejected): {file_name!r}")
+    base_resolved = base_dir.resolve()
+    target = (base_resolved / raw).resolve()
+    try:
+        target.relative_to(base_resolved)
+    except ValueError as exc:
+        raise ValueError(f"Media file_name escapes download directory: {file_name!r}") from exc
+    if target == base_resolved:
+        raise ValueError(f"Invalid media file_name: {file_name!r}")
+    return target, raw
+
+
 # ==================== HTTP Download ====================
 async def _fetch_from_url(
     url: str,
@@ -92,6 +157,7 @@ async def _fetch_from_url(
     Returns:
         tuple[bytes, str]: (buffer, mime_type)
     """
+    _validate_media_url(url)
     timeout = aiohttp.ClientTimeout(total=timeout_ms / 1000)
 
     try:
@@ -99,8 +165,11 @@ async def _fetch_from_url(
             async with session.get(
                 url,
                 timeout=timeout,
+                allow_redirects=False,
                 headers={"User-Agent": "XiaoYi-Channel/1.0"}
             ) as response:
+                if 300 <= response.status < 400:
+                    raise ValueError(f"Redirects are not allowed for media download (HTTP {response.status})")
                 response.raise_for_status()
 
                 # 检查 content-length header (如果可用)
@@ -110,10 +179,12 @@ async def _fetch_from_url(
                     if size > max_bytes:
                         raise ValueError(f"File too large: {size} bytes (limit: {max_bytes})")
 
-                buffer = await response.read()
-
-                if len(buffer) > max_bytes:
-                    raise ValueError(f"File too large: {len(buffer)} bytes (limit: {max_bytes})")
+                chunks = bytearray()
+                async for chunk in response.content.iter_chunked(65536):
+                    chunks.extend(chunk)
+                    if len(chunks) > max_bytes:
+                        raise ValueError(f"File too large: >{max_bytes} bytes (limit: {max_bytes})")
+                buffer = bytes(chunks)
 
                 # 检测 MIME 类型
                 content_type = response.headers.get("content-type", "application/octet-stream")
@@ -154,6 +225,10 @@ async def download_and_save_media(
     logger.info(f"[XiaoYi Media] Downloading: {file_name} ({mime_type}) from {url}")
 
     try:
+        if not _TMP_MEDIA_PATH.exists():
+            _TMP_MEDIA_PATH.mkdir(parents=True, exist_ok=True)
+        file_path, safe_name = _safe_media_file_path(_TMP_MEDIA_PATH, file_name)
+
         buffer, detected_mime_type = await _fetch_from_url(url, options.max_bytes, options.timeout_ms)
 
         # 使用检测到的 MIME 类型（如果提供的类型是通用的）
@@ -164,11 +239,7 @@ async def download_and_save_media(
         # 这里简化：由于 Python 版本没有直接访问 runtime.channel.media.saveMediaBuffer 的方式，
         # 我们返回路径占位符，实际的保存由调用者处理
         placeholder = _infer_placeholder(final_mime_type)
-        
-        if not _TMP_MEDIA_PATH.exists():
-            _TMP_MEDIA_PATH.mkdir(parents=True, exist_ok=True)
 
-        file_path = _TMP_MEDIA_PATH / file_name
         with open(file_path, "wb") as f:
             f.write(buffer)
 
@@ -176,7 +247,7 @@ async def download_and_save_media(
             path=file_path,  # 实际项目中应该保存并返回本地路径
             content_type=final_mime_type,
             placeholder=placeholder,
-            file_name=file_name,
+            file_name=safe_name,
         )
 
     except ValueError as e:
