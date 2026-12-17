@@ -12,6 +12,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 from agent_gateway.common.agentos_runtime import is_agentos_runtime
 from agent_gateway.common.security.link_tls import ClientTLS
 from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.trace_context import outbound_trace_headers
 from e2a.agent_models import AgentResponse
 from e2a.models import E2AEnvelope
 
@@ -62,9 +63,12 @@ class AdxRouterClient(AdxFileMixin, AgentOSRouterClient):
         # Control, data, SSH and web-proxy traffic all go to the ingress URL.
         self.ingress_ssl_context = ClientTLS.from_env("adx").ssl_context(config.ingress_url)
         settings = config.router
-        if ws_client_factory is None and self.ingress_ssl_context is not None:
+        if ws_client_factory is None:
             ws_client_factory = partial(
                 WebSocketAgentServerClient, ssl_context=self.ingress_ssl_context,
+                # The transport replaces the router parent with gw.agent.ws.connect.
+                # ADX needs the sampled bit only on that final handshake too.
+                inject_handshake_trace=outbound_trace_headers,
             )
         if registry_client is None:
             endpoints = [settings.registry.endpoint] if settings.registry.endpoint else []
@@ -98,10 +102,12 @@ class AdxRouterClient(AdxFileMixin, AgentOSRouterClient):
         self._closed = True
         self.set_or_update_server_config(config={})
 
-    async def _wait_for_replacement(self, sandbox, generation: str, deadline: float) -> None:
+    async def _wait_for_replacement(
+        self, sandbox, generation: str, deadline: float, *, trace_id: str | None = None,
+    ) -> None:
         # create_sandbox returns this placement only after our POST or a generation check.
         await self._control.wait_until_running(
-            sandbox.sandbox_id, expected_generation=generation, deadline=deadline,
+            sandbox.sandbox_id, expected_generation=generation, deadline=deadline, trace_id=trace_id,
             confirmed_runtime_id=sandbox.metadata.get("runtime_id"),
         )
 

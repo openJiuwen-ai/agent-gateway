@@ -5,13 +5,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import nullcontext
 import json
 import logging
 import os
 import ssl
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from dataclasses import asdict, replace
 from time import monotonic
 from typing import Any, AsyncIterator
@@ -26,6 +25,8 @@ from e2a.wire_codec import (
 )
 from websockets.exceptions import ConnectionClosed, PayloadTooBig
 
+# Re-export the shared client contract for existing callers.
+from agent_gateway.common.client.agent_client import AgentServerClient, is_failed_agent_chunk
 from agent_gateway.common.moa_config import redact_moa_credentials
 from agent_gateway.common.ws_diagnostics import (
     describe_ws_exception,
@@ -34,6 +35,7 @@ from agent_gateway.common.ws_diagnostics import (
 )
 from agent_gateway.common.ws_limits import AGENT_WS_MAX_MESSAGE_BYTES
 from agent_gateway.telemetry import (
+    AgentDeliveryTrace,
     bind_agent_request_trace,
     bind_request_trace,
     current_request_trace,
@@ -52,17 +54,6 @@ _UNARY_REQUEST_TIMEOUT_SECONDS = AGENT_REQUEST_TIMEOUT_SECONDS
 def _is_inactive_trace(trace: object | None) -> bool:
     """Whether a trace is absent or already finished."""
     return trace is None or trace.finished
-
-
-def _operation_matches(operation: object | None, rid: str, envelope: E2AEnvelope) -> bool:
-    """Whether an operation belongs to this request envelope."""
-    if operation is None or operation.finished:
-        return False
-    if operation.request_id != rid:
-        return False
-    if operation.channel != str(envelope.channel or ""):
-        return False
-    return operation.method == str(envelope.method or "")
 
 
 class AgentServerUnaryTimeout(RuntimeError):
@@ -133,11 +124,6 @@ def _build_ws_origin(uri: str) -> str | None:
     return f"{scheme}://{parsed.netloc}"
 
 
-# AgentServerClient 抽象契约以 gateway.common.client.agent_client 为唯一实现。
-# 此处 re-export 保持既有 import 路径兼容。
-from agent_gateway.common.client.agent_client import AgentServerClient  # noqa: F401
-
-
 def _e2a_to_wire(envelope: E2AEnvelope) -> dict[str, Any]:
     """E2AEnvelope → WebSocket JSON（与 AgentServer from_dict 对齐）。"""
     return envelope.to_dict()
@@ -173,9 +159,11 @@ class WebSocketAgentServerClient(AgentServerClient):
         ping_interval: float | None = 30.0,
         ping_timeout: float | None = 300.0,
         ssl_context: ssl.SSLContext | None = None,
+        inject_handshake_trace: Callable[[dict[str, str]], dict[str, str]] = inject_request_headers,
     ) -> None:
         self._uri: str | None = None
         self._ssl_context = ssl_context
+        self._inject_handshake_trace = inject_handshake_trace
         self._extra_headers: dict[str, str] = {}
         self._ws: Any = None
         self._lock = asyncio.Lock()
@@ -319,9 +307,11 @@ class WebSocketAgentServerClient(AgentServerClient):
             if internal_token:
                 cleaned_headers["X-Jiuwen-Gateway-Internal"] = internal_token
             # Retain authentication and business headers without an expired SDK trace.
-            sdk_trace_id = inject_request_headers({}).get("X-Trace-Id")
-            if sdk_trace_id:
-                sdk_trace_hex = sdk_trace_id.replace("-", "").lower()
+            # An unsampled maintenance context can be active even when the
+            # telemetry runtime is off and there is no connection span.
+            active = current_request_trace()
+            sdk_trace_hex = "" if _is_inactive_trace(active) else active.trace_id
+            if sdk_trace_hex:
                 self._extra_headers = {}
                 for key, value in cleaned_headers.items():
                     lower_key = key.lower()
@@ -332,7 +322,9 @@ class WebSocketAgentServerClient(AgentServerClient):
                     self._extra_headers[key] = value
             else:
                 self._extra_headers = cleaned_headers
-            cleaned_headers = inject_request_headers(cleaned_headers)
+            # Format this attempt only. ADX can also mint a fresh parent when
+            # an on-demand reconnect has no active Gateway span.
+            cleaned_headers = self._inject_handshake_trace(cleaned_headers)
             try:
                 from websockets.legacy.client import connect as legacy_connect
                 connect_fn = legacy_connect
@@ -647,6 +639,75 @@ class WebSocketAgentServerClient(AgentServerClient):
             await self._stop_receiver_after_fatal_error(exc)
             raise RuntimeError("AgentServer WebSocket connection closed") from exc
 
+    async def _send_envelope(self, envelope: E2AEnvelope, delivery: AgentDeliveryTrace) -> None:
+        """Write one envelope, leaving the caller's trace fields unchanged."""
+        if delivery.owner is not None:
+            envelope = replace(envelope, channel_context=dict(envelope.channel_context or {}))
+            inject_request_trace(envelope, operation=delivery.client or delivery.owner)
+
+        lock_started = monotonic()
+        lock_acquired = send_started = None
+        sent = False
+        try:
+            async with self._lock:
+                lock_acquired = monotonic()
+                payload = _e2a_to_wire(envelope)
+                logger.debug("[WebSocketAgentServerClient] 发送请求 E2A: %s", _to_json(payload))
+                send_started = monotonic()
+                await self._send_wire_payload(payload)
+                sent = True
+        finally:
+            if delivery.owner is not None:
+                now = monotonic()
+                delivery.event("send.returned" if sent else "send.failed", {
+                    "outcome": "written" if sent else "failed",
+                    "lock_wait_ms": round(((lock_acquired or now) - lock_started) * 1000, 3),
+                    "send_ms": 0.0 if send_started is None else round((now - send_started) * 1000, 3),
+                })
+
+    @asynccontextmanager
+    async def _request_exchange(
+        self, envelope: E2AEnvelope, *, stream: bool,
+    ) -> AsyncIterator[tuple[asyncio.Queue, AgentDeliveryTrace]]:
+        """Share queue ownership and trace boundaries across unary and streaming calls."""
+        await self._ensure_connected_for_request()
+        await _stamp_expert_packages(envelope)
+        # The selected API determines the wire mode, even if the caller supplied a stale flag.
+        envelope.is_stream = stream
+        rid = _wire_request_id_key(envelope.request_id)
+        sid = str(envelope.session_id or "")
+        logger.debug(
+            "[E2A][out][%s] request_id=%s channel=%s method=%s session_id=%s is_stream=%s",
+            "stream" if stream else "nostream", rid, envelope.channel, envelope.method, sid, stream,
+            extra={"session_id": sid} if sid else {},
+        )
+        if rid in self._message_queues:
+            raise DuplicateRequestIdError(rid)
+
+        delivery = AgentDeliveryTrace.start(envelope)
+        queue = asyncio.Queue()
+        self._message_queues[rid] = queue
+        mark_cancelled = True
+        try:
+            await self._send_envelope(envelope, delivery)
+            yield queue, delivery
+            # Only a consumed unary reply permits immediate id reuse (#4940).
+            # Streams can still have late frames after the completion marker.
+            mark_cancelled = stream
+        except (asyncio.CancelledError, GeneratorExit):
+            if not delivery.finished:
+                delivery.event("response.failed", {"reason": "cancelled"})
+                delivery.record_failure("cancelled", "cancelled")
+            raise
+        except Exception as exc:
+            delivery.event("response.failed", {"error_type": type(exc).__name__})
+            timeout = isinstance(exc, (AgentServerUnaryTimeout, asyncio.TimeoutError))
+            delivery.record_failure("timeout" if timeout else "failed", type(exc).__name__)
+            raise
+        finally:
+            delivery.finish()
+            await self._drain_and_remove_queue(rid, mark_cancelled=mark_cancelled)
+
     async def send_request(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
@@ -659,114 +720,31 @@ class WebSocketAgentServerClient(AgentServerClient):
         *,
         timeout: float | None = None,
     ) -> AgentResponse:
-        await self._ensure_connected_for_request()
-        await _stamp_expert_packages(envelope)
-        # 非流式 API 必须与 AgentServer 的 unary 路径一致；忽略信封上误带的 is_stream=True。
-        envelope.is_stream = False
-        rid = _wire_request_id_key(envelope.request_id)
-        # 调用方可显式覆盖等待上限（如 cron 任务的 timeout_seconds）；未指定时
-        # 回退到客户端默认 600s。这样任务自身的超时真正生效，而非被内层默认值
-        # 提前截断成裸 RuntimeError、跳过调用方的超时收尾（cancel 后端会话等）。
-        effective_timeout = (
-            float(timeout) if timeout is not None else _UNARY_REQUEST_TIMEOUT_SECONDS
-        )
-        sid = str(envelope.session_id or "")
-        logger.debug(
-            "[E2A][out][nostream] request_id=%s channel=%s method=%s session_id=%s is_stream=%s",
-            rid,
-            envelope.channel,
-            envelope.method,
-            sid,
-            envelope.is_stream,
-            extra={"session_id": sid} if sid else {},
-        )
-        logger.debug(
-            "[WebSocketAgentServerClient] 发送请求(非流式) E2A: %s",
-            _to_json(envelope.to_dict()),
-        )
-
-        if rid in self._message_queues:
-            raise DuplicateRequestIdError(rid)
-
-        # 创建该请求的消息队列
-        queue = asyncio.Queue()
-        self._message_queues[rid] = queue
-
-        operation = current_request_trace()
-        if not _operation_matches(operation, rid, envelope):
-            operation = None
-        wire_envelope = envelope
-        if operation is not None:
-            wire_envelope = replace(envelope, channel_context=dict(envelope.channel_context or {}))
-            inject_request_trace(wire_envelope)
-
-        response_delivered = False
-        try:
-            # 发送请求
-            lock_started = monotonic()
-            send_started = None
-            send_outcome = "failed"
-            try:
-                async with self._lock:
-                    lock_wait_ms = (monotonic() - lock_started) * 1000
-                    payload = _e2a_to_wire(wire_envelope)
-                    logger.debug("[WebSocketAgentServerClient] 发送请求(非流式) payload: %s", _to_json(payload))
-                    send_started = monotonic()
-                    await self._send_wire_payload(payload)
-                    send_outcome = "written"
-            finally:
-                if operation is not None:
-                    operation.event("send.returned" if send_outcome == "written" else "send.failed", {
-                        "outcome": send_outcome,
-                        "lock_wait_ms": round((monotonic() - lock_started) * 1000, 3)
-                        if send_started is None else round(lock_wait_ms, 3),
-                        "send_ms": 0.0 if send_started is None
-                        else round((monotonic() - send_started) * 1000, 3),
-                    })
-
+        effective_timeout = float(timeout) if timeout is not None else _UNARY_REQUEST_TIMEOUT_SECONDS
+        async with self._request_exchange(envelope, stream=False) as (queue, delivery):
             response_started = monotonic()
             try:
                 data = await asyncio.wait_for(queue.get(), timeout=effective_timeout)
                 if isinstance(data, _ReceiverFailure):
                     raise RuntimeError("AgentServer WebSocket connection closed") from data.exc
             except asyncio.TimeoutError as e:
+                rid = _wire_request_id_key(envelope.request_id)
                 logger.warning(
                     "[WebSocketAgentServerClient] 非流式请求超时: request_id=%s timeout=%ss",
-                    rid,
-                    effective_timeout,
+                    rid, effective_timeout,
                 )
                 raise AgentServerUnaryTimeout(rid, effective_timeout) from e
-            if operation is not None:
-                operation.event("response.first", {
-                    "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
-                })
+            delivery.event("response.first", {
+                "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
+            })
             resp = parse_agent_server_wire_unary(data)
-            if operation is not None:
-                operation.event("response.received", {
-                    "outcome": "success" if resp.ok else "failed",
-                    "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
-                })
-            if operation is not None and not resp.ok:
-                operation.record_outcome("failed", reason="agent_response")
-            response_delivered = True
+            delivery.event("response.received", {
+                "outcome": "success" if resp.ok else "failed",
+                "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
+            })
+            if not resp.ok:
+                delivery.record_failure("failed", "agent_response")
             return resp
-        except asyncio.CancelledError:
-            if operation is not None:
-                operation.event("response.failed", {"reason": "cancelled"})
-                operation.record_outcome("cancelled", reason="cancelled")
-            raise
-        except Exception as exc:
-            if operation is not None:
-                operation.event("response.failed", {"error_type": type(exc).__name__})
-                operation.record_outcome("timeout" if isinstance(exc, AgentServerUnaryTimeout) else "failed",
-                                         reason=type(exc).__name__)
-            raise
-        finally:
-            # 清理队列。unary 正常送达后不再立"已取消"标记：协议上每个
-            # request_id 恰好一帧响应且已被消费，立标记只会让 2s 窗口内复用
-            # 同 rid 的新请求丢响应（#4940）。超时/取消/解析失败仍按弃单保留
-            # 标记，防止旧请求的迟到帧串进复用同 rid 的新等待者。
-            await self._drain_and_remove_queue(rid, mark_cancelled=not response_delivered)
 
     async def send_request_stream(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
         # Preserve the original flow when no tracing operation is associated.
@@ -818,60 +796,8 @@ class WebSocketAgentServerClient(AgentServerClient):
     async def _send_request_stream_scoped(
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
-        await self._ensure_connected_for_request()
-        await _stamp_expert_packages(envelope)
-        envelope.is_stream = True
-        rid = _wire_request_id_key(envelope.request_id)
-        sid = str(envelope.session_id or "")
-        logger.debug(
-            "[E2A][out][stream] request_id=%s channel=%s method=%s session_id=%s is_stream=%s",
-            rid,
-            envelope.channel,
-            envelope.method,
-            sid,
-            envelope.is_stream,
-            extra={"session_id": sid} if sid else {},
-        )
-        logger.debug(
-            "[WebSocketAgentServerClient] 发送请求(流式) E2A: %s",
-            _to_json(envelope.to_dict()),
-        )
-
-        if rid in self._message_queues:
-            raise DuplicateRequestIdError(rid)
-
-        # 创建该请求的消息队列
-        queue = asyncio.Queue()
-        self._message_queues[rid] = queue
-
-        operation = current_request_trace()
-        if not _operation_matches(operation, rid, envelope):
-            operation = None
-        wire_envelope = envelope
-        if operation is not None:
-            wire_envelope = replace(envelope, channel_context=dict(envelope.channel_context or {}))
-            inject_request_trace(wire_envelope)
-
-        try:
-            lock_started = monotonic()
-            send_started = None
-            send_outcome = "failed"
-            try:
-                async with self._lock:
-                    lock_wait_ms = (monotonic() - lock_started) * 1000
-                    payload = _e2a_to_wire(wire_envelope)
-                    logger.debug("[WebSocketAgentServerClient] 发送请求(流式) payload: %s", _to_json(payload))
-                    send_started = monotonic()
-                    await self._send_wire_payload(payload)
-                    send_outcome = "written"
-            finally:
-                if operation is not None:
-                    operation.event("send.returned" if send_outcome == "written" else "send.failed", {
-                        "outcome": send_outcome,
-                        "lock_wait_ms": round((monotonic() - lock_started) * 1000, 3)
-                        if send_started is None else round(lock_wait_ms, 3),
-                        "send_ms": 0.0 if send_started is None else round((monotonic() - send_started) * 1000, 3),
-                    })
+        async with self._request_exchange(envelope, stream=True) as (queue, delivery):
+            rid = _wire_request_id_key(envelope.request_id)
             response_started = monotonic()
             # 从队列中接收流式响应
             chunk_count = 0
@@ -889,15 +815,18 @@ class WebSocketAgentServerClient(AgentServerClient):
                     data = await queue.get()
                 if isinstance(data, _ReceiverFailure):
                     raise RuntimeError("AgentServer WebSocket connection closed") from data.exc
-                if chunk_count == 0 and operation is not None:
-                    operation.event("response.first", {
+                if chunk_count == 0:
+                    delivery.event("response.first", {
                         "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
                     })
                 chunk = parse_agent_server_wire_chunk(data)
                 chunk_count += 1
-                if chunk_count == 1 and operation is not None:
-                    operation.event("response.received", {
-                        "outcome": "success",
+                failed = delivery.owner is not None and not saw_complete and is_failed_agent_chunk(chunk)
+                if failed:
+                    delivery.record_failure("failed", "agent_response")
+                if chunk_count == 1:
+                    delivery.event("response.received", {
+                        "outcome": "failed" if failed else "success",
                         "response_wait_ms": round((monotonic() - response_started) * 1000, 3),
                     })
                 if chunk_count <= 3:
@@ -908,28 +837,12 @@ class WebSocketAgentServerClient(AgentServerClient):
                         " request_id=%s seq=%s event_type=%s",
                         rid, chunk_count, _et,
                     )
-                yield chunk
-                if chunk.is_complete:
+                if chunk.is_complete and not saw_complete:
+                    # End before yielding: the caller can close immediately or pause
+                    # indefinitely. Keep draining trailing frames as the protocol requires.
                     saw_complete = True
-            # The one-per-stream completion/cancellation INFO lives in
-            # MessageHandler.process_stream (with total_chunks); do not print a
-            # duplicate here.
-        except asyncio.CancelledError:
-            if operation is not None:
-                operation.event("response.failed", {"reason": "cancelled"})
-                operation.record_outcome("cancelled", reason="cancelled")
-            raise
-        except Exception as exc:
-            if operation is not None:
-                operation.event("response.failed", {"error_type": type(exc).__name__})
-                operation.record_outcome("timeout" if isinstance(exc, AgentServerUnaryTimeout) else "failed",
-                                         reason=type(exc).__name__)
-            raise
-        finally:
-            # 清理队列；流式路径保留已取消标记：complete 之后仍可能有重复/迟到
-            # chunk（见 _STREAM_TRAILING_MESSAGE_GRACE_SECONDS），复用同 rid 时
-            # 需由接收循环丢弃，避免串进新等待者。
-            await self._drain_and_remove_queue(rid)
+                    delivery.finish()
+                yield chunk
 
     async def _drain_and_remove_queue(self, rid: str, *, mark_cancelled: bool = True) -> None:
         """清空队列中的残余消息并移除队列，弃单路径同时标记 request_id 为已取消.
