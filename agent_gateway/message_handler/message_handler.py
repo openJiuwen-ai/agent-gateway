@@ -4199,6 +4199,10 @@ class MessageHandler(ABC):
             return content
 
         working_dir = cwd or os.getcwd()
+        try:
+            workspace_root = Path(working_dir).resolve()
+        except (OSError, ValueError, RuntimeError):
+            workspace_root = None
         remaining_bytes = max(0, max_total_inline_bytes)
         seen_paths: dict[str, str] = {}
 
@@ -4229,6 +4233,19 @@ class MessageHandler(ABC):
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.warning("Failed to resolve file reference %r: %s", raw, exc)
                 return m.group(0)
+
+            # Confine @file inline reading strictly inside working_dir to prevent
+            # arbitrary host file disclosure via @/etc/passwd, @~/.ssh/id_rsa, or @../ traversal.
+            if workspace_root is not None:
+                try:
+                    path.relative_to(workspace_root)
+                except ValueError:
+                    logger.warning(
+                        "Rejected @file reference outside workspace boundary %r (workspace=%s)",
+                        raw,
+                        workspace_root,
+                    )
+                    return m.group(0)
 
             try:
                 if not path.is_file():
