@@ -128,8 +128,6 @@ def _upsert_policy_sql(
     PostgreSQL rejects ``ON DUPLICATE KEY UPDATE`` and needs JSON casts;
     MariaDB rejects ``CAST(... AS json)``, so the MySQL family keeps its upsert.
     """
-    if _POLICY_KEY_COLUMN not in columns:
-        raise ValueError(f"{table} upsert requires the {_POLICY_KEY_COLUMN} column")
     values = ", ".join(
         json_value_expr(name) if name in json_columns else f":{name}"
         for name in columns
