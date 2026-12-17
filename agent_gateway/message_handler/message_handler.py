@@ -2093,36 +2093,72 @@ class MessageHandler(ABC):
         if cancel_source_value:
             env_interrupt.channel_context[E2A_INTERNAL_CANCEL_SOURCE_KEY] = cancel_source_value
 
+        if agent_notify == "fire_and_forget":
+            # HTTP SSE：取消本地流任务等于拆掉上游连接。若先断流，AgentServer
+            # 的清理会跑在已被取消的任务里，scheduler.cancel_task 落不了地。
+            # 先等中断返回（应答前流任务清理已结束），再断本地 consumer。
+            # 等待放在后台任务里，不堵住 _forward_loop。
+            # interrupt_result 也放在断流之后：前端收到「任务已取消」会停流并清掉
+            # currentStreamId，若此时 SSE 仍在吐 delta，会把处理状态拉回并新开气泡。
+            async def _interrupt_then_drop_local_stream() -> None:
+                try:
+                    await self._send_interrupt_to_agent(
+                        env_interrupt,
+                        channel_id=msg.channel_id,
+                        session_id=sid_for_agent,
+                        metadata=cancel_metadata or None,
+                    )
+                finally:
+                    try:
+                        if cancel_gateway_tasks:
+                            if msg.channel_id == _ACP_CHANNEL_ID and publish_interrupt_result:
+                                await self._notify_cancelled_acp_prompts(sid_for_agent, rids_cancelled)
+                            await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
+                            await _cancel_tasks(tasks_to_cancel)
+                            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
+                    finally:
+                        if publish_interrupt_result:
+                            await self._send_interrupt_result_notification(
+                                msg.id,
+                                msg.channel_id,
+                                sid_for_agent,
+                                "cancel",
+                                success=True,
+                                metadata=cancel_metadata or None,
+                            )
+
+            # Keep the request trace alive until the composite task finishes
+            # (same delivery-retention contract as _start_interrupt_task).
+            operation = current_request_trace()
+            retained = None
+            if operation is not None and not operation.finished and operation.channel == (env_interrupt.channel or ""):
+                setattr(env_interrupt, "_gateway_trace_operation", operation)
+                operation.retain_delivery()
+                retained = operation
+            try:
+                task = asyncio.create_task(_interrupt_then_drop_local_stream())
+            except BaseException:
+                if retained is not None:
+                    retained.release_delivery(reason="task_start_failed")
+                raise
+            if retained is not None:
+                task.add_done_callback(lambda done, op=retained: op.release_delivery(
+                    reason="task_cancelled" if done.cancelled() else "",
+                ))
+            self._fire_and_forget_tasks.add(task)
+            task.add_done_callback(self._fire_and_forget_tasks.discard)
+            logger.info(
+                "[MessageHandler] 已 fire-and-forget 发送 AgentServer 中断: session_id=%s",
+                sid_for_agent,
+            )
+            return True
+
         if cancel_gateway_tasks:
             if msg.channel_id == _ACP_CHANNEL_ID and publish_interrupt_result:
                 await self._notify_cancelled_acp_prompts(sid_for_agent, rids_cancelled)
             await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
             await _cancel_tasks(tasks_to_cancel)
             await self._pop_stream_tracking_and_broadcast(rids_cancelled)
-
-        if agent_notify == "fire_and_forget":
-            # Still forward cancelled_tools once AgentServer responds — otherwise
-            # the UI keeps spinning until refresh (history was written, live push not).
-            self._start_interrupt_task(
-                env_interrupt,
-                channel_id=msg.channel_id,
-                session_id=sid_for_agent,
-                metadata=cancel_metadata or None,
-            )
-            logger.info(
-                "[MessageHandler] 已 fire-and-forget 发送 AgentServer 中断: session_id=%s",
-                sid_for_agent,
-            )
-            if publish_interrupt_result:
-                await self._send_interrupt_result_notification(
-                    msg.id,
-                    msg.channel_id,
-                    sid_for_agent,
-                    "cancel",
-                    success=True,
-                    metadata=cancel_metadata or None,
-                )
-            return True
 
         try:
             resp = await self._send_non_stream_agent_request(env_interrupt)
