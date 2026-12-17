@@ -7,6 +7,7 @@ bound Gateway span, and a new id is minted only when neither exists.
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Any, Mapping
 
@@ -17,6 +18,7 @@ TRACE_CONTEXT_HEADERS = frozenset(
     {"traceparent", "tracestate", "x-trace-id", "trace_id"}
 )
 TRACE_ID_MAX_LEN = 128
+_TRACEPARENT_V00 = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})")
 
 
 def _trace_id_hex(value: str | None) -> str:
@@ -50,23 +52,20 @@ def _traceparent_for(trace_id: str) -> str:
     return f"00-{trace_hex}-{span_id}-01"
 
 
-def _normalize_outbound_trace_flags(traceparent: str) -> str:
-    """Normalize trace-flags for outbound traceparent headers.
+def normalize_outbound_trace_flags(traceparent: str) -> str:
+    """Keep only the sampled bit of a valid v00 traceparent.
 
-    Strips all bits except the sampled bit (0x01). The OTel SDK also sets
-    ``0x02`` (random trace id, W3C Trace Context Level 2), which some
-    receivers (e.g. ADX) reject, causing them to discard the traceparent
-    and derive their own trace. This normalization is applied to all
-    outbound traceparent headers built by ``outbound_trace_headers``.
+    Some receivers (e.g. ADX) reject the OTel random trace id bit (0x02).
+    Preserve the caller's IDs and leave malformed or future versions alone
+    when forwarding a browser's header.
     """
-    parts = traceparent.split("-")
-    if len(parts) != 4:
+    match = _TRACEPARENT_V00.fullmatch(traceparent)
+    if match is None:
         return traceparent
-    try:
-        flags = int(parts[3], 16)
-    except ValueError:
+    trace_id, parent_id, flags = match.groups()
+    if trace_id == "0" * 32 or parent_id == "0" * 16:
         return traceparent
-    return "-".join((*parts[:3], format(flags & 0x01, "02x")))
+    return f"{traceparent[:-2]}{int(flags, 16) & 0x01:02x}"
 
 
 def trace_context_from_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
@@ -154,7 +153,7 @@ def outbound_trace_headers(
         parent = _traceparent_for(resolved)
         carrier.pop("tracestate", None)
     if parent:
-        carrier["traceparent"] = _normalize_outbound_trace_flags(parent)
+        carrier["traceparent"] = normalize_outbound_trace_flags(parent)
     else:
         carrier.pop("traceparent", None)
         carrier.pop("tracestate", None)
