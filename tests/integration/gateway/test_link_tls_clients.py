@@ -35,6 +35,20 @@ from agent_gateway.extensions.manager import ExtensionManager
 from agent_gateway.runtime.cron.etcd_store import EtcdCronJobStore
 from agent_gateway.southbound.orchestration.client import assemble_client
 from agent_gateway.transport.uvicorn_listener import UvicornListener
+
+
+def _client_profile(*, enterprise: bool):
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+
+    return DeploymentProfile(
+        edition="enterprise" if enterprise else "personal",
+        runtime_profile="",
+        client_mode="websocket",
+        agent_client_type="websocket",
+        shared_directory_layout=not enterprise,
+        requires_initial_connection=True,
+        agent_client_mode="websocket",
+    )
 from tests._support.tls_pki import CLIENT_AUTH, TlsPki
 
 _LINKS = ("ADX", "AGENT_SERVER", "ETCD", "REGISTRY", "AUTH_SERVICE")
@@ -144,7 +158,7 @@ async def test_agent_server_client_presents_gateway_certificate(
     _use_gateway_certificate(monkeypatch, pki, "AGENT_SERVER")
     wss_url = upstream.replace("https://", "wss://") + "/agent"
     agent = assemble_client(
-        None, mode="websocket", enterprise=enterprise, uri=wss_url,
+        None, profile=_client_profile(enterprise=enterprise), uri=wss_url,
         ssl_context=ClientTLS.from_env("agent_server").ssl_context(wss_url),
     )
     try:
@@ -163,7 +177,7 @@ async def test_agent_server_client_one_way_tls_trusts_gateway_ca(
     monkeypatch.delenv("AGENT_GATEWAY_AGENT_SERVER_TLS_KEY_FILE", raising=False)
     wss_url = upstream_one_way.replace("https://", "wss://") + "/agent"
     agent = assemble_client(
-        None, mode="websocket", enterprise=enterprise, uri=wss_url,
+        None, profile=_client_profile(enterprise=enterprise), uri=wss_url,
         ssl_context=ClientTLS.from_env("agent_server").ssl_context(wss_url),
     )
     try:
@@ -310,9 +324,18 @@ async def test_tls_failure_closes_loaded_extensions_and_allows_startup_retry(mon
         raise LinkTLSError("AGENT_GATEWAY_ADX_TLS_CERT_FILE is invalid")
 
     monkeypatch.setattr(ExtensionManager, "load_all_extensions", load)
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
+    profile = DeploymentProfile("personal", "", "", "websocket", requires_initial_connection=True)
+    ctx = StartupContext(
+        agent_server_url="ws://127.0.0.1:1", web_host="127.0.0.1", web_port=0, web_path="/ws",
+        shutdown_event=asyncio.Event(), config_saved_factory=lambda **kwargs: None,
+        restart_gateway=lambda: None, process_start_t0=0.0, startup_import_phases=[],
+        preprocessor=SimpleNamespace(), connect_with_retry=AsyncMock(),
+    )
     for _ in range(2):
         with pytest.raises(LinkTLSError, match="ADX_TLS"):
-            await assemble_services("ws://127.0.0.1:1", log_stage=lambda stage: None, startup_t0=0)
+            await assemble_services(profile, ctx)
         assert ExtensionRegistry._instance is None
 
     async def fail_close(_registry):
@@ -320,7 +343,7 @@ async def test_tls_failure_closes_loaded_extensions_and_allows_startup_retry(mon
 
     monkeypatch.setattr(ExtensionRegistry, "aclose", fail_close)
     with pytest.raises(LinkTLSError, match="ADX_TLS"):
-        await assemble_services("ws://127.0.0.1:1", log_stage=lambda stage: None, startup_t0=0)
+        await assemble_services(profile, ctx)
     assert ExtensionRegistry._instance is None
     assert loaded.shutdown.await_count == 3
 
