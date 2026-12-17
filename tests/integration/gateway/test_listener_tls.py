@@ -328,12 +328,15 @@ async def test_listener_certificate_errors_stop_startup_before_any_connection(
     monkeypatch.delenv("AGENT_GATEWAY_WEB_TLS_KEY_FILE", raising=False)
     assemble_services = AsyncMock()
     monkeypatch.setattr(single, "assemble_services", assemble_services)
+    from agent_gateway.startup.startup_context import StartupContext
+    ctx = StartupContext(
+        agent_server_url="ws://example/ws", web_host="127.0.0.1", web_port=0, web_path="/ws",
+        shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=SimpleNamespace(),
+        connect_with_retry=AsyncMock(),
+    )
     with pytest.raises(LinkTLSError, match="AGENT_GATEWAY_WEB_TLS_KEY_FILE"):
-        await single.run_single(
-            "ws://example/ws", "127.0.0.1", 0, "/ws", asyncio.Event(),
-            config_saved_factory=Mock(), restart_gateway=Mock(), process_start_t0=0.0,
-            startup_import_phases=[], preprocessor=SimpleNamespace(), connect_with_retry=AsyncMock(),
-        )
+        await single.run_single(ctx)
     assemble_services.assert_not_called()
 
 
