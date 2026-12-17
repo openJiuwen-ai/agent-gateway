@@ -36,6 +36,7 @@ class Invocation:
     active: bool = True
     task: asyncio.Task[Any] | None = None
     bindings: dict[Any, Any] = field(default_factory=dict)
+    streams: list[Any] = field(default_factory=list)
     operations: dict[str, tuple[Any, Callable[[Any], Awaitable[Any]]]] = field(default_factory=dict)
     services: dict[str, Callable[[Any], Awaitable[Any]]] = field(default_factory=dict)
 
@@ -169,7 +170,12 @@ async def invoke_business(
         invocation.bindings.clear()
         invocation.operations.clear()
         invocation.services.clear()
-        _CURRENT.reset(token)
+        try:
+            from agent_gateway.extensions_v2.business_streams import release_invocation_streams
+
+            await release_invocation_streams(invocation, result if validate_result(event_type, result) else None)
+        finally:
+            _CURRENT.reset(token)
 
 
 async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) -> Any:
