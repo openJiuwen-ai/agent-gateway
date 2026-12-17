@@ -1993,7 +1993,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
         try:
-            await channel.send_response(ws, req_id, ok=True, payload=cc.job_metadata())
+            await channel.send_response(ws, req_id, ok=True, payload=await cc.job_metadata())
         except Exception as exc:
             logger.warning("[cron.job.meta] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")

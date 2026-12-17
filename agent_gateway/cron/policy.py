@@ -1,14 +1,23 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""定时任务个数上限的数值规整。
+"""定时任务个数上限：数值规整与运行时解析。
 
-企业管理面写入 ``cron_policy`` 时复用本模块的 ``coerce_max_jobs_per_user``。
+企业管理面写入 ``cron_policy`` 时复用 ``coerce_max_jobs_per_user``。
+Web 面板经 ``cron.job.meta`` 读取 ``resolve_max_jobs_per_user``：
+有托管行用库表值，否则回退代码默认 5（不读 config.yaml）。
+
+该上限仅供**企业版** Web CronPanel 软限制使用；个人版不限制。
+Gateway create/update/toggle 不强制校验，对话与 TUI 创建按产品设计
+不受此配额约束。
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 DEFAULT_MAX_JOBS_PER_USER = 5
+
+logger = logging.getLogger(__name__)
 
 
 def coerce_max_jobs_per_user(
@@ -21,8 +30,41 @@ def coerce_max_jobs_per_user(
         return default
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if value < 0:
         return default
     return value
+
+
+async def resolve_max_jobs_per_user() -> int | None:
+    """解析每位用户可启用的定时任务上限。
+
+    返回 ``None`` 表示不限制（个人版）。
+    企业版顺序：企业库 ``cron_policy.max_jobs_per_user`` → 代码默认 5；
+    仓库未装配或表无行时返回默认 5。
+    """
+    from agent_gateway.enterprise import is_enterprise
+
+    if not is_enterprise():
+        return None
+
+    try:
+        from agent_gateway.config.enterprise.access import (
+            get_enterprise_record_repository,
+        )
+
+        repo = get_enterprise_record_repository("cron_policy")
+        if repo is None:
+            return DEFAULT_MAX_JOBS_PER_USER
+        row = await repo.get()
+        if row is None:
+            return DEFAULT_MAX_JOBS_PER_USER
+        return coerce_max_jobs_per_user(row.get("max_jobs_per_user"))
+    except Exception:
+        logger.warning(
+            "resolve_max_jobs_per_user fell back to default=%s",
+            DEFAULT_MAX_JOBS_PER_USER,
+            exc_info=True,
+        )
+        return DEFAULT_MAX_JOBS_PER_USER

@@ -169,14 +169,30 @@ def cron_job_modes_for_tools() -> list[str]:
     return sorted(CRON_JOB_MODES)
 
 
-def cron_job_metadata() -> dict[str, str | list[str] | int]:
-    """Cron job schema for clients (TUI/Web); single source for supported modes."""
+def cron_job_metadata(
+    *,
+    max_jobs_per_user: int | None = None,
+) -> dict[str, str | list[str] | int]:
+    """Cron job schema for clients (TUI/Web); single source for supported modes.
+
+    ``max_jobs_per_user`` is advisory metadata for the **enterprise** Web CronPanel
+    soft quota. Personal edition callers should omit the field (see
+    ``CronController.job_metadata``). Gateway ``create_job`` / ``update_job`` /
+    ``toggle_job`` do **not** enforce it; chat and TUI create stay unrestricted.
+    ``None`` on this helper falls back to ``DEFAULT_MAX_JOBS_PER_USER``; ``0``
+    means the panel cannot enable more.
+    """
+    from agent_gateway.cron.policy import DEFAULT_MAX_JOBS_PER_USER
+
     return {
         "modes": cron_job_modes_for_tools(),
         "default_mode": CRON_JOB_DEFAULT_MODE,
         "default_timeout_seconds": CRON_DEFAULT_TIMEOUT_SECONDS,
         "default_team_timeout_seconds": CRON_TEAM_DEFAULT_TIMEOUT_SECONDS,
         "max_timeout_seconds": CRON_MAX_TIMEOUT_SECONDS,
+        "max_jobs_per_user": (
+            DEFAULT_MAX_JOBS_PER_USER if max_jobs_per_user is None else int(max_jobs_per_user)
+        ),
     }
 
 

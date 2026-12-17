@@ -5377,7 +5377,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         if cc is None:
             await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        await channel.send_response(ws, req_id, ok=True, payload=cc.job_metadata())
+        await channel.send_response(ws, req_id, ok=True, payload=await cc.job_metadata())
 
     async def _cron_job_get(ws, req_id, params, session_id, user_id=None):
         cc = _get_cron()

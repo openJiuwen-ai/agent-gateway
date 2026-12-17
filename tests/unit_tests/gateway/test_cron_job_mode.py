@@ -136,7 +136,10 @@ def test_cron_job_metadata_matches_modes_and_default() -> None:
     assert meta["default_timeout_seconds"] == CRON_DEFAULT_TIMEOUT_SECONDS
     assert meta["default_team_timeout_seconds"] == CRON_TEAM_DEFAULT_TIMEOUT_SECONDS
     assert meta["max_timeout_seconds"] == CRON_MAX_TIMEOUT_SECONDS
+    assert meta["max_jobs_per_user"] == 5
     assert meta["modes"] == sorted(meta["modes"])
+    assert cron_job_metadata(max_jobs_per_user=2)["max_jobs_per_user"] == 2
+    assert cron_job_metadata(max_jobs_per_user=0)["max_jobs_per_user"] == 0
 
 
 def test_cron_controller_rejects_xiaoyi_target() -> None:
