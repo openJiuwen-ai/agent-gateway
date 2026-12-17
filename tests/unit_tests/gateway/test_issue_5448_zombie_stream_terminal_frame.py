@@ -847,3 +847,130 @@ async def test_pause_governance_skipped_when_interrupt_rejected(gateway):
 
     frames = await _drain_frontend(handler, 0.3)
     assert not _processing_false_frames(frames)
+
+
+async def _drain_frontend_messages(handler: MessageHandler, window: float) -> list[Message]:
+    frames: list[Message] = []
+    try:
+        while True:
+            frames.append(
+                await asyncio.wait_for(
+                    handler.consume_robot_messages(timeout=None), timeout=window,
+                )
+            )
+    except (asyncio.TimeoutError, TimeoutError):
+        return frames
+
+
+@pytest.mark.asyncio
+async def test_pause_waits_for_backend_and_relays_authoritative_result(gateway):
+    """Issue 8378: no local result before AgentServer confirms the pause."""
+    handler, _client = gateway
+    backend_release = asyncio.Event()
+    seen_kwargs: dict = {}
+
+    async def _slow_interrupt(env, **kwargs):
+        seen_kwargs.update(kwargs)
+        await backend_release.wait()
+        return SimpleNamespace(
+            ok=True,
+            request_id="pause-req-8378",
+            channel_id="web",
+            payload={
+                "event_type": "chat.interrupt_result",
+                "intent": "pause",
+                "success": True,
+                "message": "团队已暂停",
+                "work_stopped": True,
+                "resumable": True,
+                "outcome": "parked",
+                "has_active_task": True,
+            },
+            metadata={},
+        )
+
+    handler._send_interrupt_to_agent = _slow_interrupt
+
+    pause_msg = Message(
+        id="pause-req-8378", type="req", channel_id="web", session_id=SESSION_ID,
+        req_method=ReqMethod.CHAT_CANCEL, is_stream=False, timestamp=0, ok=True,
+        params={"intent": "pause", "mode": TEAM_MODE},
+        metadata={"ws_id": "ws-8378", "user_id": "u-8378"},
+    )
+    await handler.publish_user_messages(pause_msg)
+
+    assert await handler.consume_robot_messages(timeout=0.1) is None
+
+    backend_release.set()
+    messages = await _drain_frontend_messages(handler, 0.5)
+    results = [
+        msg for msg in messages
+        if isinstance(msg.payload, dict)
+        and msg.payload.get("event_type") == "chat.interrupt_result"
+    ]
+    assert len(results) == 1
+    payload = results[0].payload
+    assert payload["intent"] == "pause"
+    assert payload["success"] is True
+    assert payload["message"] == "任务已暂停"
+    assert payload["work_stopped"] is True
+    assert payload["resumable"] is True
+    assert payload["outcome"] == "parked"
+    assert payload["has_active_task"] is True
+    assert seen_kwargs.get("session_id") == SESSION_ID
+    assert seen_kwargs.get("channel_id") == "web"
+
+
+@pytest.mark.asyncio
+async def test_pause_rejection_is_relayed_without_cancelling_stream(gateway):
+    """Issue 8378: a failed/refused pause must not cancel live stream consumers."""
+    handler, client = gateway
+    handler._send_interrupt_to_agent = AsyncMock(
+        return_value=SimpleNamespace(
+            ok=True,
+            request_id="pause-req-rejected",
+            channel_id="web",
+            payload={
+                "event_type": "chat.interrupt_result",
+                "intent": "pause",
+                "success": False,
+                "message": "暂停被拒绝",
+                "work_stopped": False,
+                "resumable": True,
+                "outcome": "round_fence_refused",
+            },
+            metadata={},
+        )
+    )
+
+    await _start_stream(handler, "team-round-rejected")
+    assert await asyncio.wait_for(client.started.get(), 5) == "team-round-rejected"
+
+    pause_msg = Message(
+        id="pause-req-rejected", type="req", channel_id="web", session_id=SESSION_ID,
+        req_method=ReqMethod.CHAT_CANCEL, is_stream=False, timestamp=0, ok=True,
+        params={"intent": "pause", "mode": TEAM_MODE},
+        metadata={"ws_id": "ws-8378", "user_id": "u-8378"},
+    )
+    await handler.publish_user_messages(pause_msg)
+    messages = await _drain_frontend_messages(handler, 0.5)
+
+    assert not handler._stream_tasks["team-round-rejected"].done()
+    results = [
+        msg for msg in messages
+        if isinstance(msg.payload, dict)
+        and msg.payload.get("event_type") == "chat.interrupt_result"
+    ]
+    assert len(results) == 1
+    assert results[0].payload["success"] is False
+    assert results[0].payload["work_stopped"] is False
+    assert results[0].payload["message"] == "暂停被拒绝"
+    assert not _processing_false_frames([
+        {
+            "event_type": msg.payload.get("event_type", ""),
+            "is_processing": msg.payload.get("is_processing"),
+            "rid": msg.id,
+        }
+        for msg in messages
+        if isinstance(msg.payload, dict)
+    ])

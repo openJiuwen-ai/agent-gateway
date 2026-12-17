@@ -2938,8 +2938,20 @@ class WebChannel(BaseWsChannel):
             intent = payload.get("intent", "cancel") if payload is not None else "cancel"
             if intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
                 return
-            if msg.session_id:
-                self._session_busy[msg.session_id] = intent in ("pause", "supplement", "resume")
+            sid = msg.session_id
+            if sid:
+                if intent == "pause" and payload is not None and "work_stopped" in payload:
+                    # 结构化暂停结果：以后端确认的状态为准。
+                    if payload.get("work_stopped") is True:
+                        self._session_busy[sid] = False
+                    elif payload.get("success") is False:
+                        # 暂停失败保持原 busy 状态，不能误清空。
+                        pass
+                    else:
+                        self._session_busy[sid] = True
+                else:
+                    # 旧协议 / 无结构化字段：保持原有语义。
+                    self._session_busy[sid] = intent in ("pause", "supplement", "resume")
 
         if event_name in {"chat.processing_status", "chat.ask_user_question"} and payload is not None:
             sid = payload.get("session_id") or msg.session_id
