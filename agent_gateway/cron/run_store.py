@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -31,7 +32,18 @@ _MAX_LIST_ROWS = 1000
 MAX_ACCUMULATED_FILE_ITEMS = 500
 # 总量计数缓存：同过滤键短 TTL 内复用，避免每次分页请求都做计数整读。
 _TOTAL_CACHE_TTL_SECONDS = 15.0
+# 缓存条目上限：键随 任务×租户 过滤组合数增长，写入前清过期、
+# 超限整体重置，防长期运行进程的缓存无界膨胀。
+_TOTAL_CACHE_MAX_ENTRIES = 256
 _total_cache: dict[str, tuple[float, int]] = {}
+
+
+def _prune_total_cache(now: float) -> None:
+    expired = [k for k, (ts, _) in _total_cache.items() if now - ts >= _TOTAL_CACHE_TTL_SECONDS]
+    for k in expired:
+        _total_cache.pop(k, None)
+    if len(_total_cache) >= _TOTAL_CACHE_MAX_ENTRIES:
+        _total_cache.clear()
 
 
 async def _count_runs_cached(filters: dict[str, Any]) -> int:
@@ -59,6 +71,7 @@ async def _count_runs_cached(filters: dict[str, Any]) -> int:
         # 瞬时失败不缓存：下次请求重试，避免 15s 内持续返回错误计数。
         logger.warning("[CronRun] count rows failed", exc_info=True)
         return 0
+    _prune_total_cache(now)
     _total_cache[key] = (now, total)
     return total
 # 调度器内部状态 → 表内状态。
@@ -70,6 +83,14 @@ _STATUS_MAP = {
     "running": "running",
     "skipped": "skipped",
 }
+
+# 终态集合：终态行不允许被非终态（running/awaiting_approval）覆盖，
+# 防止迟到的暂停落行把已完成的趟次永久回退成待审批。
+_TERMINAL_STATUSES = {"completed", "failed", "aborted", "timeout", "skipped"}
+
+
+def _is_terminal_status(status: Any) -> bool:
+    return str(status or "").strip().lower() in _TERMINAL_STATUSES
 
 
 def _utc_now() -> datetime:
@@ -281,6 +302,14 @@ async def upsert_running_run(
     try:
         store = await _require_store()
         existing = await store.get(_TABLE, {"run_id": run_id})
+        if existing is not None and _is_terminal_status(existing.get("status")):
+            # 行已终态（迟到的开始事件）：不回退状态。
+            logger.info(
+                "[CronRun] skip running upsert on terminal row run_id=%s status=%s",
+                run_id,
+                existing.get("status"),
+            )
+            return
         if existing is None:
             try:
                 await store.create(_TABLE, record)
@@ -381,6 +410,17 @@ async def finish_run(
     try:
         store = await _require_store()
         existing = await store.get(_TABLE, {"run_id": run_id})
+        if existing is not None and _is_terminal_status(existing.get("status")) and not _is_terminal_status(status):
+            # 终态单调保护：审批续跑的 completed 回写先落地、暂停趟的
+            # awaiting_approval 落行后到时，不能把已完成的行回退成待审批。
+            logger.info(
+                "[CronRun] skip non-terminal overwrite on terminal row run_id=%s "
+                "existing=%s incoming=%s",
+                run_id,
+                existing.get("status"),
+                status,
+            )
+            return
         if existing is None:
             await store.create(
                 _TABLE,
@@ -410,18 +450,26 @@ async def delete_run(run_id: str) -> bool:
         return False
 
 
+# 历史清理整体超时：与调度侧 _RUN_HISTORY_WRITE_TIMEOUT_SECONDS 同口径。
+# 调用在任务删除流程内同步等待，超时后放弃剩余清理（best-effort，
+# 剩余行成为无任务归属的孤儿行，只记日志不回滚删除本身）。
+_DELETE_RUNS_TIMEOUT_SECONDS = 2.0
+
+
 async def delete_runs_for_job(job_id: str) -> int:
     """按任务删除全部运行历史（任务删除流程调用，best-effort）。
 
     持久化协议只支持按主键单行删除，这里分批取该任务的历史行后逐条删。
-    返回删除条数（含 0：无历史或读取失败——失败只记日志不抛出，删除
-    任务本身不因历史清理失败而回滚）。
+    整体受 ``_DELETE_RUNS_TIMEOUT_SECONDS`` 短超时约束，保证存储变慢时
+    不拖住任务删除接口。返回删除条数（含 0：无历史或读取失败——失败只
+    记日志不抛出，删除任务本身不因历史清理失败而回滚）。
     """
     jid = str(job_id or "").strip()
     if not jid:
         return 0
-    deleted = 0
-    try:
+    progress = [0]
+
+    async def _delete_all() -> int:
         store = await _require_store()
         while True:
             rows = await store.list(
@@ -436,7 +484,7 @@ async def delete_runs_for_job(job_id: str) -> int:
             for row in rows:
                 run_id = str(row.get("run_id") or "").strip()
                 if run_id and await store.delete(_TABLE, {"run_id": run_id}):
-                    deleted += 1
+                    progress[0] += 1
                     batch_deleted += 1
             if len(rows) < _MAX_LIST_ROWS:
                 break
@@ -449,9 +497,17 @@ async def delete_runs_for_job(job_id: str) -> int:
                     len(rows),
                 )
                 break
+        return progress[0]
+
+    try:
+        return await asyncio.wait_for(_delete_all(), timeout=_DELETE_RUNS_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning(
+            "[CronRun] delete rows for job timed out job=%s deleted=%d", jid, progress[0],
+        )
     except Exception:  # noqa: BLE001
         logger.warning("[CronRun] delete rows for job failed job=%s", jid, exc_info=True)
-    return deleted
+    return progress[0]
 
 
 async def list_runs(

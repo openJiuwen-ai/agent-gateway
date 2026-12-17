@@ -989,7 +989,12 @@ class CronSchedulerService:
                     status=status,
                     result_summary=state.result_text,
                     file_items=state.file_items,
-                    error_text=state.error,
+                    # "timeout" 标记仅用于状态判定，落库文案本地化。
+                    error_text=(
+                        "任务执行超时"
+                        if status == "timeout" and str(state.error or "").strip() == "timeout"
+                        else state.error
+                    ),
                 ),
                 timeout=_RUN_HISTORY_WRITE_TIMEOUT_SECONDS,
             )
@@ -2874,7 +2879,10 @@ class CronSchedulerService:
                 # should append a fake failure answer to the Session.
                 if state.status == "failed" and not state.result_text and not cancelled_lifecycle:
                     state.error = str(state.error or "").strip() or "未知错误"
-                    state.result_text = f"[cron] 任务执行失败: {state.error}"
+                    # "timeout" 是运行历史的状态判定标记，不是给用户看的错误
+                    # 文案；进模板前本地化。
+                    error_for_text = "任务执行超时" if state.error == "timeout" else state.error
+                    state.result_text = f"[cron] 任务执行失败: {error_for_text}"
                 should_append_failure = (
                     bool(state.result_text) and not ok and not cancelled_lifecycle
                 )

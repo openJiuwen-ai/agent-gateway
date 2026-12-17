@@ -266,7 +266,8 @@ async def test_list_runs_total_uses_short_cache(fake_store: _FakeStore, monkeypa
 
 @pytest.mark.asyncio
 async def test_upsert_running_run_converts_epoch_started_at(fake_store: _FakeStore):
-    fake_store.rows.append({**_run_row(1), "status": "completed", "run_id": "run-1"})
+    # 存量行用非终态种子：终态行按单调保护不被重置（见终态保护用例）。
+    fake_store.rows.append({**_run_row(1), "status": "running", "run_id": "run-1"})
     await run_store.upsert_running_run(
         run_id="run-1", job_id="job-1", job_name="j", started_at=1796057855.0
     )
@@ -377,3 +378,92 @@ async def test_total_cache_key_no_collision_on_separator_values(fake_store: _Fak
     second = await run_store.list_runs(job_id="job-2")
     assert first["total"] == 2
     assert second["total"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 终态单调保护 / 计数缓存淘汰限容 / 清理短超时（检视意见回归）
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_finish_run_rejects_non_terminal_overwrite_on_terminal_row(fake_store: _FakeStore):
+    """审批续跑的 completed 回写先落地时，迟到的 awaiting_approval 落行不得回退。"""
+    await run_store.finish_run(
+        run_id="r1", job_id="j1", job_name="j", status="completed",
+        started_at=900.0, finished_at=1000.0,
+    )
+    await run_store.finish_run(
+        run_id="r1", job_id="j1", job_name="j", status="awaiting_approval",
+        started_at=900.0, finished_at=1001.0,
+    )
+    row = await fake_store.get(run_store._TABLE, {"run_id": "r1"})
+    assert row is not None and row["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_finish_run_allows_non_terminal_to_terminal(fake_store: _FakeStore):
+    """正常续跑路径：awaiting_approval 行被 completed 终态覆盖放行。"""
+    await run_store.finish_run(
+        run_id="r2", job_id="j1", job_name="j", status="awaiting_approval",
+        started_at=900.0, finished_at=1000.0,
+    )
+    await run_store.finish_run(
+        run_id="r2", job_id="j1", job_name="j", status="completed",
+        started_at=900.0, finished_at=1100.0,
+    )
+    row = await fake_store.get(run_store._TABLE, {"run_id": "r2"})
+    assert row is not None and row["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_upsert_running_run_skips_terminal_row(fake_store: _FakeStore):
+    """迟到的开始事件不得把终态行重置回 running。"""
+    await run_store.finish_run(
+        run_id="r3", job_id="j1", job_name="j", status="completed",
+        started_at=900.0, finished_at=1000.0,
+    )
+    await run_store.upsert_running_run(run_id="r3", job_id="j1", job_name="j", started_at=905.0)
+    row = await fake_store.get(run_store._TABLE, {"run_id": "r3"})
+    assert row is not None and row["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_total_cache_prunes_expired_and_caps_entries(fake_store: _FakeStore, monkeypatch: pytest.MonkeyPatch):
+    """过期键写入前清理；条目数达上限整体重置，缓存不随组合数无界增长。"""
+    monkeypatch.setattr(run_store, "_TOTAL_CACHE_MAX_ENTRIES", 4)
+    import time as _time
+
+    now = _time.monotonic()
+    for i in range(10):
+        run_store._total_cache[f"stale-{i}"] = (now - 10 * run_store._TOTAL_CACHE_TTL_SECONDS, i)
+    total = await run_store._count_runs_cached(
+        {"job_id": "jx", "service_id": "default", "agent_id": "default"}
+    )
+    assert total == 0  # 无匹配行
+    assert len(run_store._total_cache) <= run_store._TOTAL_CACHE_MAX_ENTRIES
+    assert not any(k.startswith("stale-") for k in run_store._total_cache)
+
+
+@pytest.mark.asyncio
+async def test_delete_runs_for_job_bounded_by_timeout(monkeypatch: pytest.MonkeyPatch):
+    """清理整体受短超时约束：存储删除挂起时按 0 返回，不拖住删除流程。"""
+    import asyncio as _asyncio
+
+    monkeypatch.setattr(run_store, "_DELETE_RUNS_TIMEOUT_SECONDS", 0.01)
+
+    class _SlowStore:
+        async def get(self, name, key):
+            return None
+
+        async def list(self, name, **kwargs):
+            return [{"run_id": "r1"}, {"run_id": "r2"}]
+
+        async def delete(self, name, key):
+            await _asyncio.sleep(1.0)
+            return True
+
+    async def _fake_require() -> _SlowStore:
+        return _SlowStore()
+
+    monkeypatch.setattr(run_store, "_require_store", _fake_require)
+    n = await run_store.delete_runs_for_job("j1")
+    assert n == 0
