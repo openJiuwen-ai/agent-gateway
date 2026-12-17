@@ -1,7 +1,8 @@
+import asyncio
 import time
 
 import pytest
-from e2a.message import EventType, Message
+from e2a.message import EventType, Message, ReqMethod
 
 from agent_gateway.channel_manager.protocol.a2a.a2a_connect import (
     A2A_THOUGHT_METADATA_KEY,
@@ -546,3 +547,84 @@ async def test_executor_terminal_reasoning_chunk_does_not_leak_into_artifact():
         if not isinstance(e, TaskArtifactUpdateEvent)
     ]
     assert TaskState.TASK_STATE_COMPLETED in final_states
+
+
+@pytest.mark.asyncio
+async def test_executor_times_out_when_terminal_message_never_arrives():
+    pytest.importorskip("a2a.types")
+    from a2a.types import TaskState, TaskStatusUpdateEvent
+
+    channel = A2AChannel(
+        A2AChannelConfig(enabled=False, request_timeout_sec=0.05),
+        DummyBus(),
+    )
+    sent: list[Message] = []
+
+    async def on_message(msg: Message):
+        sent.append(msg)
+
+    channel.on_message(on_message)
+    event_queue = _FakeEventQueue()
+    await _A2AAgentExecutor(channel).execute(_FakeContext(), event_queue)
+
+    assert event_queue.closed is True
+    statuses = [e for e in event_queue.events if isinstance(e, TaskStatusUpdateEvent)]
+    assert statuses[-1].status.state == TaskState.TASK_STATE_FAILED
+    assert "timed out" in statuses[-1].status.message.parts[0].text
+    assert [msg.req_method for msg in sent] == [ReqMethod.CHAT_SEND, ReqMethod.CHAT_CANCEL]
+    assert channel._pending == {}
+
+
+@pytest.mark.asyncio
+async def test_executor_idle_timeout_restarts_on_non_terminal_stream():
+    pytest.importorskip("a2a.types")
+    from a2a.types import TaskState, TaskStatusUpdateEvent
+
+    channel = A2AChannel(
+        A2AChannelConfig(enabled=False, request_timeout_sec=0.1),
+        DummyBus(),
+    )
+    template = _make_message(
+        payload={"content": "partial"},
+        event_type=EventType.CHAT_DELTA,
+    )
+    stop_pump = asyncio.Event()
+    pump_task: asyncio.Task | None = None
+
+    async def on_message(msg: Message):
+        nonlocal pump_task
+        if msg.req_method != ReqMethod.CHAT_SEND:
+            return
+
+        async def pump():
+            while not stop_pump.is_set():
+                await asyncio.sleep(0.02)
+                await channel.send(Message(**{**template.__dict__, "id": msg.id}))
+
+        pump_task = asyncio.create_task(pump())
+
+    channel.on_message(on_message)
+    event_queue = _FakeEventQueue()
+    executor_task = asyncio.create_task(
+        _A2AAgentExecutor(channel).execute(_FakeContext(), event_queue)
+    )
+    try:
+        await asyncio.sleep(0.3)
+        assert executor_task.done() is False
+        stop_pump.set()
+        if pump_task is not None:
+            await pump_task
+        await asyncio.wait_for(executor_task, timeout=0.5)
+    finally:
+        stop_pump.set()
+        if pump_task is not None and not pump_task.done():
+            pump_task.cancel()
+            await asyncio.gather(pump_task, return_exceptions=True)
+        if not executor_task.done():
+            executor_task.cancel()
+            await asyncio.gather(executor_task, return_exceptions=True)
+
+    assert event_queue.closed is True
+    statuses = [e for e in event_queue.events if isinstance(e, TaskStatusUpdateEvent)]
+    assert statuses[-1].status.state == TaskState.TASK_STATE_FAILED
+    assert channel._pending == {}

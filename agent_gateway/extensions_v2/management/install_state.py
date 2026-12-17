@@ -13,15 +13,14 @@ Gateway-side copy: keep behavior in step with
 
 from __future__ import annotations
 
-import json
 from collections.abc import Collection, Iterable, Sequence
-import tempfile
-import time
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-import portalocker
+from openjiuwen.core.extension.install_state import InstallState
+
+from agent_gateway.common.extension_packages import STATE_VERSION, save_records, state_path
 
 _LOCK_TIMEOUT = 5.0
 _PACKAGE_STATUSES = {"pending", "active", "standby", "disabled", "failed", "uninstalling"}
@@ -256,24 +255,21 @@ class ExtensionInstallState:
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
+        self.shared = InstallState(self.path, timeout=_LOCK_TIMEOUT)
 
     @classmethod
     def for_install_dir(cls, install_dir: Path) -> "ExtensionInstallState":
-        root = Path(install_dir).expanduser().resolve()
-        return cls(root.parent / "extension" / "system_plugin_install_state.json")
+        return cls(state_path(install_dir))
 
     # ── file access ───────────────────────────────────────────────────────
 
     def _load(self) -> tuple[dict[str, ExtensionInstallRecord], dict[str, ExtensionBundleRecord]]:
-        source = self.path
-        if not source.is_file():
-            return {}, {}
-        try:
-            payload = json.loads(source.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}, {}
-        if not isinstance(payload, dict):
-            return {}, {}
+        # Core returns {} only for a missing file. A failed read must stop reconciliation
+        # before it mistakes live packages for uninstalled copies.
+        return self._decode(self.shared.read())
+
+    @staticmethod
+    def _decode(payload: dict) -> tuple[dict[str, ExtensionInstallRecord], dict[str, ExtensionBundleRecord]]:
         packages: dict[str, ExtensionInstallRecord] = {}
         raw_packages = payload.get("packages")
         if isinstance(raw_packages, list):
@@ -294,51 +290,19 @@ class ExtensionInstallState:
                     bundles[_key(record.bundle_id, record.version)] = record
         return packages, bundles
 
-    def _write(
-        self,
-        records: dict[str, ExtensionInstallRecord],
-        bundles: dict[str, ExtensionBundleRecord],
-    ) -> None:
-        payload: dict[str, list[dict]] = {"packages": [asdict(records[key]) for key in sorted(records)]}
-        if bundles:
-            payload["bundles"] = [asdict(bundles[key]) for key in sorted(bundles)]
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=self.path.parent,
-                prefix=f".{self.path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                temp_path = Path(stream.name)
-                json.dump(payload, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-            for attempt in range(5):
-                try:
-                    temp_path.replace(self.path)
-                    break
-                except OSError:
-                    if attempt == 4:
-                        raise
-                    time.sleep(0.02 * (attempt + 1))
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
-
     def _transaction(self, change) -> object:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
-        with portalocker.Lock(
-            str(lock_path), mode="a+b", timeout=_LOCK_TIMEOUT, check_interval=0.05,
-        ):
-            packages, bundles = self._load()
+        result = None
+
+        def apply(data: dict) -> bool:
+            nonlocal result
+            packages, bundles = self._decode(data)
             result, write = change(packages, bundles)
             if write:
-                self._write(packages, bundles)
-            return result
+                save_records(data, packages, bundles)
+            return write
+
+        self.shared.update(apply)
+        return result
 
     # ── package records ───────────────────────────────────────────────────
 
@@ -350,6 +314,12 @@ class ExtensionInstallState:
         ]
         if not records:
             return None
+        data = self.shared.read()
+        if data.get("schema_version") == STATE_VERSION:
+            last = data.get("last_active_version", {}).get(package_id)
+            return max(records, key=lambda item: (
+                item.active, item.enabled, item.version == last, _version_text_key(item.version),
+            ))
         return max(records, key=_record_preference)
 
     def record_snapshot(self) -> tuple[Collection[ExtensionInstallRecord], Collection[ExtensionBundleRecord]]:

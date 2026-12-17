@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 
 from agent_gateway.common.config import get_config
@@ -44,13 +45,25 @@ def config_poll_enabled() -> bool:
     return True
 
 
+def _poll_interval(value: object) -> float:
+    interval = float(value)
+    if not math.isfinite(interval):
+        raise ValueError("config poll interval must be finite")
+    if interval < 1.0:
+        logger.warning("[ConfigPoll] poll interval %ss clamped to 1.0s", interval)
+        return 1.0
+    if interval > 86400:
+        logger.warning("[ConfigPoll] poll interval %ss exceeds one day", interval)
+    return interval
+
+
 def config_poll_interval_seconds() -> float:
     env = os.getenv("GATEWAY_CONFIG_POLL_INTERVAL_SECONDS", "").strip()
     if env:
-        return max(1.0, float(env))
+        return _poll_interval(env)
     poll = (get_config().get("gateway") or {}).get("config_poll") or {}
     if isinstance(poll, dict) and poll.get("interval_seconds") is not None:
-        return max(1.0, float(poll["interval_seconds"]))
+        return _poll_interval(poll["interval_seconds"])
     return DEFAULT_POLL_INTERVAL_SECONDS
 
 
@@ -67,7 +80,7 @@ class ConfigPollScheduler:
         self._interval_seconds = (
             config_poll_interval_seconds()
             if interval_seconds is None
-            else max(1.0, float(interval_seconds))
+            else _poll_interval(interval_seconds)
         )
         self._syncer = ConfigPollSyncer()
         self._running = False

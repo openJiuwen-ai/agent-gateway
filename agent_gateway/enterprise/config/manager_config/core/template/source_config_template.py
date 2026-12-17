@@ -13,23 +13,22 @@ from agent_gateway.config.enterprise.tables.template_models import (
 )
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import parse_iso_datetime, utc_now
+from ...infrastructure.utils import parse_iso_datetime
 from ...schemas.template_schemas import (
     SourceConfigTemplateUpdateRequest,
     validate_source_entry,
     validate_source_kind,
 )
+from .persistence import (
+    apply_template_update,
+    delete_template_row,
+    get_template_row,
+    upsert_template_row,
+)
 from .template_id import normalize_template_id
 
 _TABLE = SOURCE_CONFIG_TEMPLATE_TABLE_DEF.table_name
 logger = logging.getLogger(__name__)
-
-
-async def _get_row_for_instance(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> dict[str, Any] | None:
-    return await repo.get(template_id=normalize_template_id(template_id))
 
 
 async def update_source_config_template(
@@ -39,41 +38,20 @@ async def update_source_config_template(
     *,
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await _get_row_for_instance(repo, tid)
-    if row is None:
-        return None
+    def _normalize_updates(updates: dict[str, Any]) -> None:
+        if "template_name" in updates and updates["template_name"] is not None:
+            name = str(updates["template_name"]).strip()
+            if not name:
+                raise ValueError("template_name is required")
+            updates["template_name"] = name
+        if "kind" in updates and updates["kind"] is not None:
+            updates["kind"] = validate_source_kind(updates["kind"])
+        if "source_entry" in updates and updates["source_entry"] is not None:
+            updates["source_entry"] = validate_source_entry(updates["source_entry"])
 
-    updates = request.model_dump(exclude_unset=True)
-    if "template_name" in updates and updates["template_name"] is not None:
-        name = str(updates["template_name"]).strip()
-        if not name:
-            raise ValueError("template_name is required")
-        updates["template_name"] = name
-    if "kind" in updates and updates["kind"] is not None:
-        updates["kind"] = validate_source_kind(updates["kind"])
-    if "source_entry" in updates and updates["source_entry"] is not None:
-        updates["source_entry"] = validate_source_entry(updates["source_entry"])
-
-    if not updates:
-        raise ValueError("请求未包含任何可更新的业务字段")
-
-    updates["updated_at"] = utc_now()
-    updated = await repo.update({"template_id": tid}, updates)
-    if updated is None:
-        return None
-    return {"template_id": str(updated.get("template_id", tid))}
-
-
-async def delete_source_config_template(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> bool:
-    tid = normalize_template_id(template_id)
-    existing = await _get_row_for_instance(repo, tid)
-    if existing is None:
-        return False
-    return await repo.delete(template_id=tid)
+    return await apply_template_update(
+        repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
+    )
 
 
 def _build_row_from_template(
@@ -98,27 +76,6 @@ def _build_row_from_template(
     }
 
 
-async def _upsert_source_config_template_from_sync(
-    repo: EnterpriseRecordRepository,
-    template: dict[str, Any],
-) -> None:
-    now = utc_now()
-    tid = normalize_template_id(template.get("template_id"))
-    existing = await _get_row_for_instance(repo, tid)
-    row_data = _build_row_from_template(template, now=now)
-    if existing is None:
-        await repo.create(row_data)
-        return
-    created_at = existing.get("created_at")
-    if created_at is not None:
-        row_data["created_at"] = parse_iso_datetime(created_at) or now
-    updates = {
-        k: v for k, v in row_data.items() if k not in ("template_id",)
-    }
-    updates["updated_at"] = utc_now()
-    await repo.update({"template_id": tid}, updates)
-
-
 class SourceConfigTemplateService:
 
     async def create(
@@ -128,7 +85,11 @@ class SourceConfigTemplateService:
         if not isinstance(template, dict):
             raise ValueError("source_config_templates.create requires template object")
         repo = require_enterprise_repository(_TABLE)
-        await _upsert_source_config_template_from_sync(repo, template)
+        await upsert_template_row(
+            repo,
+            template.get("template_id"),
+            lambda now: _build_row_from_template(template, now=now),
+        )
         result = {
             "template_id": normalize_template_id(template.get("template_id")),
         }
@@ -150,7 +111,7 @@ class SourceConfigTemplateService:
         req = SourceConfigTemplateUpdateRequest.model_validate(updates)
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        existing = await _get_row_for_instance(repo, tid)
+        existing = await get_template_row(repo, tid)
         row = await update_source_config_template(repo, tid, req, existing=existing)
         if row is None:
             raise ValueError(f"source config template template_id={tid!r} not found")
@@ -164,7 +125,7 @@ class SourceConfigTemplateService:
             raise ValueError("source_config_templates.delete requires template_id")
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        deleted = await delete_source_config_template(repo, tid)
+        deleted = await delete_template_row(repo, tid)
         if not deleted:
             raise ValueError(f"source config template template_id={tid!r} not found")
         logger.info(

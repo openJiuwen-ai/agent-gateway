@@ -58,10 +58,11 @@ async def install_gateway_extensions(
                 )
             if not settings.enabled:
                 if settings.report_path is not None:
-                    from openjiuwen.core.extension.conflicts import ConflictDiagnostics
+                    from agent_gateway.common.extension_packages import PreparedPackages
                     from agent_gateway.extensions_v2.manifest import DOMAIN_GATEWAY
 
-                    ConflictDiagnostics(settings.report_path).set_startup_pending(DOMAIN_GATEWAY, False)
+                    diagnostics = PreparedPackages(settings.install_dir).diagnostics(settings.report_path)
+                    diagnostics.set_startup_pending(DOMAIN_GATEWAY, False)
                 logger.info("[GatewayExtensions] disabled by configuration")
                 return None
             assembly = _build_assembly(channel, settings)

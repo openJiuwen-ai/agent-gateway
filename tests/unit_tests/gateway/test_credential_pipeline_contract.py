@@ -26,7 +26,9 @@ async def test_all_inbound_channels_use_only_explicit_credentials(monkeypatch, c
     processor = inbound.MessagePreprocessor().with_credential_access(access)
     manager = SimpleNamespace(deliver_to_message_handler=AsyncMock())
     msg = _message(channel)
-    assert await processor.for_channel(manager, {'chat.send'}, {'chat.send'}, channel)(msg) is True
+    assert await processor.for_channel(
+        manager, {'chat.send'}, {'chat.send'}, channel, local_methods=set(),
+    )(msg) is True
     sent = manager.deliver_to_message_handler.await_args.args[0]
     assert msg.params['_model_auth'] == {'api_key': 'forged'}
     assert sent.params['query'] == 'hello'

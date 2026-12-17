@@ -29,6 +29,7 @@ from agent_gateway.channel_manager.im_platforms.errors import (
     AttachmentPersistError,
 )
 from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.common.paths import get_agent_workspace_dir
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -254,6 +255,14 @@ class DingTalkHandler(CallbackHandler):
             # 提取会话信息
             conversation_id, conversation_type = self._extract_conversation_info(chatbot_msg)
 
+            # 钉钉 Stream 可能重投同一 msgId；去重先于下载附件与权限提示。
+            message_id = str(
+                getattr(chatbot_msg, "message_id", "") or raw_data.get("msgId", "")
+            )
+            if message_id and self.channel._message_deduplicator.is_duplicate(message_id):
+                logger.info("[DingTalk] duplicate message ignored msg_id=%s", message_id)
+                return AckMessage.STATUS_OK, "OK"
+
             # 权限检查（所有消息类型）
             if not self.channel.is_allowed(sender_id):
                 logger.warning(f"发送者 {sender_id} 未被允许使用此机器人")
@@ -391,6 +400,7 @@ class DingTalkChannel(BaseChannel):
         self._background_tasks: set[asyncio.Task] = set()
 
         self._message_callback: Callable[[Message], None] | None = None
+        self._message_deduplicator = MessageDeduplicator()
         self._persistent_inbound_callback = None
         self._token_retry_at = 0.0
         self._stream_task: asyncio.Task | None = None  # 用于跟踪 SDK start() 任务

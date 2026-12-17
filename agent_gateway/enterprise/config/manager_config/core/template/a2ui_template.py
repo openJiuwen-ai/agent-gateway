@@ -13,7 +13,6 @@ from agent_gateway.config.enterprise.tables.template_models import (
 )
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import parse_iso_datetime, utc_now
 from ...schemas.a2ui_fields import (
     A2UI_BOOL_FIELDS,
     DEFAULT_A2UI_PROTOCOL_VERSION,
@@ -23,17 +22,16 @@ from ...schemas.a2ui_fields import (
     validate_a2ui_data,
 )
 from ...schemas.template_schemas import A2UITemplateUpdateRequest
+from .persistence import (
+    apply_template_update,
+    delete_template_row,
+    get_template_row,
+    upsert_template_row,
+)
 from .template_id import normalize_template_id
 
 _TABLE = A2UI_TEMPLATE_TABLE_DEF.table_name
 logger = logging.getLogger(__name__)
-
-
-async def _get_row(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> dict[str, Any] | None:
-    return await repo.get(template_id=normalize_template_id(template_id))
 
 
 async def update_a2ui_template(
@@ -43,50 +41,29 @@ async def update_a2ui_template(
     *,
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await _get_row(repo, tid)
-    if row is None:
-        return None
+    def _normalize_updates(updates: dict[str, Any]) -> None:
+        if "template_name" in updates and updates["template_name"] is not None:
+            updates["template_name"] = updates["template_name"].strip()
 
-    updates = request.model_dump(exclude_unset=True)
-    if "template_name" in updates and updates["template_name"] is not None:
-        updates["template_name"] = updates["template_name"].strip()
+        bool_payload = {
+            key: updates[key]
+            for key in A2UI_BOOL_FIELDS
+            if key in updates
+        }
+        if bool_payload:
+            updates.update(normalize_a2ui_switches(bool_payload))
 
-    bool_payload = {
-        key: updates[key]
-        for key in A2UI_BOOL_FIELDS
-        if key in updates
-    }
-    if bool_payload:
-        updates.update(normalize_a2ui_switches(bool_payload))
+        if "protocol_version" in updates:
+            updates["protocol_version"] = normalize_a2ui_protocol_version(
+                updates["protocol_version"]
+            )
 
-    if "protocol_version" in updates:
-        updates["protocol_version"] = normalize_a2ui_protocol_version(
-            updates["protocol_version"]
-        )
+        if "data" in updates:
+            updates["data"] = validate_a2ui_data(updates["data"])
 
-    if "data" in updates:
-        updates["data"] = validate_a2ui_data(updates["data"])
-
-    if not updates:
-        raise ValueError("请求未包含任何可更新的业务字段")
-
-    updates["updated_at"] = utc_now()
-    updated = await repo.update({"template_id": tid}, updates)
-    if updated is None:
-        return None
-    return {"template_id": str(updated.get("template_id", tid))}
-
-
-async def delete_a2ui_template(
-    repo: EnterpriseRecordRepository,
-    template_id: str,
-) -> bool:
-    tid = normalize_template_id(template_id)
-    existing = await _get_row(repo, tid)
-    if existing is None:
-        return False
-    return await repo.delete(template_id=tid)
+    return await apply_template_update(
+        repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
+    )
 
 
 def _merge_switches_for_create(template: dict[str, Any]) -> dict[str, bool]:
@@ -117,25 +94,6 @@ def _build_row_from_template(
     }
 
 
-async def _upsert_a2ui_template_from_sync(
-    repo: EnterpriseRecordRepository,
-    template: dict[str, Any],
-) -> None:
-    now = utc_now()
-    tid = normalize_template_id(template.get("template_id"))
-    existing = await _get_row(repo, tid)
-    row_data = _build_row_from_template(template, now=now)
-    if existing is None:
-        await repo.create(row_data)
-        return
-    created_at = existing.get("created_at")
-    if created_at is not None:
-        row_data["created_at"] = parse_iso_datetime(created_at) or now
-    updates = {key: value for key, value in row_data.items() if key != "template_id"}
-    updates["updated_at"] = utc_now()
-    await repo.update({"template_id": tid}, updates)
-
-
 class A2UITemplateService:
 
     async def create(self, template: dict[str, Any]) -> dict[str, Any]:
@@ -148,7 +106,11 @@ class A2UITemplateService:
         if name_raw is None or not str(name_raw).strip():
             raise ValueError("a2ui_templates.create requires template_name")
         repo = require_enterprise_repository(_TABLE)
-        await _upsert_a2ui_template_from_sync(repo, template)
+        await upsert_template_row(
+            repo,
+            template.get("template_id"),
+            lambda now: _build_row_from_template(template, now=now),
+        )
         result = {"template_id": normalize_template_id(template.get("template_id"))}
         logger.info(
             "[ManagerConfigReceiver] a2ui_templates create template_id=%s",
@@ -164,7 +126,7 @@ class A2UITemplateService:
         req = A2UITemplateUpdateRequest.model_validate(updates)
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        existing = await _get_row(repo, tid)
+        existing = await get_template_row(repo, tid)
         row = await update_a2ui_template(repo, tid, req, existing=existing)
         if row is None:
             raise ValueError(f"a2ui template template_id={tid!r} not found")
@@ -178,7 +140,7 @@ class A2UITemplateService:
             raise ValueError("a2ui_templates.delete requires template_id")
         tid = normalize_template_id(template_id)
         repo = require_enterprise_repository(_TABLE)
-        await delete_a2ui_template(repo, tid)
+        await delete_template_row(repo, tid)
         logger.info(
             "[ManagerConfigReceiver] a2ui_templates delete template_id=%s",
             tid,

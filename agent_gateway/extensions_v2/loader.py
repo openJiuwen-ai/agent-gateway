@@ -83,13 +83,13 @@ def load_gateway_packages(install_dir: Path) -> list[LoadedPackage]:
     return loaded
 
 
-def load_gateway_package(root: Path) -> LoadedPackage:
+def load_gateway_package(root: Path, *, enabled: bool | None = None) -> LoadedPackage:
     """Load one installed version directory, refusing non-Gateway packages."""
 
     manifest = _read_manifest(Path(root))
     if manifest["domain"] != DOMAIN_GATEWAY:
         raise ValueError(f"{root} is not a gateway package")
-    if not manifest["enable"]:
+    if not (manifest["enable"] if enabled is None else enabled):
         raise ValueError(f"{root} is disabled")
     _ensure_host_requirement(manifest["package_id"], manifest["requires_host"])
     handlers, module_names = _load_handlers(Path(root), manifest["modules"])

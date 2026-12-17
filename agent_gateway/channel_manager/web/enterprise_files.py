@@ -30,6 +30,67 @@ from agent_gateway.common.tenant_key import build_tenant_key
 from agent_gateway.common.request_identity import normalize_routing_identity
 
 
+def _audit_file_upload(
+    *, success: bool, user_id: str = "", filename: str = "", message: str = "",
+) -> None:
+    """upload-obs 独立 HTTP。不补 trace_id / txn_seq。"""
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import (
+            emit_audit_evt,
+            emit_audit_ua,
+        )
+
+        fields: dict[str, Any] = {"MSG": message or ("uploaded" if success else "file_upload_failed")}
+        if user_id:
+            fields["UID"] = user_id
+        if filename:
+            fields["filename"] = filename
+        if success:
+            emit_audit_ua(SUBMDL="file", PROC="file_upload", UA="file_upload", **fields)
+        else:
+            emit_audit_evt(SUBMDL="file", PROC="file_upload", EVT="file_upload_failed", **fields)
+    except Exception:  # noqa: BLE001
+        return
+
+
+def _audit_file_download(
+    request: Request,
+    *,
+    success: bool,
+    filename: str = "",
+    message: str = "",
+    preview: bool = False,
+) -> None:
+    """只记用户点击的普通 GET。HEAD 过期探测与真正 inline 预览不打。
+
+    ``preview=True`` 仅在响应 Disposition 已判定为 inline（safe_inline）时传入；
+    不能只凭 ``inline=1`` 查询参数跳过——非预览类型仍按附件下载审计，失败路径也不跳过。
+    """
+    if request.method == "HEAD" or preview:
+        return
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import (
+            emit_audit_evt,
+            emit_audit_ua,
+        )
+
+        fields: dict[str, Any] = {}
+        if filename:
+            fields["filename"] = filename
+        if success:
+            emit_audit_ua(SUBMDL="file", PROC="file_download", UA="file_download", **fields)
+        else:
+            emit_audit_evt(
+                SUBMDL="file",
+                PROC="file_download",
+                EVT="file_download_failed",
+                MSG=message or "file_download_failed",
+                **fields,
+            )
+    except Exception:  # noqa: BLE001
+        return
+
+
 def file_routing_identity(request: Request) -> dict:
     # 企业版用户面：用户取认证出的用户，组织和 Agent 取已经核对过的声明值。
     bound = getattr(request.state, "user_plane_identity", None)
@@ -66,8 +127,10 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         tenant = build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"])
         key = store.download_key(url, tenant)
     except (ValueError, KeyError):
+        _audit_file_download(request, success=False, message="forbidden_download_url")
         return JSONResponse({"error": "forbidden_download_url"}, status_code=403)
     except RuntimeError:
+        _audit_file_download(request, success=False, message="object_store_unavailable")
         return JSONResponse({"error": "object_store_unavailable"}, status_code=503)
 
     transport = _obs_http_client()
@@ -111,10 +174,12 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         if upstream.status not in {200, 206}:
             status = upstream.status if upstream.status in {403, 404, 410, 416} else 502
             close()
+            _audit_file_download(request, success=False, message="obs_download_failed")
             return JSONResponse({"error": "obs_download_failed"}, status_code=status)
         session_id = request.query_params.get("session_id")
         if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
             close()
+            _audit_file_download(request, success=False, message="download_context_mismatch")
             return JSONResponse({"error": "download_context_mismatch"}, status_code=403)
         # mime 从可信对象名（签名 URL 验证过的真实对象 key 末段）推导，不信客户端可控的
         # ?name=，否则 ?name=x.html 可把任意文本产物伪装成可执行 HTML（越权放大）。
@@ -146,6 +211,7 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
             return Response(status_code=status, headers=response_headers, media_type=mime)
     except Exception:
         close()
+        _audit_file_download(request, success=False, message="obs_download_failed")
         return JSONResponse({"error": "obs_download_failed"}, status_code=502)
 
     async def stream():
@@ -158,6 +224,13 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         finally:
             close()
 
+    _audit_file_download(
+        request,
+        success=True,
+        filename=display_name,
+        message="file_download",
+        preview=(disposition == "inline"),
+    )
     return StreamingResponse(stream(), status_code=status, headers=response_headers, media_type=mime)
 
 
@@ -215,7 +288,9 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
     @router.post("/file-api/upload-obs")
     async def upload(request: Request) -> JSONResponse:
         identity = file_routing_identity(request)
+        user_id = str(identity.get("user_id") or "")
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")):
+            _audit_file_upload(success=False, user_id=user_id, message="routing_identity_required")
             return JSONResponse(
                 {"ok": False, "error": "routing_identity_required"}, status_code=400
             )
@@ -224,6 +299,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         async for chunk in request.stream():
             body.extend(chunk)
             if len(body) > (MAX_FILE_BYTES * 4 // 3) + 8192:
+                _audit_file_upload(success=False, user_id=user_id, message="file_too_large")
                 return JSONResponse(
                     {"ok": False, "error": "file_too_large"}, status_code=413
                 )
@@ -245,6 +321,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             if not content or len(content) > MAX_FILE_BYTES:
                 raise ValueError("file must contain 1..50 MiB")
         except (ValueError, TypeError):
+            _audit_file_upload(success=False, user_id=user_id, message="invalid_upload")
             return JSONResponse(
                 {"ok": False, "error": "invalid_upload"}, status_code=400
             )
@@ -253,9 +330,16 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             result = await asyncio.to_thread(store.upload, content, filename, prefix)
         except Exception:
             # Never return object-store credentials, signed URLs or upstream error details.
+            _audit_file_upload(
+                success=False, user_id=user_id, filename=filename,
+                message="object_store_unavailable",
+            )
             return JSONResponse(
                 {"ok": False, "error": "object_store_unavailable"}, status_code=503
             )
+        _audit_file_upload(
+            success=True, user_id=user_id, filename=filename, message="uploaded",
+        )
         return JSONResponse({"ok": True, **result})
 
     @router.delete("/file-api/upload-obs")

@@ -84,15 +84,10 @@ def test_filelock_3_uses_openjiuwen_native_locking(
     assert install_fs_rwlock_task_affinity_patch() is True
 
 
-def test_filelock_sqlite_compatibility_for_limited_python(
+def test_filelock_pre_4_3_sqlite_compatibility_for_limited_python(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
-
-    filelock_read_write = pytest.importorskip(
-        "filelock._read_write",
-        reason="filelock read/write backend is unavailable on this platform",
-    )
 
     from agent_gateway.common import openjiuwen_fs_rwlock_patch
 
@@ -100,20 +95,230 @@ def test_filelock_sqlite_compatibility_for_limited_python(
         pass
 
     sqlite_module = SimpleNamespace(Connection=LegacyConnection)
-    monkeypatch.setattr(
-        filelock_read_write,
-        "sqlite3",
-        sqlite_module,
+    legacy_backend = SimpleNamespace(
+        sqlite3=sqlite_module,
+        _ForkSafeConnection=LegacyConnection,
     )
+
+    def import_legacy_backend(module_name: str):
+        assert module_name == "filelock._read_write"
+        return legacy_backend
+
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.2.1")
     monkeypatch.setattr(
-        filelock_read_write,
-        "_ForkSafeConnection",
-        LegacyConnection,
+        openjiuwen_fs_rwlock_patch.importlib,
+        "import_module",
+        import_legacy_backend,
     )
 
     assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat()
     assert sqlite_module.SQLITE_LIMIT_LENGTH == 0
     assert LegacyConnection().setlimit(1, 2) is None
+
+
+def test_filelock_4_3_does_not_import_removed_private_sqlite_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+
+    pytest.importorskip(
+        "filelock._sqlite._connection",
+        reason="filelock 4.3 sqlite backend is unavailable on this platform",
+    )
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.3.0")
+    real_import = builtins.__import__
+
+    def guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "filelock" and fromlist and "_read_write" in fromlist:
+            pytest.fail("filelock 4.3+ must not import the removed _read_write backend")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", guarded_import)
+
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is True
+
+
+def test_filelock_4_3_adds_setlimit_compat_for_limited_python(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    filelock_sqlite_connection = pytest.importorskip(
+        "filelock._sqlite._connection",
+        reason="filelock 4.3 sqlite backend is unavailable on this platform",
+    )
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    class LegacyConnection:
+        pass
+
+    class LegacyForkSafeConnection(LegacyConnection):
+        pass
+
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.3.0")
+    monkeypatch.setattr(
+        filelock_sqlite_connection,
+        "sqlite3",
+        SimpleNamespace(Connection=LegacyConnection),
+    )
+    monkeypatch.setattr(
+        filelock_sqlite_connection,
+        "ForkSafeConnection",
+        LegacyForkSafeConnection,
+    )
+
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is True
+    assert filelock_sqlite_connection.sqlite3.SQLITE_LIMIT_LENGTH == 0
+    assert LegacyForkSafeConnection().setlimit(1, 2) is None
+
+
+def test_filelock_4_3_adds_limit_constant_when_connection_has_setlimit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    filelock_sqlite_connection = pytest.importorskip(
+        "filelock._sqlite._connection",
+        reason="filelock 4.3 sqlite backend is unavailable on this platform",
+    )
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    class LimitedConnection:
+        def setlimit(self, limit: int, value: int) -> int:
+            return limit + value
+
+    class LimitedForkSafeConnection(LimitedConnection):
+        pass
+
+    sqlite_module = SimpleNamespace(Connection=LimitedConnection)
+    monkeypatch.setattr(openjiuwen_fs_rwlock_patch, "filelock_version", "4.3.0")
+    monkeypatch.setattr(filelock_sqlite_connection, "sqlite3", sqlite_module)
+    monkeypatch.setattr(
+        filelock_sqlite_connection,
+        "ForkSafeConnection",
+        LimitedForkSafeConnection,
+    )
+
+    assert openjiuwen_fs_rwlock_patch._install_filelock_sqlite_compat() is True
+    assert sqlite_module.SQLITE_LIMIT_LENGTH == 0
+    assert LimitedForkSafeConnection().setlimit(1, 2) == 3
+
+
+def test_configure_hook_adapts_openjiuwen_override_to_filelock_4_3(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    import filelock
+    from openjiuwen.core.sys_operation.local import (
+        _async_read_write_lock as core_lock,
+    )
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    calls: list[tuple] = []
+    failure: list[BaseException] = []
+
+    class Filelock43Base:
+        def _configure_and_begin(self, connection, mode, timeout, *, blocking, operation):
+            calls.append((connection, mode, timeout, blocking, operation))
+            if failure:
+                raise failure[0]
+
+    class Managed42(Filelock43Base):
+        def _configure_and_begin(self, mode, timeout, **kwargs):
+            raise AssertionError("4.2-shaped override must be replaced")
+
+    class WarmingConnection:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+            self.in_transaction = False
+
+        def execute(self, sql: str) -> "WarmingConnection":
+            self.queries.append(sql)
+            return self
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(filelock, "ReadWriteLock", Filelock43Base)
+    monkeypatch.setattr(core_lock, "_ManagedReadWriteLock", Managed42)
+    assert openjiuwen_fs_rwlock_patch._install_openjiuwen_configure_hook_compat() is True
+
+    connection = WarmingConnection()
+    managed = Managed42()
+    managed._configure_and_begin(connection, "read", 1.0, blocking=True, operation="read")
+    assert calls == [(connection, "read", 1.0, True, "read")]
+
+    failure.append(sqlite3.OperationalError("no such table: sqlite_schema"))
+    connection.in_transaction = True
+    managed._configure_and_begin(connection, "read", 1.0, blocking=True, operation="read")
+    assert connection.queries == ["SELECT name FROM sqlite_master LIMIT 1;"]
+
+    connection.queries.clear()
+    connection.in_transaction = False
+    managed._configure_and_begin(connection, "read", 1.0, blocking=True, operation="read")
+    assert connection.queries == [
+        "BEGIN TRANSACTION;",
+        "SELECT name FROM sqlite_master LIMIT 1;",
+    ]
+
+    connection.queries.clear()
+    with pytest.raises(sqlite3.OperationalError):
+        managed._configure_and_begin(
+            connection,
+            "write",
+            1.0,
+            blocking=True,
+            operation="write",
+        )
+
+
+def test_configure_hook_untouched_when_signatures_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import filelock
+    from openjiuwen.core.sys_operation.local import (
+        _async_read_write_lock as core_lock,
+    )
+
+    from agent_gateway.common import openjiuwen_fs_rwlock_patch
+
+    class Filelock42Base:
+        def _configure_and_begin(self, mode, timeout, *, blocking, operation):
+            return None
+
+    class Managed42(Filelock42Base):
+        def _configure_and_begin(self, mode, timeout, **kwargs):
+            return None
+
+    monkeypatch.setattr(filelock, "ReadWriteLock", Filelock42Base)
+    monkeypatch.setattr(core_lock, "_ManagedReadWriteLock", Managed42)
+
+    assert openjiuwen_fs_rwlock_patch._install_openjiuwen_configure_hook_compat() is False
+    assert not hasattr(
+        Managed42.__dict__["_configure_and_begin"],
+        "agent_gateway_filelock_4_3_hook",
+    )
+
+
+def test_managed_read_write_lock_roundtrip(tmp_path: Path) -> None:
+    from openjiuwen.core.sys_operation.local._async_read_write_lock import (
+        _ManagedReadWriteLock,
+    )
+
+    install_fs_rwlock_task_affinity_patch()
+    lock = _ManagedReadWriteLock(tmp_path / "managed.db", is_singleton=False)
+    lock.acquire_read()
+    lock.release()
+    lock.acquire_write()
+    lock.release()
+    lock.close()
 
 
 @pytest.mark.asyncio

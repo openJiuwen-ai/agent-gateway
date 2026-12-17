@@ -6,7 +6,7 @@
 
 - 连接建立后立刻回 ``connection.ack``（gateway 连接首帧等待 5s）；
 - 非流式请求按 ``method`` 返回固定 payload；
-- ``chat.send`` 流式请求返回 delta + final 两帧。
+- ``chat.send`` 流式请求默认返回 delta + final，测试可按请求 ID 指定分片。
 
 请求/响应线格式复用 e2a 协议包，和真实 AgentServer 保持同一套编解码。
 """
@@ -63,6 +63,7 @@ class StubAgentServer:
 
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
+        self.stream_payloads: dict[str, tuple[dict[str, Any], ...]] = {}
         self._connections: set[Any] = set()
         self._stopped = False
         self._port: int | None = None
@@ -195,10 +196,10 @@ class StubAgentServer:
 
     def _send_stream(self, connection, envelope: dict[str, Any], request_id: str, method: str) -> None:
         channel_id = str(envelope.get("channel") or "web")
-        chunks = (
+        chunks = self.stream_payloads.get(request_id, (
             {"event_type": "chat.delta", "content": "stub-hello"},
             {"event_type": "chat.final", "content": "stub-hello"},
-        )
+        ))
         for sequence, payload in enumerate(chunks):
             chunk = AgentResponseChunk(
                 request_id=request_id,

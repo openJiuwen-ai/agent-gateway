@@ -26,8 +26,9 @@ class _FakeTelegramMessage:
         self.reactions.append(reaction)
 
 
-def _update(chat_id: int, message_id: int) -> Any:
+def _update(chat_id: int, message_id: int, update_id: int | None = None) -> Any:
     return SimpleNamespace(
+        update_id=message_id if update_id is None else update_id,
         message=_FakeTelegramMessage(message_id, f"message-{message_id}"),
         effective_user=SimpleNamespace(id=1001, username="tester"),
         effective_chat=SimpleNamespace(
@@ -56,3 +57,19 @@ async def test_handle_message_derives_session_without_retaining_chat_mapping() -
         "telegram_123456",
     ]
     assert not hasattr(channel, "_chat_sessions")
+
+
+@pytest.mark.asyncio
+async def test_replayed_update_is_ignored() -> None:
+    channel = TelegramChannel(
+        TelegramChannelConfig(enabled=True, group_chat_mode="all"),
+        RobotMessageRouter(),
+    )
+    received: list[Message] = []
+    channel.on_message(received.append)
+    context = SimpleNamespace(bot=SimpleNamespace(username="test_bot", id=42))
+
+    await channel._handle_message(_update(123456, 1, update_id=7), context)
+    await channel._handle_message(_update(123456, 1, update_id=7), context)
+
+    assert len(received) == 1

@@ -38,7 +38,7 @@ channels:
     apps:
       - app_id: "cli_xxx"          # 替换为飞书应用 App ID
         app_secret: "xxx"          # 替换为飞书应用 App Secret
-        allow_from: []             # 空表示不限制；填写 open_id 可加白名单
+        allow_from: []             # 当前不参与入站校验（保留兼容字段）
         group_digital_avatar: false
 
   telegram:
@@ -55,8 +55,8 @@ channels:
 
 | 频道 | 主要配置项 |
 | --- | --- |
-| `feishu` | `apps[]`：`app_id`、`app_secret`、`encrypt_key`、`verification_token`、`allow_from`、`enable_streaming`、`group_digital_avatar`、`my_user_id`、`bot_name` |
-| `xiaoyi` | `apps[]`：`ak`、`sk`、`agent_id`、`api_id`、`enable_streaming` |
+| `feishu` | `apps[]`：`app_id`、`app_secret`、`encrypt_key`、`verification_token`、`allow_from`（当前不参与入站校验）、`enable_streaming`、`group_digital_avatar`、`my_user_id`、`bot_name` |
+| `xiaoyi` | `apps[]`：`ak`、`sk`、`agent_id`、`api_id`、`allow_from`（按入站 `agentId` 匹配；空列表=放行所有）、`enable_streaming` |
 | `dingtalk` | `client_id`、`client_secret`、`allow_from` |
 | `telegram` | `bot_token`、`allow_from`、`parse_mode`、`group_chat_mode` |
 | `discord` | `bot_token`、`application_id`、`guild_id`、`channel_id`、`allow_from`、`block_dm` |

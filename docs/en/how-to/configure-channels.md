@@ -38,7 +38,7 @@ channels:
     apps:
       - app_id: "cli_xxx"          # Replace with the Feishu app ID
         app_secret: "xxx"          # Replace with the Feishu app secret
-        allow_from: []             # Empty means unrestricted; add open_ids to allow-list
+        allow_from: []             # Not enforced for inbound messages; kept for compatibility
         group_digital_avatar: false
 
   telegram:
@@ -55,8 +55,8 @@ channels:
 
 | Channel | Main options |
 | --- | --- |
-| `feishu` | `apps[]`: `app_id`, `app_secret`, `encrypt_key`, `verification_token`, `allow_from`, `enable_streaming`, `group_digital_avatar`, `my_user_id`, `bot_name` |
-| `xiaoyi` | `apps[]`: `ak`, `sk`, `agent_id`, `api_id`, `enable_streaming` |
+| `feishu` | `apps[]`: `app_id`, `app_secret`, `encrypt_key`, `verification_token`, `allow_from` (not enforced for inbound messages), `enable_streaming`, `group_digital_avatar`, `my_user_id`, `bot_name` |
+| `xiaoyi` | `apps[]`: `ak`, `sk`, `agent_id`, `api_id`, `allow_from` (matched against inbound `agentId`; empty list allows all), `enable_streaming` |
 | `dingtalk` | `client_id`, `client_secret`, `allow_from` |
 | `telegram` | `bot_token`, `allow_from`, `parse_mode`, `group_chat_mode` |
 | `discord` | `bot_token`, `application_id`, `guild_id`, `channel_id`, `allow_from`, `block_dm` |

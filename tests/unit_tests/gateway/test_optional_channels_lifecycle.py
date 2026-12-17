@@ -457,6 +457,60 @@ async def test_a2a_is_lazy_single_owned_and_stopped_before_other_channels(monkey
     await owner.stop_channels()
 
 
+@pytest.mark.parametrize('raw_timeout', ['', 'not-a-number', '0', '-1', 'nan', 'inf'])
+async def test_a2a_request_timeout_env_falls_back_to_default(monkeypatch, raw_timeout):
+    module = importlib.import_module('agent_gateway.channel_manager.protocol.a2a.a2a_connect')
+    instances = []
+
+    class Channel:
+        channel_id = 'a2a'
+
+        def __init__(self, config, bus, *, im_platform_adapter=None):
+            self.config = config
+            self.started = asyncio.Event()
+            self.stop = AsyncMock()
+            self.on_message = Mock()
+            instances.append(self)
+
+        async def start(self):
+            self.started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, 'A2AChannel', Channel)
+    monkeypatch.setenv('A2A_SERVER_ENABLED', 'true')
+    monkeypatch.setenv('A2A_SERVER_PORT', '0')
+    monkeypatch.setenv('A2A_SERVER_REQUEST_TIMEOUT_SEC', raw_timeout)
+    owner, _ = _owner()
+    owner.start_a2a()
+    await instances[0].started.wait()
+
+    assert instances[0].config.request_timeout_sec == 600.0
+    await owner.stop_configuration()
+    await owner.stop_a2a()
+
+
+@pytest.mark.parametrize('raw_allow', ['allowed-agent', 123, {'name': 'allowed'}])
+async def test_xiaoyi_allow_from_non_list_is_rejected(raw_allow):
+    from agent_gateway.application import optional_channels
+
+    with pytest.raises(ValueError, match='allow_from'):
+        await optional_channels._create_xiaoyi({'allow_from': raw_allow})
+
+
+@pytest.mark.parametrize(
+    'raw_allow,expected',
+    [(None, []), ([' allowed ', 'other', ''], ['allowed', 'other'])],
+)
+async def test_xiaoyi_allow_from_is_parsed_from_app_config(raw_allow, expected):
+    from agent_gateway.application import optional_channels
+
+    channel = await optional_channels._create_xiaoyi(
+        {'agent_id': 'bot', 'allow_from': raw_allow}
+    )
+
+    assert channel.config.allow_from == expected
+
+
 @pytest.mark.parametrize('platform,class_name,config', [
     ('discord', 'DiscordChannel', {'enabled': True, 'bot_token': 'test-token'}),
     ('slack', 'SlackChannel', {'enabled': True, 'bot_token': 'test-token', 'app_token': 'test-app-token'}),

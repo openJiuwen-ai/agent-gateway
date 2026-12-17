@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -52,6 +53,18 @@ def _matches(row: dict[str, Any], key: dict[str, Any]) -> bool:
     return all(row.get(k) == v for k, v in key.items())
 
 
+def _json_records(items: list[Any], path: Path, *, strict: bool) -> list[dict[str, Any]]:
+    records = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            if strict:
+                raise StorageUnavailableError(f"expected JSON record at index {index} in {path}")
+            logging.getLogger(__name__).warning("Skipping invalid JSON record at index %d in %s", index, path)
+            continue
+        records.append(item)
+    return records
+
+
 def _apply_order(rows: list[dict[str, Any]], order_by: str) -> list[dict[str, Any]]:
     """按 ``order_by``（``field`` / ``field DESC``）原地排序。"""
     if not order_by:
@@ -77,16 +90,21 @@ def _pointer_parts(pointer: str) -> list[str]:
 
 def _identity(layout: FileLayout, record: dict[str, Any]) -> dict[str, Any]:
     """从记录里抽出主键字段，用于判重。"""
-    if layout.key_fields:
-        return {field: record[field] for field in layout.key_fields if field in record}
-    return {}
+    missing = [field for field in layout.key_fields if field not in record]
+    if missing:
+        raise ValueError(f"missing primary key fields: {', '.join(missing)}")
+    # Keyed YAML records are stored as a mapping regardless of shape.
+    if len(layout.key_fields) == 1 and (layout.format == "yaml" or layout.shape == "map"):
+        field = layout.key_fields[0]
+        return {field: str(record[field])}
+    return {field: record[field] for field in layout.key_fields}
 
 
 def _inject_map_key(layout: FileLayout, map_key: str, value: Any) -> dict[str, Any]:
     """mapping 的 key 写回 record（如 channels.web → ``id=web``）。"""
     record = dict(value) if isinstance(value, dict) else {"value": value}
     if layout.key_fields:
-        record.setdefault(layout.key_fields[0], map_key)
+        record[layout.key_fields[0]] = map_key
     return record
 
 
@@ -236,28 +254,26 @@ class FilePersistentBackend:
             return fn()
 
     @staticmethod
-    def _load_json(path: Path, layout: FileLayout) -> list[dict[str, Any]]:
+    def _load_json(path: Path, layout: FileLayout, *, strict: bool = True) -> list[dict[str, Any]]:
         """读 JSON：list 原样；map + key_fields 则把 mapping 拆成多条 record。"""
         if not path.exists():
             return []
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
         if isinstance(data, list):
-            return [dict(item) for item in data if isinstance(item, dict)]
+            return _json_records(data, path, strict=strict)
         doc_key = str(layout.json_document_key or "").strip()
         if isinstance(data, dict) and doc_key:
             wrapped = data.get(doc_key)
             if isinstance(wrapped, list):
-                return [dict(item) for item in wrapped if isinstance(item, dict)]
+                return _json_records(wrapped, path, strict=strict)
+            if doc_key in data:
+                raise StorageUnavailableError(
+                    f"expected JSON array for field {doc_key!r} in {path}"
+                )
             return []
         if isinstance(data, dict) and layout.shape == "map" and layout.key_fields:
-            field = layout.key_fields[0]
-            records: list[dict[str, Any]] = []
-            for map_key, value in data.items():
-                record = _inject_map_key(layout, str(map_key), value)
-                record[field] = str(map_key)
-                records.append(record)
-            return records
+            return [_inject_map_key(layout, str(key), value) for key, value in data.items()]
         return []
 
     def _dump_json(self, path: Path, layout: FileLayout, records: list[dict[str, Any]]) -> None:
@@ -342,7 +358,9 @@ class FilePersistentBackend:
             return []
         if layout.key_fields:
             if not isinstance(node, dict):
-                return []
+                raise StorageUnavailableError(
+                    f"expected YAML mapping at {layout.yaml_pointer or '/'} in {path}"
+                )
             return [
                 _inject_map_key(layout, str(map_key), value)
                 for map_key, value in node.items()
@@ -396,11 +414,11 @@ class FilePersistentBackend:
             root = self._set_yaml_node(root, parts, seq)
         self._dump_yaml_root(path, root)
 
-    def _load_records(self, path: Path, layout: FileLayout) -> list[dict[str, Any]]:
+    def _load_records(self, path: Path, layout: FileLayout, *, strict: bool = True) -> list[dict[str, Any]]:
         """按 layout.format 分发到 YAML 或 JSON 读取。"""
         if layout.format == "yaml":
             return self._load_yaml_records(path, layout)
-        return self._load_json(path, layout)
+        return self._load_json(path, layout, strict=strict)
 
     def _save_records(
         self,
@@ -418,16 +436,17 @@ class FilePersistentBackend:
         self,
         file_layout: FileLayout,
         values: dict[str, Any],
+        *, strict: bool = True,
     ) -> list[tuple[Path, list[dict[str, Any]]]]:
         """路径完整则读单文件；占位符缺失则 glob 多文件后合并。"""
         placeholders = _PLACEHOLDER.findall(file_layout.path)
         missing = [name for name in placeholders if name not in values]
         if not placeholders or not missing:
             path = self._resolve_file(file_layout, values)
-            return [(path, self._load_records(path, file_layout))]
+            return [(path, self._load_records(path, file_layout, strict=strict))]
         packed: list[tuple[Path, list[dict[str, Any]]]] = []
         for path in self._glob_files(file_layout, values):
-            packed.append((path, self._load_records(path, file_layout)))
+            packed.append((path, self._load_records(path, file_layout, strict=strict)))
         return packed
 
     @staticmethod
@@ -474,7 +493,7 @@ class FilePersistentBackend:
 
         def _body() -> list[dict[str, Any]]:
             rows: list[dict[str, Any]] = []
-            for _, records in self._read_files(file_layout, values):
+            for _, records in self._read_files(file_layout, values, strict=False):
                 rows.extend(records)
             return self._filter_page(
                 rows,
@@ -525,7 +544,11 @@ class FilePersistentBackend:
         key: dict[str, Any],
         updates: dict[str, Any],
     ) -> dict[str, Any] | None:
-        """按主键浅合并 ``updates``；找不到记录返回 None。不删字段。"""
+        """按主键浅合并 ``updates``；找不到记录返回 None。不删字段。
+
+        分区定位使用合并后的路径参数，不跨分区迁移记录。修改主键时，
+        若历史记录仍缺少复合主键字段则抛出 ValueError，重复键抛出 DuplicateRecordError。
+        """
         _, file_layout = self._layout(name)
         updates = _without_expected_revision(updates)
         values = {**dict(key), **dict(updates)}
@@ -535,7 +558,11 @@ class FilePersistentBackend:
                 path = self._resolve_file(file_layout, values)
             except StorageUnavailableError:
                 packed = self._read_files(file_layout, dict(key))
-                path = packed[0][0] if packed else None
+                path = next(
+                    (candidate for candidate, rows in packed
+                     if any(_matches(row, key) for row in rows)),
+                    None,
+                )
                 if path is None:
                     return None
 
@@ -545,6 +572,12 @@ class FilePersistentBackend:
                     if _matches(row, key):
                         updated = dict(row)
                         updated.update(updates)
+                        if any(field in updates and updated[field] != row.get(field)
+                               for field in file_layout.key_fields):
+                            identity = _identity(file_layout, updated)
+                            if any(_matches(other, identity) for pos, other in enumerate(records)
+                                   if pos != idx):
+                                raise DuplicateRecordError(f"duplicate {name} key {identity}")
                         records[idx] = updated
                         self._save_records(path, file_layout, records)
                         return dict(updated)

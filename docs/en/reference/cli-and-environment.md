@@ -51,6 +51,7 @@ With origin checks off and no authentication configured, any webpage that can re
 | `A2A_SERVER_CARD_PATH` | `/.well-known/agent-card.json` | Agent Card path |
 | `A2A_SERVER_EXTENDED_CARD_PATH` | `/agent/authenticatedExtendedCard` | Extended Agent Card path |
 | `A2A_SERVER_PROTOCOL_VERSION` | `1.0.0` | A2A protocol version |
+| `A2A_SERVER_REQUEST_TIMEOUT_SEC` | `600` | Idle timeout in seconds while waiting for messages of one A2A request; every non-terminal message restarts the countdown and the task ends as failed on timeout. Invalid or non-positive values fall back to the default |
 
 ### Workspace and runtime
 

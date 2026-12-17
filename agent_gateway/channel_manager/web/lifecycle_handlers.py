@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from e2a.message import ReqMethod
 
@@ -129,6 +129,74 @@ def _lifecycle_entry(entry) -> _ParsedEntry | None:
         kind=kind,
         completed=completed,
         result=result,
+    )
+
+
+def _audit_session_delete(
+    *,
+    success: bool,
+    user_id: Any,
+    session_id: str,
+    request_id: Any,
+    message: str,
+) -> None:
+    """删自己的会话记 UA；归属失败、不存在或存储异常记 EVT。"""
+    try:
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import (
+            emit_audit_evt,
+            emit_audit_ua,
+        )
+
+        fields = {
+            "UID": str(user_id or "").strip() or "-",
+            "session_id": session_id,
+            "request_id": str(request_id or ""),
+            "MSG": message,
+        }
+        if success:
+            emit_audit_ua(
+                SUBMDL="gateway", PROC="session_delete", UA="session_delete", **fields,
+            )
+        else:
+            emit_audit_evt(
+                SUBMDL="gateway", PROC="session_delete", EVT="session_delete", **fields,
+            )
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).debug("session_delete audit skipped", exc_info=True)
+
+
+def _audit_session_delete_outcome(
+    *,
+    ok: bool,
+    payload: Any,
+    user_id: Any,
+    session_id: str,
+    request_id: Any,
+) -> None:
+    body = payload if isinstance(payload, dict) else {}
+    results = body.get("results")
+    if isinstance(results, list):
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            _audit_session_delete(
+                success=bool(item.get("ok", True)),
+                user_id=user_id,
+                session_id=str(item.get("session_id") or session_id),
+                request_id=request_id,
+                message="deleted" if item.get("ok", True) else str(
+                    item.get("error") or item.get("code") or "ownership_denied_or_missing"
+                ),
+            )
+        return
+    _audit_session_delete(
+        success=bool(ok),
+        user_id=user_id,
+        session_id=str(body.get("session_id") or session_id),
+        request_id=request_id,
+        message="deleted" if ok else str(
+            body.get("error") or body.get("code") or "ownership_denied_or_missing"
+        ),
     )
 
 
@@ -405,7 +473,28 @@ def register_lifecycle_handlers(
                         logging.getLogger(__name__).warning(
                             "project membership lookup before %s failed", method, exc_info=failure
                         )
-            ok, payload = await call(method, public, session_id, user_id, ws)
+            if method == "session.delete":
+                target_session = str(public.get("session_id") or session_id or "")
+                try:
+                    ok, payload = await call(method, public, session_id, user_id, ws)
+                except Exception as exc:
+                    _audit_session_delete(
+                        success=False,
+                        user_id=user_id,
+                        session_id=target_session,
+                        request_id=req_id,
+                        message=str(exc),
+                    )
+                    raise
+                _audit_session_delete_outcome(
+                    ok=ok,
+                    payload=payload,
+                    user_id=user_id,
+                    session_id=target_session,
+                    request_id=req_id,
+                )
+            else:
+                ok, payload = await call(method, public, session_id, user_id, ws)
             if ok and on_session_deleted is not None and method in {
                 "session.delete",
                 "project.sessions.delete_archived",

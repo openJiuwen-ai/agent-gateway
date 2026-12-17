@@ -2,6 +2,8 @@
 
 import json
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Barrier
 
 import portalocker
 import pytest
@@ -38,6 +40,36 @@ def test_copy_relocates_package_and_bundle_records_and_preserves_history(tmp_pat
     )
     assert json.loads(snapshot.read_text(encoding="utf-8"))["domains"] == {}
     assert not prepare_copied_extension_workspace(new, report)
+
+
+@pytest.mark.parametrize("record", ["report", "ledger"])
+def test_workspace_check_waits_for_current_install_dir(tmp_path, record):
+    from agent_gateway.common.extension_packages import STATE_VERSION
+
+    current = tmp_path / "extension_pkgs"
+    data = tmp_path / "extension"
+    data.mkdir()
+    report = data / "extension_install_report.yaml"
+    path = report if record == "report" else data / "system_plugin_install_state.json"
+
+    def publish(directory):
+        if record == "report":
+            content = yaml.safe_dump({"install_dir": str(directory)})
+        else:
+            content = json.dumps({
+                "schema_version": STATE_VERSION, "conflicts": {"workspace_install_dir": str(directory)},
+            })
+        path.write_text(content, encoding="utf-8")
+
+    publish(tmp_path / "old")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with portalocker.Lock(str(path) + ".lock", mode="a+b", timeout=1):
+            check = executor.submit(prepare_copied_extension_workspace, current, report)
+            with pytest.raises(TimeoutError):
+                check.result(timeout=0.15)
+            publish(current)
+        # The writer already updated the directory, so no migration is needed.
+        assert not check.result(timeout=3)
 
 
 def test_two_hosts_prepare_copied_workspace_only_once(tmp_path):
@@ -134,3 +166,35 @@ async def test_copied_workspace_rebuilds_report_and_both_hosts_can_open(tmp_path
     finally:
         await gateway.close()
         await swarm.close()
+
+
+def test_migrated_hosts_recheck_the_workspace_after_waiting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_gateway.common.extension_packages import STATE_VERSION, state_path
+
+    current = tmp_path / "extension_pkgs"
+    ledger = state_path(current)
+    ledger.parent.mkdir()
+    report = ledger.parent / "extension_install_report.yaml"
+    old = tmp_path / "old"
+    report.write_text(yaml.safe_dump({"install_dir": str(old)}), encoding="utf-8")
+    ledger.write_text(json.dumps({
+        "schema_version": STATE_VERSION, "conflicts": {"workspace_install_dir": str(old)},
+        "packages": [{"install_path": str(old / "demo" / "1.0")}],
+    }), encoding="utf-8")
+
+    # Both hosts arrive before either has acquired the migration lock.
+    ready = Barrier(2, timeout=5)
+    acquire = portalocker.Lock.acquire
+
+    def wait_for_both_hosts(lock: portalocker.Lock):
+        if Path(lock.filename).name == "extension_install_report-conflicts.json.lock":
+            ready.wait()
+        return acquire(lock)
+
+    monkeypatch.setattr(portalocker.Lock, "acquire", wait_for_both_hosts)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(executor.map(lambda _: prepare_copied_extension_workspace(current, report), range(2)))
+    assert sorted(results) == [False, True]
+    state = json.loads(ledger.read_text(encoding="utf-8"))
+    assert state["conflicts"]["workspace_install_dir"] == str(current)
+    assert state["packages"][0]["install_path"] == str(current / "demo" / "1.0")

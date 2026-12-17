@@ -560,6 +560,30 @@ as cancellation rather than being classified as a `chat.error`.
 
 ---
 
+### Team pause acceptance and results
+
+The Web `chat.interrupt` response `accepted=true` only acknowledges receipt. For a normal Team
+session, the Gateway sends `chat.interrupt_result` after the AgentServer replies. The Gateway closes
+only the target streams recorded when sending the pause, and only if `ok` and the pause result's
+`success` are both `true`, with `work_stopped` also `true` when present. A legacy reply without
+`event_type`, `intent`, or `work_stopped` can still confirm a pause. A `null` event type or intent
+is treated as missing; non-null values must be `chat.interrupt_result` or `pause`, respectively.
+A targeted request or stop result (marked by `target_request_id` or `stop_confirmed`) or a reply
+that only confirms cancellation of queued work (`queued=true`) does not confirm a Team pause.
+Rejected, timed-out, or unconfirmed pauses leave streams open and explicitly return
+`work_stopped=false` and `resumable=false` so clients keep showing live work. A confirmed pause
+preserves the server's `outcome`, `has_active_task`, and `resumable` fields. For legacy replies
+without task state, only matching execution streams still running at cleanup count as active.
+Observation-only subscriptions and read-only streams do not count. A targeted
+stop reports success only when the server confirms the matching target. Its receipt includes
+`target_request_id` and `stop_confirmed` and does not change the team's pause state.
+
+A later cancel, resume, pause, or new turn in the same session supersedes the earlier pause's
+session-level result and idle events, even if the new turn has already finished. The originating
+HTTP request still receives a final response without `event_type` to prevent client replay.
+On a confirmed pause, the Gateway ends only the affected SSE replies. New replies and live
+session subscriptions remain open. AgentServer supplies the Web session's processing state.
+
 ## 13. Security notes
 
 - Prefer `credential_ref` / `api_key_ref` and ticket exchange at the Gateway; do not log full `bearer_token`.

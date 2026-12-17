@@ -74,17 +74,6 @@
       "type": "event"
     },
     {
-      "event": "chat.processing_status",
-      "payload": {
-        "event_type": "chat.processing_status",
-        "is_complete": false,
-        "is_processing": true,
-        "request_id": "st-stream",
-        "session_id": "st-session"
-      },
-      "type": "event"
-    },
-    {
       "event": "chat.delta",
       "payload": {
         "content": "stub-hello",

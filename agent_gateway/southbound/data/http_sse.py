@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import os
+import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -40,6 +41,62 @@ if TYPE_CHECKING:
     from openjiuwen_runtime.foundation.security.link_profile import LinkProfile
 
 logger = logging.getLogger(__name__)
+
+
+# 主机名 → IP；进程内缓存，避免每次 http_agent_send 都同步 DNS。
+_AUDIT_PEER_IP_CACHE: dict[str, str] = {}
+
+
+def _audit_peer_resolution_enabled() -> bool:
+    """仅企业版且审计开关打开时才解析对端 IP，避免热路径无谓 DNS。"""
+    try:
+        from agent_gateway.enterprise import is_enterprise
+
+        if not is_enterprise():
+            return False
+        from agent_gateway.enterprise.capabilities.audit.audit_gate import (
+            is_audit_config_enabled,
+        )
+
+        return bool(is_audit_config_enabled())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _audit_peer_ip(url: str) -> str:
+    """对端地址。已经是 IP 时直接用，主机名再解析；失败记 ``-``。"""
+    host = str(urlsplit(url).hostname or "").strip().strip("[]")
+    if not host:
+        return "-"
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+            return host
+        except OSError:
+            continue
+    cached = _AUDIT_PEER_IP_CACHE.get(host)
+    if cached is not None:
+        return cached
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except OSError:
+        _AUDIT_PEER_IP_CACHE[host] = "-"
+        return "-"
+    for info in infos:
+        address = info[4][0] if info and info[4] else ""
+        if address:
+            resolved = str(address)
+            _AUDIT_PEER_IP_CACHE[host] = resolved
+            return resolved
+    _AUDIT_PEER_IP_CACHE[host] = "-"
+    return "-"
+
+
+async def _audit_peer_ip_async(url: str) -> str:
+    """异步路径解析 DSTIP：未开审计直接 ``-``；否则 offload 到线程避免阻塞事件循环。"""
+    if not _audit_peer_resolution_enabled():
+        return "-"
+    return await asyncio.to_thread(_audit_peer_ip, url)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -416,23 +473,64 @@ class HttpSseConnection:
         http = self._ensure_http()
         channel_id = str(envelope.channel or "web")
         rid = str(envelope.request_id or "")
-        response = await http.request(
-            assembled.verb,
-            assembled.url,
-            headers=self._request_headers(assembled.headers),
-            json=assembled.json_body,
-            params=assembled.query,
-            **(
-                {"timeout": httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT_SECONDS)}
-                if timeout is not None
-                else {}
-            ),
+        from agent_gateway.enterprise.capabilities.audit.audit_emit import (
+            AuditTimer,
+            emit_audit_evt,
+            emit_audit_ua,
         )
-        _raise_for_pod_http_error(response, base_url=base_url)
-        payload = _response_json(response, request_id=rid)
-        return http_unary_to_agent_response(
-            payload, channel_id=channel_id, request_id=rid
+
+        uid = str(getattr(envelope, "user_id", None) or "").strip()
+        sid = str(getattr(envelope, "session_id", None) or "").strip()
+        identity = {
+            **({"UID": uid} if uid else {}),
+            **({"session_id": sid} if sid else {}),
+        }
+        peer_ip = await _audit_peer_ip_async(assembled.url)
+        method = str(envelope.method or "")
+        timer = AuditTimer()
+        timer.__enter__()
+        try:
+            response = await http.request(
+                assembled.verb,
+                assembled.url,
+                headers=self._request_headers(assembled.headers),
+                json=assembled.json_body,
+                params=assembled.query,
+                **(
+                    {"timeout": httpx.Timeout(timeout, connect=_CONNECT_TIMEOUT_SECONDS)}
+                    if timeout is not None
+                    else {}
+                ),
+            )
+            _raise_for_pod_http_error(response, base_url=base_url)
+            payload = _response_json(response, request_id=rid)
+            result = http_unary_to_agent_response(
+                payload, channel_id=channel_id, request_id=rid
+            )
+        except Exception as exc:
+            timer.__exit__(None, None, None)
+            emit_audit_evt(
+                SUBMDL="api_client",
+                PROC="http_agent_send",
+                MSG=str(exc),
+                EVT="http_agent_send_failed",
+                request_id=rid,
+                method=method,
+                DSTIP=peer_ip,
+                **identity,
+            )
+            raise
+        timer.__exit__(None, None, None)
+        emit_audit_ua(
+            SUBMDL="api_client",
+            PROC="http_agent_send",
+            COST=timer.cost_ms,
+            request_id=rid,
+            method=method,
+            DSTIP=peer_ip,
+            **identity,
         )
+        return result
 
     def _is_stream_cancelled(self, rid: str) -> bool:
         return bool(rid) and rid in self._cancelled_request_ids

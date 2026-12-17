@@ -53,7 +53,7 @@ def _get_cutoff_timestamp() -> float:
 
 def _rmtree(path: Path) -> None:
     import shutil
-    shutil.rmtree(path, ignore_errors=True)
+    shutil.rmtree(path)
 
 
 def cleanup_old_sessions() -> dict[str, int]:
@@ -82,6 +82,7 @@ def cleanup_old_sessions() -> dict[str, int]:
             removed += 1
             logger.info("cleanup_old_sessions: removed %s", entry.name)
         except OSError:
+            logger.warning("cleanup_old_sessions: failed to remove %s", entry.name, exc_info=True)
             errors += 1
 
     if removed or errors:
