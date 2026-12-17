@@ -247,11 +247,9 @@ async def upsert_model_response_language_default(
         SyncContext, Depends(verify_sync(ModelResponseLanguageDefaultSyncBody))
     ],
 ):
-    """写 ``__default__`` 行；不清 AS。"""
+    """写 ``__default__`` 行；不清 AS。取值已由请求体 ``Literal`` 校验。"""
     try:
         result = await ModelResponseLanguageDefaultService().upsert(**sync.business)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(
             status_code=500,

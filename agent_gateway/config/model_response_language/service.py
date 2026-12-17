@@ -34,20 +34,20 @@ def _row_token(row: dict[str, Any] | None, user_id: str) -> str | None:
 
 
 class ModelResponseLanguageService:
-    async def get_effective(self, user_id: str | None) -> tuple[str, str]:
-        """返回 ``(auto|zh|en, user|default|fallback)``。读失败回 ``auto`` / ``fallback``。"""
+    async def get_effective(self, user_id: str | None) -> str:
+        """返回 ``auto|zh|en``。两行都没有或读失败回 ``auto``。"""
         try:
             uid = str(user_id or "").strip()
             if uid and uid != DEFAULT_USER_ID:
                 token = _row_token(await self._db_get(uid), uid)
                 if token is not None:
-                    return token, "user"
+                    return token
             token = _row_token(await self._db_get(DEFAULT_USER_ID), DEFAULT_USER_ID)
             if token is not None:
-                return token, "default"
+                return token
         except Exception:  # noqa: BLE001
             logger.exception("[ModelResponseLanguage] resolve failed user_id=%s", user_id)
-        return "auto", "fallback"
+        return "auto"
 
     async def upsert_user(self, user_id: str, language: str) -> str:
         uid = str(user_id or "").strip()

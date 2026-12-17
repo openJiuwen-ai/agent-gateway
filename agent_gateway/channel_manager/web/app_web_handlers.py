@@ -4345,8 +4345,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                     get_model_response_language_service,
                 )
 
-                model_lang, source = (
-                    await get_model_response_language_service().get_effective(user_id)
+                model_lang = await get_model_response_language_service().get_effective(
+                    user_id
                 )
                 await channel.send_response(
                     ws,
@@ -4355,7 +4355,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                     payload={
                         "preferred_language": lang,
                         "model_response_language": model_lang,
-                        "model_response_language_source": source,
                     },
                 )
             except Exception as exc:  # noqa: BLE001

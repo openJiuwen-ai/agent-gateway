@@ -184,7 +184,7 @@ async def test_enterprise_locale_uses_user_preference_service(monkeypatch, metho
     class _ModelSvc:
         async def get_effective(self, user_id):
             assert user_id == "user"
-            return "auto", "fallback"
+            return "auto"
 
     monkeypatch.setattr(
         "agent_gateway.config.model_response_language.get_model_response_language_service",
@@ -198,7 +198,7 @@ async def test_enterprise_locale_uses_user_preference_service(monkeypatch, metho
     assert payload["preferred_language"] == "en"
     if method == "locale.get_conf":
         assert payload["model_response_language"] == "auto"
-        assert payload["model_response_language_source"] == "fallback"
+        assert "model_response_language_source" not in payload
     else:
         assert payload == {"preferred_language": "en"}
     assert channel.responses[-1]["ok"] is True

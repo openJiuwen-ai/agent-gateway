@@ -51,7 +51,7 @@ async def test_effective_does_not_copy_default_into_user_row(monkeypatch):
         lambda: store,
     )
     svc = ModelResponseLanguageService()
-    assert await svc.get_effective("u1") == ("zh", "default")
+    assert await svc.get_effective("u1") == "zh"
     assert "u1" not in store.rows
 
     store.rows["u1"] = {
@@ -59,7 +59,7 @@ async def test_effective_does_not_copy_default_into_user_row(monkeypatch):
         "model_response_language": "en",
         "revision": 1,
     }
-    assert await svc.get_effective("u1") == ("en", "user")
+    assert await svc.get_effective("u1") == "en"
 
 
 @pytest.mark.asyncio
@@ -76,7 +76,7 @@ async def test_illegal_user_row_falls_through_to_default(monkeypatch):
         lambda: store,
     )
     svc = ModelResponseLanguageService()
-    assert await svc.get_effective("u1") == ("en", "default")
+    assert await svc.get_effective("u1") == "en"
     assert store.rows["u1"]["model_response_language"] == "fr"
 
 
@@ -88,5 +88,5 @@ async def test_missing_rows_fall_back_to_auto(monkeypatch):
         lambda: store,
     )
     svc = ModelResponseLanguageService()
-    assert await svc.get_effective("u1") == ("auto", "fallback")
+    assert await svc.get_effective("u1") == "auto"
     assert store.rows == {}
