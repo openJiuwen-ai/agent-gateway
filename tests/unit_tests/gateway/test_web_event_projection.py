@@ -18,10 +18,10 @@ from tests.unit_tests.channel._web_channel_factory import make_web_channel
 @pytest.fixture
 async def boundary(monkeypatch):
     bus = ExtensionEventBus()
-    register_business_events(bus)
-    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
     runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
     monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    register_business_events(bus)
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
     return make_web_channel(), bus
 
 
@@ -80,3 +80,80 @@ async def test_projection_can_replace_frames(boundary):
     bus.register_event_handler("gateway.event_project", handler, {})
     projected = await channel._project_web_frames(_message(), (_frame(),))
     assert [frame["payload"]["content"] for frame in projected] == ["rewritten"]
+
+
+@pytest.mark.parametrize("event_name", ["chat.processing_status", "health_check.relay"])
+async def test_control_frames_bypass_projection(boundary, event_name):
+    channel, bus = boundary
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        seen.append(event.event_input.event)
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.event_project", handler, {})
+    frame = {"type": "event", "event": event_name, "payload": {"status": "ok"}}
+    assert await channel._project_web_frames(_message(), (frame,)) == [frame]
+    assert seen == []
+
+
+async def test_context_usage_is_persisted_before_projection(boundary, monkeypatch):
+    channel, bus = boundary
+    persisted = []
+    sources = []
+
+    async def persist(frame):
+        persisted.append(frame)
+
+    async def handler(event, ops, next_handler):
+        sources.append(event.event_input.payload)
+        return Dropped("filtered")
+
+    monkeypatch.setattr(channel, "_persist_frontend_context_usage", persist)
+    bus.register_event_handler("gateway.event_project", handler, {})
+    usage = {"type": "event", "event": "context.usage", "payload": {"session_id": "s1", "usage": {}}}
+    assert await channel._project_web_frames(_message(), (usage,)) == []
+    assert persisted == [usage]
+    assert sources[0]["event_type"] == "chat.delta"
+
+
+@pytest.mark.parametrize("mode", ["raise", "invalid_result", "bad_frame"])
+async def test_projection_failures_fail_closed(boundary, mode, monkeypatch):
+    channel, bus = boundary
+    if mode == "raise":
+        from agent_gateway.extensions_v2 import business_runtime
+
+        async def boom(*args, **kwargs):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(business_runtime, "invoke_business", boom)
+    else:
+        async def handler(event, ops, next_handler):
+            if mode == "invalid_result":
+                return object()
+            return ProjectedFrames((ProtocolFrame("chat.delta", ["bad"]),))
+
+        bus.register_event_handler("gateway.event_project", handler, {})
+    assert await channel._project_web_frames(_message(), (_frame(),)) == []
+
+
+async def test_projection_source_payload_is_isolated(boundary):
+    channel, bus = boundary
+    message = _message()
+    frame = _frame()
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        seen.append(event.event_input.payload)
+        result = await next_handler(event)
+        result.frames[0].payload["payload"]["content"] = "mutated"
+        return result
+
+    bus.register_event_handler("gateway.event_project", handler, {})
+    projected = await channel._project_web_frames(message, (frame,))
+    assert message.payload["content"] == "he"
+    assert frame["payload"]["content"] == "he"
+    assert seen[0] is not message.payload
+    assert seen[0]["payload"] is not message.payload
+    assert set(seen[0]) == {"id", "type", "channel_id", "session_id", "event_type", "payload"}
+    assert projected[0]["payload"]["content"] == "mutated"

@@ -68,6 +68,16 @@ class ThreadStore:
                        (principal, thread_id, json.dumps(metadata), request_id))
             return {**metadata, "request_id": request_id}
 
+    def load(self, principal: str, thread_id: str) -> tuple[dict[str, Any], str | None]:
+        with self._db() as db:
+            row = db.execute(
+                "SELECT metadata, active FROM ag_ui_threads WHERE principal=? AND thread_id=?",
+                (principal, thread_id),
+            ).fetchone()
+        if row is None:
+            raise AGUIError("thread not found", "THREAD_NOT_FOUND", 404)
+        return json.loads(row[0]), row[1]
+
     def save(self, principal: str, thread_id: str, data: dict[str, Any], *, release: bool = False) -> None:
         request_id = data["request_id"]
         metadata = {k: v for k, v in data.items() if k != "request_id"}

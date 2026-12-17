@@ -133,7 +133,7 @@ class _A2AAgentExecutor(_AgentExecutorBase):
             ),
         )
 
-    async def _emit(self, event_queue: Any, event: Any, *, terminal: bool = False) -> bool:
+    async def _emit(self, event_queue: Any, event: Any, *, terminal: bool = False) -> list[Any]:
         from a2a.types import Task, TaskArtifactUpdateEvent, TaskStatusUpdateEvent
         from google.protobuf.json_format import MessageToDict, ParseDict
 
@@ -150,21 +150,43 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                 return Rejected("FORBIDDEN", "recipient outside A2A scope")
             if value.event not in frame_types:
                 return Rejected("NOT_SUPPORTED", "unsupported A2A event")
+            if not isinstance(value.payload, dict):
+                return Rejected("INVALID_INPUT", "A2A payload must be an object")
             return ProjectedFrames((ProtocolFrame(value.event, deepcopy(value.payload)),))
 
         result = await invoke_business("gateway.event_project", source, native)
-        if isinstance(result, Rejected):
-            raise RuntimeError("A2A event projection rejected: " + result.code)
-        events = []
-        if not isinstance(result, Dropped):
+        events: list[Any] = []
+        if isinstance(result, ProjectedFrames):
             for frame in result.frames:
-                if frame.event not in frame_types:
+                if (
+                    not isinstance(frame, ProtocolFrame)
+                    or not isinstance(frame.event, str)
+                    or frame.event not in frame_types
+                ):
                     raise ValueError("unsupported A2A projected frame")
+                if not isinstance(frame.payload, dict):
+                    raise ValueError("invalid A2A projected frame")
                 projected = ParseDict(frame.payload, frame_types[frame.event]())
                 projected_id = projected.id if isinstance(projected, Task) else projected.task_id
                 if str(projected_id) != task_id or str(projected.context_id) != context_id:
                     raise ValueError("A2A projected frame outside task scope")
                 events.append(projected)
+        elif isinstance(result, Dropped):
+            pass
+        elif isinstance(result, Rejected):
+            if not terminal:
+                raise RuntimeError("A2A event projection rejected: " + result.code)
+            logger.warning(
+                "[A2AChannel] terminal event projection rejected, falling back to native: code=%s",
+                result.code,
+            )
+        else:
+            if not terminal:
+                raise RuntimeError("invalid A2A event projection result")
+            logger.warning(
+                "[A2AChannel] terminal event projection returned invalid result, falling back to native: %s",
+                type(result).__name__,
+            )
         for projected in events:
             await event_queue.enqueue_event(projected)
         # Task termination is transport lifecycle, not suppressible business content.
@@ -177,13 +199,21 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                 TaskState.TASK_STATE_CANCELED,
                 TaskState.TASK_STATE_REJECTED,
             }
-            if not any(
-                isinstance(projected, TaskStatusUpdateEvent)
-                and projected.status.state in terminal_states
-                for projected in events
-            ):
+            if isinstance(event, TaskArtifactUpdateEvent):
+                has_terminal = any(
+                    isinstance(projected, TaskArtifactUpdateEvent) and projected.last_chunk
+                    for projected in events
+                )
+            else:
+                has_terminal = any(
+                    isinstance(projected, TaskStatusUpdateEvent)
+                    and projected.status.state in terminal_states
+                    for projected in events
+                )
+            if not has_terminal:
                 await event_queue.enqueue_event(event)
-        return bool(events)
+                events.append(event)
+        return events
 
     async def execute(self, context: Any, event_queue: Any) -> None:
         from a2a.helpers import new_text_status_update_event
@@ -203,22 +233,21 @@ class _A2AAgentExecutor(_AgentExecutorBase):
         query, files = self._channel.map_a2a_parts_to_params(context.message)
         if not query:
             query = str(context.get_user_input() or "").strip()
-        if not query:
-            await self._emit(event_queue, task)
-            await self._emit(
-                event_queue,
-                new_text_status_update_event(
-                    task_id,
-                    context_id,
-                    TaskState.TASK_STATE_FAILED,
-                    "empty query",
-                ),
-                terminal=True,
-            )
-            await event_queue.close()
-            return
 
         try:
+            if not query:
+                await self._emit(event_queue, task)
+                await self._emit(
+                    event_queue,
+                    new_text_status_update_event(
+                        task_id,
+                        context_id,
+                        TaskState.TASK_STATE_FAILED,
+                        "empty query",
+                    ),
+                    terminal=True,
+                )
+                return
             await self._emit(event_queue, task)
             await self._emit(event_queue,
                 new_text_status_update_event(
@@ -286,7 +315,8 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                     response_msg, is_terminal=is_terminal, is_reasoning=is_reasoning,
                 )
                 if response_parts:
-                    artifact_started = await self._emit(event_queue,
+                    emitted = await self._emit(
+                        event_queue,
                         TaskArtifactUpdateEvent(
                             task_id=task_id,
                             context_id=context_id,
@@ -298,8 +328,12 @@ class _A2AAgentExecutor(_AgentExecutorBase):
                             ),
                             append=artifact_started,
                             last_chunk=is_terminal,
-                        )
-                    ) or artifact_started
+                        ),
+                        terminal=is_terminal,
+                    )
+                    artifact_started = artifact_started or any(
+                        isinstance(item, TaskArtifactUpdateEvent) for item in emitted
+                    )
                 if is_terminal:
                     if response_msg.event_type == EventType.CHAT_ERROR:
                         final_state = TaskState.TASK_STATE_FAILED
@@ -345,9 +379,12 @@ class _A2AAgentExecutor(_AgentExecutorBase):
         )
         try:
             await self._emit(event_queue, task)
+        except Exception:  # noqa: BLE001
+            logger.exception("[A2AChannel] cancel task projection failed: task_id=%s", task_id)
+        try:
             await self._emit(event_queue, terminal_event, terminal=True)
         except Exception:  # noqa: BLE001
-            logger.exception("[A2AChannel] cancel failed: task_id=%s", task_id)
+            logger.exception("[A2AChannel] cancel terminal projection failed: task_id=%s", task_id)
             try:
                 await event_queue.enqueue_event(terminal_event)
             except Exception:  # noqa: BLE001

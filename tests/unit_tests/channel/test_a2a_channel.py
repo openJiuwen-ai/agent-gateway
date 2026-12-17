@@ -478,10 +478,9 @@ def _thought_status_updates(events) -> list:
 
 @pytest.mark.asyncio
 async def test_executor_streams_reasoning_as_thought_status_updates_by_default():
-    from google.protobuf.json_format import MessageToDict
-
     pytest.importorskip("a2a.types")
     from a2a.types import TaskArtifactUpdateEvent
+    from google.protobuf.json_format import MessageToDict
 
     channel = build_channel()
     event_queue = await _run_executor_with_stream(channel, _stream_reasoning_then_final())
@@ -522,11 +521,10 @@ async def test_executor_projects_thought_status_events(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_cancel_falls_back_to_native_terminal_when_projection_rejected(monkeypatch):
+    pytest.importorskip("a2a.types")
     from a2a.types import TaskState, TaskStatusUpdateEvent
     from agent_gateway.channel_manager.protocol.a2a import a2a_connect
     from agent_gateway.extensions_v2.business_models import Rejected
-
-    pytest.importorskip("a2a.types")
 
     async def reject(name, source, native):
         return Rejected("FORBIDDEN", "blocked")
@@ -543,11 +541,10 @@ async def test_cancel_falls_back_to_native_terminal_when_projection_rejected(mon
 
 @pytest.mark.asyncio
 async def test_terminal_projection_rewrite_does_not_append_native_terminal(monkeypatch):
+    pytest.importorskip("a2a.types")
     from a2a.types import TaskState, TaskStatus, TaskStatusUpdateEvent
     from agent_gateway.channel_manager.protocol.a2a import a2a_connect
     from agent_gateway.extensions_v2.business_models import ProjectedFrames, ProtocolFrame
-
-    pytest.importorskip("a2a.types")
     channel = build_channel()
     executor = _A2AAgentExecutor(channel)
     queue = _FakeEventQueue()
@@ -698,8 +695,10 @@ async def test_executor_idle_timeout_restarts_on_non_terminal_stream():
     assert channel._pending == {}
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("event_kind", ["task", "artifact", "status"])
 async def test_project_real_sdk_events_roundtrip(monkeypatch, event_kind):
+    pytest.importorskip("a2a.types")
     from a2a.types import Artifact, Part, Task, TaskArtifactUpdateEvent, TaskState, TaskStatus, TaskStatusUpdateEvent
     from google.protobuf.json_format import MessageToDict
 
@@ -736,9 +735,13 @@ async def test_project_real_sdk_events_roundtrip(monkeypatch, event_kind):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "action", ["replace", "drop", "reject", "wrong_task", "wrong_context", "unknown_event", "invalid_payload"],
+    "action", [
+        "replace", "drop", "reject", "invalid_result",
+        "wrong_task", "wrong_context", "unknown_event", "invalid_payload",
+    ],
 )
 async def test_project_real_sdk_frames_and_terminal_lifecycle(monkeypatch, action):
+    pytest.importorskip("a2a.types")
     from a2a.types import TaskState, TaskStatus, TaskStatusUpdateEvent
 
     from agent_gateway.channel_manager.protocol.a2a import a2a_connect
@@ -753,6 +756,8 @@ async def test_project_real_sdk_frames_and_terminal_lifecycle(monkeypatch, actio
             return Dropped("filtered")
         if action == "reject":
             return Rejected("FORBIDDEN", "blocked")
+        if action == "invalid_result":
+            return object()
         payload = dict(source.payload)
         if action == "wrong_task":
             payload["task_id"] = "other"
@@ -768,10 +773,10 @@ async def test_project_real_sdk_frames_and_terminal_lifecycle(monkeypatch, actio
     monkeypatch.setattr(a2a_connect, "invoke_business", invoke)
     queue = _FakeEventQueue()
     executor = _A2AAgentExecutor(build_channel())
-    if action in {"reject", "wrong_task", "wrong_context", "unknown_event", "invalid_payload"}:
+    if action in {"wrong_task", "wrong_context", "unknown_event", "invalid_payload"}:
         from google.protobuf.json_format import ParseError
 
-        error_type = ParseError if action == "invalid_payload" else RuntimeError if action == "reject" else ValueError
+        error_type = ParseError if action == "invalid_payload" else ValueError
         with pytest.raises(error_type):
             await executor._emit(queue, event, terminal=True)
         assert not queue.events
@@ -783,3 +788,25 @@ async def test_project_real_sdk_frames_and_terminal_lifecycle(monkeypatch, actio
             assert dict(queue.events[0].metadata) == {"projected": True}
         else:
             assert queue.events[0] is event
+
+
+@pytest.mark.asyncio
+async def test_non_terminal_projection_reject_and_invalid_result_raise(monkeypatch):
+    pytest.importorskip("a2a.types")
+    from a2a.types import TaskState, TaskStatus, TaskStatusUpdateEvent
+
+    from agent_gateway.channel_manager.protocol.a2a import a2a_connect
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    event = TaskStatusUpdateEvent(
+        task_id="task-1", context_id="ctx-1", status=TaskStatus(state=TaskState.TASK_STATE_WORKING),
+    )
+    for result in (Rejected("FORBIDDEN", "blocked"), object()):
+        async def invoke(name, source, native, result=result):
+            return result
+
+        monkeypatch.setattr(a2a_connect, "invoke_business", invoke)
+        queue = _FakeEventQueue()
+        with pytest.raises(RuntimeError):
+            await _A2AAgentExecutor(build_channel())._emit(queue, event)
+        assert not queue.events

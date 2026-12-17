@@ -232,7 +232,12 @@ def attach_ag_ui_routes(
             if isinstance(result, Rejected):
                 raise AGUIError(result.message or result.code, result.code)
             if isinstance(result, Dropped):
+                if (payload.get("event_type") == EXECUTION_STATUS
+                        and payload.get("state") in {"completed", "waiting_client_tools"}):
+                    raise AGUIError("terminal execution frame cannot be dropped", "INVALID_PROJECTION", 502)
                 return mapper, []
+            if not isinstance(result, ProjectedFrames):
+                raise AGUIError("invalid AG-UI projection result", "INVALID_PROJECTION", 502)
             frames = []
             for frame in result.frames:
                 if not isinstance(frame.payload, BaseEvent) or frame.event != frame.payload.type:
@@ -241,6 +246,11 @@ def attach_ag_ui_routes(
                 encoder.encode(event)
                 frames.append(event)
             if not frames:
+                if (payload.get("event_type") == EXECUTION_STATUS
+                        and payload.get("state") in {"completed", "waiting_client_tools"}):
+                    raise AGUIError(
+                        "terminal execution projection produced no frames", "INVALID_PROJECTION", 502,
+                    )
                 return mapper, []
             candidate = deepcopy(mapper)
             candidate.accept_frames(frames, payload)

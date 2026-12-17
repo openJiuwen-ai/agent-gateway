@@ -1297,6 +1297,8 @@ class WebChannel(BaseWsChannel):
             frame["seq"] = seq
         if stream_id is not None:
             frame["stream_id"] = stream_id
+        if event == "context.usage":
+            await self._persist_frontend_context_usage(frame)
         clients = self.clients
         if exclude_ws is not None:
             clients = {c for c in clients if c is not exclude_ws}
@@ -1937,7 +1939,6 @@ class WebChannel(BaseWsChannel):
     ) -> list[dict[str, Any]]:
         """Project Web output frames through the event_project boundary."""
         from copy import deepcopy
-        from dataclasses import asdict
 
         from agent_gateway.extensions_v2.business_models import (
             BusinessContext, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected,
@@ -1946,13 +1947,26 @@ class WebChannel(BaseWsChannel):
 
         if not frames:
             return []
+        raw_event = self._resolve_event_name(msg) or str(msg.type)
+        control_events = {"chat.interrupt_result", "chat.processing_status", "health_check.relay"}
+        if raw_event in control_events or any(frame.get("event") in control_events for frame in frames):
+            return list(frames)
+        for frame in frames:
+            if frame.get("event") == "context.usage":
+                await self._persist_frontend_context_usage(frame)
         recipient = RecipientSpec("web", msg.id or uuid.uuid4().hex, msg.session_id)
         context = BusinessContext(
             protocol="web", phase="event_project", session_id=msg.session_id, provenance="host",
         )
-        source = ProjectInput(
-            context, self._resolve_event_name(msg) or str(msg.type), asdict(msg), recipient,
-        )
+        source_payload: dict[str, Any] = {
+            "id": msg.id,
+            "type": msg.type,
+            "channel_id": msg.channel_id,
+            "session_id": msg.session_id,
+            "event_type": raw_event,
+            "payload": deepcopy(msg.payload) if isinstance(msg.payload, dict) else {},
+        }
+        source = ProjectInput(context, raw_event, source_payload, recipient)
 
         async def project(current):
             if current.context != context or current.recipient != recipient:
@@ -1961,7 +1975,13 @@ class WebChannel(BaseWsChannel):
                 ProtocolFrame(str(frame.get("event", "response")), deepcopy(frame)) for frame in frames
             ))
 
-        result = await invoke_business("gateway.event_project", source, project)
+        try:
+            result = await invoke_business("gateway.event_project", source, project)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "[WebChannel] event projection failed, dropping frame: event=%s", source.event,
+            )
+            return []
         if isinstance(result, Rejected):
             logger.warning(
                 "[WebChannel] event projection rejected: event=%s code=%s message=%s",
@@ -1969,10 +1989,20 @@ class WebChannel(BaseWsChannel):
             )
             return []
         if isinstance(result, Dropped):
+            logger.warning("[WebChannel] event projection dropped: event=%s", source.event)
+            return []
+        if not isinstance(result, ProjectedFrames):
+            logger.warning(
+                "[WebChannel] event projection returned invalid result: event=%s result=%s",
+                source.event, type(result).__name__,
+            )
             return []
         projected = []
         for frame in result.frames:
-            if not isinstance(frame.payload, dict):
+            if not isinstance(frame, ProtocolFrame) or not isinstance(frame.payload, dict):
+                logger.warning(
+                    "[WebChannel] event projection produced invalid frame: event=%s", source.event,
+                )
                 return []
             projected.append(frame.payload)
         return projected
@@ -2211,11 +2241,17 @@ class WebChannel(BaseWsChannel):
                     OutboundOutcome.NO_TARGET, TargetLevel.REQUEST, "web", "no-request-target",
                 ))
                 return
+            projected_frames = await self._project_web_frames(msg, (frame,))
+            if not projected_frames:
+                self._log_outbound_resolution(msg, OutboundResolution(
+                    OutboundOutcome.NO_TARGET, level, "web", "projection-empty",
+                ))
+                return
+            for projected in projected_frames:
+                await self._broadcast_to(projected, ws_set)
             self._log_outbound_resolution(msg, OutboundResolution(
                 OutboundOutcome.DELIVERED, level, "web", "resolved",
             ))
-            for projected in await self._project_web_frames(msg, (frame,)):
-                await self._broadcast_to(projected, ws_set)
             return
 
         # ── V2 精确路由 ──
@@ -2242,17 +2278,18 @@ class WebChannel(BaseWsChannel):
                             ws_set.add(w)
             if ws_set:
                 frame_data = self._serialize_frame(msg, routing_target, member_names=member_names)
-                # V2 targeted delivery bypasses _broadcast_to(), so persist
-                # usage frames here as well for child agents/team members.
                 projected_frames = await self._project_web_frames(msg, (frame_data,))
+                if not projected_frames:
+                    self._log_outbound_resolution(msg, OutboundResolution(
+                        OutboundOutcome.NO_TARGET, TargetLevel.CONNECTION, "web", "projection-empty",
+                    ))
+                    return
+                for frame in projected_frames:
+                    for w in ws_set:
+                        self._enqueue_send(w, frame)
                 self._log_outbound_resolution(msg, OutboundResolution(
                     OutboundOutcome.DELIVERED, TargetLevel.CONNECTION, "web", "routing-target",
                 ))
-                for frame in projected_frames:
-                    if frame.get("event") == "context.usage":
-                        await self._persist_frontend_context_usage(frame)
-                    for w in ws_set:
-                        self._enqueue_send(w, frame)
                 return
             # V2 精确路由未命中 —— 回退到 session_id 路由
             logger.debug(
@@ -2322,9 +2359,6 @@ class WebChannel(BaseWsChannel):
                 msg.session_id, getattr(msg, "id", ""), request_ws_id,
             )
             return
-        self._log_outbound_resolution(msg, OutboundResolution(
-            OutboundOutcome.DELIVERED, level, "web", "resolved",
-        ))
         all_clients = ws_set
 
         # 确定事件名称
@@ -2355,8 +2389,17 @@ class WebChannel(BaseWsChannel):
             "event": event_name,
             "payload": payload,
         }
-        for projected in await self._project_web_frames(msg, (frame_data,)):
-            await self._broadcast_to(projected, all_clients)
+        projected_frames = await self._project_web_frames(msg, (frame_data,))
+        if projected_frames:
+            for projected in projected_frames:
+                await self._broadcast_to(projected, all_clients)
+            self._log_outbound_resolution(msg, OutboundResolution(
+                OutboundOutcome.DELIVERED, level, "web", "resolved",
+            ))
+        else:
+            self._log_outbound_resolution(msg, OutboundResolution(
+                OutboundOutcome.NO_TARGET, level, "web", "projection-empty",
+            ))
 
         # interrupt_result 根据 intent 决定 is_processing 状态
         # (busy 映射已在 send() 入口 _track_session_busy 统一维护,此处仅补发
@@ -3577,11 +3620,6 @@ class WebChannel(BaseWsChannel):
         """
         if not clients:
             return
-        # context.usage 是发给前端的完整上下文 Token 使用信息。它同时写入
-        # 会话 history；这里额外记录最终发送帧，便于核对前端实际收到的
-        # context_window、parts 及兼容别名。
-        if frame.get("event") == "context.usage":
-            await self._persist_frontend_context_usage(frame)
         for client in clients:
             self._enqueue_send(client, frame)
 

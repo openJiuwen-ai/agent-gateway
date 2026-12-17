@@ -731,7 +731,6 @@ async def test_business_projection_terminal_final_state_and_release(tmp_path, bu
     from agent_gateway.extensions_v2.business_models import Dropped, ProjectedFrames, ProtocolFrame, Rejected
 
     app, host, store = make_app(tmp_path)
-    seen = []
 
     async def projection(event, ops, next_handler):
         if event.event_input.event != "execution.status":
@@ -741,7 +740,6 @@ async def test_business_projection_terminal_final_state_and_release(tmp_path, bu
                 thread_id="thread", run_id="r1",
             )),))
         result = await next_handler(event)
-        seen.append(result)
         if mode == "replace":
             return ProjectedFrames((ProtocolFrame("RUN_FINISHED", RunFinishedEvent(
                 thread_id="thread", run_id="r1",
@@ -766,19 +764,17 @@ async def test_business_projection_terminal_final_state_and_release(tmp_path, bu
     else:
         assert events[-1]["type"] == "RUN_ERROR"
         assert not any(event["type"] == "RUN_FINISHED" for event in events)
-        assert events[-1]["code"] == ("FORBIDDEN" if mode == "reject" else
-            "INVALID_PROJECTION" if mode == "direct" else "INCOMPLETE_EXECUTION")
+        assert events[-1]["code"] == ("FORBIDDEN" if mode == "reject" else "INVALID_PROJECTION")
         assert len(host.cancelled) == 1
     snapshot = store.claim("alice", "thread", "inspect") if mode in {"unchanged", "direct", "replace", "wrap"} else None
     if snapshot is not None:
         assert [message["role"] for message in snapshot["messages"]] == ["user", "assistant"]
         store.save("alice", "thread", snapshot, release=True)
     else:
-        with store._db() as db:
-            metadata, active = db.execute("SELECT metadata, active FROM ag_ui_threads").fetchone()
+        metadata, active = store.load("alice", "thread")
         assert active is None
-        assert [message["role"] for message in json.loads(metadata)["messages"]] == ["user"]
-        assert json.loads(metadata)["blocked"]
+        assert [message["role"] for message in metadata["messages"]] == ["user"]
+        assert metadata["blocked"]
 
 
 @pytest.mark.parametrize("mode", ["drop", "rewrite", "direct", "empty", "invalid", "reject"])
@@ -884,6 +880,9 @@ async def test_business_custom_tool_frames_drive_pending_state(tmp_path, busines
             frames[0].parent_message_id = "custom-tool-message"
         if mode == "wrap":
             frames = [frame.payload.model_copy(deep=True) for frame in native.frames]
+            for frame in frames:
+                if isinstance(frame, ToolCallArgsEvent):
+                    frame.delta = '{"custom":true}'
         return ProjectedFrames(tuple(ProtocolFrame(frame.type, frame) for frame in frames))
 
     business_bus.register_event_handler("gateway.event_project", projection, {})
@@ -891,6 +890,13 @@ async def test_business_custom_tool_frames_drive_pending_state(tmp_path, busines
         events = decode(await http.post(RUN_PATH, json=body(tools=[{"name": "set_value", "description": "set", "parameters": {}}])))
     assert events[-1]["type"] == "RUN_FINISHED"
     assert not host.cancelled
+    assert any(
+        event["type"] == "TOOL_CALL_ARGS" and event.get("delta") == '{"custom":true}'
+        for event in events
+    )
+    if mode == "direct":
+        starts = [event for event in events if event["type"] == "TOOL_CALL_START"]
+        assert starts and starts[0]["parentMessageId"] == "custom-tool-message"
     saved = store.claim("alice", "thread", "inspect")
     assert saved["pending"] == [{"id": "call1", "interrupt_id": "interrupt1"},
                                 {"id": "call2", "interrupt_id": "interrupt2"}]
