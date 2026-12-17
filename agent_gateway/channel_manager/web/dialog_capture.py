@@ -72,17 +72,13 @@ def run_tk_dialog(*, picker_label: str, ask_fn: Callable[[Any, Any], _T]) -> _T:
 
 
 def run_osascript_dialog(
-    scripts: Sequence[str | tuple[str, Sequence[str]]], *, picker_label: str,
+    scripts: Sequence[tuple[str, Sequence[str]]], *, picker_label: str,
     capture_fn: Callable[..., subprocess.CompletedProcess[str]] = run_dialog_capture,
 ) -> str | None:
     """Try AppleScript candidates in order and return None when canceled."""
     total = len(scripts)
-    for index, candidate in enumerate(scripts):
-        if isinstance(candidate, tuple):
-            script, args = candidate
-            argv = ["osascript", "-e", script, "--", *args]
-        else:
-            argv = ["osascript", "-e", candidate]
+    for index, (script, args) in enumerate(scripts):
+        argv = ["osascript", "-e", script, "--", *args]
         try:
             completed = capture_fn(argv)
         except FileNotFoundError as exc:
