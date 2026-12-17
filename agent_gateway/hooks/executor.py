@@ -17,6 +17,15 @@ from openjiuwen.harness_providers.jsonsafe import to_json_safe
 logger = logging.getLogger(__name__)
 _PROCESS_EXIT_GRACE_SECONDS = 1.0
 
+# hook 配置若来自不可信来源，字符串形式的 command 交给 shell 会造成命令注入。
+# 默认只允许 argv 列表；如需兼容历史 shell 配置，显式设置 HOOKS_ALLOW_SHELL=1。
+_HOOKS_ALLOW_SHELL = os.getenv("HOOKS_ALLOW_SHELL", "").strip().lower() in {
+    "1",
+    "true",
+    "yes",
+    "on",
+}
+
 
 def _hook_input_json(hook_input: dict) -> str:
     """Serialize hook input; tool results are models (e.g. ``ToolOutput``), not plain JSON."""
@@ -86,6 +95,16 @@ class HookExecutor:
         shell = config.get("shell", "bash")
         hook_input_json = _hook_input_json(hook_input)
 
+        if isinstance(command, list) and all(isinstance(part, str) for part in command):
+            argv = list(command)
+        elif isinstance(command, str) and _HOOKS_ALLOW_SHELL:
+            argv = [shell, "-c", command]
+        else:
+            return HookResult(
+                outcome=HookOutcome.NON_BLOCKING_ERROR,
+                error="shell-style hook command is disabled; use an argv list or set HOOKS_ALLOW_SHELL=1",
+            )
+
         env = os.environ.copy()
         env["ARGUMENTS"] = hook_input_json
         tool_name = hook_input.get("tool_name", "")
@@ -93,7 +112,7 @@ class HookExecutor:
 
         try:
             proc = await asyncio.create_subprocess_exec(
-                shell, "-c", command,
+                *argv,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
