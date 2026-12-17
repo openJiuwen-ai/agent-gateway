@@ -34,8 +34,8 @@ _FULL_HEADERS = {
     "X-User-Id": "alice",
     "X-Group-Id": "g1",
     "X-Bot-Id": "b1",
-    "X-Agent-Name": "An",
-    "X-Agent-Identity-Id": "aid",
+    "X-Runtime-Template-Id": "rt",
+    "X-Agent-Template-Id": "at",
 }
 
 
@@ -83,14 +83,14 @@ class TestHttp:
 
     @pytest.mark.parametrize("enterprise", [True, False])
     @pytest.mark.asyncio
-    async def test_display_identity_needs_the_injected_edition(self, monkeypatch, enterprise):
-        """展示身份只看注入的 is_enterprise，不看环境变量"""
+    async def test_template_reference_needs_the_injected_edition(self, monkeypatch, enterprise):
+        """模板引用只看注入的 is_enterprise，不看环境变量"""
         _trust(monkeypatch, "1")
         monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
         identity = (await _authenticator(enterprise).authenticate_http(GateRequest(
             entry=GateEntry.HTTP_REQUEST, headers=_FULL_HEADERS, remote="client.example"
         ))).identity
-        expected = {"agent_name": "An", "agent_id": "aid"} if enterprise else {}
+        expected = {"runtime_template_id": "rt", "agent_template_id": "at"} if enterprise else {}
         assert identity.extensions["agent_identity"] == expected
 
     @pytest.mark.asyncio
@@ -186,18 +186,18 @@ class TestHandshake:
         ("1", True, True), ("0", True, False), ("1", False, False),
     ], ids=["enterprise_trusted", "enterprise_untrusted", "personal_trusted"])
     @pytest.mark.asyncio
-    async def test_display_identity_needs_enterprise_and_trust(
+    async def test_template_reference_needs_enterprise_and_trust(
         self, monkeypatch, trust, enterprise, expected
     ):
         _trust(monkeypatch, trust)
         identity = (await _authenticator(enterprise).authenticate_handshake(GateRequest(
             entry=GateEntry.WS_HANDSHAKE,
-            query={"agent_name": "An", "agent_identity_id": "aid"},
+            query={"runtime_template_id": "rt", "agent_template_id": "at"},
             remote=("client.example", 9),
         ))).identity
         assert identity.extensions["display_trusted"] is expected
         assert identity.extensions["agent_identity"] == (
-            {"agent_name": "An", "agent_id": "aid"} if expected else {}
+            {"runtime_template_id": "rt", "agent_template_id": "at"} if expected else {}
         )
 
     @pytest.mark.asyncio

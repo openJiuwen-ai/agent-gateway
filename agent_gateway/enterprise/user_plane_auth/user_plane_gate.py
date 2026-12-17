@@ -73,8 +73,6 @@ CREDENTIAL_KEY = "session_credential"
 # 标记声明值已经核对过，与 TrustedHeaderAuthenticator 的 trusted 键同义。
 TRUSTED_KEY = "trusted"
 _DISPLAY_AGENT_HEADERS = (
-    ("agent_name", "X-Agent-Name"),
-    ("agent_id", "X-Agent-Identity-Id"),
     ("runtime_template_id", "X-Runtime-Template-Id"),
     ("agent_template_id", "X-Agent-Template-Id"),
 )
@@ -294,7 +292,7 @@ def _with_scope(
     """
     extensions = dict(identity.extensions)
     extensions[TRUSTED_KEY] = True
-    # 两个入口读取身份时沿用的键：声明值已核对，Agent 展示身份可以采信。
+    # 两个入口读取身份时沿用的键：声明值已核对，Agent 模板引用可以采信。
     extensions["display_trusted"] = True
     extensions[CREDENTIAL_KEY] = credential
     extensions["agent_identity"] = normalize_agent_identity(

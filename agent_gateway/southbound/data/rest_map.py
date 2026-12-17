@@ -404,10 +404,9 @@ def identity_headers(envelope: E2AEnvelope, *, accept: str) -> dict[str, str]:
 
     ``gateway_id`` 仅透传保留；Agent 业务（如企业配置 ``RoutingContext``）当前不消费。
 
-    平台展示身份 ``channel_context.agent_identity`` 中只透传 ``agent_id`` /
-    ``X-Agent-Identity-Id`` / ``X-Runtime-Template-Id`` / ``X-Agent-Template-Id``；
-    ``agent_name`` 仅保留在 metadata，供 Gateway 本地展示/技能上传判定使用，不进入
-    AgentServer 的 HTTP 头（避免非 ASCII/控制字符导致请求失败）。
+    模板引用 ``channel_context.agent_identity`` 中只透传 ``runtime_template_id`` /
+    ``agent_template_id``（``X-Runtime-Template-Id`` / ``X-Agent-Template-Id``），
+    供 scope 路由 / 装备包解析 / 技能上传判定使用。
     """
     from agent_gateway.common.request_ext import (
         INTERNAL_HEADER_NAME,
@@ -471,19 +470,16 @@ def identity_headers(envelope: E2AEnvelope, *, accept: str) -> dict[str, str]:
         headers["X-Cron-Meta"] = json.dumps(
             cron_meta, ensure_ascii=True, separators=(",", ":"),
         )
-    # 展示身份只透传可用于跨进程的 id / 模板 id，且仅企业版透传：个人版
-    # 请求即使 channel_context 携带 agent_identity 也不下发。``X-Agent-Id``
-    # 已被路由层 Agent id 占用，展示 id 改用 ``X-Agent-Identity-Id``。
-    # ``agent_name`` 是人类可读展示名，可能含非 ASCII/控制字符，只保留在
-    # metadata，不进入 HTTP 头。
+    # 模板引用只透传模板 id，且仅企业版透传：个人版请求即使 channel_context
+    # 携带 agent_identity 也不下发。``X-Agent-Id`` 已被路由层 Agent id 占用，
+    # 模板 id 用独立的 ``X-Runtime-Template-Id`` / ``X-Agent-Template-Id`` 头。
     if is_enterprise():
-        display_identity = read_agent_identity(channel_context)
+        template_identity = read_agent_identity(channel_context)
         for field, header_name in (
-            ("agent_id", "X-Agent-Identity-Id"),
             ("runtime_template_id", "X-Runtime-Template-Id"),
             ("agent_template_id", "X-Agent-Template-Id"),
         ):
-            value = display_identity.get(field)
+            value = template_identity.get(field)
             if value:
                 headers[header_name] = value
     encoded_ext = encode_internal_header(channel_context.get(METADATA_KEY))
