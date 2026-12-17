@@ -18,10 +18,11 @@ from typing import Any
 import httpx
 from loguru import logger
 
-from agent_gateway.channel_manager.im_platforms.errors import (
-    AttachmentPersistError,
-    persist_downloaded_attachment,
+from agent_gateway.channel_manager.im_platforms.attachment import (
+    AttachmentFileService,
+    attachment_file_info,
 )
+from agent_gateway.channel_manager.im_platforms.errors import AttachmentPersistError
 from agent_gateway.channel_manager.im_platforms.file_types import (
     detect_file_extension,
     get_mime_type,
@@ -38,7 +39,7 @@ class DingTalkFileUploadError(RuntimeError):
         self.code = code
 
 
-class DingTalkFileService:
+class DingTalkFileService(AttachmentFileService):
     """钉钉文件服务，处理文件下载和上传。"""
 
     def __init__(
@@ -65,6 +66,7 @@ class DingTalkFileService:
             api_base: 新版 v1.0 接口域名前缀
             oapi_base: 旧版 media 接口域名前缀
         """
+        super().__init__()
         self._client_id = client_id
         self._get_token = get_token_func
         self._http = http_client
@@ -74,10 +76,6 @@ class DingTalkFileService:
         self._api_base = api_base
         self._oapi_base = oapi_base
         self._signed_upload = signed_upload or self._upload_signed_url
-        self._download_semaphore = asyncio.Semaphore(3)
-        # 附件落盘钩子（Phase 3）：Gateway 下载字节后经 E2A 交给目标 AgentServer 落盘。
-        self._persist_hook: Any = None
-
 
     async def _upload_signed_url(self, url: str, headers: dict[str, str], content: bytes) -> None:
         from urllib.parse import urlsplit
@@ -286,18 +284,6 @@ class DingTalkFileService:
             raise DingTalkFileUploadError("DingTalk did not confirm the group file upload", outcome="unknown")
         return {"dentryId": str(dentry_id), "dentryUuid": dentry_uuid}
 
-    def set_persist_hook(self, hook: Any) -> None:
-        """注入附件落盘钩子 ``async (content, category, filename) -> dict``。"""
-        self._persist_hook = hook
-
-    async def _persist_downloaded_file(
-        self, content: bytes, category: str, filename: str,
-    ) -> dict[str, Any]:
-        """把下载字节落盘（经钩子到 AgentServer，或本地回落），返回 file_info 字段。"""
-        return await persist_downloaded_attachment(
-            self._persist_hook, content, category, filename
-        )
-
     @classmethod
     def _safe_filename(cls, name: str) -> str:
         """生成安全的文件名。"""
@@ -435,14 +421,14 @@ class DingTalkFileService:
 
         try:
             persisted = await self._persist_downloaded_file(content, persist_category, filename)
-            return {
-                "path": persisted["path"],
-                "name": persisted.get("name", filename),
-                "size": len(content),
-                "mime_type": get_mime_type(ext),
-                "download_code": download_code,
-                "file_category": file_category,
-            }
+            return attachment_file_info(
+                persisted,
+                content=content,
+                filename=filename,
+                mime_type=get_mime_type(ext),
+                download_code=download_code,
+                file_category=file_category,
+            )
         except AttachmentPersistError:
             raise
         except Exception as e:  # noqa: BLE001

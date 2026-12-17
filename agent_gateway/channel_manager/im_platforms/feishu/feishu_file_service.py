@@ -9,10 +9,11 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from agent_gateway.channel_manager.im_platforms.errors import (
-    AttachmentPersistError,
-    persist_downloaded_attachment,
+from agent_gateway.channel_manager.im_platforms.attachment import (
+    AttachmentFileService,
+    attachment_file_info,
 )
+from agent_gateway.channel_manager.im_platforms.errors import AttachmentPersistError
 from agent_gateway.common.paths import logger
 
 # 类型别名，用于类型提示
@@ -86,7 +87,7 @@ def is_video_file(file_path: str) -> bool:
     return ext in _VIDEO_EXTENSIONS
 
 
-class FeishuFileService:
+class FeishuFileService(AttachmentFileService):
     """
     飞书文件服务，负责文件的下载与上传。
 
@@ -109,29 +110,10 @@ class FeishuFileService:
             config: 飞书通道配置（FeishuConfig）
             workspace_dir: 工作空间目录
         """
+        super().__init__()
         self._api_client = api_client
         self._config = config
         self._workspace_dir = workspace_dir
-        self._download_semaphore = asyncio.Semaphore(3)  # 限制并发下载数
-        # 附件落盘钩子（Phase 3）：Gateway 下载字节后经 E2A 交给目标 AgentServer
-        # 落盘其注入目录。未注入时回落本地写盘（仅测试 / 无 AgentServer 上下文）。
-        self._persist_hook: Any = None
-
-    def set_persist_hook(self, hook: Any) -> None:
-        """注入附件落盘钩子 ``async (content, category, filename) -> dict``。
-
-        返回形如 ``{"path": ..., "name": ..., "size": ...}`` 的落盘结果；抛错
-        视为附件落盘失败（决策 D6：按可重试错误失败整条消息）。
-        """
-        self._persist_hook = hook
-
-    async def _persist_downloaded_file(
-        self, content: bytes, category: str, local_name: str,
-    ) -> dict[str, Any]:
-        """把下载字节落盘（经钩子到 AgentServer，或本地回落），返回 file_info 字段。"""
-        return await persist_downloaded_attachment(
-            self._persist_hook, content, category, local_name
-        )
 
     # ──────────────────────────────────────────────────────────────────────────
     # 工具方法
@@ -289,22 +271,17 @@ class FeishuFileService:
             local_name = self._generate_local_filename(
                 message_id, file_key, original_name, extension,
             )
-            # 同名去重由落盘侧完成：经钩子（AgentServer 注入目录 unique_upload_path）
-            # 或本地回落（下载目录内重命名）。此处不做依赖 CWD 的无效检查。
             persisted = await self._persist_downloaded_file(file_content, persist_category, local_name)
-            file_path = persisted["path"]
-            logger.info("飞书%s下载成功: %s", label, file_path)
-
-            display_name = original_name or (persisted.get("name", local_name) if prefer_persisted_name else local_name)
-            mime_hint = original_name or local_name
-            return {
-                "path": file_path,
-                "name": display_name,
-                "size": len(file_content),
-                "mime_type": self._guess_mime_type(mime_hint),
-                "file_key": file_key,
-                "file_category": file_category,
-            }
+            logger.info("飞书%s下载成功: %s", label, persisted["path"])
+            return attachment_file_info(
+                persisted,
+                content=file_content,
+                filename=local_name,
+                display_name=original_name or (None if prefer_persisted_name else local_name),
+                mime_type=self._guess_mime_type(original_name or local_name),
+                file_key=file_key,
+                file_category=file_category,
+            )
         except AttachmentPersistError:
             raise
         except Exception as e:  # noqa: BLE001

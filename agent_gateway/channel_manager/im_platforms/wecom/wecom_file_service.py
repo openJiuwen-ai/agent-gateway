@@ -14,10 +14,11 @@ from typing import Any
 
 from loguru import logger
 
-from agent_gateway.channel_manager.im_platforms.errors import (
-    AttachmentPersistError,
-    persist_downloaded_attachment,
+from agent_gateway.channel_manager.im_platforms.attachment import (
+    AttachmentFileService,
+    attachment_file_info,
 )
+from agent_gateway.channel_manager.im_platforms.errors import AttachmentPersistError
 from agent_gateway.channel_manager.im_platforms.file_types import (
     detect_file_extension,
     get_mime_type,
@@ -25,7 +26,7 @@ from agent_gateway.channel_manager.im_platforms.file_types import (
 )
 
 
-class WecomFileService:
+class WecomFileService(AttachmentFileService):
     """企业微信文件服务，处理文件下载和上传。"""
 
     def __init__(
@@ -43,25 +44,11 @@ class WecomFileService:
             download_timeout: 下载超时时间（秒）
             workspace_dir: 工作空间目录
         """
+        super().__init__()
         self._ws_client = ws_client
         self.max_download_size = max_download_size
         self.download_timeout = download_timeout
         self.workspace_dir = workspace_dir
-        self._download_semaphore = asyncio.Semaphore(3)
-        # 附件落盘钩子（Phase 3）：Gateway 下载字节后经 E2A 交给目标 AgentServer 落盘。
-        self._persist_hook: Any = None
-
-    def set_persist_hook(self, hook: Any) -> None:
-        """注入附件落盘钩子 ``async (content, category, filename) -> dict``。"""
-        self._persist_hook = hook
-
-    async def _persist_downloaded_file(
-        self, content: bytes, category: str, filename: str,
-    ) -> dict[str, Any]:
-        """把下载字节落盘（经钩子到 AgentServer，或本地回落），返回 file_info 字段。"""
-        return await persist_downloaded_attachment(
-            self._persist_hook, content, category, filename
-        )
 
     @staticmethod
     def _safe_filename(name: str) -> str:
@@ -76,7 +63,7 @@ class WecomFileService:
         file_category: str = "file",
         filename: str | None = None,
     ) -> dict | None:
-        """下载文件并保存到本地。
+        """下载文件并交给目标 AgentServer 保存。
 
         Args:
             url: 文件下载地址
@@ -136,18 +123,15 @@ class WecomFileService:
                 # 图片/语音/视频使用时间戳命名
                 local_filename = f"{message_id}_{timestamp}{extension}"
 
-            # 保存文件
             persisted = await self._persist_downloaded_file(file_data, file_category, local_filename)
-            file_path = persisted["path"]
-
-            # 构建文件信息
-            file_info = {
-                "path": file_path,
-                "name": original_filename or local_filename,
-                "size": len(file_data),
-                "mime_type": get_mime_type(extension),
-                "file_category": file_category,
-            }
+            file_info = attachment_file_info(
+                persisted,
+                content=file_data,
+                filename=local_filename,
+                display_name=original_filename or local_filename,
+                mime_type=get_mime_type(extension),
+                file_category=file_category,
+            )
 
             logger.info(
                 f"[WecomFileService] 文件下载成功: {file_category}/{local_filename} "

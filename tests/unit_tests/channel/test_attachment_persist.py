@@ -399,3 +399,66 @@ async def test_feishu_file_without_original_name_keeps_local_name(tmp_path):
     assert doc is not None
     assert doc["name"] == "msg-1_file_v3_4"
     assert doc["path"] == "/ws/files/renamed-msg-1_file_v3_4"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("factory", "identifier"),
+    [(_feishu_service, "file_key"), (_dingtalk_service, "download_code")],
+)
+@pytest.mark.parametrize(
+    ("saved_fields", "expected_name"),
+    [
+        ({"name": "renamed", "size": 42, "mime_type": "application/octet-stream", "file_category": "images"}, "renamed"),
+        ({}, "msg_asset.png"),
+    ],
+)
+async def test_image_uses_saved_name_when_available_but_downloaded_size_and_type(
+    tmp_path, factory, identifier, saved_fields, expected_name,
+):
+    service = factory(tmp_path)
+    service._download_with_retry = AsyncMock(return_value=b"data")
+    hook = AsyncMock(return_value={"path": "/ws/images/renamed", **saved_fields})
+    service.set_persist_hook(hook)
+
+    image = await service.download_image("asset", "msg")
+
+    hook.assert_awaited_once_with(b"data", "images", "msg_asset.png")
+    assert image == {
+        "path": "/ws/images/renamed",
+        "name": expected_name,
+        "size": 4,
+        "mime_type": "image/png",
+        identifier: "asset",
+        "file_category": "image",
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("original_name", ["report.pdf", None])
+async def test_wecom_preserves_display_name_and_propagates_persist_failure(
+    tmp_path, monkeypatch, original_name,
+):
+    service = _wecom_service(tmp_path)
+    service._ws_client.download_file = AsyncMock(return_value={"buffer": b"data"})
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service.time",
+        SimpleNamespace(time=lambda: 123.0),
+    )
+    hook = AsyncMock(return_value={"path": "/ws/file/renamed", "name": "renamed"})
+    service.set_persist_hook(hook)
+
+    doc = await service.download_file("url", "key", "msg", filename=original_name)
+
+    local_name = "msg_123000_report.pdf" if original_name else "msg_123000.bin"
+    hook.assert_awaited_once_with(b"data", "file", local_name)
+    assert doc == {
+        "path": "/ws/file/renamed",
+        "name": original_name or local_name,
+        "size": 4,
+        "mime_type": "application/pdf" if original_name else "application/octet-stream",
+        "file_category": "file",
+    }
+    service.set_persist_hook(_failing_hook)
+    with pytest.raises(AttachmentPersistError, match="AgentServer is unavailable"):
+        await service.download_file("url", "key", "msg", filename=original_name)
