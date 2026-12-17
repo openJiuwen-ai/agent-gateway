@@ -37,6 +37,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 
+import requests
+
 from agent_gateway.auth.net import requests_request
 from agent_gateway.common.retry import jittered_delay
 
@@ -47,6 +49,22 @@ CONFIG_URL_ENV = "JIUWENSWARM_CONFIG_URL"
 DEFAULT_CONFIG_URL = "https://aigw.openjiuwen.com/v1/config"
 _DISABLED_VALUES = ("", "off", "none", "false", "0", "disabled")
 REQUEST_TIMEOUT_S = 8.0
+#: Reverse-proxy convention for upstream TLS certificate validation failure.
+_TLS_CERTIFICATE_ERROR_STATUS = 526
+
+
+@dataclass(frozen=True)
+class RemoteConfigError:
+    """Last config-fetch failure classification exposed to `/api/v1/auth/status`."""
+
+    status: int | None = None
+    code: str = ""
+
+
+class _HttpStatusError(Exception):
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"HTTP {status_code}")
+        self.status_code = status_code
 
 
 @dataclass(frozen=True)
@@ -170,6 +188,7 @@ _lock = threading.Lock()
 #: 同一时刻只让一个线程去拉：TTL 一到，并发进来的请求共用这一次，不各发一遍。
 _fetch_lock = threading.Lock()
 _cached: RemoteConfig | None = None
+_last_error: RemoteConfigError | None = None
 _last_failure_at: float = 0.0
 _background_refreshing = False
 #: 第一次拉失败后的冷却期，避免每个请求都去撞一次不通的接口。
@@ -252,14 +271,33 @@ def _backoff(base: float) -> tuple[float, float]:
     return jittered_delay(base), min(base * 2, _RETRY_BACKOFF_MAX_S)
 
 
-def _record_failure() -> None:
-    global _last_failure_at, _retry_after_s, _retry_base_s
+def get_last_error() -> RemoteConfigError | None:
+    """Return the most recent config-fetch failure classification, or None when healthy."""
+    with _lock:
+        return None if _cached is not None else _last_error
+
+
+def _classify_fetch_error(exc: Exception) -> RemoteConfigError:
+    if isinstance(exc, _HttpStatusError):
+        return RemoteConfigError(status=exc.status_code, code=f"http_{exc.status_code}")
+    # Check SSLError before ConnectionError because SSLError subclasses ConnectionError.
+    if isinstance(exc, requests.exceptions.SSLError):
+        return RemoteConfigError(status=_TLS_CERTIFICATE_ERROR_STATUS, code="ssl_error")
+    if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+        return RemoteConfigError(status=0, code="network_error")
+    return RemoteConfigError(status=None, code="invalid_config")
+
+
+def _record_failure(error: RemoteConfigError) -> None:
+    global _last_error, _last_failure_at, _retry_after_s, _retry_base_s
+    _last_error = error
     _last_failure_at = time.time()
     _retry_after_s, _retry_base_s = _backoff(_retry_base_s)
 
 
 def _reset_backoff() -> None:
-    global _last_failure_at, _retry_after_s, _retry_base_s
+    global _last_error, _last_failure_at, _retry_after_s, _retry_base_s
+    _last_error = None
     _last_failure_at = 0.0
     _retry_after_s = 0.0
     _retry_base_s = _RETRY_AFTER_FAILURE_S
@@ -271,11 +309,12 @@ def _fetch(url: str, cached: RemoteConfig | None) -> RemoteConfig | None:
     try:
         response = requests_request("GET", url, headers={"Accept": "application/json"}, timeout=REQUEST_TIMEOUT_S)
         if response.status_code != 200:
-            raise ValueError(f"HTTP {response.status_code}")
+            raise _HttpStatusError(response.status_code)
         config = parse_config(response.json())
     except Exception as exc:  # noqa: BLE001 — 拿不到就用上一份，别让官网抖动把人踢下线
+        classified = _classify_fetch_error(exc)
         with _lock:
-            _record_failure()
+            _record_failure(classified)
         logger.warning(
             "[Auth] 配置接口不可用（%s）：%s",
             "继续用上一次的配置" if cached is not None else "登录功能暂不可用",
