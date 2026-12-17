@@ -170,6 +170,36 @@ async def test_exit_request_is_accepted_by_a_stopped_buffer() -> None:
     assert await buffer.get() is None
 
 
+def test_exit_request_ends_admission_even_without_an_overload() -> None:
+    buffer = WsOutboundBuffer(_budget())
+    buffer.admit(_frame("queued before the exit request"))
+
+    buffer.put_nowait(None)
+
+    # A frame that arrives while the connection is being unregistered is refused, not queued.
+    assert buffer.admit(_frame("late")) is AdmitResult.CLOSED
+    assert buffer.stop_reason == ""
+    assert buffer.rejected_events == 1
+    assert buffer.pending_events == 1
+    assert [buffer.get_nowait() for _ in range(1)] == [_frame("queued before the exit request")]
+
+
+@pytest.mark.asyncio
+async def test_unsent_frames_of_a_round_are_counted_apart_from_the_taken_ones() -> None:
+    buffer = WsOutboundBuffer(_budget(normal_events=3))
+    for text in ("sent", "dropped", "never attempted"):
+        buffer.admit(_frame(text))
+    round_frames = [await buffer.get(), await buffer.get(), await buffer.get()]
+
+    # The writer sent the first frame and stopped before the other two.
+    buffer.finish_round(unsent=2)
+
+    assert buffer.taken_events == 1
+    assert buffer.unsent_events == 2
+    assert buffer.pending_events == 0
+    assert round_frames == [_frame(text) for text in ("sent", "dropped", "never attempted")]
+
+
 def test_unserializable_frame_is_reported_without_stopping_other_frames() -> None:
     buffer = WsOutboundBuffer(_budget())
 

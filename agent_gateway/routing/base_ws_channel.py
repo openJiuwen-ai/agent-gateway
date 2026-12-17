@@ -30,12 +30,12 @@ _BROADCAST_FALLBACK_CHANNEL_IDS: frozenset[str] = frozenset()
 # 继续排队只堆内存。丢弃并告警（停滞 transport 由写停滞看门狗回收，issue #4946）。
 _SEND_QUEUE_MAX_FRAMES = 512
 # 单帧发送的超时上限；调用方在连接收尾等场景下可以传更短的值。
-_SEND_TIMEOUT_SECONDS = 10.0
+SEND_TIMEOUT_SECONDS = 10.0
 _TRACE_LIMIT = 1024
 # _write_frame 的返回值：这一帧处理完后 writer 是否还能继续。
-_WRITE_CONTINUE = 0
-_WRITE_FRAME_DROPPED = 1
-_WRITE_EXIT = 2
+WRITE_CONTINUE = 0
+WRITE_FRAME_DROPPED = 1
+WRITE_EXIT = 2
 
 
 class _TraceFrame(dict):
@@ -471,19 +471,19 @@ class BaseWsChannel(BaseWebChannel):
             for frame in frames:
                 if frame is None:
                     return
-                if await self._write_frame(ws, ws_id, frame) == _WRITE_EXIT:
+                if await self._write_frame(ws, ws_id, frame) == WRITE_EXIT:
                     return
 
     async def _write_frame(
         self, ws: Any, ws_id: str, frame: Any, wire: str | None = None,
-        timeout: float = _SEND_TIMEOUT_SECONDS,
+        timeout: float = SEND_TIMEOUT_SECONDS,
     ) -> int:
         """序列化并发送一帧，返回 writer 是否还能继续。
 
         dict 帧可用调用方在入队时编好的 ``wire``，避免重复序列化；str/bytes
         原样发送。``timeout`` 是这一帧 ``ws.send`` 的最长等待时间。序列化失败
-        返回 ``_WRITE_CONTINUE``、发送超时返回 ``_WRITE_FRAME_DROPPED``，两者都
-        只丢这一帧，不杀 writer；发送异常返回 ``_WRITE_EXIT``。
+        返回 ``WRITE_CONTINUE``、发送超时返回 ``WRITE_FRAME_DROPPED``，两者都
+        只丢这一帧，不杀 writer；发送异常返回 ``WRITE_EXIT``。
         """
         if isinstance(frame, dict):
             try:
@@ -495,7 +495,7 @@ class BaseWsChannel(BaseWebChannel):
                     "[%s] frame serialize failed, dropping ws_id=%s err=%s",
                     self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
                 )
-                return _WRITE_CONTINUE
+                return WRITE_CONTINUE
         else:
             wire = frame
         try:
@@ -513,7 +513,7 @@ class BaseWsChannel(BaseWebChannel):
                 "[%s] ws.send timed out %.1fs, dropping frame ws_id=%s",
                 self.channel_id, timeout, ws_id,
             )
-            return _WRITE_FRAME_DROPPED
+            return WRITE_FRAME_DROPPED
         except Exception as e:
             if isinstance(frame, _TraceFrame):
                 frame.operation.release_delivery(reason="send_failed", count=frame.pending_count)
@@ -527,8 +527,8 @@ class BaseWsChannel(BaseWebChannel):
                     "[%s] writer ws.send error, exiting ws_id=%s err=%s",
                     self.channel_id, ws_id, "redacted" if isinstance(frame, _TraceFrame) else e,
                 )
-            return _WRITE_EXIT
-        return _WRITE_CONTINUE
+            return WRITE_EXIT
+        return WRITE_CONTINUE
 
     def _coalesce(self, first_frame: Any, _queue: "asyncio.Queue") -> list:
         """chunk 合并扩展点，默认保持单帧发送。

@@ -66,9 +66,9 @@ from agent_gateway.enterprise.capabilities.skill_upload.guard import schedule_pe
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing import outbound_policy
 from agent_gateway.routing.base_ws_channel import (
-    _SEND_TIMEOUT_SECONDS,
-    _WRITE_EXIT,
-    _WRITE_FRAME_DROPPED,
+    SEND_TIMEOUT_SECONDS,
+    WRITE_EXIT,
+    WRITE_FRAME_DROPPED,
     BaseWsChannel,
 )
 from agent_gateway.routing.keys import AgentRef, RoutingKey
@@ -781,9 +781,12 @@ class WebChannel(BaseWsChannel):
                 op.delivery_pending = True
             elif result is AdmitResult.NOTICE_DROPPED:
                 op.release_delivery(reason="notice_dropped")
+            elif result is AdmitResult.CLOSED and not buffer.stop_reason:
+                # 连接正在注销，属于正常收尾，不是过载。
+                op.release_delivery(reason="connection_closed")
             else:
                 op.release_delivery(reason=f"outbound_{buffer.stop_reason}")
-        if result in (AdmitResult.OVERLOADED, AdmitResult.CLOSED):
+        if buffer.stop_reason and result in (AdmitResult.OVERLOADED, AdmitResult.CLOSED):
             self._log_outbound_stop(ws, buffer, "frames rejected after the connection stopped")
 
     def _log_outbound_stop(self, ws: Any, buffer: WsOutboundBuffer, detail: str) -> None:
@@ -823,28 +826,35 @@ class WebChannel(BaseWsChannel):
             frames = self._coalesce(data, buffer)
             if getattr(ws, "closed", False):
                 logger.debug("[%s] writer skip on closed ws ws_id=%s", self.channel_id, ws_id)
+                self._finish_write_round(buffer, frames, 0, "connection_closed")
                 return
-            for frame in frames:
+            # 这一轮从 unsent_from 起的帧没有发出，原因记在 unsent_reason。
+            unsent_from, unsent_reason = len(frames), ""
+            for index, frame in enumerate(frames):
                 if frame is None:
+                    buffer.finish_round()
                     return
                 # 停止接纳后，每一帧只能用剩余的排空时间，时限从过载那一刻算起。
-                timeout = _SEND_TIMEOUT_SECONDS
+                timeout = SEND_TIMEOUT_SECONDS
                 if buffer.stop_reason:
                     remaining = buffer.stopped_at + _OUTBOUND_DRAIN_SECONDS - time.monotonic()
                     if remaining <= 0:
+                        unsent_from, unsent_reason = index, "drain_timeout"
                         break
                     timeout = min(timeout, remaining)
                 # 这一轮没有和其他帧合并时，入队时编好的文本才能直接复用。
                 unchanged = frames == [data] and getattr(data, "pending_count", 1) == 1
                 wire = buffer.wire_of(frame) if unchanged else None
                 outcome = await self._write_frame(ws, ws_id, frame, wire, timeout=timeout)
-                if outcome == _WRITE_EXIT:
+                if outcome == WRITE_EXIT:
+                    self._finish_write_round(buffer, frames, index + 1, "send_failed")
                     return
-                if outcome == _WRITE_FRAME_DROPPED:
+                if outcome == WRITE_FRAME_DROPPED:
                     # 单帧都发不出去，说明对端已不再读取：继续发只会越过缺口。
                     buffer.mark_stopped("send_timeout")
+                    unsent_from, unsent_reason = index + 1, "send_timeout"
                     break
-            buffer.finish_round()
+            self._finish_write_round(buffer, frames, unsent_from, unsent_reason)
             if buffer.stop_reason and (
                 buffer.stop_reason == "send_timeout"
                 or buffer.empty()
@@ -853,6 +863,20 @@ class WebChannel(BaseWsChannel):
                 await self._close_stopped_connection(ws, buffer)
                 return
 
+    def _finish_write_round(
+        self, buffer: WsOutboundBuffer, frames: list[Any], unsent_from: int, reason: str,
+    ) -> None:
+        """结束一轮写入：归还预算，并把这一轮里没有发出的帧按 ``reason`` 结清追踪。"""
+        unsent = 0
+        for frame in frames[unsent_from:]:
+            if frame is None:
+                continue
+            unsent += 1
+            operation = getattr(frame, "operation", None)
+            if operation is not None:
+                operation.release_delivery(reason=reason, count=getattr(frame, "pending_count", 1))
+        buffer.finish_round(unsent)
+
     async def _close_stopped_connection(self, ws: Any, buffer: WsOutboundBuffer) -> None:
         """用明确的原因关闭已经停止接纳的连接，让客户端重连并按序号续传。"""
         ws_id = ws._jiuwen_ws_id
@@ -860,7 +884,8 @@ class WebChannel(BaseWsChannel):
             "[web] outbound connection closing ws_id=%s reason=%s code=%d taken_events=%d "
             "unsent_events=%d rejected_events=%d peak_events=%d peak_bytes=%d",
             ws_id, buffer.stop_reason, WS_OVERLOAD_CLOSE_CODE, buffer.taken_events,
-            buffer.pending_events, buffer.rejected_events, buffer.peak_events, buffer.peak_bytes,
+            buffer.pending_events + buffer.unsent_events, buffer.rejected_events,
+            buffer.peak_events, buffer.peak_bytes,
         )
         close = getattr(ws, "close", None)
         if not callable(close):

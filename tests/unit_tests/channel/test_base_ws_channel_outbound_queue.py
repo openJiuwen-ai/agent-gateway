@@ -417,6 +417,107 @@ async def test_drain_time_limit_applies_to_every_frame(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_frame_arriving_after_the_exit_request_is_refused(monkeypatch, caplog):
+    channel = _channel()
+    peer = _Peer()
+    buffer = await _register(channel, peer)
+    operation = _Operation(peer)
+    channel._track_request_trace(peer, operation)
+    monkeypatch.setattr(telemetry, "current_request_trace", lambda: operation)
+    try:
+        # unregister_ws starts by asking the writer to exit.
+        buffer.put_nowait(None)
+
+        with caplog.at_level(logging.WARNING):
+            channel._enqueue_send(peer, _event("chat.final", content="done"))
+            operation.complete()
+
+        assert buffer.stop_reason == ""
+        assert buffer.qsize() == 0
+        assert operation.pending_deliveries == 0
+        assert operation.result == ("incomplete", "connection_closed")
+        # A normal shutdown is not an overload, so nothing is logged as one.
+        assert "outbound buffer stopped" not in caplog.text
+    finally:
+        await channel._shutdown_all_writers()
+
+
+@pytest.mark.asyncio
+async def test_unsent_trailing_frame_is_settled_when_the_drain_time_runs_out(monkeypatch, caplog):
+    from agent_gateway.channel_manager.web import web_connect
+
+    monkeypatch.setattr(web_connect, "_OUTBOUND_DRAIN_SECONDS", 0.1)
+    channel = _channel()
+    peer = _Peer(block=True)
+    buffer = await _register(channel, peer, normal_events=3, reserve_events=0, reserve_bytes=0)
+    operation = _Operation(peer)
+    channel._track_request_trace(peer, operation)
+    monkeypatch.setattr(telemetry, "current_request_trace", lambda: operation)
+    first = {"type": "event", "event": "chat.delta", "payload": {"content": "a"}}
+    trailing = _event("chat.final", content="done")
+    later = {"type": "event", "event": "chat.reasoning", "payload": {"content": "b", "request_id": "other"}}
+    try:
+        channel._enqueue_send(peer, first)
+        channel._enqueue_send(peer, trailing)
+        # The producer is done; only the queued trailing frame still holds the operation open.
+        operation.complete()
+        # The writer is inside the first frame's send when the connection overloads.
+        await asyncio.wait_for(peer.started.wait(), timeout=1)
+        channel._enqueue_send(peer, later)
+        channel._enqueue_send(peer, later)
+        assert buffer.stop_reason == "normal_budget_exhausted"
+        await asyncio.sleep(0.2)
+
+        with caplog.at_level(logging.WARNING):
+            peer.release.set()
+            await _finish_writer(channel, peer)
+
+        # The first frame ends after the drain limit, so the trailing frame of the same round is never sent.
+        assert peer.sent == [first]
+        assert operation.result == ("incomplete", "drain_timeout")
+        assert operation.pending_deliveries == 0
+        assert buffer.taken_events == 1
+        assert buffer.unsent_events == 1
+        # One frame of the round and one still queued were accepted but never sent.
+        assert "unsent_events=2" in caplog.text
+        assert peer.close_requests == [(1013, "Outbound queue normal_budget_exhausted")]
+    finally:
+        await channel._shutdown_all_writers()
+
+
+@pytest.mark.asyncio
+async def test_unsent_trailing_frame_counts_as_unsent_when_a_frame_times_out(monkeypatch, caplog):
+    from agent_gateway.channel_manager.web import web_connect
+
+    # Every write takes longer than the whole drain time, so the first frame is cut off.
+    monkeypatch.setattr(web_connect, "_OUTBOUND_DRAIN_SECONDS", 0.4)
+    channel = _channel()
+    peer = _Peer(delay=0.6)
+    buffer = await _register(channel, peer, normal_events=3, reserve_events=0, reserve_bytes=0)
+    delta = {"type": "event", "event": "chat.delta", "payload": {"content": "a"}}
+    final = _event("chat.final", content="done")
+    try:
+        channel._enqueue_send(peer, delta)
+        channel._enqueue_send(peer, final)
+        channel._enqueue_send(peer, delta)
+        channel._enqueue_send(peer, delta)
+        assert buffer.stop_reason == "normal_budget_exhausted"
+
+        with caplog.at_level(logging.WARNING):
+            await _finish_writer(channel, peer)
+
+        # The first frame times out, so the trailing final of the same round is never attempted.
+        # The timed-out frame was still taken for writing; the final is reported as unsent.
+        assert peer.sent == []
+        assert buffer.taken_events == 1
+        assert buffer.unsent_events == 1
+        assert "unsent_events=2" in caplog.text
+        assert peer.close_requests == [(1013, "Outbound queue normal_budget_exhausted")]
+    finally:
+        await channel._shutdown_all_writers()
+
+
+@pytest.mark.asyncio
 async def test_rejections_after_overload_are_logged_once_per_interval(caplog):
     channel = _channel()
     peer = _Peer(block=True)

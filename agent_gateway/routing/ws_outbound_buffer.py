@@ -75,7 +75,8 @@ class WsOutboundBuffer:
     The writer consumes it like an ``asyncio.Queue``: ``get`` and ``get_nowait``
     hand out frames, ``finish_round`` returns the frames of one write round to
     the budget, and ``put_nowait(None)`` asks the writer to exit once drained.
-    That request needs no free slot, so a full buffer can still be shut down.
+    That request needs no free slot, so a full buffer can still be shut down,
+    and it also ends admission: later frames get ``AdmitResult.CLOSED``.
     A frame counts against the budget until its write round finishes.
 
     ``on_evicted`` receives the data of every optional notice that a critical
@@ -104,6 +105,7 @@ class WsOutboundBuffer:
         self.rejected_events = 0
         self.dropped_notices = 0
         self.taken_events = 0
+        self.unsent_events = 0
         self.peak_events = 0
         self.peak_bytes = 0
 
@@ -144,9 +146,13 @@ class WsOutboundBuffer:
         ``replaceable`` frames are optional notices: they are dropped when the
         ordinary budget is full and make room for a critical frame first.
         """
+        if self._close_requested:
+            # 注销后到达的帧不再接纳，即使这条连接没有过载。
+            self.rejected_events += 1
+            return AdmitResult.CLOSED
         if self._stop_reason:
             self.rejected_events += 1
-            return AdmitResult.CLOSED if self._close_requested else AdmitResult.OVERLOADED
+            return AdmitResult.OVERLOADED
         try:
             wire, size = self.encode(data)
         except (TypeError, ValueError) as exc:
@@ -207,15 +213,24 @@ class WsOutboundBuffer:
                 return item.wire
         return None
 
-    def finish_round(self) -> None:
-        """Give the frames of the finished write round back to the budget."""
-        self.taken_events += len(self._inflight)
+    def finish_round(self, unsent: int = 0) -> None:
+        """Give the frames of the finished write round back to the budget.
+
+        ``unsent`` is the number of frames at the end of the round that the
+        writer stopped before sending. They count as unsent, not as taken.
+        """
+        self.taken_events += len(self._inflight) - unsent
+        self.unsent_events += unsent
         for item in self._inflight:
             self._release(item)
         self._inflight.clear()
 
     def put_nowait(self, item: Any) -> None:
-        """Accept the ``None`` exit request regardless of the remaining budget."""
+        """Accept the ``None`` exit request regardless of the remaining budget.
+
+        Frames already queued are still handed to the writer; frames that
+        arrive afterwards are refused with ``AdmitResult.CLOSED``.
+        """
         if item is not None:
             raise OutboundEncodeError("frames enter through admit()")
         self._close_requested = True
