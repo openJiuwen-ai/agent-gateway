@@ -1598,7 +1598,7 @@ class MessageHandler(ABC):
         self, msg: "Message", intent: str, state: ChannelControlState | None = None,
         *, persist_session: bool = False,
     ) -> str:
-        from copy import deepcopy
+        from dataclasses import replace
 
         value = SessionBindInput(
             self._message_business_context(msg, "session_bind"),
@@ -1610,7 +1610,11 @@ class MessageHandler(ABC):
                 "mode": state.mode.value if state else None,
             },
         )
-        candidate = deepcopy(msg)
+        candidate = replace(
+            msg,
+            params=dict(msg.params or {}),
+            metadata=dict(msg.metadata or {}),
+        )
         binding_state = state
         binding_key = None
         alias_key = None
@@ -1686,6 +1690,13 @@ class MessageHandler(ABC):
                 raise RuntimeError("session binding returned empty session_id")
             if binding_input.intent == "inbound" and binding_key is None:
                 prepare_inbound(binding_input.metadata.get("conversation_id"))
+            if binding_input.intent == "inbound":
+                if candidate.metadata.get("member_name"):
+                    candidate.params["mode"] = "team"
+                else:
+                    candidate.params.setdefault(
+                        "mode", binding_state.mode.value if binding_state else "agent",
+                    )
             if binding_input.intent == "alias" and alias_key is None:
                 external_id = str(binding_input.session_id or "").strip()
                 alias_key = (str(candidate.channel_id or "").strip(), external_id)
