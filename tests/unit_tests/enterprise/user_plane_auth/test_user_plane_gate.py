@@ -299,7 +299,7 @@ class TestAllowedIdentity:
                     "X-Group-Id": "org-b",
                     "X-Bot-Id": "bot-1",
                     "X-Gateway-Id": "gw-1",
-                    "X-Agent-Name": "Agent A",
+                    "X-Runtime-Template-Id": "rt-a",
                     "X-Agent-Template-Id": "agent-a",
                 },
             )
@@ -314,7 +314,7 @@ class TestAllowedIdentity:
         assert identity.extensions["trusted"] is True
         assert identity.extensions["display_trusted"] is True
         assert identity.extensions[GROUPS_KEY] == {"org-a": "org-a", "org-b": "org-b"}
-        assert identity.extensions["agent_identity"] == {"agent_name": "Agent A", "agent_template_id": "agent-a"}
+        assert identity.extensions["agent_identity"] == {"runtime_template_id": "rt-a", "agent_template_id": "agent-a"}
         assert identity.extensions[CREDENTIAL_KEY] == "Bearer t"
 
     @pytest.mark.asyncio

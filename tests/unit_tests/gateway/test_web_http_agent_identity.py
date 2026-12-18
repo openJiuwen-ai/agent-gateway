@@ -56,7 +56,7 @@ def test_http_dispatch_injects_agent_identity(monkeypatch: pytest.MonkeyPatch) -
     }
 
 
-def test_http_dispatch_injects_agent_display_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_http_dispatch_drops_display_identity_keeps_templates(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(dispatch_mod, "is_enterprise", lambda: True)
     monkeypatch.setattr(client_trust, "is_enterprise", lambda: True)
     captured: dict[str, Any] = {}
@@ -96,8 +96,6 @@ def test_http_dispatch_injects_agent_display_identity(monkeypatch: pytest.Monkey
     asyncio.run(_run())
 
     assert captured["metadata"]["agent_identity"] == {
-        "agent_name": "agent_svc_agent",
-        "agent_id": "svc_agent",
         "runtime_template_id": "svc",
         "agent_template_id": "agent",
     }

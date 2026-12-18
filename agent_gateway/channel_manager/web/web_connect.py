@@ -3026,10 +3026,10 @@ class WebChannel(BaseWsChannel):
             ).identity
         _routing = dict(identity.scope)
         setattr(ws, "_web_routing", _routing)
-        # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，
-        # 每条消息再写入 metadata.agent_identity 供 AgentServer 落盘。
+        # 模板引用（Manager 下发的 runtime_template_id/agent_template_id）随连接
+        # 保存，每条消息再写入 metadata.agent_identity 供 AgentServer 消费。
         # 与 HTTP 入口共用同一个信任开关，且仅企业版采信：个人版（含回环与
-        # 显式开启信任开关）不接收展示身份，metadata 与 REST 透传均不携带。
+        # 显式开启信任开关）不接收模板引用，metadata 与 REST 透传均不携带。
         if identity.extensions["display_trusted"]:
             setattr(ws, "_web_agent_identity", dict(identity.extensions["agent_identity"]))
         if is_enterprise() and not _routing.get("bot_id"):

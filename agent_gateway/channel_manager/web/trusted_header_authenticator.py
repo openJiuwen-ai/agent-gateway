@@ -7,9 +7,9 @@
 客户端声明的头不会被标成已验证。
 
 - HTTP：来源被 ``GATEWAY_WEB_HTTP_TRUST_CLIENT_HEADERS`` 信任时取 ``X-User-Id`` 与路由身份；
-  展示身份另要求企业版。
+  模板引用另要求企业版。
 - WS：握手绑定值优先（空串也算绑定），否则 query ``user_id`` 优先于 ``X-User-Id`` 头；
-  路由身份取 query 的 ``group_id`` / ``bot_id`` / ``gateway_id``，不看开关；展示身份另要求
+  路由身份取 query 的 ``group_id`` / ``bot_id`` / ``gateway_id``，不看开关；模板引用另要求
   企业版且来源被信任。
 """
 
@@ -31,8 +31,6 @@ _TENANT_HEADERS = (
     ("gateway_id", "X-Gateway-Id"),
 )
 _AGENT_HEADERS = (
-    ("agent_name", "X-Agent-Name"),
-    ("agent_id", "X-Agent-Identity-Id"),
     ("runtime_template_id", "X-Runtime-Template-Id"),
     ("agent_template_id", "X-Agent-Template-Id"),
 )
@@ -110,8 +108,8 @@ class TrustedHeaderAuthenticator:
                 {key: read_header_value(request.headers, name) for key, name in _TENANT_HEADERS}
             )
             if self._is_enterprise():
-                # 展示身份是企业版能力：个人版入口不采信（回环或显式开启信任开关
-                # 只影响路由身份，展示身份仍不下发）。
+                # 模板引用是企业版能力：个人版入口不采信（回环或显式开启信任开关
+                # 只影响路由身份，模板引用仍不下发）。
                 agent_identity = normalize_agent_identity(
                     {key: read_header_value(request.headers, name) for key, name in _AGENT_HEADERS}
                 )
