@@ -47,9 +47,11 @@ REFRESH_RETRY_AFTER_FAILURE_S = 30.0
 
 @dataclass(frozen=True)
 class _RefreshFailure:
+    #: 最近一次失败的时间，只用来算冷却
     at: float
-    #: True = refresh_token 被明确拒绝；False = 登录服务暂时不可用，凭据不一定失效
-    rejected: bool
+    #: refresh_token 被明确拒绝时的那份 id_token，没被拒绝过是 ``None``。凭据换了（另一个进程
+    #: 续好了）就对不上，拒绝自动作废；同一份凭据之后再遇到临时故障，不会把它冲掉。
+    rejected_token: str | None
 
     def cooling(self) -> bool:
         return time.time() - self.at < REFRESH_RETRY_AFTER_FAILURE_S
@@ -210,18 +212,20 @@ class AuthService:
         """
         if not session_id:
             return
+        session = self._store.get(session_id)
         self._store.remove(session_id)
         self._refresh_failures.pop(session_id, None)
-        # 清掉模型目录，避免下一个用户看到上一个用户的模型
-        from agent_gateway.auth.model_catalog import clear_cache
+        if session is not None:
+            # 先删会话再清目录：在途的目录请求提交前会核对会话，顺序反了它会把目录写回来
+            from agent_gateway.auth.model_catalog import clear_cache
 
-        clear_cache()
+            clear_cache(session.user_id)
 
     def refresh_model_catalog(self, session_id: str | None = None) -> int:
-        from agent_gateway.auth.model_catalog import refresh
+        from agent_gateway.auth.model_catalog import prefetch
 
         try:
-            return len(refresh(session_id, service=self))
+            return prefetch(session_id, service=self)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[Auth] 刷新模型目录失败: %s", exc)
             return 0
@@ -245,8 +249,16 @@ class AuthService:
         session = self.resolve_session(session_id)
         if session is None or not session.credential.is_expired():
             return session
+        return None if self._refresh_rejected(session) else session
+
+    def _refresh_rejected(self, session: AuthSession) -> bool:
         failure = self._refresh_failures.get(session.session_id)
-        return None if failure is not None and failure.rejected else session
+        return failure is not None and failure.rejected_token == session.credential.id_token
+
+    def temporarily_unavailable(self, session_id: str | None) -> bool:
+        """token 过期了、这会儿也续不上，但登录没有失效：该提示稍后重试，不是重新登录。"""
+        session = self.listable_session(session_id)
+        return session is not None and session.credential.is_expired()
 
     def refresh_due(self, session: AuthSession) -> bool:
         """token 该续了，而且不在失败冷却期里。"""
@@ -271,10 +283,13 @@ class AuthService:
         session = self.resolve_session(session_id)
         if session is None:
             return {**base, "islogin": False, "userId": None}
-        session = self.ensure_fresh(session)
-        if session is None:
+        fresh = self.ensure_fresh(session)
+        if fresh is None:
+            if self.temporarily_unavailable(session_id):
+                # 不能报 expired：页面收到后会丢掉本地会话，登录服务恢复了也得重新登录
+                return {**base, "islogin": True, "credentialUnavailable": True, **session.public_view()}
             return {**base, "islogin": False, "userId": None, "expired": True}
-        return {**base, "islogin": True, **session.public_view()}
+        return {**base, "islogin": True, **fresh.public_view()}
 
     def ensure_fresh(self, session: AuthSession, *, blocking: bool = True) -> AuthSession | None:
         """返回凭据可用的会话；过期且续不了返回 ``None``。
@@ -308,6 +323,9 @@ class AuthService:
         拿到锁后**重新读一次会话**做双重检查：排队期间往往已经有人刷好了，重读还会按 mtime
         同步磁盘，另一个进程（AgentServer）刚刷过也能发现。
 
+        返回 ``None`` 有两种情况，要区分就看 :meth:`temporarily_unavailable`：登录失效，或者
+        token 过期了而登录服务暂时不可用。
+
         续期失败时旧 id_token 没过期就照常返回，并且冷却期内不再去续。已经过期的不受冷却限制：
         发消息、查登录状态都要靠它，登录服务一恢复就该能用。``ahead_s``：离过期不到这么久才真的去续。
         """
@@ -322,15 +340,28 @@ class AuthService:
             if failure is not None and failure.cooling() and not current.credential.is_expired():
                 return current
 
-            rejected = True
+            rejected_token = failure.rejected_token if failure is not None else None
             try:
                 refreshed = self._flow.refresh(current.credential)
+                if refreshed is None:
+                    rejected_token = current.credential.id_token
             except OAuthError:
-                refreshed, rejected = None, False
+                refreshed = None
             if refreshed is None:
-                self._refresh_failures[current.session_id] = _RefreshFailure(time.time(), rejected)
+                # 两个进程可能同时拿同一个 refresh_token 去续：对方先续成，这边就会被拒绝。重新读一次
+                # 会话，已经续好了就用新的，不能误报登录过期
+                latest = self._store.get(current.session_id)
+                if latest is None:
+                    return None
+                if not latest.credential.expires_within(ahead_s):
+                    return latest
+                self._refresh_failures[current.session_id] = _RefreshFailure(time.time(), rejected_token)
                 if current.credential.is_expired():
-                    logger.info("[Auth] 凭据已过期且无法续期，需要重新登录 user=%s", mask(current.user_id))
+                    logger.info(
+                        "[Auth] 凭据已过期且无法续期，%s user=%s",
+                        "需要重新登录" if self._refresh_rejected(current) else "登录服务暂时不可用",
+                        mask(current.user_id),
+                    )
                     return None
                 return current
             self._refresh_failures.pop(current.session_id, None)
@@ -381,6 +412,11 @@ def reset_auth_service_for_test(service: AuthService | None = None) -> None:
 
 
 class ModelAuthRequired(Exception):
+    """拿不到可用的登录凭据。``reason``：
+
+    * ``not_logged_in`` / ``session_expired`` —— 要（重新）登录
+    * ``login_unavailable`` —— 登录没失效，只是 token 过期了还没续上，稍后重试即可
+    """
 
     def __init__(self, message: str, reason: str = "not_logged_in") -> None:
         super().__init__(message)
@@ -405,6 +441,8 @@ def live_session(
         raise ModelAuthRequired("请先登录后再使用该模型", "not_logged_in")
     fresh = service.ensure_fresh(session, blocking=allow_refresh)
     if fresh is None:
+        if service.temporarily_unavailable(session_id):
+            raise ModelAuthRequired("登录凭据暂时无法续期，请稍后重试", "login_unavailable")
         raise ModelAuthRequired("登录已过期，请重新登录", "session_expired")
     return fresh
 

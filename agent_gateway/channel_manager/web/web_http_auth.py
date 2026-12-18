@@ -326,8 +326,14 @@ def register_auth_routes(
             session = service.resolve_session(session_id)
             # 没登录 / 已过期时不能拿缓存充数：这些模型此刻用不了，
             # 报出去会和 models.list（那边已经正确剔掉了）自相矛盾。
-            if session is None or service.ensure_fresh(session) is None:
+            if session is None:
                 return None, whitelist_applied
+            if service.ensure_fresh(session) is None:
+                if not service.temporarily_unavailable(session_id):
+                    return None, whitelist_applied
+                # 登录没失效、只是暂时续不上：和 models.list 一样列本地目录
+                cached = get_models(session_id, allow_refresh=False, service=service)
+                return [model.to_dict() for model in cached], whitelist_applied
             return [model.to_dict() for model in get_models(session_id, service=service)], whitelist_applied
 
         models, whitelist_applied = await run_in_threadpool(_load)
@@ -369,7 +375,7 @@ def register_auth_routes(
                 lambda: fetch_quota(resolve_id_token(session_id, service=service), config)
             )
         except ModelAuthRequired as error:
-            return _error(str(error), error.reason, 401)
+            return _error(str(error), error.reason, 503 if error.reason == "login_unavailable" else 401)
         except ApigError as error:
             logger.warning("[Auth] 额度查询失败 code=%s: %s", error.code, error)
             status = 401 if error.code == "session_expired" else 502
