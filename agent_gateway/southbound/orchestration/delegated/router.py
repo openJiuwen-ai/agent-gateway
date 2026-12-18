@@ -11,6 +11,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,8 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
 from agent_gateway.common.request_identity import web_routing_identity
+from agent_gateway.extensions_v2.business_models import AuthorizationInput, Authorized, BusinessContext, Rejected
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.southbound.control.interfaces import TargetControl, TargetRequest
 from agent_gateway.southbound.control.runtime import (
     FatalRouteError,
@@ -506,11 +509,62 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={},
         )
 
+    async def _authorize_business(self, envelope: E2AEnvelope) -> tuple[str, str, str] | None:
+        ctx = envelope.channel_context if isinstance(envelope.channel_context, dict) else {}
+        routing = web_routing_identity(ctx)
+        principal = routing.get("user_id") or envelope.user_id or None
+        context = BusinessContext(
+            protocol=str(envelope.channel or "web"),
+            phase="authorization",
+            principal_id=principal,
+            tenant_id=routing.get("group_id"),
+            session_id=envelope.session_id,
+            provenance="transport" if principal else "anonymous",
+            attributes={"routing": dict(routing)},
+        )
+        pending = AuthorizationInput(
+            context,
+            str(envelope.method or ""),
+            {"session_id": envelope.session_id, "params": deepcopy(envelope.params)},
+        )
+        expected = deepcopy(pending)
+        authorized_identity = None
+        native_called = False
+        native_error = None
+
+        async def native(current: AuthorizationInput) -> Authorized | Rejected:
+            nonlocal authorized_identity, native_called, native_error
+            if current != expected:
+                return Rejected("FORBIDDEN", "authorization does not match the pending action")
+            if not native_called:
+                native_called = True
+                try:
+                    authorized_identity = await self._authorize(envelope)
+                except BaseException as exc:
+                    native_error = exc
+                    raise
+            if native_error is not None:
+                raise native_error
+            return Authorized()
+
+        decision = await invoke_business("gateway.authorization_decide", pending, native)
+        if native_error is not None:
+            raise native_error
+        if isinstance(decision, Rejected):
+            raise FatalRouteError(decision.message, code=decision.code)
+        if (
+            pending != expected
+            or expected.action != str(envelope.method or "")
+            or expected.resource != {"session_id": envelope.session_id, "params": envelope.params}
+        ):
+            raise FatalRouteError("authorization does not match the pending action", code="FORBIDDEN")
+        return authorized_identity
+
     async def _send_request_native(
         self, envelope: E2AEnvelope, *, timeout: float | None = None,
     ) -> AgentResponse:
         self._ensure_connected()
-        authorized_identity = await self._authorize(envelope)
+        authorized_identity = await self._authorize_business(envelope)
         if envelope.method == "acp.tool_response":
             params = envelope.params or {}
             key = (
@@ -703,7 +757,7 @@ class DelegatedRouter(SouthboundAgentClient):
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
         self._ensure_connected()
-        authorized_identity = await self._authorize(envelope)
+        authorized_identity = await self._authorize_business(envelope)
         if _is_heartbeat_envelope(envelope):
             yield AgentResponseChunk(
                 request_id=str(envelope.request_id or ""),
