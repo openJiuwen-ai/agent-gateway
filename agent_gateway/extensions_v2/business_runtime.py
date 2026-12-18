@@ -49,6 +49,17 @@ class Invocation:
         return await self.task
 
 
+@dataclass
+class _CancelReceipt:
+    """Private mutable outcome shared by parent and copied task contexts."""
+
+    value: Any = None
+    result: Any = None
+
+
+_CANCEL_RECEIPT: ContextVar[_CancelReceipt | None] = ContextVar("gateway_cancel_receipt", default=None)
+
+
 _CURRENT: ContextVar[Invocation | None] = ContextVar("gateway_business_invocation", default=None)
 _HANDLER_OWNER: ContextVar[tuple[Any, Any] | None] = ContextVar("gateway_business_handler_owner", default=None)
 
@@ -164,6 +175,10 @@ async def invoke_business(
             result = Rejected("FORBIDDEN", "authorized resource cannot be modified")
         if not validate_result(event_type, result):
             result = Rejected("INTERNAL_ERROR", "invalid business result")
+        receipt = _CANCEL_RECEIPT.get()
+        if event_type == "gateway.southbound_cancel" and receipt is not None:
+            receipt.value = value
+            receipt.result = result
         return result
     finally:
         invocation.active = False
