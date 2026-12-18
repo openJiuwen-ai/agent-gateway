@@ -479,8 +479,8 @@ async def test_rewritten_method_params_and_direct_bound_session(boundary, prompt
     await b.request("future.method")
     assert authorized[0].action == ("session/prompt" if prompt else "session/new")
     assert authorized[0].resource == {"session_id": "routed"}
-    b.bind.assert_not_called()
-    assert not b.bridge._known_sessions_for(b.ws)
+    b.bind.assert_called_once_with("bound", b.ws)
+    assert b.bridge._known_sessions_for(b.ws) == {"bound"}
     if prompt:
         assert b.messages[0].session_id == "bound"
         assert b.messages[0].params["sessionId"] == "bound"

@@ -401,10 +401,12 @@ class AcpGatewayBridge:
         async def bind(current):
             if current.intent != method:
                 return Rejected("NOT_SUPPORTED", "ACP binding intent cannot be changed")
-            self._bind_session(ws, current.session_id)
             return BoundSession(current.session_id, created=method == "session/new")
 
-        return await self._decide("gateway.session_bind_decide", value, bind)
+        result = await self._decide("gateway.session_bind_decide", value, bind)
+        if isinstance(result, BoundSession):
+            self._bind_session(ws, result.session_id)
+        return result
 
     async def _authorize_request(
         self, owner: Any, method: str, params: dict[str, Any],
