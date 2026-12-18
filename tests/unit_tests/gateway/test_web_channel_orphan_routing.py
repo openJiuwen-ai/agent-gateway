@@ -498,6 +498,173 @@ async def test_orphan_delta_delivered_to_new_ws() -> None:
     assert "runtime.history_required" not in str(frame)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", [EventType.CHAT_DELTA, EventType.CHAT_FINAL])
+async def test_claimed_lineage_keeps_delivering_after_grace_window(event_type) -> None:
+    """已认领谱系不随认领宽限期过期：后继在线时继续收到原请求的在途输出。"""
+    channel = _make_channel()
+    successor = _FakeWs("ws-new")
+    rk = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
+    )
+    channel._clients_by_key[rk] = [successor]
+    _bind_lineage(channel, "ws-old", successor, "sess-1", user_id="u1")
+    channel._detached_origins["ws-old"].expires_at = 0.0
+    calls = await _capture_broadcast(channel)
+    msg = _chat_final_msg(ws_id="ws-old")
+    msg.event_type = event_type
+
+    await channel.send(msg)
+
+    assert len(calls) == 1
+    frame, clients = calls[0]
+    assert clients == {successor}
+    assert frame["event"] == event_type.value
+
+
+@pytest.mark.asyncio
+async def test_claimed_lineage_res_delivers_after_grace_window() -> None:
+    channel = _make_channel()
+    successor = _FakeWs("ws-new")
+    rk = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
+    )
+    channel._clients_by_key[rk] = [successor]
+    _bind_lineage(channel, "ws-old", successor, "sess-1", user_id="u1")
+    channel._detached_origins["ws-old"].expires_at = 0.0
+    calls = await _capture_broadcast(channel)
+
+    await channel.send(Message(
+        id="req-old",
+        type="res",
+        channel_id="web",
+        session_id="sess-1",
+        params={},
+        timestamp=time.time(),
+        ok=True,
+        payload={"data": 1},
+        metadata={"ws_id": "ws-old"},
+    ))
+
+    assert len(calls) == 1
+    _, clients = calls[0]
+    assert clients == {successor}
+
+
+@pytest.mark.asyncio
+async def test_pruning_expired_origins_keeps_claimed_lineage() -> None:
+    channel = _make_channel()
+    successor = _FakeWs("ws-new")
+    rk = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
+    )
+    channel._clients_by_key[rk] = [successor]
+    _bind_lineage(channel, "ws-old", successor, "sess-1", user_id="u1")
+    channel._detached_origins["ws-old"].expires_at = 0.0
+
+    other = _FakeWs("ws-other")
+    other._web_connection_user_id = "u2"
+    other._web_registered_at = 3.0
+    channel._remember_detached_origin(other, {"sess-2"})
+
+    assert "ws-old" in channel._detached_origins
+    calls = await _capture_broadcast(channel)
+    await channel.send(_chat_final_msg(ws_id="ws-old"))
+    assert len(calls) == 1
+    _, clients = calls[0]
+    assert clients == {successor}
+
+
+@pytest.mark.asyncio
+async def test_claimed_lineage_chain_delivers_to_final_successor_after_expiry() -> None:
+    channel = _make_channel()
+    first = _FakeWs("ws-1")
+    second = _FakeWs("ws-2")
+    rk = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
+    )
+    channel._clients_by_key[rk] = [second]
+    _bind_lineage(channel, "ws-old", first, "sess-1", user_id="u1")
+    channel._detached_origins["ws-old"].expires_at = 0.0
+    channel._ws_by_id.pop("ws-1", None)
+    channel._ws_by_id["ws-2"] = second
+    second._web_connection_user_id = "u1"
+    second._web_registered_at = 3.0
+
+    channel._remember_detached_origin(first, {"sess-1"})
+    channel._claim_detached_origin(second, "sess-1")
+    assert channel._detached_origins["ws-1"].successor_ws_id == "ws-2"
+    channel._detached_origins["ws-1"].expires_at = 0.0
+
+    calls = await _capture_broadcast(channel)
+    await channel.send(_chat_final_msg(ws_id="ws-old"))
+    assert len(calls) == 1
+    _, clients = calls[0]
+    assert clients == {second}
+
+
+@pytest.mark.asyncio
+async def test_detached_origin_capacity_drops_unresolvable_before_live_lineage(monkeypatch) -> None:
+    from agent_gateway.channel_manager.web import web_connect as web_connect_mod
+
+    monkeypatch.setattr(web_connect_mod, "_WEB_DETACHED_ORIGINS_KEPT", 2)
+    channel = _make_channel()
+    successor = _FakeWs("ws-new")
+    rk = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="agent", id="default"), session_id="sess-1",
+    )
+    channel._clients_by_key[rk] = [successor]
+    _bind_lineage(channel, "ws-old", successor, "sess-1", user_id="u1")
+    channel._detached_origins["ws-old"].expires_at = 0.0
+
+    dead = _FakeWs("ws-dead")
+    dead._web_connection_user_id = "u2"
+    dead._web_registered_at = 1.0
+    channel._remember_detached_origin(dead, {"sess-2"})
+    channel._detached_origins["ws-dead"].successor_ws_id = "gone"
+
+    newcomer = _FakeWs("ws-3")
+    newcomer._web_connection_user_id = "u1"
+    newcomer._web_registered_at = 3.0
+    channel._remember_detached_origin(newcomer, {"sess-1"})
+
+    assert "ws-old" in channel._detached_origins
+    assert "ws-3" in channel._detached_origins
+    assert "ws-dead" not in channel._detached_origins
+    calls = await _capture_broadcast(channel)
+    await channel.send(_chat_final_msg(ws_id="ws-old"))
+    assert len(calls) == 1
+    _, clients = calls[0]
+    assert clients == {successor}
+
+
+@pytest.mark.asyncio
+async def test_detached_origin_capacity_keeps_newer_record(monkeypatch) -> None:
+    from agent_gateway.channel_manager.web import web_connect as web_connect_mod
+
+    monkeypatch.setattr(web_connect_mod, "_WEB_DETACHED_ORIGINS_KEPT", 2)
+    channel = _make_channel()
+    for index, ws_id in enumerate(("ws-a", "ws-b", "ws-c"), start=1):
+        ws = _FakeWs(ws_id)
+        ws._web_connection_user_id = "u1"
+        ws._web_registered_at = float(index)
+        channel._remember_detached_origin(ws, {"sess-1"})
+
+    assert set(channel._detached_origins) == {"ws-b", "ws-c"}
+    dropped = _FakeWs("ws-d")
+    dropped._web_connection_user_id = "u1"
+    dropped._web_registered_at = 4.0
+    channel._remember_detached_origin(dropped, {"sess-1"})
+
+    # 新记录不会被下一次断连立即挤出；淘汰按插入顺序选择更早的记录。
+    assert set(channel._detached_origins) == {"ws-c", "ws-d"}
+
+
 async def test_live_request_ws_still_receives() -> None:
     """发起连接仍在：事件仍精确投递到该物理连接（行为不变）。"""
     channel = _make_channel()
