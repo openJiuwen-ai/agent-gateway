@@ -51,9 +51,11 @@ _FALLBACK_TOKEN_TTL_S = 3600.0
 
 class OAuthError(Exception):
 
-    def __init__(self, message: str, code: str = "oauth_error") -> None:
+    def __init__(self, message: str, code: str = "oauth_error", *, retryable: bool = False) -> None:
         super().__init__(message)
         self.code = code
+        #: 网络不通、限流、服务端 5xx、配置还没拉到：过一会儿可能就好，不代表凭据失效
+        self.retryable = retryable
 
 
 def mask(value: str | None) -> str:
@@ -426,7 +428,11 @@ class AccountKitFlow:
         return None
 
     def refresh(self, credential: Credential) -> Credential | None:
-        """用 refresh_token 续期。拿不到新凭据返回 ``None``，由调用方引导重新登录。"""
+        """用 refresh_token 续期。
+
+        被明确拒绝返回 ``None``，由调用方引导重新登录；登录服务暂时不可用时抛
+        ``retryable`` 的 :class:`OAuthError`——那不代表凭据失效，不能当成要重新登录。
+        """
         if not credential.refresh_token:
             return None
         try:
@@ -436,6 +442,8 @@ class AccountKitFlow:
             return _outcome_from_token_response(payload, credential.refresh_token).credential
         except OAuthError as error:
             logger.warning("[Auth] 续期失败 (%s): %s", error.code, error)
+            if error.retryable:
+                raise
             return None
 
     def _ensure_exchange_available(self) -> None:
@@ -449,6 +457,8 @@ class AccountKitFlow:
             raise OAuthError(
                 "未配置 token 交换服务（配置接口没下发 login.exchange_url）",
                 "exchange_not_configured",
+                # 多半是配置接口超时还没拉到配置，不代表 refresh_token 失效
+                retryable=True,
             )
 
     def _token_request(self, form: dict[str, str]) -> dict[str, Any]:
@@ -466,7 +476,7 @@ class AccountKitFlow:
             )
         except Exception as exc:  # noqa: BLE001 — 网络层异常统一转业务错误
             logger.warning("[Auth] token 交换服务不可达: %s", exc)
-            raise OAuthError("无法连接登录服务，请检查网络后重试", "oauth_network_error") from exc
+            raise OAuthError("无法连接登录服务，请检查网络后重试", "oauth_network_error", retryable=True) from exc
 
         try:
             payload = response.json()
@@ -484,5 +494,6 @@ class AccountKitFlow:
             raise OAuthError(
                 f"换取登录凭据失败（HTTP {response.status_code}{f'，{error}' if error else ''}）",
                 "oauth_token_exchange_failed",
+                retryable=response.status_code == 429 or response.status_code >= 500,
             )
         return payload

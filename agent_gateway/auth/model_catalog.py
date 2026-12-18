@@ -19,13 +19,14 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from agent_gateway.auth.remote_config import get_config as get_remote_config
 from agent_gateway.auth.service import (
     AuthService,
     ModelAuthRequired,
     get_auth_service,
+    live_session,
     resolve_id_token,
 )
 
@@ -46,6 +47,9 @@ _memo: dict[str, Any] | None = None
 _last_discovery_failure_at: float = 0.0
 #: 发现失败后的冷却期。APIG 不通时，不冷却的话每次 models.list 都要再撞一次
 _DISCOVERY_RETRY_AFTER_FAILURE_S = 30.0
+#: 正在后台同步的会话，同一会话同时只跑一个
+_syncing: set[str] = set()
+_updated_listeners: list[Callable[[], None]] = []
 
 
 def model_whitelist(allow_refresh: bool = True) -> set[str] | None:
@@ -200,23 +204,15 @@ def refresh(session_id: str | None = None, *, service: AuthService | None = None
     return models
 
 
-def get_models(
-    session_id: str | None = None, allow_refresh: bool = True, *, service: AuthService | None = None,
-) -> list[LoginModel]:
-    """当前可用的登录模型。缓存优先，过期后台式刷新（失败继续用旧的）。
+def _discovery_cooling() -> bool:
+    with _lock:
+        return time.time() - _last_discovery_failure_at < _DISCOVERY_RETRY_AFTER_FAILURE_S
 
-    未登录时返回空列表——这个函数在很多热路径上被调用，不该抛异常。
 
-    **活动没在跑就一个都不给**，哪怕本地还留着上次的目录缓存：配置拉不到（或
-    ``is_effective=false``）时登录接口已经 404、界面也不显示入口，模型下拉里却还列着
-    一批选了就 401 的模型，是自相矛盾的。这一条同时管住了所有下游——models.list、
-    模型缓存、请求级凭据透传都从这里取。
-    """
+def _load_cached() -> tuple[list[LoginModel], bool]:
+    """本地缓存的目录和它是否还新鲜，不发网络请求。"""
     global _memo
 
-    config = get_remote_config(allow_refresh)
-    if config is None or not config.is_effective:
-        return []
     # 多进程：Gateway 登录后写缓存，AgentServer 另一个进程要读到。所以 memo 除了
     # 看 TTL，还要看缓存文件 mtime 变没变——文件更新了就重新读，不然登录前启动的
     # 进程会一直用空列表。
@@ -231,30 +227,110 @@ def get_models(
         and time.time() - memo["fetched_at"] < _CACHE_TTL_S
         and memo.get("mtime") == disk_mtime
     ):
-        return list(memo["models"])
+        return list(memo["models"]), True
 
     cached = _read_cache()
-    cached_models = [LoginModel.from_dict(item) for item in cached.get("models") or []]
-    cached_models = [model for model in cached_models if model.model_name]
+    models = [LoginModel.from_dict(item) for item in cached.get("models") or []]
+    models = [model for model in models if model.model_name]
     fetched_at = float(cached.get("fetched_at") or 0.0)
-    fresh = cached_models and time.time() - fetched_at < _CACHE_TTL_S
-
+    fresh = bool(models) and time.time() - fetched_at < _CACHE_TTL_S
     if fresh:
         with _lock:
-            _memo = {"models": cached_models, "fetched_at": fetched_at, "mtime": disk_mtime}
-        return list(cached_models)
+            _memo = {"models": models, "fetched_at": fetched_at, "mtime": disk_mtime}
+    return list(models), fresh
 
-    if not allow_refresh:
-        return list(cached_models)
+
+def get_models(
+    session_id: str | None = None, allow_refresh: bool = True, *, service: AuthService | None = None,
+) -> list[LoginModel]:
+    """当前可用的登录模型。缓存优先，过期后台式刷新（失败继续用旧的）。
+
+    未登录时返回空列表——这个函数在很多热路径上被调用，不该抛异常。
+
+    **活动没在跑就一个都不给**，哪怕本地还留着上次的目录缓存：配置拉不到（或
+    ``is_effective=false``）时登录接口已经 404、界面也不显示入口，模型下拉里却还列着
+    一批选了就 401 的模型，是自相矛盾的。这一条同时管住了所有下游——models.list、
+    模型缓存、请求级凭据透传都从这里取。
+    """
+    config = get_remote_config(allow_refresh)
+    if config is None or not config.is_effective:
+        return []
+    cached_models, fresh = _load_cached()
+    if fresh or not allow_refresh or _discovery_cooling():
+        return cached_models
+    return refresh(session_id, service=service) or cached_models
+
+
+def register_updated_listener(listener: Callable[[], None]) -> Callable[[], None]:
+    """后台同步改变了可列出的登录模型时回调，返回注销函数。
+
+    回调跑在后台线程上，要回事件循环的自己用 ``call_soon_threadsafe``。
+    """
     with _lock:
-        cooling = time.time() - _last_discovery_failure_at < _DISCOVERY_RETRY_AFTER_FAILURE_S
-    if cooling:
-        return list(cached_models)
+        _updated_listeners.append(listener)
 
-    refreshed = refresh(session_id, service=service)
-    if refreshed:
-        return refreshed
-    return list(cached_models)
+    def unregister() -> None:
+        with _lock:
+            if listener in _updated_listeners:
+                _updated_listeners.remove(listener)
+
+    return unregister
+
+
+def _listable_models(session_id: str, service: AuthService) -> list[LoginModel]:
+    if service.listable_session(session_id) is None:
+        return []
+    return get_models(session_id, allow_refresh=False, service=service)
+
+
+def _sync_needed(session_id: str, service: AuthService) -> bool:
+    session = service.resolve_session(session_id)
+    if session is None:
+        return False
+    config = get_remote_config(False)
+    if config is None:
+        return True
+    if not config.is_effective:
+        return False
+    if service.refresh_due(session):
+        return True
+    # 过期的 token 拉不了目录，等冷却过了先续期
+    return not session.credential.is_expired() and not _load_cached()[1] and not _discovery_cooling()
+
+
+def _sync_in_background(session_id: str, service: AuthService, listed: list[LoginModel]) -> None:
+    """后台补拉配置、续 token、刷新目录；结果和 ``listed`` 不一样时通知监听方。"""
+    with _lock:
+        if session_id in _syncing:
+            return
+        _syncing.add(session_id)
+
+    def _run() -> None:
+        current = listed
+        try:
+            config = get_remote_config()
+            if config is not None and config.is_effective:
+                try:
+                    live_session(session_id, service=service)
+                    get_models(session_id, service=service)
+                except ModelAuthRequired as exc:
+                    logger.info("[Auth] 后台同步登录模型跳过：%s（%s）", exc, exc.reason)
+            current = _listable_models(session_id, service)
+        except Exception:  # noqa: BLE001 — 后台线程没人接异常，下次读列表会再试
+            logger.warning("[Auth] 后台同步登录模型异常", exc_info=True)
+        finally:
+            with _lock:
+                _syncing.discard(session_id)
+                listeners = list(_updated_listeners)
+        if [m.to_dict() for m in current] == [m.to_dict() for m in listed]:
+            return
+        for listener in listeners:
+            try:
+                listener()
+            except Exception:  # noqa: BLE001 — 一个监听方出错不影响其他监听方
+                logger.warning("[Auth] 登录模型更新通知失败", exc_info=True)
+
+    threading.Thread(target=_run, name="auth-catalog-sync", daemon=True).start()
 
 
 def login_model_settings(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -349,12 +425,37 @@ def list_login_model_entries(
     except ModelAuthRequired as exc:
         logger.debug("[Auth] 登录模型凭据不可用: %s", exc)
         return []
+    return _build_entries(get_models(session_id, allow_refresh), config.invoke_base_url)
+
+
+def list_login_model_entries_nowait(session_id: str | None) -> list[dict[str, Any]]:
+    """和 :func:`list_login_model_entries` 一样，但绝不等网络，给 ``models.list`` 用。
+
+    自配模型和登录模型在同一个响应里，这里一等，登录服务或 APIG 卡住时整个列表都会超时。
+    所以立即返回本地已有的目录；配置、token、目录该更新的放到后台，结果有变化时通知
+    :func:`register_updated_listener` 登记的监听方重新拉列表。
+    """
+    from agent_gateway.auth.apig import resolve_apig_config
+
+    if not session_id:
+        return []
+    service = get_auth_service()
+    # 先判断再取列表：反过来的话，目录恰好在两步之间写好，就既没列出来也没人通知
+    sync_needed = _sync_needed(session_id, service)
+    models = _listable_models(session_id, service)
+    if sync_needed:
+        _sync_in_background(session_id, service, models)
+    config = resolve_apig_config(allow_refresh=False)
+    return _build_entries(models, config.invoke_base_url) if config is not None else []
+
+
+def _build_entries(models: list[LoginModel], api_base: str) -> list[dict[str, Any]]:
     settings = login_model_settings()
     return [
         build_model_entry(
             model_name=model.model_name,
             # 走APIG的推理路径
-            api_base=config.invoke_base_url,
+            api_base=api_base,
             # **不放真 token。** 这些条目只用于列表展示（models.list），推理时 AgentServer
             # 用 Gateway 随请求带下来的凭据现造模型
             api_key="",
@@ -362,7 +463,7 @@ def list_login_model_entries(
             description=model.description,
             settings=settings,
         )
-        for model in get_models(session_id, allow_refresh)
+        for model in models
     ]
 
 

@@ -14,6 +14,7 @@ generated: true
 
 | 模块 |
 |---|
+| [auth](#module-auth) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
@@ -22,6 +23,14 @@ generated: true
 | [cron](#module-cron) |
 | [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
+
+<a id="module-auth"></a>
+
+## auth
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1600_login-models-block-model-list](auth/B_20261218_1600_login-models-block-model-list.md) | B | 登录服务卡住时 models.list 整体超时 | zhangfuzhi | 无独立 D：无独立 D，方案由用户确认后直接实施；消费方改动见 jiuwenswarm 仓 B_20261218_1600_login-models-block-model-list。 |
 
 <a id="module-channel_manager"></a>
 
