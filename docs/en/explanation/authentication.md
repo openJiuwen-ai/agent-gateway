@@ -43,6 +43,8 @@ The flow is implemented in `auth/account_kit.py` (`AccountKitFlow`) and `auth/se
 - **Multi-process sharing**: Gateway writes, AgentServer reads. Reloads follow the archive mtime; every write re-reads first so one process never overwrites another's update with a stale snapshot.
 - **Binding**: `session_id` (random 24-byte urlsafe) maps to `user_id` (Huawei account openid). **One session per account** — logging in again evicts the old session.
 - **Lifecycle**: session TTL is 30 days; the `id_token` rotates roughly hourly and is refreshed in the background when less than 5 minutes remain (concurrent refreshes for the same user are merged under a lock); logout deletes the session.
+- **Refresh failures**: for 30 seconds a token that is still valid is not refreshed again; an expired one is always retried. Only a rejected refresh_token means the login has expired; timeouts, 429, 5xx and a remote config that has not been fetched yet are temporary and do not.
+- **The model list never waits for the network**: `list_login_model_entries_nowait()` returns the local catalog immediately while the config, token and catalog are updated in the background, and calls the listeners registered with `register_updated_listener()` when the result changes. User-configured and free models share one `models.list` response, so a synchronous wait would time out both.
 
 ### HTTP session identifiers
 
