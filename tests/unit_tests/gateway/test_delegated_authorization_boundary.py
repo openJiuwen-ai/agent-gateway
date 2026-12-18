@@ -1,5 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
+import asyncio
 from copy import deepcopy
 from dataclasses import replace
 from types import SimpleNamespace
@@ -169,6 +170,39 @@ async def test_multiple_native_requests_only_authorize_once(monkeypatch):
     monkeypatch.setattr(module, "invoke_business", invoke)
     assert await client._authorize_business(envelope()) is client._authorize.return_value
     client._authorize.assert_awaited_once()
+
+
+async def test_live_param_objects_survive_authorization_snapshot(monkeypatch):
+    client = make_client()
+    current = envelope()
+    marker = SimpleNamespace(done=asyncio.Event())
+    current.params["live"] = marker
+    current.params["nested_live"] = {"value": marker}
+
+    async def invoke(name, value, native):
+        return await native(value)
+
+    monkeypatch.setattr(module, "invoke_business", invoke)
+    assert await client._authorize_business(current) is client._authorize.return_value
+    assert current.params["live"] is marker
+
+
+async def test_authorization_accepts_envelope_without_channel(monkeypatch):
+    client = make_client()
+    current = SimpleNamespace(
+        method="chat.send",
+        session_id="session",
+        user_id="trusted-user",
+        channel_context={"routing": {"group_id": "trusted-group"}},
+        params={"nested": {"text": "hello"}},
+    )
+
+    async def invoke(name, value, native):
+        assert value.context.protocol == "web"
+        return await native(value)
+
+    monkeypatch.setattr(module, "invoke_business", invoke)
+    assert await client._authorize_business(current) is client._authorize.return_value
 
 
 async def test_handler_exception_policy_does_not_swallow_native_error(monkeypatch):

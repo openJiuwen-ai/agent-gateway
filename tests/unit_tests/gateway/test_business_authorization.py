@@ -68,15 +68,17 @@ async def test_native_authorization_preserves_forwarding_and_trusted_identity(bo
 
 async def test_params_cannot_create_an_authenticated_principal(boundary):
     bus, manager, channel, handle = boundary
+    seen = []
 
     async def observe(event, ops, next_handler):
-        assert event.event_input.context.principal_id is None
-        assert event.event_input.context.provenance == "anonymous"
+        seen.append(event.event_input)
         return await next_handler(event)
 
     bus.register_event_handler("gateway.authorization_decide", observe, {})
     await handle(message(authenticated=False))
     manager.deliver_to_message_handler.assert_awaited_once()
+    assert seen[0].context.principal_id is None
+    assert seen[0].context.provenance == "anonymous"
 
 
 @pytest.mark.parametrize("local", [False, True])

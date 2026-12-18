@@ -10,9 +10,8 @@ import os
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
-from copy import deepcopy
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from dataclasses import dataclass, fields, is_dataclass
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -340,6 +339,57 @@ class _BusyHoldState:
     expires_at: float  # time.monotonic() deadline
 
 
+_FINGERPRINT_DEPTH_LIMIT = 16
+
+
+def _clone_authorization_value(value: Any, depth: int = 0) -> Any:
+    """Copy mutable containers without deep-copying opaque runtime objects."""
+    if depth >= _FINGERPRINT_DEPTH_LIMIT:
+        return value
+    if isinstance(value, Mapping):
+        return {key: _clone_authorization_value(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_clone_authorization_value(item, depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_clone_authorization_value(item, depth + 1) for item in value)
+    if isinstance(value, set):
+        return {_clone_authorization_value(item, depth + 1) for item in value}
+    return value
+
+
+def _authorization_fingerprint(value: Any, depth: int = 0) -> Any:
+    """Build an identity-safe fingerprint for authorization input comparison."""
+    if depth >= _FINGERPRINT_DEPTH_LIMIT:
+        return ("depth", id(value))
+    if value is None or isinstance(value, (str, bytes, bool, int, float)):
+        return ("scalar", type(value).__name__, value)
+    if isinstance(value, Mapping):
+        items = sorted(value.items(), key=lambda item: repr(item[0]))
+        return (
+            "map",
+            tuple((repr(key), _authorization_fingerprint(item, depth + 1)) for key, item in items),
+        )
+    if isinstance(value, list):
+        return ("list", tuple(_authorization_fingerprint(item, depth + 1) for item in value))
+    if isinstance(value, tuple):
+        return ("tuple", tuple(_authorization_fingerprint(item, depth + 1) for item in value))
+    if isinstance(value, (set, frozenset)):
+        return (
+            "set",
+            tuple(sorted((_authorization_fingerprint(item, depth + 1) for item in value), key=repr)),
+        )
+    if is_dataclass(value) and not isinstance(value, type):
+        return (
+            "dataclass",
+            type(value).__name__,
+            tuple(
+                (item.name, _authorization_fingerprint(getattr(value, item.name), depth + 1))
+                for item in fields(value)
+            ),
+        )
+    return ("object", type(value).__name__, id(value))
+
+
 class DelegatedRouter(SouthboundAgentClient):
     """查 Runtime Manager 路由，再用 HTTP 客户端把信封发到对应 Pod。"""
 
@@ -510,31 +560,37 @@ class DelegatedRouter(SouthboundAgentClient):
         )
 
     async def _authorize_business(self, envelope: E2AEnvelope) -> tuple[str, str, str] | None:
-        ctx = envelope.channel_context if isinstance(envelope.channel_context, dict) else {}
+        raw_context = getattr(envelope, "channel_context", None)
+        ctx = raw_context if isinstance(raw_context, dict) else {}
         routing = web_routing_identity(ctx)
-        principal = routing.get("user_id") or envelope.user_id or None
+        user_id = getattr(envelope, "user_id", None)
+        principal = routing.get("user_id") or user_id or None
+        session_id = getattr(envelope, "session_id", None)
+        method = str(getattr(envelope, "method", None) or "")
+        params = getattr(envelope, "params", {})
+        channel = getattr(envelope, "channel", None)
         context = BusinessContext(
-            protocol=str(envelope.channel or "web"),
+            protocol=str(channel or "web"),
             phase="authorization",
             principal_id=principal,
             tenant_id=routing.get("group_id"),
-            session_id=envelope.session_id,
+            session_id=session_id,
             provenance="transport" if principal else "anonymous",
             attributes={"routing": dict(routing)},
         )
         pending = AuthorizationInput(
             context,
-            str(envelope.method or ""),
-            {"session_id": envelope.session_id, "params": deepcopy(envelope.params)},
+            method,
+            {"session_id": session_id, "params": _clone_authorization_value(params)},
         )
-        expected = deepcopy(pending)
+        expected_fingerprint = _authorization_fingerprint(pending)
         authorized_identity = None
         native_called = False
         native_error = None
 
         async def native(current: AuthorizationInput) -> Authorized | Rejected:
             nonlocal authorized_identity, native_called, native_error
-            if current != expected:
+            if _authorization_fingerprint(current) != expected_fingerprint:
                 return Rejected("FORBIDDEN", "authorization does not match the pending action")
             if not native_called:
                 native_called = True
@@ -553,9 +609,10 @@ class DelegatedRouter(SouthboundAgentClient):
         if isinstance(decision, Rejected):
             raise FatalRouteError(decision.message, code=decision.code)
         if (
-            pending != expected
-            or expected.action != str(envelope.method or "")
-            or expected.resource != {"session_id": envelope.session_id, "params": envelope.params}
+            _authorization_fingerprint(pending) != expected_fingerprint
+            or pending.action != method
+            or pending.resource.get("session_id") != session_id
+            or _authorization_fingerprint(pending.resource.get("params")) != _authorization_fingerprint(params)
         ):
             raise FatalRouteError("authorization does not match the pending action", code="FORBIDDEN")
         return authorized_identity
