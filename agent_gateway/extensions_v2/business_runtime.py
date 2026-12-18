@@ -238,7 +238,7 @@ async def execute_service(ops: Any, service: str, changes: dict[str, Any]) -> An
         return Rejected("INACTIVE_PACKAGE", "package activation is no longer active")
     if current_value.context != invocation.trusted_context or "context" in changes:
         return Rejected("FORBIDDEN", "trusted context cannot be replaced")
-    if invocation.event_type == EVENT_IDENTITY_RESOLVE:
+    if invocation.event_type == EVENT_IDENTITY_RESOLVE and service != "identity_verify":
         return Rejected("FORBIDDEN", "identity has not been established")
     executor = invocation.services.get(service)
     if service not in ("notify", "identity_verify") or executor is None:

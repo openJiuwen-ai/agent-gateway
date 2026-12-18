@@ -213,6 +213,27 @@ async def test_dispatch_a2a_request_requires_on_message_callback():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_dispatch_a2a_request_cleans_pending_when_handler_fails(cancelled):
+    import asyncio
+
+    channel = build_channel()
+
+    async def on_message(msg):
+        if cancelled:
+            raise asyncio.CancelledError()
+        raise RuntimeError("dispatch failed")
+
+    channel.on_message(on_message)
+    expected = asyncio.CancelledError if cancelled else RuntimeError
+    with pytest.raises(expected):
+        await channel.dispatch_a2a_request(
+            request_id="failed-dispatch", session_id="s1", query="hello",
+        )
+    assert "failed-dispatch" not in channel._pending
+
+
+@pytest.mark.asyncio
 async def test_dispatch_a2a_request_and_send_queue_roundtrip():
     channel = build_channel()
     seen = []
@@ -810,3 +831,27 @@ async def test_non_terminal_projection_reject_and_invalid_result_raise(monkeypat
         with pytest.raises(RuntimeError):
             await _A2AAgentExecutor(build_channel())._emit(queue, event)
         assert not queue.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reject", [False, True])
+async def test_cancel_projection_always_closes_and_clears_pending(monkeypatch, reject):
+    pytest.importorskip("a2a.types")
+    from a2a.types import TaskState, TaskStatusUpdateEvent
+
+    from agent_gateway.channel_manager.protocol.a2a import a2a_connect
+    from agent_gateway.extensions_v2.business_models import Dropped, Rejected
+
+    async def invoke(name, source, native):
+        return Rejected("FORBIDDEN", "blocked") if reject else Dropped("filtered")
+
+    monkeypatch.setattr(a2a_connect, "invoke_business", invoke)
+    channel = build_channel()
+    channel._pending["task-1"] = object()
+    queue = _FakeEventQueue()
+    await _A2AAgentExecutor(channel).cancel(_FakeContext(), queue)
+    assert queue.closed
+    assert "task-1" not in channel._pending
+    assert len(queue.events) == 1
+    assert isinstance(queue.events[0], TaskStatusUpdateEvent)
+    assert queue.events[0].status.state == TaskState.TASK_STATE_CANCELED
