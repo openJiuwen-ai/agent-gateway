@@ -59,6 +59,8 @@ def _login_credential_ref_from_session(auth_session: str) -> str:
     try:
         session = live_session(auth_session or None, allow_refresh=False)
     except ModelAuthRequired as exc:
+        if exc.reason == "login_unavailable":
+            raise ValueError("登录凭据正在续期或登录服务暂时不可用，请稍后重试") from exc
         raise ValueError(
             "该模型需要登录华为账号后使用（未登录或登录已过期），请登录后重试"
         ) from exc
