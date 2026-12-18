@@ -9,6 +9,7 @@ from agent_gateway.config.logging import LoggingConfigRepository, db_logging_cod
 from agent_gateway.config.memory import DbBodySectionCodec, MemoryConfigRepository
 from agent_gateway.config.permissions import PermissionsConfigRepository, YamlSectionCodec
 from agent_gateway.config.section import SectionDocument
+from agent_gateway.storage import FileLayout, FilePersistentBackend, StoreLayout, StoreRegistry
 from agent_gateway.storage.protocols.persistent import PersistentStore
 from agent_gateway.storage.revision import RevisionConflictError
 
@@ -128,6 +129,37 @@ async def test_yaml_replace_drops_old_fields_without_reloading_the_section():
     store.delete.assert_awaited_once_with("permissions_config", {})
     store.create.assert_awaited_once_with("permissions_config", {"enabled": False})
     store.update.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    ("repository", "section", "body"),
+    [
+        (PermissionsConfigRepository, "permissions", {"enabled": False}),
+        (LoggingConfigRepository, "logging", {"level": "DEBUG"}),
+    ],
+)
+async def test_yaml_replace_after_concurrent_recreation(tmp_path, monkeypatch, repository, section, body):
+    registry = StoreRegistry()
+    name = f"{section}_config"
+    layout = FileLayout(path=str(tmp_path / "config.yaml"), format="yaml", yaml_pointer=f"/{section}")
+    registry.register(name, StoreLayout(file=layout))
+    store = FilePersistentBackend(registry=registry)
+    writer = FilePersistentBackend(registry=registry)
+    await writer.create(name, {"id": "old", "obsolete": True})
+    original_list = store.list
+
+    async def recreate_after_read(name, **kwargs):
+        rows = await original_list(name, **kwargs)
+        monkeypatch.setattr(store, "list", original_list)
+        assert await writer.delete(name, {})
+        await writer.create(name, {"id": "new", "extra": True})
+        return rows
+
+    monkeypatch.setattr(store, "list", recreate_after_read)
+    saved = await repository(store, YamlSectionCodec()).replace(body)
+
+    assert saved.body == body
+    assert await writer.list(name) == [body]
 
 
 async def test_direct_upsert_discovers_an_absent_row_once():
