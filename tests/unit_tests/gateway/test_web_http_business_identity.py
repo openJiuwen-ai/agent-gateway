@@ -101,7 +101,7 @@ async def test_identity_takeover_drives_scope_and_agent_before_bind(monkeypatch,
         assert "secret" not in repr(event.event_input)
         return ResolvedPrincipal("new-user", tenant_id="new-tenant", attributes={
             "scope": {"user_id": "new-user", "group_id": "new-group", "bot_id": "new-bot"},
-            "agent_identity": {"agent_id": "new-agent"},
+            "agent_identity": {"runtime_template_id": "new-agent"},
         })
 
     async def admission(event, ops, next_handler):
@@ -132,7 +132,7 @@ async def test_identity_takeover_drives_scope_and_agent_before_bind(monkeypatch,
     assert message.user_id == message.metadata["user_id"] == "new-user"
     assert message.metadata["routing"] == {"group_id": "new-group", "bot_id": "new-bot"}
     assert message.metadata["query"]["group_id"] == ["new-group"]
-    assert message.metadata["agent_identity"] == {"agent_id": "new-agent"}
+    assert message.metadata["agent_identity"] == {"runtime_template_id": "new-agent"}
     await channel.unregister_request_outbound(outbound)
 
 
@@ -334,11 +334,11 @@ async def test_prevalidated_identity_skips_native_validation(monkeypatch, entry)
         channel, method="chat.send", params={},
         user_plane_identity=IdentityContract(
             user_id="validated", scope={"group_id": "validated-group"},
-            extensions={"agent_identity": {"agent_id": "validated-agent"}},
+            extensions={"agent_identity": {"runtime_template_id": "validated-agent"}},
         ),
     )
     message = forward.call_args.kwargs["user_message"]
     assert message.user_id == "validated"
-    assert message.metadata["agent_identity"] == {"agent_id": "validated-agent"}
+    assert message.metadata["agent_identity"] == {"runtime_template_id": "validated-agent"}
     gate.assert_not_awaited()
     await channel.unregister_request_outbound(outbound)
