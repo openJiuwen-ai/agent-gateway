@@ -91,6 +91,25 @@ def _required_enterprise_tenant_id(raw: Any) -> str:
     raise ValueError("enterprise cron requires group_id, bot_id and user_id")
 
 
+def _require_cron_job_name(raw: Any) -> str:
+    """Require cron ``name`` to already be a JSON/Python string.
+
+    Callers historically did ``str(params.get("name") or "").strip()``, which
+    silently persisted JSON numbers like ``1`` as ``"1"``. Reject non-strings
+    with ``ValueError`` (mapped to BAD_REQUEST / HTTP 400) instead.
+    """
+    if not isinstance(raw, str):
+        raise ValueError("name must be a string")
+    name = raw.strip()
+    if not name:
+        raise ValueError("name is required")
+    if len(name) > CRON_JOB_NAME_MAX_LENGTH:
+        raise ValueError(
+            f"name must be at most {CRON_JOB_NAME_MAX_LENGTH} characters"
+        )
+    return name
+
+
 def _require_enterprise_cron_identity(
     group_id: Any,
     bot_id: Any,
@@ -683,7 +702,7 @@ class CronController:
         # 会被无条件覆盖），仅用于登录免费模型的凭据绑定捕获，不落任务数据。
         auth_session = str(params.pop("_auth_session", "") or "").strip()
         enterprise = is_enterprise()
-        name = str(params.get("name") or "").strip()
+        name = _require_cron_job_name(params.get("name"))
         cron_expr = normalize_cron_expr(str(params.get("cron_expr") or "").strip())
         timezone = (
             str(params.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
@@ -1020,8 +1039,14 @@ class CronController:
                 cron_expr=upcoming_expr,
                 timezone=upcoming_tz or "Asia/Shanghai",
             )
+        if "name" in patch:
+            patch["name"] = _require_cron_job_name(patch.get("name"))
         if "description" in patch:
-            name = str(patch.get("name") or existing.name or "").strip()
+            name = (
+                patch["name"]
+                if "name" in patch
+                else str(existing.name or "").strip()
+            )
             patch["description"] = self._normalize_description(
                 str(patch.get("description") or ""), name
             )
