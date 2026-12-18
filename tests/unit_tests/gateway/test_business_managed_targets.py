@@ -233,7 +233,12 @@ async def test_create_false_missing_or_unready_does_not_create(monkeypatch, read
     assert "NOT_FOUND" in await entry(client, envelope, "unary")
     client._resolve_agent.assert_not_awaited()
     client._get_ws_client.assert_not_awaited()
-    client._agent_manager.release.assert_not_awaited()
+    if ready is None:
+        client._agent_manager.release.assert_not_awaited()
+    else:
+        client._agent_manager.release.assert_awaited_once_with(
+            "key", expected_agent_id="generation",
+        )
 
 
 async def test_stream_close_releases_generation(monkeypatch):
@@ -346,6 +351,11 @@ async def test_native_cancel_missing_or_unready_does_not_cold_start(ready):
     assert response is None
     client._resolve_agent.assert_not_awaited()
     client._get_ws_client.assert_not_awaited()
-    client._agent_manager.release.assert_not_awaited()
+    if ready is None:
+        client._agent_manager.release.assert_not_awaited()
+    else:
+        client._agent_manager.release.assert_awaited_once_with(
+            "key", expected_agent_id="generation",
+        )
 
 

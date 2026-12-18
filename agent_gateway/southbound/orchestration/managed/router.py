@@ -2245,8 +2245,10 @@ class ManagedRouter(SouthboundAgentClient):
                     self._extract_user_id(envelope), self._extract_agent_type(envelope),
                     key_values={"session_id": envelope.session_id}, acquire=True,
                 )
-                if runtime is None or not runtime.is_ready():
-                    return Rejected("NOT_FOUND", "no ready managed target exists")
+            if runtime is None or not runtime.is_ready():
+                if runtime is not None:
+                    await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+                return Rejected("NOT_FOUND", "no ready managed target exists")
             reference = TargetRef(uuid.uuid4().hex)
             description = TargetSpec(instance_id=runtime.info.sandbox_id, transport="websocket")
             registry[reference.token] = (runtime, description)
@@ -5663,11 +5665,16 @@ class ManagedRouter(SouthboundAgentClient):
         if runtime is None:
             return CancelNotFound(value.run_id), None
         if not runtime.is_ready():
+            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
             return AlreadyTerminal(value.run_id), None
         try:
             runtime.attach_to_envelope(current)
             if not self._uses_websocket(runtime.info.agent_type):
-                return Rejected("NOT_SUPPORTED", "agent does not use websocket"), None
+                return Rejected(
+                    "NOT_SUPPORTED",
+                    f"agent_type={runtime.info.agent_type} does not use websocket; "
+                    "use 3rdagent.switch / SSH",
+                ), None
             ws_client = await self._get_ws_client(runtime)
             await self._sync_channel_config_for_runtime(runtime, ws_client)
             self._log_route("route.unary", current, runtime)
@@ -5680,12 +5687,14 @@ class ManagedRouter(SouthboundAgentClient):
             if payload.get("not_found"):
                 return CancelNotFound(value.run_id), response
             return Cancelled(({"session_id": current.session_id, "run_id": value.run_id},)), response
+        except AgentApiError as exc:
+            await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
+            return Rejected("CANCEL_FAILED", "cancel request failed"), None
         except Exception as exc:
-            if isinstance(exc, AgentApiError):
-                await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
-            elif _is_agent_network_error(exc):
-                await self._cleanup_agent_on_network_failure(runtime, reason=type(exc).__name__)
-            return Rejected("CANCEL_FAILED", str(exc)), None
+            if not _is_agent_network_error(exc):
+                raise
+            await self._cleanup_agent_on_network_failure(runtime, reason=type(exc).__name__)
+            return Rejected("CANCEL_FAILED", "cancel request failed"), None
         finally:
             await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
 
@@ -5711,6 +5720,8 @@ class ManagedRouter(SouthboundAgentClient):
             native,
         )
         if isinstance(result, Rejected):
+            if response is None and result is native_result:
+                return self._routing_error_response(envelope, result.message)
             return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
                                  ok=False, payload={"code": result.code, "error": result.message})
         if response is not None and result is native_result:
