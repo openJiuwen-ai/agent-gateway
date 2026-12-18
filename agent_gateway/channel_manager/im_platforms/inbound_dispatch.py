@@ -35,21 +35,31 @@ async def dispatch_inbound_message(
     """
     metadata = dict(message.metadata or {})
     provider = str(message.provider or metadata.get("platform") or message.channel_id)
+    # These are adapter-decoded platform identifiers, not IAM verification.
+    # Existing platform signature/authentication checks remain in adapters.
+    platform_user_id = message.user_id or next((metadata.get(key) for key in (
+        "user_id", "im_sender_user_id", "feishu_open_id", "open_id",
+        "dingtalk_sender_id", "discord_user_id", "slack_user_id",
+        "wecom_user_id", "wechat_user_id", "sender_id",
+    ) if metadata.get(key)), None)
+    identity_hint: dict[str, Any] = {
+        "provider": provider,
+        "channel_id": str(message.channel_id or ""),
+        "session_id": str(message.session_id or ""),
+        "user_id": str(platform_user_id) if platform_user_id else None,
+    }
+    if message.chat_id:
+        identity_hint["chat_id"] = str(message.chat_id)
     identity_input = IdentityInput(
         BusinessContext("im", "identity", session_id=message.session_id),
         provider=provider,
+        hint=identity_hint,
     )
 
     async def native_identity(value: IdentityInput):
         if value.provider != identity_input.provider or value.hint != identity_input.hint:
             return Rejected("NOT_SUPPORTED", "native IM identity does not support input changes")
-        # These are adapter-decoded platform identifiers, not IAM verification.
-        # Existing platform signature/authentication checks remain in adapters.
-        user_id = message.user_id or next((metadata.get(key) for key in (
-            "user_id", "im_sender_user_id", "feishu_open_id", "open_id",
-            "dingtalk_sender_id", "discord_user_id", "slack_user_id",
-            "wecom_user_id", "wechat_user_id", "sender_id",
-        ) if metadata.get(key)), None)
+        user_id = value.hint.get("user_id")
         if not user_id:
             return AnonymousPrincipal()
         return ResolvedPrincipal(str(user_id), provenance="platform", attributes={"provider": provider})

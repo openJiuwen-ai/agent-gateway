@@ -169,6 +169,9 @@ async def test_platform_native_identity_and_next_once(monkeypatch, callback_path
         first = await next_handler(event)
         assert await next_handler(event) == first
         if event.event_type == "gateway.identity_resolve":
+            assert event.event_input.hint["user_id"] == "platform-user"
+            assert event.event_input.hint["channel_id"] == "test"
+            assert event.event_input.hint["session_id"] == "session-1"
             assert first == ResolvedPrincipal("platform-user", provenance="platform", attributes={"provider": "slack"})
         else:
             assert event.event_input.context.principal_id == "platform-user"
