@@ -9,7 +9,7 @@ import sys
 import time
 import uuid
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
 from e2a.acp.protocol import (
@@ -53,7 +53,9 @@ from agent_gateway.common.request_identity import build_message_metadata
 from agent_gateway.common.request_method import parse_request_method, request_method_name
 from agent_gateway.common.version import get_runtime_version
 from agent_gateway.extensions_v2.business_models import (
-    BusinessContext, DirectValue, LocalRoute, MethodRouteInput, Rejected, SouthboundRoute,
+    AdmissionInput, Admitted, AnonymousPrincipal, AuthorizationInput, Authorized,
+    BoundSession, BusinessContext, DirectValue, IdentityInput, LocalRoute,
+    MethodRouteInput, Rejected, ResolvedPrincipal, SessionBindInput, SouthboundRoute,
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.routing.keys import DeliveryTarget
@@ -179,6 +181,8 @@ class AcpGatewayBridge:
         idle_finalize_seconds: float | Callable[[], float] | None = None,
     ) -> None:
         self._on_message_cb = on_message_cb
+        self._connection_contexts: dict[int, tuple[Any, BusinessContext | Rejected]] = {}
+        self._connection_lock = asyncio.Lock()
         self._bind_session_client = bind_session_client
         self._channel_id = str(channel_id or "acp").strip() or "acp"
         self._idle_finalize_seconds = idle_finalize_seconds
@@ -206,6 +210,11 @@ class AcpGatewayBridge:
             and ("result" in data or "error" in data)
         ):
             return False
+
+        connection = await self.ensure_connection(ws)
+        if isinstance(connection, Rejected):
+            await self._send_business_rejection(ws, data.get("id"), connection)
+            return True
 
         from e2a.adapters import build_acp_tool_response_message
 
@@ -245,6 +254,8 @@ class AcpGatewayBridge:
             channel_id=self._channel_id,
             message_factory=_acp_tool_response_message_factory,
         )
+        msg.metadata = build_message_metadata(user_id=connection.principal_id, extra=msg.metadata)
+        msg.user_id = connection.principal_id
         await self._dispatch_message(msg)
         if session_id:
             await self._resolve_pending_client_rpc(session_id)
@@ -282,6 +293,9 @@ class AcpGatewayBridge:
 
     def cleanup(self, ws: Any) -> None:
         """Clean up request contexts, idle timers and reverse RPC entries of ``ws``."""
+        known_context = self._connection_contexts.get(id(ws))
+        if known_context is not None and known_context[0] is ws:
+            self._connection_contexts.pop(id(ws), None)
         known = self._known_sessions_by_ws.get(id(ws))
         if known is not None and known[0] is ws:
             self._known_sessions_by_ws.pop(id(ws), None)
@@ -325,15 +339,87 @@ class AcpGatewayBridge:
             return await native(current)
         return await invoke_business(event_type, current, native, runtime=runtime)
 
+    async def ensure_connection(self, connection: Any, *, transport: str = "websocket") -> BusinessContext | Rejected:
+        async with self._connection_lock:
+            known = self._connection_contexts.get(id(connection))
+            if known is not None and known[0] is connection:
+                return known[1]
+            context = BusinessContext("acp", "identity", attributes={"transport": transport})
+            identity_input = IdentityInput(context, "acp")
+
+            async def identity(current):
+                if current.provider != identity_input.provider or current.hint != identity_input.hint:
+                    return Rejected("NOT_SUPPORTED", "Native ACP identity does not support input changes")
+                # ACP has no native credential verifier or trusted subject mapping.
+                return AnonymousPrincipal()
+
+            try:
+                principal = await self._decide("gateway.identity_resolve", identity_input, identity)
+                if isinstance(principal, Rejected):
+                    result = principal
+                else:
+                    context = replace(
+                        context, phase="admission",
+                        principal_id=principal.principal_id if isinstance(principal, ResolvedPrincipal) else None,
+                        tenant_id=principal.tenant_id if isinstance(principal, ResolvedPrincipal) else None,
+                        provenance=principal.provenance if isinstance(principal, ResolvedPrincipal) else "anonymous",
+                        attributes={**context.attributes, **principal.attributes},
+                    )
+                    pending = AdmissionInput(context, "connect")
+
+                    async def admit(current):
+                        if current != pending:
+                            return Rejected("NOT_SUPPORTED", "Native ACP admission does not support input changes")
+                        return Admitted()
+
+                    admission = await self._decide("gateway.admission_decide", pending, admit)
+                    result = admission if isinstance(admission, Rejected) else replace(
+                        context, attributes={**context.attributes, **admission.attributes},
+                    )
+            except Exception:
+                logger.warning("ACP connection business decision failed")
+                result = Rejected("CONNECTION_DENIED", "ACP connection decision failed")
+            self._connection_contexts[id(connection)] = (connection, result)
+            return result
+
     def _business_context(self, ws: Any, phase: str, params: dict[str, Any]) -> BusinessContext:
-        return BusinessContext(
-            "acp", phase, session_id=str(params.get("sessionId") or "").strip() or None,
-        )
+        known = self._connection_contexts.get(id(ws))
+        context = known[1] if known is not None and known[0] is ws else BusinessContext("acp", phase)
+        return replace(context, phase=phase, session_id=str(params.get("sessionId") or "").strip() or None)
 
     async def _send_business_rejection(self, ws: Any, rpc_id: Any, result: Rejected) -> None:
         await self._send_raw_jsonrpc_error(
             ws, rpc_id, -32000, result.message or result.code,
         )
+
+    async def _decide_session_bind(self, ws: Any, method: str, session_id: str) -> Any:
+        value = SessionBindInput(
+            self._business_context(ws, "session_bind", {"sessionId": session_id}),
+            method, session_id,
+        )
+
+        async def bind(current):
+            if current.intent != method:
+                return Rejected("NOT_SUPPORTED", "ACP binding intent cannot be changed")
+            self._bind_session(ws, current.session_id)
+            return BoundSession(current.session_id, created=method == "session/new")
+
+        return await self._decide("gateway.session_bind_decide", value, bind)
+
+    async def _authorize_request(
+        self, owner: Any, method: str, params: dict[str, Any],
+    ) -> Authorized | Rejected:
+        pending = AuthorizationInput(
+            self._business_context(owner, "authorization", params), method,
+            {"session_id": str(params.get("sessionId") or "").strip() or None},
+        )
+
+        async def authorize(current):
+            if current.action != pending.action or current.resource != pending.resource:
+                return Rejected("NOT_SUPPORTED", "Authorization must match the pending ACP action")
+            return Authorized()
+
+        return await self._decide("gateway.authorization_decide", pending, authorize)
 
     async def _route_request(
         self, owner: Any, method: str, params: dict[str, Any],
@@ -379,6 +465,10 @@ class AcpGatewayBridge:
         method = str(data.get("method") or "").strip()
         params = data.get("params") if isinstance(data.get("params"), dict) else {}
         try:
+            connection = await self.ensure_connection(ws)
+            if isinstance(connection, Rejected):
+                await self._send_business_rejection(ws, rpc_id, connection)
+                return True
             outcome, payload = await self._route_request(ws, method, params)
             if outcome == "rejected":
                 await self._send_business_rejection(ws, rpc_id, payload)
@@ -387,6 +477,10 @@ class AcpGatewayBridge:
                 await self._send_raw_jsonrpc_result(ws, rpc_id, payload)
                 return True
             method, params = payload
+            authorized = await self._authorize_request(ws, method, params)
+            if isinstance(authorized, Rejected):
+                await self._send_business_rejection(ws, rpc_id, authorized)
+                return True
             return await self._execute_native_jsonrpc(ws, rpc_id, method, params)
         except ValueError as exc:
             logger.warning("Gateway ACP JSON-RPC invalid params: method=%s error=%s", method, exc)
@@ -406,7 +500,11 @@ class AcpGatewayBridge:
                 return True
             if method == "session/new":
                 session_id = str(params.get("sessionId") or f"acp_{uuid.uuid4().hex[:12]}").strip()
-                self._bind_session(ws, session_id)
+                binding = await self._decide_session_bind(ws, method, session_id)
+                if isinstance(binding, Rejected):
+                    await self._send_business_rejection(ws, rpc_id, binding)
+                    return True
+                session_id = binding.session_id
                 await self._send_raw_jsonrpc_result(ws, rpc_id, build_acp_session_new_result(session_id))
                 return True
             if method == "session/prompt":
@@ -418,7 +516,18 @@ class AcpGatewayBridge:
                     raise ValueError("prompt is required")
 
                 request_id = f"acp_{uuid.uuid4().hex[:12]}"
-                self._bind_session(ws, session_id)
+                binding = await self._decide_session_bind(ws, method, session_id)
+                if isinstance(binding, Rejected):
+                    await self._send_business_rejection(ws, rpc_id, binding)
+                    return True
+                session_id = binding.session_id
+                params = deepcopy(params)
+                params["sessionId"] = session_id
+                if prompt_parts:
+                    attachments = params.get("attachments")
+                    params["attachments"] = (
+                        attachments if isinstance(attachments, list) else []
+                    ) + deepcopy(prompt_parts)
                 self._request_ctx_by_request_id[request_id] = AcpGatewayRequestContext(
                     jsonrpc_id=rpc_id,
                     session_id=session_id,
@@ -427,11 +536,6 @@ class AcpGatewayBridge:
                 )
                 self._active_prompt_request_by_session[session_id] = request_id
                 prompt_params = deepcopy(params)
-                if prompt_parts:
-                    attachments = prompt_params.get("attachments")
-                    prompt_params["attachments"] = (
-                        attachments if isinstance(attachments, list) else []
-                    ) + deepcopy(prompt_parts)
                 await self._dispatch_message(
                     Message(
                         id=request_id,
@@ -450,7 +554,9 @@ class AcpGatewayBridge:
                         mode=Mode.AGENT,
                         # 进程内 AcpGatewayBridge 与其它交互入口共用投影出口；
                         # ACP 无主体身份时不得补空 user_id / routing / agent_identity。
+                        user_id=self._business_context(ws, "dispatch", params).principal_id,
                         metadata=build_message_metadata(
+                            user_id=self._business_context(ws, "dispatch", params).principal_id,
                             extra={"acp": {"jsonrpc_id": rpc_id, "method": method}}
                         ),
                     )
@@ -661,7 +767,7 @@ class AcpGatewayBridge:
                 await self._complete_prompt(str(msg.id), ws)
             return True
 
-        if msg.type == "event" and msg.event_type == EventType.CHAT_ERROR:
+        if (msg.type == "event" and msg.event_type == EventType.CHAT_ERROR) or getattr(msg, "ok", True) is False:
             _cancel_idle_finalize_task(ctx)
             target_id, target_ctx = self._prompt_target(str(msg.id))
             await self._send_raw_jsonrpc_error(
@@ -1008,6 +1114,7 @@ class AcpChannel(BaseChannel):
         self._session_ctx: dict[str, dict[str, Any]] = {}
         self._active_prompt_request_by_session: dict[str, str] = {}
         self._known_sessions: set[str] = set()
+        self._identity_bridge = AcpGatewayBridge(None, channel_id=self.channel_id)
         # value: (session_id, created_at)
         self._pending_client_rpc_session_by_id: dict[str, tuple[str, float]] = {}
 
@@ -1020,6 +1127,9 @@ class AcpChannel(BaseChannel):
 
     async def start(self) -> None:
         if self._running:
+            return
+        connection = await self._identity_bridge.ensure_connection(self, transport="stdio")
+        if isinstance(connection, Rejected):
             return
         self._running = True
         if self._on_message_cb is None and self._gateway_url:
@@ -1070,6 +1180,7 @@ class AcpChannel(BaseChannel):
         self._active_prompt_request_by_session.clear()
         self._session_ctx.clear()
         self._pending_client_rpc_session_by_id.clear()
+        self._identity_bridge.cleanup(self)
         await self._close_gateway_connection()
 
     async def _sweep_stale_pending(self) -> None:
@@ -1110,6 +1221,10 @@ class AcpChannel(BaseChannel):
 
     async def _handle_raw_line(self, line: str) -> None:
         data = json.loads(line)
+        connection = await self._identity_bridge.ensure_connection(self, transport="stdio")
+        if isinstance(connection, Rejected):
+            await self._write_jsonrpc_error(data.get("id"), -32000, connection.message or connection.code)
+            return
         if self._is_jsonrpc_request(data):
             await self._handle_jsonrpc_request(data)
             return
@@ -1387,9 +1502,25 @@ class AcpChannel(BaseChannel):
 
     async def _handle_jsonrpc_request(self, data: dict[str, Any]) -> None:
         rpc_id = data.get("id")
+        connection = await self._identity_bridge.ensure_connection(self, transport="stdio")
+        if isinstance(connection, Rejected):
+            await self._write_jsonrpc_error(rpc_id, -32000, connection.message or connection.code)
+            return
         method = str(data.get("method") or "").strip()
         params = data.get("params") if isinstance(data.get("params"), dict) else {}
         try:
+            outcome, payload = await self._identity_bridge._route_request(self, method, params)
+            if outcome == "rejected":
+                await self._write_jsonrpc_error(rpc_id, -32000, payload.message or payload.code)
+                return
+            if outcome == "direct":
+                await self._write_jsonrpc_result(rpc_id, payload)
+                return
+            method, params = payload
+            authorized = await self._identity_bridge._authorize_request(self, method, params)
+            if isinstance(authorized, Rejected):
+                await self._write_jsonrpc_error(rpc_id, -32000, authorized.message or authorized.code)
+                return
             if method == "initialize":
                 await self._write_jsonrpc_result(rpc_id, self._initialize_result())
                 await self._notify_agent_initialize(params)
@@ -1450,8 +1581,15 @@ class AcpChannel(BaseChannel):
         params: dict[str, Any],
     ) -> None:
         session_id = str(params.get("sessionId") or f"acp_{uuid.uuid4().hex[:12]}").strip()
+        binding = await self._identity_bridge._decide_session_bind(self, "session/new", session_id)
+        if isinstance(binding, Rejected):
+            await self._write_jsonrpc_error(rpc_id, -32000, binding.message or binding.code)
+            return
+        session_id = binding.session_id
         self._known_sessions.add(session_id)
-        self._session_ctx[session_id] = dict(params)
+        session_params = dict(params)
+        session_params["sessionId"] = session_id
+        self._session_ctx[session_id] = session_params
         await self._write_jsonrpc_result(
             rpc_id,
             build_acp_session_new_result(session_id),
@@ -1465,7 +1603,6 @@ class AcpChannel(BaseChannel):
         session_id = str(params.get("sessionId") or "").strip()
         if not session_id:
             raise ValueError("sessionId is required")
-        self._known_sessions.add(session_id)
 
         rpc_params = dict(params)
         prompt = rpc_params.get("prompt")
@@ -1474,6 +1611,13 @@ class AcpChannel(BaseChannel):
             if not text:
                 raise ValueError("prompt is required")
             rpc_params["prompt"] = [{"type": "text", "text": text}]
+        binding = await self._identity_bridge._decide_session_bind(self, "session/prompt", session_id)
+        if isinstance(binding, Rejected):
+            await self._write_jsonrpc_error(rpc_id, -32000, binding.message or binding.code)
+            return
+        session_id = binding.session_id
+        self._known_sessions.add(session_id)
+        rpc_params["sessionId"] = session_id
         rpc_params["session_id"] = session_id
         session_ctx = self._session_ctx.get(session_id)
         if isinstance(session_ctx, dict):
@@ -1527,6 +1671,11 @@ class AcpChannel(BaseChannel):
         await self._write_jsonrpc_result(rpc_id, None)
 
     async def _dispatch_message(self, msg: Message) -> None:
+        connection = await self._identity_bridge.ensure_connection(self, transport="stdio")
+        if isinstance(connection, Rejected):
+            return
+        msg.metadata = build_message_metadata(user_id=connection.principal_id, extra=msg.metadata)
+        msg.user_id = connection.principal_id
         handled = False
         if self._on_message_cb is not None:
             result = self._on_message_cb(msg)
