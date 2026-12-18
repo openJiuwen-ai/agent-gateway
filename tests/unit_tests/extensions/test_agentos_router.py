@@ -54,6 +54,7 @@ from agent_gateway.extensions.agentos.agentos_router.registry_client import (
     LaunchSpec,
     RegistryConflictError,
     RegistryConnectionError,
+    RegistryNotFoundError,
     RegistryValidationError,
     instance_service_id,
 )
@@ -999,6 +1000,60 @@ async def test_missing_workspace_precreate_failure_is_retryable(tmp_path) -> Non
     assert len(await agent_manager.list_user_agents("u1")) == 1
 
     await client.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("detail", [
+    "name opencode has no image records",
+    "framework opencode has no image records",
+    "image opencode@v1 not found",
+])
+async def test_missing_image_is_not_retryable_and_can_be_registered_later(detail: str) -> None:
+    backend = FakeControlClient()
+    registry = FakeRegistryClient()
+    manager = AgentManager()
+    client = _router_client(backend, registry, manager, ssh_channel_endpoint=_ssh_channel())
+    missing = RegistryNotFoundError(detail, status_code=404, payload={"detail": detail})
+    try:
+        with patch.object(registry, "get_image_info", side_effect=missing):
+            switched = await client.thirdagent_switch(user_id="u1", agent_type="opencode")
+            assert not switched["ok"]
+            assert switched["code"] == "IMAGE_NOT_FOUND"
+            assert "AGENT_PRE_CREATE_RETRYABLE" not in switched["error"]
+
+            direct = await client.send_request(_envelope(agent_type="opencode"))
+            assert not direct.ok
+            assert direct.payload["error"].startswith("IMAGE_NOT_FOUND:")
+
+            channel = SimpleNamespace(web_resolver=client.resolve_web_endpoint)
+            response = await _proxy_http(
+                None, channel, None, agent_type="opencode", user_id="u1", session_token=None, tail="",
+            )
+            assert response.status_code == 502
+            assert b"[IMAGE_NOT_FOUND]" in response.body
+            assert "retry-after" not in response.headers
+            assert backend.create_calls == 0
+            assert await manager.list_user_agents("u1") == []
+
+        assert (await client.thirdagent_switch(user_id="u1", agent_type="opencode"))["ok"]
+        assert backend.create_calls == 1
+    finally:
+        await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_image_module_404_is_not_a_missing_image() -> None:
+    detail = "Image module not assembled (non-appliance mode). Set A2X_REGISTRY_MODE=appliance to enable."
+    error = RegistryNotFoundError(detail, status_code=404, payload={"detail": detail})
+    registry = FakeRegistryClient()
+    client = _router_client(FakeControlClient(), registry, ssh_channel_endpoint=_ssh_channel())
+    try:
+        with patch.object(registry, "get_image_info", side_effect=error):
+            result = await client.thirdagent_switch(user_id="u1", agent_type="opencode")
+        assert result["code"] == "INTERNAL_ERROR"
+        assert "AGENT_PRE_CREATE_RETRYABLE" in result["error"]
+    finally:
+        await client.shutdown()
 
 
 @pytest.mark.asyncio

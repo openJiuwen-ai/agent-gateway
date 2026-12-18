@@ -43,6 +43,7 @@ from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreatingTimeout,
     AgentDeleted,
     AgentFailure,
+    AgentImageNotFound,
     AgentManager,
     AgentPreCreateError,
     AgentRebuildPending,
@@ -3092,6 +3093,8 @@ class AgentOSRouterClient(AgentServerClient):
                 creator=self._create_agent,
                 metadata={"session_id": session_id} if session_id else None,
             )
+        except AgentImageNotFound as exc:
+            return {"ok": False, "error": exc.message, "code": exc.code}
         except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
             return {
                 "ok": False,
@@ -4823,6 +4826,10 @@ class AgentOSRouterClient(AgentServerClient):
             try:
                 image_info = await self._registry.get_image_info(agent_info.agent_type)
             except RegistryError as exc:
+                if isinstance(exc, RegistryNotFoundError) and exc.is_missing_image(
+                    agent_info.agent_type
+                ):
+                    raise AgentImageNotFound(agent_info.agent_type) from exc
                 # Image lookup happens before any create request. It has no
                 # side effects, so a transient registry failure must not be
                 # cached as a permanent FAILED runtime.
