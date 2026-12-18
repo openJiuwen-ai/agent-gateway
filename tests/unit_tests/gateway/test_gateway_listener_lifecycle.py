@@ -7,9 +7,11 @@ import base64
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import zipfile
+from ipaddress import IPv4Address
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -45,6 +47,11 @@ def test_plaintext_listener_cannot_silently_downgrade_primary(monkeypatch) -> No
     assert web_plaintext_host("127.0.0.1", tls_enabled=True) == "127.0.0.2"
 
 
+def _ipv4_text(inaddr: int) -> str:
+    # Some platforms expose socket.INADDR_* constants as signed integers.
+    return str(IPv4Address(inaddr & 0xFFFFFFFF))
+
+
 @pytest.mark.parametrize(
     "primary, extra",
     [
@@ -53,11 +60,11 @@ def test_plaintext_listener_cannot_silently_downgrade_primary(monkeypatch) -> No
         ("127.0.0.1", "127.0.0.1"),
         ("127.0.0.1", "0.0.0.0"),
         ("127.0.0.1", "::"),
-        ("127.0.0.1", "::ffff:0.0.0.0"),
-        ("127.0.0.1", "::ffff:127.0.0.1"),
-        ("127.0.0.1", "224.0.0.1"),
-        ("127.0.0.1", "255.255.255.255"),
-        ("127.0.0.1", "::ffff:255.255.255.255"),
+        ("127.0.0.1", f"::ffff:{_ipv4_text(socket.INADDR_ANY)}"),
+        ("127.0.0.1", f"::ffff:{_ipv4_text(socket.INADDR_LOOPBACK)}"),
+        ("127.0.0.1", _ipv4_text(socket.INADDR_ALLHOSTS_GROUP)),
+        ("127.0.0.1", _ipv4_text(socket.INADDR_BROADCAST)),
+        ("127.0.0.1", f"::ffff:{_ipv4_text(socket.INADDR_BROADCAST)}"),
         ("0:0:0:0:0:0:0:1", "::1"),
         ("0:0:0:0:0:0:0:0", "::1"),
         ("127.0.0.1", "127.0.0.2:19000"),
