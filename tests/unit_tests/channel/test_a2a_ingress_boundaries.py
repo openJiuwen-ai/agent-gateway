@@ -156,6 +156,19 @@ async def test_plugin_rejection_consumed(runtime, boundary, code, status):
     assert not seen
 
 
+@pytest.mark.parametrize("boundary", ["identity_resolve", "admission_decide"])
+async def test_invalid_decision_results_are_rejected(runtime, boundary):
+    async def invalid(event, ops, next_handler):
+        return object()
+
+    runtime.bus.register_event_handler("gateway." + boundary, invalid, {})
+    middleware, seen = app()
+    response = await request(middleware, headers={"Authorization": "Bearer " + SECRET})
+    assert response.status_code == 403
+    assert response.json()["error"]
+    assert not seen
+
+
 @pytest.mark.parametrize("changes,in_place", [
     ({"intent": "a2a.other"}, False),
     ({"attributes": {"role": "changed"}}, False),
@@ -318,6 +331,7 @@ async def test_public_card_bypasses_identity_and_admission(runtime):
     ],
 )
 async def test_start_mounts_middleware_on_real_sdk_app(runtime, monkeypatch, identity, boundary, status):
+    pytest.importorskip("a2a.types")
     import asyncio
     import uvicorn
 

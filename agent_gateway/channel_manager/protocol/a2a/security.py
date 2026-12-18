@@ -193,7 +193,6 @@ class A2AAuthenticationMiddleware:
         if isinstance(identity, Rejected):
             await self._reject(identity, scope, receive, send)
             return
-        scope["a2a.principal"] = identity
         if isinstance(identity, ResolvedPrincipal):
             context = BusinessContext(
                 protocol="a2a",
@@ -203,10 +202,16 @@ class A2AAuthenticationMiddleware:
                 provenance=identity.provenance,
                 attributes=identity.attributes,
             )
-        else:
+        elif isinstance(identity, AnonymousPrincipal):
             context = BusinessContext(
                 protocol="a2a", phase="ingress", attributes=identity.attributes,
             )
+        else:
+            await self._reject(
+                Rejected("FORBIDDEN", "invalid identity result"), scope, receive, send
+            )
+            return
+        scope["a2a.principal"] = identity
 
         admission_input = AdmissionInput(context=context, intent="a2a.ingress")
         admission_attributes = dict(admission_input.attributes)
@@ -223,6 +228,11 @@ class A2AAuthenticationMiddleware:
         )
         if isinstance(admission, Rejected):
             await self._reject(admission, scope, receive, send)
+            return
+        if not isinstance(admission, Admitted):
+            await self._reject(
+                Rejected("FORBIDDEN", "invalid admission decision"), scope, receive, send
+            )
             return
         scope["a2a.admission"] = admission
         await self.app(scope, receive, send)
