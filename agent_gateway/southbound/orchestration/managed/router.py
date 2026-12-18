@@ -13,7 +13,7 @@ import stat
 import time
 import uuid
 import urllib.parse
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Coroutine, Mapping
@@ -2318,7 +2318,10 @@ class ManagedRouter(SouthboundAgentClient):
                 )
             except ValueError:
                 return self._connection_closed_noop_response(envelope)
-            if runtime is None or not runtime.is_ready():
+            if runtime is None:
+                return self._connection_closed_noop_response(envelope)
+            if not runtime.is_ready():
+                await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
                 return self._connection_closed_noop_response(envelope)
         else:
             try:
@@ -5635,9 +5638,11 @@ class ManagedRouter(SouthboundAgentClient):
 
     @staticmethod
     def _extract_agent_type(envelope: E2AEnvelope) -> str:
-        raw = envelope.params.get("agent_type")
+        params = envelope.params if isinstance(envelope.params, Mapping) else {}
+        raw = params.get("agent_type")
         if raw is None:
-            raw = envelope.channel_context.get("agent_type")
+            channel_context = envelope.channel_context if isinstance(envelope.channel_context, Mapping) else {}
+            raw = channel_context.get("agent_type")
         try:
             return AgentRuntime.normalize_agent_type(raw)
         except ValueError as exc:
@@ -5648,16 +5653,28 @@ class ManagedRouter(SouthboundAgentClient):
         from dataclasses import replace
         from agent_gateway.extensions_v2.business_models import AlreadyTerminal, Cancelled, CancelNotFound, Rejected
 
-        params = deepcopy(envelope.params)
-        if value.run_id is not None:
-            params["run_id"] = value.run_id
+        source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
+        initial_run_id = source_params.get("run_id")
+        initial_reason = str(source_params.get("reason") or "")
+        params_changed = value.run_id != initial_run_id or value.reason != initial_reason
+        if params_changed:
+            params = deepcopy(source_params)
+            if value.run_id != initial_run_id:
+                if value.run_id is not None:
+                    params["run_id"] = value.run_id
+                else:
+                    params.pop("run_id", None)
+            if value.reason != initial_reason:
+                params["reason"] = value.reason
+            if "session_id" in params:
+                params["session_id"] = value.context.session_id
+            current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value,
+                              session_id=value.context.session_id, params=params)
+        elif value.context.session_id != envelope.session_id:
+            current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value,
+                              session_id=value.context.session_id)
         else:
-            params.pop("run_id", None)
-        params["reason"] = value.reason
-        if "session_id" in params:
-            params["session_id"] = value.context.session_id
-        current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value,
-                          session_id=value.context.session_id, params=params)
+            current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value)
         runtime = await self._agent_manager.get_agent(
             self._extract_user_id(current), self._extract_agent_type(current),
             key_values={"session_id": current.session_id}, acquire=True,
@@ -5687,14 +5704,23 @@ class ManagedRouter(SouthboundAgentClient):
             if payload.get("not_found"):
                 return CancelNotFound(value.run_id), response
             return Cancelled(({"session_id": current.session_id, "run_id": value.run_id},)), response
+        except ValueError as exc:
+            self._log_route("route.error", current, level=logging.WARNING, error=str(exc))
+            return Rejected("CANCEL_FAILED", str(exc)), None
+        except AgentDeleted as exc:
+            self._log_route("route.error", current, level=logging.WARNING, error=str(exc))
+            return Rejected("CANCEL_FAILED", f"agent instance unavailable: {exc}"), None
         except AgentApiError as exc:
+            self._log_route("route.error", current, level=logging.WARNING, error=str(exc))
             await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
-            return Rejected("CANCEL_FAILED", "cancel request failed"), None
+            return Rejected(str(getattr(exc, "code", None) or "CANCEL_FAILED"), "cancel request failed"), None
         except Exception as exc:
             if not _is_agent_network_error(exc):
+                self._log_route("route.error", current, level=logging.WARNING, error=str(exc))
                 raise
+            self._log_route("route.error", current, level=logging.WARNING, error=str(exc))
             await self._cleanup_agent_on_network_failure(runtime, reason=type(exc).__name__)
-            return Rejected("CANCEL_FAILED", "cancel request failed"), None
+            return Rejected(str(getattr(exc, "code", None) or "CANCEL_FAILED"), "cancel request failed"), None
         finally:
             await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
 
@@ -5712,20 +5738,21 @@ class ManagedRouter(SouthboundAgentClient):
             native_result, response = await self._send_cancel_native(value, envelope, timeout=timeout)
             return native_result
 
+        source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
         result = await invoke_business(
             "gateway.southbound_cancel",
             CancelInput(BusinessContext(protocol="e2a", phase="southbound_cancel", session_id=envelope.session_id),
-                        source="managed_router", run_id=envelope.params.get("run_id"),
-                        request_id=str(envelope.request_id or ""), reason=str(envelope.params.get("reason") or "")),
+                        source="managed_router", run_id=source_params.get("run_id"),
+                        request_id=str(envelope.request_id or ""), reason=str(source_params.get("reason") or "")),
             native,
         )
+        if response is not None and result is native_result:
+            return response
         if isinstance(result, Rejected):
             if response is None and result is native_result:
                 return self._routing_error_response(envelope, result.message)
             return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
                                  ok=False, payload={"code": result.code, "error": result.message})
-        if response is not None and result is native_result:
-            return response
         reply = self._cancel_noop_response(envelope)
         if result is native_result:
             # 没有就绪实例或实例尚未就绪：原生取消没有可发出的请求，保持原有的
