@@ -1036,9 +1036,34 @@ _ASSET_TRANSFER_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     ),
 )
 
+# 斜杠命令（企业版按 Agent 模板勾选过滤；个人版不过滤）。命令目录不带会话：
+# bind_session_param=False 避免每次请求生成临时会话、占用会话名额。
+_COMMAND_ROUTES: tuple[WebHttpMappedRoute, ...] = (
+    WebHttpMappedRoute(
+        "GET", "/commands", "commands.list",
+        "commands", "命令候选清单（企业版按 Agent 模板配置过滤）",
+        query_keys=("work_mode",),
+        bind_session_param=False,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/sessions/{session_id}/commands/compact", "command.compact",
+        "commands", "提交上下文压缩任务",
+        path_to_param={"session_id": "session_id"},
+        accept_body=True,
+        bind_session_param=True,
+    ),
+    WebHttpMappedRoute(
+        "GET", "/sessions/{session_id}/commands/compact/{operation_id}", "command.compact.status",
+        "commands", "查询压缩任务状态",
+        path_to_param={"session_id": "session_id", "operation_id": "operation_id"},
+        bind_session_param=True,
+    ),
+)
+
 WORKSPACE_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *_PERMISSIONS_ROUTES,
     *_SESSION_LIFECYCLE_ROUTES,
+    *_COMMAND_ROUTES,
     *_PROJECT_ROUTES,
     *_SKILLS_ROUTES,
     *_MCP_ROUTES,

@@ -85,6 +85,7 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("chat.swarmflow_reply", "POST", "/chat/{session_id}/actions/swarmflow-reply"),
     ("command.session", "POST", "/sessions/{session_id}/commands"),
     ("command.compact", "POST", "/sessions/{session_id}/commands/compact"),
+    ("command.compact.status", "GET", "/sessions/{session_id}/commands/compact/{operation_id}"),
     ("command.compact_partial", "POST", "/sessions/{session_id}/commands/compact-partial"),
     ("command.model", "POST", "/sessions/{session_id}/commands/model"),
     ("command.mcp", "POST", "/sessions/{session_id}/commands/mcp"),
