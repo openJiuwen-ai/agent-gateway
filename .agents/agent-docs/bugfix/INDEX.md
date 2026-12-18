@@ -21,9 +21,11 @@ generated: true
 | [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
+| [extensions/agentos](#module-extensions-agentos) |
 | [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
 | [southbound/data](#module-southbound-data) |
+| [southbound/orchestration](#module-southbound-orchestration) |
 
 <a id="module-channel_manager"></a>
 
@@ -87,6 +89,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261209_1710_user-plane-no-organization-admission](enterprise/user_plane_auth/B_20261209_1710_user-plane-no-organization-admission.md) | B | 不属于任何组织的用户被 Gateway 的组织归属核对拒绝 | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
+<a id="module-extensions-agentos"></a>
+
+## extensions/agentos
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1027_agent-image-not-found](southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
+
 <a id="module-extensions_v2"></a>
 
 ## extensions_v2
@@ -111,3 +121,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261209_1436_enterprise_export_download](channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
+
+<a id="module-southbound-orchestration"></a>
+
+## southbound/orchestration
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1027_agent-image-not-found](southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |

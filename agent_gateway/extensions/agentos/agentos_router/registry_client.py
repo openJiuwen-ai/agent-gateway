@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import ssl
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -251,7 +252,15 @@ class RegistryHTTPError(RegistryError):
 
 
 class RegistryNotFoundError(RegistryHTTPError):
-    pass
+    def is_missing_image(self, name: str) -> bool:
+        # The registry also returns 404 when its image module is disabled.
+        detail = (self.payload or {}).get("detail")
+        if not isinstance(detail, str):
+            return False
+        return detail in (
+            f"name {name} has no image records",
+            f"framework {name} has no image records",
+        ) or re.fullmatch(rf"image {re.escape(name)}@.+ not found", detail) is not None
 
 
 class RegistryValidationError(RegistryHTTPError):

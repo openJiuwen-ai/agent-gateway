@@ -128,7 +128,18 @@ class AgentCreateFailed(RuntimeError):
 
 
 class AgentPreCreateError(ValueError):
-    """Creator failed before any sandbox creation; safe to retry."""
+    """Creator failed before sandbox creation; discard the runtime placeholder."""
+
+
+class AgentImageNotFound(AgentPreCreateError):
+    """The requested image must be registered before creation can succeed."""
+
+    code = "IMAGE_NOT_FOUND"
+
+    def __init__(self, agent_type: str) -> None:
+        self.message = f"No image registered for agent_type={agent_type}"
+        # SSH and direct requests only forward the exception text.
+        super().__init__(f"{self.code}: {self.message}")
 
 
 class AgentInstanceLimitExceeded(AgentPreCreateError):
@@ -156,8 +167,8 @@ class AgentCreateInterrupted(asyncio.CancelledError):
 
 
 def _failure_message(exc: BaseException) -> str:
-    text = str(exc).strip() or type(exc).__name__
-    return text[:1000]
+    text = exc.message if isinstance(exc, AgentImageNotFound) else str(exc)
+    return (text.strip() or type(exc).__name__)[:1000]
 
 
 def classify_failure(
@@ -174,7 +185,9 @@ def classify_failure(
     name = type(exc).__name__
     retryable = False
 
-    if isinstance(exc, AgentPreCreateError):
+    if isinstance(exc, AgentImageNotFound):
+        code = exc.code
+    elif isinstance(exc, AgentPreCreateError):
         code = "PRE_CREATE_FAILED"
         retryable = True
     elif isinstance(exc, (AgentCreateInterrupted, asyncio.CancelledError)):
