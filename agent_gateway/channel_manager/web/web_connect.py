@@ -2136,9 +2136,11 @@ class WebChannel(BaseWsChannel):
     ) -> list[dict[str, Any]]:
         """Project Web output frames through the event_project boundary."""
         from copy import deepcopy
+        from dataclasses import asdict
 
         from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, Dropped, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected,
+            BusinessContext, DeliveryInput, DeliveryPlan, Dropped, ProjectInput, ProjectedFrames,
+            ProtocolFrame, RecipientSpec, Rejected,
         )
         from agent_gateway.extensions_v2.business_runtime import invoke_business
 
@@ -2155,6 +2157,25 @@ class WebChannel(BaseWsChannel):
         context = BusinessContext(
             protocol="web", phase="event_project", session_id=msg.session_id, provenance="host",
         )
+        delivery_context = BusinessContext(
+            protocol="web", phase="delivery_decide", session_id=msg.session_id, provenance="host",
+        )
+
+        async def decide(current):
+            return DeliveryPlan(current.targets)
+
+        try:
+            decision = await invoke_business(
+                "gateway.delivery_decide",
+                DeliveryInput(delivery_context, raw_event, asdict(msg), (recipient,)), decide,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "[WebChannel] delivery decision failed, dropping frame: event=%s", raw_event,
+            )
+            return []
+        if isinstance(decision, (Rejected, Dropped)) or decision.targets != (recipient,):
+            return []
         source_payload: dict[str, Any] = {
             "id": msg.id,
             "type": msg.type,

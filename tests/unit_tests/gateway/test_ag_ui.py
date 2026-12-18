@@ -972,3 +972,28 @@ async def test_final_frame_reducer_accepts_matching_pending_ids():
         ),
     ], tool_request("call2", "interrupt2"))
     assert [call["id"] for call in mapper.calls] == ["call1", "call2"]
+
+
+@pytest.mark.parametrize("mode", ["drop", "empty"])
+async def test_business_delivery_has_real_consumer(tmp_path, business_bus, mode):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan, Dropped
+
+    app, _, _ = make_app(tmp_path)
+    projected = []
+
+    async def delivery(event, ops, next_handler):
+        if event.event_input.event == "chat.delta":
+            return Dropped() if mode == "drop" else DeliveryPlan(())
+        return await next_handler(event)
+
+    async def projection(event, ops, next_handler):
+        projected.append(event.event_input.event)
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    business_bus.register_event_handler("gateway.event_project", projection, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert "chat.delta" not in projected
+    assert [event["delta"] for event in events if event["type"] == "TEXT_MESSAGE_CONTENT"] == ["hello world"]
+    assert events[-1]["type"] == "RUN_FINISHED"

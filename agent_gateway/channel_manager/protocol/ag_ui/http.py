@@ -26,7 +26,7 @@ from agent_gateway.common.security.ws_origin import (
     is_origin_check_enabled,
 )
 from agent_gateway.extensions_v2.business_models import (
-    ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec,
+    DeliveryInput, DeliveryPlan, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec,
 )
 from .adapter import assemble_input, input_message, normalize_input, validate_run
 from .backend import E2ABackend
@@ -216,8 +216,31 @@ def attach_ag_ui_routes(
             "ag-ui", "event_project", principal_id=principal,
             provenance="authenticated" if principal != ANONYMOUS_PRINCIPAL else "anonymous",
         )
+        delivery_context = BusinessContext(
+            "ag-ui", "delivery_decide", principal_id=principal,
+            provenance="authenticated" if principal != ANONYMOUS_PRINCIPAL else "anonymous",
+        )
+
+        async def delivery(event, payload):
+            async def native(value):
+                return DeliveryPlan(value.targets)
+
+            decision = await invoke_business(
+                "gateway.delivery_decide",
+                DeliveryInput(delivery_context, event, payload, (recipient,)), native,
+            )
+            if isinstance(decision, Rejected):
+                raise AGUIError(decision.message or decision.code, decision.code)
+            if isinstance(decision, Dropped) or not decision.targets:
+                return False
+            if decision.targets != (recipient,):
+                raise AGUIError("AG-UI response cannot deliver to another recipient", "NOT_SUPPORTED", 502)
+            return True
 
         async def project(mapper, payload):
+            if not await delivery(str(payload.get("event_type", "")), payload):
+                return mapper, []
+
             async def native(value):
                 candidate = deepcopy(mapper)
                 return ProjectedFrames(tuple(
@@ -256,6 +279,11 @@ def attach_ag_ui_routes(
             candidate.accept_frames(frames, payload)
             return candidate, frames
 
+        async def encode_output(event):
+            if await delivery(str(event.type), event):
+                return encoder.encode(event)
+            return None
+
         async def events():
             nonlocal entered
             entered = True
@@ -268,7 +296,11 @@ def attach_ag_ui_routes(
             dispatched = False
             rejected = False
             try:
-                yield encoder.encode(RunStartedEvent(thread_id=run.thread_id, run_id=run.run_id, protocol_version="1.0"))
+                started = await encode_output(RunStartedEvent(
+                    thread_id=run.thread_id, run_id=run.run_id, protocol_version="1.0",
+                ))
+                if started is not None:
+                    yield started
                 if terminal_input:
                     if isinstance(normalized, Rejected):
                         raise AGUIError(normalized.message or normalized.code, normalized.code)
@@ -344,17 +376,21 @@ def attach_ag_ui_routes(
                         thread["pending"] = mapper.calls
                         db.save(principal, run.thread_id, thread)
                         committed = True
-                        yield encoder.encode(terminal)
+                        output = await encode_output(terminal)
+                        if output is not None:
+                            yield output
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 if isinstance(exc, TimeoutError):
                     exc = AGUIError("execution timed out", "EXECUTION_TIMEOUT", 504)
                 logger.warning("AG-UI execution failed request_id=%s code=%s", thread["request_id"], getattr(exc, "code", "INTERNAL_ERROR"))
-                yield encoder.encode(RunErrorEvent(
+                output = await encode_output(RunErrorEvent(
                     message=str(exc) if isinstance(exc, AGUIError) else "Gateway execution failed",
                     code=exc.code if isinstance(exc, AGUIError) else "INTERNAL_ERROR",
                 ))
+                if output is not None:
+                    yield output
             finally:
                 # Shield cleanup from Starlette's disconnect cancellation scope.
                 # The persistent claim remains held if targeted cancel fails.
