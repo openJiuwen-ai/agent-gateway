@@ -350,7 +350,7 @@ async def test_acp_cancel_clears_normalized_child_contexts():
     from e2a.message import ReqMethod
 
     ws = AsyncMock()
-    bridge = object.__new__(AcpGatewayBridge)
+    bridge = AcpGatewayBridge(on_message_cb=AsyncMock(return_value=True))
     bridge._channel_id = 'acp'
     bridge._dispatch_message = AsyncMock()
     bridge._request_ctx_by_request_id = {
