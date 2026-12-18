@@ -2364,8 +2364,20 @@ class FeishuChannel(BaseChannel):
                 )
                 return
 
-            # 处理用户询问消息（发送确认卡片）
+            # 处理用户询问消息（发送确认卡片）。
+            # 权限审批与 ask_user 共用该事件；只在权限审批时收尾流式卡，
+            # 避免 ask_user 答完后的正文被拆到新卡。
             if msg.event_type == EventType.CHAT_ASK_USER_QUESTION:
+                if str(payload.get("source") or "").strip() == _APPROVAL_SOURCE_PERMISSION:
+                    # 收尾失败不能挡住审批卡，否则权限中断会一直等到超时。
+                    try:
+                        await self._finalize_cardkit_for_message(msg, route_delivery)
+                    except Exception:
+                        logger.warning(
+                            "权限审批前收尾飞书流式卡片失败: id=%s",
+                            msg.id,
+                            exc_info=True,
+                        )
                 await self._send_ask_user_question_card(msg)
                 return
 
@@ -2725,6 +2737,37 @@ class FeishuChannel(BaseChannel):
                 return False
             self._cardkit_sessions[key] = session
             return True
+
+    async def _finalize_cardkit_for_message(
+        self,
+        msg: Message,
+        delivery: DeliveryTarget | None,
+    ) -> None:
+        """结束与当前消息 id 绑定的流式 CardKit 会话。
+
+        只由权限审批发卡前调用。ask_user 共用同一事件类型，提前关闭会让
+        用户作答后的正文另开一张卡。缓冲区存的是未脱敏原文，写回前按群聊规则过滤。
+        """
+        if delivery is not None and delivery.chat_id:
+            receive_id = delivery.chat_id
+            id_type = delivery.id_type or "chat_id"
+        else:
+            receive_id, id_type = self._extract_receive_info(msg)
+        if not receive_id:
+            return
+        msg_id = str(getattr(msg, "id", "") or "").strip()
+        if not msg_id:
+            return
+        key = f"{msg_id}\0{receive_id}\0{id_type}"
+        session = self._cardkit_sessions.get(key)
+        if session is None:
+            return
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+        buffered = self._filter_user_info_for_group(
+            self._cardkit_buffers.get(key, ""),
+            metadata,
+        )
+        await self._finalize_cardkit_session(key, session, buffered)
 
     async def _finalize_cardkit_session(
         self,
@@ -4051,7 +4094,8 @@ class FeishuChannel(BaseChannel):
                 card_id = ""
                 if first_index < len(ctx.questions):
                     card_id = str(ctx.questions[first_index].get("card_id") or "").strip()
-                if card_id:
+                # Smart 队列别名契约：仅当 card_id 与 request_id 一致时才携带 card_id。
+                if card_id and card_id == str(ctx.request_id or "").strip():
                     answer["card_id"] = card_id
             answers.append(answer)
 
@@ -4064,7 +4108,8 @@ class FeishuChannel(BaseChannel):
             "supports_user_interaction": True,
         }
         # 回传所答中断的 id；升级前挂起的中断没有该字段，服务端按 request_id 兜底。
-        if ctx.interrupt_id:
+        # 权限审批走 request_id 路径，勿携带 interrupt_id（避免与 Smart 队列 user_inputs 冲突）。
+        if ctx.interrupt_id and ctx.source != _APPROVAL_SOURCE_PERMISSION:
             params["interrupt_id"] = ctx.interrupt_id
         if ctx.plan_extra:
             params.update(ctx.plan_extra)
