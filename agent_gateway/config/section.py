@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Protocol
@@ -189,6 +190,9 @@ class SectionDocumentRepository:
     def _identity(self) -> dict[str, Any]:
         return self._codec.identity(self._instance_id)
 
+    def _row_key(self, row: dict[str, Any]) -> dict[str, Any]:
+        return self._identity() or ({"id": row["id"]} if "id" in row else {})
+
     async def _load_row(self) -> dict[str, Any] | None:
         identity = self._identity()
         if identity:
@@ -213,9 +217,9 @@ class SectionDocumentRepository:
         source: str = "manager",
     ) -> SectionDocument:
         """Replace the section body and advance its document revision."""
-        existing = await self.get()
-        document = self._document(dict(body), existing, source=source)
-        return await self.upsert(document)
+        return await self._edit(
+            lambda existing: self._document(dict(body), existing, source=source)
+        )
 
     @staticmethod
     def _document(
@@ -241,16 +245,11 @@ class SectionDocumentRepository:
         企业扁平行按读到的 revision 更新，并把这次没提交的列写成空。
         """
 
-        existing_row = await self._load_row()
-        existing = self._codec.from_record(existing_row) if existing_row else None
-        document = self._document(dict(body), existing)
-        expected = revision_of(existing_row)
-        if existing_row is not None and expected is not None:
-            return await self.upsert(
-                document, expected_revision=expected, clear_absent=True
-            )
-        if existing_row is not None:
-            await self.delete()
+        return await self._edit(
+            lambda existing: self._document(dict(body), existing), replace=True
+        )
+
+    async def _create(self, document: SectionDocument) -> SectionDocument:
         row = await self._store.create(
             self._store_name,
             self._codec.to_record(document, instance_id=self._instance_id),
@@ -258,38 +257,72 @@ class SectionDocumentRepository:
         return self._codec.from_record(row)
 
     async def merge(self, updates: dict[str, Any]) -> SectionDocument:
-        async def once() -> SectionDocument:
-            existing_row = await self._load_row()
-            existing = (
-                self._codec.from_record(existing_row) if existing_row else None
-            )
-            body = dict(existing.body) if existing else {}
-            body.update(updates)
-            document = self._document(body, existing)
-            if existing_row is None:
-                return await self.upsert(document)
-            return await self.upsert(
-                document, expected_revision=revision_of(existing_row)
-            )
+        return await self.mutate(lambda body: body.update(updates))
 
-        return await retry_on_revision_conflict(once)
-
-    async def mutate(self, mutate_fn) -> SectionDocument:
-        async def once() -> SectionDocument:
-            existing_row = await self._load_row()
-            existing = (
-                self._codec.from_record(existing_row) if existing_row else None
-            )
+    async def mutate(
+        self, mutate_fn: Callable[[dict[str, Any]], None]
+    ) -> SectionDocument:
+        def edit(existing: SectionDocument | None) -> SectionDocument:
             body = dict(existing.body) if existing else {}
             mutate_fn(body)
-            document = self._document(body, existing)
-            if existing_row is None:
-                return await self.upsert(document)
-            return await self.upsert(
-                document, expected_revision=revision_of(existing_row)
+            return self._document(body, existing)
+
+        return await self._edit(edit)
+
+    async def _edit(
+        self,
+        edit: Callable[[SectionDocument | None], SectionDocument],
+        *,
+        replace: bool = False,
+    ) -> SectionDocument:
+        async def once() -> SectionDocument:
+            row = await self._load_row()
+            if row is None and not replace:
+                # 首次写入前复查，若已有并发插入，基于新行计算正文和版本。
+                row = await self._load_row()
+            if row is None:
+                return await self._create(edit(None))
+            document = edit(self._codec.from_record(row))
+            expected = revision_of(row)
+            if replace and expected is None:
+                await self._store.delete(self._store_name, self._row_key(row))
+                return await self._create(document)
+            return await self._update_snapshot(
+                document, row, expected_revision=expected, clear_absent=replace
             )
 
+        # 轮询表整段替换不自动覆盖并发修改，由调用方处理版本冲突。
+        if replace and self._store_name in POLL_REVISION_TABLES:
+            return await once()
         return await retry_on_revision_conflict(once)
+
+    async def _update_snapshot(
+        self,
+        document: SectionDocument,
+        row: dict[str, Any],
+        *,
+        expected_revision: int | None,
+        clear_absent: bool = False,
+        create_if_missing: bool = False,
+    ) -> SectionDocument:
+        if clear_absent and isinstance(self._codec, DbFlatSectionCodec):
+            updates = self._codec.to_updates(document, clear_absent=True)
+        else:
+            updates = self._codec.to_updates(document)
+        guarded = (
+            expected_revision is not None and self._store_name in POLL_REVISION_TABLES
+        )
+        if guarded:
+            updates["revision"] = ExpectedRevision(expected_revision)
+        saved = await self._store.update(self._store_name, self._row_key(row), updates)
+        if saved is not None:
+            return self._codec.from_record(saved)
+        if create_if_missing and not guarded:
+            return await self._create(document)
+        # 原行已被删除，不能把基于旧行生成的正文套用到另一行。
+        raise RevisionConflictError(
+            f"{self._store_name} revision conflict during upsert"
+        )
 
     async def upsert(
         self,
@@ -298,40 +331,16 @@ class SectionDocumentRepository:
         expected_revision: int | None = None,
         clear_absent: bool = False,
     ) -> SectionDocument:
-        identity = self._identity()
         existing_row = await self._load_row()
-        if existing_row is not None:
-            # YAML 单文档用 {} 匹配；DB 单例按自增 id
-            key = identity
-            if not key:
-                key = {}
-                if "id" in existing_row:
-                    key = {"id": existing_row["id"]}
-            if clear_absent and isinstance(self._codec, DbFlatSectionCodec):
-                updates = self._codec.to_updates(document, clear_absent=True)
-            else:
-                updates = self._codec.to_updates(document)
-            if (
-                expected_revision is not None
-                and self._store_name in POLL_REVISION_TABLES
-            ):
-                updates["revision"] = ExpectedRevision(expected_revision)
-            row = await self._store.update(self._store_name, key, updates)
-            if row is not None:
-                return self._codec.from_record(row)
-            if (
-                expected_revision is not None
-                and self._store_name in POLL_REVISION_TABLES
-            ):
-                # 行在读到之后被删掉。不能改成直接插入，否则会绕过乐观锁。
-                raise RevisionConflictError(
-                    f"{self._store_name} revision conflict during upsert"
-                )
-        row = await self._store.create(
-            self._store_name,
-            self._codec.to_record(document, instance_id=self._instance_id),
+        if existing_row is None:
+            return await self._create(document)
+        return await self._update_snapshot(
+            document,
+            existing_row,
+            expected_revision=expected_revision,
+            clear_absent=clear_absent,
+            create_if_missing=True,
         )
-        return self._codec.from_record(row)
 
     async def delete(self) -> bool:
         identity = self._identity()
@@ -340,10 +349,7 @@ class SectionDocumentRepository:
         row = await self._load_row()
         if row is None:
             return False
-        key: dict[str, Any] = {}
-        if "id" in row:
-            key = {"id": row["id"]}
-        return await self._store.delete(self._store_name, key)
+        return await self._store.delete(self._store_name, self._row_key(row))
 
 
 __all__ = [
