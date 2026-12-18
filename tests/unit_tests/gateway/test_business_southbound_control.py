@@ -82,61 +82,73 @@ def business_handler(monkeypatch):
 
     return install
 @pytest.mark.parametrize("stream_entry", [False, True])
-async def test_dispatch_binds_real_control_operation(business_handler, stream_entry):
-    from agent_gateway.extensions_v2.business_models import ControlApplied
+async def test_dispatch_does_not_bind_control_operation(business_handler, stream_entry):
     from agent_gateway.extensions_v2.business_runtime import execute_operation
 
     client = object.__new__(StaticAgentClient)
-    actual = AgentResponse(request_id="request", channel_id="web", ok=False,
-                           payload={"reason": "native refused"}, metadata={"source": "native"})
-    client._send_request_native = AsyncMock(return_value=actual)
+    client._send_request_native = AsyncMock(return_value=response())
     calls = []
 
     async def handler(event, ops, next_handler):
         calls.append(event.event_type)
         result = await execute_operation(ops, "gateway.southbound_control", {"args": {"force": True}})
-        assert isinstance(result, ControlApplied)
-        assert result.state == {"ok": False, "payload": actual.payload, "metadata": actual.metadata}
-        return UnaryResult(actual)
+        assert isinstance(result, Rejected)
+        assert result.code == "NOT_SUPPORTED"
+        return result
 
     business_handler(handler)
     if stream_entry:
         chunks = [chunk async for chunk in client.send_request_stream(envelope())]
-        assert chunks[0].payload == actual.payload
+        assert chunks[0].payload["code"] == "NOT_SUPPORTED"
     else:
-        assert await client.send_request(envelope(), timeout=7) is actual
+        assert (await client.send_request(envelope(), timeout=7)).payload["code"] == "NOT_SUPPORTED"
     assert calls == ["gateway.southbound_dispatch"]
-    client._send_request_native.assert_awaited_once()
-    args, kwargs = client._send_request_native.call_args
-    assert args[0].method == "browser.runtime_restart"
-    assert args[0].params == {"force": True}
-    assert args[0].session_id == "session"
-    assert args[0].request_id == "request"
-    assert kwargs == {"timeout": None if stream_entry else 7}
-@pytest.mark.parametrize("stream_entry", [False, True])
+    client._send_request_native.assert_not_awaited()
+
+
 @pytest.mark.parametrize("changes, code", [
     ({"operation": "runtime.create"}, "NOT_SUPPORTED"),
     ({"target": object()}, "NOT_SUPPORTED"),
     ({"args": {"relay_session": "injected"}}, "FORBIDDEN"),
 ])
-async def test_bound_control_rejects_unavailable_capabilities(business_handler, stream_entry, changes, code):
+async def test_control_boundary_rejects_unavailable_capabilities(business_handler, changes, code):
     from agent_gateway.extensions_v2.business_runtime import execute_operation
 
     client = object.__new__(StaticAgentClient)
     client._send_request_native = AsyncMock(return_value=response())
+    calls = []
 
     async def handler(event, ops, next_handler):
+        calls.append(event.event_type)
         result = await execute_operation(ops, "gateway.southbound_control", changes)
         assert isinstance(result, Rejected)
         assert result.code == code
         return result
 
     business_handler(handler)
-    if stream_entry:
-        chunks = [chunk async for chunk in client.send_request_stream(envelope())]
-        assert chunks[0].payload["code"] == code
-    else:
-        assert (await client.send_request(envelope())).payload["code"] == code
+    original = replace(envelope(), method="browser.runtime_restart")
+    result = await client._execute_unary_business(original, timeout=None)
+    assert result.ok is False
+    assert result.payload["code"] == code
+    assert calls == ["gateway.southbound_control"]
+    client._send_request_native.assert_not_awaited()
+
+
+async def test_control_applied_state_must_be_mapping(monkeypatch):
+    from agent_gateway.extensions_v2.business_models import ControlApplied
+
+    client = object.__new__(StaticAgentClient)
+    client._send_request_native = AsyncMock(return_value=response())
+
+    async def invoke(name, value, callback, **kwargs):
+        if name == "gateway.southbound_control":
+            return ControlApplied("not-a-mapping")
+        return await callback(value)
+
+    monkeypatch.setattr(client_module, "invoke_business", invoke)
+    result = await client.send_request(replace(envelope(), method="browser.runtime_restart"))
+    assert result.ok is False
+    assert result.payload["code"] == "INVALID_ARGUMENT"
     client._send_request_native.assert_not_awaited()
 @pytest.mark.parametrize("stream_entry", [False, True])
 async def test_same_boundary_operation_supports_opposite_mode(business_handler, stream_entry):

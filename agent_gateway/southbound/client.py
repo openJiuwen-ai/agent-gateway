@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from copy import copy, deepcopy
 from dataclasses import fields, is_dataclass, replace
 from typing import Any, AsyncIterator, Awaitable, Callable
@@ -170,14 +171,6 @@ class SouthboundAgentClient(AgentServerClient):
             "ok": response.ok, "payload": response.payload, "metadata": response.metadata,
         })
 
-    def _control_operation(
-        self, envelope: E2AEnvelope, value: DispatchInput,
-    ) -> tuple[ControlInput, Callable[[ControlInput], Awaitable[ControlApplied | Rejected]]]:
-        async def native(control: ControlInput) -> ControlApplied | Rejected:
-            return await self._execute_control_native(envelope, control, timeout=value.timeout)
-
-        return ControlInput(value.context, "browser.runtime_restart"), native
-
     async def _execute_unary_business(
         self, envelope: E2AEnvelope, *, timeout: float | None,
     ) -> AgentResponse:
@@ -194,11 +187,14 @@ class SouthboundAgentClient(AgentServerClient):
             native,
         )
         if isinstance(result, ControlApplied):
-            return AgentResponse(
-                request_id=envelope.request_id, channel_id=envelope.channel,
-                ok=bool(result.state.get("ok", True)), payload=result.state.get("payload"),
-                metadata=result.state.get("metadata"), agent_ref=envelope.agent_ref,
-            )
+            if not isinstance(result.state, Mapping):
+                result = Rejected("INVALID_ARGUMENT", "unsupported control result")
+            else:
+                return AgentResponse(
+                    request_id=envelope.request_id, channel_id=envelope.channel,
+                    ok=bool(result.state.get("ok", True)), payload=result.state.get("payload"),
+                    metadata=result.state.get("metadata"), agent_ref=envelope.agent_ref,
+                )
         if not isinstance(result, Rejected):
             result = Rejected("INVALID_ARGUMENT", "unsupported control result")
         return AgentResponse(
@@ -264,7 +260,6 @@ class SouthboundAgentClient(AgentServerClient):
 
         result = await invoke_business(
             "gateway.southbound_dispatch", value, native,
-            operations={"gateway.southbound_control": self._control_operation(envelope, value)},
         )
         result = self._unwrap_dispatch_result(result)
         if isinstance(result, AgentResponse):
@@ -287,7 +282,6 @@ class SouthboundAgentClient(AgentServerClient):
 
         result = await invoke_business(
             "gateway.southbound_dispatch", value, native,
-            operations={"gateway.southbound_control": self._control_operation(envelope, value)},
         )
         result = self._unwrap_dispatch_result(result)
         if isinstance(result, ManagedStream):
