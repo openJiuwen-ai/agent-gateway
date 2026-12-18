@@ -187,7 +187,9 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 
 ### 2.5 背压与连接保护
 
-- 每连接独立 writer 协程 + **512 帧有界队列**，满队列丢帧并告警（`gateway/routing/base_ws_channel.py:29,264-267`）；单帧发送超时 10s 丢该帧（`:305-315`）。
+- 每连接独立 writer 协程 + **按预算接纳的出站缓冲**（`gateway/routing/ws_outbound_buffer.py`）。流式片段（`chat.delta`、`chat.reasoning`）等普通事件共用 512 条 / 2 MiB；最终回答、错误、状态、工具事件和 RPC 响应等关键帧可另外使用 64 条 / 512 KiB 预留，普通事件不占用预留。
+- **过载处理**：放不下的第一帧只让这一条连接过载——不再接收新帧，从过载那一刻起最多再用 5s 发完已收下的帧（每一帧的发送超时不超过剩余时间；过载时正在发送的那一帧仍按单帧 10s 超时处理），然后以关闭码 `1013`（原因为 `Outbound queue <原因>`）关闭，前端随后重连并按序号续传。公共分发循环不为慢连接等待，其他连接照常派发；过载后不会再跳过帧发送最终回答。单帧发送超过 10s 同样关闭该连接。
+- TUI 等其他渠道仍使用每连接 **512 帧有界队列**，满队列丢帧并告警，单帧发送超时 10s 丢该帧（`gateway/routing/base_ws_channel.py`）。
 - **写停滞看门狗**：客户端停止读取导致写缓冲越过高水位持续 60s，或 EOF 后 60s 未排空，强制 `transport.abort()` 回收连接（`transport_stall_guard.py:33-103`，修复 CLOSE-WAIT fd 泄漏）。
 - 服务器停机时对所有连接 `close(1001, "server shutdown")`（`web_connect.py:722-724`）。
 
@@ -199,6 +201,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 |------|------|---------------|
 | `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK` | 关闭（仅 `=1` 开启） | WS 握手 Origin 校验（§2.1）：开启后 Origin 不在白名单 → 403 |
 | `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` | 空 | Origin 白名单（逗号分隔 hostname，含 `none` 可放行无 Origin 客户端） |
+| `GATEWAY_WEB_OUTBOUND_FLOW_CONTROL` | 开启 | Web 连接的出站缓冲按预算接纳，放不下时该连接过载并以 `1013` 关闭（§2.5）；置 `0` 时新连接退回“512 帧队列满即丢帧”的旧策略 |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | `127.0.0.1` / `19001` | GatewayServer（`/tui`、`/acp` 辅助路由）监听地址 |
 | `AGENT_CONNECT_RETRY` / `AGENT_CONNECT_RETRY_INTERVAL` | 20 / 3s | 启动时连接 AgentServer 的重试次数与间隔（重试耗尽前转发方法回 `SERVICE_UNAVAILABLE`） |
 | `trajectory_ui.enabled`（config） | 关 | `/api/trajectory/*` 全部 503 `TRAJECTORY_DISABLED`（§9.3） |
