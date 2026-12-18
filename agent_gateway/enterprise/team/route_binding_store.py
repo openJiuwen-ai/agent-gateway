@@ -227,41 +227,21 @@ def merged_binding(
     bumps the version. The stores validate ``endpoint`` before calling.
     """
     ep = clean_binding_text(endpoint)
-    endpoint_changed = existing.endpoint != ep or (
-        clean_binding_text(agent_service_id)
-        and existing.agent_service_id != clean_binding_text(agent_service_id)
-    )
-    set_owner = (
-        owner is not None and clean_binding_text(owner[2]) and not existing.has_owner
-    )
+    service_id = clean_binding_text(agent_service_id) or existing.agent_service_id
+    route_changed = existing.endpoint != ep or existing.agent_service_id != service_id
+    set_owner = owner is not None and clean_binding_text(owner[2]) and not existing.has_owner
     return replace(
         existing,
         endpoint=ep,
-        agent_service_id=(
-            clean_binding_text(agent_service_id) or existing.agent_service_id
-        ),
-        route_request_id=(
-            clean_binding_text(route_request_id) or existing.route_request_id
-        ),
-        team_id=(
-            clean_binding_text(team_id)
-            if team_id is not None and clean_binding_text(team_id)
-            else existing.team_id
-        ),
-        owner_group_id=(
-            clean_binding_text(owner[0]) if set_owner else existing.owner_group_id
-        ),
-        owner_bot_id=(
-            clean_binding_text(owner[1]) if set_owner else existing.owner_bot_id
-        ),
-        owner_user_id=(
-            clean_binding_text(owner[2]) if set_owner else existing.owner_user_id
-        ),
-        gateway_id=(
-            clean_binding_text(gateway_id) if gateway_id is not None else existing.gateway_id
-        ),
+        agent_service_id=service_id,
+        route_request_id=clean_binding_text(route_request_id) or existing.route_request_id,
+        team_id=clean_binding_text(team_id) or existing.team_id,
+        owner_group_id=clean_binding_text(owner[0]) if set_owner else existing.owner_group_id,
+        owner_bot_id=clean_binding_text(owner[1]) if set_owner else existing.owner_bot_id,
+        owner_user_id=clean_binding_text(owner[2]) if set_owner else existing.owner_user_id,
+        gateway_id=clean_binding_text(gateway_id) if gateway_id is not None else existing.gateway_id,
         status=status,
-        route_version=existing.route_version + (1 if endpoint_changed else 0),
+        route_version=existing.route_version + (1 if route_changed else 0),
         updated_at=now,
         last_heartbeat_at=now,
     )
