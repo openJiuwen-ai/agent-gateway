@@ -59,7 +59,6 @@ class _CancelReceipt:
 
 _CANCEL_RECEIPT: ContextVar[_CancelReceipt | None] = ContextVar("gateway_cancel_receipt", default=None)
 
-
 _CURRENT: ContextVar[Invocation | None] = ContextVar("gateway_business_invocation", default=None)
 _HANDLER_OWNER: ContextVar[tuple[Any, Any] | None] = ContextVar("gateway_business_handler_owner", default=None)
 

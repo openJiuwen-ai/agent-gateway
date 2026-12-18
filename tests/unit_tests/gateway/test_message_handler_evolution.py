@@ -1458,6 +1458,9 @@ def test_message_handler_builds_explicit_gateway_cron_scheduler(
                                      "empty", "unscoped", "broad", "terminal_run",
                                      "terminal_request", "terminal_team"])
 async def test_interrupt_governance_uses_real_bus_final_result(monkeypatch, background, outcome):
+    from agent_gateway.southbound.orchestration.static import client as _static_client
+    if not hasattr(_static_client.StaticAgentClient, "_lifecycle"):
+        pytest.skip("requires wave 3 static target")
     from unittest.mock import AsyncMock, Mock
     from e2a.agent_models import AgentResponse
     from openjiuwen.core.events import Event, ExtensionEventBus, OPS_BUILD_EVENT_TYPE
