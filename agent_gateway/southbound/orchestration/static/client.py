@@ -5,7 +5,7 @@
 import asyncio
 import logging
 import ssl
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import aclosing, asynccontextmanager
 from typing import Any
 
@@ -268,18 +268,29 @@ class StaticAgentClient(SouthboundAgentClient):
 
         response = None
         native_result = None
+        source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
+        initial_run_id = source_params.get("run_id")
+        initial_reason = str(source_params.get("reason") or "")
 
         async def native(current):
             nonlocal response, native_result
-            params = deepcopy(envelope.params)
-            params["reason"] = current.reason
-            if current.run_id is None:
-                params.pop("run_id", None)
+            params_changed = current.run_id != initial_run_id or current.reason != initial_reason
+            if params_changed:
+                params = deepcopy(source_params)
+                if current.run_id != initial_run_id:
+                    if current.run_id is None:
+                        params.pop("run_id", None)
+                    else:
+                        params["run_id"] = current.run_id
+                if current.reason != initial_reason:
+                    params["reason"] = current.reason
+                if "session_id" in params:
+                    params["session_id"] = current.context.session_id
+                rewritten = replace(envelope, session_id=current.context.session_id, params=params)
+            elif current.context.session_id != envelope.session_id:
+                rewritten = replace(envelope, session_id=current.context.session_id)
             else:
-                params["run_id"] = current.run_id
-            if "session_id" in params:
-                params["session_id"] = current.context.session_id
-            rewritten = replace(envelope, session_id=current.context.session_id, params=params)
+                rewritten = envelope
             response = await self._send_fixed_request(rewritten, timeout=timeout)
             payload = response.payload if isinstance(response.payload, dict) else {}
             if not response.ok or payload.get("success") is False:
@@ -299,14 +310,14 @@ class StaticAgentClient(SouthboundAgentClient):
             CancelInput(BusinessContext(protocol="e2a", phase="southbound_cancel",
                                         session_id=envelope.session_id),
                         source="static_router", request_id=str(envelope.request_id or ""),
-                        run_id=envelope.params.get("run_id"), reason=str(envelope.params.get("reason") or "")),
+                        run_id=initial_run_id, reason=initial_reason),
             native,
         )
+        if result is native_result and response is not None:
+            return response
         if isinstance(result, Rejected):
             return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
                                  ok=False, payload={"code": result.code, "error": result.message})
-        if result is native_result and response is not None:
-            return response
         payload = {"event_type": "chat.interrupt_result", "success": True,
                    "session_id": str(envelope.session_id or "")}
         if isinstance(result, AlreadyTerminal):

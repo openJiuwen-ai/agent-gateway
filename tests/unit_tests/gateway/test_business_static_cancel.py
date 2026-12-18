@@ -114,6 +114,27 @@ async def test_static_cancel_real_bus_rewrites_or_takes_over(monkeypatch, takeov
         assert client._send_fixed_request.call_args.args[0].params["run_id"] == "chosen"
 
 
+@pytest.mark.parametrize("params", [{"run_id": "run"}, None])
+async def test_static_zero_extension_preserves_original_params(monkeypatch, params):
+    from agent_gateway.southbound.orchestration.static import client as client_module
+
+    client = object.__new__(client_module.StaticAgentClient)
+    client._send_fixed_request = AsyncMock(return_value=AgentResponse(
+        request_id="request", channel_id="web", ok=True, payload={"success": True},
+    ))
+
+    async def invoke(name, value, native):
+        return await native(value)
+
+    monkeypatch.setattr(business_runtime, "invoke_business", invoke)
+    original = replace(envelope(), params=params)
+    response = await client._send_request_native(original)
+    assert response.ok
+    sent = client._send_fixed_request.call_args.args[0]
+    assert sent.params == params
+    assert sent.session_id == "session"
+
+
 async def test_static_cancel_final_result_replaces_native_response(monkeypatch):
     from agent_gateway.southbound.orchestration.static import client as client_module
 
