@@ -157,17 +157,19 @@ class SessionSharingRegistry:
 
         {
             session_id: {
-                member_name: [Subscription, ...]
+                member_name: {sub_id: Subscription, ...}
             }
         }
 
     - 同一 session 下的同一 member_name 可以有多条 Subscription
-    - 注册/注销以 sub_id 为精确单位
+    - 席位内按注册顺序投递，按 sub_id 和 ws_id 反查注销目标
     - 纯内存态，asyncio.Lock 保护，Gateway 重启需重新 /join
     """
 
     def __init__(self) -> None:
-        self._subs: dict[str, dict[str, list[Subscription]]] = {}
+        self._subs: dict[str, dict[str, dict[str, Subscription]]] = {}
+        self._by_id: dict[str, tuple[str, Subscription]] = {}
+        self._ids_by_ws: dict[str, set[str]] = {}
         self._lock = asyncio.Lock()
 
     # ── 注册 / 注销 ──
@@ -179,39 +181,52 @@ class SessionSharingRegistry:
         routing_key: RoutingKey,
         delivery: DeliveryTarget,
     ) -> Subscription:
-        sub = Subscription(
-            sub_id=uuid.uuid4().hex[:12],
-            member_name=member_name,
-            routing_key=routing_key,
-            delivery=delivery,
-        )
         async with self._lock:
-            self._subs.setdefault(session_id, {}).setdefault(member_name, []).append(sub)
+            sub_id = uuid.uuid4().hex[:12]
+            while sub_id in self._by_id:
+                sub_id = uuid.uuid4().hex[:12]
+            sub = Subscription(sub_id, member_name, routing_key, delivery)
+            self._subs.setdefault(session_id, {}).setdefault(member_name, {})[sub_id] = sub
+            # /join 的逻辑会话以注册参数为准，不从物理路由反推。
+            self._by_id[sub_id] = (session_id, sub)
+            ws_id = getattr(delivery, "ws_id", "")
+            if isinstance(ws_id, str) and ws_id:
+                self._ids_by_ws.setdefault(ws_id, set()).add(sub_id)
         logger.info(
             "[Registry] register: session=%s member=%s sub_id=%s",
             session_id, member_name, sub.sub_id,
         )
         return sub
 
+    def _remove_locked(self, sub_id: str) -> _UnregisterResult:
+        """Remove a live subscription and its reverse indexes under the registry lock."""
+        sid, sub = self._by_id.pop(sub_id)
+        members = self._subs[sid]
+        subs = members[sub.member_name]
+        del subs[sub_id]
+        if not subs:
+            del members[sub.member_name]
+        if not members:
+            del self._subs[sid]
+        ws_id = getattr(sub.delivery, "ws_id", "")
+        if isinstance(ws_id, str) and ws_id:
+            ids = self._ids_by_ws[ws_id]
+            ids.remove(sub_id)
+            if not ids:
+                del self._ids_by_ws[ws_id]
+        return _UnregisterResult(sid, sub.member_name, not subs)
+
     async def unregister(self, sub_id: str) -> _UnregisterResult | None:
         """按 sub_id 精确移除一条订阅."""
         async with self._lock:
-            for sid, members in self._subs.items():
-                for mname, subs in list(members.items()):
-                    for s in subs:
-                        if s.sub_id == sub_id:
-                            subs.remove(s)
-                            release = _UnregisterResult(sid, mname, not subs)
-                            if not subs:
-                                del members[mname]
-                            if not members:
-                                del self._subs[sid]
-                            logger.info(
-                                "[Registry] unregister: session=%s member=%s sub_id=%s slot_freed=%s",
-                                sid, mname, sub_id, release.slot_freed,
-                            )
-                            return release
-        return None
+            if sub_id not in self._by_id:
+                return None
+            release = self._remove_locked(sub_id)
+        logger.info(
+            "[Registry] unregister: session=%s member=%s sub_id=%s slot_freed=%s",
+            release.session_id, release.member_name, sub_id, release.slot_freed,
+        )
+        return release
 
     async def unregister_by_ws_id(
         self,
@@ -232,27 +247,12 @@ class SessionSharingRegistry:
 
         removed_count = 0
         async with self._lock:
-            for sid, members in list(self._subs.items()):
-                for member_name, subs in list(members.items()):
-                    kept = []
-                    for sub in subs:
-                        matches_ws = (
-                            getattr(sub.delivery, "ws_id", "") == target_ws_id
-                        )
-                        matches_channel = (
-                            channel_id is None
-                            or sub.routing_key.channel_id == channel_id
-                        )
-                        if matches_ws and matches_channel:
-                            removed_count += 1
-                            continue
-                        kept.append(sub)
-                    if kept:
-                        members[member_name] = kept
-                    else:
-                        del members[member_name]
-                if not members:
-                    del self._subs[sid]
+            for sub_id in tuple(self._ids_by_ws.get(target_ws_id, ())):
+                _, sub = self._by_id[sub_id]
+                if channel_id is not None and sub.routing_key.channel_id != channel_id:
+                    continue
+                self._remove_locked(sub_id)
+                removed_count += 1
 
         if removed_count:
             logger.info(
@@ -276,28 +276,21 @@ class SessionSharingRegistry:
         """
         results: list[_UnregisterResult] = []
         async with self._lock:
-            _sessions = (
-                {session_id: self._subs.get(session_id, {})}
+            sessions = (
+                (self._subs.get(session_id, {}),)
                 if session_id
-                else self._subs
+                else list(self._subs.values())
             )
-            for sid, members in list(_sessions.items()):
-                for mname, subs in list(members.items()):
-                    if member_name and mname != member_name:
-                        continue
-                    removed = [
-                        s
-                        for s in subs
-                        if s.matches_identity(channel_id, app_id, user_id)
-                    ]
-                    for s in removed:
-                        subs.remove(s)
-                        slot_freed = not subs
-                        if slot_freed:
-                            del members[mname]
-                        results.append(_UnregisterResult(sid, mname, slot_freed))
-                    if not members:
-                        del self._subs[sid]
+            for members in sessions:
+                buckets = (
+                    (members.get(member_name, {}),)
+                    if member_name
+                    else list(members.values())
+                )
+                for subs in buckets:
+                    for sub in list(subs.values()):
+                        if sub.matches_identity(channel_id, app_id, user_id):
+                            results.append(self._remove_locked(sub.sub_id))
         for r in results:
             logger.info(
                 "[Registry] unregister_all_for_identity: session=%s member=%s slot_freed=%s",
@@ -323,19 +316,19 @@ class SessionSharingRegistry:
             for mname, subs in members.items():
                 if member_name and mname != member_name:
                     continue
-                for sub in subs:
+                for sub in subs.values():
                     if not sub.is_godview:
                         yield sid, mname, sub
 
     def lookup_member(self, session_id: str, member_name: str) -> list[Subscription]:
         """取某 session 下某 member 的所有订阅."""
-        return list(self._subs.get(session_id, {}).get(member_name, []))
+        return list(self._subs.get(session_id, {}).get(member_name, {}).values())
 
     def lookup_all(self, session_id: str) -> list[Subscription]:
         """取某 session 下全部订阅."""
         result: list[Subscription] = []
-        for members in self._subs.get(session_id, {}).values():
-            result.extend(members)
+        for subs in self._subs.get(session_id, {}).values():
+            result.extend(subs.values())
         return result
 
     def lookup_by_identity(
