@@ -8,6 +8,7 @@ import logging
 import os
 import secrets
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -1675,10 +1676,6 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 session_id=explicit_session_id,
                 params=args,
             )
-            if result.get("ok"):
-                switched = str((result.get("payload") or {}).get("agent_type") or "").strip()
-                if switched:
-                    setattr(ws, "_gateway_agent_type", switched)
             return ControlApplied(result)
 
         try:
@@ -1705,6 +1702,11 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             )
             return
         response = result.state
+        if not isinstance(response, Mapping):
+            await channel.send_response(
+                ws, req_id, ok=False, error="invalid 3rdagent.switch result", code="INTERNAL_ERROR"
+            )
+            return
         if not response.get("ok"):
             await channel.send_response(
                 ws, req_id, ok=False,
@@ -1712,7 +1714,12 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 code=str(response.get("code") or "UNSUPPORTED"),
             )
             return
-        await channel.send_response(ws, req_id, ok=True, payload=dict(response.get("payload") or {}))
+        payload = response.get("payload")
+        payload_map = payload if isinstance(payload, Mapping) else {}
+        switched = str(payload_map.get("agent_type") or "").strip()
+        if switched:
+            setattr(ws, "_gateway_agent_type", switched)
+        await channel.send_response(ws, req_id, ok=True, payload=dict(payload_map))
 
     async def _proxy_config_request(ws, req_id, params, session_id, user_id=None, *, req_method):
         """Keep CLI configuration on the current AgentServer user directory."""

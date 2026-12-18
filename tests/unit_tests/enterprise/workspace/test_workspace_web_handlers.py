@@ -478,6 +478,7 @@ def test_local_download_payload_uses_token_near_e2a_limit(monkeypatch, tmp_path)
     ["native", "reject", "takeover", "rewrite", "repeat_next", "ops", "identity", "context",
      "operation", "invalid_paths", "backend_error", "final_override", "missing_ok"],
 )
+@pytest.mark.asyncio
 async def test_delete_registered_control_boundary(monkeypatch, enterprise, local, transport, mode):
     from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
 

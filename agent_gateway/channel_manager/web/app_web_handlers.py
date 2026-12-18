@@ -4052,7 +4052,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 metadata=deepcopy(routing_metadata),
             )
             if not ok:
-                return Rejected(payload["code"], payload["error"])
+                failure = payload if isinstance(payload, Mapping) else {}
+                return Rejected(
+                    str(failure.get("code") or "BAD_REQUEST"),
+                    str(failure.get("error") or failure.get("message") or "path.select_directory failed"),
+                )
             return ControlValue(payload)
 
         try:

@@ -765,11 +765,15 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
                 logger.exception("[workspace.entries.delete] %s", exc)
                 return ControlApplied({"ok": False, "payload": None, "error": str(exc), "code": "INTERNAL_ERROR"})
 
-        result = await invoke_business(
-            "gateway.southbound_control",
-            ControlInput(context, ReqMethod.WORKSPACE_ENTRIES_DELETE.value, p),
-            native,
-        )
+        try:
+            result = await invoke_business(
+                "gateway.southbound_control",
+                ControlInput(context, ReqMethod.WORKSPACE_ENTRIES_DELETE.value, p),
+                native,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[workspace.entries.delete] control boundary failed: %s", exc)
+            result = Rejected("INTERNAL_ERROR", "workspace delete failed")
         if isinstance(result, ControlApplied):
             await channel.send_response(
                 ws, req_id,
