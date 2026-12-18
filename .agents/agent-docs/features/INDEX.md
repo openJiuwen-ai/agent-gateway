@@ -30,6 +30,7 @@ generated: true
 | [routing](#module-routing) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [storage/backends](#module-storage-backends) |
 
 <a id="module-application"></a>
 
@@ -166,3 +167,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1705_agentos-instance-admission](F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](../designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+
+<a id="module-storage-backends"></a>
+
+## storage/backends
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1757_file-persistent-replace-recovery-tests](F_20261218_1757_file-persistent-replace-recovery-tests.md) | F | 补充文件存储替换失败后的数据保留与重试测试 | haidiniao | 无独立 D：仅补充测试，沿用现有 FilePersistentBackend 公开接口，无实现改动。 |
