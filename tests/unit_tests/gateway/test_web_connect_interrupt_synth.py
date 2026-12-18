@@ -35,6 +35,7 @@ def _make_channel() -> WebChannel:
 
     channel = object.__new__(WebChannel)
     channel._session_busy = {}
+    channel._expert_processing_requests = {}
     channel._clients_by_key = {}
     channel._ws_by_id = {}
     channel._send_queues = {}
