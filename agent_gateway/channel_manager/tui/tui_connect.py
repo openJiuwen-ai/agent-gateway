@@ -1660,7 +1660,11 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         params = dict(params) if isinstance(params, dict) else {}
         uid = str(user_id or getattr(ws, "_gateway_user_id", None) or "").strip()
 
+        native_called = False
+
         async def native(value):
+            nonlocal native_called
+            native_called = True
             if value.operation != "3rdagent.switch" or value.target is not None:
                 return Rejected("NOT_SUPPORTED", "unsupported native control operation or target")
             args = dict(value.args)
@@ -1717,7 +1721,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         payload = response.get("payload")
         payload_map = payload if isinstance(payload, Mapping) else {}
         switched = str(payload_map.get("agent_type") or "").strip()
-        if switched:
+        if switched and native_called:
             setattr(ws, "_gateway_agent_type", switched)
         await channel.send_response(ws, req_id, ok=True, payload=dict(payload_map))
 
