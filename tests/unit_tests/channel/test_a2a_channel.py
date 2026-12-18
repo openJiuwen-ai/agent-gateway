@@ -835,7 +835,7 @@ async def test_non_terminal_projection_reject_and_invalid_result_raise(monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reject", [False, True])
-async def test_cancel_projection_always_closes_and_clears_pending(monkeypatch, reject):
+async def test_cancel_projection_always_closes_and_retains_pending(monkeypatch, reject):
     pytest.importorskip("a2a.types")
     from a2a.types import TaskState, TaskStatusUpdateEvent
 
@@ -851,7 +851,9 @@ async def test_cancel_projection_always_closes_and_clears_pending(monkeypatch, r
     queue = _FakeEventQueue()
     await _A2AAgentExecutor(channel).cancel(_FakeContext(), queue)
     assert queue.closed
-    assert "task-1" not in channel._pending
+    # The pending entry stays until execute() consumes the canceled terminal
+    # event and clears it in its own finally block.
+    assert "task-1" in channel._pending
     assert len(queue.events) == 1
     assert isinstance(queue.events[0], TaskStatusUpdateEvent)
     assert queue.events[0].status.state == TaskState.TASK_STATE_CANCELED

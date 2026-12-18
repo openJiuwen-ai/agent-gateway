@@ -396,9 +396,12 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     ) -> object:
         from agent_gateway.extensions_v2.business_runtime import execute_operation
 
-        return await execute_operation(ops_view, "gateway.session_bind_decide", {
-            "intent": intent, "session_id": session_id, "metadata": metadata or {},
-        })
+        changes: dict[str, Any] = {"intent": intent}
+        if session_id is not None:
+            changes["session_id"] = session_id
+        if metadata is not None:
+            changes["metadata"] = metadata
+        return await execute_operation(ops_view, "gateway.session_bind_decide", changes)
 
     async def method_route(
         ops_view: EventHandlerOps, method: str, params: Mapping[str, Any] | None = None,
@@ -415,7 +418,9 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     ) -> object:
         from agent_gateway.extensions_v2.business_runtime import execute_operation
 
-        changes: dict[str, Any] = {"purpose": purpose, "target": target}
+        changes: dict[str, Any] = {"purpose": purpose}
+        if target is not None:
+            changes["target"] = target
         if create is not None:
             changes["create"] = create
         return await execute_operation(ops_view, "gateway.southbound_target", changes)
@@ -438,13 +443,15 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         return await execute_operation(ops_view, "gateway.southbound_dispatch", changes)
 
     async def cancel(
-        ops_view: EventHandlerOps, run_id: str | None = None, reason: str = "",
+        ops_view: EventHandlerOps, run_id: str | None = None, reason: str | None = None,
     ) -> object:
         from agent_gateway.extensions_v2.business_runtime import execute_operation
 
-        changes: dict[str, Any] = {"reason": reason}
+        changes: dict[str, Any] = {}
         if run_id is not None:
             changes["run_id"] = run_id
+        if reason is not None:
+            changes["reason"] = reason
         return await execute_operation(ops_view, "gateway.southbound_cancel", changes)
 
     async def file(
@@ -453,9 +460,12 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     ) -> object:
         from agent_gateway.extensions_v2.business_runtime import execute_operation
 
-        return await execute_operation(ops_view, "gateway.southbound_file", {
-            "operation": operation, "path": path, "content": content, "options": options or {},
-        })
+        changes: dict[str, Any] = {"operation": operation, "path": path}
+        if content is not None:
+            changes["content"] = content
+        if options is not None:
+            changes["options"] = options
+        return await execute_operation(ops_view, "gateway.southbound_file", changes)
 
     async def control(
         ops_view: EventHandlerOps, operation: str, params: Mapping[str, Any] | None = None,

@@ -394,7 +394,6 @@ class _A2AAgentExecutor(_AgentExecutorBase):
             except Exception:  # noqa: BLE001
                 logger.exception("[A2AChannel] failed to enqueue cancel terminal event: task_id=%s", task_id)
         finally:
-            self._channel.clear_pending_request(task_id)
             await event_queue.close(immediate=True)
 
     def _collect_artifact_parts(self, response_msg: Message, *, is_terminal: bool, is_reasoning: bool) -> list[Any]:
