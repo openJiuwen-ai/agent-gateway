@@ -152,11 +152,7 @@ class ChannelConfigRepository:
             self._codec.identity(channel_id),
         )
 
-    async def _edit_latest(
-        self,
-        channel_id: str,
-        apply: Callable[[ChannelConfig], Awaitable[_Result]],
-    ) -> _Result:
+    async def _edit_latest(self, channel_id: str, apply: Callable[[ChannelConfig], Awaitable[_Result]]) -> _Result:
         """Rebuild the editable snapshot, including metadata, on every retry."""
         async def once() -> _Result:
             existing = await self.get(channel_id)
