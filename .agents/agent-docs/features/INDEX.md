@@ -22,6 +22,7 @@ generated: true
 | [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/config/effective](#module-enterprise-config-effective) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2](#module-extensions_v2) |
@@ -98,6 +99,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+
+<a id="module-enterprise-config-effective"></a>
+
+## enterprise/config/effective
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1121_effective-config-ttl](F_20261218_1121_effective-config-ttl.md) | F | 企业生效配置缓存按写入时间回收过期项 | mingo007 | 无独立 D：单模块内部重构，沿用已有 TTL、并发查询与失效语义。 |
 
 <a id="module-extensions-agentos"></a>
 

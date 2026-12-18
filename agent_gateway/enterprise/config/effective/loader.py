@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import OrderedDict
 from collections.abc import Collection
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Generic, TypeVar
 
 from e2a.agent_compat import AgentRequest
 
@@ -90,12 +91,15 @@ class _CacheEntry:
     fetched_at: float
 
 
-class _TtlSingleFlightCache:
-    """简单进程级 TTL + 单飞缓存（按 key）。"""
+_Key = TypeVar("_Key")
+
+
+class _TtlCache(Generic[_Key]):
+    """Fixed TTL per cache; callers choose the key used to serialize misses."""
 
     def __init__(self, ttl_seconds: float = 3600.0) -> None:
         self._ttl = ttl_seconds
-        self._entries: dict[str, _CacheEntry] = {}
+        self._entries: OrderedDict[_Key, _CacheEntry] = OrderedDict()
         self._locks: dict[str, asyncio.Lock] = {}
         self._meta_lock: asyncio.Lock | None = None
         self._ops_since_purge = 0
@@ -106,19 +110,21 @@ class _TtlSingleFlightCache:
         self._entries.clear()
         self._locks.clear()
 
-    def invalidate_key(self, key: str) -> None:
-        self._entries.pop(key, None)
+    def _store(self, key: _Key, value: Any, fetched_at: float, generation: int) -> None:
+        # A fetch started before invalidation must not repopulate the new cache.
+        if generation != self._generation:
+            return
+        self._entries[key] = _CacheEntry(value, fetched_at)
+        self._entries.move_to_end(key)
 
     def _purge_expired(self) -> None:
-        """丢掉过期条目，避免 TTL 失效后条目长期占内存。"""
+        # Writes (including replacements) follow monotonic time; hits never renew TTL.
         now = time.monotonic()
-        expired = [
-            key
-            for key, entry in self._entries.items()
-            if now - entry.fetched_at > self._ttl
-        ]
-        for key in expired:
-            self._entries.pop(key, None)
+        while self._entries:
+            oldest = next(iter(self._entries.values()))
+            if now - oldest.fetched_at <= self._ttl:
+                break
+            self._entries.popitem(last=False)
 
     def _maybe_purge(self) -> None:
         self._ops_since_purge += 1
@@ -137,7 +143,7 @@ class _TtlSingleFlightCache:
                 self._locks[key] = lock
             return lock
 
-    def _fresh(self, key: str) -> Any | None:
+    def _fresh(self, key: _Key) -> Any | None:
         entry = self._entries.get(key)
         if entry is None:
             return None
@@ -145,6 +151,13 @@ class _TtlSingleFlightCache:
             self._entries.pop(key, None)
             return None
         return entry.value
+
+
+class _TtlSingleFlightCache(_TtlCache[str]):
+    """简单进程级 TTL + 单飞缓存（按 key）。"""
+
+    def invalidate_key(self, key: str) -> None:
+        self._entries.pop(key, None)
 
     async def get_or_fetch(self, key: str, fetcher) -> Any:
         self._maybe_purge()
@@ -158,66 +171,16 @@ class _TtlSingleFlightCache:
             if hit is not None:
                 return hit
             value = await fetcher()
-            # invalidate 期间的回填不得写回，否则 reload 仍读到旧行。
-            if generation == self._generation:
-                self._entries[key] = _CacheEntry(
-                    value=value, fetched_at=time.monotonic()
-                )
+            self._store(key, value, time.monotonic(), generation)
             return value
 
 
-class TemplateEntityCache:
+class TemplateEntityCache(_TtlCache[tuple[str, str]]):
     """进程级模板实体缓存：按 (表, template_id) + 单飞补齐 + TTL。"""
 
-    def __init__(self, ttl_seconds: float = 3600.0) -> None:
-        self._ttl = ttl_seconds
-        self._entries: dict[tuple[str, str], _CacheEntry] = {}
-        self._table_locks: dict[str, asyncio.Lock] = {}
-        self._meta_lock: asyncio.Lock | None = None
-        self._ops_since_purge = 0
-        self._generation = 0
-
     def invalidate(self) -> None:
-        self._generation += 1
-        self._entries.clear()
-        self._table_locks.clear()
+        super().invalidate()
         logger.info("[AgentPerf] template entity cache invalidated")
-
-    def _purge_expired(self) -> None:
-        now = time.monotonic()
-        expired = [
-            key
-            for key, entry in self._entries.items()
-            if now - entry.fetched_at > self._ttl
-        ]
-        for key in expired:
-            self._entries.pop(key, None)
-
-    def _maybe_purge(self) -> None:
-        self._ops_since_purge += 1
-        if self._ops_since_purge < 32:
-            return
-        self._ops_since_purge = 0
-        self._purge_expired()
-
-    async def _lock_for(self, table: str) -> asyncio.Lock:
-        if self._meta_lock is None:
-            self._meta_lock = asyncio.Lock()
-        async with self._meta_lock:
-            lock = self._table_locks.get(table)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._table_locks[table] = lock
-            return lock
-
-    def _fresh_row(self, table: str, template_id: str) -> dict[str, Any] | None:
-        entry = self._entries.get((table, template_id))
-        if entry is None:
-            return None
-        if time.monotonic() - entry.fetched_at > self._ttl:
-            self._entries.pop((table, template_id), None)
-            return None
-        return entry.value
 
     async def get_by_ids(
         self,
@@ -251,7 +214,7 @@ class TemplateEntityCache:
         result: dict[str, dict[str, Any]] = {}
         missing: list[str] = []
         for tid in refs:
-            row = self._fresh_row(table, tid)
+            row = self._fresh((table, tid))
             if row is not None:
                 result[tid] = row
             else:
@@ -262,7 +225,7 @@ class TemplateEntityCache:
             async with lock:
                 still_missing: list[str] = []
                 for tid in missing:
-                    row = self._fresh_row(table, tid)
+                    row = self._fresh((table, tid))
                     if row is not None:
                         result[tid] = row
                     else:
@@ -272,15 +235,11 @@ class TemplateEntityCache:
                         slot, still_missing
                     )
                     now = time.monotonic()
-                    allow_cache_write = generation == self._generation
                     for row in fetched:
                         tid = str(row.get(id_field) or "").strip()
                         if not tid:
                             continue
-                        if allow_cache_write:
-                            self._entries[(table, tid)] = _CacheEntry(
-                                value=row, fetched_at=now
-                            )
+                        self._store((table, tid), row, now, generation)
                         result[tid] = row
 
         return [result[tid] for tid in refs if tid in result]
