@@ -15,7 +15,12 @@ from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannel
 from agent_gateway.enterprise.user_plane_auth.user_plane_gate import UserPlaneVerdict
 from agent_gateway.extensions.auth.identity import IdentityContract
 from agent_gateway.extensions_v2 import assembly
-from agent_gateway.extensions_v2.business_models import AnonymousPrincipal, Rejected, ResolvedPrincipal, VerifiedEvidence
+from agent_gateway.extensions_v2.business_models import (
+    AnonymousPrincipal,
+    Rejected,
+    ResolvedPrincipal,
+    VerifiedEvidence,
+)
 from agent_gateway.extensions_v2.business_runtime import register_business_events, run_business_handler
 from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
 

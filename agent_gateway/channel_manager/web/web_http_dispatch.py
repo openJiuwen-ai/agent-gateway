@@ -365,11 +365,13 @@ async def dispatch_http_request(
         )
 
     async def resolve_identity(value):
+        nonlocal verified_identity
         if value.provider != identity_input.provider or value.hint != identity_hint:
             return Rejected("NOT_SUPPORTED", "native HTTP identity does not support provider or hint changes")
         if verified_identity is not None:
             return verified_identity
-        return await native_identity(value)
+        verified_identity = await native_identity(value)
+        return verified_identity
 
     principal = await invoke_business(
         "gateway.identity_resolve",
