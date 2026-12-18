@@ -18,7 +18,7 @@ from agent_gateway.common.mode_matrix import (
     NEW_TEAM_CODE_PLAN,
     deprecate_mode,
 )
-from agent_gateway.cron.models import (
+from agent_gateway.runtime.cron.models import (
     CRON_DEFAULT_TIMEOUT_SECONDS,
     CRON_JOB_DEFAULT_MODE,
     CRON_JOB_MODES,
@@ -32,7 +32,7 @@ from agent_gateway.cron.models import (
     normalize_cron_job_timeout_seconds,
     resolve_cron_job_timeout_seconds,
 )
-from agent_gateway.cron.store import CronJobStore
+from agent_gateway.runtime.cron.store import CronJobStore
 
 
 # P3.3 两步法期望表：CRON_JOB_MODES 每个值经 _CRON_JOB_MODE_ALIASES + deprecate_mode

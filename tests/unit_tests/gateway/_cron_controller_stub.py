@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from agent_gateway.cron.controller import CronController
-from agent_gateway.cron.store import CronJobStore
+from agent_gateway.runtime.cron.store import CronJobStore
 
 
 def make_cron_controller(tmp_path) -> tuple[CronController, CronJobStore]:

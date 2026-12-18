@@ -370,7 +370,7 @@ async def test_dialogue_cron_push_persists_free_model_account_binding(tmp_path, 
     from agent_gateway.auth import model_catalog as _model_catalog
     from agent_gateway.auth.model_catalog import LoginModel
     from agent_gateway.cron.controller import CronController
-    from agent_gateway.cron.store import CronJobStore
+    from agent_gateway.runtime.cron.store import CronJobStore
 
     monkeypatch.setattr("agent_gateway.common.config.get_model_config", lambda *a, **k: None)
     monkeypatch.setattr("agent_gateway.common.config.get_model_names", lambda: [])
@@ -589,7 +589,7 @@ async def test_enterprise_cron_create_routes_session_metadata(
     from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
 
     from agent_gateway.cron.controller import CronController
-    from agent_gateway.cron.store import CronJobStore
+    from agent_gateway.runtime.cron.store import CronJobStore
     from agent_gateway.extensions.runtime_management_extension.invoke_ids import (
         apply_invoke_ids_to_envelope,
     )

@@ -15,7 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-DEFAULT_MAX_JOBS_PER_USER = 5
+from agent_gateway.runtime.cron.models import DEFAULT_MAX_JOBS_PER_USER
 
 logger = logging.getLogger(__name__)
 

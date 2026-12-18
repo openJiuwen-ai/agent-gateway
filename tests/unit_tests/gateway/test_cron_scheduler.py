@@ -16,7 +16,7 @@ import pytest
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import EventType, ReqMethod
-from agent_gateway.cron.models import CronJob, CronRunState
+from agent_gateway.runtime.cron.models import CronJob, CronRunState
 from agent_gateway.cron.scheduler import (
     CRON_INTERRUPT_RESULT_TEXT,
     CronSchedulerService,
@@ -27,7 +27,7 @@ from agent_gateway.common.cron_team_completion import (
     new_cron_team_round_state,
 )
 from agent_gateway.cron import scheduler as cron_scheduler_module
-from agent_gateway.cron.store import CronJobStore
+from agent_gateway.runtime.cron.store import CronJobStore
 from agent_gateway.message_handler.message_handler import MessageHandler
 
 

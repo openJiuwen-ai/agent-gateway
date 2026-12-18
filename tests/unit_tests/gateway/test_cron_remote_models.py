@@ -16,7 +16,7 @@ from agent_gateway.common.remote_model_catalog import (
     resolve_remote_cron_model,
 )
 from agent_gateway.cron.controller import CronController
-from agent_gateway.cron.store import CronJobStore
+from agent_gateway.runtime.cron.store import CronJobStore
 
 
 def _row(

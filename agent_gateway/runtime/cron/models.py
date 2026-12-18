@@ -115,6 +115,9 @@ CRON_JOB_DEFAULT_MODE: str = "agent"
 CRON_JOB_NAME_MAX_LENGTH: int = 64
 CRON_JOB_DESCRIPTION_MAX_LENGTH: int = 500
 
+# 企业版 Web CronPanel 每位用户可启用的定时任务软上限默认值。
+DEFAULT_MAX_JOBS_PER_USER: int = 5
+
 _CRON_JOB_MODE_ALIASES: dict[str, str] = {
     "plan": "agent",
     # agent.plan 是真实 plan 模式，交由 deprecate_mode 映射。
@@ -182,8 +185,6 @@ def cron_job_metadata(
     ``None`` on this helper falls back to ``DEFAULT_MAX_JOBS_PER_USER``; ``0``
     means the panel cannot enable more.
     """
-    from agent_gateway.cron.policy import DEFAULT_MAX_JOBS_PER_USER
-
     return {
         "modes": cron_job_modes_for_tools(),
         "default_mode": CRON_JOB_DEFAULT_MODE,

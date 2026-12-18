@@ -15,7 +15,7 @@ import pytest
 
 from agent_gateway.auth import model_catalog as _model_catalog
 from agent_gateway.auth.model_catalog import LoginModel
-from agent_gateway.cron.store import CronJobStore
+from agent_gateway.runtime.cron.store import CronJobStore
 from tests.unit_tests.gateway._cron_controller_stub import (
     cron_job_params as _job_params,
     make_cron_controller as _make_controller,

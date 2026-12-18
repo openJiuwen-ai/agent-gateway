@@ -16,7 +16,7 @@ from agent_gateway.cron.db_store import (
     GatewayDbCronJobStore,
     _row_to_job,
 )
-from agent_gateway.cron.models import CronJob
+from agent_gateway.runtime.cron.models import CronJob
 from agent_gateway.storage.access import (
     clear_persistent_store,
     set_persistent_store,

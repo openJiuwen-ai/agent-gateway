@@ -22,7 +22,7 @@ from agent_gateway.runtime.cron.cron_job_mutations import (
     ensure_proactive_deletable,
     sort_cron_jobs,
 )
-from agent_gateway.cron.models import CronJob, normalize_tenant_id
+from agent_gateway.runtime.cron.models import CronJob, normalize_tenant_id
 from agent_gateway.storage.protocols.persistent import PersistentStore
 
 logger = logging.getLogger(__name__)

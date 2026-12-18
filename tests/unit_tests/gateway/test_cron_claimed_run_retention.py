@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_gateway.cron.scheduler import CronSchedulerService
-from agent_gateway.cron.store import CronJobStore
+from agent_gateway.runtime.cron.store import CronJobStore
 
 DAY = 24 * 3600
 

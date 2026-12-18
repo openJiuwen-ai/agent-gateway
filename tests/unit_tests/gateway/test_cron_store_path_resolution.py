@@ -100,7 +100,7 @@ async def test_scheduler_only_uses_authoritative_file_after_upgrade(workspace):
 async def test_reload_reports_how_many_jobs_it_loaded(workspace):
     """Say what was loaded and from where: "scheduler started" alone reads the
     same with one job or none."""
-    from agent_gateway.cron.store import CronJobStore
+    from agent_gateway.runtime.cron.store import CronJobStore
 
     path = _write_job(workspace / "profile" / "agent" / "home" / "cron_jobs.json")
     with _scheduler_logs() as records:
@@ -113,7 +113,7 @@ async def test_reload_reports_how_many_jobs_it_loaded(workspace):
 @pytest.mark.asyncio
 async def test_reload_warns_when_it_loads_nothing(workspace):
     """Zero jobs is a warning, not silence: it is the symptom of the bug."""
-    from agent_gateway.cron.store import CronJobStore
+    from agent_gateway.runtime.cron.store import CronJobStore
 
     missing = workspace / "profile" / "agent" / "home" / "cron_jobs.json"
     with _scheduler_logs(logging.DEBUG) as records:
@@ -127,7 +127,7 @@ async def test_reload_warns_when_it_loads_nothing(workspace):
 async def test_a_store_vanishing_under_us_warns_by_name(workspace):
     """Losing a populated store is not routine housekeeping: the old INFO line
     read the same whether the file was edited or had vanished with the schedules."""
-    from agent_gateway.cron.store import CronJobStore
+    from agent_gateway.runtime.cron.store import CronJobStore
 
     path = _write_job(workspace / "profile" / "agent" / "home" / "cron_jobs.json")
     scheduler = _scheduler(CronJobStore(path=path))

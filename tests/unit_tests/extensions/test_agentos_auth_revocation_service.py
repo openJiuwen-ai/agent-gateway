@@ -743,9 +743,15 @@ async def test_a_stuck_revoke_during_the_snapshot_pauses_the_subscription(
     try:
         await subscription.start()
 
-        await _until(lambda: subscription.reason != "not started" and subscription.state is SubscriptionState.PAUSED)
         # Either the snapshot marks' wait times out, or the watch that has not
         # been confirmed yet does: both mean the watchdog covers this phase.
+        await _until(
+            lambda: subscription.state is SubscriptionState.PAUSED
+            and (
+                "waited" in subscription.reason
+                or "did not confirm the watch" in subscription.reason
+            )
+        )
         assert (
             "waited" in subscription.reason
             or "did not confirm the watch" in subscription.reason

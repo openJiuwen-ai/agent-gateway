@@ -12,7 +12,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from agent_gateway.enterprise import is_enterprise
-from agent_gateway.cron.models import CronJob
+from agent_gateway.runtime.cron.models import CronJob
 from agent_gateway.runtime.cron.cron_expr import (
     is_croniter_no_next_date,
     next_cron_datetime,

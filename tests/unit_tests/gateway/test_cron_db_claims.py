@@ -12,7 +12,7 @@ from sqlalchemy import URL, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from agent_gateway.cron.db_schedule import claim_oneshot_run, claim_periodic_run
-from agent_gateway.cron.models import CronJob
+from agent_gateway.runtime.cron.models import CronJob
 from agent_gateway.enterprise.db.database import Database
 
 
