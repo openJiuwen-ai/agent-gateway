@@ -14,6 +14,7 @@ generated: true
 
 | 模块 |
 |---|
+| [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
@@ -21,6 +22,14 @@ generated: true
 | [cron](#module-cron) |
 | [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
+
+<a id="module-channel_manager"></a>
+
+## channel_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 
@@ -56,6 +65,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
 <a id="module-cron"></a>
 
@@ -83,3 +93,4 @@ generated: true
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
