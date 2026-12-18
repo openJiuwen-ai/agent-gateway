@@ -1587,7 +1587,9 @@ class AcpChannel(BaseChannel):
             return
         session_id = binding.session_id
         self._known_sessions.add(session_id)
-        self._session_ctx[session_id] = dict(params)
+        session_params = dict(params)
+        session_params["sessionId"] = session_id
+        self._session_ctx[session_id] = session_params
         await self._write_jsonrpc_result(
             rpc_id,
             build_acp_session_new_result(session_id),
@@ -1615,6 +1617,7 @@ class AcpChannel(BaseChannel):
             return
         session_id = binding.session_id
         self._known_sessions.add(session_id)
+        rpc_params["sessionId"] = session_id
         rpc_params["session_id"] = session_id
         session_ctx = self._session_ctx.get(session_id)
         if isinstance(session_ctx, dict):

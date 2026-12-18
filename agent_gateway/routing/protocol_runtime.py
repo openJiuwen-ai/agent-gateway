@@ -1393,6 +1393,7 @@ class ProtocolRuntime(BaseWebChannel):
             await ws.close(code=1008, reason=f"unsupported path: {request_path}")
             return
 
+        acp_principal_id = None
         if route.channel_id == "acp":
             from agent_gateway.extensions_v2.business_models import Rejected
 
@@ -1403,7 +1404,7 @@ class ProtocolRuntime(BaseWebChannel):
                 finally:
                     self._acp_bridge.cleanup(ws)
                 return
-            ws_user_id = acp_connection.principal_id
+            acp_principal_id = acp_connection.principal_id
         self._clients.add(ws)
         iam_username = getattr(ws, "_gateway_iam_username", None)
         tui_identity = None
@@ -1450,6 +1451,8 @@ class ProtocolRuntime(BaseWebChannel):
         elif route.channel_id != "acp":
             # ACP 等入口保持接入前口径，不经过 TUI 门禁。
             ws_user_id = iam_username if isinstance(iam_username, str) else self._extract_ws_user_id(ws)
+        else:
+            ws_user_id = acp_principal_id or self._extract_ws_user_id(ws)
         setattr(ws, "_gateway_user_id", ws_user_id)
         setattr(ws, "_gateway_agent_type", "jiuwenswarm")
         uid_marker = "" if ws_user_id else " uid_empty=yes"

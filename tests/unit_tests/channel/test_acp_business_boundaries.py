@@ -254,7 +254,9 @@ async def test_stdio_session_binding_takeover_uses_bound_session(boundary, monke
     assert proposals == ["s1", "s1"]
     assert results == [(1, {"sessionId": "bound", "configOptions": []})]
     assert messages[0].session_id == "bound"
+    assert messages[0].params["sessionId"] == "bound"
     assert channel._known_sessions == {"bound"}
+    assert channel._session_ctx["bound"]["sessionId"] == "bound"
     await channel.stop()
 
 
