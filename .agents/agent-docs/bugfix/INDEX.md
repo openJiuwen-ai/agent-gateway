@@ -21,6 +21,7 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config/channel](#module-config-channel) |
 | [config/enterprise/tables](#module-config-enterprise-tables) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
@@ -37,6 +38,7 @@ generated: true
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [startup](#module-startup) |
+| [storage](#module-storage) |
 | [storage_assembly](#module-storage_assembly) |
 
 <a id="module-auth"></a>
@@ -106,6 +108,14 @@ generated: true
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
+
+<a id="module-config-channel"></a>
+
+## config/channel
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1735_non-finite-channel-revision](storage/B_20261218_1735_non-finite-channel-revision.md) | B | 渠道记录含非有限浮点 revision 时读取失败 | haidiniao | 无独立 D：仅补齐异常捕获范围，沿用 revision_of 对无法转换的 revision 返回 None 的既有契约。 |
 
 <a id="module-config-enterprise-tables"></a>
 
@@ -244,6 +254,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261222_1718_harmonyos-startup](startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
+
+<a id="module-storage"></a>
+
+## storage
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1735_non-finite-channel-revision](storage/B_20261218_1735_non-finite-channel-revision.md) | B | 渠道记录含非有限浮点 revision 时读取失败 | haidiniao | 无独立 D：仅补齐异常捕获范围，沿用 revision_of 对无法转换的 revision 返回 None 的既有契约。 |
 
 <a id="module-storage_assembly"></a>
 
