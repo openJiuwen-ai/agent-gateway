@@ -2136,7 +2136,6 @@ class WebChannel(BaseWsChannel):
     ) -> list[dict[str, Any]]:
         """Project Web output frames through the event_project boundary."""
         from copy import deepcopy
-        from dataclasses import asdict
 
         from agent_gateway.extensions_v2.business_models import (
             BusinessContext, DeliveryInput, DeliveryPlan, Dropped, ProjectInput, ProjectedFrames,
@@ -2164,18 +2163,6 @@ class WebChannel(BaseWsChannel):
         async def decide(current):
             return DeliveryPlan(current.targets)
 
-        try:
-            decision = await invoke_business(
-                "gateway.delivery_decide",
-                DeliveryInput(delivery_context, raw_event, asdict(msg), (recipient,)), decide,
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "[WebChannel] delivery decision failed, dropping frame: event=%s", raw_event,
-            )
-            return []
-        if isinstance(decision, (Rejected, Dropped)) or decision.targets != (recipient,):
-            return []
         source_payload: dict[str, Any] = {
             "id": msg.id,
             "type": msg.type,
@@ -2184,7 +2171,37 @@ class WebChannel(BaseWsChannel):
             "event_type": raw_event,
             "payload": deepcopy(msg.payload) if isinstance(msg.payload, dict) else {},
         }
-        source = ProjectInput(context, raw_event, source_payload, recipient)
+        try:
+            decision = await invoke_business(
+                "gateway.delivery_decide",
+                DeliveryInput(delivery_context, raw_event, source_payload, (recipient,)), decide,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "[WebChannel] delivery decision failed, dropping frame: event=%s", raw_event,
+            )
+            return []
+        if isinstance(decision, Rejected):
+            logger.warning(
+                "[WebChannel] delivery decision rejected: event=%s code=%s message=%s",
+                raw_event, decision.code, decision.message,
+            )
+            return []
+        if isinstance(decision, Dropped):
+            logger.warning("[WebChannel] delivery decision dropped: event=%s", raw_event)
+            return []
+        if not isinstance(decision, DeliveryPlan):
+            logger.warning(
+                "[WebChannel] delivery decision returned invalid result: event=%s result=%s",
+                raw_event, type(decision).__name__,
+            )
+            return []
+        if not decision.targets:
+            return []
+        if decision.targets != (recipient,):
+            logger.warning("[WebChannel] delivery decision target mismatch: event=%s", raw_event)
+            return []
+        source = ProjectInput(context, raw_event, deepcopy(source_payload), recipient)
 
         async def project(current):
             if current.context != context or current.recipient != recipient:
