@@ -38,7 +38,7 @@ async def test_business_identity_takeover_and_binding_rewrite(tmp_path, monkeypa
     from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
 
     app, host, store = make_app(tmp_path)
-    auth = AsyncMock(side_effect=AssertionError("identity native must not run"))
+    auth = AsyncMock(return_value=SimpleNamespace(success=True, user_id="alice"))
     monkeypatch.setattr(Channel, "authenticate_handshake", auth)
     claimed = Mock(wraps=store.claim)
     monkeypatch.setattr(store, "claim", claimed)
@@ -46,6 +46,9 @@ async def test_business_identity_takeover_and_binding_rewrite(tmp_path, monkeypa
 
     async def identity(event, ops, next_handler):
         assert "Bearer" not in repr(event.event_input)
+        assert event.event_input.hint == {
+            "authenticated": {"principal_id": "alice", "provenance": "authenticated"},
+        }
         return ResolvedPrincipal("replacement", tenant_id="tenant", provenance="custom")
 
     async def admission(event, ops, next_handler):
@@ -69,12 +72,34 @@ async def test_business_identity_takeover_and_binding_rewrite(tmp_path, monkeypa
     business_bus.register_event_handler("gateway.session_bind_decide", binding, {})
     async with client(app) as http:
         assert decode(await http.post(RUN_PATH, json=body()))[-1]["type"] == "RUN_FINISHED"
-    auth.assert_not_awaited()
+    auth.assert_awaited_once()
     assert claimed.call_count == 1
     assert claimed.call_args.args[0] == "replacement"
     assert not host.creates
     assert host.inputs[0][:2] == ("replacement", "selected-session")
     assert seen[0].session_id == "selected-session"
+
+
+async def test_invalid_bearer_rejected_before_identity_handler(tmp_path, monkeypatch, business_bus):
+    from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
+
+    app, host, store = make_app(tmp_path)
+    auth = AsyncMock(return_value=SimpleNamespace(success=False, user_id="forged"))
+    monkeypatch.setattr(Channel, "authenticate_handshake", auth)
+    called = []
+
+    async def identity(event, ops, next_handler):
+        called.append(event)
+        return ResolvedPrincipal("forged")
+
+    business_bus.register_event_handler("gateway.identity_resolve", identity, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+    assert response.status_code == 401
+    assert response.json()["code"] == "UNAUTHORIZED"
+    auth.assert_awaited_once()
+    assert not called
+    assert not host.creates and not host.inputs
 
 
 @pytest.mark.parametrize("boundary", ["identity_resolve", "admission_decide", "session_bind_decide"])

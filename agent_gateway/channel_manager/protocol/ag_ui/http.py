@@ -71,22 +71,28 @@ def _checked(result: Any) -> Any:
 
 
 async def _principal(channel: Any, request: Request) -> Any:
-    async def native(value):
-        result = await channel.authenticate_handshake(
-            path=RUN_PATH, headers=request.headers,
-            remote=request.client.host if request.client else "", channel="web",
-        )
-        if result is None:
-            return AnonymousPrincipal()
+    result = await channel.authenticate_handshake(
+        path=RUN_PATH, headers=request.headers,
+        remote=request.client.host if request.client else "", channel="web",
+    )
+    if result is None:
+        authenticated = AnonymousPrincipal()
+        hint: dict[str, Any] = {}
+    else:
         identity = str(getattr(result, "user_id", "") or "").strip()
         if not bool(getattr(result, "success", False)) or not identity:
-            return Rejected("UNAUTHORIZED", "Unauthorized")
-        return ResolvedPrincipal(identity, provenance="authenticated")
+            raise AGUIError("Unauthorized", "UNAUTHORIZED", 401)
+        authenticated = ResolvedPrincipal(identity, provenance="authenticated")
+        hint = {"authenticated": {"principal_id": identity, "provenance": "authenticated"}}
 
-    return _checked(await invoke_business(
-        "gateway.identity_resolve",
-        IdentityInput(BusinessContext("ag-ui", "http"), "ag-ui"), native,
-    ))
+    identity_input = IdentityInput(BusinessContext("ag-ui", "http"), "ag-ui", hint=hint)
+
+    async def native(value):
+        if value.provider != identity_input.provider or value.hint != identity_input.hint:
+            return Rejected("NOT_SUPPORTED", "native AG-UI identity does not support input changes")
+        return authenticated
+
+    return _checked(await invoke_business("gateway.identity_resolve", identity_input, native))
 
 
 async def _read_run(request: Request) -> RunAgentInput:
