@@ -1516,9 +1516,12 @@ class MessageHandler(ABC):
     def _message_business_context(self, msg: "Message", phase: str) -> BusinessContext:
         identity = (msg.metadata or {}).get("gateway_identity")
         if identity is None:
-            identity = {"principal_id": msg.user_id}
+            identity = {
+                "principal_id": msg.user_id,
+                "provenance": "authenticated" if msg.user_id else "anonymous",
+            }
         return BusinessContext(
-            protocol=self._resolve_control_channel_type(msg), phase=phase,
+            protocol=self._resolve_control_channel_type(msg) or "unknown", phase=phase,
             session_id=msg.session_id, principal_id=identity.get("principal_id"),
             tenant_id=identity.get("tenant_id"), provenance=identity.get("provenance", "anonymous"),
             attributes=dict(identity.get("attributes") or {}),
@@ -6524,7 +6527,9 @@ class MessageHandler(ABC):
                 # 将当前 Channel 的控制状态应用到消息上
                 await self._resolve_external_channel_session(msg)
                 if self._resolve_control_channel_type(msg) in self._control_channel_types:
-                    if not (msg.metadata or {}).get("persist_session_first_task"):
+                    if (msg.metadata or {}).get("persist_session_first_task"):
+                        self._apply_channel_state(msg)
+                    else:
                         msg.session_id = await self._decide_channel_session(msg, "inbound")
                 else:
                     self._apply_channel_state(msg)
