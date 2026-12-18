@@ -22,7 +22,10 @@ from agent_gateway.runtime.cron.cron_expr import (
     clamp_wake_offset_for_delay_seconds,
     normalize_cron_expr,
 )
-from agent_gateway.runtime.cron.cron_job_mutations import strip_sticky_identity_fields
+from agent_gateway.runtime.cron.cron_job_mutations import (
+    require_cron_enabled_bool,
+    strip_sticky_identity_fields,
+)
 from agent_gateway.runtime.cron.models import (
     CRON_JOB_DESCRIPTION_MAX_LENGTH,
     CRON_JOB_NAME_MAX_LENGTH,
@@ -688,7 +691,10 @@ class CronController:
         timezone = (
             str(params.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
         )
-        enabled = bool(params.get("enabled", True))
+        if "enabled" in params:
+            enabled = require_cron_enabled_bool(params.get("enabled"))
+        else:
+            enabled = True
         description = str(params.get("description") or "")
         wake_offset_seconds = params.get("wake_offset_seconds", None)
         raw_targets = params.get("targets")
