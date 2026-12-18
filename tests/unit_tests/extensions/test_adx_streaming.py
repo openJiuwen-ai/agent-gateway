@@ -313,6 +313,11 @@ async def test_download_business_boundary(monkeypatch, entry, decision, method, 
             if method == 'GET':
                 expected = b'bcd' if byte_range else b'abcdef'
                 assert response.content == (expected.upper() if decision == 'wrap' else expected)
+    else:
+        assert response.status_code == 200
+        if method == 'GET':
+            expected = b'ABCDEF' if decision == 'wrap' else b'abcdef'
+            assert response.content == expected
     if entry == 'adx' and calls:
         assert closed == [True]
     assert all(source._closed for source in sources)
