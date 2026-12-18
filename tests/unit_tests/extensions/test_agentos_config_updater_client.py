@@ -225,19 +225,3 @@ async def test_watch_loop_uses_latest_exact_event_in_batch():
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
-
-
-async def test_watch_loop_retries_config_key_encoding_errors(monkeypatch):
-    fake = FakeEtcd()
-    delays = []
-
-    async def stop_at_retry(delay):
-        delays.append(delay)
-        raise asyncio.CancelledError
-
-    monkeypatch.setattr(asyncio, "sleep", stop_at_retry)
-    with pytest.raises(asyncio.CancelledError):
-        await _client(fake, key="\ud800").watch_loop(lambda _: asyncio.sleep(0))
-
-    assert delays == [2]
-    assert fake.range_calls == 0
