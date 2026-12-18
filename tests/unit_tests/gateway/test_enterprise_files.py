@@ -449,10 +449,33 @@ async def test_enterprise_read_takeover_and_reject_have_no_io(monkeypatch, route
     calls = await _file_runtime(monkeypatch, handler)
     response = await _read_request(route, params={"url": "http://obs/signed?signature=secret"} if route == "download" else None)
     assert response.status_code == (403 if rejected else 200)
-    assert response.content == (b'{"error":"file_read_rejected"}' if rejected else b"owned")
+    assert response.content == (
+        b'{"error":"file_read_rejected","code":"FORBIDDEN"}' if rejected else b"owned"
+    )
     assert len(calls) == 1
     rpc.assert_not_called()
     transport.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [
+    {"headers": "invalid"},
+    {"status_code": "invalid"},
+    {"status_code": 99},
+    {"status_code": 600},
+    {"media_type": 123},
+])
+async def test_enterprise_read_invalid_metadata_fails_closed(monkeypatch, metadata):
+    from agent_gateway.extensions_v2.business_models import FileRead
+
+    async def handler(event, ops, next_handler):
+        return FileRead(b"owned", metadata)
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _read_request("raw-file")
+    assert response.status_code == 502
+    assert response.json() == {"error": "invalid file result"}
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio

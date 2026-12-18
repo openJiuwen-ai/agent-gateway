@@ -7,8 +7,9 @@ import asyncio
 import base64
 import json
 import mimetypes
+from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import anyio
 from fastapi import APIRouter, Depends, FastAPI, Request
@@ -18,6 +19,7 @@ from agent_gateway.channel_manager.web.container_file_http import (
     _DOCUMENT_INLINE_CSP,
     _VERIFIED_ASSET_TOKEN_KIND,
     _decode_download_token_payload,
+    _status_for_transfer_code,
     serve_verified_download,
 )
 from agent_gateway.common.attachment_safety import safe_upload_filename
@@ -139,28 +141,43 @@ async def _enterprise_read_content(request: Request, result) -> Response:
     content = result.content
     streaming = False
     try:
-        metadata = result.metadata
-        headers = {
-            name.lower(): str(value) for name, value in metadata.get("headers", {}).items()
-            if name.lower() in {
-                "content-range", "accept-ranges", "content-length", "content-type",
-                "content-disposition", "content-security-policy",
+        try:
+            metadata = result.metadata
+            if not isinstance(metadata, Mapping):
+                raise ValueError("invalid metadata")
+            raw_headers = metadata.get("headers", {})
+            if not isinstance(raw_headers, Mapping):
+                raise ValueError("invalid headers")
+            status = metadata.get("status_code", 200)
+            if isinstance(status, bool):
+                raise ValueError("invalid status")
+            status = int(status)
+            if status < 100 or status > 599:
+                raise ValueError("invalid status")
+            media_type = metadata.get("media_type", "application/octet-stream")
+            if not isinstance(media_type, str):
+                raise ValueError("invalid media type")
+            headers = {
+                name.lower(): str(value) for name, value in raw_headers.items()
+                if str(name).lower() in {
+                    "content-range", "accept-ranges", "content-length", "content-type",
+                    "content-disposition", "content-security-policy",
+                }
             }
-        }
-        headers["cache-control"] = "no-store"
-        headers["x-content-type-options"] = "nosniff"
-        headers.setdefault("content-security-policy", "sandbox")
-        status = int(metadata.get("status_code", 200))
-        media_type = metadata.get("media_type", "application/octet-stream")
-        if request.method == "HEAD" or status in (204, 304, 416):
+            headers["cache-control"] = "no-store"
+            headers["x-content-type-options"] = "nosniff"
+            headers.setdefault("content-security-policy", "sandbox")
+            if request.method == "HEAD" or status in (204, 304, 416):
+                if isinstance(content, bytes):
+                    headers.setdefault("content-length", str(len(content)))
+                return Response(status_code=status, headers=headers, media_type=media_type)
             if isinstance(content, bytes):
-                headers.setdefault("content-length", str(len(content)))
-            return Response(status_code=status, headers=headers, media_type=media_type)
-        if isinstance(content, bytes):
-            return Response(content, status_code=status, headers=headers, media_type=media_type)
-        response = _EnterpriseFileResponse(content, status_code=status, headers=headers, media_type=media_type)
-        streaming = True
-        return response
+                return Response(content, status_code=status, headers=headers, media_type=media_type)
+            response = _EnterpriseFileResponse(content, status_code=status, headers=headers, media_type=media_type)
+            streaming = True
+            return response
+        except (TypeError, ValueError, AttributeError):
+            return JSONResponse({"error": "invalid file result"}, status_code=502)
     finally:
         if isinstance(content, ManagedStream) and not streaming:
             with anyio.CancelScope(shield=True):
@@ -171,10 +188,10 @@ async def _enterprise_read_result(request: Request, result) -> Response:
     from agent_gateway.extensions_v2.business_models import Rejected
 
     if isinstance(result, Rejected):
-        status = {"INVALID_ARGUMENT": 400, "BAD_REQUEST": 400, "FORBIDDEN": 403,
-                  "NOT_FOUND": 404, "GONE": 410, "RANGE_NOT_SATISFIABLE": 416,
-                  "SERVICE_UNAVAILABLE": 503}.get(result.code, 502)
-        return JSONResponse({"error": "file_read_rejected"}, status_code=status)
+        return JSONResponse(
+            {"error": "file_read_rejected", "code": result.code},
+            status_code=_status_for_transfer_code(result.code),
+        )
     return await _enterprise_read_content(request, result)
 
 
@@ -194,6 +211,13 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
     except RuntimeError:
         _audit_file_download(request, success=False, message="object_store_unavailable")
         return JSONResponse({"error": "object_store_unavailable"}, status_code=503)
+
+    failure_audited = False
+
+    def audit_failure(message: str) -> None:
+        nonlocal failure_audited
+        _audit_file_download(request, success=False, message=message)
+        failure_audited = True
 
     async def native(value):
         if value.operation not in {"read", "download"} or value.target is not None or value.content is not None:
@@ -256,11 +280,11 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
                 code = {403: "FORBIDDEN", 404: "NOT_FOUND", 410: "GONE", 416: "RANGE_NOT_SATISFIABLE"}.get(
                     upstream.status, "INTERNAL_ERROR",
                 )
-                _audit_file_download(request, success=False, message="obs_download_failed")
+                audit_failure("obs_download_failed")
                 return Rejected(code)
             session_id = request.query_params.get("session_id")
             if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
-                _audit_file_download(request, success=False, message="download_context_mismatch")
+                audit_failure("download_context_mismatch")
                 return Rejected("FORBIDDEN")
             object_name = current_key.rsplit("/", 1)[-1]
             display_name = safe_upload_filename(request.query_params.get("name") or object_name, fallback="download")
@@ -314,14 +338,20 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         return JSONResponse({"error": "obs_download_failed"}, status_code=502)
     from agent_gateway.extensions_v2.business_models import Rejected as _Rejected
     if isinstance(result, _Rejected):
-        _audit_file_download(request, success=False, message="obs_download_failed")
+        if not failure_audited:
+            _audit_file_download(request, success=False, message="obs_download_failed")
     else:
         metadata = getattr(result, "metadata", {}) or {}
-        headers = metadata.get("headers", {}) or {}
-        disposition = str(headers.get("Content-Disposition", ""))
+        headers = metadata.get("headers", {}) if isinstance(metadata, Mapping) else {}
+        disposition = ""
+        if isinstance(headers, Mapping):
+            for name, value in headers.items():
+                if str(name).lower() == "content-disposition":
+                    disposition = str(value)
+                    break
         display_name = ""
         if "filename*=UTF-8''" in disposition:
-            display_name = quote(disposition.split("filename*=UTF-8''", 1)[1], safe="")
+            display_name = unquote(disposition.split("filename*=UTF-8''", 1)[1])
         _audit_file_download(
             request, success=True, filename=display_name, message="file_download",
             preview=disposition.startswith("inline"),
@@ -494,12 +524,16 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 {"ok": False, "error": "object_store_unavailable"}, status_code=503
             )
         if isinstance(result, Rejected):
-            status = {"INVALID_ARGUMENT": 400, "FORBIDDEN": 403, "NOT_SUPPORTED": 400}.get(result.code, 503)
+            if result.code == "SERVICE_UNAVAILABLE":
+                message, error, status = "object_store_unavailable", "object_store_unavailable", 503
+            elif result.code == "FORBIDDEN":
+                message, error, status = "upload_rejected", "forbidden_upload", 403
+            else:
+                message, error, status = "upload_rejected", "invalid_upload", 400
             _audit_file_upload(
-                success=False, user_id=user_id, filename=filename,
-                message="upload_rejected" if status != 503 else "object_store_unavailable",
+                success=False, user_id=user_id, filename=filename, message=message,
             )
-            return JSONResponse({"ok": False, "error": "upload_rejected"}, status_code=status)
+            return JSONResponse({"ok": False, "error": error}, status_code=status)
         if not isinstance(result, FileWritten):
             _audit_file_upload(success=False, user_id=user_id, filename=filename, message="invalid_upload_result")
             return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
@@ -573,8 +607,11 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 {"ok": False, "error": "object_store_unavailable"}, status_code=503
             )
         if isinstance(result, Rejected):
-            status = {"INVALID_ARGUMENT": 400, "FORBIDDEN": 403, "NOT_SUPPORTED": 400}.get(result.code, 503)
-            return JSONResponse({"ok": False, "error": "upload_rejected"}, status_code=status)
+            if result.code == "SERVICE_UNAVAILABLE":
+                return JSONResponse({"ok": False, "error": "object_store_unavailable"}, status_code=503)
+            if result.code == "FORBIDDEN":
+                return JSONResponse({"ok": False, "error": "forbidden_upload"}, status_code=403)
+            return JSONResponse({"ok": False, "error": "invalid_upload"}, status_code=400)
         if not isinstance(result, FileMutation) or result.operation != "delete":
             return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
         return JSONResponse({"ok": True})
