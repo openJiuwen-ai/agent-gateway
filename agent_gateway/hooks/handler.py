@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_gateway.common.hooks_config import HookEvent, HooksConfig
-from agent_gateway.hooks.executor import HookExecutor
+from agent_gateway.hooks.executor import HookExecutor, HookOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,15 @@ class GatewayHookHandler:
             return
 
         try:
-            await self._executor.run_all(hook_configs, hook_input=hook_input)
+            results = await self._executor.run_all(hook_configs, hook_input=hook_input)
+            for result in results or []:
+                if result.outcome != HookOutcome.SUCCESS:
+                    logger.warning(
+                        "GatewayHookHandler: %s hook ended with %s: %s",
+                        event.value,
+                        result.outcome,
+                        result.error,
+                    )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "GatewayHookHandler: %s hook failed: %s",

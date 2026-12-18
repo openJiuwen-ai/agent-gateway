@@ -19,12 +19,19 @@ _PROCESS_EXIT_GRACE_SECONDS = 1.0
 
 # hook 配置若来自不可信来源，字符串形式的 command 交给 shell 会造成命令注入。
 # 默认只允许 argv 列表；如需兼容历史 shell 配置，显式设置 HOOKS_ALLOW_SHELL=1。
-_HOOKS_ALLOW_SHELL = os.getenv("HOOKS_ALLOW_SHELL", "").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
+# argv 形态依然可以指定任意可执行文件，配置本身需可信；可用 HOOKS_ALLOWED_EXECUTABLES
+# （逗号分隔的可执行文件名）进一步收紧默认模式下的可执行文件范围。
+_TRUTHY_VALUES = {"1", "true", "yes", "on"}
+
+
+def _hooks_allow_shell() -> bool:
+    """运行期读取开关，避免 import 时快照导致测试/配置刷新不生效."""
+    return os.getenv("HOOKS_ALLOW_SHELL", "").strip().lower() in _TRUTHY_VALUES
+
+
+def _allowed_executables() -> set[str]:
+    raw = os.getenv("HOOKS_ALLOWED_EXECUTABLES", "")
+    return {item.strip() for item in raw.split(",") if item.strip()}
 
 
 def _hook_input_json(hook_input: dict) -> str:
@@ -87,22 +94,61 @@ class HookExecutor:
 
     async def _run_command_hook(self, config: dict, hook_input: dict) -> HookResult:
         """执行 command 类型 hook（子进程）."""
-        command = config.get("command", "")
-        if not command:
-            return HookResult(outcome=HookOutcome.NON_BLOCKING_ERROR, error="empty command")
-
         timeout = config.get("timeout", 30)
         shell = config.get("shell", "bash")
         hook_input_json = _hook_input_json(hook_input)
+        command = config.get("command", "")
 
-        if isinstance(command, list) and all(isinstance(part, str) for part in command):
+        if isinstance(command, list):
+            if not command or not all(isinstance(part, str) and part for part in command):
+                logger.warning(
+                    "Hook command rejected: argv list must contain non-empty strings"
+                )
+                return HookResult(
+                    outcome=HookOutcome.NON_BLOCKING_ERROR,
+                    error="invalid hook command; argv list must contain non-empty strings",
+                )
             argv = list(command)
-        elif isinstance(command, str) and _HOOKS_ALLOW_SHELL:
+        elif isinstance(command, str):
+            if not command.strip():
+                return HookResult(outcome=HookOutcome.NON_BLOCKING_ERROR, error="empty command")
+            if not _hooks_allow_shell():
+                logger.warning(
+                    "Hook command rejected: string command requires HOOKS_ALLOW_SHELL=1; "
+                    "use an argv list instead"
+                )
+                return HookResult(
+                    outcome=HookOutcome.NON_BLOCKING_ERROR,
+                    error=(
+                        "shell-style hook command is disabled; use an argv list "
+                        "or set HOOKS_ALLOW_SHELL=1 (unsafe, only for trusted configs)"
+                    ),
+                )
             argv = [shell, "-c", command]
+        elif not command:
+            return HookResult(outcome=HookOutcome.NON_BLOCKING_ERROR, error="empty command")
         else:
+            logger.warning(
+                "Hook command rejected: unsupported command type %s",
+                type(command).__name__,
+            )
             return HookResult(
                 outcome=HookOutcome.NON_BLOCKING_ERROR,
-                error="shell-style hook command is disabled; use an argv list or set HOOKS_ALLOW_SHELL=1",
+                error=(
+                    f"unsupported hook command type: {type(command).__name__}; "
+                    "expected argv list of strings"
+                ),
+            )
+
+        allowed = _allowed_executables()
+        if allowed and os.path.basename(argv[0]) not in allowed:
+            logger.warning(
+                "Hook command rejected: executable %s is not in HOOKS_ALLOWED_EXECUTABLES",
+                argv[0],
+            )
+            return HookResult(
+                outcome=HookOutcome.NON_BLOCKING_ERROR,
+                error=f"hook executable not allowed: {argv[0]}",
             )
 
         env = os.environ.copy()
