@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from copy import deepcopy
+from secrets import token_urlsafe
 import os
 import time
 import uuid
@@ -16,6 +18,8 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from agent_gateway.extensions_v2.business_models import BusinessContext, Rejected
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
@@ -1100,6 +1104,68 @@ class DelegatedRouter(SouthboundAgentClient):
             payload={"event_type": "chat.interrupt_result", "success": True},
         )
 
+    async def _resolve_target_business(self, request: TargetRequest):
+        from agent_gateway.extensions_v2.business_models import ResolvedTarget, TargetInput, TargetRef, TargetSpec
+
+        value = TargetInput(
+            BusinessContext(
+                protocol="e2a", phase="southbound_target", session_id=request.session_id,
+                principal_id=request.user_id, tenant_id=request.group_id,
+                attributes={"bot_id": request.bot_id, "request_id": request.request_id},
+            ),
+            purpose="session.route",
+        )
+        expected_context = deepcopy(value.context)
+        registry = {}
+        active = True
+        native_error = None
+
+        async def native(current: TargetInput) -> ResolvedTarget | Rejected:
+            nonlocal native_error
+            if not active:
+                return Rejected("FORBIDDEN", "target invocation has ended")
+            if current.context != expected_context:
+                return Rejected("FORBIDDEN", "target routing scope cannot be replaced")
+            if current.purpose != value.purpose or not current.create:
+                return Rejected("NOT_SUPPORTED", "runtime only supports session route allocation")
+            spec = current.target
+            if spec is not None and spec != TargetSpec(transport=spec.transport):
+                return Rejected("NOT_SUPPORTED", "runtime does not support explicit targets or credentials")
+            if spec is not None and spec.transport not in (None, "http_sse"):
+                return Rejected("NOT_SUPPORTED", "runtime only supports HTTP SSE targets")
+            try:
+                resolved = await self._target_control.resolve_target(request)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            if not active:
+                return Rejected("FORBIDDEN", "target invocation has ended")
+            description = TargetSpec(
+                instance_id=resolved.target.instance_id, transport=resolved.target.transport.value,
+            )
+            reference = TargetRef(token_urlsafe(32))
+            registry[reference.token] = (description, resolved)
+            return ResolvedTarget(description, reference)
+
+        try:
+            result = await invoke_business("gateway.southbound_target", value, native)
+            if native_error is not None:
+                raise native_error
+            if isinstance(result, Rejected):
+                raise FatalRouteError(result.message, code=result.code)
+            if not isinstance(result, ResolvedTarget) or not isinstance(result.reference, TargetRef):
+                raise FatalRouteError("invalid target reference", code="INVALID_ARGUMENT")
+            registered = registry.pop(result.reference.token, None)
+            if registered is None:
+                raise FatalRouteError("target reference is not bound to this invocation", code="FORBIDDEN")
+            description, resolved = registered
+            if result.target != description:
+                raise FatalRouteError("target does not match its private reference", code="NOT_SUPPORTED")
+            return resolved
+        finally:
+            active = False
+            registry.clear()
+
     async def _route_with_retry(
         self,
         *,
@@ -1118,7 +1184,7 @@ class DelegatedRouter(SouthboundAgentClient):
             async with budget:
                 for attempt in range(1, self._route_attempts + 1):
                     try:
-                        result = await self._target_control.resolve_target(TargetRequest(
+                        result = await self._resolve_target_business(TargetRequest(
                             session_id=session_id,
                             group_id=group_id,
                             bot_id=bot_id,
