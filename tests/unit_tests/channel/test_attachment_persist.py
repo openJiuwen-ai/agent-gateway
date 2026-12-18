@@ -3,8 +3,8 @@
 """决策 D6：IM 附件落盘失败（AgentServer 不可达）按可重试错误失败整条消息。
 
 覆盖：
-- 三平台 file_service 的 ``_persist_downloaded_file`` 在 persist hook 失败时
-  抛出 ``AttachmentPersistError``（不回落本地写盘、不返回 None）。
+- 公共 ``persist_downloaded_attachment`` 在 persist hook 缺失或失败时抛出
+  ``AttachmentPersistError``（不回落本地写盘、不返回 None）。
 - 下载入口的 ``except Exception`` 不吞 ``AttachmentPersistError``（穿透到
   connect 层，供整条消息按可重试错误失败处理）。
 """
@@ -64,23 +64,10 @@ async def _failing_hook(_content, _category, _filename):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "factory",
-    [_feishu_service, _dingtalk_service, _wecom_service],
-)
-async def test_persist_hook_failure_raises_attachment_persist_error(tmp_path, factory):
-    """三平台（feishu/dingtalk/wecom）统一：未注入或 hook 失败抛 AttachmentPersistError。"""
-    service = factory(tmp_path)
-    with pytest.raises(AttachmentPersistError, match="未注入"):
-        await service._persist_downloaded_file(b"content", "images", "a.png")
-
-    service.set_persist_hook(_failing_hook)
-    with pytest.raises(AttachmentPersistError, match="AgentServer is unavailable"):
-        await service._persist_downloaded_file(b"content", "images", "a.png")
-
-
-@pytest.mark.asyncio
 async def test_persist_downloaded_attachment_preserves_error_and_returns_payload():
+    with pytest.raises(AttachmentPersistError, match="未注入"):
+        await persist_downloaded_attachment(None, b"abc", "files", "doc.txt")
+
     async def _ok_hook(content: bytes, category: str, filename: str) -> dict[str, object]:
         return {"path": f"/ws/{category}/{filename}", "size": len(content)}
 

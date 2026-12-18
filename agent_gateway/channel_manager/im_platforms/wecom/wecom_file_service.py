@@ -14,11 +14,11 @@ from typing import Any
 
 from loguru import logger
 
-from agent_gateway.channel_manager.im_platforms.attachment import (
-    AttachmentFileService,
-    attachment_file_info,
+from agent_gateway.channel_manager.im_platforms.attachment import AttachmentFileService
+from agent_gateway.channel_manager.im_platforms.errors import (
+    AttachmentPersistError,
+    persist_downloaded_attachment,
 )
-from agent_gateway.channel_manager.im_platforms.errors import AttachmentPersistError
 from agent_gateway.channel_manager.im_platforms.file_types import (
     detect_file_extension,
     get_mime_type,
@@ -123,15 +123,16 @@ class WecomFileService(AttachmentFileService):
                 # 图片/语音/视频使用时间戳命名
                 local_filename = f"{message_id}_{timestamp}{extension}"
 
-            persisted = await self._persist_downloaded_file(file_data, file_category, local_filename)
-            file_info = attachment_file_info(
-                persisted,
-                content=file_data,
-                filename=local_filename,
-                display_name=original_filename or local_filename,
-                mime_type=get_mime_type(extension),
-                file_category=file_category,
+            persisted = await persist_downloaded_attachment(
+                self._persist_hook, file_data, file_category, local_filename,
             )
+            file_info = {
+                "path": persisted["path"],
+                "name": original_filename or local_filename,
+                "size": len(file_data),
+                "mime_type": get_mime_type(extension),
+                "file_category": file_category,
+            }
 
             logger.info(
                 f"[WecomFileService] 文件下载成功: {file_category}/{local_filename} "

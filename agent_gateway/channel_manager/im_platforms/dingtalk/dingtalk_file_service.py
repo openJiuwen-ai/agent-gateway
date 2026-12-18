@@ -18,11 +18,11 @@ from typing import Any
 import httpx
 from loguru import logger
 
-from agent_gateway.channel_manager.im_platforms.attachment import (
-    AttachmentFileService,
-    attachment_file_info,
+from agent_gateway.channel_manager.im_platforms.attachment import AttachmentFileService
+from agent_gateway.channel_manager.im_platforms.errors import (
+    AttachmentPersistError,
+    persist_downloaded_attachment,
 )
-from agent_gateway.channel_manager.im_platforms.errors import AttachmentPersistError
 from agent_gateway.channel_manager.im_platforms.file_types import (
     detect_file_extension,
     get_mime_type,
@@ -420,15 +420,17 @@ class DingTalkFileService(AttachmentFileService):
             filename = f"{message_id}_{safe_code}{ext}"
 
         try:
-            persisted = await self._persist_downloaded_file(content, persist_category, filename)
-            return attachment_file_info(
-                persisted,
-                content=content,
-                filename=filename,
-                mime_type=get_mime_type(ext),
-                download_code=download_code,
-                file_category=file_category,
+            persisted = await persist_downloaded_attachment(
+                self._persist_hook, content, persist_category, filename,
             )
+            return {
+                "path": persisted["path"],
+                "name": persisted.get("name", filename),
+                "size": len(content),
+                "mime_type": get_mime_type(ext),
+                "download_code": download_code,
+                "file_category": file_category,
+            }
         except AttachmentPersistError:
             raise
         except Exception as e:  # noqa: BLE001

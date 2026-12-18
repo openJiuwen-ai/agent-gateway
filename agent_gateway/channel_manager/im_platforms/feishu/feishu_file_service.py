@@ -9,11 +9,11 @@ import re
 from collections.abc import Callable
 from typing import Any
 
-from agent_gateway.channel_manager.im_platforms.attachment import (
-    AttachmentFileService,
-    attachment_file_info,
+from agent_gateway.channel_manager.im_platforms.attachment import AttachmentFileService
+from agent_gateway.channel_manager.im_platforms.errors import (
+    AttachmentPersistError,
+    persist_downloaded_attachment,
 )
-from agent_gateway.channel_manager.im_platforms.errors import AttachmentPersistError
 from agent_gateway.common.paths import logger
 
 # 类型别名，用于类型提示
@@ -271,17 +271,22 @@ class FeishuFileService(AttachmentFileService):
             local_name = self._generate_local_filename(
                 message_id, file_key, original_name, extension,
             )
-            persisted = await self._persist_downloaded_file(file_content, persist_category, local_name)
-            logger.info("飞书%s下载成功: %s", label, persisted["path"])
-            return attachment_file_info(
-                persisted,
-                content=file_content,
-                filename=local_name,
-                display_name=original_name or (None if prefer_persisted_name else local_name),
-                mime_type=self._guess_mime_type(original_name or local_name),
-                file_key=file_key,
-                file_category=file_category,
+            persisted = await persist_downloaded_attachment(
+                self._persist_hook, file_content, persist_category, local_name,
             )
+            logger.info("飞书%s下载成功: %s", label, persisted["path"])
+            return {
+                "path": persisted["path"],
+                "name": original_name or (
+                    persisted.get("name", local_name)
+                    if prefer_persisted_name
+                    else local_name
+                ),
+                "size": len(file_content),
+                "mime_type": self._guess_mime_type(original_name or local_name),
+                "file_key": file_key,
+                "file_category": file_category,
+            }
         except AttachmentPersistError:
             raise
         except Exception as e:  # noqa: BLE001
