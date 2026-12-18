@@ -2152,6 +2152,20 @@ class ManagedRouter(SouthboundAgentClient):
             )
             if runtime is None or not runtime.is_ready():
                 return self._cancel_noop_response(envelope)
+        elif self._is_connection_cleanup_method(envelope):
+            # webui.connection.closed 只清理已有 AgentServer 进程内的连接级视图；
+            # 没有 READY 实例时直接成功 no-op，不得为清理通知冷启动新沙箱。
+            try:
+                runtime = await self._agent_manager.get_agent(
+                    self._extract_user_id(envelope),
+                    self._extract_agent_type(envelope),
+                    key_values=self._agent_key_values(envelope.session_id),
+                    acquire=True,
+                )
+            except ValueError:
+                return self._connection_closed_noop_response(envelope)
+            if runtime is None or not runtime.is_ready():
+                return self._connection_closed_noop_response(envelope)
         else:
             try:
                 runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
@@ -5455,6 +5469,19 @@ class ManagedRouter(SouthboundAgentClient):
     @staticmethod
     def _is_cancel_method(envelope: E2AEnvelope) -> bool:
         return str(envelope.method or "") == ReqMethod.CHAT_CANCEL.value
+
+    @staticmethod
+    def _is_connection_cleanup_method(envelope: E2AEnvelope) -> bool:
+        return str(envelope.method or "") == ReqMethod.WEBUI_CONNECTION_CLOSED.value
+
+    @staticmethod
+    def _connection_closed_noop_response(envelope: E2AEnvelope) -> AgentResponse:
+        return AgentResponse(
+            request_id=str(envelope.request_id or ""),
+            channel_id=str(envelope.channel or ""),
+            ok=True,
+            payload={"status": "closed"},
+        )
 
     @staticmethod
     def _cancel_noop_response(envelope: E2AEnvelope) -> AgentResponse:

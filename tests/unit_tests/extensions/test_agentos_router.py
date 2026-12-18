@@ -863,6 +863,90 @@ async def test_chat_interrupt_forwards_to_ready_runtime() -> None:
     await client.shutdown()
 
 
+@pytest.mark.asyncio
+async def test_webui_connection_closed_does_not_cold_start_when_no_runtime() -> None:
+    """webui.connection.closed 在没有就绪实例时不得冷启动沙箱（no-op 成功）。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    cleanup = E2AEnvelope(
+        request_id="req-closed",
+        channel="web",
+        user_id="u1",
+        session_id=None,
+        method=ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+        params={},
+    )
+
+    response = await client.send_request(cleanup)
+
+    assert response.ok
+    assert response.payload == {"status": "closed"}
+    assert backend.create_calls == 0
+    assert await agent_manager.list_user_agents("u1") == []
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_webui_connection_closed_forwards_to_ready_runtime() -> None:
+    """webui.connection.closed 在已有 READY builtin 时正常转发，不额外建沙箱。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+
+    cleanup = E2AEnvelope(
+        request_id="req-closed",
+        channel="web",
+        user_id="u1",
+        session_id=None,
+        method=ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+        params={},
+    )
+
+    response = await client.send_request(cleanup)
+
+    assert response.ok
+    assert backend.create_calls == 1
+    assert backend.send_calls == 2
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [AgentStatus.CREATING, AgentStatus.FAILED])
+async def test_webui_connection_closed_skips_non_ready_runtime(status: AgentStatus) -> None:
+    """清理通知遇到未就绪实例时不等待、不新建，直接 no-op 成功。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+    agents = await agent_manager.list_user_agents("u1")
+    assert len(agents) == 1
+    agent_manager._runtimes[agents[0].key].info.status = status
+
+    cleanup = E2AEnvelope(
+        request_id="req-closed",
+        channel="web",
+        user_id="u1",
+        session_id=None,
+        method=ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+        params={},
+    )
+
+    response = await client.send_request(cleanup)
+
+    assert response.ok
+    assert response.payload == {"status": "closed"}
+    assert backend.create_calls == 1
+    assert backend.send_calls == 1
+    await client.shutdown()
+
+
 def test_resolve_agent_workspace_requires_existing_writable_dir(tmp_path) -> None:
     workspace_root = tmp_path / "ws"
     alice = workspace_root / "alice"
