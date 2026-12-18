@@ -19,6 +19,7 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config/channel](#module-config-channel) |
 | [cron](#module-cron) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions/agentos](#module-extensions-agentos) |
@@ -27,6 +28,7 @@ generated: true
 | [message_handler](#module-message_handler) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [storage](#module-storage) |
 
 <a id="module-channel_manager"></a>
 
@@ -71,6 +73,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
+
+<a id="module-config-channel"></a>
+
+## config/channel
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1735_non-finite-channel-revision](storage/B_20261218_1735_non-finite-channel-revision.md) | B | 渠道记录含非有限浮点 revision 时读取失败 | haidiniao | 无独立 D：仅补齐异常捕获范围，沿用 revision_of 对无法转换的 revision 返回 None 的既有契约。 |
 
 <a id="module-cron"></a>
 
@@ -138,3 +148,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1027_agent-image-not-found](southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
+
+<a id="module-storage"></a>
+
+## storage
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261218_1735_non-finite-channel-revision](storage/B_20261218_1735_non-finite-channel-revision.md) | B | 渠道记录含非有限浮点 revision 时读取失败 | haidiniao | 无独立 D：仅补齐异常捕获范围，沿用 revision_of 对无法转换的 revision 返回 None 的既有契约。 |
