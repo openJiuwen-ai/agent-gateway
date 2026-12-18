@@ -210,8 +210,9 @@ async def test_transport_exception_releases_target(monkeypatch, mode):
     ws.send_request.side_effect = RuntimeError("business error")
 
     async def stream(envelope):
+        for _ in ():
+            yield
         raise RuntimeError("business error")
-        yield
 
     ws.send_request_stream = stream
     with pytest.raises(RuntimeError, match="business error"):
