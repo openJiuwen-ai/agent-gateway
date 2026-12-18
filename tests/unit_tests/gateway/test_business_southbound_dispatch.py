@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -342,6 +343,31 @@ async def test_native_rejects_unapplied_dispatch_overrides(monkeypatch, client_t
     assert result.ok is False
     assert result.payload["code"] == "NOT_SUPPORTED"
     assert called == []
+
+
+async def test_static_native_receives_rewritten_params_and_releases_route(monkeypatch):
+    released = []
+    sent = []
+
+    @asynccontextmanager
+    async def resolve(request):
+        sent.append(request.envelope)
+        try:
+            yield SimpleNamespace(targets=[object()])
+        finally:
+            released.append(True)
+
+    transport = SimpleNamespace(send_request=AsyncMock(return_value=SimpleNamespace(payload=response())))
+    client = StaticAgentClient(None, SimpleNamespace(resolve=resolve), transport)
+
+    async def invoke(name, value, native, **kwargs):
+        return await native(replace(value, params={"native": True}))
+
+    monkeypatch.setattr(client_module, "invoke_business", invoke)
+    await client.send_request(envelope())
+    assert sent[0].params == {"native": True}
+    assert transport.send_request.call_args.args[1].params == {"native": True}
+    assert released == [True]
 
 
 async def test_delegated_retry_dispatches_once(monkeypatch):
