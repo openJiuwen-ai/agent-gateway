@@ -41,12 +41,23 @@ async def test_native_normalizes_once_before_real_agent_consumer(gateway, monkey
     monkeypatch.setattr(module, "invoke_business", invoke)
     await handler.publish_user_messages(message("native", channel="feishu", attachments=[{"name": "a"}]))
     await receive(handler, "native", event_type="chat.final")
-    assert seen == ["gateway.message_normalize"]
+    assert seen == ["gateway.session_bind_decide", "gateway.message_normalize"]
     assert handler._inbound_pipeline.apply.await_count == 1
     assert len(client.calls) == 1
     assert "rewritten" in client.calls[0].params["query"]
     assert "attachment" in client.calls[0].params["query"]
     assert "planner" in client.calls[0].params["query"]
+
+
+async def test_degraded_normalize_context_sets_provenance_and_unknown_protocol(gateway, monkeypatch):
+    handler, _ = gateway
+    msg = message("context", channel="feishu")
+    msg.user_id = "alice"
+    context = handler._message_business_context(msg, "message_normalize")
+    assert context.principal_id == "alice"
+    assert context.provenance == "authenticated"
+    monkeypatch.setattr(handler, "_resolve_control_channel_type", lambda current: "")
+    assert handler._message_business_context(msg, "message_normalize").protocol == "unknown"
 
 
 @pytest.mark.parametrize("stream", [False, True])
