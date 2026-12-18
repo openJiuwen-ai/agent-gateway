@@ -42,3 +42,51 @@ async def test_failed_write_preserves_last_committed_record(tmp_path, monkeypatc
     assert await backend.get("records", {"id": "one"}) == original
     assert not list(tmp_path.glob("*.tmp"))
     assert not notifications
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "layout_kwargs",
+    [
+        pytest.param(dict(format="json", shape="list", key_fields=("id",)), id="json-list"),
+        pytest.param(dict(format="json", shape="map", key_fields=("id",)), id="json-map"),
+        pytest.param(
+            dict(format="json", shape="list", key_fields=("id",), json_document_key="records"),
+            id="json-document",
+        ),
+        pytest.param(dict(format="yaml", key_fields=("id",), yaml_pointer="/records"), id="yaml-map"),
+    ],
+)
+async def test_replace_failure_keeps_original_and_retries(tmp_path, monkeypatch, layout_kwargs):
+    suffix = layout_kwargs["format"]
+    path = tmp_path / f"records.{suffix}"
+    layout = FileLayout(path=str(path), **layout_kwargs)
+    registry = StoreRegistry()
+    registry.register("records", StoreLayout(file=layout))
+    notifications = []
+    backend = FilePersistentBackend(registry=registry, on_write=notifications.append)
+    original = {"id": "one", "value": "saved"}
+    await backend.create("records", original)
+    notifications.clear()
+    before = path.read_bytes()
+    real_replace = Path.replace
+
+    def reject_replace(self, target):
+        raise PermissionError("destination is busy")
+
+    monkeypatch.setattr(Path, "replace", reject_replace)
+    with pytest.raises(PermissionError):
+        await backend.update("records", {"id": "one"}, {"value": "updated"})
+
+    assert path.read_bytes() == before
+    assert await backend.get("records", {"id": "one"}) == original
+    assert not list(tmp_path.glob("*.tmp"))
+    assert not notifications
+
+    monkeypatch.setattr(Path, "replace", real_replace)
+    retry = FilePersistentBackend(registry=registry, on_write=notifications.append)
+    assert await retry.get("records", {"id": "one"}) == original
+    updated = await retry.update("records", {"id": "one"}, {"value": "updated"})
+    assert updated == {"id": "one", "value": "updated"}
+    assert await retry.get("records", {"id": "one"}) == {"id": "one", "value": "updated"}
+    assert not list(tmp_path.glob("*.tmp"))
