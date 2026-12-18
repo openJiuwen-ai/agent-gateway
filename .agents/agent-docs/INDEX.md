@@ -494,6 +494,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261218_1757_install-state-replace-recovery-tests](features/F_20261218_1757_install-state-replace-recovery-tests.md) | F | 补充扩展安装状态写入失败恢复测试 | haidiniao | 无独立 D：仅补充测试，沿用现有 ExtensionInstallState 接口与 openjiuwen 安装状态实现，无实现改动。 |
 | [F_20261223_1804_extension-record-updates](features/F_20261223_1804_extension-record-updates.md) | F | 扩展安装状态更新只声明变化字段 | mingo007 | 无独立 D：仅在扩展管理内部复用冻结记录，不改变共享文件格式、持锁范围或激活规则。 |
 
 <a id="module-heartbeat"></a>
