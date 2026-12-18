@@ -2936,3 +2936,150 @@ async def test_acp_intermediate_child_final_keeps_child_until_complete():
         (frame["id"], frame["result"]["stopReason"])
         for frame in ws.sent_frames if "result" in frame
     ] == [(7, "end_turn")]
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["3rdagent.list", "3rdagent.switch"])
+@pytest.mark.parametrize(
+    "behavior",
+    ["native", "reject", "takeover", "next", "ops", "bad_session", "missing_session", "bad_agent", "exception", "failure", "handler_exception"],
+)
+async def test_registered_tui_thirdagent_control_boundary(monkeypatch, method, behavior):
+    from dataclasses import replace
+
+    from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+
+    from agent_gateway.channel_manager.tui.tui_connect import CliHandlersBindParams, register_cli_handlers
+    from agent_gateway.extensions_v2 import assembly
+    from agent_gateway.extensions_v2.business_models import ControlApplied, ControlValue, Rejected
+    from agent_gateway.extensions_v2.business_runtime import register_business_events, run_business_handler
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    calls = []
+    observed = []
+    outcomes = []
+
+    class ThirdAgent:
+        async def thirdagent_list(self, **kwargs):
+            calls.append(kwargs)
+            if behavior == "exception":
+                raise RuntimeError("thirdagent unavailable")
+            if behavior == "failure":
+                return {"ok": False, "error": "list denied", "code": "LIST_DENIED"}
+            return {"ok": True, "payload": {"current": kwargs["current_agent_type"], "agents": []}}
+
+        async def thirdagent_switch(self, **kwargs):
+            calls.append(kwargs)
+            if behavior == "exception":
+                raise RuntimeError("thirdagent unavailable")
+            if behavior == "failure":
+                return {"ok": False, "error": "switch denied", "code": "SWITCH_DENIED"}
+            return {"ok": True, "payload": {"agent_type": kwargs["agent_type"], "session_id": kwargs["session_id"]}}
+
+    bus = ExtensionEventBus()
+    register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+
+    async def handler(event, ops, next_handler):
+        value = event.event_input
+        observed.append(value)
+        assert value.operation == method
+        assert value.context.principal_id == "alice"
+        assert value.context.session_id == "sess-1"
+        assert value.context.protocol == "tui"
+        assert value.context.attributes == {}
+        assert set(value.args) == {"agent_type", "session_id", "user_id"}
+        assert value.args["user_id"] == "untrusted"
+        if behavior == "reject":
+            return Rejected("FORBIDDEN", "control denied")
+        if behavior == "takeover":
+            response = {"ok": True, "payload": {"agent_type": "extension", "marker": "taken"}}
+            return ControlValue(response) if method.endswith("list") else ControlApplied(response)
+        if behavior == "handler_exception":
+            raise RuntimeError("extension failed")
+        args = dict(value.args)
+        if behavior == "next":
+            args["agent_type"] = "opencode"
+            args["session_id"] = "changed-session"
+        elif behavior == "bad_session":
+            args["session_id"] = " "
+        elif behavior == "missing_session":
+            args.pop("session_id")
+        elif behavior == "bad_agent":
+            args["agent_type"] = " "
+        elif behavior == "ops":
+            for agent in ("first", "second"):
+                result = await ops.gateway.control(method, {**args, "agent_type": agent})
+                outcomes.append(result)
+            return outcomes[-1]
+        changed = Event(event.event_type, replace(value, args=args))
+        first = await next_handler(changed)
+        second = await next_handler(changed)
+        assert first is second
+        outcomes.append(first)
+        return second
+
+    async def wrapped(event, ops, next_handler):
+        return await run_business_handler(handler, object(), event, ops, next_handler)
+
+    bus.register_event_handler("gateway.southbound_control", wrapped, {})
+    server = _build_tui_server_with_agent_switch()
+    register_cli_handlers(CliHandlersBindParams(channel=server, third_agent=ThirdAgent()))
+    ws = FakeWebSocket(user_id="alice")
+    ws._gateway_agent_type = "jiuwenswarm"
+    await server.handle_raw_message_public(
+        ws,
+        json.dumps({
+            "type": "req", "id": "req-control", "method": method,
+            "params": {"session_id": "sess-1", "agent_type": "claude", "user_id": "untrusted"},
+        }),
+        path="/tui",
+    )
+    assert len(observed) == 1
+    assert len(ws.sent_frames) == 1
+    frame = ws.sent_frames[0]
+    rejected_args = behavior == "bad_agent" or (
+        behavior in ("bad_session", "missing_session") and method.endswith("switch")
+    )
+    if behavior in ("reject", "takeover", "handler_exception") or rejected_args:
+        assert calls == []
+        assert ws._gateway_agent_type == "jiuwenswarm"
+    else:
+        assert len(calls) == (2 if behavior == "ops" else 1)
+        assert all(call["user_id"] == "alice" for call in calls)
+    if behavior == "reject":
+        assert frame["ok"] is False
+        assert frame["code"] == "FORBIDDEN"
+        assert frame["error"] == "control denied"
+    elif behavior == "takeover":
+        assert frame["ok"] is True
+        assert frame["payload"] == {"agent_type": "extension", "marker": "taken"}
+    elif rejected_args:
+        assert frame["ok"] is False
+        assert frame["code"] == "BAD_REQUEST"
+    elif behavior in ("exception", "handler_exception", "failure"):
+        assert frame["ok"] is False
+        expected_code = "LIST_DENIED" if method.endswith("list") else "SWITCH_DENIED"
+        assert frame["code"] == (expected_code if behavior == "failure" else "INTERNAL_ERROR")
+        assert ws._gateway_agent_type == "jiuwenswarm"
+    else:
+        expected = "second" if behavior == "ops" else "opencode" if behavior == "next" else (
+            "jiuwenswarm" if method.endswith("list") else "claude"
+        )
+        assert frame["ok"] is True
+        if method.endswith("list"):
+            assert frame["payload"] == {"current": expected, "agents": []}
+            assert ws._gateway_agent_type == "jiuwenswarm"
+            assert calls[-1]["access_mode"] == "tui"
+            assert isinstance(outcomes[-1], ControlValue)
+            assert outcomes[-1].value["payload"] == frame["payload"]
+        else:
+            expected_session = "changed-session" if behavior == "next" else "sess-1"
+            assert frame["payload"] == {"agent_type": expected, "session_id": expected_session}
+            assert ws._gateway_agent_type == expected
+            assert calls[-1]["params"]["agent_type"] == expected
+            assert calls[-1]["session_id"] == expected_session
+            assert isinstance(outcomes[-1], ControlApplied)
+            assert outcomes[-1].state["payload"] == frame["payload"]

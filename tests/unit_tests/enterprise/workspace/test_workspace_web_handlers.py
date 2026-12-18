@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import sys
 import types
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
@@ -470,3 +471,145 @@ def test_local_download_payload_uses_token_near_e2a_limit(monkeypatch, tmp_path)
     assert len(base64.b64decode(edge["content_b64"])) == E2A_PAYLOAD_MAX_BYTES
 
 
+@pytest.mark.parametrize("local", [True, False])
+@pytest.mark.parametrize("transport", ["http", "ws"])
+@pytest.mark.parametrize(
+    "mode",
+    ["native", "reject", "takeover", "rewrite", "repeat_next", "ops", "identity", "context",
+     "operation", "invalid_paths", "backend_error", "final_override", "missing_ok"],
+)
+async def test_delete_registered_control_boundary(monkeypatch, enterprise, local, transport, mode):
+    from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+
+    from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound
+    from agent_gateway.extensions_v2 import assembly
+    from agent_gateway.extensions_v2.business_models import ControlApplied, Rejected
+    from agent_gateway.extensions_v2.business_runtime import register_business_events, run_business_handler
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    bus = ExtensionEventBus()
+    register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    monkeypatch.setattr(ws_mod, "_use_local_workspace", lambda: local)
+    calls = []
+
+    class WorkspaceError(Exception):
+        code = "UNSAFE_PATH"
+        message = "unsafe path"
+
+    monkeypatch.setattr(ws_mod, "_workspace_error_type", lambda: WorkspaceError)
+
+    def delete(params, paths):
+        calls.append((dict(params), list(paths)))
+        if mode == "backend_error":
+            raise WorkspaceError()
+        return {"deleted": paths}, 12
+
+    async def forward(call):
+        calls.append((dict(call.params), list(call.params["relative_paths"])))
+        assert call.req_method == ReqMethod.WORKSPACE_ENTRIES_DELETE
+        if mode == "backend_error":
+            return False, {}, "unsafe path", "UNSAFE_PATH"
+        return True, {"deleted": call.params["relative_paths"], "used_bytes": 12}, None, None
+
+    monkeypatch.setattr(ws_mod, "_local_delete_and_usage", delete)
+    monkeypatch.setattr(ws_mod, "_forward_to_agent", forward)
+    cache = AsyncMock()
+    monkeypatch.setattr(ws_mod, "upsert_usage_cache", cache)
+    observed = []
+    native_results = []
+
+    async def handler(event, ops, next_handler):
+        value = event.event_input
+        observed.append(value)
+        assert value.operation == "workspace.entries.delete"
+        assert value.context.principal_id == "alice"
+        assert value.context.tenant_id == "group"
+        assert value.context.attributes == {"bot_id": "bot"}
+        if mode == "reject":
+            return Rejected("FORBIDDEN", "blocked")
+        if mode == "missing_ok":
+            return ControlApplied({"payload": {"taken": True}})
+        if mode == "takeover":
+            return ControlApplied({"ok": False, "payload": {"taken": True}, "code": "TAKEN", "error": "handled"})
+        if mode in ("rewrite", "repeat_next"):
+            event = Event(event.event_type, replace(value, args={"relative_paths": ["changed.txt"]}))
+        elif mode == "identity":
+            event = Event(event.event_type, replace(value, args={"relative_paths": ["changed.txt"], "bot_id": "victim"}))
+        elif mode == "context":
+            event = Event(event.event_type, replace(value, context=replace(value.context, principal_id="victim")))
+        elif mode == "operation":
+            event = Event(event.event_type, replace(value, operation="workspace.other"))
+        elif mode == "invalid_paths":
+            event = Event(event.event_type, replace(value, args={"relative_paths": []}))
+        elif mode == "ops":
+            for path in ("first.txt", "second.txt"):
+                result = await ops.gateway.control("workspace.entries.delete", {"relative_paths": [path]})
+                assert isinstance(result, ControlApplied)
+                native_results.append(result)
+        result = await next_handler(event)
+        if mode == "repeat_next":
+            second = await next_handler(event)
+            assert second == result
+        if isinstance(result, ControlApplied):
+            native_results.append(result)
+        if mode == "final_override":
+            return ControlApplied({"ok": False, "payload": {"final": True}, "code": "FINAL", "error": "overridden"})
+        return result
+
+    async def wrapped(event, ops, next_handler):
+        return await run_business_handler(handler, object(), event, ops, next_handler)
+
+    bus.register_event_handler("gateway.southbound_control", wrapped, {})
+    channel = MagicMock()
+    channel.send_response = AsyncMock()
+    registered = {}
+    channel.register_method.side_effect = lambda name, fn: registered.update({name: fn})
+    register_workspace_web_methods(channel, agent_client=lambda: None)
+    ws = HttpJsonOutbound() if transport == "http" else SimpleNamespace()
+    ws._web_routing = {"user_id": "alice", "group_id": "group", "bot_id": "bot"}
+    params = {"relative_paths": ["original.txt"]}
+    await registered[ReqMethod.WORKSPACE_ENTRIES_DELETE.value](ws, "req", params, "session", user_id="alice")
+    assert params == {"relative_paths": ["original.txt"]}
+    assert len(observed) == 1
+    channel.send_response.assert_awaited_once()
+    response = channel.send_response.await_args.kwargs
+    no_effect = mode in ("reject", "takeover", "identity", "context", "operation", "invalid_paths", "missing_ok")
+    expected_paths = [] if no_effect else (
+        [["first.txt"], ["second.txt"], ["original.txt"]] if mode == "ops" else
+        [["changed.txt"]] if mode in ("rewrite", "repeat_next") else [["original.txt"]]
+    )
+    assert [paths for _, paths in calls] == expected_paths
+    for current, paths in calls:
+        assert current == {
+            "relative_paths": paths, "user_id": "alice", "group_id": "group", "bot_id": "bot",
+        }
+    expected_cache_calls = 0 if no_effect or mode == "backend_error" else len(expected_paths)
+    assert cache.await_count == expected_cache_calls
+    for call in cache.await_args_list:
+        assert call.kwargs == {"user_id": "alice", "group_id": "group", "bot_id": "bot", "used_bytes": 12}
+    errors = {
+        "reject": "FORBIDDEN", "takeover": "TAKEN", "identity": "IDENTITY_CONFLICT", "context": "FORBIDDEN",
+        "operation": "NOT_SUPPORTED", "invalid_paths": "BAD_REQUEST", "backend_error": "UNSAFE_PATH", "final_override": "FINAL",
+    }
+    if mode == "missing_ok":
+        assert response == {"ok": False, "payload": {"taken": True}, "code": None, "error": None}
+    elif mode in errors:
+        assert response["ok"] is False
+        assert response["code"] == errors[mode]
+        if mode == "takeover":
+            assert response["payload"] == {"taken": True}
+            assert response["error"] == "handled"
+        elif mode == "final_override":
+            assert response["payload"] == {"final": True}
+            assert response["error"] == "overridden"
+        elif mode == "backend_error":
+            assert native_results[-1].state == {"ok": False, "payload": None, "code": "UNSAFE_PATH", "error": "unsafe path"}
+    else:
+        assert response == {"ok": True, "payload": {"deleted": expected_paths[-1]}, "code": None, "error": None}
+        assert native_results[-1].state == response
+    if transport == "http":
+        await ws.close()
