@@ -492,7 +492,9 @@ async def test_message_finishes_before_background_registry_and_create(setup_rout
     assert create.context.trace_id == root.span.get_span_context().trace_id
     assert create.attributes['gateway.outcome'] == ('failed' if fail else 'success')
     assert registry.patches == (0 if fail == 'post' else 1)
-    assert backend.waits == (1 if fail == 'post' else 2)
+    # Registration and websocket consumers share one readiness observation per
+    # sandbox generation, so the running poll happens exactly once.
+    assert backend.waits == 1
 
 
 async def test_warmup_is_root_and_message_reuses_prepared_instance(setup_router):
