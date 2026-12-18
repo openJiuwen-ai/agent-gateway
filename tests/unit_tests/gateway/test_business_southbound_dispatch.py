@@ -344,6 +344,41 @@ async def test_native_rejects_unapplied_dispatch_overrides(monkeypatch, client_t
     assert called == []
 
 
+@pytest.mark.parametrize("client_type", CLIENTS)
+@pytest.mark.parametrize("takeover", [False, True])
+async def test_browser_restart_control_consumes_current_params(monkeypatch, client_type, takeover):
+    from agent_gateway.extensions_v2.business_models import ControlApplied
+
+    client = object.__new__(client_type)
+    calls = []
+    boundaries = []
+
+    async def native(current, *, timeout=None):
+        calls.append(current)
+        return response()
+
+    async def invoke(name, value, callback, **kwargs):
+        boundaries.append(name)
+        if name == "gateway.southbound_control":
+            if takeover:
+                return ControlApplied({"ok": True, "payload": {"from": "plugin"}})
+            return await callback(replace(value, args={"force": True}))
+        return await callback(value)
+
+    client._send_request_native = native
+    monkeypatch.setattr(client_module, "invoke_business", invoke)
+    original = replace(envelope(), method="browser.runtime_restart")
+    result = await client.send_request(original)
+    assert result.ok
+    assert boundaries == ["gateway.southbound_dispatch", "gateway.southbound_control"]
+    if takeover:
+        assert calls == []
+        assert result.payload == {"from": "plugin"}
+    else:
+        assert len(calls) == 1
+        assert calls[0].params == {"force": True}
+
+
 async def test_delegated_retry_dispatches_once(monkeypatch):
     client = object.__new__(DelegatedRouter)
     client._connected = True
