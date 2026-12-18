@@ -491,6 +491,13 @@ async def _resolve_websocket_business_identity(
             services={"identity_verify": identity_verify},
         )
         if isinstance(principal, Rejected):
+            logger.warning(
+                "WebChannel 握手业务身份拒绝 path=%s reason=%s code=%s message=%s",
+                websocket.url.path,
+                "identity_resolve",
+                principal.code,
+                principal.message,
+            )
             await websocket.send_denial_response(
                 native_denial if native_denial is not None else PlainTextResponse(_UNAUTHORIZED_BODY, status_code=401),
             )
