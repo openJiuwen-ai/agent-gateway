@@ -467,6 +467,11 @@ class FeishuChannel(BaseChannel):
         self._cardkit_buffers: dict[str, str] = {}
         self._cardkit_lock = asyncio.Lock()
         self._cardkit_client: FeishuCardKitClient | None = None
+        # 已为该 (request, 投递目标) 渲染过终态。同一轮的上游会重复下发
+        # is_processing=False；第一条把卡片 finalize 掉，之后每条都找不到会话，
+        # 回落到 "[状态] 已完成" 文本并真的发一条消息——用户看到的就是重复气泡。
+        # 这里只拦「回落占位文案」这条路径：缓冲区里还有正文时照常冲刷，不丢内容。
+        self._status_terminals = MessageDeduplicator()
         # 文件服务（延迟初始化）
         self._file_service: FeishuFileService | None = None
         # IM 附件落盘钩子（Phase 3）：由 Gateway 注入，经 E2A 落盘到目标 AgentServer。
@@ -897,6 +902,7 @@ class FeishuChannel(BaseChannel):
         self._cardkit_buffers.clear()
         self._card_contexts.clear()
         self._sent_file_paths_by_req.clear()
+        self._status_terminals.clear()
 
         if self._websocket_client and self._ws_thread_loop and self._ws_thread_loop.is_running():
             try:
@@ -2627,7 +2633,14 @@ class FeishuChannel(BaseChannel):
 
         if event_name == "chat.processing_status":
             if payload.get("is_processing") is False:
+                # 同一轮可能收到多条终态帧。第一条把卡片 finalize 掉并弹掉会话，
+                # 之后每条都拿不到 session，回落到通用的 "[状态] 已完成" 文本并
+                # 真的再发一条消息 —— 用户看到的就是重复气泡。这里按
+                # (request, 投递目标) 只认第一条终态；request 重新变忙时撤销标记。
+                if self._status_terminals.is_duplicate(key):
+                    return True
                 return await self._finalize_cardkit_session(key, session, "")
+            self._status_terminals.forget(key)
             # team 模式信使流只产 processing_status 没 delta：lazy 不创建 session，
             # 等首个 chat.delta 抵达时再 lazy 创建。否则空卡片永不被 finalize → 白框。
             # mode 由 message_handler._send_processing_status 从 _stream_modes 透传，
