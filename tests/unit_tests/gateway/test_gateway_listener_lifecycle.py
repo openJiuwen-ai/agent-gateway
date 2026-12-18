@@ -24,6 +24,53 @@ from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 
 
+@pytest.mark.parametrize("value", [None, "", "  ", "off", " OFF "])
+def test_plaintext_listener_disabled_by_default_or_explicitly(monkeypatch, value) -> None:
+    from agent_gateway.application.web import web_plaintext_host
+
+    if value is None:
+        monkeypatch.delenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", value)
+    assert web_plaintext_host("0.0.0.0", tls_enabled=False) == ""
+    assert web_plaintext_host("127.0.0.1", tls_enabled=True) == ""
+
+
+def test_plaintext_listener_cannot_silently_downgrade_primary(monkeypatch) -> None:
+    from agent_gateway.application.web import web_plaintext_host
+
+    monkeypatch.setenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", "127.0.0.2")
+    with pytest.raises(ValueError, match="AGENT_GATEWAY_WEB_TLS_CERT_FILE"):
+        web_plaintext_host("127.0.0.1", tls_enabled=False)
+    assert web_plaintext_host("127.0.0.1", tls_enabled=True) == "127.0.0.2"
+
+
+@pytest.mark.parametrize(
+    "primary, extra",
+    [
+        ("0.0.0.0", "127.0.0.2"),
+        ("::", "::1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("127.0.0.1", "0.0.0.0"),
+        ("127.0.0.1", "::"),
+        ("127.0.0.1", "::ffff:0.0.0.0"),
+        ("127.0.0.1", "::ffff:127.0.0.1"),
+        ("127.0.0.1", "224.0.0.1"),
+        ("127.0.0.1", "255.255.255.255"),
+        ("127.0.0.1", "::ffff:255.255.255.255"),
+        ("0:0:0:0:0:0:0:1", "::1"),
+        ("0:0:0:0:0:0:0:0", "::1"),
+        ("127.0.0.1", "127.0.0.2:19000"),
+    ],
+)
+def test_plaintext_listener_requires_distinct_bind_addresses(monkeypatch, primary, extra) -> None:
+    from agent_gateway.application.web import web_plaintext_host
+
+    monkeypatch.setenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", extra)
+    with pytest.raises(ValueError, match="AGENT_GATEWAY_WEB_PLAINTEXT_HOST"):
+        web_plaintext_host(primary, tls_enabled=True)
+
+
 def test_web_channel_import_keeps_listener_framework_lazy(tmp_path: Path) -> None:
     env = os.environ.copy()
     env["JIUWENSWARM_HOME"] = str(tmp_path)
