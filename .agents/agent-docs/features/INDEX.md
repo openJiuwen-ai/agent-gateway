@@ -20,6 +20,7 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
@@ -87,6 +88,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
+
+<a id="module-config-user_preference"></a>
+
+## config/user_preference
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261219_1401_preference-insert-on-miss](F_20261219_1401_preference-insert-on-miss.md) | F | 复用用户语言偏好首次查询结果 | mingo007 | 无独立 D：单模块内部优化，沿用现有语言解析顺序、存储格式和唯一索引。 |
 
 <a id="module-cron"></a>
 
