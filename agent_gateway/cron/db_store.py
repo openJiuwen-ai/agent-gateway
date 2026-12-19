@@ -66,15 +66,22 @@ def _utc_now() -> datetime:
     return datetime.now(dt_timezone.utc)
 
 
+def _truncate_to_db_seconds(dt: datetime) -> datetime:
+    """``cron_job`` 时间列是秒级 DATETIME，写入前去掉小数秒。"""
+    return dt.replace(microsecond=0)
+
+
 def _utc_now_iso() -> str:
-    return _utc_now().isoformat()
+    return _truncate_to_db_seconds(_utc_now()).isoformat()
 
 
 def _epoch_to_dt(value: float | None) -> datetime | None:
     if value is None:
         return None
     try:
-        return datetime.fromtimestamp(float(value), tz=dt_timezone.utc)
+        return _truncate_to_db_seconds(
+            datetime.fromtimestamp(float(value), tz=dt_timezone.utc)
+        )
     except Exception:
         return None
 
@@ -361,7 +368,10 @@ class GatewayDbCronJobStore:
                     return raced
                 raise
             self._bump_revision()
-        return job
+            persisted = await self.get_job(job.id)
+            if persisted is None:
+                raise RuntimeError(f"cron job missing after create: {job.id}")
+            return persisted
 
     async def update_job(self, job_id: str, patch: dict[str, Any]) -> CronJob:
         job_id = str(job_id or "").strip()
@@ -383,7 +393,10 @@ class GatewayDbCronJobStore:
             if result is None:
                 raise KeyError("job not found")
             self._bump_revision()
-        return updated
+            persisted = await self.get_job(job_id)
+            if persisted is None:
+                raise KeyError("job not found")
+            return persisted
 
     async def delete_job(self, job_id: str, *, force: bool = False) -> bool:
         job_id = str(job_id or "").strip()
