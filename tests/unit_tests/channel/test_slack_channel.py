@@ -83,6 +83,13 @@ async def test_app_mention_creates_thread_scoped_message_and_deduplicates() -> N
         "slack_user_id": "U1",
         "slack_message_ts": "1710000000.000100",
         "slack_thread_ts": "1710000000.000100",
+        "gateway_identity": {
+            "principal_id": "U1",
+            "tenant_id": None,
+            "provenance": "platform",
+            "attributes": {"provider": "slack"},
+        },
+        "gateway_admission": {},
     }
 
 
