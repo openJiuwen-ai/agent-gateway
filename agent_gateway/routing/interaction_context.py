@@ -14,6 +14,7 @@ import json
 import logging
 import time
 from dataclasses import dataclass, field
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any
 
@@ -104,29 +105,7 @@ class PendingInteraction:
 
     @classmethod
     def find_pending(cls, channel_id: str, principal_id: str) -> "PendingInteraction | None":
-        d = _get_interactions_dir()
-        oldest: "PendingInteraction | None" = None
-        for prefix in (f"iact_{channel_id}_", "gpq_"):
-            pattern = str(d / f"{prefix}*.json")
-            for fp in glob.glob(pattern):
-                try:
-                    data = json.loads(Path(fp).read_text(encoding="utf-8"))
-                    pi = cls(**{k: data[k] for k in data if k in cls.__dataclass_fields__})
-                    if pi.status != "pending":
-                        continue
-                    if time.time() - pi.created_at > _DEFAULT_TTL:
-                        pi.remove()
-                        continue
-                    if pi.principal_id and pi.principal_id != principal_id:
-                        continue
-                    if pi.target_user_id and pi.target_user_id != principal_id:
-                        continue
-                    if oldest is None or pi.created_at < oldest.created_at:
-                        oldest = pi
-                except Exception as e:
-                    logger.debug("[PendingInteraction] 解析交互文件 %s 失败: %s", fp, e)
-                    continue
-        cls.cleanup_expired()
+        oldest, _ = cls._scan_interactions(_DEFAULT_TTL, channel_id=channel_id, principal_id=principal_id)
         return oldest
 
     @classmethod
@@ -152,22 +131,51 @@ class PendingInteraction:
 
     @classmethod
     def cleanup_expired(cls, ttl: int = _DEFAULT_TTL) -> int:
+        _, count = cls._scan_interactions(ttl)
+        return count
+
+    @classmethod
+    def _scan_interactions(
+        cls, ttl: int, *, channel_id: str | None = None, principal_id: str = "",
+    ) -> tuple[PendingInteraction | None, int]:
+        """Expire records across all channels and optionally select a pending reply in the same pass."""
         d = _get_interactions_dir()
         count = 0
         now = time.time()
-        for fp in glob.glob(str(d / "*.json")):
+        oldest = None
+        oldest_key: tuple[float, bool] | None = None
+        dm_pattern = f"iact_{channel_id}_*.json" if channel_id is not None else None
+        for name in glob.glob("*.json", root_dir=d):
+            path = d / name
             try:
-                data = json.loads(Path(fp).read_text(encoding="utf-8"))
+                data = json.loads(path.read_text(encoding="utf-8"))
                 created = float(data.get("created_at", 0))
                 if now - created > ttl:
-                    Path(fp).unlink()
+                    path.unlink()
                     count += 1
+                    continue
+                if dm_pattern is None or data.get("status", "pending") != "pending":
+                    continue
+                is_group = fnmatch(name, "gpq_*.json")
+                if not is_group and not fnmatch(name, dm_pattern):
+                    continue
+                if data.get("principal_id") and data["principal_id"] != principal_id:
+                    continue
+                if data.get("target_user_id") and data["target_user_id"] != principal_id:
+                    continue
+                # Cleanup accepts numeric strings, but reply timestamps must be numbers.
+                if not isinstance(data.get("created_at"), (int, float)):
+                    continue
+                # The former two-pass lookup visited DMs first, even on a timestamp tie.
+                key = (data["created_at"], is_group)
+                if oldest_key is None or key < oldest_key:
+                    oldest = cls(**{k: data[k] for k in data if k in cls.__dataclass_fields__})
+                    oldest_key = key
             except Exception as e:
-                logger.debug("[PendingInteraction] 清理交互文件 %s 失败: %s", fp, e)
-                continue
+                logger.debug("[PendingInteraction] 扫描交互文件 %s 失败: %s", path, e)
         if count:
             logger.info("[PendingInteraction] cleanup_expired: removed %d files", count)
-        return count
+        return oldest, count
 
     def build_resume_content(self, answer: str) -> str:
         if self.mode == "dm":
