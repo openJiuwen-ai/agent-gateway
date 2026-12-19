@@ -11,6 +11,9 @@ from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect import
 from agent_gateway.channel_manager.im_platforms.workspace_files import (
     resolve_workspace_files,
 )
+from agent_gateway.channel_manager.im_platforms.feishu.feishu_connect import (
+    FeishuChannel,
+)
 
 
 def test_repeated_references_probe_each_candidate_once_per_reply(tmp_path, monkeypatch):
@@ -57,6 +60,24 @@ def test_full_paths_precede_quoted_names_and_aliases_keep_first_position(tmp_pat
         filenames=("last.txt", "two.pdf"),
     )
     assert files == [str(first), str(second), str(last)]
+
+
+def test_feishu_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
+    report = tmp_path / "report.pdf"
+    report.touch()
+    text = f'"{report}" and {report} and "report.pdf"'
+    realpath = os.path.realpath
+    probes = Counter()
+
+    def count_probes(path, *args, **kwargs):
+        probes[os.fspath(path)] += 1
+        return realpath(path, *args, **kwargs)
+
+    channel = object.__new__(FeishuChannel)
+    monkeypatch.setattr("agent_gateway.common.paths.get_agent_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(os.path, "realpath", count_probes)
+    assert channel._detect_workspace_files(text) == [str(report)]
+    assert probes[str(report)] == 1
 
 
 def test_dingtalk_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
