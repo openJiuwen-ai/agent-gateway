@@ -530,8 +530,15 @@ class MessageHandler(ABC):
         # 投递时按 session_id 取最近发起者兜底（并发时可能取到另一 human，仅投错人不泄漏）。
         self._session_last_originator: dict[str, tuple[str, str]] = {}
         self._acp_session_aliases: dict[str, str] = {}  # external_session_id -> internal_session_id
+        # internal_session_id -> every external id bound to it, in write order.
+        # Lets a Session deletion drop all of its aliases without scanning the
+        # map above, and keeps the reverse lookup constant time on the ACP
+        # event hot path. The earliest entry stays first, so the reverse lookup
+        # keeps returning the first external id that reached this Session.
+        self._acp_alias_by_internal: dict[str, list[str]] = {}
         self._acp_session_alias_lock = asyncio.Lock()
         self._external_session_aliases: dict[tuple[str, str], str] = {}
+        self._external_alias_by_internal: dict[str, list[tuple[str, str]]] = {}
         self._external_session_alias_lock = asyncio.Lock()
 
         # per-channel 控制状态：支持 \new_session / \mode 指令。
@@ -1170,12 +1177,58 @@ class MessageHandler(ABC):
         return self._session_last_originator.get(str(session_id))
 
     def forget_session_context(self, session_id: str | None) -> None:
-        """Drop the cached query/originator for a session that no longer exists."""
+        """Drop cached query/originator and external-id aliases for a deleted session.
+
+        Keep this method synchronous: no ``await`` may split the reverse-index
+        removal from the forward-alias check that guards a rebound entry.
+        """
         sid = str(session_id or "").strip()
         if not sid:
             return
         self._session_last_user_query.pop(sid, None)
         self._session_last_originator.pop(sid, None)
+        for external in self._acp_alias_by_internal.pop(sid, None) or ():
+            if self._acp_session_aliases.get(external) == sid:
+                self._acp_session_aliases.pop(external, None)
+        for key in self._external_alias_by_internal.pop(sid, None) or ():
+            if self._external_session_aliases.get(key) == sid:
+                self._external_session_aliases.pop(key, None)
+
+    def _bind_acp_alias(self, external: str, internal: str) -> None:
+        """Record ``external -> internal`` and keep the reverse index in step."""
+        previous = self._acp_session_aliases.get(external)
+        if previous is not None and previous != internal:
+            self._unbind_acp_alias(previous, external)
+        self._acp_session_aliases[external] = internal
+        bound = self._acp_alias_by_internal.setdefault(internal, [])
+        if external not in bound:
+            bound.append(external)
+
+    def _unbind_acp_alias(self, internal: str, external: str) -> None:
+        bound = self._acp_alias_by_internal.get(internal)
+        if bound is None or external not in bound:
+            return
+        bound.remove(external)
+        if not bound:
+            self._acp_alias_by_internal.pop(internal, None)
+
+    def _bind_external_alias(self, key: tuple[str, str], internal: str) -> None:
+        """Record ``(channel, external) -> internal`` and keep the reverse index in step."""
+        previous = self._external_session_aliases.get(key)
+        if previous is not None and previous != internal:
+            self._unbind_external_alias(previous, key)
+        self._external_session_aliases[key] = internal
+        bound = self._external_alias_by_internal.setdefault(internal, [])
+        if key not in bound:
+            bound.append(key)
+
+    def _unbind_external_alias(self, internal: str, key: tuple[str, str]) -> None:
+        bound = self._external_alias_by_internal.get(internal)
+        if bound is None or key not in bound:
+            return
+        bound.remove(key)
+        if not bound:
+            self._external_alias_by_internal.pop(internal, None)
 
     def _attach_original_request_to_ask_user_answer(self, msg: "Message") -> "Message":
         if not isinstance(msg.params, dict):
@@ -1614,7 +1667,7 @@ class MessageHandler(ABC):
                     resolved = await self._allocate_channel_session(
                         msg, ChannelControlState(mode=mode)
                     )
-                    self._external_session_aliases[key] = resolved
+                    self._bind_external_alias(key, resolved)
         metadata = dict(msg.metadata or {})
         metadata.setdefault("external_session_id", external_id)
         msg.metadata = metadata
@@ -3667,7 +3720,7 @@ class MessageHandler(ABC):
                 return cached, cached != external
 
             ensured = await self._ensure_acp_agent_session()
-            self._acp_session_aliases[external] = ensured
+            self._bind_acp_alias(external, ensured)
             return ensured, ensured != external
 
     async def _prepare_agent_dispatch_message(self, msg: "Message") -> "Message":
@@ -3716,10 +3769,8 @@ class MessageHandler(ABC):
         if original:
             return original
 
-        for external, internal in self._acp_session_aliases.items():
-            if internal == sid:
-                return external
-        return sid
+        bound = self._acp_alias_by_internal.get(sid)
+        return bound[0] if bound else sid
 
     @staticmethod
     def resolve_at_file_references(
@@ -7754,8 +7805,10 @@ class MessageHandler(ABC):
         self._session_last_originator.clear()
         async with self._acp_session_alias_lock:
             self._acp_session_aliases.clear()
+            self._acp_alias_by_internal.clear()
         async with self._external_session_alias_lock:
             self._external_session_aliases.clear()
+            self._external_alias_by_internal.clear()
         # 在飞的 host 请求等不到 SESSION_REQUEST_COMPLETED_EVENT（:4078 是它唯一的
         # 弹出点），停机后这些 request_id 再也不会命中，留着只是残留。
         self._awaiting_host_completion.clear()
