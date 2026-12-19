@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 import logging
 from typing import Any, Protocol, TYPE_CHECKING
 import uuid as uuid_module
@@ -16,6 +17,23 @@ if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
 
 logger = logging.getLogger("gateway")
+
+_RELOAD_MAX_RETRIES = 3
+_RELOAD_RETRY_BACKOFF_BASE = 2.0
+_RUNTIME_RECOVERY_ATTEMPTS = 2
+_RUNTIME_RECOVERY_DELAY_SECONDS = 8.0
+_RELOAD_SESSION_ID = "sess_reload"
+_RELOAD_USER_ID = "agentos_test"
+
+
+@dataclass(frozen=True)
+class _ReloadOutcome:
+    """Result of one reload phase without exposing retry state to callers."""
+
+    ok: bool
+    terminal: bool = False
+    error: Exception | None = None
+    runtime_failed: bool = False
 
 
 class ConfigReloadClient(Protocol):
@@ -135,8 +153,6 @@ class ConfigSavedEffectCoordinator:
             "VISION_API_BASE",
             "VISION_API_KEY",
         }
-        _reload_max_retries = 3
-        _reload_retry_backoff_base = 2.0  # seconds: 2, 4, 8
 
         self._client.set_or_update_server_config(
             config=dict(config_payload or {}),
@@ -156,109 +172,12 @@ class ConfigSavedEffectCoordinator:
         }
 
         if needs_agent_reload(reload_scopes):
-            # reload 是全局配置热重载，不绑定特定 user。但沙箱 acquire instance
-            # 需要 X-Session-Context（由 envelope.user_id 透传成 sessionCtxID）；user_id 为空
-            # 时拿不到 sessionCtxID，acquire lease 走 init 路径失败
-            # （"connect runtime failed"），invocation 60s 超时，首登 config.set 后前端卡死+1001。
-            # user_id 还必须是沙箱配置了可工作区的真实用户：沙箱按 user_id
-            # 映射 /home/<user>/.jiuwenswarm 工作区，非配置用户（infra/root）建沙箱失败
-            # （code 80004 "Failed to create sandbox"）。agentos_test 是 agentos 部署的默认
-            # 用户（gateway-config.yaml ssh username），有完整工作区，复用其 warm instance。
-            reload_env = e2a_from_agent_fields(
-                request_id=f"agent-reload-{uuid_module.uuid4().hex[:8]}",
-                channel_id="",
-                session_id="sess_reload",
-                user_id="agentos_test",
-                req_method=ReqMethod.AGENT_RELOAD_CONFIG,
-                params={
-                    # config: full config snapshot after save; Agent should prefer this over local yaml.
-                    "config": dict(config_payload or {}),
-                    # env: incremental environment updates; missing keys mean unchanged.
-                    "env": dict(env_updates or {}),
-                    **dict(reload_options or {}),
-                },
+            reloaded = await self._reload_agent(
+                config_payload=config_payload,
+                env_updates=env_updates,
+                reload_options=reload_options,
             )
-
-            def persistent_models_unapplied(response: Any) -> bool:
-                payload = getattr(response, "payload", None)
-                if isinstance(payload, dict) and payload.get("code") == "PERSISTENT_MODELS_NOT_APPLIED":
-                    logger.warning("[App] worker could not apply persistent models: %s", payload.get("error"))
-                    return True
-                return False
-
-            reload_ok = False
-            last_error: Exception | None = None
-            runtime_failed_reject = False
-            for attempt in range(_reload_max_retries + 1):
-                try:
-                    reload_resp = await self._client.send_request(reload_env)
-                    if getattr(reload_resp, "ok", False):
-                        reload_ok = True
-                        break
-                    err_payload = getattr(reload_resp, "payload", None) or {}
-                    if persistent_models_unapplied(reload_resp):
-                        return False
-                    err_msg = (
-                        err_payload.get("error")
-                        if isinstance(err_payload, dict)
-                        else err_payload
-                    )
-                    err_str = str(err_msg or "")
-                    # ValidationError 是配置格式问题，不需要重试也不需要重启 gateway
-                    if any(kw in err_str for kw in ("ValidationError", "validation error", "Field required")):
-                        logger.warning("[App] agent.reload_config validation error (non-fatal): %s", err_str)
-                        return False
-                    last_error = RuntimeError(f"agent.reload_config rejected: {err_msg}")
-                    # AgentServer runtime 处于 FAILED：server 侧已因本次 reload 请求
-                    # 触发 worker 重启自愈；Gateway 自重启修复不了它，只会断开前端。
-                    runtime_failed_reject = (
-                        "RUNTIME_FAILED" in err_str or "runtime failed" in err_str.lower()
-                    )
-                except Exception as e:  # noqa: BLE001
-                    last_error = e
-                    runtime_failed_reject = False
-
-                if attempt < _reload_max_retries:
-                    delay = _reload_retry_backoff_base ** (attempt + 1)
-                    logger.warning(
-                        "[App] agent.reload_config attempt %d/%d failed, retrying in %.1fs: %s",
-                        attempt + 1, _reload_max_retries + 1, delay, last_error,
-                    )
-                    await asyncio.sleep(delay)
-
-            if not reload_ok and runtime_failed_reject:
-                # 恢复尝试未达成时再多等两轮：worker 可能仍在 warming（import 慢）。
-                for _attempt in range(2):
-                    await asyncio.sleep(8.0)
-                    try:
-                        reload_resp = await self._client.send_request(reload_env)
-                        if getattr(reload_resp, "ok", False):
-                            reload_ok = True
-                            break
-                        if persistent_models_unapplied(reload_resp):
-                            return False
-                    except Exception as e:  # noqa: BLE001
-                        last_error = e
-                if reload_ok:
-                    logger.info("[App] agent.reload_config succeeded after runtime recovery")
-
-            if not reload_ok and not runtime_failed_reject:
-                logger.critical(
-                    "[App] agent.reload_config failed after %d attempts, scheduling restart: %s",
-                    _reload_max_retries + 1, last_error,
-                )
-                self._schedule_restart()
-                return False
-
-            if not reload_ok:
-                # RUNTIME_FAILED：重启 Gateway 修复不了 AgentServer 的 runtime
-                # （反而把前端断线）。保持 Gateway 在线；配置已写盘，下次保存
-                # 会再次触发 reload 并重新尝试恢复。
-                logger.critical(
-                    "[App] agent.reload_config rejected with RUNTIME_FAILED; "
-                    "AgentServer runtime recovery failed, keeping Gateway up: %s",
-                    last_error,
-                )
+            if not reloaded:
                 return False
 
             # reload 可能重建 AS 进程或重置 channel 状态；再补一次快照，
@@ -275,8 +194,8 @@ class ConfigSavedEffectCoordinator:
                 restart_env = e2a_from_agent_fields(
                     request_id=f"browser-restart-{uuid_module.uuid4().hex[:8]}",
                     channel_id="",
-                    session_id="sess_reload",
-                    user_id="agentos_test",
+                    session_id=_RELOAD_SESSION_ID,
+                    user_id=_RELOAD_USER_ID,
                     req_method=ReqMethod.BROWSER_RUNTIME_RESTART,
                 )
                 try:
@@ -310,3 +229,140 @@ class ConfigSavedEffectCoordinator:
                 name="topic-recommendation-config-sync",
             )
         return True
+
+    async def _reload_agent(
+        self,
+        *,
+        config_payload: dict[str, Any] | None,
+        env_updates: dict[str, str] | None,
+        reload_options: dict[str, Any] | None,
+    ) -> bool:
+        reload_env = self._build_reload_envelope(
+            config_payload=config_payload,
+            env_updates=env_updates,
+            reload_options=reload_options,
+        )
+        outcome = await self._request_reload_with_retries(reload_env)
+        if outcome.terminal:
+            return False
+
+        if not outcome.ok and outcome.runtime_failed:
+            outcome = await self._recover_runtime(reload_env, outcome.error)
+            if outcome.terminal:
+                return False
+
+        if not outcome.ok and not outcome.runtime_failed:
+            logger.critical(
+                "[App] agent.reload_config failed after %d attempts, scheduling restart: %s",
+                _RELOAD_MAX_RETRIES + 1, outcome.error,
+            )
+            self._schedule_restart()
+            return False
+
+        if not outcome.ok:
+            # RUNTIME_FAILED：重启 Gateway 修复不了 AgentServer 的 runtime
+            # （反而把前端断线）。保持 Gateway 在线；配置已写盘，下次保存
+            # 会再次触发 reload 并重新尝试恢复。
+            logger.critical(
+                "[App] agent.reload_config rejected with RUNTIME_FAILED; "
+                "AgentServer runtime recovery failed, keeping Gateway up: %s",
+                outcome.error,
+            )
+            return False
+        return True
+
+    @staticmethod
+    def _build_reload_envelope(
+        *,
+        config_payload: dict[str, Any] | None,
+        env_updates: dict[str, str] | None,
+        reload_options: dict[str, Any] | None,
+    ) -> E2AEnvelope:
+        # reload 是全局热重载，但沙箱 acquire instance 需要一个具备完整工作区的
+        # 真实用户来生成 session context；agentos_test 是 AgentOS 部署的默认用户。
+        return e2a_from_agent_fields(
+            request_id=f"agent-reload-{uuid_module.uuid4().hex[:8]}",
+            channel_id="",
+            session_id=_RELOAD_SESSION_ID,
+            user_id=_RELOAD_USER_ID,
+            req_method=ReqMethod.AGENT_RELOAD_CONFIG,
+            params={
+                # config: full config snapshot after save; Agent should prefer this over local yaml.
+                "config": dict(config_payload or {}),
+                # env: incremental environment updates; missing keys mean unchanged.
+                "env": dict(env_updates or {}),
+                **dict(reload_options or {}),
+            },
+        )
+
+    async def _request_reload_with_retries(self, reload_env: E2AEnvelope) -> _ReloadOutcome:
+        last_error: Exception | None = None
+        runtime_failed_reject = False
+        for attempt in range(_RELOAD_MAX_RETRIES + 1):
+            try:
+                reload_resp = await self._client.send_request(reload_env)
+                if getattr(reload_resp, "ok", False):
+                    return _ReloadOutcome(ok=True)
+                if self._persistent_models_unapplied(reload_resp):
+                    return _ReloadOutcome(ok=False, terminal=True)
+                err_payload = getattr(reload_resp, "payload", None) or {}
+                err_msg = (
+                    err_payload.get("error")
+                    if isinstance(err_payload, dict)
+                    else err_payload
+                )
+                err_str = str(err_msg or "")
+                # ValidationError 是配置格式问题，不需要重试也不需要重启 gateway
+                if any(kw in err_str for kw in ("ValidationError", "validation error", "Field required")):
+                    logger.warning("[App] agent.reload_config validation error (non-fatal): %s", err_str)
+                    return _ReloadOutcome(ok=False, terminal=True)
+                last_error = RuntimeError(f"agent.reload_config rejected: {err_msg}")
+                # AgentServer runtime 处于 FAILED：server 侧已因本次 reload 请求
+                # 触发 worker 重启自愈；Gateway 自重启修复不了它，只会断开前端。
+                runtime_failed_reject = (
+                    "RUNTIME_FAILED" in err_str or "runtime failed" in err_str.lower()
+                )
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                runtime_failed_reject = False
+
+            if attempt < _RELOAD_MAX_RETRIES:
+                delay = _RELOAD_RETRY_BACKOFF_BASE ** (attempt + 1)
+                logger.warning(
+                    "[App] agent.reload_config attempt %d/%d failed, retrying in %.1fs: %s",
+                    attempt + 1, _RELOAD_MAX_RETRIES + 1, delay, last_error,
+                )
+                await asyncio.sleep(delay)
+
+        return _ReloadOutcome(
+            ok=False,
+            error=last_error,
+            runtime_failed=runtime_failed_reject,
+        )
+
+    async def _recover_runtime(
+        self,
+        reload_env: E2AEnvelope,
+        last_error: Exception | None,
+    ) -> _ReloadOutcome:
+        # 恢复尝试未达成时再多等两轮：worker 可能仍在 warming（import 慢）。
+        for _attempt in range(_RUNTIME_RECOVERY_ATTEMPTS):
+            await asyncio.sleep(_RUNTIME_RECOVERY_DELAY_SECONDS)
+            try:
+                reload_resp = await self._client.send_request(reload_env)
+                if getattr(reload_resp, "ok", False):
+                    logger.info("[App] agent.reload_config succeeded after runtime recovery")
+                    return _ReloadOutcome(ok=True)
+                if self._persistent_models_unapplied(reload_resp):
+                    return _ReloadOutcome(ok=False, terminal=True)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+        return _ReloadOutcome(ok=False, error=last_error, runtime_failed=True)
+
+    @staticmethod
+    def _persistent_models_unapplied(response: Any) -> bool:
+        payload = getattr(response, "payload", None)
+        if isinstance(payload, dict) and payload.get("code") == "PERSISTENT_MODELS_NOT_APPLIED":
+            logger.warning("[App] worker could not apply persistent models: %s", payload.get("error"))
+            return True
+        return False
