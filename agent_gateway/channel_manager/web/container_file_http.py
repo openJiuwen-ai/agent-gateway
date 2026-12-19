@@ -70,32 +70,105 @@ class _FileStreamingResponse(StreamingResponse):
             await _close_file_transfer(self._transfer)
 
 
-async def _native_file_response(client, *, request, user_id, path, session_id, agent_type=None,
-                                attachment=False):
-    transfer = client.open_container_file(
-        user_id=user_id, path=path, session_id=session_id, agent_type=agent_type,
-        byte_range=request.headers.get('Range'),
-    )
-    upstream = await transfer.__aenter__()
+class _TransferFileSource:
+    def __init__(self, upstream, transfer):
+        self.upstream = upstream
+        self.transfer = transfer
+
+    def __aiter__(self):
+        return self.upstream.aiter_bytes(chunk_size=_STREAM_CHUNK)
+
+    async def aclose(self):
+        await _close_file_transfer(self.transfer)
+
+
+class _ManagedFileResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+async def _file_read_response(request, result):
+    from agent_gateway.extensions_v2.business_models import FileRead, Rejected
+    from agent_gateway.extensions_v2.business_streams import ManagedStream
+
+    if isinstance(result, Rejected):
+        return _error_json(error=result.message, code=result.code)
+    if not isinstance(result, FileRead) or not isinstance(result.content, (bytes, ManagedStream)):
+        return _error_json(error='invalid file result', code='INTERNAL_ERROR')
+    content = result.content
     streaming = False
     try:
-        headers = {'Cache-Control': 'no-store'}
-        for name in ('Content-Range', 'Accept-Ranges'):
-            if name in upstream.headers:
-                headers[name] = upstream.headers[name]
-        if upstream.status_code == 416:
-            return Response(status_code=416, headers=headers)
-        if 'Content-Length' in upstream.headers:
-            headers['Content-Length'] = upstream.headers['Content-Length']
-        if attachment:
-            filename = path.rsplit('/', 1)[-1] or 'download'
-            headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
-        media_type = mimetypes.guess_type(path)[0] or 'application/octet-stream'
-        upstream_type = upstream.headers.get('Content-Type', '')
-        if upstream_type and upstream_type.split(';', 1)[0].strip().lower() != 'application/octet-stream':
-            headers['Content-Type'] = upstream_type
-        if request.method == 'HEAD':
-            if 'Content-Length' not in headers:
+        metadata = result.metadata
+        headers = {
+            name.lower(): str(value) for name, value in metadata.get('headers', {}).items()
+            if name.lower() in {
+                'content-range', 'accept-ranges', 'content-length', 'content-type',
+                'content-disposition', 'content-security-policy',
+            }
+        }
+        headers['cache-control'] = 'no-store'
+        headers['x-content-type-options'] = 'nosniff'
+        headers.setdefault('content-security-policy', 'sandbox')
+        status = int(metadata.get('status_code', 200))
+        media_type = metadata.get('media_type', 'application/octet-stream')
+        if request.method == 'HEAD' or status in (204, 304, 416):
+            if isinstance(content, bytes):
+                headers.setdefault('content-length', str(len(content)))
+            return Response(status_code=status, headers=headers, media_type=media_type)
+        if isinstance(content, bytes):
+            return Response(content, status_code=status, headers=headers, media_type=media_type)
+        response = _ManagedFileResponse(content, status_code=status, headers=headers, media_type=media_type)
+        streaming = True
+        return response
+    finally:
+        if isinstance(content, ManagedStream) and not streaming:
+            with anyio.CancelScope(shield=True):
+                await content.aclose()
+
+
+async def _native_file_response(client, *, request, user_id, path, session_id, agent_type=None,
+                                attachment=False):
+    from agent_gateway.extensions_v2.business_models import BusinessContext, FileInput, FileRead, Rejected
+    from agent_gateway.extensions_v2.business_runtime import invoke_business
+    from agent_gateway.extensions_v2.business_streams import wrap_stream
+    from agent_gateway.routing.container_files import normalize_agent_file_download_path
+
+    async def native(value):
+        if value.operation != 'download' or value.target is not None:
+            return Rejected('NOT_SUPPORTED', 'unsupported native file operation')
+        try:
+            current_path = normalize_agent_file_download_path(value.path)
+        except AgentOSFileTransferError as exc:
+            return Rejected(exc.code, str(exc))
+        if '\x00' in current_path:
+            return Rejected('BAD_REQUEST', 'path must not contain NUL')
+        transfer = client.open_container_file(
+            user_id=user_id, path=current_path, session_id=session_id, agent_type=agent_type,
+            byte_range=value.options.get('range'),
+        )
+        upstream = await transfer.__aenter__()
+        retained = False
+        try:
+            headers = {'Cache-Control': 'no-store'}
+            for name in ('Content-Range', 'Accept-Ranges'):
+                if name in upstream.headers:
+                    headers[name] = upstream.headers[name]
+            if upstream.status_code == 416:
+                return FileRead(b'', {'status_code': 416, 'headers': headers})
+            if 'Content-Length' in upstream.headers:
+                headers['Content-Length'] = upstream.headers['Content-Length']
+            if attachment:
+                filename = current_path.rsplit('/', 1)[-1] or 'download'
+                headers['Content-Disposition'] = f"attachment; filename*=UTF-8''{quote(filename, safe='')}"
+            media_type = mimetypes.guess_type(current_path)[0] or 'application/octet-stream'
+            upstream_type = upstream.headers.get('Content-Type', '')
+            if upstream_type and upstream_type.split(';', 1)[0].strip().lower() != 'application/octet-stream':
+                headers['Content-Type'] = upstream_type
+            if request.method == 'HEAD' and 'Content-Length' not in headers:
                 if upstream.status_code == 206:
                     content_range = re.fullmatch(r'bytes (\d+)-(\d+)/(?:\d+|\*)', headers.get('Content-Range', ''))
                     if content_range is None or int(content_range[2]) < int(content_range[1]):
@@ -103,14 +176,22 @@ async def _native_file_response(client, *, request, user_id, path, session_id, a
                     headers['Content-Length'] = str(int(content_range[2]) - int(content_range[1]) + 1)
                 elif 'adx_file_size' in upstream.extensions:
                     headers['Content-Length'] = str(upstream.extensions['adx_file_size'])
-            return Response(status_code=upstream.status_code, media_type=media_type, headers=headers)
-        response = _FileStreamingResponse(upstream.aiter_bytes(chunk_size=_STREAM_CHUNK), transfer=transfer,
-                                          status_code=upstream.status_code, media_type=media_type, headers=headers)
-        streaming = True
-        return response
-    finally:
-        if not streaming:
-            await _close_file_transfer(transfer)
+            content = wrap_stream(_TransferFileSource(upstream, transfer))
+            retained = True
+            return FileRead(content, {'status_code': upstream.status_code, 'headers': headers, 'media_type': media_type})
+        finally:
+            if not retained:
+                await _close_file_transfer(transfer)
+
+    with anyio.CancelScope(shield=True):
+        result = await invoke_business(
+            'gateway.southbound_file',
+            FileInput(BusinessContext(protocol='http', phase='southbound_file', principal_id=user_id,
+                                      session_id=session_id), 'download', path,
+                      options={'range': request.headers.get('Range')}),
+            native,
+        )
+    return await _file_read_response(request, result)
 
 
 class RawFileQuery(BaseModel):
@@ -186,6 +267,8 @@ def _status_for_transfer_code(code: str, upstream_status: int | None = None) -> 
         "MISSING_FILE_CONTENT",
         "ONLY_MARKDOWN_SUPPORTED",
         "FORBIDDEN_DIR",
+        "INVALID_ARGUMENT",
+        "NOT_SUPPORTED",
     }:
         return 400
     if normalized in {"UNAUTHORIZED", "AUTH_REQUIRED"}:
@@ -201,10 +284,16 @@ def _status_for_transfer_code(code: str, upstream_status: int | None = None) -> 
         return 404
     if normalized == "CONFLICT":
         return 409
+    if normalized == "GONE":
+        return 410
     if normalized in {"PAYLOAD_TOO_LARGE", "FILE_TOO_LARGE"}:
         return 413
+    if normalized == "RANGE_NOT_SATISFIABLE":
+        return 416
     if normalized in {"LIST_NOT_SUPPORTED", "NOT_IMPLEMENTED"}:
         return 501
+    if normalized == "SERVICE_UNAVAILABLE":
+        return 503
     return upstream_status if upstream_status is not None and 400 <= upstream_status < 500 else 502
 
 
@@ -665,7 +754,36 @@ async def serve_verified_download(
             )
         return decoded
 
-    return await serve_file_chunks(request, _verified_chunk)
+    from agent_gateway.extensions_v2.business_models import BusinessContext, FileInput, FileRead, Rejected
+    from agent_gateway.extensions_v2.business_runtime import invoke_business
+    from agent_gateway.extensions_v2.business_streams import wrap_stream
+
+    bound_path = str(token_payload.get('path') or '')
+
+    async def native(value):
+        if value.operation != 'download' or value.target is not None:
+            return Rejected('NOT_SUPPORTED', 'unsupported verified file operation')
+        if value.path != bound_path:
+            return Rejected('FORBIDDEN', 'verified asset path cannot be changed')
+        response = await serve_file_chunks(request, _verified_chunk)
+        if isinstance(response, JSONResponse):
+            payload = json.loads(response.body)
+            return Rejected(str(payload.get('code') or 'BAD_REQUEST'), str(payload.get('error') or 'download failed'))
+        content = wrap_stream(response.body_iterator) if isinstance(response, StreamingResponse) else response.body
+        return FileRead(content, {
+            'status_code': response.status_code,
+            'headers': dict(response.headers),
+            'media_type': response.media_type,
+        })
+
+    result = await invoke_business(
+        'gateway.southbound_file',
+        FileInput(BusinessContext(protocol='http', phase='southbound_file', principal_id=uid,
+                                  session_id=session_id_value), 'download', bound_path,
+                  options={'range': request.headers.get('Range')}),
+        native,
+    )
+    return await _file_read_response(request, result)
 
 
 # HTML/XHTML 产物按不可信内容内联渲染：允许脚本渲染（图表类自包含报告依赖内联 JS）。
