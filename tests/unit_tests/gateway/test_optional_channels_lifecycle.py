@@ -20,6 +20,7 @@ from agent_gateway.channel_manager.channel_manager import ChannelManager
 
 def _owner(manager=None, homepage=None, initial=None):
     from agent_gateway.application.optional_channels import OptionalChannels
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     manager = manager if manager is not None else ChannelManager(SimpleNamespace())
     if not hasattr(manager, 'pop_channels_by_id'):
@@ -35,6 +36,7 @@ def _owner(manager=None, homepage=None, initial=None):
         homepage_request_dispatched=homepage or asyncio.Event(),
         schedule_agent_prewarm_sync=Mock(),
         log_stage=Mock(),
+        deployment_profile=resolve_deployment_profile(),
     )
     owner.install()
     return owner, manager
@@ -1887,6 +1889,11 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
 
     events = []
     shutdown = asyncio.Event()
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    finalized_profile = DeploymentProfile(
+        "personal", "", "", "websocket", shared_directory_layout=True,
+        requires_initial_connection=True, agent_client_mode="websocket",
+    )
     services = SimpleNamespace(
         credential_access=object(), auth_service_provider=lambda: None, credential_update_sink=object(),
         client=object(), third_agent=object(), agent_server_ext=object(), extension_registry=object(),
@@ -1894,13 +1901,15 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
         heartbeat_service=object(), config_updater=None, channel_manager=object(),
         updater_service=object(), initial_channels_conf={}, full_cfg={},
+        deployment_profile=finalized_profile,
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )
     monkeypatch.setattr(single, 'assemble_services', AsyncMock(return_value=services))
     web = SimpleNamespace(stop=AsyncMock(side_effect=lambda: events.append('web.stop')))
     homepage = asyncio.Event()
-    monkeypatch.setattr(single, 'assemble_web', Mock(return_value=(web, homepage)))
+    assemble_web_mock = Mock(return_value=(web, homepage))
+    monkeypatch.setattr(single, 'assemble_web', assemble_web_mock)
 
     async def start_web(*args):
         events.append('web.ready')
@@ -1909,7 +1918,8 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
     monkeypatch.setattr(single, 'start_web_core', start_web)
     runtime = SimpleNamespace(start=AsyncMock(side_effect=lambda: events.append('protocol.ready')), wait_until_closed=asyncio.Event().wait)
     tui = SimpleNamespace(protocol_runtime=runtime, stop=AsyncMock(side_effect=lambda: events.append('tui.stop')))
-    monkeypatch.setattr(single, 'assemble_tui_acp', AsyncMock(return_value=tui, side_effect=RuntimeError('TUI startup failed') if fail_tui else None))
+    assemble_tui_mock = AsyncMock(return_value=tui, side_effect=RuntimeError('TUI startup failed') if fail_tui else None)
+    monkeypatch.setattr(single, 'assemble_tui_acp', assemble_tui_mock)
     monkeypatch.setattr(config_module, 'get_config', lambda: {})
     monkeypatch.setattr(proactive_cron_sync, 'sync_proactive_tick_job', AsyncMock())
     monkeypatch.setattr(single, 'shutdown_gateway_telemetry', AsyncMock(side_effect=lambda: events.append('telemetry.stop')))
@@ -1917,10 +1927,12 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
     class Channels:
         def __init__(self, *, channel_manager, message_handler, im_inbound, im_outbound,
                      agent_server_ext, web_channel, initial_channels_conf,
-                     homepage_request_dispatched, schedule_agent_prewarm_sync, log_stage):
+                     homepage_request_dispatched, schedule_agent_prewarm_sync, log_stage,
+                     deployment_profile=None):
             assert channel_manager is services.channel_manager
             assert web_channel is web
             assert homepage_request_dispatched is homepage
+            assert deployment_profile is finalized_profile
             events.append('optional.create')
 
         def start_a2a(self):
@@ -1944,17 +1956,21 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
 
     monkeypatch.setattr(single, 'OptionalChannels', Channels)
     shutdown.set()
+    from agent_gateway.startup.startup_context import StartupContext
     async def run():
-        await single.run_single(
-            'ws://example/ws', '127.0.0.1', 0, '/ws', shutdown,
-            config_saved_factory=Mock(), restart_gateway=Mock(), process_start_t0=0.0,
-            startup_import_phases=[], preprocessor=SimpleNamespace(with_credential_access=lambda access: object()), connect_with_retry=AsyncMock(),
-        )
+        await single.run_single(StartupContext(
+            agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+            shutdown_event=shutdown, config_saved_factory=Mock(), restart_gateway=Mock(),
+            process_start_t0=0.0, startup_import_phases=[],
+            preprocessor=SimpleNamespace(with_credential_access=lambda access: object()),
+            connect_with_retry=AsyncMock(),
+        ))
     if fail_tui:
         with pytest.raises(RuntimeError, match='TUI startup failed'):
             await run()
         assert events == ['web.ready', 'web.stop', 'services.stop', 'telemetry.stop']
         services.stop.assert_awaited_once()
+        assert assemble_web_mock.call_args.kwargs['profile'] is finalized_profile
         return
     await run()
     assert events == [
@@ -1963,6 +1979,8 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
         'optional.a2a.stop', 'tui.stop', 'web.stop', 'optional.channels.stop',
         'services.stop', 'telemetry.stop',
     ]
+    assert assemble_web_mock.call_args.kwargs['profile'] is finalized_profile
+    assert assemble_tui_mock.await_args.kwargs['profile'] is finalized_profile
 
 
 async def test_single_shutdown_still_stops_services_after_a_channel_start_failed(monkeypatch):
@@ -1975,6 +1993,7 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
     shutdown = asyncio.Event()
     manager = ChannelManager(SimpleNamespace())
     manager.pop_channels_by_id = Mock(return_value=[])
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
     services = SimpleNamespace(
         credential_access=object(), auth_service_provider=lambda: None, credential_update_sink=object(),
         client=object(), third_agent=object(), agent_server_ext=SimpleNamespace(set_key_issuer=Mock()),
@@ -1982,6 +2001,7 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
         heartbeat_service=object(), config_updater=None, channel_manager=manager,
         updater_service=object(), initial_channels_conf={}, full_cfg={},
+        deployment_profile=DeploymentProfile("personal", "", "", "websocket", requires_initial_connection=True),
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )
@@ -2029,13 +2049,16 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
 
     monkeypatch.setattr(telegram, 'TelegramChannel', Channel)
     restart_gateway = Mock()
+    from agent_gateway.startup.startup_context import StartupContext
 
     async def run():
-        await single.run_single(
-            'ws://example/ws', '127.0.0.1', 0, '/ws', shutdown,
-            config_saved_factory=Mock(), restart_gateway=restart_gateway, process_start_t0=0.0,
-            startup_import_phases=[], preprocessor=SimpleNamespace(with_credential_access=lambda access: object()), connect_with_retry=AsyncMock(),
-        )
+        await single.run_single(StartupContext(
+            agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+            shutdown_event=shutdown, config_saved_factory=Mock(), restart_gateway=restart_gateway,
+            process_start_t0=0.0, startup_import_phases=[],
+            preprocessor=SimpleNamespace(with_credential_access=lambda access: object()),
+            connect_with_retry=AsyncMock(),
+        ))
 
     run_task = asyncio.create_task(run())
     while 'protocol.ready' not in events:

@@ -37,7 +37,7 @@ def _mark_startup_import_phase(stage: str) -> None:
 
 from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import Message
-from agent_gateway.common.protocol_methods import ReqMethod, register_edition_req_methods
+from agent_gateway.common.protocol_methods import ReqMethod
 
 # --- Early --dotenv parsing (before jiuwenswarm imports) ---
 from agent_gateway.startup.bootstrap import (
@@ -90,8 +90,6 @@ _mark_startup_import_phase("gateway_core_imports_loaded")
 _mark_startup_import_phase("logging_configured")
 
 apply_group_environment(_mark_startup_import_phase)
-
-register_edition_req_methods()
 
 logger = logging.getLogger("gateway")
 
@@ -240,10 +238,15 @@ async def _run(
 ) -> None:
     """Retain the public entrypoint while delegating to the single host."""
     from agent_gateway.application.single import run_single
+    from agent_gateway.startup.startup_context import StartupContext
 
-    await run_single(
-        agent_server_url=agent_server_url, web_host=web_host, web_port=web_port,
-        web_path=web_path, shutdown_event=shutdown_event, web_ws_deflate=web_ws_deflate,
+    await run_single(StartupContext(
+        agent_server_url=agent_server_url,
+        web_host=web_host,
+        web_port=web_port,
+        web_path=web_path,
+        shutdown_event=shutdown_event,
+        web_ws_deflate=web_ws_deflate,
         required_client_type=required_client_type,
         restart_agentserver=restart_agentserver,
         config_saved_factory=_build_config_saved_callback,
@@ -252,7 +255,7 @@ async def _run(
         startup_import_phases=_STARTUP_IMPORT_PHASES,
         preprocessor=MessagePreprocessor(),
         connect_with_retry=_connect_with_retry,
-    )
+    ))
 
 
 async def _run_with_shutdown_signals(

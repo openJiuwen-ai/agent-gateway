@@ -7,9 +7,14 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 import os
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from agent_gateway.application.inbound import InboundQueue, MessagePreprocessor
+
+if TYPE_CHECKING:
+    from agent_gateway.application.services import GatewayServices
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
 from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
 from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig, RouteConfig
 from agent_gateway.routing.route_binding import GatewayRouteBinding
@@ -66,20 +71,22 @@ class TuiAcpAssembly:
 
 async def assemble_tui_acp(
     *,
-    agent_client: Any,
-    message_handler: Any,
-    channel_manager: Any,
-    third_agent: Any,
+    profile: DeploymentProfile,
+    services: GatewayServices,
+    ctx: StartupContext,
     on_config_saved: Callable[..., Any],
-    cron_controller: Any,
-    heartbeat_controller: Any,
-    preprocessor: MessagePreprocessor,
-    log_stage: Callable[[str], None],
 ) -> TuiAcpAssembly:
     from agent_gateway.channel_manager.web.app_web_handlers import (
         _FORWARD_REQ_METHODS, _FORWARD_NO_LOCAL_HANDLER_METHODS, _DummyBus,
     )
-    client = agent_client
+    preprocessor = ctx.preprocessor
+    log_stage = ctx.log_stage
+    client = services.client
+    message_handler = services.message_handler
+    channel_manager = services.channel_manager
+    third_agent = services.third_agent
+    cron_controller = services.cron_controller
+    heartbeat_controller = services.heartbeat_controller
     from agent_gateway.channel_manager.tui.tui_channel import (
         TuiChannel,
         TuiChannelConfig,
@@ -130,7 +137,7 @@ async def assemble_tui_acp(
                 cron_controller=cron_controller,
                 heartbeat_controller=heartbeat_controller,
                 ws_channel=tui_channel,
-                harmonyos_local_execution=select_harmonyos_local_execution(client),
+                harmonyos_local_execution=select_harmonyos_local_execution(profile),
             )
         ),
     ]

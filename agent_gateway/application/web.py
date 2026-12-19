@@ -13,8 +13,9 @@ import time
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from agent_gateway.auth.credential_access import CredentialUpdateSink
-    from agent_gateway.auth.service import AuthService
+    from agent_gateway.application.services import GatewayServices
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
 
 from e2a.message import (
     Message, PROMPT_SUGGESTION_READY_EVENT,
@@ -29,23 +30,10 @@ logger = logging.getLogger("gateway")
 
 def assemble_web(
     *,
-    agent_client: Any,
-    message_handler: Any,
-    channel_manager: Any,
-    extension_registry: Any,
+    profile: DeploymentProfile,
+    services: GatewayServices,
+    ctx: StartupContext,
     on_config_saved: Callable[..., Any],
-    heartbeat_service: Any,
-    cron_controller: Any,
-    heartbeat_controller: Any,
-    updater_service: Any,
-    host: str,
-    port: int,
-    path: str,
-    ws_permessage_deflate: bool,
-    preprocessor: MessagePreprocessor,
-    log_stage: Callable[[str], None],
-    auth_service_provider: Callable[[], AuthService] | None = None,
-    credential_update_sink: CredentialUpdateSink | None = None,
     ssl_context: ssl.SSLContext | None = None,
     web_proxy_listener_ssl_context: ssl.SSLContext | None = None,
 ) -> tuple[Any, asyncio.Event]:
@@ -56,15 +44,24 @@ def assemble_web(
     )
     from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
 
-    client = agent_client
-    web_host, web_port, web_path = host, port, path
-    web_ws_deflate = ws_permessage_deflate
+    client = services.client
+    message_handler = services.message_handler
+    channel_manager = services.channel_manager
+    extension_registry = services.extension_registry
+    heartbeat_service = services.heartbeat_service
+    cron_controller = services.cron_controller
+    heartbeat_controller = services.heartbeat_controller
+    updater_service = services.updater_service
+    auth_service_provider = services.auth_service_provider
+    credential_update_sink = services.credential_update_sink
+    preprocessor = ctx.preprocessor
+    log_stage = ctx.log_stage
     web_config = WebChannelConfig(
         enabled=True,
-        host=web_host,
-        port=web_port,
-        path=web_path,
-        ws_permessage_deflate=web_ws_deflate,
+        host=ctx.web_host,
+        port=ctx.web_port,
+        path=ctx.web_path,
+        ws_permessage_deflate=ctx.web_ws_deflate,
         ssl_context=ssl_context,
         web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
     )
@@ -77,9 +74,10 @@ def assemble_web(
     web_channel = WebChannel(
         web_config, _DummyBus(), agent_client=client,
         auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink,
-        frame_projector=select_web_frame_projector(client),
-        attachment_overwrite=select_attachment_overwrite(client),
+        frame_projector=select_web_frame_projector(profile),
+        attachment_overwrite=select_attachment_overwrite(profile),
     )
+    web_channel.deployment_profile = profile
     register_3rdagent_web_method(web_channel)
 
     async def show_prompt_suggestion(session_id: str, request_id: str, payload: dict[str, Any]) -> None:
@@ -144,7 +142,7 @@ def assemble_web(
             cron_controller=cron_controller,
             heartbeat_controller=heartbeat_controller,
             updater_service=updater_service,
-            handler_policies=select_web_handler_policies(client),
+            handler_policies=select_web_handler_policies(profile),
         )
     )
 

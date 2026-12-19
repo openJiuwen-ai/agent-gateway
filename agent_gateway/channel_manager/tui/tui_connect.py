@@ -543,16 +543,16 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
     heartbeat_controller_ref = bind.heartbeat_controller
     force_local_config = bind.force_local_config
     on_session_left_project = bind.on_session_left_project
-    from agent_gateway.application.client_policies import select_harmonyos_local_execution
+    from agent_gateway.application.client_policies import select_harmonyos_local_execution_from_client
 
     harmonyos_local_execution = bind.harmonyos_local_execution
     if harmonyos_local_execution is None and not isinstance(agent_client, dict):
-        harmonyos_local_execution = select_harmonyos_local_execution(agent_client)
+        harmonyos_local_execution = select_harmonyos_local_execution_from_client(agent_client)
 
     def allow_harmonyos_local_execution(client: Any) -> bool:
         if harmonyos_local_execution is not None:
             return harmonyos_local_execution
-        return select_harmonyos_local_execution(client)
+        return select_harmonyos_local_execution_from_client(client)
     from agent_gateway.routing.third_agent import get_unsupported_third_agent
 
     third_agent = bind.third_agent if bind.third_agent is not None else get_unsupported_third_agent()
