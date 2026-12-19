@@ -1616,6 +1616,7 @@ class WebChannel(BaseWsChannel):
         self._listener = None
         self._listener_start_error = None
         self._listener_available.clear()
+        stop_login_models_events = self._announce_login_models()
         try:
             # 握手早于任何业务帧，必须在监听前开始装配扩展，否则首个 Upgrade
             # 上 gateway.handshake 会看到空注册表。装配包含同步导入，放到后台
@@ -1634,10 +1635,29 @@ class WebChannel(BaseWsChannel):
             self._listener_available.set()
             raise
         finally:
+            stop_login_models_events()
             await self._shutdown_extensions()
             self._starting = False
             self._running = False
             self._stop_trajectory_hints()
+
+    def _announce_login_models(self) -> Callable[[], None]:
+        """登录模型目录在本进程里变了就让页面重新拉，返回注销函数。
+
+        登录后的目录预取在 Gateway 进程里跑，``models.list`` 由 AgentServer 应答：预取比应答
+        晚完成时，AgentServer 不知道目录已经好了，只能从这里通知。
+        """
+        from agent_gateway.auth.model_catalog import register_updated_listener
+
+        loop = asyncio.get_running_loop()
+        pending: set[asyncio.Task[None]] = set()
+
+        def _broadcast() -> None:
+            task = loop.create_task(self.broadcast_event("models.updated", {}))
+            pending.add(task)
+            task.add_done_callback(pending.discard)
+
+        return register_updated_listener(lambda: loop.call_soon_threadsafe(_broadcast))
 
     async def wait_ready(self) -> None:
         """Wait for the current listener or propagate its startup failure."""
