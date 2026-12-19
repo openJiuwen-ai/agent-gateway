@@ -31,6 +31,7 @@ generated: true
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2](#module-extensions_v2) |
+| [extensions_v2/management](#module-extensions_v2-management) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
@@ -212,6 +213,14 @@ generated: true
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
+
+<a id="module-extensions_v2-management"></a>
+
+## extensions_v2/management
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1757_install-state-replace-recovery-tests](features/F_20261218_1757_install-state-replace-recovery-tests.md) | F | 补充扩展安装状态写入失败恢复测试 | haidiniao | 无独立 D：仅补充测试，沿用现有 ExtensionInstallState 接口与 openjiuwen 安装状态实现，无实现改动。 |
 
 <a id="module-hooks"></a>
 
