@@ -1580,7 +1580,14 @@ class CronSchedulerService:
             if pending:
                 raise RuntimeError("cron runs are still stopping")
 
-    async def delete_cron_sessions(self, job_id: str, user_id: str | None) -> dict[str, Any]:
+    async def delete_cron_sessions(
+        self,
+        job_id: str,
+        user_id: str | None,
+        *,
+        group_id: str | None = None,
+        bot_id: str | None = None,
+    ) -> dict[str, Any]:
         """Delete persisted AgentServer sessions belonging to a cron job."""
         from agent_gateway.routing.e2a_proxy import fetch_agent_unary
 
@@ -1592,6 +1599,14 @@ class CronSchedulerService:
             user_id=user_id,
             channel_id="__cron__",
             timeout_seconds=120,
+            metadata=apply_routing_metadata(
+                None,
+                {
+                    "user_id": str(user_id or "").strip(),
+                    "group_id": str(group_id or "").strip(),
+                    "bot_id": str(bot_id or "").strip(),
+                },
+            ),
         )
         if not ok or result.get("failed_count"):
             # delete_cron_sessions returns per-session results; surface the
