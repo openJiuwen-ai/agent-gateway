@@ -243,6 +243,13 @@ class StaticAgentClient(SouthboundAgentClient):
         self._transport.set_push_handler(receive)
 
     async def _send_request_native(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
+        from e2a.message import ReqMethod
+
+        if str(envelope.method or "") == ReqMethod.CHAT_CANCEL.value:
+            return await self._send_cancel_business(envelope, timeout=timeout)
+        return await self._send_fixed_request(envelope, timeout=timeout)
+
+    async def _send_fixed_request(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
         async with self._resolved_target(envelope) as target:
             result = await self._transport.send_request(
                 target,
@@ -250,6 +257,66 @@ class StaticAgentClient(SouthboundAgentClient):
                 timeout=timeout,
             )
             return result.payload
+
+    async def _send_cancel_business(self, envelope, *, timeout=None):
+        from copy import deepcopy
+        from dataclasses import replace
+        from agent_gateway.extensions_v2.business_models import (
+            AlreadyTerminal, BusinessContext, CancelInput, Cancelled, CancelNotFound, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        response = None
+        native_result = None
+
+        async def native(current):
+            nonlocal response, native_result
+            params = deepcopy(envelope.params)
+            params["reason"] = current.reason
+            if current.run_id is None:
+                params.pop("run_id", None)
+            else:
+                params["run_id"] = current.run_id
+            if "session_id" in params:
+                params["session_id"] = current.context.session_id
+            rewritten = replace(envelope, session_id=current.context.session_id, params=params)
+            response = await self._send_fixed_request(rewritten, timeout=timeout)
+            payload = response.payload if isinstance(response.payload, dict) else {}
+            if not response.ok or payload.get("success") is False:
+                native_result = Rejected(str(payload.get("code") or "CANCEL_REJECTED"),
+                                         str(payload.get("error") or "cancel rejected"))
+            elif payload.get("already_terminal"):
+                native_result = AlreadyTerminal(current.run_id)
+            elif payload.get("not_found"):
+                native_result = CancelNotFound(current.run_id)
+            else:
+                native_result = Cancelled(({"session_id": current.context.session_id,
+                                            "run_id": current.run_id},))
+            return native_result
+
+        result = await invoke_business(
+            "gateway.southbound_cancel",
+            CancelInput(BusinessContext(protocol="e2a", phase="southbound_cancel",
+                                        session_id=envelope.session_id),
+                        source="static_router", request_id=str(envelope.request_id or ""),
+                        run_id=envelope.params.get("run_id"), reason=str(envelope.params.get("reason") or "")),
+            native,
+        )
+        if isinstance(result, Rejected):
+            return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
+                                 ok=False, payload={"code": result.code, "error": result.message})
+        if result is native_result and response is not None:
+            return response
+        payload = {"event_type": "chat.interrupt_result", "success": True,
+                   "session_id": str(envelope.session_id or "")}
+        if isinstance(result, AlreadyTerminal):
+            payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            payload["not_found"] = True
+        elif isinstance(result, Cancelled):
+            payload["cancelled_runs"] = list(result.targets)
+        return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
+                             ok=True, payload=payload)
 
     async def _send_request_stream_native(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
         async with (
