@@ -59,7 +59,7 @@ class _EmbeddedServer(uvicorn.Server):
             )
             self.servers.append(plain)
             _logger.warning(
-                "Additional WebChannel HTTP/WS endpoint on %s:%s has no TLS or client certificate checks",
+                "Additional HTTP/WS endpoint on %s:%s has no TLS or client certificate checks",
                 self.plaintext_host, port,
             )
         self.bound_addresses = tuple(
@@ -167,7 +167,7 @@ class UvicornListener:
         server = self._server
         if server is None:
             return
-        for bound_server in server.servers or ():
+        for bound_server in getattr(server, "servers", None) or ():
             bound_server.close()
 
     def _log_stop_timeout(self, task: asyncio.Task[None]) -> None:
@@ -183,29 +183,32 @@ class UvicornListener:
             stack.rstrip(),
         )
 
+    def _make_config(self) -> uvicorn.Config:
+        from agent_gateway.channel_manager.web.transport_stall_guard import (
+            guarded_http_protocol,
+            guarded_websockets_protocol,
+        )
+        from agent_gateway.common.ws_limits import WEB_WS_MAX_MESSAGE_BYTES
+
+        return uvicorn.Config(
+            self._app,
+            host=self._host,
+            port=self._port,
+            log_level="info",
+            access_log=False,
+            ws_max_size=WEB_WS_MAX_MESSAGE_BYTES,
+            ws_ping_interval=20.0,
+            ws_ping_timeout=60.0,
+            timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
+            http=guarded_http_protocol(),
+            ws=guarded_websockets_protocol(),
+            ws_per_message_deflate=self._ws_per_message_deflate,
+            ssl_context_factory=_fixed_ssl_context(self._ssl_context),
+        )
+
     async def _serve(self) -> None:
         try:
-            from agent_gateway.channel_manager.web.transport_stall_guard import (
-                guarded_http_protocol,
-                guarded_websockets_protocol,
-            )
-            from agent_gateway.common.ws_limits import WEB_WS_MAX_MESSAGE_BYTES
-
-            config = uvicorn.Config(
-                self._app,
-                host=self._host,
-                port=self._port,
-                log_level="info",
-                access_log=False,
-                ws_max_size=WEB_WS_MAX_MESSAGE_BYTES,
-                ws_ping_interval=20.0,
-                ws_ping_timeout=60.0,
-                timeout_graceful_shutdown=_GRACEFUL_SHUTDOWN_TIMEOUT_SECONDS,
-                http=guarded_http_protocol(),
-                ws=guarded_websockets_protocol(),
-                ws_per_message_deflate=self._ws_per_message_deflate,
-                ssl_context_factory=_fixed_ssl_context(self._ssl_context),
-            )
+            config = self._make_config()
             self._server = _EmbeddedServer(config, self._ready, self._plaintext_host)
             self._server.should_exit = self._stop_requested
             await self._server.serve()
@@ -229,3 +232,19 @@ class UvicornListener:
                     if self._error is None:
                         self._error = error
             self._ready.set()
+
+
+class WebProxyListener(UvicornListener):
+    """Share the Web listener lifecycle while retaining the proxy's Uvicorn defaults."""
+
+    def _make_config(self) -> uvicorn.Config:
+        return uvicorn.Config(
+            self._app,
+            host=self._host,
+            port=self._port,
+            log_level="warning",
+            access_log=False,
+            timeout_graceful_shutdown=2,
+            ws_per_message_deflate=self._ws_per_message_deflate,
+            ssl_context_factory=_fixed_ssl_context(self._ssl_context),
+        )

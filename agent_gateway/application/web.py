@@ -94,6 +94,12 @@ def assemble_web(
         ssl_context=ssl_context,
         web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
         plaintext_host=plaintext_host,
+        # An explicit opt-out retires direct access. Unset keeps older TLS deployments unchanged.
+        web_proxy_loopback_only=(
+            ssl_context is not None
+            and not plaintext_host
+            and os.getenv(_PLAINTEXT_HOST_ENV, "").strip().lower() == "off"
+        ),
     )
     web_channel = WebChannel(
         web_config, _DummyBus(), agent_client=client,

@@ -177,6 +177,11 @@ Gateway 不承担 Agent 执行：所有涉及工作区、模型凭据与工具�
 旧客户端可直连 `ws://<节点 IP>:19000/ws`。两个地址必须是不同的具体 IP。
 明文入口复用相同的路由和应用鉴权，不加密也不校验客户端证书。旧客户端下线后将该变量设为 `off`。
 
+三方 Agent（如 DSH）的 Web 端口随上架动态创建。启用上述兼容配置后，每个端口同时在
+`127.0.0.1` 提供 HTTPS/WSS 供 Nginx 回源，在 `channels.web_proxy.listen_host`（一体机 VIP）
+提供 HTTP/WS 供旧客户端直连。启用 TLS 且显式设为 `off` 时只保留回环入口，
+`3rdagent.web` 不再返回直连地址。未设置该变量时沿用原来的单监听。未启用 TLS 时请留空或设为 `off`。
+
 ### config.yaml
 
 配置文件位于 `$JIUWENSWARM_HOME/.jiuwenswarm/infra/config/config.yaml`。首次独立启动时，Gateway 会在文件缺失时安装自带模板，保留已有用户配置。如需显式关闭所有 IM 频道：
