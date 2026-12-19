@@ -195,14 +195,7 @@ async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) ->
     if denied:
         return
 
-    # 企业版用户面：握手已由 IAM 或扩展绑定身份时沿用原有路径，否则在握手被接受
-    # 之前完成平台会话认证、声明身份对账和实例准入，被拒绝时返回带状态码的响应。
-    user_plane_identity = None
-    if user_plane_enabled() and verified_user_id is None:
-        rejection, user_plane_identity = await _decide_user_plane_handshake(websocket)
-        if rejection is not None:
-            await websocket.send_denial_response(rejection)
-            return
+    user_plane_identity = websocket.scope.get("gateway.user_plane_identity")
 
     adapter = StarletteWsAdapter(
         websocket,
@@ -210,6 +203,8 @@ async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) ->
         verified_user_id=verified_user_id,
         user_plane_identity=user_plane_identity,
     )
+    adapter.business_principal = websocket.scope.get("gateway.business_principal")
+    adapter.business_identity_override = websocket.scope.get("gateway.business_identity_override", False)
     await adapter.accept()
     try:
         await channel.handle_connection(adapter, path=adapter.path)
@@ -387,11 +382,12 @@ async def _reject_unauthorized_handshake(
 ) -> tuple[bool, str | None, str | None]:
     """Reject unauthorized Upgrades and retain the authenticated user identity.
 
-    Returns ``(denied, authenticated_user_id, verified_user_id)``. ``gateway.handshake``
-    (V2) runs first; its ``deny`` short-circuits, an ``allow`` still runs the V1
-    hook as a second gate while a **bound** V2 identity wins, and "no opinion"/
-    failure keeps the V1-only behaviour. The last tuple item is the declared user
-    the handshake bound to the token, or None when no check ran.
+    Returns ``(denied, authenticated_user_id, verified_user_id)``. The outer
+    ``gateway.handshake`` can deny before business identity resolution. Native
+    V1 authentication and the optional user-plane gate run inside identity
+    resolution, followed by connection admission before the socket is accepted.
+    Only native verification is projected into ``verified_user_id``; extension
+    identity and provenance are retained separately on the connection.
     """
     remote = ""
     client = getattr(websocket, "client", None)
@@ -423,50 +419,117 @@ async def _reject_unauthorized_handshake(
         if v2_user and decision.bind_connection_identity:
             v2_verified = v2_user
 
-    result = await channel.authenticate_handshake(
-        path=path,
-        headers=websocket.headers,
-        remote=remote,
-        channel="web",
+    return await _resolve_websocket_business_identity(channel, websocket, path, remote, v2_verified)
+
+
+async def _resolve_websocket_business_identity(
+    channel: WebChannel, websocket: WebSocket, path: str, remote: str,
+    v2_verified: str | None,
+) -> tuple[bool, str | None, str | None]:
+    from agent_gateway.extensions_v2.business_models import (
+        Admitted, AdmissionInput, AnonymousPrincipal, BusinessContext,
+        IdentityInput, IdentityVerifyInput, VerifiedEvidence, Rejected, ResolvedPrincipal,
     )
-    if result is None:
-        if v2_verified:
-            return False, v2_verified, v2_verified
-        return False, None, None
-    if bool(getattr(result, "success", True)):
-        extensions = getattr(result, "extensions", None)
-        verified = extensions.get("connection_user_id") if isinstance(extensions, dict) else None
-        authenticated = str(getattr(result, "user_id", "") or "").strip()
-        if v2_verified:
-            if authenticated and authenticated != v2_verified:
-                logger.warning(
-                    "WebChannel 握手身份不一致 path=%s v1_authenticated=%s v2_bound=%s",
-                    websocket.url.path,
-                    authenticated,
-                    v2_verified,
-                )
-            if isinstance(verified, str) and verified and verified != v2_verified:
-                logger.warning(
-                    "WebChannel 握手身份不一致 path=%s v1_verified=%s v2_bound=%s",
-                    websocket.url.path,
-                    verified,
-                    v2_verified,
-                )
-            authenticated = v2_verified
-            verified = v2_verified
-        return (
-            False,
-            authenticated,
-            verified if isinstance(verified, str) else None,
+    from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+    native_principal = None
+    native_authenticated = None
+    native_verified = None
+    native_plane = None
+    native_denial = None
+    identity_input = IdentityInput(BusinessContext("web-ws", "identity"), provider="web-ws")
+
+    async def native_identity(value):
+        nonlocal native_principal, native_authenticated, native_verified, native_plane, native_denial
+        if value.provider != identity_input.provider or value.hint != identity_input.hint:
+            return Rejected("NOT_SUPPORTED", "native WS identity does not support input changes")
+        result = await channel.authenticate_handshake(
+            path=path, headers=websocket.headers, remote=remote, channel="web",
         )
-    logger.warning(
-        "WebChannel 握手拒绝 path=%s reason=unauthorized",
-        websocket.url.path,
-    )
-    await websocket.send_denial_response(
-        PlainTextResponse(_UNAUTHORIZED_BODY, status_code=401),
-    )
-    return True, None, None
+        if result is not None:
+            if not bool(getattr(result, "success", True)):
+                return Rejected("UNAUTHORIZED", "Unauthorized")
+            native_authenticated = str(getattr(result, "user_id", "") or "").strip()
+            extensions = getattr(result, "extensions", None)
+            verified = extensions.get("connection_user_id") if isinstance(extensions, dict) else None
+            native_verified = verified if isinstance(verified, str) else None
+        if v2_verified:
+            native_authenticated = native_verified = v2_verified
+        if user_plane_enabled() and native_verified is None:
+            native_denial, native_plane = await _decide_user_plane_handshake(websocket)
+            if native_denial is not None:
+                return Rejected("UNAUTHORIZED", "user plane rejected")
+        user_id = native_plane.user_id if native_plane is not None else native_authenticated
+        native_principal = (
+            ResolvedPrincipal(user_id, provenance="native") if user_id else AnonymousPrincipal()
+        )
+        return native_principal
+
+    async def identity_verify(value: IdentityVerifyInput):
+        if value.provider != identity_input.provider:
+            return Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")
+        if value.credential_ref is not None:
+            return Rejected("FORBIDDEN", "credential reference does not belong to this invocation")
+        principal = native_principal if native_principal is not None else await native_identity(identity_input)
+        if isinstance(principal, Rejected):
+            return principal
+        if not isinstance(principal, ResolvedPrincipal):
+            return Rejected("UNAUTHENTICATED", "current request has no verified identity")
+        return VerifiedEvidence(
+            provider=value.provider, subject=principal.principal_id,
+            claims=principal.attributes, provenance=principal.provenance,
+        )
+
+    async def resolve_identity(value):
+        if value.provider != identity_input.provider or value.hint != identity_input.hint:
+            return Rejected("NOT_SUPPORTED", "native WS identity does not support input changes")
+        return native_principal if native_principal is not None else await native_identity(value)
+
+    try:
+        principal = await invoke_business(
+            "gateway.identity_resolve", identity_input, resolve_identity,
+            services={"identity_verify": identity_verify},
+        )
+        if isinstance(principal, Rejected):
+            await websocket.send_denial_response(
+                native_denial if native_denial is not None else PlainTextResponse(_UNAUTHORIZED_BODY, status_code=401),
+            )
+            return True, None, None
+        resolved = isinstance(principal, ResolvedPrincipal)
+        context = BusinessContext(
+            "web-ws", "admission",
+            principal_id=principal.principal_id if resolved else None,
+            tenant_id=principal.tenant_id if resolved else None,
+            provenance=principal.provenance if resolved else "anonymous",
+            attributes=principal.attributes,
+        )
+        admission_input = AdmissionInput(context, intent="connection")
+
+        async def native_admission(value):
+            if value.intent != admission_input.intent or value.attributes != admission_input.attributes:
+                return Rejected("NOT_SUPPORTED", "native WS admission does not support input changes")
+            # Native user-plane authentication and admission ran together above.
+            return Admitted()
+
+        admission = await invoke_business("gateway.admission_decide", admission_input, native_admission)
+        if isinstance(admission, Rejected):
+            await websocket.send_denial_response(PlainTextResponse("Forbidden\n", status_code=403))
+            return True, None, None
+    except Exception:  # noqa: BLE001 - business decisions fail closed before accept
+        logger.warning("WebChannel WS business decision failed path=%s", websocket.url.path)
+        await websocket.send_denial_response(PlainTextResponse("Service unavailable\n", status_code=503))
+        return True, None, None
+
+    websocket.scope["gateway.business_principal"] = principal
+    # Copying a native result is not a new identity binding. Verification remains
+    # valid only for the same subject and provenance produced by native auth.
+    unchanged = native_principal is not None and principal == native_principal
+    websocket.scope["gateway.business_identity_override"] = not unchanged
+    websocket.scope["gateway.user_plane_identity"] = native_plane if unchanged else None
+    user_id = principal.principal_id if resolved else None
+    if unchanged:
+        return False, user_id or native_authenticated, native_verified
+    return False, user_id, None
 
 
 def mount_future_http_router(app: FastAPI, router: Any) -> None:
