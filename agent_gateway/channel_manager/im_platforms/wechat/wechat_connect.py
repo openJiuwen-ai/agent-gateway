@@ -329,13 +329,41 @@ async def reset_wechat_login_ui_state() -> None:
         )
 
 
+_WECHAT_CREDENTIAL_DIR_DEFAULT = "~/.wx-ai-bridge"
+_WECHAT_CREDENTIAL_FILE_DEFAULT = "~/.wx-ai-bridge/credentials.json"
+
+
+def _resolve_safe_credential_path(cred_path: str | None) -> Path:
+    """Resolve a WeChat credential JSON path confined strictly inside ~/.wx-ai-bridge/."""
+    base_dir = Path(_WECHAT_CREDENTIAL_DIR_DEFAULT).expanduser().resolve()
+    raw = str(cred_path or "").strip() or _WECHAT_CREDENTIAL_FILE_DEFAULT
+    if "\x00" in raw:
+        raise ValueError("Invalid credential_file path")
+    candidate = Path(raw).expanduser()
+    if candidate.is_symlink():
+        raise ValueError(f"Refusing to operate on symlink credential_file: {raw!r}")
+    resolved = candidate.resolve()
+    try:
+        resolved.relative_to(base_dir)
+    except ValueError as exc:
+        raise ValueError(
+            f"credential_file must stay inside {base_dir}: {raw!r}"
+        ) from exc
+    if resolved == base_dir or resolved.suffix.lower() != ".json":
+        raise ValueError(f"credential_file must be a .json file inside {base_dir}: {raw!r}")
+    return resolved
+
+
 def clear_wechat_bound_session(conf: dict[str, Any]) -> dict[str, Any]:
     """删除 credential_file 指向的本地 JSON（若存在），并返回去掉 bot_token / ilink 绑定字段后的配置副本，用于写回 ChannelManager 与 config.yaml。"""
     out = dict(conf)
-    cred_default = "~/.wx-ai-bridge/credentials.json"
-    cred_path = str(out.get("credential_file") or "").strip() or cred_default
-    path = Path(cred_path).expanduser()
-    if path.is_file():
+    cred_path = str(out.get("credential_file") or "").strip() or _WECHAT_CREDENTIAL_FILE_DEFAULT
+    try:
+        path = _resolve_safe_credential_path(cred_path)
+    except ValueError as e:
+        logger.warning("WechatChannel 拒绝删除不安全的 credential_file 路径: %s", e)
+        path = None
+    if path is not None and path.is_file() and not path.is_symlink():
         try:
             path.unlink()
             logger.info("WechatChannel 已删除本地凭据文件: %s", path)
@@ -1400,7 +1428,11 @@ class WechatChannel(BaseChannel):
         return str(content or "").strip()
 
     def _save_credentials(self) -> None:
-        path = Path(self.config.credential_file).expanduser()
+        try:
+            path = _resolve_safe_credential_path(self.config.credential_file)
+        except ValueError:
+            logger.warning("WechatChannel 跳过保存凭据：credential_file 不符合路径限制")
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "botToken": self.config.bot_token,
