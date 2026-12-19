@@ -16,6 +16,16 @@ from agent_gateway.extensions.auth.ssh_key_registry import (
     KeyRegistryEntry,
 )
 from agent_gateway.channel_manager.protocol.ssh.config import ProxyConfig
+from agent_gateway.extensions_v2.business_models import (
+    Admitted,
+    AdmissionInput,
+    AnonymousPrincipal,
+    BusinessContext,
+    IdentityInput,
+    Rejected,
+    ResolvedPrincipal,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 
 logger = logging.getLogger(__name__)
 
@@ -218,16 +228,21 @@ class SSHProxy:
 
         client_addr = self._client_addr(process)
 
-        # Prefer identity from successful public-key registry lookup.
-        if server.authenticated_entry is not None:
-            user_id = server.authenticated_entry.user_id
-            username = server.authenticated_entry.username
-            source = server.authenticated_entry.source
-        else:
-            # Auth disabled (backward compatible).
-            user_id = process.get_extra_info("username") or server.client_username or "unknown"
-            username = user_id
-            source = "none"
+        async def native_identity(_value: IdentityInput):
+            # Public-key authentication, when enabled, remains in asyncssh.
+            # This boundary only maps the established transport identity.
+            entry = server.authenticated_entry
+            if entry is not None:
+                return ResolvedPrincipal(
+                    entry.user_id,
+                    provenance="authenticated",
+                    attributes={"username": entry.username, "auth_source": entry.source},
+                )
+            claimed = process.get_extra_info("username") or server.client_username or "unknown"
+            return ResolvedPrincipal(
+                claimed, provenance="claimed",
+                attributes={"username": claimed, "auth_source": "none"},
+            )
 
         subsystem = process.subsystem
         if subsystem:
@@ -244,22 +259,71 @@ class SSHProxy:
             )
 
         session_id = f"ssh_{uuid.uuid4().hex[:12]}"
-        metadata: dict[str, Any] = {
-            "username": username,
-            "user_id": user_id,
-            "client_addr": client_addr,
-            "ssh_session_id": session_id,
-            "auth_source": source,
-            **({"command": command} if command else {}),
-        }
-
+        registered = False
         try:
+            principal = await invoke_business(
+                "gateway.identity_resolve",
+                IdentityInput(
+                    BusinessContext("ssh", "identity", attributes={"client_addr": client_addr}),
+                    "ssh",
+                    hint={"claimed_username": server.client_username},
+                ),
+                native_identity,
+            )
+            if isinstance(principal, Rejected):
+                process.exit(1)
+                return
+            if isinstance(principal, AnonymousPrincipal):
+                user_id = username = "unknown"
+                source = "none"
+                principal_id = None
+                tenant_id = None
+                provenance = "anonymous"
+            else:
+                user_id = principal.principal_id
+                username = str(principal.attributes.get("username") or user_id)
+                source = (
+                    "extension" if principal.provenance == "extension"
+                    else str(principal.attributes.get("auth_source") or principal.provenance)
+                )
+                principal_id = principal.principal_id
+                tenant_id = principal.tenant_id
+                provenance = principal.provenance
+
+            async def native_admission(_value: AdmissionInput):
+                return Admitted()
+
+            admission = await invoke_business(
+                "gateway.admission_decide",
+                AdmissionInput(
+                    BusinessContext(
+                        "ssh", "admission", principal_id=principal_id,
+                        tenant_id=tenant_id, provenance=provenance,
+                        attributes={"client_addr": client_addr},
+                    ),
+                    "relay",
+                    attributes={"command": command} if command else {},
+                ),
+                native_admission,
+            )
+            if isinstance(admission, Rejected):
+                process.exit(1)
+                return
+            metadata: dict[str, Any] = {
+                "username": username,
+                "user_id": user_id,
+                "client_addr": client_addr,
+                "ssh_session_id": session_id,
+                "auth_source": source,
+                **({"command": command} if command else {}),
+            }
             await self.agent_hooks.register_session(
                 session_id=session_id,
                 process=process,
                 username=username,
                 client_addr=client_addr,
             )
+            registered = True
             await self.agent_hooks.submit_relay(session_id, metadata)
             exit_code = await self.agent_hooks.wait_relay_done(session_id)
             try:
@@ -287,4 +351,5 @@ class SSHProxy:
             except Exception:  # noqa: BLE001
                 pass
         finally:
-            await self.agent_hooks.unregister_session(session_id)
+            if registered:
+                await self.agent_hooks.unregister_session(session_id)
