@@ -20,6 +20,7 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from collections.abc import Mapping
+from functools import cached_property
 from typing import Any, Awaitable, Callable
 
 from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send import (
@@ -42,6 +43,7 @@ _HEARTBEAT_SECONDS = 30.0
 _SLOT_TTL_SECONDS = 480.0
 _MENTION_SPACE = re.compile(r"[\u200b-\u200f\ufeff]")
 _MENTION_TOKEN = re.compile(r"@\S+")
+_MatchKey = tuple[str, str, str]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -72,6 +74,10 @@ class _QaSlot:
     sender_id: str = ""
     accepted: bool = False
 
+    @cached_property
+    def match_key(self) -> _MatchKey | None:
+        return _match_key(self.group_id, self.sender_id, self.text)
+
 
 def _as_mapping(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
@@ -85,13 +91,12 @@ def _as_mapping(value: Any) -> dict[str, Any]:
     return {}
 
 
-def _same_text(left: str, right: str) -> bool:
-    def norm(value: str) -> str:
-        stripped = _MENTION_TOKEN.sub("", _MENTION_SPACE.sub("", value))
-        return "".join(stripped.split())
-
-    folded = norm(left)
-    return bool(folded) and folded == norm(right)
+def _match_key(group_id: str, sender_id: str, text: str) -> _MatchKey | None:
+    if not sender_id:
+        return None
+    stripped = _MENTION_TOKEN.sub("", _MENTION_SPACE.sub("", text))
+    folded = "".join(stripped.split())
+    return (group_id, sender_id, folded) if folded else None
 
 
 _GROUP_SESSION_TYPES = {"group", "groupchat", "group_chat", "chat_type_group_msg", "group_msg", "normal_group"}
@@ -215,6 +220,8 @@ class AssistantLink:
         self._commands: queue.Queue[Any] = queue.Queue()
         self._slots: dict[str, _QaSlot] = {}
         self._aliases: dict[tuple[str, str], str] = {}
+        self._aliased_ids: set[str] = set()
+        self._unclaimed: dict[_MatchKey, set[str]] = {}
         self._delivered: set[tuple[str, str]] = set()
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -257,23 +264,56 @@ class AssistantLink:
             raise result
         return str(result)
 
+    def _index_unclaimed_locked(self, slot: _QaSlot) -> None:
+        if slot.message_id not in self._aliased_ids and slot.match_key is not None:
+            self._unclaimed.setdefault(slot.match_key, set()).add(slot.message_id)
+
+    def _add_slot_locked(self, slot: _QaSlot) -> None:
+        self._slots[slot.message_id] = slot
+        self._index_unclaimed_locked(slot)
+
+    def _remove_candidate_locked(self, slot: _QaSlot) -> None:
+        key = slot.match_key
+        if key is None:
+            return
+        candidates = self._unclaimed.get(key)
+        if candidates is not None:
+            candidates.discard(slot.message_id)
+            if not candidates:
+                del self._unclaimed[key]
+
+    def _pop_slot_locked(self, message_id: str) -> _QaSlot | None:
+        slot = self._slots.pop(message_id, None)
+        if slot is not None:
+            self._remove_candidate_locked(slot)
+        return slot
+
     def claim_polled(self, group_id: str, message_id: str, text: str, *, sender_id: str = "") -> bool:
         """Align one history ID with its mention without replacing the Request's original key."""
         with self._lock:
-            canonical = self._aliases.get((group_id, message_id), message_id)
+            alias = (group_id, message_id)
+            canonical = self._aliases.get(alias, message_id)
             slot = self._slots.get(canonical)
             if slot is not None and slot.group_id == group_id:
                 return slot.accepted
             if (group_id, canonical) in self._delivered:
                 return True
-            matches = [slot for slot in self._slots.values()
-                       if slot.group_id == group_id and sender_id and slot.sender_id == sender_id
-                       and _same_text(slot.text, text)
-                       and slot.message_id not in self._aliases.values()]
-            if len(matches) == 1:
-                self._aliases[(group_id, message_id)] = matches[0].message_id
-                return matches[0].accepted
-        return False
+            if not self._unclaimed:
+                return False
+            key = _match_key(group_id, sender_id, text)
+            matches = self._unclaimed.get(key) if key is not None else None
+            if not matches or len(matches) != 1:
+                return False
+            matched = self._slots[next(iter(matches))]
+            # Aliases outlive closed tasks. Rebinding one releases its previous target.
+            if alias in self._aliases:
+                self._aliased_ids.remove(canonical)
+                if slot is not None:
+                    self._index_unclaimed_locked(slot)
+            self._aliases[alias] = matched.message_id
+            self._aliased_ids.add(matched.message_id)
+            self._remove_candidate_locked(matched)
+            return matched.accepted
 
     def canonical_message_id(self, group_id: str, message_id: str) -> str:
         with self._lock:
@@ -384,7 +424,7 @@ class AssistantLink:
                     created_at=time.monotonic(),
                     sender_id=mention.sender_id,
                 )
-                self._slots[mention.message_id] = slot
+                self._add_slot_locked(slot)
         if already:
             self._finish_quiet(socket, mention.tool_session_id, mention.trace_id)
             return
@@ -400,7 +440,7 @@ class AssistantLink:
         if handler is None or loop is None:
             self._finish_quiet(socket, slot.tool_session_id, slot.trace_id)
             with self._lock:
-                self._slots.pop(mention.message_id, None)
+                self._pop_slot_locked(mention.message_id)
             return
         import asyncio
 
@@ -495,17 +535,17 @@ class AssistantLink:
                 canonical = self._aliases.get((group_id, source_message_id), source_message_id)
                 slot = self._slots.get(canonical)
                 if slot is not None and slot.group_id == group_id:
-                    return self._slots.pop(canonical)
+                    return self._pop_slot_locked(canonical)
                 return None
             matches = [slot for slot in self._slots.values() if slot.group_id == group_id]
             if not matches:
                 return None
             oldest = min(matches, key=lambda slot: slot.created_at)
-            return self._slots.pop(oldest.message_id)
+            return self._pop_slot_locked(oldest.message_id)
 
     def _close_slot(self, socket: Any, message_id: str, *, quiet: bool) -> None:
         with self._lock:
-            slot = self._slots.pop(message_id, None)
+            slot = self._pop_slot_locked(message_id)
         if slot is None or not quiet:
             return
         if slot.opened:
@@ -526,7 +566,7 @@ class AssistantLink:
         with self._lock:
             for key, slot in list(self._slots.items()):
                 if slot.tool_session_id == tool_session_id:
-                    self._slots.pop(key, None)
+                    self._pop_slot_locked(key)
 
     def _close_unparsed(self, socket: Any, frame: dict[str, Any]) -> None:
         payload = frame.get("payload") if isinstance(frame.get("payload"), dict) else {}
