@@ -30,7 +30,7 @@ async def test_delete_job_stops_runs_and_removes_sessions_before_job() -> None:
     async def stop_job_runs(job_id):
         calls.append("stop")
 
-    async def delete_sessions(job_id, user_id):
+    async def delete_sessions(job_id, user_id, **kwargs):
         calls.append("sessions")
 
     async def delete_job(job_id, *, force=False):
@@ -884,8 +884,9 @@ async def test_enterprise_update_requires_identity_and_keeps_mcp(monkeypatch) ->
 
 
 @pytest.mark.asyncio
-async def test_delete_job_ownership_and_enterprise_skips_sessions(monkeypatch) -> None:
+async def test_delete_job_ownership_and_enterprise_cascades_sessions(monkeypatch) -> None:
     calls = []
+    session_calls = []
     job = _owned_job(enabled=True, mode="agent")
 
     async def update_job(job_id, patch):
@@ -897,8 +898,11 @@ async def test_delete_job_ownership_and_enterprise_skips_sessions(monkeypatch) -
     async def stop_job_runs(job_id):
         calls.append("stop")
 
-    async def delete_sessions(job_id, user_id):
+    async def delete_sessions(job_id, user_id, **kwargs):
         calls.append("sessions")
+        session_calls.append(
+            (job_id, user_id, kwargs.get("group_id"), kwargs.get("bot_id"))
+        )
 
     async def delete_job(job_id, *, force=False):
         calls.append("job")
@@ -911,23 +915,29 @@ async def test_delete_job_ownership_and_enterprise_skips_sessions(monkeypatch) -
         reload=reload, stop_job_runs=stop_job_runs, delete_cron_sessions=delete_sessions
     )
     controller = CronController(store=store, scheduler=scheduler)
+    cascade = ["disable", "reload", "stop", "sessions", "job", "reload"]
     assert await controller.delete_job("job-1") is False
     assert calls == []
     assert await controller.delete_job("job-1", user_id="alice", group_id="g", bot_id="b") is True
-    assert calls == ["disable", "reload", "stop", "sessions", "job", "reload"]
+    assert calls == cascade
+    assert session_calls == [("job-1", "alice", "g", "b")]
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     calls.clear()
+    session_calls.clear()
     with pytest.raises(ValueError, match="enterprise cron requires"):
         await controller.delete_job("job-1", user_id="alice", group_id="g")
     assert calls == []
     assert await controller.delete_job(
         "job-1", user_id="alice", group_id="g", bot_id="b"
     ) is True
-    assert calls == ["job", "reload"]
+    assert calls == cascade
+    assert session_calls == [("job-1", "alice", "g", "b")]
     calls.clear()
+    session_calls.clear()
     assert await controller.delete_job("job-1", skip_ownership=True) is True
-    assert calls == ["job", "reload"]
+    assert calls == cascade
+    assert session_calls == [("job-1", "alice", "g", "b")]
 
 
 @pytest.mark.asyncio

@@ -1550,7 +1550,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
 | `id` | string | 是 | `str()` 强转 | 任务 id |
-- **行为**：停用 → 取消在途执行（并发 CHAT_CANCEL）→ 经 E2A 删除该 job 的执行会话（失败抛带 code 的 RuntimeError，如 `SESSION_BUSY`；**企业版跳过会话级联**只删 store 记录）→ 删 store。`proactive.tick` 内置任务拒绝面板删除（`BAD_REQUEST`）。
+- **行为**：停用 → 取消在途执行（并发 CHAT_CANCEL）→ 经 E2A 删除该 job 的执行会话（失败抛带 code 的 RuntimeError，如 `SESSION_BUSY`；企业版删除时带上任务的 `group_id` / `bot_id` / `user_id`，南向 HTTP 为 `DELETE /cron/{cron_id}/sessions`）→ 删 store。`proactive.tick` 内置任务拒绝面板删除（`BAD_REQUEST`）。
 - **响应**：`{deleted: true}`。**错误**：企业版三元缺一 → `BAD_REQUEST`；找不到/`NOT_FOUND`。
 
 #### 8.1.7 cron.job.toggle
