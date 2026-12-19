@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 import traceback
+from collections import OrderedDict
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -17,6 +18,91 @@ from starlette.responses import JSONResponse
 from agent_gateway.cron.live_bus import CronLiveBus
 from agent_gateway.cron.live_bus import _redis_timeout_kind
 from agent_gateway.extensions.redis.redis_client import _block_pubsub_until_message
+
+
+def _local_replay(monkeypatch):
+    clock = SimpleNamespace(now=0)
+    monkeypatch.setattr("agent_gateway.cron.live_bus.time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: None)
+    return CronLiveBus(replay_ttl_seconds=10), clock
+
+
+def test_publish_stops_after_first_unexpired_deadline(monkeypatch) -> None:
+    class CountingDeadlines(OrderedDict):
+        visited = 0
+
+        def items(self):
+            for pair in super().items():
+                self.visited += 1
+                yield pair
+
+    bus, clock = _local_replay(monkeypatch)
+    for i in range(50):
+        bus.publish(str(i), {"event": "chat.delta"})
+    deadlines = CountingDeadlines(bus._replay_deadline)
+    bus._replay_deadline = deadlines
+    clock.now = 1
+    for _ in range(10):
+        bus.publish("0", {"event": "chat.delta"})
+    assert deadlines.visited == 10
+    assert len(deadlines) == 50
+
+
+def test_replay_renewal_keeps_older_deadlines_reachable(monkeypatch) -> None:
+    bus, clock = _local_replay(monkeypatch)
+    first = {"event": "chat.delta", "payload": {"live_seq": 1}}
+    last = {"event": "chat.final", "payload": {"live_seq": 2}}
+    bus.publish("renewed", first)
+    clock.now = 1
+    bus.publish("idle-a", first)
+    bus.publish("idle-b", first)
+    clock.now = 5
+    bus.publish("renewed", last)
+
+    clock.now = 11
+    assert bus.subscribe("idle-a").empty()
+    assert "idle-b" not in bus._replay
+    queue = bus.subscribe("renewed")
+    assert queue.get_nowait() == {**first, "replay": True}
+    assert queue.get_nowait() == {**last, "replay": True}
+    assert queue.empty()
+
+
+def test_replay_ttl_starts_at_last_unsubscribe_and_expires_seen_frames(monkeypatch) -> None:
+    bus, clock = _local_replay(monkeypatch)
+    frame = {"event": "chat.final", "payload": {"content": "done"}}
+    bus.publish("run", frame)
+    first = bus.subscribe("run")
+    second = bus.subscribe("run", replay=False)
+    bus.unsubscribe("run", first)
+
+    clock.now = 20
+    late = bus.subscribe("run")
+    assert late.get_nowait() == {**frame, "replay": True}
+    bus.unsubscribe("run", late)
+    bus.unsubscribe("run", second)
+    clock.now = 29
+    bus.publish("other", frame)
+    assert "run" in bus._replay
+
+    clock.now = 30
+    viewer = bus.subscribe("run")
+    assert viewer.empty()
+    bus.publish("run", frame)
+    assert viewer.get_nowait() == frame
+
+
+def test_clear_and_reuse_session_does_not_inherit_old_deadline(monkeypatch) -> None:
+    bus, clock = _local_replay(monkeypatch)
+    bus.publish("run", {"event": "chat.delta"})
+    bus.clear_session("run")
+    assert "run" not in bus._replay_deadline
+    clock.now = 5
+    bus.publish("run", {"event": "chat.final"})
+    clock.now = 10
+    queue = bus.subscribe("run")
+    assert queue.get_nowait() == {"event": "chat.final", "replay": True}
+    assert queue.empty()
 
 
 def test_live_window_evicts_oldest_distinct_frame_for_all_viewers() -> None:
