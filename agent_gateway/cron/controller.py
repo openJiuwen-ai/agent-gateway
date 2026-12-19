@@ -728,7 +728,6 @@ class CronController:
                 user_id=user_id,
             )
             model_selection = None
-            mcp = None
             credential_ref = ""
         else:
             group_id = normalize_tenant_id(params.get("group_id"))
@@ -783,10 +782,12 @@ class CronController:
                 if model_source == CRON_MODEL_SOURCE_LOGIN
                 else ""
             )
-            # mcp：会话级 MCP 选择，随 job 落库；调度执行时注入 chat.send 的
-            # ``mcp`` 字段走 AgentServer 的 reconcile_session_mcp。只做类型
-            # 规范化（strip/去空/去重），不校验存在性（断连后 job 应降级运行）。
-            mcp = normalize_cron_job_mcp(params.get("mcp"))
+
+        # mcp：会话级 MCP 选择，随 job 落库；调度执行时注入 chat.send 的
+        # ``mcp`` 字段走 AgentServer 的 reconcile_session_mcp。只做类型
+        # 规范化（strip/去空/去重），不校验存在性（断连后 job 应降级运行）。
+        # 企业版与个人版同样落库，保证定时任务执行会话能挂上创建时选中的连接器。
+        mcp = normalize_cron_job_mcp(params.get("mcp"))
 
         targets = self._normalize_targets(raw_targets)
 
@@ -945,7 +946,6 @@ class CronController:
 
             patch.pop("credential_ref", None)
             patch.pop("model_selection", None)
-            patch.pop("mcp", None)
             if "model_name" in patch:
                 patch["model_name"] = await resolve_enterprise_cron_model(
                     patch.get("model_name"),
@@ -994,8 +994,9 @@ class CronController:
                     catalog=RemoteModelCatalog(remote_model_rows)
                 ).resolve(selection)
                 patch["_model_selection_remote_validated"] = True
-        if not enterprise and "mcp" in patch:
+        if "mcp" in patch:
             # 显式传 null/[] 归 None（清除选择，执行时回到全局默认集）。
+            # 企业版与个人版同样保留会话级 MCP 选择。
             patch["mcp"] = normalize_cron_job_mcp(patch.get("mcp"))
         if "targets" in patch:
             patch["targets"] = self._normalize_targets(patch["targets"])
