@@ -139,12 +139,13 @@ class UserPreferenceService:
         try:
             await store.create(USER_PREFERENCE_STORE, record)
         except Exception:  # noqa: BLE001
-            # 写库失败不挡本次返回；不缓存未确认写入的偏好，下次查询重试。
+            # user_id 唯一约束裁决并发创建；写入结果未知时也只缓存回读到的值。
             logger.info(
                 "[UserPreference] insert-if-absent raced or failed user_id=%s",
                 user_id,
                 exc_info=True,
             )
+            await self._read_stored_language(store, user_id)
         else:
             self._cache.put(user_id, language, touch=True)
 
