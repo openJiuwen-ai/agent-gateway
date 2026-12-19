@@ -6,27 +6,35 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from agent_gateway.config.user_preference.cache import UserPreferenceCache
 from agent_gateway.config.user_preference.constants import DEFAULT_USER_ID
 from agent_gateway.config.user_preference.service import UserPreferenceService
+from agent_gateway.storage.errors import DuplicateRecordError
 
 
 class _FakeStore:
     def __init__(self) -> None:
         self.rows: dict[str, dict[str, Any]] = {}
+        self.reads: list[str] = []
 
     async def ensure_ready(self) -> None:
         return None
 
     async def get(self, name: str, key: dict[str, Any]) -> dict[str, Any] | None:
         assert name == "user_preference"
-        return self.rows.get(str(key.get("user_id") or ""))
+        uid = key["user_id"]
+        self.reads.append(uid)
+        return self.rows.get(uid)
 
     async def create(self, name: str, record: dict[str, Any]) -> dict[str, Any]:
+        assert name == "user_preference"
         uid = str(record["user_id"])
+        if uid in self.rows:
+            raise DuplicateRecordError(uid)
         self.rows[uid] = dict(record)
         return dict(record)
 
@@ -92,7 +100,11 @@ async def test_get_language_materializes_from_cluster_default(monkeypatch):
 
     assert await svc.get_language("alice") == "zh"
     assert store.rows["alice"]["preferred_language"] == "zh"
-    assert store.rows["alice"].get("created_at") is not None
+    assert store.rows["alice"]["revision"] == 1
+    assert store.rows["alice"]["extras"] is None
+    assert store.rows["alice"]["created_at"] == store.rows["alice"]["updated_at"]
+    assert await svc.get_language("alice") == "zh"
+    assert store.reads == ["alice", DEFAULT_USER_ID]
 
     store.rows[DEFAULT_USER_ID]["preferred_language"] = "en"
     cache.clear()
@@ -125,12 +137,34 @@ async def test_get_language_materialize_failure_still_returns(monkeypatch):
     )
     monkeypatch.setattr(svc, "_yaml_fallback_language", lambda: "en")
 
-    async def boom(*_a, **_k):
-        raise RuntimeError("db down")
-
-    monkeypatch.setattr(svc, "_db_insert_if_absent", boom)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "create", AsyncMock(side_effect=RuntimeError("db down")))
+        assert await svc.get_language("bob") == "en"
+        assert "bob" not in store.rows
     assert await svc.get_language("bob") == "en"
-    assert "bob" not in store.rows
+    assert store.rows["bob"]["preferred_language"] == "en"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_error", [True, False])
+async def test_unreadable_or_invalid_preference_does_not_trigger_create(monkeypatch, read_error):
+    store = _FakeStore()
+    cache = UserPreferenceCache()
+    cache.put(DEFAULT_USER_ID, "zh")
+    svc = UserPreferenceService(cache=cache)
+    monkeypatch.setattr("agent_gateway.config.user_preference.service.get_persistent_store", lambda: store)
+    if read_error:
+        monkeypatch.setattr(store, "get", AsyncMock(side_effect=RuntimeError("read failed")))
+    else:
+        store.rows["bob"] = {"user_id": "bob", "preferred_language": "invalid"}
+    create = AsyncMock(wraps=store.create)
+    monkeypatch.setattr(store, "create", create)
+
+    assert await svc.get_language("bob") == "zh"
+    create.assert_not_awaited()
+    assert cache.get("bob") is None
+    if not read_error:
+        assert store.reads == ["bob"]
 
 
 @pytest.mark.asyncio
@@ -165,6 +199,29 @@ async def test_upsert_user_and_default(monkeypatch):
     assert await svc.upsert_default_language("en") == "en"
     assert store.rows[DEFAULT_USER_ID]["preferred_language"] == "en"
     assert cache.get(DEFAULT_USER_ID) == "en"
+
+
+@pytest.mark.asyncio
+async def test_upsert_recreates_deleted_preference_with_initial_revision(monkeypatch):
+    store = _FakeStore()
+    svc = UserPreferenceService(cache=UserPreferenceCache())
+    monkeypatch.setattr("agent_gateway.config.user_preference.service.get_persistent_store", lambda: store)
+    await svc.upsert_default_language("en", extras={"theme": "light"})
+    await svc.upsert_default_language("zh")
+    assert store.rows[DEFAULT_USER_ID]["extras"] == {"theme": "light"}
+    assert store.rows[DEFAULT_USER_ID]["revision"] == 2
+
+    async def delete_before_update(name, key, updates):
+        del store.rows[key["user_id"]]
+        return None
+
+    monkeypatch.setattr(store, "update", delete_before_update)
+    await svc.upsert_default_language("en", extras={"theme": "dark"})
+    recreated = store.rows[DEFAULT_USER_ID]
+    assert recreated["preferred_language"] == "en"
+    assert recreated["extras"] == {"theme": "dark"}
+    assert recreated["revision"] == 1
+    assert recreated["created_at"] == recreated["updated_at"]
 
 
 @pytest.mark.asyncio
