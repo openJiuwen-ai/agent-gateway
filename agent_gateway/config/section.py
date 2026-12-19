@@ -285,14 +285,16 @@ class SectionDocumentRepository:
             document = edit(self._codec.from_record(row))
             expected = revision_of(row)
             if replace and expected is None:
-                await self._store.delete(self._store_name, self._row_key(row))
+                deleted = await self._store.delete(self._store_name, self._row_key(row))
+                if not deleted:
+                    raise RevisionConflictError(f"{self._store_name} changed before replacement")
                 return await self._create(document)
             return await self._update_snapshot(
                 document, row, expected_revision=expected, clear_absent=replace
             )
 
-        # 轮询表整段替换不自动覆盖并发修改，由调用方处理版本冲突。
-        if replace and self._store_name in POLL_REVISION_TABLES:
+        # 日志 YAML 与数据库共用名称，只有数据库轮询表替换需要向调用方报告版本冲突。
+        if replace and self._store_name in POLL_REVISION_TABLES and not isinstance(self._codec, YamlSectionCodec):
             return await once()
         return await retry_on_revision_conflict(once)
 
