@@ -7,9 +7,11 @@ import asyncio
 import base64
 import json
 import mimetypes
+from collections.abc import Mapping
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
+import anyio
 from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
@@ -17,6 +19,7 @@ from agent_gateway.channel_manager.web.container_file_http import (
     _DOCUMENT_INLINE_CSP,
     _VERIFIED_ASSET_TOKEN_KIND,
     _decode_download_token_payload,
+    _status_for_transfer_code,
     serve_verified_download,
 )
 from agent_gateway.common.attachment_safety import safe_upload_filename
@@ -120,8 +123,84 @@ async def require_user_plane(request: Request) -> None:
         raise UserPlaneRejected(verdict)
 
 
+class _EnterpriseFileResponse(StreamingResponse):
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+async def _enterprise_read_content(request: Request, result) -> Response:
+    from agent_gateway.extensions_v2.business_models import FileRead
+    from agent_gateway.extensions_v2.business_streams import ManagedStream
+
+    if not isinstance(result, FileRead) or not isinstance(result.content, (bytes, ManagedStream)):
+        return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
+    content = result.content
+    streaming = False
+    try:
+        try:
+            metadata = result.metadata
+            if not isinstance(metadata, Mapping):
+                raise ValueError("invalid metadata")
+            raw_headers = metadata.get("headers", {})
+            if not isinstance(raw_headers, Mapping):
+                raise ValueError("invalid headers")
+            status = metadata.get("status_code", 200)
+            if isinstance(status, bool):
+                raise ValueError("invalid status")
+            status = int(status)
+            if status < 100 or status > 599:
+                raise ValueError("invalid status")
+            media_type = metadata.get("media_type", "application/octet-stream")
+            if not isinstance(media_type, str):
+                raise ValueError("invalid media type")
+            headers = {
+                name.lower(): str(value) for name, value in raw_headers.items()
+                if str(name).lower() in {
+                    "content-range", "accept-ranges", "content-length", "content-type",
+                    "content-disposition", "content-security-policy",
+                }
+            }
+            headers["cache-control"] = "no-store"
+            headers["x-content-type-options"] = "nosniff"
+            headers.setdefault("content-security-policy", "sandbox")
+            if request.method == "HEAD" or status in (204, 304, 416):
+                if isinstance(content, bytes):
+                    headers.setdefault("content-length", str(len(content)))
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            if isinstance(content, bytes):
+                return Response(content, status_code=status, headers=headers, media_type=media_type)
+            response = _EnterpriseFileResponse(content, status_code=status, headers=headers, media_type=media_type)
+            streaming = True
+            return response
+        except (TypeError, ValueError, AttributeError):
+            return JSONResponse({"error": "invalid file result"}, status_code=502)
+    finally:
+        if isinstance(content, ManagedStream) and not streaming:
+            with anyio.CancelScope(shield=True):
+                await content.aclose()
+
+
+async def _enterprise_read_result(request: Request, result) -> Response:
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    if isinstance(result, Rejected):
+        return JSONResponse(
+            {"error": "file_read_rejected", "code": result.code},
+            status_code=_status_for_transfer_code(result.code),
+        )
+    return await _enterprise_read_content(request, result)
+
+
 async def serve_presigned_download(request: Request, url: str, identity: dict) -> Response:
-    """Proxy OBS's signed GET; no Gateway/AgentServer shared signing key."""
+    """Proxy OBS's signed GET inside the typed file boundary."""
+    from agent_gateway.extensions_v2.business_models import BusinessContext, FileInput, FileRead, Rejected
+    from agent_gateway.extensions_v2.business_runtime import invoke_business
+    from agent_gateway.extensions_v2.business_streams import wrap_stream
+
     try:
         store = AttachmentStore.from_env()
         tenant = build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"])
@@ -133,105 +212,151 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         _audit_file_download(request, success=False, message="object_store_unavailable")
         return JSONResponse({"error": "object_store_unavailable"}, status_code=503)
 
-    transport = _obs_http_client()
-    upstream = None
-    closed = False
+    failure_audited = False
 
-    def close():
-        nonlocal closed
-        if closed:
-            return
-        closed = True
+    def audit_failure(message: str) -> None:
+        nonlocal failure_audited
+        _audit_file_download(request, success=False, message=message)
+        failure_audited = True
+
+    async def native(value):
+        if value.operation not in {"read", "download"} or value.target is not None or value.content is not None:
+            return Rejected("INVALID_ARGUMENT")
+        current_url, current_key = url, key
+        if value.path != key:
+            try:
+                current_key = store.download_key(value.path, tenant)
+                current_url = value.path
+            except (ValueError, TypeError, KeyError):
+                return Rejected("FORBIDDEN")
+        range_header = value.options.get("range", "")
+        if not isinstance(range_header, str):
+            return Rejected("INVALID_ARGUMENT")
+        transport = _obs_http_client()
+        upstream = None
+        closed = False
+
+        def close():
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            try:
+                if upstream is not None:
+                    try:
+                        upstream.close()
+                    finally:
+                        upstream.release_conn()
+            finally:
+                transport.clear()
+
+        async def open_upstream(headers):
+            nonlocal upstream
+            pending = asyncio.create_task(asyncio.to_thread(
+                transport.request, "GET", current_url, headers=headers,
+                redirect=False, preload_content=False,
+            ))
+            try:
+                upstream = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                upstream = await pending
+                close()
+                raise
+
+        retained = False
         try:
-            if upstream is not None:
+            headers = {"Range": range_header} if range_header else {}
+            if request.method == "HEAD" and not range_header:
+                headers["Range"] = "bytes=0-0"
+            await open_upstream(headers)
+            if request.method == "HEAD" and not range_header and upstream.status == 416:
                 try:
                     upstream.close()
                 finally:
                     upstream.release_conn()
+                upstream = None
+                await open_upstream({})
+            if upstream.status not in {200, 206}:
+                code = {403: "FORBIDDEN", 404: "NOT_FOUND", 410: "GONE", 416: "RANGE_NOT_SATISFIABLE"}.get(
+                    upstream.status, "INTERNAL_ERROR",
+                )
+                audit_failure("obs_download_failed")
+                return Rejected(code)
+            session_id = request.query_params.get("session_id")
+            if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
+                audit_failure("download_context_mismatch")
+                return Rejected("FORBIDDEN")
+            object_name = current_key.rsplit("/", 1)[-1]
+            display_name = safe_upload_filename(request.query_params.get("name") or object_name, fallback="download")
+            mime = mimetypes.guess_type(object_name)[0] or "application/octet-stream"
+            inline = request.query_params.get("inline", "").lower() in {"1", "true"}
+            is_document = mime in ("text/html", "application/xhtml+xml")
+            safe_inline = ((mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
+                           or is_document)
+            disposition = "inline" if inline and safe_inline else "attachment"
+            response_headers = {
+                "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
+                "Accept-Ranges": "bytes", "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": _DOCUMENT_INLINE_CSP if inline and is_document else "sandbox",
+            }
+            for name in ("Content-Length", "Content-Range"):
+                if upstream.headers.get(name):
+                    response_headers[name] = upstream.headers[name]
+
+            class Source:
+                async def __aiter__(self):
+                    try:
+                        while True:
+                            data = await asyncio.to_thread(upstream.read, 65536)
+                            if not data:
+                                break
+                            yield data
+                    finally:
+                        close()
+
+                async def aclose(self):
+                    close()
+
+            content = wrap_stream(Source())
+            retained = True
+            return FileRead(content, {"status_code": upstream.status, "headers": response_headers, "media_type": mime})
         finally:
-            transport.clear()
+            if not retained:
+                close()
 
     try:
-        range_header = request.headers.get("range", "")
-        headers = {"Range": range_header} if range_header else {}
-        # OBS signs a GET, not a HEAD. Probe one byte without downloading the file.
-        if request.method == "HEAD" and not range_header:
-            headers["Range"] = "bytes=0-0"
-        upstream = await asyncio.to_thread(
-            transport.request, "GET", url, headers=headers,
-            redirect=False, preload_content=False,
+        result = await invoke_business(
+            "gateway.southbound_file",
+            FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                                      tenant_id=tenant, session_id=request.query_params.get("session_id")),
+                      "download", key, options={"range": request.headers.get("range", "")}),
+            native,
         )
-        if request.method == "HEAD" and not range_header and upstream.status == 416:
-            # Empty objects cannot satisfy bytes=0-0; their ordinary GET is valid.
-            try:
-                upstream.close()
-            finally:
-                upstream.release_conn()
-            upstream = await asyncio.to_thread(
-                transport.request, "GET", url, headers={},
-                redirect=False, preload_content=False,
-            )
-        if upstream.status not in {200, 206}:
-            status = upstream.status if upstream.status in {403, 404, 410, 416} else 502
-            close()
-            _audit_file_download(request, success=False, message="obs_download_failed")
-            return JSONResponse({"error": "obs_download_failed"}, status_code=status)
-        session_id = request.query_params.get("session_id")
-        if session_id and upstream.headers.get("x-amz-meta-session-id") != session_id:
-            close()
-            _audit_file_download(request, success=False, message="download_context_mismatch")
-            return JSONResponse({"error": "download_context_mismatch"}, status_code=403)
-        # mime 从可信对象名（签名 URL 验证过的真实对象 key 末段）推导，不信客户端可控的
-        # ?name=，否则 ?name=x.html 可把任意文本产物伪装成可执行 HTML（越权放大）。
-        object_name = key.rsplit("/", 1)[-1]
-        display_name = safe_upload_filename(
-            request.query_params.get("name") or object_name,
-            fallback="download",
-        )
-        mime = mimetypes.guess_type(object_name)[0] or "application/octet-stream"
-        inline = request.query_params.get("inline", "").lower() in {"1", "true"}
-        is_document = mime in ("text/html", "application/xhtml+xml")
-        safe_inline = (
-            (mime.startswith(("image/", "audio/", "video/")) and mime != "image/svg+xml")
-            or is_document
-        )
-        disposition = "inline" if inline and safe_inline else "attachment"
-        sandbox_csp = _DOCUMENT_INLINE_CSP if inline and is_document else "sandbox"
-        response_headers = {
-            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(display_name, safe='')}",
-            "Accept-Ranges": "bytes", "Cache-Control": "no-store",
-            "X-Content-Type-Options": "nosniff", "Content-Security-Policy": sandbox_csp,
-        }
-        for key in ("Content-Length", "Content-Range"):
-            if upstream.headers.get(key):
-                response_headers[key] = upstream.headers[key]
-        status = upstream.status
-        if request.method == "HEAD":
-            close()
-            return Response(status_code=status, headers=response_headers, media_type=mime)
     except Exception:
-        close()
         _audit_file_download(request, success=False, message="obs_download_failed")
         return JSONResponse({"error": "obs_download_failed"}, status_code=502)
-
-    async def stream():
-        try:
-            while True:
-                data = await asyncio.to_thread(upstream.read, 65536)
-                if not data:
+    from agent_gateway.extensions_v2.business_models import Rejected as _Rejected
+    if isinstance(result, _Rejected):
+        if not failure_audited:
+            _audit_file_download(request, success=False, message="obs_download_failed")
+    else:
+        metadata = getattr(result, "metadata", {}) or {}
+        headers = metadata.get("headers", {}) if isinstance(metadata, Mapping) else {}
+        disposition = ""
+        if isinstance(headers, Mapping):
+            for name, value in headers.items():
+                if str(name).lower() == "content-disposition":
+                    disposition = str(value)
                     break
-                yield data
-        finally:
-            close()
-
-    _audit_file_download(
-        request,
-        success=True,
-        filename=display_name,
-        message="file_download",
-        preview=(disposition == "inline"),
-    )
-    return StreamingResponse(stream(), status_code=status, headers=response_headers, media_type=mime)
+        display_name = ""
+        if "filename*=UTF-8''" in disposition:
+            display_name = unquote(disposition.split("filename*=UTF-8''", 1)[1])
+        _audit_file_download(
+            request, success=True, filename=display_name, message="file_download",
+            preview=disposition.startswith("inline"),
+        )
+    return await _enterprise_read_result(request, result)
 
 
 def register_enterprise_file_routes(app: FastAPI, channel) -> None:
@@ -259,31 +384,61 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")) or not session_id or not path:
             return JSONResponse({"error": "upload_identity_session_path_required"}, status_code=400)
 
-        async def read_chunk(offset: int, limit: int):
-            ok, result = await fetch_agent_unary(
-                agent_client=getattr(channel, "agent_client", None),
-                req_method=ReqMethod.FILE_READ_UPLOAD_CHUNK,
-                params={"path": path, "offset": offset, "limit": limit},
-                metadata=apply_routing_metadata(None, identity),
-                session_id=session_id, user_id=identity["user_id"],
-                channel_id=channel.channel_id, label="file.read_upload_chunk",
-            )
-            if not ok:
-                code = str(result.get("code") or "SERVICE_UNAVAILABLE")
-                return _error_json(
-                    error="upload read failed", code=code,
-                    status_code=503 if code == "SERVICE_UNAVAILABLE" else None,
-                )
-            decoded = _decode_verified_chunk(
-                result, expected_offset=offset, expected_limit=limit
-            )
-            if decoded is not None:
-                return decoded
-            return JSONResponse(
-                {"error": "invalid_upload_response"}, status_code=502
-            )
+        from agent_gateway.extensions_v2.business_models import BusinessContext, FileInput, FileRead, Rejected
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+        from agent_gateway.extensions_v2.business_streams import wrap_stream
 
-        return await serve_file_chunks(request, read_chunk, inline_media_by_default=True)
+        async def native(value):
+            if value.operation not in {"read", "download"} or value.target is not None or value.content is not None:
+                return Rejected("INVALID_ARGUMENT")
+            if not isinstance(value.path, str) or not value.path or "\x00" in value.path:
+                return Rejected("INVALID_ARGUMENT")
+            range_header = value.options.get("range", "")
+            if not isinstance(range_header, str):
+                return Rejected("INVALID_ARGUMENT")
+
+            async def read_chunk(offset: int, limit: int):
+                ok, result = await fetch_agent_unary(
+                    agent_client=getattr(channel, "agent_client", None),
+                    req_method=ReqMethod.FILE_READ_UPLOAD_CHUNK,
+                    params={"path": value.path, "offset": offset, "limit": limit},
+                    metadata=apply_routing_metadata(None, identity),
+                    session_id=session_id, user_id=identity["user_id"],
+                    channel_id=channel.channel_id, label="file.read_upload_chunk",
+                )
+                if not ok:
+                    code = str(result.get("code") or "SERVICE_UNAVAILABLE")
+                    return _error_json(error="upload read failed", code=code,
+                                       status_code=503 if code == "SERVICE_UNAVAILABLE" else None)
+                decoded = _decode_verified_chunk(result, expected_offset=offset, expected_limit=limit)
+                if decoded is not None:
+                    return decoded
+                return JSONResponse({"error": "invalid_upload_response"}, status_code=502)
+
+            scope = dict(request.scope)
+            scope["headers"] = [(name, content) for name, content in request.scope["headers"] if name.lower() != b"range"]
+            if range_header:
+                scope["headers"].append((b"range", range_header.encode("latin-1")))
+            response = await serve_file_chunks(Request(scope), read_chunk, inline_media_by_default=True)
+            if isinstance(response, JSONResponse):
+                payload = json.loads(response.body)
+                return Rejected(str(payload.get("code") or "INTERNAL_ERROR"))
+            content = wrap_stream(response.body_iterator) if isinstance(response, StreamingResponse) else response.body
+            return FileRead(content, {"status_code": response.status_code, "headers": dict(response.headers),
+                                      "media_type": response.media_type})
+
+        try:
+            result = await invoke_business(
+                "gateway.southbound_file",
+                FileInput(BusinessContext(protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                                          tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
+                                          session_id=session_id),
+                          "read", path, options={"range": request.headers.get("range", "")}),
+                native,
+            )
+        except Exception:
+            return JSONResponse({"error": "upload_read_failed"}, status_code=502)
+        return await _enterprise_read_result(request, result)
 
     @router.post("/file-api/upload-obs")
     async def upload(request: Request) -> JSONResponse:
@@ -325,9 +480,40 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             return JSONResponse(
                 {"ok": False, "error": "invalid_upload"}, status_code=400
             )
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, FileInput, FileWritten, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        async def native(value):
+            if not isinstance(value, FileInput):
+                return Rejected("INVALID_ARGUMENT", "invalid file input")
+            if value.operation != "write":
+                return Rejected("INVALID_ARGUMENT", "unsupported upload operation")
+            if not isinstance(value.path, str) or not isinstance(value.content, bytes):
+                return Rejected("INVALID_ARGUMENT", "invalid upload")
+            if not value.content or len(value.content) > MAX_FILE_BYTES or value.target is not None:
+                return Rejected("INVALID_ARGUMENT", "invalid upload")
+            final_name = safe_upload_filename(value.path, fallback="upload")
+            try:
+                store = AttachmentStore.from_env()
+                uploaded = await asyncio.to_thread(store.upload, value.content, final_name, prefix)
+            except Exception:
+                return Rejected("SERVICE_UNAVAILABLE", "object store unavailable")
+            return FileWritten(final_name, uploaded)
+
         try:
-            store = AttachmentStore.from_env()
-            result = await asyncio.to_thread(store.upload, content, filename, prefix)
+            result = await invoke_business(
+                "gateway.southbound_file",
+                FileInput(
+                    BusinessContext(
+                        protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                        tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
+                    ),
+                    "write", filename, content,
+                ),
+                native,
+            )
         except Exception:
             # Never return object-store credentials, signed URLs or upstream error details.
             _audit_file_upload(
@@ -337,10 +523,24 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             return JSONResponse(
                 {"ok": False, "error": "object_store_unavailable"}, status_code=503
             )
+        if isinstance(result, Rejected):
+            if result.code == "SERVICE_UNAVAILABLE":
+                message, error, status = "object_store_unavailable", "object_store_unavailable", 503
+            elif result.code == "FORBIDDEN":
+                message, error, status = "upload_rejected", "forbidden_upload", 403
+            else:
+                message, error, status = "upload_rejected", "invalid_upload", 400
+            _audit_file_upload(
+                success=False, user_id=user_id, filename=filename, message=message,
+            )
+            return JSONResponse({"ok": False, "error": error}, status_code=status)
+        if not isinstance(result, FileWritten):
+            _audit_file_upload(success=False, user_id=user_id, filename=filename, message="invalid_upload_result")
+            return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
         _audit_file_upload(
             success=True, user_id=user_id, filename=filename, message="uploaded",
         )
-        return JSONResponse({"ok": True, **result})
+        return JSONResponse({**result.metadata, "ok": True})
 
     @router.delete("/file-api/upload-obs")
     async def remove_upload(request: Request) -> JSONResponse:
@@ -363,16 +563,57 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             prefix = object_prefix(
                 identity["group_id"], identity["bot_id"], identity["user_id"]
             )
-            store = AttachmentStore.from_env()
-            await asyncio.to_thread(store.remove_upload, payload["url"], prefix)
         except (ValueError, TypeError):
             return JSONResponse(
                 {"ok": False, "error": "invalid_upload"}, status_code=400
+            )
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, FileInput, FileMutation, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        async def native(value):
+            if not isinstance(value, FileInput):
+                return Rejected("INVALID_ARGUMENT", "invalid file input")
+            if value.operation != "delete":
+                return Rejected("INVALID_ARGUMENT", "unsupported upload operation")
+            if not isinstance(value.path, str) or not value.path or len(value.path) > 16384:
+                return Rejected("INVALID_ARGUMENT", "invalid upload URL")
+            if value.content is not None or value.target is not None:
+                return Rejected("INVALID_ARGUMENT", "invalid delete input")
+            try:
+                store = AttachmentStore.from_env()
+                await asyncio.to_thread(store.remove_upload, value.path, prefix)
+            except (ValueError, TypeError):
+                return Rejected("INVALID_ARGUMENT", "invalid upload URL")
+            except Exception:
+                return Rejected("SERVICE_UNAVAILABLE", "object store unavailable")
+            return FileMutation(value.path, "delete")
+
+        try:
+            result = await invoke_business(
+                "gateway.southbound_file",
+                FileInput(
+                    BusinessContext(
+                        protocol="http", phase="southbound_file", principal_id=identity["user_id"],
+                        tenant_id=build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"]),
+                    ),
+                    "delete", payload["url"],
+                ),
+                native,
             )
         except Exception:
             return JSONResponse(
                 {"ok": False, "error": "object_store_unavailable"}, status_code=503
             )
+        if isinstance(result, Rejected):
+            if result.code == "SERVICE_UNAVAILABLE":
+                return JSONResponse({"ok": False, "error": "object_store_unavailable"}, status_code=503)
+            if result.code == "FORBIDDEN":
+                return JSONResponse({"ok": False, "error": "forbidden_upload"}, status_code=403)
+            return JSONResponse({"ok": False, "error": "invalid_upload"}, status_code=400)
+        if not isinstance(result, FileMutation) or result.operation != "delete":
+            return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
         return JSONResponse({"ok": True})
 
     @router.api_route("/file-api/download", methods=["GET", "HEAD"])
