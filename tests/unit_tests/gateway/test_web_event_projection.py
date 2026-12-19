@@ -123,8 +123,12 @@ async def test_projection_failures_fail_closed(boundary, mode, monkeypatch):
     if mode == "raise":
         from agent_gateway.extensions_v2 import business_runtime
 
-        async def boom(*args, **kwargs):
-            raise RuntimeError("boom")
+        original = business_runtime.invoke_business
+
+        async def boom(name, *args, **kwargs):
+            if name == "gateway.event_project":
+                raise RuntimeError("boom")
+            return await original(name, *args, **kwargs)
 
         monkeypatch.setattr(business_runtime, "invoke_business", boom)
     else:
@@ -157,3 +161,51 @@ async def test_projection_source_payload_is_isolated(boundary):
     assert seen[0]["payload"] is not message.payload
     assert set(seen[0]) == {"id", "type", "channel_id", "session_id", "event_type", "payload"}
     assert projected[0]["payload"]["content"] == "mutated"
+
+
+@pytest.mark.parametrize("mode", ["drop", "empty"])
+async def test_delivery_decision_suppresses_projection(boundary, mode):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan
+
+    channel, bus = boundary
+    seen = []
+
+    async def delivery(event, ops, next_handler):
+        seen.append((event.event_input.context.phase, event.event_input.event))
+        return Dropped() if mode == "drop" else DeliveryPlan(())
+    projected_delivery = []
+
+    async def projection(event, ops, next_handler):
+        projected_delivery.append(event.event_input.event)
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    bus.register_event_handler("gateway.event_project", projection, {})
+    assert await channel._project_web_frames(_message(), (_frame(),)) == []
+    assert seen == [("delivery_decide", "chat.delta")]
+    assert not projected_delivery
+
+
+async def test_delivery_decision_invalid_result_fails_closed(boundary):
+    channel, bus = boundary
+
+    async def delivery(event, ops, next_handler):
+        return object()
+
+    bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    assert await channel._project_web_frames(_message(), (_frame(),)) == []
+
+
+async def test_delivery_decision_keeps_matching_target(boundary):
+    channel, bus = boundary
+    seen = []
+
+    async def delivery(event, ops, next_handler):
+        seen.append((event.event_input.context.phase, event.event_input.targets))
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    assert await channel._project_web_frames(_message(), (_frame(),)) == [_frame()]
+    phase, targets = seen[0]
+    assert phase == "delivery_decide"
+    assert [target.protocol for target in targets] == ["web"]
