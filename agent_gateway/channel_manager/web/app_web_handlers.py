@@ -540,6 +540,7 @@ _FORWARD_REQ_METHODS = frozenset({
     "command.goal",
     "command.btw",
     "command.compact",
+    "command.compact.status",
     "command.mcp",
     "chat.send",
     "chat.interrupt",
@@ -779,6 +780,7 @@ _FORWARD_NO_LOCAL_HANDLER_METHODS = frozenset({
     "command.goal",
     "command.btw",
     "command.compact",
+    "command.compact.status",
     "command.mcp",
     "team.snapshot",
     "team.history.get",
@@ -4173,6 +4175,14 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 list_builtin_commands,
             )
             payload = list_builtin_commands(params if isinstance(params, dict) else {})
+            from agent_gateway.enterprise import is_enterprise
+            if is_enterprise():
+                from agent_gateway.channel_manager.web.slash_command_guard import (
+                    filter_commands_for_enterprise,
+                )
+                payload = await filter_commands_for_enterprise(
+                    payload, params if isinstance(params, dict) else {}
+                )
             await channel.send_response(ws, req_id, ok=True, payload=payload)
         except Exception as e:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")

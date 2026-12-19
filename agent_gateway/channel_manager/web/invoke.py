@@ -11,6 +11,9 @@ from typing import Any
 
 from e2a.message import Message
 
+from agent_gateway.channel_manager.web.slash_command_guard import (
+    enterprise_slash_command_denial,
+)
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
 from agent_gateway.common.protocol_methods import (
     SKILL_UPLOAD_FINALIZE,
@@ -95,6 +98,7 @@ async def dispatch_changed_local_request(channel: Any, user_message: Message) ->
 # merge ``metadata.routing`` into the handler params copy (not Message.params).
 _LOCAL_ROUTING_IDENTITY_PREFIXES = ("cron.", "workspace.")
 _LOCAL_ROUTING_IDENTITY_METHODS = frozenset({
+    "commands.list",
     "models.list",
     "project.get_sessions",
     "project.get_cron_sessions",
@@ -268,6 +272,23 @@ async def dispatch_web_request(
         )
         return
 
+    denial = await enterprise_slash_command_denial(
+        method=method,
+        metadata=user_message.metadata if isinstance(user_message.metadata, dict) else None,
+    )
+    if denial is not None:
+        error, code = denial
+        logger.warning(
+            "[WebChannel] slash command denied method=%s request_id=%s code=%s",
+            method,
+            request_id,
+            code,
+        )
+        await channel.send_response(
+            outbound, request_id, ok=False, error=error, code=code,
+        )
+        return
+
     if is_enterprise_write_forbidden(method):
         await channel.send_response(
             outbound, request_id, ok=False,
@@ -311,6 +332,9 @@ async def dispatch_web_request(
             user_message.metadata,
             override=True,
         )
+    if method == "commands.list" and agent_template_id:
+        # 命令目录按 Agent 模板过滤：展示身份同样只合并进本地 handler 调用副本。
+        handler_params = {**handler_params, "agent_template_id": agent_template_id}
     handler_already_called = handler_before_called
     if not handler_already_called and method in _HANDLER_BEFORE_CALLBACK_METHODS and handler is not None:
         handler_already_called = await _invoke_handler(

@@ -258,6 +258,7 @@ def _envelope_from_res(
         "METHOD_NOT_FOUND": 404,
         "CONFLICT": 409,
         "TIMEOUT": 504,
+        "AGENT_SERVER_TIMEOUT": 504,
         "SERVICE_UNAVAILABLE": 503,
         "WORKSPACE_QUOTA_EXCEEDED": 403,
         "SKILL_UPLOAD_FEATURE_RETIRED": 403,
