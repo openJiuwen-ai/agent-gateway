@@ -4,6 +4,7 @@ import asyncio
 import json
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -31,6 +32,148 @@ async def business_bus(monkeypatch):
     runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
     monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
     return bus
+
+
+async def test_business_identity_takeover_and_binding_rewrite(tmp_path, monkeypatch, business_bus):
+    from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
+
+    app, host, store = make_app(tmp_path)
+    auth = AsyncMock(side_effect=AssertionError("identity native must not run"))
+    monkeypatch.setattr(Channel, "authenticate_handshake", auth)
+    claimed = Mock(wraps=store.claim)
+    monkeypatch.setattr(store, "claim", claimed)
+    seen = []
+
+    async def identity(event, ops, next_handler):
+        assert "Bearer" not in repr(event.event_input)
+        return ResolvedPrincipal("replacement", tenant_id="tenant", provenance="custom")
+
+    async def admission(event, ops, next_handler):
+        assert event.event_input.context.principal_id == "replacement"
+        assert event.event_input.context.tenant_id == "tenant"
+        assert event.event_input.context.provenance == "custom"
+        claimed.assert_not_called()
+        return await next_handler(event)
+
+    async def binding(event, ops, next_handler):
+        from openjiuwen.core.events import Event
+        value = replace(event.event_input, session_id="selected-session")
+        result = await next_handler(Event(event.event_type, value))
+        assert await next_handler(Event(event.event_type, value)) == result
+        seen.append(result)
+        return result
+
+    host.records["selected-session"] = []
+    business_bus.register_event_handler("gateway.identity_resolve", identity, {})
+    business_bus.register_event_handler("gateway.admission_decide", admission, {})
+    business_bus.register_event_handler("gateway.session_bind_decide", binding, {})
+    async with client(app) as http:
+        assert decode(await http.post(RUN_PATH, json=body()))[-1]["type"] == "RUN_FINISHED"
+    auth.assert_not_awaited()
+    assert claimed.call_count == 1
+    assert claimed.call_args.args[0] == "replacement"
+    assert not host.creates
+    assert host.inputs[0][:2] == ("replacement", "selected-session")
+    assert seen[0].session_id == "selected-session"
+
+
+@pytest.mark.parametrize("boundary", ["identity_resolve", "admission_decide", "session_bind_decide"])
+async def test_business_reject_before_claim(tmp_path, monkeypatch, business_bus, boundary):
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    app, host, store = make_app(tmp_path)
+    claimed = Mock(wraps=store.claim)
+    monkeypatch.setattr(store, "claim", claimed)
+
+    async def reject(event, ops, next_handler):
+        return Rejected("FORBIDDEN", "blocked")
+
+    business_bus.register_event_handler("gateway." + boundary, reject, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+    assert response.status_code == 403
+    assert response.json()["code"] == "FORBIDDEN"
+    claimed.assert_not_called()
+    assert not host.creates and not host.inputs
+
+
+async def test_business_session_direct_takeover(tmp_path, business_bus):
+    from agent_gateway.extensions_v2.business_models import BoundSession
+
+    app, host, _ = make_app(tmp_path)
+    host.records["external"] = []
+
+    async def bind(event, ops, next_handler):
+        return BoundSession("external")
+
+    business_bus.register_event_handler("gateway.session_bind_decide", bind, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert events[-1]["type"] == "RUN_FINISHED"
+    assert not host.creates
+    assert host.inputs[0][1] == "external"
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("outcome", ["reject", "raise", "rewrite"])
+async def test_business_binding_commits_only_final_result(tmp_path, business_bus, monkeypatch, existing, outcome):
+    from agent_gateway.extensions_v2.business_models import BoundSession, Rejected
+    from agent_gateway.channel_manager.protocol.ag_ui import http as agui_http
+
+    original_invoke = agui_http.invoke_business
+
+    async def invoke(name, value, native):
+        result = await original_invoke(name, value, native)
+        if outcome == "raise" and name == "gateway.session_bind_decide":
+            raise RuntimeError("binding boundary failed after next")
+        return result
+
+    monkeypatch.setattr(agui_http, "invoke_business", invoke)
+    app, host, store = make_app(tmp_path)
+    if existing:
+        saved = store.claim("alice", "thread", "seed")
+        saved["session_id"] = "original"
+        store.save("alice", "thread", saved, release=True)
+        host.records["original"] = []
+    host.records["replacement"] = []
+    candidate_ids = []
+
+    async def binding(event, ops, next_handler):
+        result = await next_handler(event)
+        candidate_ids.append(result.session_id)
+        with store._db() as db:
+            metadata, active = db.execute(
+                "SELECT metadata, active FROM ag_ui_threads WHERE principal='alice' AND thread_id='thread'"
+            ).fetchone()
+        assert json.loads(metadata)["session_id"] == ("original" if existing else None)
+        assert active
+        with pytest.raises(AGUIError, match="thread is executing"):
+            ThreadStore(store.path).claim("alice", "thread", "concurrent")
+        if outcome == "raise":
+            return result
+        if outcome == "reject":
+            return Rejected("FORBIDDEN", "blocked after next")
+        return BoundSession("replacement")
+
+    business_bus.register_event_handler("gateway.session_bind_decide", binding, {})
+    async with client(app) as http:
+        response = await http.post(RUN_PATH, json=body())
+        if outcome == "rewrite":
+            assert decode(response)[-1]["type"] == "RUN_FINISHED"
+            assert host.inputs[0][1] == "replacement"
+        else:
+            assert response.status_code == (500 if outcome == "raise" else 403)
+            assert not host.inputs
+        duplicate = await http.post(RUN_PATH, json=body())
+        assert duplicate.status_code == 409
+        assert duplicate.json()["code"] == "DUPLICATE_RUN"
+    snapshot = store.claim("alice", "thread", "inspect")
+    assert snapshot["session_id"] == ("replacement" if outcome == "rewrite" else "original" if existing else None)
+    assert not snapshot["blocked"]
+    store.save("alice", "thread", snapshot, release=True)
+    assert len(host.creates) == (0 if existing else 1)
+    assert candidate_ids == (["original"] if existing else ["internal-1"])
+
 
 
 def user(identity="u1", text="hello"):
