@@ -1133,12 +1133,17 @@ class CronController:
                 raise ValueError(
                     "主动推荐定时任务由设置→主动推荐开关控制，不能删除；请到设置关闭开关。"
                 )
-            if delete_sessions:
-                if existing.enabled:
-                    await self._store.update_job(job_id, {"enabled": False})
-                    await self._scheduler.reload()
-                await self._scheduler.stop_job_runs(job_id)
-                await self._scheduler.delete_cron_sessions(job_id, existing.user_id)
+        if delete_sessions:
+            if existing.enabled:
+                await self._store.update_job(job_id, {"enabled": False})
+                await self._scheduler.reload()
+            await self._scheduler.stop_job_runs(job_id)
+            await self._scheduler.delete_cron_sessions(
+                job_id,
+                existing.user_id,
+                group_id=str(getattr(existing, "group_id", "") or "").strip(),
+                bot_id=str(getattr(existing, "bot_id", "") or "").strip(),
+            )
         deleted = await self._store.delete_job(job_id, force=force)
         if deleted:
             await self._scheduler.reload()
