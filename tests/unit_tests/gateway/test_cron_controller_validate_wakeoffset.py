@@ -224,7 +224,7 @@ class TestCreateJobClamp(_PersonalCronClampTest):
         ))
         assert job["wake_offset_seconds"] == 90
         stored = cc.store.create_calls[0]
-        # 个人版保留 mcp（非 None），与企业版 mcp=None 形成对照
+        # 个人版创建保留规范化后的 mcp
         assert stored["mcp"] == ["files"]
 
 
@@ -409,7 +409,7 @@ class TestUpdateJobClamp(_PersonalCronClampTest):
         })
         stored_patch = cc.store.update_calls[0][1]
         assert stored_patch["wake_offset_seconds"] == 90
-        # 个人版保留 mcp（非剥离），与企业版 pop mcp 形成对照
+        # 个人版更新保留规范化后的 mcp
         assert stored_patch["mcp"] == ["files"]
 # ===========================================================================
 
@@ -420,7 +420,7 @@ class TestEnterpriseCreateJobClamp(_EnterpriseCronClampTest):
     企业版与个人版的 clamp 逻辑相同，但前置路径不同：
     - 身份校验：group_id/bot_id/user_id 必须非空（_required_enterprise_tenant_id）
     - 模型校验：resolve_enterprise_cron_model 核对企业库
-    - 副作用：mcp=None、credential_ref=''、model_selection=None
+    - 副作用：credential_ref=''、model_selection=None；mcp 仍按名单落库
     需验证这些差异不阻断 clamp 的正确执行。
     """
 
@@ -470,16 +470,16 @@ class TestEnterpriseCreateJobClamp(_EnterpriseCronClampTest):
 
     @pytest.mark.asyncio
     async def test_ent_clamp_alongside_stripped_fields(self, enterprise_env, frozen_now) -> None:
-        """企业版创建：clamp 执行的同时，mcp=None、credential_ref=''、model_selection=None。"""
+        """企业版创建：clamp 执行的同时保留 mcp，并清空 credential_ref / model_selection。"""
         cc = _make_controller()
         await cc.create_job(self._ent_params(
             cron_expr="*/2 * * * *",
             wake_offset_seconds=999999,
-            mcp=["files"],            # 企业版应忽略 → None
+            mcp=[" files ", "files", ""],
         ))
         stored = cc.store.create_calls[0]
         assert stored["wake_offset_seconds"] == 90
-        assert stored["mcp"] is None
+        assert stored["mcp"] == ["files"]
         assert stored["credential_ref"] == ""
         assert stored["model_selection"] is None
 
@@ -513,7 +513,7 @@ class TestEnterpriseUpdateJobClamp(_EnterpriseCronClampTest):
 
     企业版 update 比个人版更严格：
     - _owns_job 要求 group_id/bot_id/user_id 全部非空且精确匹配
-    - patch 中 mcp/credential_ref/model_selection 被剥离
+    - patch 中 credential_ref/model_selection 被剥离；mcp 仍按名单落库
     需验证身份不匹配时 clamp 不执行，身份匹配时 clamp 正常执行。
     """
 
@@ -581,21 +581,21 @@ class TestEnterpriseUpdateJobClamp(_EnterpriseCronClampTest):
     async def test_ent_update_clamp_alongside_stripped_fields(
         self, enterprise_env, frozen_now
     ) -> None:
-        """企业版更新：clamp 执行的同时，patch 中 mcp/credential_ref 被剥离。"""
+        """企业版更新：clamp 执行的同时保留 mcp，并剥离 credential_ref。"""
         cc = _make_controller()
         job_id = await self._create_ent_job(cc)
         await cc.update_job(
             job_id,
             {
                 "wake_offset_seconds": 999999,
-                "mcp": ["files"],
+                "mcp": [" files ", "files", ""],
                 "credential_ref": "secret",
             },
             **self._ENT_ID,
         )
         stored_patch = cc.store.update_calls[0][1]
         assert stored_patch["wake_offset_seconds"] == 90
-        assert "mcp" not in stored_patch
+        assert stored_patch["mcp"] == ["files"]
         assert "credential_ref" not in stored_patch
 
 
