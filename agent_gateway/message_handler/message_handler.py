@@ -2552,6 +2552,39 @@ class MessageHandler(ABC):
             )
         return True
 
+    def _schedule_session_transition(
+        self,
+        msg: "Message",
+        *,
+        new_sid: str,
+        old_sid: str | None,
+        user_infos: dict[str, Any],
+        channel_id: str,
+        reply_session_id: str | None,
+        channel_type: str,
+    ) -> None:
+        """调度 /new_session 与 /persist 共用的会话切换收尾。
+
+        SessionStart hook 先于旧会话取消通知调度；``reply_session_id`` 由调用方按
+        各自时机取值（/persist 在改写消息之后取新 session_id）。
+        """
+        if self._gateway_hook_handler:
+            asyncio.create_task(
+                self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
+            )
+        asyncio.create_task(
+            self._new_session_cancel_and_notice(
+                NewSessionCancelParams(
+                    user_infos=user_infos,
+                    channel_id=channel_id,
+                    reply_session_id=reply_session_id,
+                    new_sid=new_sid,
+                    old_sid=old_sid,
+                ),
+                msg,
+            )
+        )
+
     async def _handle_channel_control(self, msg: "Message") -> bool:
         r"""处理 \new_session / \mode / \skills 指令.
 
@@ -2634,22 +2667,14 @@ class MessageHandler(ABC):
                     )
                 )
                 return True
-            # 触发 SessionStart hook
-            if self._gateway_hook_handler:
-                asyncio.create_task(
-                    self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
-                )
-            asyncio.create_task(
-                self._new_session_cancel_and_notice(
-                    NewSessionCancelParams(
-                        user_infos=user_infos,
-                        channel_id=ch,
-                        reply_session_id=msg.session_id,
-                        new_sid=new_sid,
-                        old_sid=old_sid,
-                    ),
-                    msg,
-                )
+            self._schedule_session_transition(
+                msg,
+                new_sid=new_sid,
+                old_sid=old_sid,
+                user_infos=user_infos,
+                channel_id=ch,
+                reply_session_id=msg.session_id,
+                channel_type=channel_type,
             )
             return True
         if parsed.action is ParsedControlAction.PERSIST_OK:
@@ -2687,21 +2712,14 @@ class MessageHandler(ABC):
             msg.metadata = dict(msg.metadata or {})
             msg.metadata["persist_session_first_task"] = True
 
-            if self._gateway_hook_handler:
-                asyncio.create_task(
-                    self._gateway_hook_handler.on_session_start(new_sid, source=channel_type)
-                )
-            asyncio.create_task(
-                self._new_session_cancel_and_notice(
-                    NewSessionCancelParams(
-                        user_infos=user_infos,
-                        channel_id=ch,
-                        reply_session_id=msg.session_id,
-                        new_sid=new_sid,
-                        old_sid=old_sid,
-                    ),
-                    msg,
-                )
+            self._schedule_session_transition(
+                msg,
+                new_sid=new_sid,
+                old_sid=old_sid,
+                user_infos=user_infos,
+                channel_id=ch,
+                reply_session_id=msg.session_id,
+                channel_type=channel_type,
             )
             # 与 /review 相同：控制动作已经完成，改写后的正文继续作为首条任务。
             return False
