@@ -97,6 +97,10 @@ _GATEWAY_ONLY: dict[str, str] = {
         "统一资产导入：AgentServer 已提供 POST /assets/import；"
         "协议包尚未登记，Gateway 先行对齐南向 path"
     ),
+    "cron.sessions.delete": (
+        "删除定时任务级联清会话：AgentServer 已提供 DELETE /cron/{cron_id}/sessions；"
+        "协议包 RUNTIME_HTTP_ROUTES 尚未登记，Gateway 先行对齐南向 path"
+    ),
 }
 
 
