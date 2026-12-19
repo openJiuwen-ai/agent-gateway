@@ -16,6 +16,7 @@ generated: true
 |---|
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
@@ -59,6 +60,14 @@ generated: true
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
+
+<a id="module-channel_manager-im_platforms-dingtalk"></a>
+
+## channel_manager/im_platforms/dingtalk
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261219_1541_dingtalk-file-delivery](bugfix/channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 

@@ -14,6 +14,7 @@ from e2a.message import Message, EventType
 from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect import (
     DingTalkChannel,
     DingTalkConfig,
+    _file_path_key,
 )
 from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_file_service import DingTalkFileService
 from agent_gateway.channel_manager.base import RobotMessageRouter
@@ -67,6 +68,80 @@ def _make_file_message(file_paths: list[str]) -> Message:
         ok=True,
         req_method="chat_send",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conversation_type", ["1", "2"])
+async def test_final_delivers_only_unsent_files_to_the_original_chat(tmp_path, conversation_type):
+    channel = _make_channel()
+    channel.config.workspace_dir = str(tmp_path)
+    channel._get_access_token = AsyncMock(return_value="test_token")
+    upload = channel._file_service.upload_media = AsyncMock(return_value="media_id")
+    channel._http.post = AsyncMock(return_value=MagicMock(status_code=200))
+    report = tmp_path / "report.pdf"
+    picture = tmp_path / "picture.png"
+    report.touch()
+    picture.touch()
+    explicit = _make_file_message([str(report)])
+    explicit.metadata["conversation_type"] = conversation_type
+    await channel.send(explicit)
+
+    final = Message(
+        id=explicit.id, type="event", event_type=EventType.CHAT_FINAL, channel_id="dingtalk",
+        session_id=explicit.session_id, metadata=explicit.metadata, timestamp=1, ok=True, params={},
+        payload={"content": 'See "report.pdf" and "picture.png" and "picture.png"'},
+    )
+    await channel.send(final)
+    await channel.send(final)
+
+    assert [call.args for call in upload.await_args_list] == [(str(report), "file"), (str(picture), "image")]
+    requests = [call.kwargs["json"] for call in channel._http.post.await_args_list]
+    assert [data["msgKey"] for data in requests] == [
+        "sampleFile", "sampleMarkdown", "sampleImageMsg", "sampleMarkdown",
+    ]
+    if conversation_type == "2":
+        assert all(data["openConversationId"] == "test_conv" for data in requests)
+    else:
+        assert all(data["userIds"] == ["test_user"] for data in requests)
+    assert final.event_type == EventType.CHAT_FINAL
+    assert "files" not in final.payload
+
+
+@pytest.mark.asyncio
+async def test_fallback_retries_failed_file_but_not_its_successful_sibling(tmp_path):
+    channel = _make_channel()
+    channel.config.workspace_dir = str(tmp_path)
+    channel._get_access_token = AsyncMock(return_value="test_token")
+    channel._send_file = AsyncMock(side_effect=[RuntimeError("upload failed"), None, None])
+    channel._send_file_notification = AsyncMock()
+    for name in ("first.pdf", "second.pdf"):
+        (tmp_path / name).touch()
+    msg = _make_file_message([])
+    text = 'See "first.pdf" and "second.pdf"'
+    await channel._send_fallback_files(msg, text)
+    await channel._send_fallback_files(msg, text)
+
+    assert [call.args[0].file_name for call in channel._send_file.await_args_list] == [
+        "first.pdf", "second.pdf", "first.pdf",
+    ]
+    channel._send_file_notification.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_file_delivered_during_token_refresh_is_not_sent_twice(tmp_path):
+    channel = _make_channel()
+    report = tmp_path / "report.pdf"
+    report.touch()
+    msg = _make_file_message([str(report)])
+
+    async def refresh_token():
+        channel._sent_file_paths_by_req[msg.id] = {_file_path_key(str(report))}
+        return "test_token"
+
+    channel._get_access_token = refresh_token
+    channel._send_file = AsyncMock()
+    await channel.send(msg)
+    channel._send_file.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

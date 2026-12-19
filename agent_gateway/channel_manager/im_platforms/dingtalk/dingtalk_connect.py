@@ -1199,15 +1199,16 @@ class DingTalkChannel(BaseChannel):
 
         return chat_id, conversation_type, open_conversation_id
 
-    async def _send_file_message(self, msg: Message) -> None:
-        """发送文件消息"""
+    async def _send_file_message(self, msg: Message, *, paths: list[str] | None = None) -> None:
+        """显式文件和兜底文件共用原消息的收件人及请求级发送记录。"""
         if not self._file_service or not self.config.send_file_allowed:
             logger.warning("钉钉文件发送功能未启用")
             return
 
-        payload = msg.payload if isinstance(msg.payload, dict) else {}
-        files = payload.get("files", [])
-        if not files:
+        if paths is None:
+            payload = msg.payload if isinstance(msg.payload, dict) else {}
+            paths = [item.get("path", "") for item in (payload.get("files") or []) if isinstance(item, dict)]
+        if not paths:
             return
 
         chat_id, conversation_type, open_conversation_id = self._extract_receive_info(msg)
@@ -1215,26 +1216,25 @@ class DingTalkChannel(BaseChannel):
             logger.warning("钉钉文件发送: 未找到接收者")
             return
 
-        # 获取当前 request_id 用于去重
-        request_id = getattr(msg, "id", "") or ""
-        if request_id not in self._sent_file_paths_by_req:
-            self._sent_file_paths_by_req[request_id] = set()
-
-        token = await self._get_access_token()
-        if not token:
-            logger.error("钉钉文件发送: 无法获取 access_token")
-            return
-
-        for file_info in files:
-            file_path = file_info.get("path", "")
+        request_id = msg.id or ""
+        token = None
+        for file_path in paths:
             if not file_path or not os.path.isfile(file_path):
                 logger.warning(f"钉钉文件发送: 文件不存在 {file_path}")
                 continue
 
-            # 检查是否已发送
             file_path_key = _file_path_key(file_path)
-            if file_path_key in self._sent_file_paths_by_req[request_id]:
+            if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
                 continue
+
+            if token is None:
+                token = await self._get_access_token()
+                if not token:
+                    logger.error("钉钉文件发送: 无法获取 access_token")
+                    return
+                # 等待 token 时，同一请求的其他投递可能已经成功。
+                if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
+                    continue
 
             # 根据文件类型选择发送方法
             ext = os.path.splitext(file_path)[1].lower()
@@ -1285,7 +1285,7 @@ class DingTalkChannel(BaseChannel):
                         )
                     )
 
-                self._sent_file_paths_by_req[request_id].add(file_path_key)
+                self._sent_file_paths_by_req.setdefault(request_id, set()).add(file_path_key)
                 logger.info(f"钉钉文件已发送: {file_name}")
 
             except Exception as e:
@@ -1521,31 +1521,5 @@ class DingTalkChannel(BaseChannel):
         if not os.path.isdir(workspace_dir):
             return
 
-        # 检测文件路径
         file_paths = self._detect_workspace_files(content, workspace_dir)
-        if not file_paths:
-            return
-
-        # 获取当前 request_id 用于去重
-        request_id = getattr(msg, "id", "") or ""
-        sent_paths = self._sent_file_paths_by_req.get(request_id, set())
-
-        # 过滤已发送的文件
-        new_files = [p for p in file_paths if _file_path_key(p) not in sent_paths]
-        if not new_files:
-            return
-
-        logger.info(f"钉钉兜底文件发送: 检测到 {len(new_files)} 个未发送文件")
-
-        # 构造文件消息并发送
-        files_payload = [{"path": p, "name": os.path.basename(p)} for p in new_files]
-        fallback_msg = Message(
-            id=msg.id,
-            type=msg.type,
-            channel_id=self.name,
-            session_id=msg.session_id,
-            payload={"event_type": "chat.file", "files": files_payload},
-            metadata=msg.metadata,
-            chat_id=getattr(msg, "chat_id", None),
-        )
-        await self._send_file_message(fallback_msg)
+        await self._send_file_message(msg, paths=file_paths)
