@@ -6689,39 +6689,7 @@ class MessageHandler(ABC):
                         )
 
                     elif intent in ("pause", "resume"):
-                        # 暂停/恢复：转发给 AgentServer 处理 ReAct 循环
-                        agent_msg = await self._prepare_agent_dispatch_message(msg)
-                        # 确保 mode 信息存在，否则从 channel_states 注入
-                        if isinstance(agent_msg.params, dict) and not agent_msg.params.get("mode"):
-                            pr_state = self._channel_states.get(
-                                self._get_channel_state_key(msg.channel_id, msg.session_id)
-                            ) or self._channel_states.get(msg.channel_id)
-                            if pr_state is not None:
-                                agent_msg.params["mode"] = (
-                                    pr_state.mode.value
-                                    if hasattr(pr_state.mode, 'value')
-                                    else str(pr_state.mode)
-                                )
-                        env_interrupt = self.message_to_e2a(agent_msg)
-                        pause_mode = (
-                            agent_msg.params.get("mode", "") if isinstance(agent_msg.params, dict) else ""
-                        )
-                        if intent == "pause" and ChannelMode.is_team_mode(pause_mode):
-                            self._start_pause_task(env_interrupt, msg, pause_mode)
-                            continue
-                        self._start_interrupt_task(env_interrupt)
-                        # 检查当前 session 是否有活跃的流式任务
-                        current_sid = msg.session_id
-                        has_active_task = False
-                        for rid, task in list(self._stream_tasks.items()):
-                            if self._stream_sessions.get(rid) == current_sid and not task.done():
-                                has_active_task = True
-                                break
-                        # 通知前端状态变更（事件）
-                        await self._send_interrupt_result_notification(
-                            msg.id, msg.channel_id, msg.session_id, intent,
-                            has_active_task=has_active_task,
-                        )
+                        await self._handle_chat_pause_resume(msg, intent)
 
                     continue
 
@@ -6778,6 +6746,50 @@ class MessageHandler(ABC):
                         # 归一化子任务各自释放持有。这里释放原消息可能携带的续跑引用。
                         release_request_continuation(msg, reason="task_cancelled" if outcome == "cancelled" else "")
                     trace_scope.__exit__(None, None, None)
+
+    def _channel_state_mode(self, msg: "Message") -> str | None:
+        """Resolve the current channel mode for interrupt-side fallbacks."""
+        state = self._channel_states.get(
+            self._get_channel_state_key(msg.channel_id, msg.session_id)
+        ) or self._channel_states.get(msg.channel_id)
+        if state is None:
+            return None
+        return state.mode.value if hasattr(state.mode, "value") else str(state.mode)
+
+    async def _handle_chat_pause_resume(
+        self,
+        msg: "Message",
+        intent: str,
+    ) -> None:
+        """Forward pause/resume to AgentServer and publish the resulting state."""
+        agent_msg = await self._prepare_agent_dispatch_message(msg)
+        if isinstance(agent_msg.params, dict) and not agent_msg.params.get("mode"):
+            mode = self._channel_state_mode(msg)
+            if mode is not None:
+                agent_msg.params["mode"] = mode
+        env_interrupt = self.message_to_e2a(agent_msg)
+        pause_mode = (
+            agent_msg.params.get("mode", "")
+            if isinstance(agent_msg.params, dict)
+            else ""
+        )
+        if intent == "pause" and ChannelMode.is_team_mode(pause_mode):
+            self._start_pause_task(env_interrupt, msg, pause_mode)
+            return
+
+        self._start_interrupt_task(env_interrupt)
+        has_active_task = False
+        for rid, task in list(self._stream_tasks.items()):
+            if self._stream_sessions.get(rid) == msg.session_id and not task.done():
+                has_active_task = True
+                break
+        await self._send_interrupt_result_notification(
+            msg.id,
+            msg.channel_id,
+            msg.session_id,
+            intent,
+            has_active_task=has_active_task,
+        )
 
     async def stream_application_request(self, env: "E2AEnvelope"):
         """Stream an isolated application run using shared credential preparation.
