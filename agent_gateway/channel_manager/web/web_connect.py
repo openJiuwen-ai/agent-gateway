@@ -290,6 +290,9 @@ class WebChannelConfig:
     web_proxy_listener_ssl_context: ssl.SSLContext | None = field(
         default=None, repr=False, compare=False,
     )
+    # Optional additional HTTP/WS bind on the same port, without TLS.
+    plaintext_host: str = ""
+    web_proxy_loopback_only: bool = False
 
 
 class WebChannel(BaseWsChannel):
@@ -1077,6 +1080,7 @@ class WebChannel(BaseWsChannel):
             port=self.config.port,
             ws_per_message_deflate=self.config.ws_permessage_deflate,
             ssl_context=self.config.ssl_context,
+            plaintext_host=self.config.plaintext_host,
         )
         self._listener = listener
         self._listener_available.set()
