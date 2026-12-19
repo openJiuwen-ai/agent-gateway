@@ -37,6 +37,18 @@ _STICKY_IDENTITY_FIELDS = frozenset(
 )
 
 
+def require_cron_enabled_bool(raw: Any) -> bool:
+    """Accept only a real JSON/Python bool for cron ``enabled``.
+
+    ``bool("false")`` is ``True`` in Python, which would flip a disabled job
+    on when clients send the string form (toggle already rejects this; PATCH
+    historically coerced via ``bool(...)`` and persisted the wrong state).
+    """
+    if not isinstance(raw, bool):
+        raise ValueError("enabled must be boolean")
+    return raw
+
+
 class _ProactiveJobProtected(RuntimeError):
     """proactive.tick job 受保护，禁止手动 删除/toggle/改非调度字段 时抛出。
 
@@ -198,7 +210,7 @@ def build_new_cron_job(
     job = CronJob(
         id=str(job_id or "").strip() or uuid.uuid4().hex,
         name=str(name or "").strip(),
-        enabled=bool(enabled),
+        enabled=require_cron_enabled_bool(enabled),
         cron_expr=str(cron_expr or "").strip(),
         timezone=str(timezone or "").strip(),
         wake_offset_seconds=int(wake_offset_seconds) if wake_offset_seconds is not None else 0,
@@ -263,7 +275,7 @@ def apply_cron_job_patch(existing: CronJob, patch: dict[str, Any]) -> CronJob:
     if "name" in patch:
         updated = replace(updated, name=str(patch.get("name") or "").strip())
     if "enabled" in patch:
-        enabled_val = bool(patch.get("enabled"))
+        enabled_val = require_cron_enabled_bool(patch.get("enabled"))
         updated = replace(updated, enabled=enabled_val)
         if enabled_val and "expired" not in patch:
             updated = replace(updated, expired=False)
