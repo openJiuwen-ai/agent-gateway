@@ -31,6 +31,7 @@ generated: true
 | [routing](#module-routing) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [storage/backends](#module-storage-backends) |
 | [transport](#module-transport) |
 
 <a id="module-application"></a>
@@ -179,6 +180,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1705_agentos-instance-admission](F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](../designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+
+<a id="module-storage-backends"></a>
+
+## storage/backends
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261219_1726_yaml-write-snapshot](F_20261219_1726_yaml-write-snapshot.md) | F | 文件后端在单次写锁内复用 YAML 文档 | mingo007 | 无独立 D：仅调整文件后端持锁读写的内部数据传递，不改存储协议和文件格式。 |
 
 <a id="module-transport"></a>
 
