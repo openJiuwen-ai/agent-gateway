@@ -14,6 +14,7 @@ import logging
 import time
 import uuid
 from abc import abstractmethod
+from collections.abc import ItemsView, Iterator, Mapping, ValuesView
 from typing import Any
 
 from agent_gateway.channel_manager.base import BaseWebChannel
@@ -71,6 +72,64 @@ def _record_traced_frame_sent(frame: Any, send_started: float) -> None:
     frame.operation.release_delivery(count=frame.pending_count)
 
 
+class _RoutingBuckets(Mapping[RoutingKey, list[Any]]):
+    """Keep both directions of the logical routes together, including on channel stop."""
+
+    def __init__(self) -> None:
+        self._clients: dict[RoutingKey, list[Any]] = {}
+        self._keys_by_ws: dict[int, set[RoutingKey]] = {}
+        self._order: dict[RoutingKey, int] = {}
+        self._next_order = 0
+
+    def __getitem__(self, key: RoutingKey) -> list[Any]:
+        return self._clients[key]
+
+    def __iter__(self) -> Iterator[RoutingKey]:
+        return iter(self._clients)
+
+    def __len__(self) -> int:
+        return len(self._clients)
+
+    def items(self) -> ItemsView[RoutingKey, list[Any]]:
+        return self._clients.items()
+
+    def values(self) -> ValuesView[list[Any]]:
+        return self._clients.values()
+
+    def contains(self, ws: Any, key: RoutingKey) -> bool:
+        return key in self._keys_by_ws.get(id(ws), ())
+
+    def add(self, ws: Any, key: RoutingKey) -> None:
+        if key not in self._clients:
+            self._clients[key] = []
+            self._order[key] = self._next_order
+            self._next_order += 1
+        self._clients[key].append(ws)
+        self._keys_by_ws.setdefault(id(ws), set()).add(key)
+
+    def keys_for(self, ws: Any) -> list[RoutingKey]:
+        # A socket may join existing shared buckets in reverse creation order.
+        keys = self._keys_by_ws.get(id(ws), ())
+        return sorted(keys, key=self._order.__getitem__)
+
+    def remove_ws(self, ws: Any) -> None:
+        for key in self._keys_by_ws.pop(id(ws), ()):
+            bucket = self._clients[key]
+            for index, client in enumerate(bucket):
+                if client is ws:
+                    del bucket[index]
+                    break
+            if not bucket:
+                del self._clients[key]
+                del self._order[key]
+
+    def clear(self) -> None:
+        self._clients.clear()
+        self._keys_by_ws.clear()
+        self._order.clear()
+        self._next_order = 0
+
+
 class BaseWsChannel(BaseWebChannel):
     """WebSocket 通道共享基类。
 
@@ -87,7 +146,7 @@ class BaseWsChannel(BaseWebChannel):
 
     def __init__(self, config: Any, router: Any) -> None:
         super().__init__(config, router)
-        self._clients_by_key: dict[RoutingKey, list[Any]] = {}
+        self._clients_by_key = _RoutingBuckets()
         # ws_id ↔ ws 双向映射：物理寻址层，send 优先按 delivery.ws_id 查 ws
         self._ws_by_id: dict[str, Any] = {}
         self._id_by_ws: dict[int, str] = {}
@@ -138,16 +197,6 @@ class BaseWsChannel(BaseWebChannel):
     def ws_by_id(self, ws_id: str) -> Any | None:
         """按物理连接 ID 反查 ws，供扩展运行时判断连接是否存活。"""
         return self._ws_by_id.get(ws_id)
-
-    def _remove_ws_from_routing_buckets_locked(self, ws: Any) -> None:
-        """Remove ``ws`` from routing buckets."""
-        for rk, ws_list in list(self._clients_by_key.items()):
-            try:
-                ws_list.remove(ws)
-            except ValueError:
-                continue
-            if not ws_list:
-                del self._clients_by_key[rk]
 
     async def ensure_ws_id(self, ws: Any) -> str:
         """返回 ws 的物理连接 ID；未注册时补一个稳定 ID。
@@ -202,11 +251,7 @@ class BaseWsChannel(BaseWebChannel):
             # return before touching the lock-protected state. First
             # registration and explicit evict_previous window switches do not
             # take this branch.
-            if (
-                not evict_previous
-                and ws_key in self._id_by_ws
-                and ws in (self._clients_by_key.get(routing_key) or ())
-            ):
+            if not evict_previous and routing_key is not None and self._clients_by_key.contains(ws, routing_key):
                 return
             ws_id = self._id_by_ws.get(ws_key)
             if ws_id is None:
@@ -227,10 +272,8 @@ class BaseWsChannel(BaseWebChannel):
             # Web 普通请求（chat.send / history.get / session.create）不摘，
             # 让同一 ws 的多 session 在途流式输出互不干扰。
             if evict_previous:
-                self._remove_ws_from_routing_buckets_locked(ws)
-            bucket = self._clients_by_key.setdefault(routing_key, [])
-            if ws not in bucket:
-                bucket.append(ws)
+                self._clients_by_key.remove_ws(ws)
+            self._clients_by_key.add(ws, routing_key)
         logger.debug(
             "[%s] ws registered: user_id=%s session_id=%s agent_ref=%s ws_id=%s evict=%s",
             self.channel_id,
@@ -243,10 +286,10 @@ class BaseWsChannel(BaseWebChannel):
 
     def routing_keys_for(self, ws: Any) -> list[RoutingKey]:
         """Routing keys ``ws`` is registered under (a snapshot; changes nothing)."""
-        return [rk for rk, ws_list in self._clients_by_key.items() if ws in ws_list]
+        return self._clients_by_key.keys_for(ws)
 
     async def unregister_ws(self, ws: Any) -> None:
-        """断连时扫描 _clients_by_key 摘除死 ws，并清理 ws_id 映射。
+        """断连时摘除该 ws 的逻辑路由，并清理 ws_id 映射。
 
         只执行清理，不返回数据。
 
@@ -255,7 +298,7 @@ class BaseWsChannel(BaseWebChannel):
         会快速失败退出，不会卡住。
         """
         async with self._lock:
-            affected = self._remove_ws_from_routing_buckets_locked(ws)
+            self._clients_by_key.remove_ws(ws)
             # 清理 ws_id ↔ ws 映射
             ws_key = id(ws)
             ws_id = self._id_by_ws.pop(ws_key, None)
@@ -269,11 +312,7 @@ class BaseWsChannel(BaseWebChannel):
     async def routing_keys_for_ws(self, ws: Any) -> list[RoutingKey]:
         """Return the logical routes currently associated with a WebSocket."""
         async with self._lock:
-            return [
-                routing_key
-                for routing_key, sockets in self._clients_by_key.items()
-                if ws in sockets
-            ]
+            return self.routing_keys_for(ws)
 
     # ── 出站 ──
 
