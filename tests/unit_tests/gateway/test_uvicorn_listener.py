@@ -233,9 +233,9 @@ async def test_stop_bounds_a_framework_task_that_never_shuts_down(
     listener._task = task
     listener._server = SimpleNamespace(
         should_exit=True,
-        started=True,
-        bound_addresses=(("127.0.0.1", 19000),),
-        servers=[],
+        # Uvicorn has no servers attribute until the first bind succeeds.
+        started=False,
+        bound_addresses=(),
     )
 
     started = time.monotonic()

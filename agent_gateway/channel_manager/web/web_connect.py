@@ -317,6 +317,7 @@ class WebChannelConfig:
     )
     # Optional additional HTTP/WS bind on the same port, without TLS.
     plaintext_host: str = ""
+    web_proxy_loopback_only: bool = False
 
 
 class WebChannel(BaseWsChannel):

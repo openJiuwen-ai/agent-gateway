@@ -7,15 +7,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import inspect
+import ipaddress
 import logging
 import os
 import socket
 import ssl
-import time
 import urllib.parse
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import aiohttp
@@ -68,10 +68,14 @@ from agent_gateway.trace_context import (
     trace_id_from_headers,
 )
 
+if TYPE_CHECKING:
+    from agent_gateway.transport.uvicorn_listener import WebProxyListener
+
 logger = logging.getLogger(__name__)
 
 # How often the background keeper retries ports that failed to bind.
 _BIND_RETRY_INTERVAL = 5.0
+_PROXY_TLS_LOOPBACK = "127.0.0.1"
 
 # Upstream response phases use separate limits: SSE streams stay unlimited,
 # but a black-holed upstream must not hold a runtime or socket forever.
@@ -84,9 +88,7 @@ _WS_HANDSHAKE_TIMEOUT_SECONDS = 30.0
 class _PortBinding:
     agent_type: str
     port: int
-    server: Any
-    task: asyncio.Task[None]
-    sock: socket.socket
+    listener: WebProxyListener
     closed: bool = False
 
     async def begin(self) -> bool:
@@ -155,18 +157,19 @@ def _outbound_ip() -> str:
 def resolve_advertise_host(channel: Any) -> str:
     """Host written into ``3rdagent.web`` ``url``.
 
-    Prefer ``advertise_host``, then ``GATEWAY_HOST``, then a concrete listen
-    address. A wildcard listen falls back to the outbound IP, and to
-    ``127.0.0.1`` only when the process is bound to loopback.
+    Prefer ``advertise_host``. Dual listeners advertise the VIP even if
+    ``GATEWAY_HOST`` names the node. Single listeners keep the legacy fallback.
     """
     config = _proxy_config(channel)
     advertised = str(config.advertise_host or "").strip()
     if advertised:
         return advertised
+    listen_host = str(config.listen_host or "").strip()
+    if getattr(getattr(channel, "config", None), "plaintext_host", ""):
+        return listen_host
     env_host = str(os.environ.get("GATEWAY_HOST") or "").strip()
     if env_host:
         return env_host
-    listen_host = str(config.listen_host or "").strip()
     channel_host = str(getattr(getattr(channel, "config", None), "host", "") or "").strip()
     for candidate in (listen_host, channel_host):
         if candidate and not _is_wildcard_host(candidate):
@@ -200,16 +203,22 @@ def _listener_ssl_context(channel: Any) -> ssl.SSLContext | None:
     return context if isinstance(context, ssl.SSLContext) else None
 
 
-def _bind_listen_socket(host: str, port: int) -> socket.socket | None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
-        sock.listen(128)
-    except OSError:
-        sock.close()
-        return None
-    return sock
+def _proxy_listener_hosts(channel: Any, listen_host: str) -> tuple[str, str]:
+    """Return the primary host and optional HTTP/WS host for a registered port."""
+    web = getattr(channel, "config", None)
+    if _listener_ssl_context(channel) is None:
+        return listen_host, ""
+    if getattr(web, "web_proxy_loopback_only", False):
+        return _PROXY_TLS_LOOPBACK, ""
+    if not getattr(web, "plaintext_host", ""):
+        return listen_host, ""
+
+    # The node IP enables compatibility for 19000. Legacy agent URLs use the
+    # login VIP instead, rendered into web_proxy.listen_host at deployment.
+    vip = ipaddress.IPv4Address(listen_host)
+    if vip.is_unspecified or vip.is_multicast or vip.is_reserved or str(vip) == _PROXY_TLS_LOOPBACK:
+        raise ValueError("web_proxy.listen_host must be a specific unicast VIP distinct from the TLS loopback")
+    return _PROXY_TLS_LOOPBACK, str(vip)
 
 
 class WebPortManager:
@@ -276,7 +285,6 @@ class WebPortManager:
             for agent_type, binding in list(self._bindings.items()):
                 want = self._desired.get(agent_type)
                 if binding.closed or want is None or want != binding.port:
-                    binding.closed = True
                     self._bindings.pop(agent_type, None)
                     stale.append(binding)
             to_bind = [
@@ -284,8 +292,8 @@ class WebPortManager:
                 for agent_type, port in self._desired.items()
                 if agent_type not in self._bindings
             ]
+        await _stop_bindings(stale)
         for binding in stale:
-            await _stop_binding(binding)
             logger.info(
                 "[WebProxy] listener closed: agent=%s port=%s",
                 binding.agent_type,
@@ -316,36 +324,18 @@ class WebPortManager:
                     )
                     return
             listen_host = str(self._config.listen_host or "0.0.0.0").strip() or "0.0.0.0"
-            sock = _bind_listen_socket(listen_host, port)
-            if sock is None:
+            try:
+                binding = await _start_listener(self._channel, agent_type, port, listen_host)
+            except Exception as exc:
                 self._failed[agent_type] = port
                 logger.warning(
-                    "[WebProxy] bind failed: agent=%s %s:%s (will retry)",
-                    agent_type,
-                    listen_host,
-                    port,
+                    "[WebProxy] bind failed: agent=%s port=%s (will retry): %s", agent_type, port, exc,
+                    exc_info=not isinstance(exc, (OSError, RuntimeError, ValueError)),
                 )
                 return
-        try:
-            binding = await _start_listener(
-                self._channel, agent_type, port, sock, listen_host
-            )
-        except Exception:
-            sock.close()
-            self._failed[agent_type] = port
-            logger.exception(
-                "[WebProxy] listener start failed: agent=%s port=%s", agent_type, port
-            )
-            return
-        async with self._lock:
-            abandon = self._closed or self._desired.get(agent_type) != port
-            if not abandon:
-                self._bindings[agent_type] = binding
-                self._failed.pop(agent_type, None)
-        if abandon:
-            await _stop_binding(binding)
-            return
-        logger.info("[WebProxy] listening: agent=%s %s:%s", agent_type, listen_host, port)
+            self._bindings[agent_type] = binding
+            self._failed.pop(agent_type, None)
+        logger.info("[WebProxy] listening: agent=%s addresses=%s", agent_type, binding.listener.bound_addresses)
 
     async def _keeper_loop(self) -> None:
         """Retry ports that failed to bind, until the manager is closed."""
@@ -375,8 +365,7 @@ class WebPortManager:
                 await keeper
             except asyncio.CancelledError:
                 pass
-        for binding in bindings:
-            await _stop_binding(binding)
+        await _stop_bindings(bindings)
         for attr in ("web_proxy_session", "web_proxy_http_session"):
             session = getattr(self._channel, attr, None)
             if session is not None and not getattr(session, "closed", True):
@@ -388,85 +377,39 @@ async def _start_listener(
     channel: Any,
     agent_type: str,
     port: int,
-    sock: socket.socket,
     listen_host: str,
 ) -> _PortBinding:
-    import uvicorn
+    from agent_gateway.transport.uvicorn_listener import WebProxyListener
 
+    primary_host, plaintext_host = _proxy_listener_hosts(channel, listen_host)
     app = build_agent_port_app(channel, agent_type)
-    ssl_context = _listener_ssl_context(channel)
-    config = uvicorn.Config(
+    listener = WebProxyListener(
         app,
-        host=listen_host,
+        host=primary_host,
         port=port,
-        log_level="warning",
-        access_log=False,
-        timeout_graceful_shutdown=2,
-        ssl_context_factory=(
-            (lambda _config, _default_factory: ssl_context) if ssl_context is not None else None
-        ),
+        ws_per_message_deflate=True,
+        ssl_context=_listener_ssl_context(channel),
+        plaintext_host=plaintext_host,
     )
-    server = uvicorn.Server(config)
-    task = asyncio.create_task(
-        _serve_without_signals(server, sock), name=f"web-proxy-{port}"
-    )
-    binding = _PortBinding(
-        agent_type=agent_type,
-        port=port,
-        server=server,
-        task=task,
-        sock=sock,
-    )
+    binding = _PortBinding(agent_type=agent_type, port=port, listener=listener)
     app.state.binding = binding
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        if getattr(server, "started", False):
-            return binding
-        if task.done():
-            exc = task.exception()
-            raise RuntimeError(f"web proxy listener exited before ready: {exc}")
-        await asyncio.sleep(0.02)
-    server.should_exit = True
-    raise RuntimeError(f"web proxy listener on :{port} did not start")
+    await asyncio.wait_for(listener.start(), timeout=5)
+    return binding
 
 
-async def _serve_without_signals(server: Any, sock: socket.socket) -> None:
-    """Same steps as ``uvicorn.Server._serve``, without capturing signals.
-
-    ``uvicorn.Server.serve`` wraps ``_serve`` in ``capture_signals``, which
-    installs SIGINT/SIGTERM handlers whenever the loop runs in the main thread
-    — the Gateway's primary WebChannel server owns those. Assembling the same
-    lifecycle from public methods keeps that ownership intact.
-    """
-    if not server.config.loaded:
-        server.config.load()
-    server.lifespan = server.config.lifespan_class(server.config)  # type: ignore[attr-defined]
-    await server.startup(sockets=[sock])
-    if not server.should_exit:
-        await server.main_loop()
-    if server.started:
-        await server.shutdown(sockets=[sock])
-
-
-async def _stop_binding(binding: _PortBinding) -> None:
-    binding.closed = True
-    server = binding.server
-    task = binding.task
-    if server is not None:
-        server.should_exit = True
-    if task is None or task.done():
+async def _stop_bindings(bindings: list[_PortBinding]) -> None:
+    if not bindings:
         return
+    for binding in bindings:
+        binding.closed = True
+    # A registry reload can cancel reconcile after these ports left _bindings.
+    # Finish releasing every address before the replacement manager starts.
+    closing = asyncio.gather(*(binding.listener.stop() for binding in bindings))
     try:
-        await asyncio.wait_for(task, timeout=3)
-    except asyncio.TimeoutError:
-        if server is not None:
-            server.force_exit = True
-        try:
-            await asyncio.wait_for(task, timeout=2)
-        except (asyncio.TimeoutError, asyncio.CancelledError):
-            task.cancel()
-    except Exception:
-        logger.debug("[WebProxy] listener stop ignored", exc_info=True)
+        await asyncio.shield(closing)
+    except asyncio.CancelledError:
+        await closing
+        raise
 
 
 def build_agent_port_app(channel: Any, agent_type: str) -> FastAPI:
@@ -1133,8 +1076,9 @@ async def handle_3rdagent_web(
 
     manager = _manager_for(channel)
     desired_port = manager.desired_port(agent_type)
-    if desired_port is None:
-        logger.debug("[WebProxy] no web endpoint registered for agent=%s", agent_type)
+    web = getattr(channel, "config", None)
+    if desired_port is None or getattr(web, "web_proxy_loopback_only", False):
+        logger.debug("[WebProxy] no direct web endpoint for agent=%s", agent_type)
         await channel.send_response(
             ws,
             req_id,
@@ -1205,7 +1149,7 @@ async def handle_3rdagent_web(
         host = resolve_advertise_host(channel)
         url = build_web_url(
             host=host, port=bound_port, user_id=uid, token=token,
-            secure=_listener_ssl_context(channel) is not None,
+            secure=_listener_ssl_context(channel) is not None and not getattr(web, "plaintext_host", ""),
         )
         logger.info("[WebProxy] 3rdagent.web: agent=%s port=%s", agent_type, bound_port)
         await channel.send_response(

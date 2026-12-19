@@ -208,9 +208,8 @@ async def test_optional_mode_still_rejects_certificates_from_other_cas(pki: TlsP
 
 async def test_web_proxy_ports_use_one_way_tls_when_web_requires_client_certificate(pki: TlsPki) -> None:
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
-        _bind_listen_socket,
         _start_listener,
-        _stop_binding,
+        _stop_bindings,
     )
 
     server = pki.issue("server")
@@ -222,40 +221,97 @@ async def test_web_proxy_ports_use_one_way_tls_when_web_requires_client_certific
         config=SimpleNamespace(ssl_context=required, web_proxy_listener_ssl_context=one_way),
         web_proxy_enabled=False,
     )
-    sock = _bind_listen_socket("127.0.0.1", 0)
-    assert sock is not None
-    port = sock.getsockname()[1]
-    binding = await _start_listener(channel, "demo", port, sock, "127.0.0.1")
+    binding = await _start_listener(channel, "demo", 0, "127.0.0.1")
     try:
+        port = binding.listener.bound_addresses[0][1]
         # A browser has no client certificate; 19000's mTLS must not leak here.
         response = await _get(f"https://127.0.0.1:{port}/", _trusting(pki))
         assert response.status_code == 404
     finally:
-        await _stop_binding(binding)
+        await _stop_bindings([binding])
+
+
+async def test_web_proxy_shares_a_dynamic_port_for_plaintext_vip_and_local_tls(
+    monkeypatch: pytest.MonkeyPatch, pki: TlsPki, unused_tcp_port: int,
+) -> None:
+    from agent_gateway.application.web import web_plaintext_host
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import WebProxyChannelConfig
+    from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import WebPortManager
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    loopback = ipaddress.IPv4Address(socket.INADDR_LOOPBACK)
+    tls_host, node_host, vip = str(loopback), str(loopback + 1), str(loopback + 2)
+    monkeypatch.setenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", node_host)
+    server = pki.issue("server", hosts=(tls_host, vip))
+    tls = ServerTLS("web", server.cert, server.key, pki.ca)
+    config = WebChannelConfig(
+        enabled=True, host=tls_host, plaintext_host=web_plaintext_host(tls_host, tls_enabled=tls.enabled),
+        ssl_context=tls.ssl_context(host=tls_host),
+        web_proxy_listener_ssl_context=tls.ssl_context(host=tls_host, verify_clients=False),
+    )
+    channel = WebChannel(config, RobotMessageRouter())
+    channel.web_proxy_enabled = True
+    channel.web_proxy_auth_enabled = False
+    channel.web_proxy_config = WebProxyChannelConfig(
+        enabled=True, auth_enabled=False, listen_host=vip, advertise_host=vip,
+    )
+    manager = WebPortManager(channel)
+    port = unused_tcp_port
+    client = _trusting(pki)
+    async with _web_listener(None) as upstream:
+        async def resolve(_user_id: str, _agent_type: str, protocol: str) -> str:
+            return f"{protocol}://{upstream}"
+
+        channel.web_resolver = resolve
+        try:
+            await manager.reconcile({"demo": port})
+            assert manager.port_for("demo") == port
+            # Only the main Web port uses the node address. The proxy uses the VIP.
+            socket.create_server((node_host, port)).close()
+            plain, secure = await asyncio.gather(
+                _get(f"http://{vip}:{port}/probe?user_id=u", True),
+                _get(f"https://{tls_host}:{port}/probe?user_id=u", client),
+            )
+            assert plain.status_code == secure.status_code == 200
+            for url, context in (
+                (f"ws://{vip}:{port}/ws?user_id=u", None),
+                (f"wss://{tls_host}:{port}/ws?user_id=u", client),
+            ):
+                async with connect(url, ssl=context, open_timeout=5) as ws:
+                    assert await asyncio.wait_for(ws.recv(), 5) == "ready"
+            with pytest.raises(_REFUSED):
+                await _get(f"http://{tls_host}:{port}/", True)
+            with pytest.raises(_REFUSED):
+                await _get(f"https://{vip}:{port}/", client)
+
+            await manager.reconcile({})
+            assert manager.port_for("demo") is None
+            for host in (tls_host, vip):
+                socket.create_server((host, port)).close()
+        finally:
+            await manager.close_all()
 
 
 async def test_web_proxy_ports_reuse_the_web_certificate(pki: TlsPki) -> None:
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
-        _bind_listen_socket,
         _start_listener,
-        _stop_binding,
+        _stop_bindings,
         build_web_url,
     )
 
     server = pki.issue("server")
     context = ServerTLS("web", server.cert, server.key).ssl_context(host="127.0.0.1")
     channel = SimpleNamespace(config=SimpleNamespace(ssl_context=context), web_proxy_enabled=False)
-    sock = _bind_listen_socket("127.0.0.1", 0)
-    assert sock is not None
-    port = sock.getsockname()[1]
-    binding = await _start_listener(channel, "demo", port, sock, "127.0.0.1")
+    binding = await _start_listener(channel, "demo", 0, "127.0.0.1")
     try:
+        port = binding.listener.bound_addresses[0][1]
         response = await _get(f"https://127.0.0.1:{port}/", _trusting(pki))
         assert response.status_code == 404
         with pytest.raises(_REFUSED):
             await _get(f"http://127.0.0.1:{port}/", True)
     finally:
-        await _stop_binding(binding)
+        await _stop_bindings([binding])
     assert build_web_url(host="h", port=1, user_id="u", secure=True).startswith("https://h:1/")
     assert build_web_url(host="h", port=1, user_id="u").startswith("http://h:1/")
 
