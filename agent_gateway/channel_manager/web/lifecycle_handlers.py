@@ -34,6 +34,31 @@ def release_session_context_hook(resolve_message_handler):
     return hook
 
 
+def compose_session_deleted_hooks(*hooks):
+    """Compose one or more ``(project_id, session_id)`` deletion hooks.
+
+    A hook may receive the same Session more than once: an immediate RPC
+    confirmation and a later lifecycle poll can both observe the deletion.
+    Implementations must therefore be idempotent.
+    """
+    active = [hook for hook in hooks if callable(hook)]
+    if not active:
+        return None
+    if len(active) == 1:
+        return active[0]
+
+    async def combined(project_id, session_id):
+        for hook in active:
+            try:
+                await hook(project_id, session_id)
+            except Exception:
+                logging.getLogger(__name__).warning(
+                    "session deletion follow-up failed", exc_info=True
+                )
+
+    return combined
+
+
 def _session_target_error(method: str, params: dict) -> str | None:
     """Validate Session targets. They come only from params: channels fill the
     handler's session_id argument with a request-scoped fallback.
