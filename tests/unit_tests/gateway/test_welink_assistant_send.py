@@ -303,11 +303,14 @@ def test_one_connection_answers_a_mention_and_a_later_polled_message() -> None:
                     break
                 await asyncio.sleep(0.05)
             assert seen == ["m-9"]
-            reply_id = link.send_text("1023", "绝句在此", "m-9")
+            link.claim_polled("1023", "history-9", "再给我写首绝句", sender_id="h00557917")
+            assert link.canonical_message_id("1023", "history-9") == "m-9"
+            reply_id = link.send_text("1023", "绝句在此", "history-9")
             assert reply_id.startswith("msg_notify_")
             pushed = link.send_text("1023", "自主回复", "m-10")
             assert pushed.startswith("msg_notify_")
             assert link.claim_polled("1023", "m-9", "@小九 再给我写首绝句") is True
+            assert link.claim_polled("1023", "history-9", "再给我写首绝句") is True
         finally:
             link.stop()
 

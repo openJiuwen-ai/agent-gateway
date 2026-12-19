@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from agent_gateway.channel_manager.im_platforms.welink.welink_connect import WelinkChannel, WelinkConfig
 from agent_gateway.channel_manager.im_platforms.welink.welink_poller import CursorStore, MembershipStore, WelinkPoller
@@ -108,7 +111,7 @@ def slot(message_id='mention-1'):
 
 def test_other_message_never_consumes_the_only_mention_slot():
     link = AssistantLink('ak', 'sk')
-    link._slots['mention-1'] = slot()
+    link._add_slot_locked(slot())
     assert link._take_slot('other', 'g') is None
     assert link._take_slot('mention-1', 'other-group') is None
     assert link._take_slot('mention-1', 'g').reply_message_id == 'reply'
@@ -116,16 +119,17 @@ def test_other_message_never_consumes_the_only_mention_slot():
 
 def test_history_alias_preserves_original_mention_key():
     link = AssistantLink('ak', 'sk')
-    link._slots['mention-1'] = slot()
+    link._add_slot_locked(slot())
     assert link.claim_polled('g', 'history-1', 'hello', sender_id='u') is True
     assert link._take_slot('mention-1', 'g').reply_message_id == 'reply'
-    link._slots['mention-1'] = slot()
+    link._add_slot_locked(slot())
+    assert not link.claim_polled('g', 'history-2', 'hello', sender_id='u')
     assert link._take_slot('history-1', 'g').reply_message_id == 'reply'
 
 
 def test_same_text_from_another_sender_is_not_an_alias():
     link = AssistantLink('ak', 'sk')
-    link._slots['mention-1'] = slot()
+    link._add_slot_locked(slot())
     assert link.claim_polled('g', 'history-1', 'hello', sender_id='other') is False
 
 
@@ -133,9 +137,64 @@ def test_inflight_mention_is_not_acknowledged_before_request_acceptance():
     link = AssistantLink('ak', 'sk')
     pending = slot()
     pending.accepted = False
-    link._slots['mention-1'] = pending
+    link._add_slot_locked(pending)
     assert link.claim_polled('g', 'history-1', 'hello', sender_id='u') is False
     assert link.canonical_message_id('g', 'history-1') == 'mention-1'
+    pending.accepted = True
+    assert link.claim_polled('g', 'history-1', 'hello', sender_id='u')
+
+
+@pytest.mark.parametrize('remove', ['reply', 'oldest', 'close', 'abort', 'expire'])
+def test_ambiguous_history_waits_for_one_remaining_mention(remove, monkeypatch):
+    monkeypatch.setattr(
+        'agent_gateway.channel_manager.im_platforms.welink.welink_assistant_link.time',
+        SimpleNamespace(monotonic=lambda: 5.0),
+    )
+    link = AssistantLink('ak', 'sk', slot_ttl_seconds=5)
+    link._add_slot_locked(slot('old'))
+    link._add_slot_locked(replace(slot('new'), tool_session_id='other', created_at=1.0))
+    link._add_slot_locked(replace(slot('unrelated'), group_id='other', tool_session_id='other'))
+    socket = SimpleNamespace(send=lambda raw: None)
+
+    assert not link.claim_polled('g', 'history', 'hello', sender_id='u')
+    assert link.canonical_message_id('g', 'history') == 'history'
+    if remove == 'reply':
+        link._take_slot('old', 'g')
+    elif remove == 'oldest':
+        link._take_slot('', 'g')
+    elif remove == 'close':
+        link._close_slot(socket, 'old', quiet=True)
+    elif remove == 'abort':
+        link._drop_session('session')
+    else:
+        link._expire_slots(socket)
+
+    assert link.claim_polled('g', 'history', '@mate h e\u200bllo', sender_id='u')
+    assert link.canonical_message_id('g', 'history') == 'new'
+    assert not link.claim_polled('g', 'duplicate', 'hello', sender_id='u')
+    assert link._take_slot('history', 'g').message_id == 'new'
+
+
+def test_history_alias_can_be_rebound_after_task_closes():
+    link = AssistantLink('ak', 'sk')
+    link._add_slot_locked(slot('first'))
+    assert link.claim_polled('g', 'history', 'hello', sender_id='u')
+    link._drop_session('session')
+    link._add_slot_locked(slot('second'))
+    assert link.claim_polled('g', 'history', 'hello', sender_id='u')
+    assert link.canonical_message_id('g', 'history') == 'second'
+    link._add_slot_locked(slot('first'))
+    assert link.claim_polled('g', 'another', 'hello', sender_id='u')
+    assert link.canonical_message_id('g', 'another') == 'first'
+
+
+def test_history_matching_skips_empty_text_and_missing_sender():
+    link = AssistantLink('ak', 'sk')
+    link._add_slot_locked(replace(slot(), text='@mate \u200b'))
+    link._add_slot_locked(replace(slot('unknown'), sender_id=''))
+    assert not link.claim_polled('g', 'no-text', '@mate', sender_id='u')
+    assert not link.claim_polled('g', 'no-sender', 'hello')
+    assert link.claim_polled('g', 'mention-1', '')
 
 
 def test_permanently_rejected_message_is_skipped(tmp_path):
@@ -177,7 +236,7 @@ def test_unaccepted_batch_survives_gateway_restart(tmp_path, monkeypatch):
 
 def test_unrelated_answer_is_active_push_while_aligned_answer_uses_qa():
     link = AssistantLink('ak', 'sk')
-    link._slots['mention-1'] = slot()
+    link._add_slot_locked(slot())
     frames = []
     socket = SimpleNamespace(send=lambda raw: frames.append(json.loads(raw)))
     link._send_text(socket, 'g', 'ordinary answer', 'other-message')
