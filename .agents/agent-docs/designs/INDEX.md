@@ -16,9 +16,11 @@ generated: true
 |---|
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/web](#module-channel_manager-web) |
 | [enterprise](#module-enterprise) |
 | [extensions](#module-extensions) |
 | [extensions/agentos](#module-extensions-agentos) |
+| [jiuwenswarm/channels/web/frontend](#module-jiuwenswarm-channels-web-frontend) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
 | [southbound](#module-southbound) |
@@ -45,6 +47,16 @@ generated: true
 | [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-09 |
 | [D-20261210-0927-gateway-forwarding-perf](active/D-20261210-0927-gateway-forwarding-perf/design.md) | Gateway 转发性能基线设计 | in-development | Yoggaboomin | tooling | 2026-12-10 |
 | [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-15 |
+
+<a id="module-channel_manager-web"></a>
+
+## channel_manager/web
+
+### 开发前 (proposals)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261217-2131-gateway-web-event-batch](proposals/D-20261217-2131-gateway-web-event-batch/design.md) | Gateway WebSocket 流式事件批量传输设计方案 | in-review | yechenzhen | messaging | 2026-12-18 |
 
 <a id="module-enterprise"></a>
 
@@ -76,6 +88,16 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-15 |
 
+<a id="module-jiuwenswarm-channels-web-frontend"></a>
+
+## jiuwenswarm/channels/web/frontend
+
+### 开发前 (proposals)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261217-2131-gateway-web-event-batch](proposals/D-20261217-2131-gateway-web-event-batch/design.md) | Gateway WebSocket 流式事件批量传输设计方案 | in-review | yechenzhen | messaging | 2026-12-18 |
+
 <a id="module-message_handler"></a>
 
 ## message_handler
@@ -89,6 +111,12 @@ generated: true
 <a id="module-routing"></a>
 
 ## routing
+
+### 开发前 (proposals)
+
+| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
+|---|---|---|---|---|---|
+| [D-20261217-2131-gateway-web-event-batch](proposals/D-20261217-2131-gateway-web-event-batch/design.md) | Gateway WebSocket 流式事件批量传输设计方案 | in-review | yechenzhen | messaging | 2026-12-18 |
 
 ### 开发中 (active)
 
