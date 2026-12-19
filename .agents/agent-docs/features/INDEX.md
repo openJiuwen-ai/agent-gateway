@@ -20,6 +20,7 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config/logging](#module-config-logging) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
@@ -87,6 +88,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
+
+<a id="module-config-logging"></a>
+
+## config/logging
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1757_logging-config-persistence-tests](F_20261218_1757_logging-config-persistence-tests.md) | F | 补充个人版日志配置持久化与运行时通知测试 | haidiniao | 无独立 D：仅补充测试，沿用现有配置入口与存储装配，无实现改动。 |
 
 <a id="module-cron"></a>
 
