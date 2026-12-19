@@ -20,7 +20,6 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from collections.abc import Mapping
-from functools import cached_property
 from typing import Any, Awaitable, Callable
 
 from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send import (
@@ -64,19 +63,14 @@ class Mention:
 class _QaSlot:
     message_id: str
     group_id: str
-    text: str
+    match_key: _MatchKey | None
     tool_session_id: str
     trace_id: str
     reply_message_id: str
     part_id: str
     opened: bool
     created_at: float
-    sender_id: str = ""
     accepted: bool = False
-
-    @cached_property
-    def match_key(self) -> _MatchKey | None:
-        return _match_key(self.group_id, self.sender_id, self.text)
 
 
 def _as_mapping(value: Any) -> dict[str, Any]:
@@ -415,14 +409,13 @@ class AssistantLink:
                 slot = _QaSlot(
                     message_id=mention.message_id,
                     group_id=mention.group_id,
-                    text=mention.text,
+                    match_key=_match_key(mention.group_id, mention.sender_id, mention.text),
                     tool_session_id=mention.tool_session_id,
                     trace_id=mention.trace_id,
                     reply_message_id=f"msg_notify_{suffix}",
                     part_id=f"prt_notify_{suffix}",
                     opened=False,
                     created_at=time.monotonic(),
-                    sender_id=mention.sender_id,
                 )
                 self._add_slot_locked(slot)
         if already:
