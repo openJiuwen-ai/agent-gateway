@@ -117,7 +117,9 @@ async def test_fallback_file_deduplication_uses_normalized_path_key(
     workspace.mkdir()
     report = workspace / "report.pdf"
     report.write_text("report", encoding="utf-8")
-    alias = workspace / "nested" / ".." / "report.pdf"
+    nested = workspace / "nested"
+    nested.mkdir()
+    alias = nested / ".." / "report.pdf"
 
     channel = object.__new__(DingTalkChannel)
     channel.config = DingTalkConfig(
@@ -125,9 +127,9 @@ async def test_fallback_file_deduplication_uses_normalized_path_key(
     )
     channel._file_service = object()
     channel._sent_file_paths_by_req = {"request-1": {_file_path_key(str(report))}}
-    channel._send_file_message = AsyncMock()
+    channel._get_access_token = AsyncMock()
     monkeypatch.setattr(channel, "_detect_workspace_files", lambda *_args: [str(alias)])
 
-    await channel._send_fallback_files(SimpleNamespace(id="request-1"), "report")
+    await channel._send_fallback_files(SimpleNamespace(id="request-1", metadata={}), "report")
 
-    channel._send_file_message.assert_not_awaited()
+    channel._get_access_token.assert_not_awaited()
