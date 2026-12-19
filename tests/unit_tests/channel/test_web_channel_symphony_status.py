@@ -347,6 +347,25 @@ def test_web_channel_preserves_queued_session_message():
     }
 
 
+def test_web_channel_preserves_session_updated_mode():
+    msg = Message(
+        id="push-1",
+        type="event",
+        channel_id="web",
+        session_id="sess-mode",
+        params={},
+        timestamp=1.0,
+        ok=True,
+        payload={"event_type": "session.updated", "session_id": "sess-mode", "mode": "team.work.normal"},
+    )
+
+    assert WebChannel._build_event_payload(msg, "session.updated") == {
+        "event_type": "session.updated",
+        "session_id": "sess-mode",
+        "mode": "team.work.normal",
+    }
+
+
 def test_web_channel_preserves_goal_structured_payloads():
     goal = {
         "goal_id": "goal-1",

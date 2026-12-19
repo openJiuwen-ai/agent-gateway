@@ -223,6 +223,8 @@ _WEB_FULL_PAYLOAD_EVENT_TYPES = frozenset(
         "chat.notice",
         "chat.message_updated",
         "session.message.updated",
+        # The page's mode toggle follows a server-side switch only when mode survives.
+        "session.updated",
         "a4p.authorization_request",
         "a4p.authorization_terminated",
         "history.message",
