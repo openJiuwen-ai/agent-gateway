@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from e2a.agent_compat import e2a_to_agent_request
@@ -393,3 +394,129 @@ async def test_session_creation_failure_hides_internal_error(
     assert notices == [{"error": expected_error}]
     assert "secret-database-path" not in str(notices)
     assert "secret-database-path" in caplog.text
+
+
+# ── /new_session 与 /persist 共用的会话创建转换 ─────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "expected_processed", "expected_persist_session", "expected_reply_sid"),
+    [
+        # /new_session：不传 persist_session，reply 仍指向原 session，返回 True
+        ("/new_session", True, None, "reply-session"),
+        # /persist：仅它传 persist_session=True，改写后再调度，reply 指向新 session，返回 False
+        ("/persist 跟进发布", False, True, "new-session"),
+    ],
+)
+async def test_session_create_transition_shares_allocation_and_orders_hook(
+    monkeypatch,
+    command: str,
+    expected_processed: bool,
+    expected_persist_session: bool | None,
+    expected_reply_sid: str,
+) -> None:
+    """两条指令共用「分配 + 成功后 transition 调度」，差异只在 persist 与返回值。"""
+    handler = _TestMessageHandler.create()
+    state = ChannelControlState(
+        session_id="old-session",
+        mode=ChannelMode.AGENT_WORK_NORMAL,
+    )
+    allocate_kwargs: dict[str, object] = {}
+    schedule_order = Mock()
+    hook = AsyncMock()
+    cancel_and_notice = AsyncMock()
+    schedule_order.attach_mock(hook, "hook")
+    schedule_order.attach_mock(cancel_and_notice, "cancel_and_notice")
+
+    monkeypatch.setattr(handler, "get_or_create_channel_state", lambda _msg: state)
+    monkeypatch.setattr(handler._join_exit, "sender_has_joined", lambda _msg: False)
+
+    async def _allocate(_msg, target_state, **kwargs):
+        allocate_kwargs.update(kwargs)
+        target_state.session_id = "new-session"
+        return "new-session"
+
+    monkeypatch.setattr(handler, "_allocate_channel_session", _allocate)
+    monkeypatch.setattr(handler, "_new_session_cancel_and_notice", cancel_and_notice)
+    handler._gateway_hook_handler = SimpleNamespace(on_session_start=hook)
+
+    msg = _control_message(command)
+    msg.session_id = "reply-session"
+    processed = await handler._handle_channel_control(msg)
+    await asyncio.sleep(0)
+
+    assert processed is expected_processed
+    # 仅 /persist 传 persist_session=True；/new_session 不传该 kwarg
+    assert allocate_kwargs == (
+        {} if expected_persist_session is None else {"persist_session": True}
+    )
+    assert state.session_id == "new-session"
+    # SessionStart hook 先于旧会话取消通知调度
+    assert [name for name, _args, _kwargs in schedule_order.mock_calls] == [
+        "hook",
+        "cancel_and_notice",
+    ]
+    hook.assert_awaited_once_with("new-session", source="feishu")
+    params = cancel_and_notice.await_args.args[0]
+    assert params.old_sid == "old-session"
+    assert params.new_sid == "new-session"
+    # reply_session_id 在调度时取值：/persist 改写消息后已是新 session
+    assert params.reply_session_id == expected_reply_sid
+    if expected_persist_session is None:
+        assert msg.params["query"] == command
+        assert "persist_session_first_task" not in (msg.metadata or {})
+        assert msg.session_id == "reply-session"
+    else:
+        assert msg.params["query"] == "跟进发布"
+        assert msg.metadata["persist_session_first_task"] is True
+        assert msg.session_id == "new-session"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "expected_error"),
+    [
+        ("/new_session", "创建新会话失败，请稍后重试"),
+        ("/persist 跟进发布", "创建永续会话失败，请稍后重试"),
+    ],
+)
+async def test_session_create_failure_rolls_back_without_transition(
+    monkeypatch,
+    command: str,
+    expected_error: str,
+) -> None:
+    """分配失败：恢复旧 session_id、下发各自错误文案、不调度任何 transition。"""
+    handler = _TestMessageHandler.create()
+    state = ChannelControlState(
+        session_id="old-session",
+        mode=ChannelMode.AGENT_WORK_NORMAL,
+    )
+    notices: list[object] = []
+    hook = AsyncMock()
+    cancel_and_notice = AsyncMock()
+
+    monkeypatch.setattr(handler, "get_or_create_channel_state", lambda _msg: state)
+    monkeypatch.setattr(handler._join_exit, "sender_has_joined", lambda _msg: False)
+
+    async def _allocate(*_args, **_kwargs):
+        raise RuntimeError("boom")
+
+    async def _notice(_user_infos, _channel, _session_id, content):
+        notices.append(content)
+
+    monkeypatch.setattr(handler, "_allocate_channel_session", _allocate)
+    monkeypatch.setattr(handler, "send_channel_notice", _notice)
+    monkeypatch.setattr(handler, "_new_session_cancel_and_notice", cancel_and_notice)
+    handler._gateway_hook_handler = SimpleNamespace(on_session_start=hook)
+
+    msg = _control_message(command)
+    msg.session_id = "reply-session"
+    processed = await handler._handle_channel_control(msg)
+    await asyncio.sleep(0)
+
+    assert processed is True
+    assert state.session_id == "old-session"
+    assert notices == [{"error": expected_error}]
+    hook.assert_not_called()
+    cancel_and_notice.assert_not_called()
