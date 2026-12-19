@@ -4,9 +4,12 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from agent_gateway.storage.access import get_persistent_store
+from agent_gateway.storage.protocols.persistent import PersistentStore
 
 from .cache import UserPreferenceCache, get_user_preference_cache
 from .constants import (
@@ -18,6 +21,29 @@ from .constants import (
 logger = logging.getLogger(__name__)
 
 _UNSET = object()
+
+
+@dataclass(frozen=True, slots=True)
+class _LanguageRead:
+    language: str | None = None
+    # 只有成功查到行不存在，才允许在同一存储上尝试创建。
+    missing_from: PersistentStore | None = None
+
+
+def _new_preference(
+    user_id: str,
+    language: str,
+    now: datetime,
+    extras: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "user_id": user_id,
+        "preferred_language": language,
+        "revision": 1,
+        "created_at": now,
+        "updated_at": now,
+        "extras": extras,
+    }
 
 
 def normalize_extras(raw: object) -> dict[str, Any] | None:
@@ -55,19 +81,27 @@ class UserPreferenceService:
             logger.debug("read yaml preferred_language failed", exc_info=True)
         return "en"
 
-    async def _resolve_cluster_or_yaml_language(self) -> str:
-        """``__default__`` → yaml → ``en``（不写用户行）。"""
-        cached_default = self._cache.get(DEFAULT_USER_ID, touch=True)
-        if cached_default:
-            return cached_default
-        default_row = await self._db_get(DEFAULT_USER_ID)
-        default_lang = normalize_preferred_language(
-            (default_row or {}).get("preferred_language") if default_row else None
-        )
-        if default_lang:
-            self._cache.put(DEFAULT_USER_ID, default_lang, touch=True)
-            return default_lang
-        return self._yaml_fallback_language()
+    async def _load_language(self, user_id: str) -> _LanguageRead:
+        store = get_persistent_store()
+        if store is None:
+            return _LanguageRead()
+        await store.ensure_ready()
+        return await self._read_stored_language(store, user_id)
+
+    async def _read_stored_language(
+        self, store: PersistentStore, user_id: str
+    ) -> _LanguageRead:
+        try:
+            row = await store.get(USER_PREFERENCE_STORE, {"user_id": user_id})
+        except Exception:  # noqa: BLE001
+            logger.exception("[UserPreference] db get failed user_id=%s", user_id)
+            return _LanguageRead()
+        if row is None:
+            return _LanguageRead(missing_from=store)
+        lang = normalize_preferred_language(row.get("preferred_language"))
+        if lang:
+            self._cache.put(user_id, lang, touch=True)
+        return _LanguageRead(language=lang)
 
     async def get_language(self, user_id: str | None) -> str:
         """用户行 → ``__default__`` → yaml → ``en``；命中缓存会刷新 last_used_at。
@@ -77,74 +111,42 @@ class UserPreferenceService:
         写库失败不挡返回；下次查询会再尝试固化。
         """
         uid = str(user_id or "").strip()
-        if uid and uid != DEFAULT_USER_ID:
-            cached = self._cache.get(uid, touch=True)
-            if cached:
-                return cached
-            row = await self._db_get(uid)
-            lang = normalize_preferred_language(
-                (row or {}).get("preferred_language") if row else None
-            )
-            if lang:
-                self._cache.put(uid, lang, touch=True)
-                return lang
+        if not uid or uid == DEFAULT_USER_ID:
+            return await self._default_language()
 
-            resolved = await self._resolve_cluster_or_yaml_language()
-            await self._materialize_user_language(uid, resolved)
-            return resolved
+        cached = self._cache.get(uid, touch=True)
+        if cached:
+            return cached
+        user = await self._load_language(uid)
+        if user.language:
+            return user.language
+        resolved = await self._default_language()
+        if user.missing_from is not None:
+            await self._materialize_user_language(user.missing_from, uid, resolved)
+        return resolved
 
-        return await self._resolve_cluster_or_yaml_language()
+    async def _default_language(self) -> str:
+        cached = self._cache.get(DEFAULT_USER_ID, touch=True)
+        if cached:
+            return cached
+        default = await self._load_language(DEFAULT_USER_ID)
+        return default.language or self._yaml_fallback_language()
 
-    async def _materialize_user_language(self, user_id: str, language: str) -> None:
-        """用户行缺失时写入；已有行绝不覆盖。失败只打日志。"""
-        try:
-            inserted = await self._db_insert_if_absent(user_id, language)
-            if inserted:
-                self._cache.put(user_id, language, touch=True)
-                return
-            row = await self._db_get(user_id)
-            existing = normalize_preferred_language(
-                (row or {}).get("preferred_language") if row else None
-            )
-            if existing:
-                self._cache.put(user_id, existing, touch=True)
-        except Exception:  # noqa: BLE001
-            logger.exception(
-                "[UserPreference] materialize failed user_id=%s language=%s",
-                user_id,
-                language,
-            )
-
-    async def _db_insert_if_absent(self, user_id: str, language: str) -> bool:
-        """仅当行不存在时 create；返回是否由本调用插入。"""
-        store = get_persistent_store()
-        if store is None:
-            return False
-        await store.ensure_ready()
-        key = {"user_id": user_id}
-        existing = await store.get(USER_PREFERENCE_STORE, key)
-        if existing is not None:
-            return False
-        now = self._utc_now()
-        record: dict[str, Any] = {
-            "user_id": user_id,
-            "preferred_language": language,
-            "revision": 1,
-            "created_at": now,
-            "updated_at": now,
-            "extras": None,
-        }
+    async def _materialize_user_language(
+        self, store: PersistentStore, user_id: str, language: str
+    ) -> None:
+        record = _new_preference(user_id, language, datetime.now(timezone.utc))
         try:
             await store.create(USER_PREFERENCE_STORE, record)
-            return True
         except Exception:  # noqa: BLE001
-            # 并发首次查询可能同时 create；视为未由本调用插入，由调用方再读库。
+            # 写库失败不挡本次返回；不缓存未确认写入的偏好，下次查询重试。
             logger.info(
                 "[UserPreference] insert-if-absent raced or failed user_id=%s",
                 user_id,
                 exc_info=True,
             )
-            return False
+        else:
+            self._cache.put(user_id, language, touch=True)
 
     async def upsert_user_language(
         self,
@@ -204,23 +206,6 @@ class UserPreferenceService:
                 continue
             self._cache.apply_refresh(user_id, entry, (row or {}).get("preferred_language"))
 
-    async def _db_get(self, user_id: str) -> dict[str, Any] | None:
-        store = get_persistent_store()
-        if store is None:
-            return None
-        await store.ensure_ready()
-        try:
-            return await store.get(USER_PREFERENCE_STORE, {"user_id": user_id})
-        except Exception:  # noqa: BLE001
-            logger.exception("[UserPreference] db get failed user_id=%s", user_id)
-            return None
-
-    @staticmethod
-    def _utc_now():
-        from datetime import datetime, timezone
-
-        return datetime.now(timezone.utc)
-
     async def _db_upsert(
         self,
         user_id: str,
@@ -231,19 +216,12 @@ class UserPreferenceService:
         store = self._require_store()
         await store.ensure_ready()
         key = {"user_id": user_id}
-        now = self._utc_now()
+        now = datetime.now(timezone.utc)
         extras_provided = extras is not _UNSET
         extras_value = normalize_extras(extras) if extras_provided else None
         existing = await store.get(USER_PREFERENCE_STORE, key)
         if existing is None:
-            record: dict[str, Any] = {
-                "user_id": user_id,
-                "preferred_language": language,
-                "revision": 1,
-                "created_at": now,
-                "updated_at": now,
-                "extras": extras_value if extras_provided else None,
-            }
+            record = _new_preference(user_id, language, now, extras_value)
             return await store.create(USER_PREFERENCE_STORE, record)
         updates: dict[str, Any] = {
             "preferred_language": language,
@@ -259,17 +237,8 @@ class UserPreferenceService:
         updated = await store.update(USER_PREFERENCE_STORE, key, updates)
         if updated is None:
             # 并发删除后重试 create
-            return await store.create(
-                USER_PREFERENCE_STORE,
-                {
-                    "user_id": user_id,
-                    "preferred_language": language,
-                    "revision": 1,
-                    "created_at": now,
-                    "updated_at": now,
-                    "extras": extras_value if extras_provided else None,
-                },
-            )
+            record = _new_preference(user_id, language, now, extras_value)
+            return await store.create(USER_PREFERENCE_STORE, record)
         return updated
 
 
