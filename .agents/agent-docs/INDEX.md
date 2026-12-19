@@ -34,6 +34,7 @@ generated: true
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
+| [runtime/cron](#module-runtime-cron) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
 | [southbound](#module-southbound) |
 | [southbound/data](#module-southbound-data) |
@@ -243,6 +244,14 @@ generated: true
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
 | [F_20261218_1510_session-subscription-index](features/F_20261218_1510_session-subscription-index.md) | F | 共享会话按订阅编号和连接定位注销目标 | mingo007 | 无独立 D：仅调整进程内订阅表的查找与清理方式，沿用现有注册、退出和投递契约。 |
+
+<a id="module-runtime-cron"></a>
+
+## runtime/cron
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261219_1738_cron-etcd-migration-delta](features/F_20261219_1738_cron-etcd-migration-delta.md) | F | 定时任务只回写需要迁移且版本未变的 etcd 记录 | mingo007 | 无独立 D：沿用现有模式推断和版本条件写接口，不改变任务格式或公开契约。 |
 
 <a id="module-scripts-gateway_perf"></a>
 

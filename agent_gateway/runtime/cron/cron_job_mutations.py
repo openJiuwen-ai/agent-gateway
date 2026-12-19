@@ -109,21 +109,20 @@ def resolve_cron_job_work_mode(item: dict[str, Any]) -> str:
     return infer_work_mode_from_targets(item)
 
 
+def migrate_work_mode_on_item(item: dict[str, Any]) -> bool:
+    """Fill a legacy job's work mode in place and report whether it changed."""
+    if not job_dict_needs_work_mode(item):
+        return False
+    item["work_mode"] = resolve_cron_job_work_mode(item)
+    return True
+
+
 def migrate_work_mode_on_items(jobs_raw: list[Any]) -> tuple[list[Any], bool]:
     """Fill missing work_mode on raw job dicts. Returns (items, changed)."""
-    needs_migration = False
-    for item in jobs_raw:
-        if isinstance(item, dict) and job_dict_needs_work_mode(item):
-            needs_migration = True
-            break
-    if not needs_migration:
-        return jobs_raw, False
     changed = False
     for item in jobs_raw:
-        if not isinstance(item, dict) or not job_dict_needs_work_mode(item):
-            continue
-        item["work_mode"] = resolve_cron_job_work_mode(item)
-        changed = True
+        if isinstance(item, dict) and migrate_work_mode_on_item(item):
+            changed = True
     return jobs_raw, changed
 
 
