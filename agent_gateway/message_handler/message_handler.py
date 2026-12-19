@@ -102,8 +102,8 @@ from agent_gateway.runtime.session_input import (
 
 from agent_gateway.channel_manager.persistent_events import FeishuInboundEvent, InboundDisposition
 from agent_gateway.extensions_v2.business_models import (
-    BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizedMessages,
-    NormalizeInput, Rejected,
+    BoundSession, BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizedMessages,
+    NormalizeInput, Rejected, SessionBindInput,
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 
@@ -1513,12 +1513,150 @@ class MessageHandler(ABC):
         self._channel_states[key] = state
         return state
 
+    def _message_business_context(self, msg: "Message", phase: str) -> BusinessContext:
+        identity = (msg.metadata or {}).get("gateway_identity")
+        if identity is None:
+            identity = {
+                "principal_id": msg.user_id,
+                "provenance": "authenticated" if msg.user_id else "anonymous",
+            }
+        return BusinessContext(
+            protocol=self._resolve_control_channel_type(msg) or "unknown", phase=phase,
+            session_id=msg.session_id, principal_id=identity.get("principal_id"),
+            tenant_id=identity.get("tenant_id"), provenance=identity.get("provenance", "anonymous"),
+            attributes=dict(identity.get("attributes") or {}),
+        )
+
+    async def _decide_channel_session(
+        self, msg: "Message", intent: str, state: ChannelControlState | None = None,
+        *, persist_session: bool = False,
+    ) -> str:
+        from copy import deepcopy
+
+        value = SessionBindInput(
+            self._message_business_context(msg, "session_bind"),
+            intent, msg.session_id if intent == "alias" else None,
+            metadata={
+                "conversation_id": msg.session_id,
+                "params": dict(msg.params or {}), "metadata": dict(msg.metadata or {}),
+                "persist_session": persist_session,
+                "mode": state.mode.value if state else None,
+            },
+        )
+        candidate = deepcopy(msg)
+        binding_state = state
+        binding_key = None
+        alias_key = None
+        alias_locked = False
+        allocated = False
+        binding_input = value
+
+        def prepare_inbound(conversation_id):
+            nonlocal binding_state, binding_key
+            binding_key = self._get_channel_state_key(candidate.channel_id, conversation_id)
+            binding_state = self._channel_states.get(binding_key)
+            if binding_state is None:
+                binding_state = self._get_channel_default_state(candidate.channel_id)
+            identity_key = self._extract_identity_tuple(candidate)
+            if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
+                return self._session_map.find_session_id(*identity_key)
+            return binding_state.session_id
+
+        async def native(current: SessionBindInput):
+            nonlocal alias_key, alias_locked, allocated, binding_input
+            binding_input = current
+            candidate.session_id = current.session_id
+            candidate.params = dict(current.metadata.get("params") or {})
+            candidate.metadata = dict(current.metadata.get("metadata") or {})
+            if current.intent == "create":
+                mode = current.metadata.get("mode") or candidate.params.get("mode") or "agent"
+                create_state = ChannelControlState(mode=channel_mode_from_str(mode))
+                sid = current.session_id
+                if not sid:
+                    sid = await self._create_channel_session(
+                        candidate, create_state,
+                        persist_session=bool(current.metadata.get("persist_session")),
+                        commit_binding=False,
+                    )
+                return BoundSession(sid, created=not bool(current.session_id))
+            if current.intent == "alias":
+                external_id = str(candidate.session_id or "").strip()
+                alias_key = (str(candidate.channel_id or "").strip(), external_id)
+                await self._external_session_alias_lock.acquire()
+                alias_locked = True
+                sid = self._external_session_aliases.get(alias_key)
+                if sid is None:
+                    mode = channel_mode_from_str(str(candidate.params.get("mode") or "agent"))
+                    sid = await self._create_channel_session(
+                        candidate, ChannelControlState(mode=mode), commit_binding=False,
+                    )
+                candidate.metadata.setdefault("external_session_id", external_id)
+                candidate.session_id = sid
+            elif current.intent == "inbound":
+                sid = prepare_inbound(current.metadata.get("conversation_id"))
+                if current.session_id:
+                    sid = current.session_id
+                elif candidate.metadata.get("member_name"):
+                    sid = current.metadata.get("conversation_id")
+                    candidate.params["mode"] = "team"
+                else:
+                    candidate.params.setdefault("mode", binding_state.mode.value)
+                if not sid:
+                    sid = await self._create_channel_session(
+                        candidate, ChannelControlState(mode=binding_state.mode), commit_binding=False,
+                    )
+                    allocated = True
+                candidate.session_id = sid
+            else:
+                return Rejected("NOT_SUPPORTED", "Unknown channel binding intent")
+            return BoundSession(candidate.session_id or "")
+
+        try:
+            result = await invoke_business("gateway.session_bind_decide", value, native)
+            if isinstance(result, Rejected):
+                raise RuntimeError(result.message or result.code)
+            if not result.session_id:
+                raise RuntimeError("session binding returned empty session_id")
+            if binding_input.intent == "inbound" and binding_key is None:
+                prepare_inbound(binding_input.metadata.get("conversation_id"))
+            if binding_input.intent == "alias" and alias_key is None:
+                external_id = str(binding_input.session_id or "").strip()
+                alias_key = (str(candidate.channel_id or "").strip(), external_id)
+                await self._external_session_alias_lock.acquire()
+                alias_locked = True
+                candidate.metadata.setdefault("external_session_id", external_id)
+            # Remote allocations cannot be undone here. Publish local pointers only
+            # after the complete handler chain accepts the final binding.
+            if binding_state is not None:
+                binding_state.session_id = result.session_id
+            if binding_key is not None:
+                self._channel_states[binding_key] = binding_state
+                if allocated:
+                    self._channel_states.setdefault(self._resolve_control_channel_type(candidate), binding_state)
+            if alias_key is not None:
+                self._external_session_aliases[alias_key] = result.session_id
+            identity_key = self._extract_identity_tuple(candidate)
+            if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
+                self._session_map.set_session_id(*identity_key, result.session_id)
+            msg.params = candidate.params
+            msg.metadata = candidate.metadata
+            return result.session_id
+        finally:
+            if alias_locked:
+                self._external_session_alias_lock.release()
+
     async def _allocate_channel_session(
+        self, msg: "Message", state: ChannelControlState, *, persist_session: bool = False,
+    ) -> str:
+        return await self._decide_channel_session(msg, "create", state, persist_session=persist_session)
+
+    async def _create_channel_session(
         self,
         msg: "Message",
         state: ChannelControlState,
         *,
         persist_session: bool = False,
+        commit_binding: bool = True,
     ) -> str:
         """Allocate and persist a real AgentServer-owned session for a channel."""
         from e2a.gateway_normalize import e2a_from_agent_fields
@@ -1552,10 +1690,11 @@ class MessageHandler(ABC):
         sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
         if not sid:
             raise RuntimeError("session.create returned empty session_id")
-        state.session_id = sid
-        identity_key = self._extract_identity_tuple(msg)
-        if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
-            self._session_map.set_session_id(*identity_key, sid)
+        if commit_binding:
+            state.session_id = sid
+            identity_key = self._extract_identity_tuple(msg)
+            if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
+                self._session_map.set_session_id(*identity_key, sid)
         return sid
 
     def _remember_alloc_state_key(self, msg: "Message", channel_id: str) -> None:
@@ -1585,12 +1724,16 @@ class MessageHandler(ABC):
         state = self._channel_states.get(key) if key else None
         if state is None:
             state = self.get_or_create_channel_state(msg)
-        msg.session_id = await self._allocate_channel_session(msg, state)
+        msg.session_id = await self._create_channel_session(msg, state)
         # 兼容旧行为：同一次分配也留一份 channel 级状态（cancel/disconnect 的
         # mode 兜底按 channel_id 键读取）。
         self._channel_states.setdefault(channel_type, state)
 
     async def _resolve_external_channel_session(self, msg: "Message") -> None:
+        if str(msg.channel_id or "").strip() == "a2a" and msg.session_id:
+            msg.session_id = await self._decide_channel_session(msg, "alias")
+
+    async def _native_resolve_external_channel_session(self, msg: "Message") -> None:
         """Map A2A protocol IDs onto AgentServer-owned product Sessions.
 
         SSH is AgentOS relay-only and must not allocate a jiuwenswarm Session.
@@ -1611,7 +1754,7 @@ class MessageHandler(ABC):
                     # agent.fast / team.plan）会被原样解析成 ValueError 兜底为
                     # AGENT，丢失原有语义。
                     mode = channel_mode_from_str(raw_mode)
-                    resolved = await self._allocate_channel_session(
+                    resolved = await self._create_channel_session(
                         msg, ChannelControlState(mode=mode)
                     )
                     self._external_session_aliases[key] = resolved
@@ -5986,14 +6129,7 @@ class MessageHandler(ABC):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _message_normalize_context(self, msg: "Message"):
-        user_id = str(getattr(msg, "user_id", "") or "").strip()
-        return BusinessContext(
-            protocol=self._resolve_control_channel_type(msg) or "unknown",
-            phase="message_normalize",
-            session_id=msg.session_id,
-            principal_id=user_id or None,
-            provenance="authenticated" if user_id else "anonymous",
-        )
+        return self._message_business_context(msg, "message_normalize")
 
     @staticmethod
     def _chat_inbound_payload(params: dict) -> Any:
@@ -6390,8 +6526,13 @@ class MessageHandler(ABC):
 
                 # 将当前 Channel 的控制状态应用到消息上
                 await self._resolve_external_channel_session(msg)
-                self._apply_channel_state(msg)
-                await self._ensure_inbound_session(msg)
+                if self._resolve_control_channel_type(msg) in self._control_channel_types:
+                    if (msg.metadata or {}).get("persist_session_first_task"):
+                        self._apply_channel_state(msg)
+                    else:
+                        msg.session_id = await self._decide_channel_session(msg, "inbound")
+                else:
+                    self._apply_channel_state(msg)
 
                 # IM chat.send has no steer control. A message that arrives
                 # while this Session is processing joins that turn instead of
