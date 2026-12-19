@@ -3082,6 +3082,122 @@
         ]
       }
     },
+    "/api/v1/notifications": {
+      "get": {
+        "description": "读当前用户通知（since 补账 / unread_only / unread_count）",
+        "operationId": "webhttp_notification_list_GET__notifications_api_v1_notifications_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "读当前用户通知（since 补账 / unread_only / unread_count）",
+        "tags": [
+          "notification"
+        ]
+      }
+    },
+    "/api/v1/notifications/delete": {
+      "post": {
+        "description": "删除通知（body.ids 列表或 body.all 一键清空）",
+        "operationId": "webhttp_notification_delete_POST__notifications_delete_api_v1_notifications_delete_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "删除通知（body.ids 列表或 body.all 一键清空）",
+        "tags": [
+          "notification"
+        ]
+      }
+    },
+    "/api/v1/notifications/read": {
+      "post": {
+        "description": "标记通知已读（body.ids 列表或 body.all）",
+        "operationId": "webhttp_notification_read_POST__notifications_read_api_v1_notifications_read_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "标记通知已读（body.ids 列表或 body.all）",
+        "tags": [
+          "notification"
+        ]
+      }
+    },
     "/api/v1/permissions/approval-overrides": {
       "get": {
         "description": "列出「总是允许」覆盖项",

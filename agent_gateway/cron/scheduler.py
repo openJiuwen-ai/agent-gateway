@@ -380,6 +380,13 @@ class _Event:
     run_id: str
 
 
+def _notify_artifacts(state: "CronRunState") -> list[dict[str, Any]]:
+    """完成通知携带的产物列表（运行期 chat.file 累计后归一，条数供铃铛展示）。"""
+    from agent_gateway.notifications.store import normalize_artifacts
+
+    return normalize_artifacts(getattr(state, "_notify_files", None) or [])
+
+
 class CronSchedulerService:
     """Async scheduler that wakes agent and pushes results to channels."""
 
@@ -1809,6 +1816,54 @@ class CronSchedulerService:
             raise RuntimeError("cron session.create returned empty session_id")
         return session_id
 
+    async def _notify_run_finished(
+        self,
+        job: CronJob,
+        state: CronRunState,
+        status: str,
+        artifacts: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """任务终态/等待确认通知（best-effort，归属人为任务创建者）。"""
+        owner = str(getattr(job, "user_id", None) or "").strip()
+        if not owner or not (state.exec_session_id or "").strip():
+            return
+        waiting = status == "awaiting_approval"
+        label = {
+            "succeeded": "已完成",
+            "failed": "执行失败",
+            "skipped": "已跳过",
+            "awaiting_approval": "等待确认",
+        }.get(status, "已完成")
+        try:
+            from agent_gateway.notifications import store as notification_store
+
+            await notification_store.record_notification(
+                user_id=owner,
+                source="cron_run",
+                result="failed" if status in ("failed", "skipped") else (
+                    "awaiting_approval" if waiting else "completed"
+                ),
+                title=f"定时任务「{job.name}」{label}",
+                session_id=state.exec_session_id or "",
+                # 等待确认与续跑后的终态是两条独立生命周期事件，
+                # 幂等键以后缀区分，避免终态通知被去重吞掉。
+                request_id=f"{state.run_id}:waiting" if waiting else state.run_id,
+                run_id=state.run_id,
+                job_id=job.id,
+                job_name=job.name,
+                artifacts=artifacts,
+                # 身份三元组随任务路由：跨租户同名用户的通知互不可见。
+                group_id=getattr(job, "group_id", None),
+                bot_id=getattr(job, "bot_id", None),
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[Notify] cron run notify failed job=%s run_id=%s",
+                job.id,
+                state.run_id,
+                exc_info=True,
+            )
+
     async def _notify_web_run(
         self, job: CronJob, state: CronRunState, *, phase: str, notify: bool = False,
     ) -> None:
@@ -2783,6 +2838,14 @@ class CronSchedulerService:
                     await self._notify_web_run(
                         job, state, phase="paused" if state.status == "awaiting_approval" else "finished",
                     )
+                    # 完成通知：写给任务创建者（仅 owner 可见）；等待确认与终态
+                    # 各自成一条（request_id 以 run_id 区分，幂等不叠）。取消
+                    # 生命周期（网关关闭/项目归档/任务删除）会把 status 置
+                    # failed，但那不是执行失败，不落通知。
+                    if not cancelled_lifecycle and state.status in ("succeeded", "failed", "skipped", "awaiting_approval"):
+                        await self._notify_run_finished(
+                            job, state, state.status, _notify_artifacts(state),
+                        )
                 if not state.pushed_final and state.result_text and not cancelled_lifecycle:
                     logger.info(
                         "[Cron] scheduling push_update after agent finished "
@@ -3945,6 +4008,20 @@ class CronSchedulerService:
             name not in _CRON_LIVE_MIRROR_EVENTS and not name.startswith(("team.", "workflow."))
         ):
             return
+        if name == "chat.file":
+            # 完成通知的产物条数来源：send_file 走旁路推送，读流里看不到，
+            # 在镜像处累计原始文件项（CronRunState 字段在协议包定义，这里用
+            # 挂载属性）；帧形态为 files 列表（一帧可多文件），条数在读取时
+            # 按共享归一化口径去重（见 notifications.store.normalize_artifacts）。
+            items = getattr(state, "_notify_files", None)
+            if items is None:
+                items = []
+                setattr(state, "_notify_files", items)
+            files = payload.get("files")
+            if isinstance(files, list) and files:
+                items.extend(f for f in files if isinstance(f, dict))
+            else:
+                items.append(dict(payload))
         sid = str(getattr(state, "exec_session_id", "") or "").strip()
         if not sid or (
             state.exec_channel_id != "web" and not sid.startswith(("cron_", "__cron__"))
