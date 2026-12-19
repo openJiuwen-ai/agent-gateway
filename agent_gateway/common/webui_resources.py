@@ -7,6 +7,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import os
 import re
 from pathlib import PurePosixPath
 
@@ -14,6 +15,12 @@ RESOURCE_PREFIX = "/extension-assets/_agent"
 MAX_RESOURCE_BYTES = 1024 * 1024
 MAX_RESOURCE_SET_BYTES = 4 * MAX_RESOURCE_BYTES
 MAX_RESOURCE_FILES = 64
+# Packaged static JS/CSS bundles (for example offline visualization libraries)
+# may exceed 1 MiB. 5 MiB encodes to ~6.67 MiB in base64, which fits inside
+# the 8 MiB AGENT_WS_MAX_MESSAGE_BYTES unary frame budget with envelope headroom.
+MAX_STATIC_RESOURCE_BYTES = 5 * 1024 * 1024
+MAX_STATIC_RESOURCE_BYTES_ENV = "JIUWENSWARM_WEBUI_MAX_STATIC_RESOURCE_BYTES"
+STATIC_LARGE_ASSET_SUFFIXES = frozenset({".js", ".css"})
 RESOURCE_MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -34,6 +41,25 @@ _RESERVED_PATH_PART_PATTERN = re.compile(
 _RESOURCE_ROUTE_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
 
+def static_resource_limit_bytes() -> int:
+    """Return the configured per-file cap for packaged static JS/CSS assets."""
+    raw = os.environ.get(MAX_STATIC_RESOURCE_BYTES_ENV, "").strip()
+    if not raw:
+        return MAX_STATIC_RESOURCE_BYTES
+    try:
+        configured = int(raw)
+    except ValueError:
+        return MAX_STATIC_RESOURCE_BYTES
+    return max(MAX_RESOURCE_BYTES, min(configured, MAX_STATIC_RESOURCE_BYTES))
+
+
+def max_resource_bytes_for_path(path: str, *, static_asset: bool = False) -> int:
+    """Return the single-file byte limit for a resource path."""
+    if static_asset and PurePosixPath(path).suffix.lower() in STATIC_LARGE_ASSET_SUFFIXES:
+        return static_resource_limit_bytes()
+    return MAX_RESOURCE_BYTES
+
+
 def resource_path(value: str) -> str:
     """Validate one canonical relative resource path without filesystem guessing."""
     if (not isinstance(value, str) or not value or len(value) > 512
@@ -49,7 +75,7 @@ def resource_path(value: str) -> str:
 def encode_resource_route(user_id: str, session_id: str, connection_id: str) -> str:
     """Encode routing facts; the separate random resource ID grants access.
 
-    Applies the same constraints as ``decode_resource_route`` so this function
+    Applies the same constraints as decode_resource_route so this function
     cannot emit a route that decoding always rejects.
     """
     parts = (user_id, session_id, connection_id)

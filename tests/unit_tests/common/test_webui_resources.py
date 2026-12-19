@@ -3,9 +3,14 @@
 import pytest
 
 from agent_gateway.common.webui_resources import (
+    MAX_RESOURCE_BYTES,
+    MAX_STATIC_RESOURCE_BYTES,
+    MAX_STATIC_RESOURCE_BYTES_ENV,
     decode_resource_route,
     encode_resource_route,
+    max_resource_bytes_for_path,
     resource_path,
+    static_resource_limit_bytes,
 )
 
 
@@ -61,3 +66,37 @@ def test_resource_route_round_trip(
 def test_decode_resource_route_rejects_malformed_values(value: str) -> None:
     with pytest.raises(ValueError, match="Invalid WebUI resource route"):
         decode_resource_route(value)
+
+
+@pytest.mark.parametrize(
+    ("path", "static_asset", "expected"),
+    (
+        ("molstar.js", True, MAX_STATIC_RESOURCE_BYTES),
+        ("vendor/theme.CSS", True, MAX_STATIC_RESOURCE_BYTES),
+        ("molstar.js", False, MAX_RESOURCE_BYTES),
+        ("theme.css", False, MAX_RESOURCE_BYTES),
+        ("page.html", True, MAX_RESOURCE_BYTES),
+        ("icon.png", True, MAX_RESOURCE_BYTES),
+    ),
+)
+def test_max_resource_bytes_for_path(path: str, static_asset: bool, expected: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv(MAX_STATIC_RESOURCE_BYTES_ENV, raising=False)
+    assert max_resource_bytes_for_path(path, static_asset=static_asset) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "expected"),
+    (
+        ("", MAX_STATIC_RESOURCE_BYTES),
+        ("not-a-number", MAX_STATIC_RESOURCE_BYTES),
+        ("1", MAX_RESOURCE_BYTES),
+        (str(2 * 1024 * 1024), 2 * 1024 * 1024),
+        (str(MAX_STATIC_RESOURCE_BYTES), MAX_STATIC_RESOURCE_BYTES),
+        (str(MAX_STATIC_RESOURCE_BYTES * 4), MAX_STATIC_RESOURCE_BYTES),
+    ),
+)
+def test_static_resource_limit_bytes_env_clamping(
+    raw_value: str, expected: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(MAX_STATIC_RESOURCE_BYTES_ENV, raw_value)
+    assert static_resource_limit_bytes() == expected
