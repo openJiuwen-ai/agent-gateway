@@ -77,33 +77,59 @@ def _select_file_windows_tk(initial_dir: str, title: str) -> str | None:
     return _normalize_selected(selected)
 
 
+_MACOS_CHOOSE_FOLDER_WITH_DEFAULT = (
+    "on run argv\n"
+    "set defaultFolder to POSIX file (item 1 of argv)\n"
+    "set dialogPrompt to item 2 of argv\n"
+    "set chosenFolder to choose folder with prompt dialogPrompt default location defaultFolder\n"
+    "POSIX path of chosenFolder\n"
+    "end run"
+)
+_MACOS_CHOOSE_FOLDER_PLAIN = (
+    "on run argv\n"
+    "set dialogPrompt to item 1 of argv\n"
+    "set chosenFolder to choose folder with prompt dialogPrompt\n"
+    "POSIX path of chosenFolder\n"
+    "end run"
+)
+_MACOS_CHOOSE_FILE_WITH_DEFAULT = (
+    "on run argv\n"
+    "set defaultFolder to POSIX file (item 1 of argv)\n"
+    "set dialogPrompt to item 2 of argv\n"
+    "set chosenFile to choose file with prompt dialogPrompt default location defaultFolder\n"
+    "POSIX path of chosenFile\n"
+    "end run"
+)
+_MACOS_CHOOSE_FILE_PLAIN = (
+    "on run argv\n"
+    "set dialogPrompt to item 1 of argv\n"
+    "set chosenFile to choose file with prompt dialogPrompt\n"
+    "POSIX path of chosenFile\n"
+    "end run"
+)
+
+
 def _select_directory_macos(initial_dir: str) -> str | None:
     """macOS：AppleScript choose folder（独立进程，可在工作线程调用）。"""
-    script_with_default = (
-        f'set defaultFolder to POSIX file "{initial_dir}"\n'
-        f'set chosenFolder to choose folder with prompt "{_DIALOG_TITLE}" default location defaultFolder\n'
-        "POSIX path of chosenFolder"
+    stdout = run_osascript_dialog(
+        (
+            (_MACOS_CHOOSE_FOLDER_WITH_DEFAULT, (initial_dir, _DIALOG_TITLE)),
+            (_MACOS_CHOOSE_FOLDER_PLAIN, (_DIALOG_TITLE,)),
+        ),
+        picker_label="directory picker",
     )
-    script_plain = (
-        f'set chosenFolder to choose folder with prompt "{_DIALOG_TITLE}"\n'
-        "POSIX path of chosenFolder"
-    )
-    stdout = run_osascript_dialog((script_with_default, script_plain), picker_label="directory picker")
     return _normalize_selected(stdout)
 
 
 def _select_file_macos(initial_dir: str, title: str) -> str | None:
     """Open a native file picker on macOS."""
-    script_with_default = (
-        f'set defaultFolder to POSIX file "{initial_dir}"\n'
-        f'set chosenFile to choose file with prompt "{title}" default location defaultFolder\n'
-        "POSIX path of chosenFile"
+    stdout = run_osascript_dialog(
+        (
+            (_MACOS_CHOOSE_FILE_WITH_DEFAULT, (initial_dir, title)),
+            (_MACOS_CHOOSE_FILE_PLAIN, (title,)),
+        ),
+        picker_label="file picker",
     )
-    script_plain = (
-        f'set chosenFile to choose file with prompt "{title}"\n'
-        "POSIX path of chosenFile"
-    )
-    stdout = run_osascript_dialog((script_with_default, script_plain), picker_label="file picker")
     return _normalize_selected(stdout)
 
 
