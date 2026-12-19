@@ -610,7 +610,7 @@ async def test_enterprise_create_job_requires_three_identities(monkeypatch) -> N
 async def test_enterprise_create_job_keeps_identity_and_skips_login_binding(
     monkeypatch,
 ) -> None:
-    """企业版原样保存三个身份，只校验模型名，不绑凭据、不存 MCP。"""
+    """企业版原样保存三个身份，只校验模型名，不绑凭据，并保留 MCP。"""
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setenv("GATEWAY_DB_HOST", "db.example")
     monkeypatch.setattr(
@@ -641,7 +641,7 @@ async def test_enterprise_create_job_keeps_identity_and_skips_login_binding(
     assert create_call["bot_id"] == "bot-1"
     assert create_call["user_id"] == "alice"
     assert create_call["credential_ref"] == ""
-    assert create_call["mcp"] is None
+    assert create_call["mcp"] == ["files"]
     assert create_call["model_selection"] is None
     assert create_call["model_name"] == "some-model"
     assert create_call["project_id"] == "proj_user_side"
@@ -851,7 +851,7 @@ async def test_personal_update_rejects_a_different_user() -> None:
 
 
 @pytest.mark.asyncio
-async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) -> None:
+async def test_enterprise_update_requires_identity_and_keeps_mcp(monkeypatch) -> None:
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setattr(
         "agent_gateway.cron.enterprise_model.resolve_enterprise_cron_model",
@@ -866,7 +866,7 @@ async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) ->
         {
             "name": "kept",
             "model_name": "m",
-            "mcp": ["files"],
+            "mcp": [" files ", "files", ""],
             "credential_ref": "secret",
             "group_id": "hacked",
             "_agentos_project_binding_verified": True,
@@ -878,7 +878,7 @@ async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) ->
     _, patch = cc._store.update_calls[0]
     assert patch["name"] == "kept"
     assert patch["model_name"] == "ok-model"
-    assert "mcp" not in patch
+    assert patch["mcp"] == ["files"]
     assert "credential_ref" not in patch
     assert "group_id" not in patch
 
