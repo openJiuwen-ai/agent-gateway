@@ -13,6 +13,7 @@ from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
+from agent_gateway.extensions_v2.business_models import TargetSpec
 from agent_gateway.southbound.contracts import (
     ConnectionTarget,
     PushEvent,
@@ -25,7 +26,7 @@ from agent_gateway.southbound.control.local import (
     PersonalRecoveryControl,
     RestartAgentServer,
 )
-from agent_gateway.southbound.data.transport import StaticWebSocketTransport
+from agent_gateway.southbound.data.transport import AgentDataTransport, StaticWebSocketTransport
 from agent_gateway.southbound.data.websocket import RequestNotSentError
 from agent_gateway.southbound.client import SouthboundAgentClient
 from agent_gateway.southbound.orchestration.static.router import (
@@ -185,20 +186,17 @@ class StaticAgentClient(SouthboundAgentClient):
             raise RequestNotSentError("AgentServer unavailable during lifecycle recovery")
 
     @asynccontextmanager
-    async def _resolved_target(
-        self,
-        envelope: E2AEnvelope,
-    ) -> AsyncIterator[ConnectionTarget]:
-        self._check_recovery()
-        async with self._router.resolve(
-            RouteRequest(envelope, allow_create=False)
-        ) as route:
-            try:
-                yield route.targets[0]
-            except TransportError as exc:
-                if exc.__cause__ is not None:
-                    raise exc.__cause__
-                raise
+    async def _execution_transport(self, target: ConnectionTarget) -> AsyncIterator[AgentDataTransport]:
+        # A custom target must never reuse the configured socket.
+        if not isinstance(self._router, StaticRouter) or target == self._control.get_target():
+            yield self._transport
+            return
+        transport = AgentDataTransport()
+        try:
+            await transport.start()
+            yield transport
+        finally:
+            await transport.close()
 
     @property
     def server_ready(self) -> bool:
@@ -242,22 +240,39 @@ class StaticAgentClient(SouthboundAgentClient):
 
         self._transport.set_push_handler(receive)
 
-    async def _send_request_native(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
-        async with self._resolved_target(envelope) as target:
-            result = await self._transport.send_request(
-                target,
-                envelope,
-                timeout=timeout,
-            )
+    async def _send_fixed_request(
+        self, envelope: E2AEnvelope, *, timeout: float | None = None, target_spec: TargetSpec | None = None,
+    ) -> AgentResponse:
+        self._check_recovery()
+        async with self._router.resolve(RouteRequest(envelope, allow_create=False, target_spec=target_spec)) as route:
+            try:
+                async with self._execution_transport(route.targets[0]) as transport:
+                    result = await transport.send_request(route.targets[0], envelope, timeout=timeout)
+            except TransportError as exc:
+                if exc.__cause__ is not None:
+                    raise exc.__cause__
+                raise
             return result.payload
 
-    async def _send_request_stream_native(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
-        async with (
-            self._resolved_target(envelope) as target,
-            aclosing(self._transport.send_request_stream(target, envelope)) as stream,
-        ):
-            async for result in stream:
-                yield result.payload
+    async def _send_request_native(
+        self, envelope: E2AEnvelope, *, timeout: float | None = None, target_spec: TargetSpec | None = None,
+    ) -> AgentResponse:
+        return await self._send_fixed_request(envelope, timeout=timeout, target_spec=target_spec)
+
+    async def _send_request_stream_native(
+        self, envelope: E2AEnvelope, *, target_spec: TargetSpec | None = None,
+    ) -> AsyncIterator[AgentResponseChunk]:
+        self._check_recovery()
+        async with self._router.resolve(RouteRequest(envelope, allow_create=False, target_spec=target_spec)) as route:
+            try:
+                async with self._execution_transport(route.targets[0]) as transport:
+                    async with aclosing(transport.send_request_stream(route.targets[0], envelope)) as stream:
+                        async for result in stream:
+                            yield result.payload
+            except TransportError as exc:
+                if exc.__cause__ is not None:
+                    raise exc.__cause__
+                raise
 
 
 def build_static_client(
