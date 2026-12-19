@@ -1451,3 +1451,143 @@ def test_message_handler_builds_explicit_gateway_cron_scheduler(
         "agent_client": client,
         "message_handler": handler,
     }
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("outcome", ["native", "rejected", "takeover", "missing", "exception", "terminal", "narrow",
+                                     "empty", "unscoped", "broad", "terminal_run",
+                                     "terminal_request", "terminal_team"])
+async def test_interrupt_governance_uses_real_bus_final_result(monkeypatch, background, outcome):
+    from agent_gateway.southbound.orchestration.static import client as _static_client
+    if not hasattr(_static_client.StaticAgentClient, "_lifecycle"):
+        pytest.skip("requires wave 3 static target")
+    from unittest.mock import AsyncMock, Mock
+    from e2a.agent_models import AgentResponse
+    from openjiuwen.core.events import Event, ExtensionEventBus, OPS_BUILD_EVENT_TYPE
+    from agent_gateway.extensions_v2 import assembly, business_runtime
+    from agent_gateway.extensions_v2.business_models import (
+        AlreadyTerminal, Cancelled, CancelNotFound, Rejected,
+    )
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+    from agent_gateway.southbound.orchestration.static import client as client_module
+
+    bus = ExtensionEventBus()
+    business_runtime.register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    handler = _TestMessageHandler.create()
+    client = object.__new__(client_module.StaticAgentClient)
+    client._send_fixed_request = AsyncMock(return_value=AgentResponse(
+        request_id="interrupt", channel_id="web", ok=True,
+        payload={"event_type": "chat.interrupt_result", "success": True},
+    ))
+    async def send_in_child(env):
+        return await asyncio.create_task(client._send_request_native(env))
+
+    handler._send_non_stream_agent_request = send_in_child
+    if outcome == "exception":
+        client._send_fixed_request.side_effect = RuntimeError("cancel transport failed")
+    handler._send_cancelled_tool_results = AsyncMock()
+    handler._finish_cancelled_cron_session_runs = AsyncMock()
+    handler._clear_session_evolution_states = clear = Mock()
+    entered, release = asyncio.Event(), asyncio.Event()
+    events = []
+
+    async def middleware(event, ops, next_handler):
+        events.append(event.event_type)
+        if outcome != "takeover":
+            await next_handler(event)
+        entered.set()
+        await release.wait()
+        if outcome == "rejected":
+            return Rejected("FORBIDDEN", "final refusal")
+        if outcome == "missing":
+            return CancelNotFound()
+        if outcome.startswith("terminal"):
+            return AlreadyTerminal()
+        if outcome == "empty":
+            return Cancelled()
+        if outcome == "unscoped":
+            return Cancelled(({},))
+        if outcome == "narrow":
+            return Cancelled(({"session_id": "session", "run_id": "other"},))
+        return Cancelled(({"session_id": "session"},))
+
+    bus.register_event_handler("gateway.southbound_cancel", middleware, {})
+    tasks = []
+
+    def seed(rid, *, unary=False, scheduler=False, channel="web"):
+        task = asyncio.create_task(asyncio.Event().wait())
+        tasks.append(task)
+        if unary:
+            handler._non_stream_chat_tasks[rid] = task
+            handler._non_stream_chat_messages[rid] = Message(
+                id=rid, type="req", channel_id=channel, session_id="session", params={}, timestamp=0, ok=True,
+            )
+        else:
+            handler._stream_tasks[rid] = task
+            handler._stream_sessions[rid] = "session"
+            handler._stream_channels[rid] = channel
+            if scheduler:
+                handler._scheduler_stream_ids.add(rid)
+        return task
+
+    old_stream = seed("stream")
+    old_unary = seed("unary", unary=True)
+    cron = seed("cron", scheduler=True)
+    other_channel = seed("other-channel", channel="cli")
+    scoped_params = {}
+    if outcome == "terminal_run":
+        scoped_params = {"run_id": "selected-run"}
+        handler._stream_run_ids = {"stream": "selected-run"}
+    elif outcome == "terminal_request":
+        scoped_params = {"target_request_id": "stream"}
+    elif outcome == "terminal_team":
+        scoped_params = {"target_team_id": "selected-team"}
+        handler._stream_team_ids["stream"] = "selected-team"
+    message = Message(id="cancel", type="req", channel_id="web", session_id="session",
+                      params=scoped_params, timestamp=0, ok=True)
+    replace_stream = outcome in ("native", "rejected", "takeover", "missing", "narrow")
+    if not replace_stream:
+        handler._stream_tasks.pop("other-channel")
+        handler._stream_sessions.pop("other-channel")
+    operation = asyncio.create_task(handler._cancel_agent_work_for_session(
+        message, "session", channel_id="web", publish_interrupt_result=False,
+        agent_notify="fire_and_forget" if background else "await",
+    ))
+    try:
+        if outcome != "exception":
+            await asyncio.wait_for(entered.wait(), timeout=5)
+            assert not old_stream.done() and not old_unary.done()
+            if replace_stream:
+                replacement = seed("stream")
+            release.set()
+        await operation
+        if handler._fire_and_forget_tasks:
+            await asyncio.gather(*list(handler._fire_and_forget_tasks))
+        authorized = outcome in ("native", "takeover", "broad")
+        assert old_unary.cancelled() == authorized
+        stream_authorized = outcome in ("broad", "terminal_run", "terminal_request", "terminal_team")
+        assert old_stream.cancelled() == stream_authorized
+        if replace_stream:
+            assert handler._stream_tasks["stream"] is replacement
+            assert not replacement.done()
+        assert not cron.done() and not other_channel.done()
+        assert events == ["gateway.southbound_cancel"]
+        assert client._send_fixed_request.await_count == (0 if outcome == "takeover" else 1)
+        if outcome == "broad":
+            clear.assert_called_once_with("session")
+            handler._finish_cancelled_cron_session_runs.assert_awaited_once()
+        else:
+            clear.assert_not_called()
+            handler._finish_cancelled_cron_session_runs.assert_not_awaited()
+        if outcome in ("empty", "terminal", "unscoped"):
+            assert handler._stream_tasks["stream"] is old_stream
+            assert handler._non_stream_chat_tasks["unary"] is old_unary
+    finally:
+        release.set()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
