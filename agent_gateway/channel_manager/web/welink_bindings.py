@@ -1,12 +1,29 @@
 """Owner-local Web operations for authorizing one reader and its assistant bindings."""
 import asyncio
 import logging
+from pathlib import Path, PureWindowsPath
 
 from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.web.persistent_bindings import BindingError
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
 
 logger = logging.getLogger(__name__)
+
+_ALLOWED_WELINK_CLI_NAMES = frozenset({"welink-cli", "welink-cli.exe"})
+_FORBIDDEN_CLI_CHARS = set("\x00\r\n;|&`$<>\"'")
+
+
+def _validate_welink_cli_path(raw_cli_path: str | None) -> str:
+    """Validate cli_path so only the welink-cli executable can be invoked."""
+    cli_path = str(raw_cli_path or "welink-cli").strip() or "welink-cli"
+    if any(ch in _FORBIDDEN_CLI_CHARS for ch in cli_path):
+        raise ValueError("cli_path contains forbidden characters")
+    if ".." in Path(cli_path).parts or ".." in PureWindowsPath(cli_path).parts:
+        raise ValueError("cli_path must not contain parent traversal segments")
+    basename = PureWindowsPath(cli_path).name.lower() if ("\\" in cli_path or ":" in cli_path) else Path(cli_path).name.lower()
+    if basename not in _ALLOWED_WELINK_CLI_NAMES:
+        raise ValueError("cli_path must refer to the welink-cli executable")
+    return cli_path
 
 
 def register_welink_bindings(
@@ -68,7 +85,17 @@ def register_welink_bindings(
         from agent_gateway.channel_manager.im_platforms.welink.facts import credential_dir_for
         import uuid
 
-        cli_path = str(params.get("cli_path") or "welink-cli").strip() or "welink-cli"
+        try:
+            cli_path = _validate_welink_cli_path(params.get("cli_path"))
+        except ValueError as exc:
+            await channel.send_response(
+                ws,
+                req_id,
+                ok=False,
+                error=str(exc),
+                code="BAD_REQUEST",
+            )
+            return
         env_name = str(params.get("env") or "pro").strip() or "pro"
         # A new QR must not run inside the directory that already holds the reader
         # session. Logout and an abandoned scan were clearing that session while
