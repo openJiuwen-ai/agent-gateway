@@ -19,15 +19,17 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from agent_gateway.auth.remote_config import get_config as get_remote_config
 from agent_gateway.auth.service import (
     AuthService,
     ModelAuthRequired,
     get_auth_service,
+    live_session,
     resolve_id_token,
 )
+from agent_gateway.auth.session_store import DEFAULT_SESSION_TTL_S
 
 logger = logging.getLogger(__name__)
 
@@ -39,13 +41,23 @@ LOGIN_MODEL_SETTINGS_KEY = "login_model_settings"
 
 _CACHE_FILE_NAME = "model_catalog.json"
 _CACHE_TTL_S = 30 * 60.0
+#: 别的账号的目录在文件里最多留这么久（和登录会话的有效期一样），不让它一直涨
+_OTHER_ACCOUNTS_TTL_S = DEFAULT_SESSION_TTL_S
 
 _lock = threading.RLock()
+#: ``{"mtime": 读到的文件版本, "catalogs": {user_id: _Catalog}}``
 _memo: dict[str, Any] | None = None
 #: 上一次向APIG发现模型失败的时间。
 _last_discovery_failure_at: float = 0.0
 #: 发现失败后的冷却期。APIG 不通时，不冷却的话每次 models.list 都要再撞一次
 _DISCOVERY_RETRY_AFTER_FAILURE_S = 30.0
+#: 一个登录模型都还列不出来时，``models.list`` 最多等后台同步这么久
+_FIRST_LOAD_WAIT_S = 3.0
+#: 正在后台同步的会话和它的完成信号，同一会话同时只跑一个
+_syncing: dict[str, threading.Event] = {}
+_updated_listeners: list[Callable[[], None]] = []
+#: 目录变了但还没有监听方，等第一个登记时补发
+_update_missed = False
 
 
 def model_whitelist(allow_refresh: bool = True) -> set[str] | None:
@@ -84,6 +96,26 @@ class LoginModel:
         )
 
 
+@dataclass(frozen=True)
+class _Catalog:
+    """一个账号的模型目录。每个账号能用的模型不一样，绝不能混着给。"""
+
+    models: list[LoginModel]
+    fetched_at: float
+
+    def fresh(self) -> bool:
+        return bool(self.models) and time.time() - self.fetched_at < _CACHE_TTL_S
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"fetched_at": self.fetched_at, "models": [model.to_dict() for model in self.models]}
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "_Catalog":
+        data = data if isinstance(data, dict) else {}
+        models = [LoginModel.from_dict(item) for item in data.get("models") or []]
+        return cls([model for model in models if model.model_name], float(data.get("fetched_at") or 0.0))
+
+
 def _cache_path() -> Path:
     from agent_gateway.auth.session_store import auth_dir
 
@@ -102,32 +134,80 @@ def _read_cache() -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
-def _write_cache(models: list[LoginModel], user_id: str) -> None:
-    payload = {
-        "v": 1,
-        "user_id": user_id,
-        "fetched_at": time.time(),
-        "models": [model.to_dict() for model in models],
-    }
-    try:
-        path = _cache_path()
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(path)
-    except OSError as exc:
-        logger.warning("[Auth] 模型缓存写入失败（仅内存生效）: %s", exc)
-
-
-def clear_cache() -> None:
-    global _memo, _last_discovery_failure_at
+def _load_catalogs() -> dict[str, _Catalog]:
+    """所有账号的目录，按 user_id。多进程：Gateway 登录后写文件，AgentServer 另一个进程要读到，
+    所以每次都看文件 mtime 变没变，变了就重新读。"""
+    global _memo
     with _lock:
-        _memo = None
-        _last_discovery_failure_at = 0.0
+        try:
+            mtime = _cache_path().stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        if _memo is None or _memo["mtime"] != mtime:
+            data = _read_cache()
+            others = data.get("others")
+            catalogs = {
+                str(user_id): _Catalog.from_dict(item)
+                for user_id, item in (others if isinstance(others, dict) else {}).items()
+            }
+            if data.get("models"):
+                catalogs[str(data.get("user_id") or "")] = _Catalog.from_dict(data)
+            _memo = {"mtime": mtime, "catalogs": catalogs}
+        return dict(_memo["catalogs"])
+
+
+def _store_catalogs(catalogs: dict[str, _Catalog]) -> None:
+    """落盘并更新内存。文件顶层是最近更新的账号，其余在 ``others`` 里：顶层和只存一个账号的
+    旧格式相同，新旧版本能互相读。"""
+    global _memo
+    with _lock:
         path = _cache_path()
         try:
-            path.unlink(missing_ok=True)
-        except OSError as exc:  # pragma: no cover — 平台差异
-            logger.debug("[Auth] 删除 %s 失败: %s", path.name, exc)
+            if catalogs:
+                latest = max(catalogs, key=lambda user_id: catalogs[user_id].fetched_at)
+                others = {user_id: item.to_dict() for user_id, item in catalogs.items() if user_id != latest}
+                payload = {"v": 1, "user_id": latest, **catalogs[latest].to_dict(), "others": others}
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(path)
+            else:
+                path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("[Auth] 模型缓存写入失败（仅内存生效）: %s", exc)
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        _memo = {"mtime": mtime, "catalogs": catalogs}
+
+
+def _write_cache(models: list[LoginModel], user_id: str) -> None:
+    now = time.time()
+    with _lock:
+        catalogs = {
+            key: item for key, item in _load_catalogs().items() if now - item.fetched_at < _OTHER_ACCOUNTS_TTL_S
+        }
+        catalogs[user_id] = _Catalog(models, now)
+        _store_catalogs(catalogs)
+
+
+def clear_cache(user_id: str | None = None) -> None:
+    """清掉这个账号的目录，不给账号就全部清掉。"""
+    global _last_discovery_failure_at
+    with _lock:
+        _last_discovery_failure_at = 0.0
+        catalogs = _load_catalogs() if user_id is not None else {}
+        if user_id is not None and catalogs.pop(user_id, None) is None:
+            return
+        _store_catalogs(catalogs)
+
+
+def _account_of(session_id: str | None, service: AuthService | None) -> str | None:
+    """会话属于哪个账号。没给会话返回 ``None``，会话不存在返回空串。"""
+    if not session_id:
+        return None
+    session = (service if service is not None else get_auth_service()).resolve_session(session_id)
+    return session.user_id if session is not None else ""
 
 
 def discover_models(session_id: str | None = None, *, service: AuthService | None = None) -> list[LoginModel]:
@@ -176,28 +256,47 @@ def _to_login_models(items: list[dict[str, Any]]) -> list[LoginModel]:
 
 
 def refresh(session_id: str | None = None, *, service: AuthService | None = None) -> list[LoginModel]:
-    global _memo, _last_discovery_failure_at
+    global _last_discovery_failure_at
+    user_id = _account_of(session_id, service) or ""
     try:
         models = discover_models(session_id, service=service)
     except ModelAuthRequired as error:
         # 没登录不算 APIG 失败：登录之后应该立刻能发现，不能被冷却挡住
         logger.info("[Auth] 跳过模型发现：%s（%s）", error, error.reason)
         return []
-    if not models:
-        with _lock:
-            _last_discovery_failure_at = time.time()
-        return []
-    auth_service = service if service is not None else get_auth_service()
-    session = auth_service.resolve_session(session_id)
     with _lock:
+        # 请求期间会话注销了：结果不能写回来，失败也不该让别的账号跟着冷却
+        if (_account_of(session_id, service) or "") != user_id:
+            logger.info("[Auth] 发起会话已注销，丢弃迟到的模型目录")
+            return []
+        if not models:
+            _last_discovery_failure_at = time.time()
+            return []
         _last_discovery_failure_at = 0.0
-        _write_cache(models, session.user_id if session else "")
-        try:
-            mtime = _cache_path().stat().st_mtime_ns
-        except OSError:
-            mtime = None
-        _memo = {"models": models, "fetched_at": time.time(), "mtime": mtime}
+        _write_cache(models, user_id)
     return models
+
+
+def _discovery_cooling() -> bool:
+    with _lock:
+        return time.time() - _last_discovery_failure_at < _DISCOVERY_RETRY_AFTER_FAILURE_S
+
+
+def _load_cached(user_id: str | None) -> tuple[list[LoginModel], bool]:
+    """这个账号在本地的目录和它是否还新鲜，不发网络请求。
+
+    ``None`` 是没带会话的调用方（定时任务校验模型名、AgentServer 判断是不是登录模型），只问
+    “有没有这个登录模型”，给所有账号的合集；凭据另外按会话或句柄取，不会串账号。
+    """
+    catalogs = _load_catalogs()
+    if user_id is not None:
+        catalog = catalogs.get(user_id)
+        return (list(catalog.models), catalog.fresh()) if catalog is not None else ([], False)
+    merged: dict[str, LoginModel] = {}
+    for catalog in catalogs.values():
+        for model in catalog.models:
+            merged.setdefault(model.model_name, model)
+    return list(merged.values()), bool(merged) and all(catalog.fresh() for catalog in catalogs.values())
 
 
 def get_models(
@@ -212,49 +311,146 @@ def get_models(
     一批选了就 401 的模型，是自相矛盾的。这一条同时管住了所有下游——models.list、
     模型缓存、请求级凭据透传都从这里取。
     """
-    global _memo
-
     config = get_remote_config(allow_refresh)
     if config is None or not config.is_effective:
         return []
-    # 多进程：Gateway 登录后写缓存，AgentServer 另一个进程要读到。所以 memo 除了
-    # 看 TTL，还要看缓存文件 mtime 变没变——文件更新了就重新读，不然登录前启动的
-    # 进程会一直用空列表。
-    try:
-        disk_mtime = _cache_path().stat().st_mtime_ns
-    except OSError:
-        disk_mtime = None
+    cached_models, fresh = _load_cached(_account_of(session_id, service))
+    if fresh or not allow_refresh or _discovery_cooling():
+        return cached_models
+    return refresh(session_id, service=service) or cached_models
+
+
+def register_updated_listener(listener: Callable[[], None]) -> Callable[[], None]:
+    """后台同步改变了可列出的登录模型时回调，返回注销函数。
+
+    回调跑在后台线程上，要回事件循环的自己用 ``call_soon_threadsafe``。
+    登记之前已经发生的变化当场补一次：Worker 启动时先应答 ``models.list``，过几秒才登记。
+    """
+    global _update_missed
     with _lock:
-        memo = _memo
-    if (
-        memo
-        and time.time() - memo["fetched_at"] < _CACHE_TTL_S
-        and memo.get("mtime") == disk_mtime
-    ):
-        return list(memo["models"])
+        _updated_listeners.append(listener)
+        missed, _update_missed = _update_missed, False
+    if missed:
+        listener()
 
-    cached = _read_cache()
-    cached_models = [LoginModel.from_dict(item) for item in cached.get("models") or []]
-    cached_models = [model for model in cached_models if model.model_name]
-    fetched_at = float(cached.get("fetched_at") or 0.0)
-    fresh = cached_models and time.time() - fetched_at < _CACHE_TTL_S
-
-    if fresh:
+    def unregister() -> None:
         with _lock:
-            _memo = {"models": cached_models, "fetched_at": fetched_at, "mtime": disk_mtime}
-        return list(cached_models)
+            if listener in _updated_listeners:
+                _updated_listeners.remove(listener)
 
-    if not allow_refresh:
-        return list(cached_models)
+    return unregister
+
+
+def _listable_models(session_id: str, service: AuthService) -> list[LoginModel]:
+    if service.listable_session(session_id) is None:
+        return []
+    return get_models(session_id, allow_refresh=False, service=service)
+
+
+def _sync_needed(session_id: str, service: AuthService) -> bool:
+    session = service.resolve_session(session_id)
+    if session is None:
+        return False
+    config = get_remote_config(False)
+    if config is None:
+        return True
+    if not config.is_effective:
+        return False
+    if service.refresh_due(session):
+        return True
+    # 过期的 token 拉不了目录，等冷却过了先续期
+    return not session.credential.is_expired() and not _load_cached(session.user_id)[1] and not _discovery_cooling()
+
+
+def _begin_sync(session_id: str) -> tuple[threading.Event, bool]:
+    """登记这个会话的同步，返回（完成信号，是不是由我来跑）。登录预取和读列表共用一次。"""
     with _lock:
-        cooling = time.time() - _last_discovery_failure_at < _DISCOVERY_RETRY_AFTER_FAILURE_S
-    if cooling:
-        return list(cached_models)
+        running = _syncing.get(session_id)
+        if running is not None:
+            return running, False
+        done = _syncing[session_id] = threading.Event()
+        return done, True
 
-    refreshed = refresh(session_id, service=service)
-    if refreshed:
-        return refreshed
-    return list(cached_models)
+
+def _end_sync(session_id: str, done: threading.Event) -> None:
+    with _lock:
+        _syncing.pop(session_id, None)
+    done.set()
+
+
+def _notify_updated() -> None:
+    global _update_missed
+    with _lock:
+        listeners = list(_updated_listeners)
+        if not listeners:
+            _update_missed = True
+    for listener in listeners:
+        try:
+            listener()
+        except Exception:  # noqa: BLE001 — 一个监听方出错不影响其他监听方
+            logger.warning("[Auth] 登录模型更新通知失败", exc_info=True)
+
+
+def _same_models(left: list[LoginModel], right: list[LoginModel]) -> bool:
+    return [model.to_dict() for model in left] == [model.to_dict() for model in right]
+
+
+def prefetch(session_id: str | None, *, service: AuthService) -> int:
+    """登录后拉一次目录，变了就通知，返回模型个数。同步 HTTP，调用方放线程里跑。
+
+    读列表已经在拉就等它的结果；它没拉到（比如被限流）再自己拉一次，别让登录后一直看不到模型。
+    """
+    if not session_id:
+        return 0
+    user_id = _account_of(session_id, service) or ""
+    before, _fresh = _load_cached(user_id)
+    done, mine = _begin_sync(session_id)
+    if not mine:
+        done.wait()
+        models, fresh = _load_cached(user_id)
+        if fresh:
+            return len(models)
+        done, mine = _begin_sync(session_id)
+    try:
+        models = refresh(session_id, service=service)
+    finally:
+        if mine:
+            _end_sync(session_id, done)
+    if models and not _same_models(models, before):
+        _notify_updated()
+    return len(models)
+
+
+def _sync_in_background(session_id: str, service: AuthService, listed: list[LoginModel]) -> threading.Event:
+    """后台补拉配置、续 token、刷新目录；结果和 ``listed`` 不一样时通知监听方。返回完成信号。"""
+    done, mine = _begin_sync(session_id)
+    if not mine:
+        return done
+
+    def _run() -> None:
+        current = listed
+        try:
+            config = get_remote_config()
+            if config is not None and config.is_effective:
+                try:
+                    live_session(session_id, service=service)
+                    get_models(session_id, service=service)
+                except ModelAuthRequired as exc:
+                    logger.info("[Auth] 后台同步登录模型跳过：%s（%s）", exc, exc.reason)
+            current = _listable_models(session_id, service)
+        except Exception:  # noqa: BLE001 — 后台线程没人接异常，下次读列表会再试
+            logger.warning("[Auth] 后台同步登录模型异常", exc_info=True)
+        _end_sync(session_id, done)
+        if not _same_models(current, listed):
+            _notify_updated()
+
+    try:
+        threading.Thread(target=_run, name="auth-catalog-sync", daemon=True).start()
+    except RuntimeError:
+        # 线程起不来也要收尾，不然这个会话以后都不会再同步
+        _end_sync(session_id, done)
+        raise
+    return done
 
 
 def login_model_settings(config: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -349,12 +545,44 @@ def list_login_model_entries(
     except ModelAuthRequired as exc:
         logger.debug("[Auth] 登录模型凭据不可用: %s", exc)
         return []
+    return _build_entries(get_models(session_id, allow_refresh), config.invoke_base_url)
+
+
+def list_login_model_entries_bounded(session_id: str | None) -> list[dict[str, Any]]:
+    """和 :func:`list_login_model_entries` 一样，但等待有上限，给 ``models.list`` 用。
+
+    自配模型和登录模型在同一个响应里，一直等的话，登录服务或 APIG 卡住时整个列表都会超时。
+    所以本地有目录就立即返回；配置、token、目录该更新的放到后台，结果有变化时通知
+    :func:`register_updated_listener` 登记的监听方重新拉列表。
+
+    一个都列不出来时（进程刚启动还没有配置、刚登录还没有目录）最多等
+    :data:`_FIRST_LOAD_WAIT_S`：响应里少了会话正在用的模型，页面会当它被删了，换成别的并存下来。
+    """
+    from agent_gateway.auth.apig import resolve_apig_config
+
+    if not session_id:
+        return []
+    service = get_auth_service()
+    # 先判断再取列表：反过来的话，目录恰好在两步之间写好，就既没列出来也没人通知
+    sync_needed = _sync_needed(session_id, service)
+    models = _listable_models(session_id, service)
+    if sync_needed:
+        done = _sync_in_background(session_id, service, models)
+        if not models and service.listable_session(session_id) is not None:
+            done.wait(_FIRST_LOAD_WAIT_S)
+            # 没等到也重新取：可能配置已经拿到、只是续期还卡着，这时本地目录已经能列
+            models = _listable_models(session_id, service)
+    config = resolve_apig_config(allow_refresh=False)
+    return _build_entries(models, config.invoke_base_url) if config is not None else []
+
+
+def _build_entries(models: list[LoginModel], api_base: str) -> list[dict[str, Any]]:
     settings = login_model_settings()
     return [
         build_model_entry(
             model_name=model.model_name,
             # 走APIG的推理路径
-            api_base=config.invoke_base_url,
+            api_base=api_base,
             # **不放真 token。** 这些条目只用于列表展示（models.list），推理时 AgentServer
             # 用 Gateway 随请求带下来的凭据现造模型
             api_key="",
@@ -362,7 +590,7 @@ def list_login_model_entries(
             description=model.description,
             settings=settings,
         )
-        for model in get_models(session_id, allow_refresh)
+        for model in models
     ]
 
 

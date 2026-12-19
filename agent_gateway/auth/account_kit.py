@@ -51,9 +51,28 @@ _FALLBACK_TOKEN_TTL_S = 3600.0
 
 class OAuthError(Exception):
 
-    def __init__(self, message: str, code: str = "oauth_error") -> None:
+    def __init__(self, message: str, code: str = "oauth_error", *, credential_rejected: bool = False) -> None:
         super().__init__(message)
         self.code = code
+        #: 登录服务明确说 refresh_token（或授权码）不能用了。超时、限流、5xx、响应看不懂、
+        #: 配置还没拉到都证明不了这一点，一律是 ``False``
+        self.credential_rejected = credential_rejected
+
+
+#: 请求本身或交换服务的配置有问题，说明不了 refresh_token 失效（RFC 6749 §4.1.2.1 / §5.2）
+_NOT_CREDENTIAL_ERRORS = frozenset({
+    "invalid_request", "invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+    "server_error", "temporarily_unavailable",
+})
+
+
+def _is_credential_rejection(status: int, error: Any) -> bool:
+    """换 token 的失败响应是不是在说凭据失效。
+
+    不能只认 ``invalid_grant``：华为也会返回数字错误码，漏判的话用户一直看不到登录过期。
+    所以 OAuth 规定的失败状态（400 / 401）里，带 ``error`` 且不是上面那些的都算。
+    """
+    return status in (400, 401) and bool(error) and str(error).strip().lower() not in _NOT_CREDENTIAL_ERRORS
 
 
 def mask(value: str | None) -> str:
@@ -426,7 +445,11 @@ class AccountKitFlow:
         return None
 
     def refresh(self, credential: Credential) -> Credential | None:
-        """用 refresh_token 续期。拿不到新凭据返回 ``None``，由调用方引导重新登录。"""
+        """用 refresh_token 续期。
+
+        被明确拒绝返回 ``None``，由调用方引导重新登录；其余失败抛 :class:`OAuthError`
+        ——那不代表凭据失效，不能当成要重新登录。
+        """
         if not credential.refresh_token:
             return None
         try:
@@ -436,7 +459,9 @@ class AccountKitFlow:
             return _outcome_from_token_response(payload, credential.refresh_token).credential
         except OAuthError as error:
             logger.warning("[Auth] 续期失败 (%s): %s", error.code, error)
-            return None
+            if error.credential_rejected:
+                return None
+            raise
 
     def _ensure_exchange_available(self) -> None:
         if _is_plaintext_remote(self.config.exchange_url) and not self._warned_plaintext:
@@ -484,5 +509,6 @@ class AccountKitFlow:
             raise OAuthError(
                 f"换取登录凭据失败（HTTP {response.status_code}{f'，{error}' if error else ''}）",
                 "oauth_token_exchange_failed",
+                credential_rejected=_is_credential_rejection(response.status_code, error),
             )
         return payload
