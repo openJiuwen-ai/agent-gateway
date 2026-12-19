@@ -396,6 +396,39 @@ def repair_windows_legacy_links() -> None:
         _link_legacy_path(legacy, current)
 
 
+def _reconcile_partition_duplicates(root: Path, profile: Path) -> None:
+    """Merge a legacy ``domain/<name>`` copy that coexists with a real
+    ``root/<name>`` into ``profile/<name>`` and leave a junction behind.
+
+    An interrupted domain -> profile upgrade can leave two real business
+    directories (e.g. ``domain/agent`` and ``agent``). Without this, later
+    layout detection sees two real dirs and cannot decide the authoritative
+    one. We keep profile data, fold any domain-only entries in, and replace
+    the legacy path with a link so both entries resolve to the same inode.
+    """
+    domain = root / "domain"
+    if not domain.is_dir() or _is_directory_link(domain):
+        return
+    for legacy, current in _legacy_business_paths(root, profile).items():
+        dup = domain / legacy.name
+        if not dup.exists() or _is_directory_link(dup):
+            continue
+        _move_if_absent(dup, current)
+        if dup.exists() and not _is_directory_link(dup):
+            # _move_if_absent keeps same-named entries / partially merged dirs in
+            # place; never claim success while a real domain copy still exists.
+            logger.warning(
+                "could not fully merge legacy domain duplicate %s into %s; "
+                "preserve both before rollback", dup, current,
+            )
+            continue
+        if not _link_legacy_path(legacy, current):
+            logger.warning(
+                "could not replace legacy business path %s with a link to %s after "
+                "merging domain duplicate; preserve both before rollback", legacy, current,
+            )
+
+
 def _migrate_legacy_checkpoint_and_logs() -> None:
     """把旧平铺布局中的业务数据迁入 profile，并保留旧路径入口。
 
@@ -445,6 +478,7 @@ def _migrate_legacy_checkpoint_and_logs() -> None:
         links_ok = _link_legacy_path(legacy_logs, current_logs) and links_ok
     if had_agent_logs and _is_directory_link(root / "agent"):
         links_ok = _link_legacy_path(profile / "agent" / ".logs", current_logs) and links_ok
+    _reconcile_partition_duplicates(root, profile)
     _legacy_migration_done = links_ok
 
 
