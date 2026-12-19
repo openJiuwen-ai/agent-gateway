@@ -146,6 +146,28 @@ async def test_get_language_materialize_failure_still_returns(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_materialize_race_keeps_explicit_language_for_next_lookup(monkeypatch):
+    store = _FakeStore()
+    cache = UserPreferenceCache()
+    cache.put(DEFAULT_USER_ID, "en")
+    svc = UserPreferenceService(cache=cache)
+    monkeypatch.setattr("agent_gateway.config.user_preference.service.get_persistent_store", lambda: store)
+    create = store.create
+
+    async def concurrent_create(name, record):
+        await create(name, {**record, "preferred_language": "zh", "extras": {"theme": "dark"}})
+        return await create(name, record)
+
+    monkeypatch.setattr(store, "create", concurrent_create)
+    assert await svc.get_language("alice") == "en"
+    assert store.rows["alice"]["preferred_language"] == "zh"
+    assert store.rows["alice"]["extras"] == {"theme": "dark"}
+    assert cache.get("alice") == "zh"
+    assert await svc.get_language("alice") == "zh"
+    assert store.reads == ["alice", "alice"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("read_error", [True, False])
 async def test_unreadable_or_invalid_preference_does_not_trigger_create(monkeypatch, read_error):
     store = _FakeStore()
