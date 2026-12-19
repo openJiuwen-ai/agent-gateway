@@ -28,6 +28,7 @@ from agent_gateway.auth.account_kit import (
     login_enabled,
     mask,
 )
+from agent_gateway.auth.remote_config import get_last_error as get_remote_config_error
 from agent_gateway.auth.session_store import (
     AuthSession,
     AuthSessionStore,
@@ -220,12 +221,20 @@ class AuthService:
         return self._store.get(session_id)
 
     def status(self, session_id: str | None = None) -> dict[str, Any]:
+        state = campaign_state()
         base: dict[str, Any] = {
             "enabled": self.enabled,
             "provider": "huawei-account",
-            "state": campaign_state(),
+            "state": state,
             "accountCenterUrl": self._flow.config.account_center_url,
         }
+        if state == "unavailable":
+            error = get_remote_config_error()
+            if error is not None:
+                if error.status is not None:
+                    base["errorStatus"] = error.status
+                if error.code:
+                    base["errorCode"] = error.code
         session = self.resolve_session(session_id)
         if session is None:
             return {**base, "islogin": False, "userId": None}
