@@ -108,6 +108,50 @@ async def test_final_delivers_only_unsent_files_to_the_original_chat(tmp_path, c
 
 
 @pytest.mark.asyncio
+async def test_media_and_fallback_share_delivery_only_within_the_same_request(tmp_path):
+    channel = _make_channel()
+    channel.config.workspace_dir = str(tmp_path)
+    channel._get_access_token = AsyncMock(return_value="test_token")
+    channel._send_audio = AsyncMock()
+    audio = tmp_path / "voice.mp3"
+    audio.touch()
+    media = _make_file_message([str(audio)])
+    media.payload["event_type"] = "chat.media"
+    await channel.send(media)
+
+    await channel._send_fallback_files(media, '"voice.mp3"')
+    channel._send_audio.assert_awaited_once()
+    channel._get_access_token.assert_awaited_once()
+
+    other = _make_file_message([])
+    other.id = "another_request"
+    await channel._send_fallback_files(other, '"voice.mp3"')
+    assert [call.args[0].file_path for call in channel._send_audio.await_args_list] == [
+        str(audio), str(audio),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_disabled_upload_sends_only_the_final_text(tmp_path):
+    channel = _make_channel()
+    channel.config.workspace_dir = str(tmp_path)
+    channel.config.send_file_allowed = False
+    channel._get_access_token = AsyncMock(return_value="test_token")
+    channel._send_http_request = AsyncMock()
+    channel._send_file = AsyncMock()
+    report = tmp_path / "report.pdf"
+    report.touch()
+    await channel.send(_make_file_message([str(report)]))
+    final = _make_file_message([])
+    final.payload = {"event_type": "chat.final", "content": 'See "report.pdf"'}
+    await channel.send(final)
+
+    channel._send_http_request.assert_awaited_once()
+    channel._send_file.assert_not_awaited()
+    assert not channel._sent_file_paths_by_req
+
+
+@pytest.mark.asyncio
 async def test_fallback_retries_failed_file_but_not_its_successful_sibling(tmp_path):
     channel = _make_channel()
     channel.config.workspace_dir = str(tmp_path)
