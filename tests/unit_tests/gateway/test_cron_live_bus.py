@@ -335,6 +335,111 @@ def test_redis_replay_still_delivers_frames_seen_by_previous_queue(monkeypatch) 
     asyncio.run(_run())
 
 
+async def _wait_for_publisher(bus: CronLiveBus) -> None:
+    worker = bus._redis_pub_worker
+    assert worker is not None
+    await asyncio.wait_for(worker, timeout=2)
+
+
+def test_redis_publisher_restarts_on_a_new_event_loop(monkeypatch) -> None:
+    bus = CronLiveBus()
+    client = AsyncMock()
+    monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+
+    async def _run(index: int) -> None:
+        bus.publish("run", {"event": "chat.delta", "payload": {"i": index}})
+        bus.clear_session("run")
+        await _wait_for_publisher(bus)
+        assert bus._redis_pub_worker is None
+
+    asyncio.run(_run(1))
+    asyncio.run(_run(2))
+    assert [call[0] for call in client.method_calls] == ["push_trim_expire_publish", "delete"] * 2
+    writes = client.push_trim_expire_publish.await_args_list
+    assert [json.loads(call.kwargs["message"])["f"]["payload"]["i"] for call in writes] == [1, 2]
+
+
+def test_redis_publisher_keeps_latest_pending_operations(monkeypatch) -> None:
+    async def _run() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        client = AsyncMock()
+
+        async def _push(**kwargs):
+            started.set()
+            await release.wait()
+
+        client.push_trim_expire_publish.side_effect = _push
+        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        bus = CronLiveBus(redis_pub_queue_size=2)
+        # Finish a previous batch just before the next one starts. Its delayed
+        # completion callback must not release the new, still blocked worker.
+        bus.clear_session("previous")
+        await asyncio.sleep(0)
+        bus.publish("run", {"event": "first"})
+        worker = bus._redis_pub_worker
+        await asyncio.wait_for(started.wait(), timeout=1)
+        bus.publish("run", {"event": "discarded"})
+        bus.publish("run", {"event": "latest"})
+        bus.clear_session("run")
+        assert bus._redis_pub_worker is worker
+        release.set()
+        await _wait_for_publisher(bus)
+
+        writes = client.push_trim_expire_publish.await_args_list
+        assert [json.loads(call.kwargs["message"])["f"]["event"] for call in writes] == ["first", "latest"]
+        assert [call[0] for call in client.method_calls] == [
+            "delete", "push_trim_expire_publish", "push_trim_expire_publish", "delete",
+        ]
+
+    asyncio.run(_run())
+
+
+def test_redis_publisher_resumes_pending_clear_after_cancellation(monkeypatch) -> None:
+    bus = CronLiveBus()
+    client = AsyncMock()
+    monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+
+    async def _interrupt() -> None:
+        started = asyncio.Event()
+
+        async def _push(**kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        client.push_trim_expire_publish.side_effect = _push
+        bus.publish("run", {"event": "interrupted"})
+        bus.clear_session("run")
+        await asyncio.wait_for(started.wait(), timeout=1)
+        # asyncio.run cancels the in-flight write as the first loop closes.
+
+    async def _resume() -> None:
+        client.push_trim_expire_publish.side_effect = None
+        bus.publish("run", {"event": "next"})
+        await _wait_for_publisher(bus)
+
+    asyncio.run(_interrupt())
+    asyncio.run(_resume())
+    assert [call[0] for call in client.method_calls] == [
+        "push_trim_expire_publish", "delete", "push_trim_expire_publish",
+    ]
+
+
+def test_redis_publisher_continues_after_unencodable_frame(monkeypatch) -> None:
+    async def _run() -> None:
+        client = AsyncMock()
+        monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: client)
+        bus = CronLiveBus()
+        bus.publish("run", {"event": "invalid", "payload": {"value": object()}})
+        bus.publish("run", {"event": "valid"})
+        bus.clear_session("run")
+        await _wait_for_publisher(bus)
+        client.push_trim_expire_publish.assert_awaited_once()
+        client.delete.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
 def test_redis_publish_is_serialized_under_burst(monkeypatch) -> None:
     """密集 publish 不得并发借多个 Redis 连接（否则 pool=10 会 MaxConnectionsError）。"""
 
@@ -350,7 +455,7 @@ def test_redis_publish_is_serialized_under_burst(monkeypatch) -> None:
                 in_flight += 1
                 max_in_flight = max(max_in_flight, in_flight)
                 calls += 1
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
                 in_flight -= 1
 
         monkeypatch.setattr("agent_gateway.cron.live_bus._redis_client", lambda: _FakeRedis())
@@ -358,13 +463,10 @@ def test_redis_publish_is_serialized_under_burst(monkeypatch) -> None:
         for i in range(20):
             bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
 
-        for _ in range(100):
-            q = bus._redis_pub_queue
-            if q is not None and q.empty() and calls >= 20:
-                break
-            await asyncio.sleep(0.02)
+        await _wait_for_publisher(bus)
         assert calls == 20
         assert max_in_flight == 1
+        assert in_flight == 0
 
     asyncio.run(_run())
 
@@ -379,7 +481,7 @@ def test_redis_clear_waits_behind_queued_publishes(monkeypatch) -> None:
         class _FakeRedis:
             async def push_trim_expire_publish(self, **_kwargs):
                 order.append("publish")
-                await asyncio.sleep(0.01)
+                await asyncio.sleep(0)
 
             async def delete(self, _key):
                 order.append("delete")
@@ -390,11 +492,7 @@ def test_redis_clear_waits_behind_queued_publishes(monkeypatch) -> None:
             bus.publish(sid, {"event": "chat.delta", "payload": {"i": i, "session_id": sid}})
         bus.clear_session(sid)
 
-        for _ in range(100):
-            q = bus._redis_pub_queue
-            if q is not None and q.empty() and order == ["publish", "publish", "publish", "delete"]:
-                break
-            await asyncio.sleep(0.02)
+        await _wait_for_publisher(bus)
         assert order == ["publish", "publish", "publish", "delete"]
 
     asyncio.run(_run())
