@@ -22,6 +22,7 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config](#module-config) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
@@ -125,6 +126,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
+
+<a id="module-config"></a>
+
+## config
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1202_section-write-snapshot](features/F_20261218_1202_section-write-snapshot.md) | F | 配置段写入复用同一次读取的正文、主键和版本 | mingo007 | 无独立 D：配置仓储内部读写路径优化，沿用现有存储接口与冲突重试策略，无独立设计。 |
 
 <a id="module-cron"></a>
 
