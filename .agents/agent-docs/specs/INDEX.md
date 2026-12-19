@@ -14,13 +14,24 @@ generated: true
 
 | 模块 |
 |---|
+| [channel_manager](#module-channel_manager) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
+| [common](#module-common) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
+| [message_handler](#module-message_handler) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+
+<a id="module-channel_manager"></a>
+
+## channel_manager
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 
 <a id="module-channel_manager-protocol-ag_ui"></a>
 
@@ -37,6 +48,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+
+<a id="module-common"></a>
+
+## common
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 
 <a id="module-cron"></a>
 
@@ -70,6 +89,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_01_user_plane_auth](enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
+
+<a id="module-message_handler"></a>
+
+## message_handler
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 
 <a id="module-southbound-orchestration"></a>
 

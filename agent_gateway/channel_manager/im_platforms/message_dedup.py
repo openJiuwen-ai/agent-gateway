@@ -1,10 +1,15 @@
-"""Bounded FIFO deduplication for inbound IM message identifiers."""
+"""Bounded FIFO deduplication for message identifiers and render markers.
+
+Inbound IM delivery uses it to drop repeated platform message ids; the
+gateway outbound path and the Feishu channel use it for "this terminal was
+already published / rendered" marks, which are the same shape of question.
+"""
 
 from collections import OrderedDict
 
 
 class MessageDeduplicator:
-    """Track recently seen message IDs while keeping memory bounded.
+    """Track recently seen IDs and answer whether one is a repeat.
 
     Instances are not thread-safe. Use each instance within one thread's event
     loop, or synchronize calls externally when sharing it across threads.
@@ -25,3 +30,15 @@ class MessageDeduplicator:
         while len(self._seen) > self._capacity:
             self._seen.popitem(last=False)
         return False
+
+    def forget(self, message_id: str) -> None:
+        """Drop one recorded ID so it can be admitted again.
+
+        Needed by callers whose fact is reversible: an outbound terminal mark
+        must not survive the same request becoming busy again.
+        """
+        self._seen.pop(message_id, None)
+
+    def clear(self) -> None:
+        """Forget every recorded ID."""
+        self._seen.clear()
