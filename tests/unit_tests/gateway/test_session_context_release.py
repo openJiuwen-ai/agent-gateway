@@ -25,9 +25,9 @@ class _CacheOnlyHandler:
             "session-kept": ("web", "bob"),
         }
         self._acp_session_aliases: dict[str, str] = {}
-        self._acp_alias_by_internal: dict[str, str] = {}
+        self._acp_alias_by_internal: dict[str, list[str]] = {}
         self._external_session_aliases: dict[tuple[str, str], str] = {}
-        self._external_alias_by_internal: dict[str, tuple[str, str]] = {}
+        self._external_alias_by_internal: dict[str, list[tuple[str, str]]] = {}
 
 
 class _FakeChannel:
