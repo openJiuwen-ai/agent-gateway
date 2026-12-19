@@ -52,6 +52,7 @@ from agent_gateway.channel_manager.im_platforms.feishu.feishu_streaming_card imp
     FeishuStreamingSession,
 )
 from agent_gateway.channel_manager.im_platforms.platform_adapter.message import MessageStore
+from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files
 from agent_gateway.common.mode_matrix import is_team_mode
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -2804,43 +2805,11 @@ class FeishuChannel(BaseChannel):
         """
         from agent_gateway.common.paths import get_agent_workspace_dir
         workspace_dir = str(get_agent_workspace_dir())
-        workspace_root = os.path.realpath(workspace_dir)
-
-        def is_workspace_file(path: str) -> bool:
-            try:
-                resolved = os.path.realpath(path)
-                return (
-                    os.path.normcase(os.path.commonpath((workspace_root, resolved)))
-                    == os.path.normcase(workspace_root)
-                    and os.path.isfile(resolved)
-                )
-            except ValueError:
-                return False
-
-        seen: set[str] = set()
-        result: list[str] = []
-
-        # 模式1：完整路径 - 动态匹配当前 workspace 目录
-        # 支持 Linux (/home/xxx/.jiuwenswarm/...) 和 Windows (C:\Users\xxx\.jiuwenswarm\...)
-        for m in _workspace_path_pattern(workspace_dir).findall(text):
-            m = m.rstrip(".,;:!?)")
-            resolved = os.path.realpath(m)
-            if resolved not in seen and is_workspace_file(resolved):
-                seen.add(resolved)
-                result.append(resolved)
-
-        # 模式2：从引号或书名号中提取文件名，在 workspace 下查找
-        # 匹配 '文件名.ext'、"文件名.ext"、《文件名.ext》
-        for fname in _WORKSPACE_FILE_NAME_PATTERN.findall(text):
-            if "/" in fname or "\\" in fname or os.path.isabs(fname):
-                continue
-            fpath = os.path.join(workspace_dir, fname)
-            resolved = os.path.realpath(fpath)
-            if resolved not in seen and is_workspace_file(resolved):
-                seen.add(resolved)
-                result.append(resolved)
-
-        return result
+        return resolve_workspace_files(
+            workspace_dir,
+            paths=(m.group().rstrip(".,;:!?)") for m in _workspace_path_pattern(workspace_dir).finditer(text)),
+            filenames=(m.group(1) for m in _WORKSPACE_FILE_NAME_PATTERN.finditer(text)),
+        )
 
     @staticmethod
     def _merge_stream_and_final_content(stream_text: str, final_text: str) -> str:
