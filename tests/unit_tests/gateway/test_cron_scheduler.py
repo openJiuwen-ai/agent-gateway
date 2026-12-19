@@ -3616,6 +3616,66 @@ async def test_project_gate_discards_response_crossing_hide(tmp_path, monkeypatc
     assert await pending is False
 
 
+@pytest.mark.asyncio
+async def test_delete_cron_sessions_forwards_tenant_routing(tmp_path, monkeypatch):
+    from agent_gateway.routing import e2a_proxy
+
+    captured = {}
+
+    async def capture_delete(**kwargs):
+        captured.update(kwargs)
+        return True, {"failed_count": 0, "results": []}
+
+    monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", capture_delete)
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    await svc.delete_cron_sessions(
+        "job-1", "alice", group_id="g", bot_id="b"
+    )
+
+    assert captured["req_method"] == ReqMethod.CRON_SESSIONS_DELETE
+    assert captured["params"] == {"cron_id": "job-1"}
+    assert captured["user_id"] == "alice"
+    assert captured["metadata"]["user_id"] == "alice"
+    assert captured["metadata"]["routing"] == {"group_id": "g", "bot_id": "b"}
+
+
+def test_cron_sessions_delete_assembles_enterprise_http_route():
+    from e2a.models import E2AEnvelope
+    from agent_gateway.southbound.data.rest_map import assemble_rest_request
+
+    envelope = E2AEnvelope(
+        request_id="req-cron-del",
+        channel="__cron__",
+        method="cron.sessions.delete",
+        session_id=None,
+        params={"cron_id": "job-1"},
+        user_id="alice",
+    )
+    assembled = assemble_rest_request(envelope, base_url="http://agentserver:8766")
+    assert assembled.verb == "DELETE"
+    assert assembled.url == "http://agentserver:8766/api/v1/cron/job-1/sessions"
+    assert assembled.json_body == {}
+
+
+@pytest.mark.asyncio
+async def test_delete_cron_sessions_omits_empty_personal_routing(tmp_path, monkeypatch):
+    from agent_gateway.routing import e2a_proxy
+
+    captured = {}
+
+    async def capture_delete(**kwargs):
+        captured.update(kwargs)
+        return True, {"failed_count": 0, "results": []}
+
+    monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", capture_delete)
+    svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+    await svc.delete_cron_sessions("job-1", "alice")
+
+    assert captured["user_id"] == "alice"
+    assert captured["metadata"]["user_id"] == "alice"
+    assert "routing" not in captured["metadata"]
+
+
 # ── 登录免费模型：执行请求携带凭据 ────────────────────────────────────────────
 
 _LOGIN_REF = "0123456789abcdef0123456789abcdef"
