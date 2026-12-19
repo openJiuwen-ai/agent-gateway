@@ -11,7 +11,7 @@ import pytest
 from agent_gateway.channel_manager.im_platforms.welink.welink_connect import WelinkChannel, WelinkConfig
 from agent_gateway.channel_manager.im_platforms.welink.welink_poller import CursorStore, MembershipStore, WelinkPoller
 from agent_gateway.channel_manager.im_platforms.welink.welink_messages import WelinkHistoryMessage
-from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_link import AssistantLink, _QaSlot
+from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_link import AssistantLink, _QaSlot, _match_key
 
 
 def result(payload, code=0):
@@ -104,9 +104,12 @@ def test_failed_delivery_retries_same_batch_before_polling_new_messages(tmp_path
     assert poller.committed == ['1']
 
 
-def slot(message_id='mention-1'):
-    return _QaSlot(message_id=message_id, group_id='g', text='@mate hello', tool_session_id='session',
-        trace_id='trace', reply_message_id='reply', part_id='part', opened=True, created_at=0, sender_id='u', accepted=True)
+def slot(message_id='mention-1', *, group_id='g', sender_id='u', text='@mate hello'):
+    return _QaSlot(
+        message_id=message_id, group_id=group_id, match_key=_match_key(group_id, sender_id, text),
+        tool_session_id='session', trace_id='trace', reply_message_id='reply', part_id='part',
+        opened=True, created_at=0, accepted=True,
+    )
 
 
 def test_other_message_never_consumes_the_only_mention_slot():
@@ -153,7 +156,7 @@ def test_ambiguous_history_waits_for_one_remaining_mention(remove, monkeypatch):
     link = AssistantLink('ak', 'sk', slot_ttl_seconds=5)
     link._add_slot_locked(slot('old'))
     link._add_slot_locked(replace(slot('new'), tool_session_id='other', created_at=1.0))
-    link._add_slot_locked(replace(slot('unrelated'), group_id='other', tool_session_id='other'))
+    link._add_slot_locked(replace(slot('unrelated', group_id='other'), tool_session_id='other'))
     socket = SimpleNamespace(send=lambda raw: None)
 
     assert not link.claim_polled('g', 'history', 'hello', sender_id='u')
@@ -190,8 +193,8 @@ def test_history_alias_can_be_rebound_after_task_closes():
 
 def test_history_matching_skips_empty_text_and_missing_sender():
     link = AssistantLink('ak', 'sk')
-    link._add_slot_locked(replace(slot(), text='@mate \u200b'))
-    link._add_slot_locked(replace(slot('unknown'), sender_id=''))
+    link._add_slot_locked(slot(text='@mate \u200b'))
+    link._add_slot_locked(slot('unknown', sender_id=''))
     assert not link.claim_polled('g', 'no-text', '@mate', sender_id='u')
     assert not link.claim_polled('g', 'no-sender', 'hello')
     assert link.claim_polled('g', 'mention-1', '')
