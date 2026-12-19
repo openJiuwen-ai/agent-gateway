@@ -265,12 +265,10 @@ class CronLiveBus:
         self._queue_seen: dict[asyncio.Queue[dict[str, Any]], OrderedDict[str, None]] = {}
         # Track fingerprints for a full replay window (plus headroom for in-flight).
         self._seen_size = max(256, self._replay_size * 2)
-        # 串行写 Redis：禁止每帧 create_task 打爆连接池（MaxConnectionsError）。
-        self._redis_pub_queue_size = max(1, int(redis_pub_queue_size))
-        # 队列元素：(sid, frame) 写帧；(sid, None) 清理回放；裸 None 停 worker。
-        self._redis_pub_queue: asyncio.Queue[
-            tuple[str, dict[str, Any] | None] | None
-        ] | None = None
+        # Only pending operations outlive the worker, never a loop-bound queue waiter.
+        self._redis_pending: deque[tuple[str, dict[str, Any] | None]] = deque(
+            maxlen=max(1, int(redis_pub_queue_size))
+        )
         self._redis_pub_worker: asyncio.Task[None] | None = None
 
     def publish(self, session_id: str, frame: dict[str, Any]) -> None:
@@ -436,36 +434,29 @@ class CronLiveBus:
         已入队写操作之后，与 ``publish`` 保持 FIFO。
         """
         try:
-            asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        if self._redis_pub_queue is None:
-            self._redis_pub_queue = asyncio.Queue(maxsize=self._redis_pub_queue_size)
+        # 与本地订阅队列相同，满时丢最旧、保最新。先入队，再启动消费者。
+        self._redis_pending.append((sid, frame))
         worker = self._redis_pub_worker
-        if worker is None or worker.done():
-            self._redis_pub_worker = asyncio.create_task(
-                self._redis_publish_loop(),
-                name="cron-live-redis-publisher",
-            )
-        assert self._redis_pub_queue is not None
-        # 与 _queue_put 一致：满时丢最旧、保最新，避免终态/清理被连续丢弃。
-        if not _queue_put(self._redis_pub_queue, (sid, frame)):
-            logger.warning(
-                "[CronLiveBus] redis publish queue full; drop %s session_id=%s event=%s",
-                "clear" if frame is None else "frame",
-                sid,
-                None if frame is None else frame.get("event"),
-            )
-
-    async def _redis_publish_loop(self) -> None:
-        queue = self._redis_pub_queue
-        if queue is None:
+        if worker is not None and not worker.done():
             return
-        while True:
-            item = await queue.get()
-            if item is None:
-                return
-            sid, frame = item
+        self._redis_pub_worker = loop.create_task(
+            self._drain_redis_pending(), name="cron-live-redis-publisher"
+        )
+        self._redis_pub_worker.add_done_callback(self._release_redis_publisher)
+
+    def _release_redis_publisher(self, worker: asyncio.Task[None]) -> None:
+        # A new burst may have started after completion but before this callback.
+        if self._redis_pub_worker is worker:
+            self._redis_pub_worker = None
+
+    async def _drain_redis_pending(self) -> None:
+        # No await between observing an empty deque and returning. A later enqueue
+        # sees a finished worker and starts a new drain on the current loop.
+        while self._redis_pending:
+            sid, frame = self._redis_pending.popleft()
             if frame is None:
                 await self._redis_clear(sid)
             else:
@@ -475,8 +466,8 @@ class CronLiveBus:
         client = _redis_client()
         if client is None:
             return
-        wire = _encode_wire(origin=self._origin, frame=frame)
         try:
+            wire = _encode_wire(origin=self._origin, frame=frame)
             push = getattr(client, "push_trim_expire_publish", None)
             if callable(push):
                 await push(
