@@ -172,18 +172,6 @@ The gateway is stateless with respect to agent execution: everything that touche
 | `GATEWAY_HOST` / `GATEWAY_PORT`                   | `127.0.0.1` / `19001`       | TUI route listen address                                       |
 | `AGENT_CONNECT_RETRY` / `AGENT_CONNECT_RETRY_INTERVAL` | `20` / `3`             | Southbound connection retries / interval in seconds            |
 
-With TLS enabled, set `WEB_HOST=127.0.0.1` for Nginx to connect via `wss://127.0.0.1:19000/ws`.
-Set `AGENT_GATEWAY_WEB_PLAINTEXT_HOST=<node IP>` to also accept legacy clients at
-`ws://<node IP>:19000/ws`. The two addresses must be distinct, specific IPs.
-The plaintext listener shares routes and application authentication but provides no encryption or client
-certificate checks. Set the variable to `off` when legacy clients have migrated.
-
-When a third-party agent such as DSH is registered, its Web port follows the same compatibility setting.
-Nginx can use HTTPS/WSS on `127.0.0.1` while legacy clients use HTTP/WS on
-`channels.web_proxy.listen_host` (the appliance VIP). With TLS enabled, explicitly setting `off`
-keeps only the loopback endpoint and `3rdagent.web` no longer returns a direct URL.
-Leaving the variable unset preserves the original single listener. Without TLS, leave it unset or use `off`.
-
 ### config.yaml
 
 The config file lives at `$JIUWENSWARM_HOME/.jiuwenswarm/infra/config/config.yaml`. On a first standalone start, Gateway installs its bundled template when this file is missing; existing user configuration is preserved. To start with every IM channel disabled:
