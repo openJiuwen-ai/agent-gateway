@@ -1226,13 +1226,18 @@ class DingTalkChannel(BaseChannel):
         if not paths:
             return
 
-        token = await self._get_access_token()
-        if not token:
-            logger.error("钉钉文件发送: 无法获取 access_token")
-            return
-
+        token = None
         for file_path in paths:
             file_path_key = _file_path_key(file_path)
+            if token is None:
+                token = await self._get_access_token()
+                if not token:
+                    logger.error("钉钉文件发送: 无法获取 access_token")
+                    return
+                # 等待 token 时，同一请求的其他投递可能已经成功。
+                if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
+                    continue
+
             # 根据文件类型选择发送方法
             ext = os.path.splitext(file_path)[1].lower()
             file_name = os.path.basename(file_path)
