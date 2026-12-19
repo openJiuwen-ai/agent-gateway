@@ -2030,6 +2030,7 @@ class CronSchedulerService:
             claim_oneshot_run,
             claim_periodic_run,
             compute_next_push_after_fire,
+            datetime_to_epoch_seconds,
             fire_at_from_run_id,
             is_oneshot_job,
         )
@@ -2060,7 +2061,7 @@ class CronSchedulerService:
             self._claim_run_id(run_id)
             next_push = compute_next_push_after_fire(job, fire_at)
             if next_push is not None:
-                job.next_run_at = next_push.timestamp()
+                job.next_run_at = datetime_to_epoch_seconds(next_push)
         else:
             logger.warning(
                 "[Cron] db schedule periodic claim failed job=%s run_id=%s fire_at=%s "
