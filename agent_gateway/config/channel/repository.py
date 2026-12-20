@@ -181,13 +181,11 @@ class ChannelConfigRepository:
     ) -> ChannelConfig:
         """浅合并顶层字段，对应原来的 ``update_channel_in_config``。"""
 
-        async def once() -> ChannelConfig:
-            existing = await self.get(channel_id)
-            body = dict(existing.body) if existing else {}
-            body.update(updates)
-            return await self.upsert(_with_body(existing, channel_id, body))
+        async def apply(config: ChannelConfig) -> ChannelConfig:
+            config.body.update(updates)
+            return await self.upsert(config)
 
-        return await retry_on_revision_conflict(once)
+        return await self._edit_latest(channel_id, apply)
 
     async def replace_subsection_with_cleanup(
         self,
