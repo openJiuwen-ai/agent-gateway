@@ -36,6 +36,7 @@ generated: true
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2](#module-extensions_v2) |
 | [hooks](#module-hooks) |
+| [jiuwenswarm/channels/web/frontend](#module-jiuwenswarm-channels-web-frontend) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
@@ -126,6 +127,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [D-20261217-2131-gateway-web-event-batch](designs/proposals/D-20261217-2131-gateway-web-event-batch/design.md) | D | Gateway WebSocket 流式事件批量传输设计方案 | yechenzhen | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261205_1754_enterprise_user_plane_auth](features/F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
@@ -259,6 +261,14 @@ generated: true
 |---|---|---|---|---|
 | [B_20261217_2215_hook-command-injection](bugfix/hooks/B_20261217_2215_hook-command-injection.md) | B | Hook command 配置命令注入修复记录 | zhangzj | 无独立 D：明确的安全缺陷修复，无独立设计文档。 |
 
+<a id="module-jiuwenswarm-channels-web-frontend"></a>
+
+## jiuwenswarm/channels/web/frontend
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [D-20261217-2131-gateway-web-event-batch](designs/proposals/D-20261217-2131-gateway-web-event-batch/design.md) | D | Gateway WebSocket 流式事件批量传输设计方案 | yechenzhen | — |
+
 <a id="module-message_handler"></a>
 
 ## message_handler
@@ -278,6 +288,7 @@ generated: true
 |---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) | D | Gateway 转发性能基线设计 | Yoggaboomin | — |
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
+| [D-20261217-2131-gateway-web-event-batch](designs/proposals/D-20261217-2131-gateway-web-event-batch/design.md) | D | Gateway WebSocket 流式事件批量传输设计方案 | yechenzhen | — |
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
 | [F_20261218_1510_session-subscription-index](features/F_20261218_1510_session-subscription-index.md) | F | 共享会话按订阅编号和连接定位注销目标 | mingo007 | 无独立 D：仅调整进程内订阅表的查找与清理方式，沿用现有注册、退出和投递契约。 |
