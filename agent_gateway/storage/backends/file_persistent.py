@@ -10,6 +10,7 @@ import re
 import uuid
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -123,6 +124,16 @@ def _validate_path_value(value: Any) -> str:
     if not text or _UNSAFE_PATH.search(text):
         raise StorageUnavailableError(f"unsafe path substitution: {text!r}")
     return text
+
+
+@dataclass(slots=True)
+class _FileDocument:
+    """一次读取的记录和原始 YAML 文档，不跨文件锁复用。"""
+
+    path: Path
+    layout: FileLayout
+    records: list[dict[str, Any]]
+    yaml_root: Any = None
 
 
 class FilePersistentBackend:
@@ -350,9 +361,8 @@ class FilePersistentBackend:
         cursor[parts[-1]] = value
         return root
 
-    def _load_yaml_records(self, path: Path, layout: FileLayout) -> list[dict[str, Any]]:
+    def _yaml_records(self, path: Path, layout: FileLayout, root: Any) -> list[dict[str, Any]]:
         """按 yaml_pointer 取片段，再按 key_fields 转成 record 列表。"""
-        root = self._load_yaml_root(path)
         node = self._yaml_node(root, _pointer_parts(layout.yaml_pointer), create=False)
         if node is None:
             return []
@@ -376,14 +386,11 @@ class FilePersistentBackend:
             return [_plain(item) for item in node if isinstance(item, dict)]
         return []
 
-    def _write_yaml_records(
-        self,
-        path: Path,
-        layout: FileLayout,
-        records: list[dict[str, Any]],
-    ) -> None:
+    def _write_yaml_records(self, document: _FileDocument) -> None:
         """只改 pointer 对应片段，其余 YAML 原样写回。"""
-        root = self._load_yaml_root(path)
+        root = document.yaml_root
+        layout = document.layout
+        records = document.records
         parts = _pointer_parts(layout.yaml_pointer)
         if layout.key_fields:
             node = CommentedMap()
@@ -412,25 +419,19 @@ class FilePersistentBackend:
         else:
             seq = CommentedSeq(records)
             root = self._set_yaml_node(root, parts, seq)
-        self._dump_yaml_root(path, root)
+        self._dump_yaml_root(document.path, root)
 
-    def _load_records(self, path: Path, layout: FileLayout, *, strict: bool = True) -> list[dict[str, Any]]:
-        """按 layout.format 分发到 YAML 或 JSON 读取。"""
+    def _load_document(self, path: Path, layout: FileLayout, *, strict: bool = True) -> _FileDocument:
         if layout.format == "yaml":
-            return self._load_yaml_records(path, layout)
-        return self._load_json(path, layout, strict=strict)
+            root = self._load_yaml_root(path)
+            return _FileDocument(path, layout, self._yaml_records(path, layout, root), yaml_root=root)
+        return _FileDocument(path, layout, self._load_json(path, layout, strict=strict))
 
-    def _save_records(
-        self,
-        path: Path,
-        layout: FileLayout,
-        records: list[dict[str, Any]],
-    ) -> None:
-        """按 layout.format 分发到 YAML 或 JSON 写入。"""
-        if layout.format == "yaml":
-            self._write_yaml_records(path, layout, records)
+    def _save_document(self, document: _FileDocument) -> None:
+        if document.layout.format == "yaml":
+            self._write_yaml_records(document)
             return
-        self._dump_json(path, layout, records)
+        self._dump_json(document.path, document.layout, document.records)
 
     def _read_files(
         self,
@@ -443,10 +444,10 @@ class FilePersistentBackend:
         missing = [name for name in placeholders if name not in values]
         if not placeholders or not missing:
             path = self._resolve_file(file_layout, values)
-            return [(path, self._load_records(path, file_layout, strict=strict))]
+            return [(path, self._load_document(path, file_layout, strict=strict).records)]
         packed: list[tuple[Path, list[dict[str, Any]]]] = []
         for path in self._glob_files(file_layout, values):
-            packed.append((path, self._load_records(path, file_layout, strict=strict)))
+            packed.append((path, self._load_document(path, file_layout, strict=strict).records))
         return packed
 
     @staticmethod
@@ -521,7 +522,8 @@ class FilePersistentBackend:
             path = self._resolve_file(file_layout, values)
 
             def _mutate() -> dict[str, Any]:
-                records = self._load_records(path, file_layout)
+                document = self._load_document(path, file_layout)
+                records = document.records
                 if identity and any(_matches(row, identity) for row in records):
                     raise DuplicateRecordError(
                         f"duplicate {name} key {identity}"
@@ -531,7 +533,7 @@ class FilePersistentBackend:
                         f"name {name!r} already has a document"
                     )
                 records.append(created)
-                self._save_records(path, file_layout, records)
+                self._save_document(document)
                 return dict(created)
 
             return self._with_file_lock(path, _mutate)
@@ -567,7 +569,8 @@ class FilePersistentBackend:
                     return None
 
             def _mutate() -> dict[str, Any] | None:
-                records = self._load_records(path, file_layout)
+                document = self._load_document(path, file_layout)
+                records = document.records
                 for idx, row in enumerate(records):
                     if _matches(row, key):
                         updated = dict(row)
@@ -579,7 +582,7 @@ class FilePersistentBackend:
                                    if pos != idx):
                                 raise DuplicateRecordError(f"duplicate {name} key {identity}")
                         records[idx] = updated
-                        self._save_records(path, file_layout, records)
+                        self._save_document(document)
                         return dict(updated)
                 return None
 
@@ -609,18 +612,19 @@ class FilePersistentBackend:
             for path in targets:
 
                 def _mutate(current: Path = path) -> bool:
-                    records = self._load_records(current, file_layout)
+                    document = self._load_document(current, file_layout)
                     kept = [
                         row
-                        for row in records
+                        for row in document.records
                         if not (
                             _matches(row, key)
                             and (expected is None or row == expected)
                         )
                     ]
-                    if len(kept) == len(records):
+                    if len(kept) == len(document.records):
                         return False
-                    self._save_records(current, file_layout, kept)
+                    document.records = kept
+                    self._save_document(document)
                     return True
 
                 deleted = self._with_file_lock(path, _mutate) or deleted
