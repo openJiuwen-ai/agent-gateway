@@ -560,10 +560,8 @@ def _download_share(cli: WelinkCli, link: str, output_dir: Path, access_code: st
 
 def _usable_file(path: Path) -> bool:
     try:
-        size = path.stat().st_size
-        head = path.read_bytes()[:8]
+        with path.open("rb", buffering=0) as stream:
+            head = stream.read(8)
     except OSError:
         return False
-    if size <= 0 or head.startswith((b"{", b"<", b"<!", b"<!DOC")):
-        return False
-    return True
+    return bool(head) and not head.startswith((b"{", b"<"))
