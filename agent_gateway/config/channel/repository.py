@@ -226,19 +226,17 @@ class ChannelConfigRepository:
     ) -> ChannelConfig:
         """dict 合并进 subsection，其它类型整段替换。"""
 
-        async def once() -> ChannelConfig:
-            existing = await self.get(channel_id)
-            body = dict(existing.body) if existing else {}
+        async def apply(config: ChannelConfig) -> ChannelConfig:
             if isinstance(conf, dict):
-                current = body.get(subsection_id)
+                current = config.body.get(subsection_id)
                 nested = dict(current) if isinstance(current, dict) else {}
                 nested.update(conf)
-                body[subsection_id] = nested
+                config.body[subsection_id] = nested
             else:
-                body[subsection_id] = conf
-            return await self.upsert(_with_body(existing, channel_id, body))
+                config.body[subsection_id] = conf
+            return await self.upsert(config)
 
-        return await retry_on_revision_conflict(once)
+        return await self._edit_latest(channel_id, apply)
 
     async def update_app_fields(
         self,
