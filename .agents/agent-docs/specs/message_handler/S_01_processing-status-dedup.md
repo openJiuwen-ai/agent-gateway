@@ -21,7 +21,7 @@ files:
 | 类型 | spec |
 | 编号 / slug | S_01 / processing-status-dedup |
 | 关联模块 | `message_handler`（主责）、`common`（原语）、`channel_manager`（消费方） |
-| 最近一次修订日期 | 2026-12-17 |
+| 最近一次修订日期 | 2026-12-20 |
 | 关联 feature | — |
 | 设计依据 | [D-20261217-0115-processing-status-dedup](../../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
@@ -47,7 +47,7 @@ files:
 | 对象 | 含义与作用域 | 事实权威 / 持有者 | 修改入口 |
 | --- | --- | --- | --- |
 | 状态帧 revision 水位 | `(事件类型, session_id, 投递作用域)` → 已发布的最高 revision；进程内存 | `MessageHandler._status_frame_watermark`（`RevisionWatermark`，容量 1024，LRU 淘汰） | 放行带合法 revision 的状态帧时推进；`stop_forwarding()` 清空 |
-| 权威终态登记 | `(session_id, request_id, 投递作用域)` → 已入队；进程内存 | `MessageHandler._status_terminal_requests`（`MessageDeduplicator`，容量 1000，FIFO 淘汰） | 放行权威终态时写入；`stop_forwarding()` 清空；不按 request 结束清理 |
+| 权威终态登记 | `(session_id, request_id, 投递作用域)` → 已入队；进程内存 | `MessageHandler._status_terminal_requests`（`MessageDeduplicator`，容量 1000，FIFO 淘汰） | 放行权威终态时写入；同键有效忙态撤销；`stop_forwarding()` 清空；不按 request 结束清理 |
 | push 终态标记 | `request_id` 集合，该流的终态已由 server_push 路径发布 | `MessageHandler._push_terminal_streams`（`set[str]`） | `_note_push_processing_terminal()` 写入；`_pop_stream_tracking()` 与 `stop_forwarding()` 清除 |
 | 飞书终态标记 | `(msg.id, receive_id, id_type)` → 该投递目标的终态已渲染 | `FeishuChannel._status_terminals`（`MessageDeduplicator`） | 渲染终态时写入；同 key 重新变忙时 `forget()`；`stop()` 清空 |
 
@@ -85,10 +85,14 @@ files:
 | `revision` 为 `True` / `-1` / `1.5` / `"5"` / `None` | 归一化（`normalize_revision`） | 视为缺失，放行 | 不推进水位 |
 | `revision` 为 `3.0` | 归一化 | 归一为 `3` | 正常比较 |
 | 同主键 `revision` 不高于水位 | 水位比较 | 丢弃 | 水位不变 |
-| 同 `(session, request, 作用域)` 的权威终态第二次到达 | 终态表 | 丢弃 | 表不变 |
+| 同 `(session, request, 作用域)` 的同轮权威终态第二次到达 | 终态表 | 丢弃 | 表不变 |
 | 判定体内抛异常 | `try` 包裹整个判定体 | 放行 + `warning` | 可能部分推进 |
 
+同一持久请求可服务多轮。只有同键、带有效版本且通过水位校验的 `chat.processing_status` 真值忙态才撤销旧终态；`live_replay=true` 或 `runtime_event.replayed=true`、缺少显式请求 ID、快照均不撤销。保留版本水位。
+
 ### 4.3 流收尾补发判定
+
+有效忙态同时清除匹配流上轮的 Push、流主终态和后台完成记录。被拒绝入队的结束帧不登记完成。`_owner_terminal_streams` 只记录归属本流的结束帧，不能用外部专家的结束状态代替。
 
 `_process_stream_impl` 的 finally 中，`already_terminal = has_processing_status_false or push_terminal_published`，`_will_broadcast` 与最终补发守卫都用它。
 

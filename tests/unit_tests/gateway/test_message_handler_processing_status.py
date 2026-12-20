@@ -192,6 +192,93 @@ async def test_bare_false_is_not_deduplicated_but_authoritative_terminal_is() ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("channel_id", ["web", "feishu", "wecom", "wechat", "xiaoyi"])
+async def test_persistent_request_resumes_across_follow_up(channel_id: str) -> None:
+    handler = _publishing_handler()
+    sequence = [
+        ("A", 8, False), ("B", 9, True), ("A", 12, True),
+        ("B", 13, True), ("A", 15, False), ("A", 16, False),
+    ]
+    for rid, revision, busy in sequence:
+        frame = _status_frame(
+            channel_id=channel_id, request_id=rid, revision=revision,
+            is_processing=busy, is_complete=True,
+        )
+        if rid == "B":
+            handler.publish_robot_messages_nowait(frame)
+        else:
+            await handler.publish_robot_messages(frame)
+    queue = handler._robot_messages
+    assert [queue.get_nowait().payload["runtime_state_revision"] for _ in range(queue.qsize())] == [8, 9, 12, 13, 15]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("channel_id", "app_id"), [("web", None), ("feishu", "app-1")])
+async def test_same_request_publishes_one_terminal_per_busy_round(channel_id: str, app_id: str | None) -> None:
+    handler = _publishing_handler()
+    frames = [
+        _status_frame(
+            channel_id=channel_id, app_id=app_id, revision=revision,
+            is_processing=busy, is_complete=not busy,
+        )
+        for revision, busy in enumerate((True, False, False, True, False, False), start=1)
+    ]
+
+    count = await _publish_all(handler, frames)
+    assert [handler._robot_messages.get_nowait().payload["runtime_state_revision"] for _ in range(count)] == [
+        1, 2, 4, 5,
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("channel_id", "app_id"), [("web", None), ("feishu", "app-1")])
+@pytest.mark.parametrize(
+    ("revision", "extra", "published"),
+    [
+        pytest.param(1, {}, False, id="stale"),
+        pytest.param(2, {}, False, id="equal-revision-replay"),
+        pytest.param(3, {"runtime_event": {"replayed": True}}, True, id="runtime-replay"),
+        pytest.param(3, {"live_replay": True}, True, id="live-replay"),
+        pytest.param(None, {}, True, id="unversioned"),
+        pytest.param(3, {"request_id": "req-2"}, True, id="other-request"),
+        pytest.param(3, {"event_type": "runtime.snapshot"}, True, id="snapshot"),
+        pytest.param(3, {"request_id": None}, True, id="missing-explicit-request"),
+    ],
+)
+async def test_unrelated_busy_does_not_reopen_terminal(
+    channel_id: str, app_id: str | None, revision: int | None, extra: dict, published: bool,
+) -> None:
+    handler = _publishing_handler()
+    target = {"channel_id": channel_id, "app_id": app_id}
+    first = _status_frame(**target, revision=2, is_processing=False, is_complete=True)
+    busy = _status_frame(**target, revision=revision, is_processing=True)
+    # Keep msg.id unchanged so it cannot stand in for an explicit payload request_id.
+    busy.payload.update(extra)
+    if busy.payload["request_id"] is None:
+        del busy.payload["request_id"]
+    duplicate = _status_frame(**target, revision=4, is_processing=False, is_complete=True)
+
+    count = await _publish_all(handler, [first, busy, duplicate])
+    expected = [first, busy] if published else [first]
+    assert [handler._robot_messages.get_nowait() for _ in range(count)] == expected
+
+
+@pytest.mark.asyncio
+async def test_busy_reopens_only_its_own_feishu_app_terminal() -> None:
+    handler = _publishing_handler()
+    frames = [
+        _status_frame(app_id="app-1", revision=1, is_processing=False, is_complete=True),
+        _status_frame(app_id="app-2", revision=1, is_processing=False, is_complete=True),
+        _status_frame(app_id="app-1", revision=2, is_processing=True),
+        _status_frame(app_id="app-2", revision=3, is_processing=False, is_complete=True),
+        _status_frame(app_id="app-1", revision=3, is_processing=False, is_complete=True),
+    ]
+
+    count = await _publish_all(handler, frames)
+    assert [handler._robot_messages.get_nowait() for _ in range(count)] == [*frames[:3], frames[4]]
+
+
+@pytest.mark.asyncio
 async def test_terminal_dedup_is_scoped_by_session_and_request() -> None:
     handler = _publishing_handler()
     frames = [
