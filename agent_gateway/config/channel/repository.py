@@ -250,11 +250,8 @@ class ChannelConfigRepository:
     ) -> bool:
         """按 ``app_id`` 改 ``apps[]`` 里一项。找不到返回 False。"""
 
-        async def once() -> bool:
-            existing = await self.get(channel_id)
-            if existing is None:
-                return False
-            apps = existing.body.get("apps")
+        async def apply(config: ChannelConfig) -> bool:
+            apps = config.body.get("apps")
             if not isinstance(apps, list):
                 return False
             found = False
@@ -267,12 +264,11 @@ class ChannelConfigRepository:
                     new_apps.append(app)
             if not found:
                 return False
-            body = dict(existing.body)
-            body["apps"] = new_apps
-            await self.upsert(_with_body(existing, channel_id, body))
+            config.body["apps"] = new_apps
+            await self.upsert(config)
             return True
 
-        return await retry_on_revision_conflict(once)
+        return await self._edit_latest(channel_id, apply)
 
     async def update_xiaoyi_runtime(
         self,
