@@ -99,6 +99,14 @@ _GATEWAY_ONLY: dict[str, str] = {
     ),
 }
 
+#: 协议包仍声明、Gateway 已下线的方法。新增项必须写明为什么、以及何时移除。
+_DEPRECATED_PROTOCOL_ROUTES: dict[str, str] = {
+    "hub.expert_packages.catalog": (
+        "package-allowlists 管理目录已日落，Gateway 不再转发；钉住的协议包仍声明该路由，"
+        "升级到已删除该声明的 openjiuwen-e2a 时移除本项"
+    ),
+}
+
 
 def _protocol_routes() -> dict[str, tuple[str, str]]:
     from e2a.runtime_http_routes import RUNTIME_HTTP_ROUTES
@@ -129,6 +137,8 @@ def test_every_protocol_route_is_resolvable_by_gateway(enterprise_edition):
     mismatched: list[tuple[str, object, object]] = []
 
     for method, expected in sorted(declared.items()):
+        if method in _DEPRECATED_PROTOCOL_ROUTES:
+            continue
         try:
             actual = _lookup_route(method, is_stream=False)
         except HttpMethodNotHandled:
@@ -186,6 +196,21 @@ def test_gateway_only_allowlist_has_no_stale_entries(enterprise_edition):
     assert not stale, (
         f"协议包已声明这些方法，应从 _GATEWAY_ONLY 移除：{stale}"
     )
+
+
+def test_deprecated_protocol_routes_have_no_stale_entries():
+    """协议包删掉声明后，豁免必须同步删掉。"""
+    declared = _protocol_routes()
+    stale = sorted(method for method in _DEPRECATED_PROTOCOL_ROUTES if method not in declared)
+    assert not stale, (
+        f"协议包已不再声明这些方法，应从 _DEPRECATED_PROTOCOL_ROUTES 移除：{stale}"
+    )
+
+
+@pytest.mark.parametrize("method", sorted(_DEPRECATED_PROTOCOL_ROUTES))
+def test_deprecated_protocol_routes_are_retired_in_gateway(enterprise_edition, method):
+    with pytest.raises(HttpMethodNotHandled):
+        _lookup_route(method, is_stream=False)
 
 
 @pytest.mark.parametrize("method", sorted(_GATEWAY_ONLY))

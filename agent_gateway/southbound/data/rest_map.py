@@ -261,7 +261,6 @@ _ROUTE_ROWS: tuple[tuple[str, str, str], ...] = (
     ("permissions.file_guard.workspace.access.get", "GET", "/permissions/file-guard/workspace/access"),
     ("permissions.file_guard.workspace.access.set", "PUT", "/permissions/file-guard/workspace/access"),
     ("config.cache_clear", "POST", "/config/actions/cache-clear"),
-    ("hub.expert_packages.catalog", "GET", "/hub/expert-packages/catalog"),
     ("agent.reload_config", "POST", "/config/actions/agent-reload"),
     ("sync_agents_configs", "POST", "/config/actions/sync-agents"),
     ("agent.prewarm_sync", "POST", "/config/actions/prewarm-sync"),
@@ -399,7 +398,7 @@ def identity_headers(envelope: E2AEnvelope, *, accept: str) -> dict[str, str]:
     - ``channel_context.targets`` → ``X-Cron-Targets`` → ``metadata["targets"]``
     - ``channel_context.cron`` → ``X-Cron-Meta`` → ``metadata["cron"]``
 
-    企业版另附 ``X-Jiuwenswarm-Package-Allowlist``。值来自发送前读到的库行，
+    企业版另附 ``X-Jiuwenswarm-Expert-Packages``。值来自发送前按模板展开并绑定的专家包，
     不采用 ``channel_context`` 里客户端自带的名单。
 
     ``gateway_id`` 仅透传保留；Agent 业务（如企业配置 ``RoutingContext``）当前不消费。

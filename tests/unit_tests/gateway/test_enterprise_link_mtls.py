@@ -3,6 +3,7 @@
 """Exercise the enterprise Gateway listener and certificate binding at startup."""
 
 import asyncio
+import errno
 import json
 import ssl
 from contextlib import asynccontextmanager
@@ -12,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx
 import pytest
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from websockets.exceptions import InvalidStatusCode
 from websockets.legacy.client import connect
 
@@ -66,6 +67,7 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
 ):
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import _listener_ssl_context
     from agent_gateway.channel_manager.web import web_channel_app, web_http_routes
+    from agent_gateway.enterprise.config.manager_config.routers import quota_routers
 
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setenv("JIUWENSWARM_LINK_MTLS_MODE", "enforce")
@@ -76,6 +78,10 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
     websocket_handler = AsyncMock()
     monkeypatch.setattr(web_http_routes, "_unary", user_rpc)
     monkeypatch.setattr(web_channel_app, "_serve_channel_websocket", websocket_handler)
+    quota_usage = AsyncMock(return_value={"items": []})
+    monkeypatch.setattr(
+        quota_routers, "WorkspaceQuotaUsageService", lambda: SimpleNamespace(list_usage=quota_usage),
+    )
 
     async def chat_frames(*args, **kwargs):
         yield {"type": "event", "event": "chat.delta", "payload": {"text": "pong"}}
@@ -95,6 +101,7 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
             assert (await client.post("/api/v1/agent-templates", json={})).status_code == 403
             assert (await client.patch("/api/v1/agent-templates/template-1", json={})).status_code == 403
             assert (await client.delete("/api/v1/agent-templates/template-1")).status_code == 403
+            assert (await client.get("/api/v1/workspace-quota/usage")).status_code == 403
             async with client.stream(
                 "POST", "/api/v1/chat/completions", json={"session_id": "web_test", "query": "ping"},
             ) as response:
@@ -110,7 +117,7 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
         async with httpx.AsyncClient(
             base_url=base_url, verify=manager_ssl, headers=manager.headers(), trust_env=False,
         ) as client:
-            assert (await client.get("/api/v1/package-allowlists/catalog")).status_code == 200
+            assert (await client.get("/api/v1/workspace-quota/usage")).status_code == 200
             assert (await client.get("/api/v1/agent-templates")).status_code == 403
         async with httpx.AsyncClient(
             base_url=base_url, verify=ssl.create_default_context(cafile=web.ca_file), trust_env=False,
@@ -125,6 +132,120 @@ async def test_enforced_web_channel_uses_mtls_on_the_shared_port(
     assert user_rpc.await_count == 2
     dispatch.assert_awaited_once()
     websocket_handler.assert_not_awaited()
+    quota_usage.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("rejection", "public_reason"),
+    [
+        (None, None),
+        ("authenticated TLS peer certificate is missing", "authenticated TLS peer certificate is missing"),
+        ("cannot read /internal/test-profile/tls.crt", "link authorization failed"),
+    ],
+    ids=["authorized", "known-rejection", "sanitized-rejection"],
+)
+async def test_manager_routes_keep_link_authorization(monkeypatch, caplog, rejection, public_reason):
+    pytest.importorskip("a2a", reason="a2a-sdk is an optional extra (pyproject a2a group); skip when not installed")
+    from agent_gateway.enterprise.config.manager_config.http import app as manager_app
+    from agent_gateway.enterprise.config.manager_config.routers import quota_routers
+
+    authorize = Mock()
+    authorized = rejection is None
+    if not authorized:
+        authorize.side_effect = LinkProfileError(rejection)
+
+    profile = SimpleNamespace(authorize=authorize)
+    monkeypatch.setattr(manager_app, "is_enterprise", lambda: True)
+    quota_usage = AsyncMock(return_value={"items": []})
+    monkeypatch.setattr(
+        quota_routers, "WorkspaceQuotaUsageService", lambda: SimpleNamespace(list_usage=quota_usage),
+    )
+    gateway = FastAPI()
+    assert manager_app.register_manager_config_routes(gateway, link_profile=profile)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway), base_url="http://gateway") as web:
+        response = await web.get("/api/v1/workspace-quota/usage")
+        assert response.status_code == (200 if authorized else 403)
+        expected_roles = {("GET", "/api/v1/workspace-quota/usage"): "manager"}
+        if authorized:
+            assert (await web.get("/api/v1/package-allowlists/catalog")).status_code == 404
+            assert (await web.put("/api/v1/package-allowlists", json={})).status_code == 404
+            assert (await web.delete("/api/v1/package-allowlists")).status_code == 404
+            expected_roles[("GET", "/api/v1/package-allowlists/catalog")] = "web-server"
+            expected_roles[("PUT", "/api/v1/package-allowlists")] = "web-server"
+            expected_roles[("DELETE", "/api/v1/package-allowlists")] = "web-server"
+        else:
+            assert response.json() == {
+                "ok": False,
+                "error": {"code": "LINK_BINDING_MISMATCH", "message": public_reason},
+            }
+            assert f"rejected link binding: {public_reason}" in caplog.messages
+            if rejection != public_reason:
+                assert rejection not in response.text
+                assert rejection not in caplog.text
+
+    # Stream guards may recheck authorization as response frames are sent.
+    request_roles = {
+        (call.args[0]["method"], call.args[0]["path"]): call.kwargs["gateway_peer_role"]
+        for call in authorize.call_args_list
+    }
+    assert request_roles == expected_roles
+    assert quota_usage.await_count == (1 if authorized else 0)
+
+
+@pytest.mark.parametrize(
+    ("reject_at_start", "request_id", "logged_request_id"),
+    [(True, "req-link-test", "req-link-test"), (False, "invalid request id", "-")],
+    ids=["initial-rejection", "stream-revocation"],
+)
+async def test_link_rejection_logs_safe_certificate_diagnostics(
+    monkeypatch, caplog, reject_at_start, request_id, logged_request_id,
+):
+    pytest.importorskip("a2a", reason="a2a-sdk is an optional extra (pyproject a2a group); skip when not installed")
+    from agent_gateway.enterprise.config.manager_config.http import app as manager_app
+
+    reject = reject_at_start
+
+    def authorize(scope, headers, *, gateway_peer_role):
+        if reject:
+            error = PermissionError(errno.EACCES, "private error detail", "/internal/test-profile/tls.crt")
+            raise LinkProfileError("link TLS material cannot be read") from error
+
+    gateway = FastAPI()
+    monkeypatch.setattr(manager_app, "is_enterprise", lambda: True)
+    manager_app.register_manager_config_routes(gateway, link_profile=SimpleNamespace(authorize=authorize))
+
+    @gateway.get("/stream")
+    async def stream():
+        async def frames():
+            nonlocal reject
+            yield b"data: before\n\n"
+            reject = True
+            yield b"data: after\n\n"
+
+        return StreamingResponse(frames(), media_type="text/event-stream")
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=gateway), base_url="http://gateway") as web:
+        response = await web.get(
+            "/stream", headers={"X-Request-ID": request_id, "Authorization": "Bearer test-secret"},
+        )
+
+    if reject_at_start:
+        assert response.status_code == 403
+        assert response.json()["error"]["message"] == "link authorization failed"
+    else:
+        assert response.status_code == 200
+        assert response.content == b"data: before\n\n"
+
+    diagnostic_logs = [record.getMessage() for record in caplog.records if record.name == "gateway.mtls"]
+    assert diagnostic_logs == [
+        f"mTLS link rejected request_id={logged_request_id} role=gateway "
+        "reason=certificate_read_failed file=tls.crt error=PermissionError",
+    ]
+    for private_value in ("/internal/test-profile", "private error detail", "test-secret"):
+        assert private_value not in caplog.text
+        assert private_value not in response.text
+    if logged_request_id != request_id:
+        assert request_id not in caplog.text
 
 
 async def test_managed_runtime_assembly_keeps_outbound_identity_and_pinning(
