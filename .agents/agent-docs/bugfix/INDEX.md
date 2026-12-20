@@ -131,6 +131,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
+| [B_20261217_2345_interrupt-then-drop-stream](message_handler/B_20261217_2345_interrupt-then-drop-stream.md) | B | 取消先拆本地流致 AgentServer 清理失效，中断顺序改为先达后断 | yt2026 | 无独立 D：取消顺序缺陷修复，无独立设计文档；移植自 dev-stable 线 !9728 同根因修复。 |
 
 <a id="module-southbound-data"></a>
 

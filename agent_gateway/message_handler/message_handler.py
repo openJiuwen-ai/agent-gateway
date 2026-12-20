@@ -2146,46 +2146,108 @@ class MessageHandler(ABC):
         if cancel_source_value:
             env_interrupt.channel_context[E2A_INTERNAL_CANCEL_SOURCE_KEY] = cancel_source_value
 
-        if cancel_gateway_tasks:
-            if msg.channel_id == _ACP_CHANNEL_ID and publish_interrupt_result:
-                await self._notify_cancelled_acp_prompts(sid_for_agent, rids_cancelled)
-            await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
-            await _cancel_tasks(tasks_to_cancel)
-            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
-
         if agent_notify == "fire_and_forget":
-            # Still forward cancelled_tools once AgentServer responds — otherwise
-            # the UI keeps spinning until refresh (history was written, live push not).
-            self._start_interrupt_task(
-                env_interrupt,
-                channel_id=msg.channel_id,
-                session_id=sid_for_agent,
-                metadata=cancel_metadata or None,
-            )
+            # HTTP SSE：取消本地流任务等于拆掉上游连接。若先断流，AgentServer
+            # 的清理会跑在已被取消的任务里，scheduler.cancel_task 落不了地。
+            # 先等中断返回（应答前流任务清理已结束），再断本地 consumer。
+            # 等待放在后台任务里，不堵住 _forward_loop。
+            # interrupt_result 也放在断流之后：前端收到「任务已取消」会停流并清掉
+            # currentStreamId，若此时 SSE 仍在吐 delta，会把处理状态拉回并新开气泡。
+            async def _interrupt_then_drop_local_stream() -> None:
+                teardown_error: BaseException | None = None
+                try:
+                    await self._send_interrupt_to_agent(
+                        env_interrupt,
+                        channel_id=msg.channel_id,
+                        session_id=sid_for_agent,
+                        metadata=cancel_metadata or None,
+                    )
+                finally:
+                    # 各步隔离：任一步失败不跳过其余清理；清理失败不得仍推
+                    # success=True（否则前端停流后 SSE 继续吐 delta）。
+                    try:
+                        if cancel_gateway_tasks:
+                            if msg.channel_id == _ACP_CHANNEL_ID and publish_interrupt_result:
+                                await self._notify_cancelled_acp_prompts(sid_for_agent, rids_cancelled)
+                            await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
+                    except Exception as exc:
+                        teardown_error = teardown_error or exc
+                        logger.warning(
+                            "[MessageHandler] 中断后清理(ACP通知/非流任务)失败: %s", exc,
+                        )
+                    try:
+                        if cancel_gateway_tasks:
+                            await _cancel_tasks(tasks_to_cancel)
+                            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
+                    except Exception as exc:
+                        teardown_error = teardown_error or exc
+                        logger.warning(
+                            "[MessageHandler] 中断后清理(本地流任务)失败: %s", exc,
+                        )
+                    finally:
+                        if publish_interrupt_result:
+                            await self._send_interrupt_result_notification(
+                                msg.id,
+                                msg.channel_id,
+                                sid_for_agent,
+                                "cancel",
+                                message=(
+                                    f"任务已取消，但清理失败: {teardown_error}"
+                                    if teardown_error is not None
+                                    else None
+                                ),
+                                success=teardown_error is None,
+                                metadata=cancel_metadata or None,
+                            )
+
+            # Keep the request trace alive until the composite task finishes
+            # (same delivery-retention contract as _start_interrupt_task).
+            operation = current_request_trace()
+            retained = None
+            if operation is not None and not operation.finished and operation.channel == (env_interrupt.channel or ""):
+                setattr(env_interrupt, "_gateway_trace_operation", operation)
+                operation.retain_delivery()
+                retained = operation
+            try:
+                task = asyncio.create_task(_interrupt_then_drop_local_stream())
+            except BaseException:
+                if retained is not None:
+                    retained.release_delivery(reason="task_start_failed")
+                raise
+            if retained is not None:
+                def release(done: asyncio.Task, op=retained) -> None:
+                    reason = "task_cancelled" if done.cancelled() else ""
+                    if not done.cancelled() and done.exception() is not None:
+                        reason = "task_failed"
+                        error = done.exception()
+                        logger.error(
+                            "[MessageHandler] fire-and-forget 中断后台任务异常",
+                            exc_info=(type(error), error, error.__traceback__),
+                        )
+                    op.release_delivery(reason=reason)
+                task.add_done_callback(release)
+            self._fire_and_forget_tasks.add(task)
+            task.add_done_callback(self._fire_and_forget_tasks.discard)
             logger.info(
                 "[MessageHandler] 已 fire-and-forget 发送 AgentServer 中断: session_id=%s",
                 sid_for_agent,
             )
-            if publish_interrupt_result:
-                await self._send_interrupt_result_notification(
-                    msg.id,
-                    msg.channel_id,
-                    sid_for_agent,
-                    "cancel",
-                    success=True,
-                    metadata=cancel_metadata or None,
-                )
             return True
 
+        # 先达后断：用户取消路径（cancel_gateway_tasks=True，intent=cancel）在
+        # 中断请求返回前保持本地流任务存活——AgentServer 的清理不会跑在已被
+        # 取消的任务里，SSE 残余 delta 也不会把处理状态拉回。内部路径
+        # （cancel_gateway_tasks=False，调用方自管流清理）行为不变。
         try:
             resp = await self._send_non_stream_agent_request(env_interrupt)
         except Exception as exc:
             logger.warning("[MessageHandler] AgentServer 中断请求失败: %s", exc)
             if cancel_gateway_tasks:
-                pass  # gateway tasks already cancelled above
-            else:
-                await _cancel_tasks(tasks_to_cancel)
-                await self._pop_stream_tracking_and_broadcast(rids_cancelled)
+                if msg.channel_id == _ACP_CHANNEL_ID and publish_interrupt_result:
+                    await self._notify_cancelled_acp_prompts(sid_for_agent, rids_cancelled)
+                await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
+            await _cancel_tasks(tasks_to_cancel)
+            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
             if publish_interrupt_result:
                 await self._send_interrupt_result_notification(
                     msg.id, msg.channel_id, sid_for_agent, "cancel",
@@ -2194,9 +2256,12 @@ class MessageHandler(ABC):
                 )
             return False
 
-        if not cancel_gateway_tasks:
-            await _cancel_tasks(tasks_to_cancel)
-            await self._pop_stream_tracking_and_broadcast(rids_cancelled)
+        if cancel_gateway_tasks:
+            if msg.channel_id == _ACP_CHANNEL_ID and publish_interrupt_result:
+                await self._notify_cancelled_acp_prompts(sid_for_agent, rids_cancelled)
+            await self._cancel_non_stream_chat_tasks(old_sid, channel_id=channel_id)
+        await _cancel_tasks(tasks_to_cancel)
+        await self._pop_stream_tracking_and_broadcast(rids_cancelled)
 
         await self._finish_cancelled_cron_session_runs(env_interrupt, resp)
         payload = resp.payload if isinstance(resp.payload, dict) else {}
