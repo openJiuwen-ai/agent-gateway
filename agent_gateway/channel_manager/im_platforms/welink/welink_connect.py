@@ -552,10 +552,16 @@ def _download_share(cli: WelinkCli, link: str, output_dir: Path, access_code: st
         return None
     if not result.ok:
         return None
-    created = [path for path in output_dir.iterdir() if path.name not in before and path.is_file() and _usable_file(path)]
-    if not created:
-        created = [path for path in output_dir.iterdir() if path.is_file() and _usable_file(path)]
-    return created[0] if created else None
+
+    # --force can overwrite a previous download. Defer checking old names
+    # until every new candidate has been ruled out, in directory order.
+    existing: list[Path] = []
+    for path in output_dir.iterdir():
+        if path.name in before:
+            existing.append(path)
+        elif path.is_file() and _usable_file(path):
+            return path
+    return next((path for path in existing if path.is_file() and _usable_file(path)), None)
 
 
 def _usable_file(path: Path) -> bool:
