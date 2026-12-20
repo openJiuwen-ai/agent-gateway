@@ -44,7 +44,6 @@ class ConfigUpdaterClient(EtcdClientLifecycle):
         self,
         *,
         etcd_endpoints: list[str],
-        key: str = CONFIG_SYNC_KEY,
         fetch_timeout_seconds: float = DEFAULT_FETCH_TIMEOUT,
         etcd_client_factory: Callable[..., EtcdJsonClient] | None = None,
         ssl_context: ssl.SSLContext | None = None,
@@ -55,7 +54,7 @@ class ConfigUpdaterClient(EtcdClientLifecycle):
             etcd_client_factory=etcd_client_factory,
             ssl_context=ssl_context,
         )
-        self._key = key
+        self._prefix = CONFIG_SYNC_KEY.encode("utf-8")
 
     async def fetch_once(self) -> FetchResult | None:
         """Read the key once; ``None`` when absent. Transport errors propagate."""
@@ -64,10 +63,9 @@ class ConfigUpdaterClient(EtcdClientLifecycle):
 
     async def _fetch_once_with_revision(self) -> tuple[FetchResult | None, int]:
         """Read the key and return the etcd snapshot revision used for watch."""
-        key_bytes = self._key.encode("utf-8")
         # No range_end -> exact single-key read.
-        result = await self._ensure_client().range(key_bytes)
-        kv = _pick_exact(result.kvs, key_bytes)
+        result = await self._ensure_client().range(self._prefix)
+        kv = _pick_exact(result.kvs, self._prefix)
         if kv is None:
             return None, int(result.revision or 0)
         return self._decode(kv), int(result.revision or 0)
@@ -88,7 +86,7 @@ class ConfigUpdaterClient(EtcdClientLifecycle):
             fetched, revision = await self._fetch_once_with_revision()
             if fetched is not None:
                 await on_event(fetched)
-            return self._key.encode("utf-8"), revision
+            return self._prefix, revision
 
         async def deliver(kv: EtcdKv) -> None:
             await on_event(self._decode(kv))
