@@ -18,6 +18,24 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("gateway")
 
+_BROWSER_RUNTIME_KEYS = frozenset({
+    "MODEL_PROVIDER",
+    "MODEL_NAME",
+    "API_BASE",
+    "API_KEY",
+    "VIDEO_PROVIDER",
+    "VIDEO_MODEL_NAME",
+    "VIDEO_API_BASE",
+    "VIDEO_API_KEY",
+    "AUDIO_PROVIDER",
+    "AUDIO_MODEL_NAME",
+    "AUDIO_API_BASE",
+    "AUDIO_API_KEY",
+    "VISION_PROVIDER",
+    "VISION_MODEL_NAME",
+    "VISION_API_BASE",
+    "VISION_API_KEY",
+})
 _RELOAD_MAX_RETRIES = 3
 _RELOAD_RETRY_BACKOFF_BASE = 2.0
 _RUNTIME_RECOVERY_ATTEMPTS = 2
@@ -136,24 +154,6 @@ class ConfigSavedEffectCoordinator:
             reload_options: dict[str, Any] | None = None,
     ) -> bool:
         updated_keys = set(updated_env_keys or ())
-        browser_runtime_keys = {
-            "MODEL_PROVIDER",
-            "MODEL_NAME",
-            "API_BASE",
-            "API_KEY",
-            "VIDEO_PROVIDER",
-            "VIDEO_MODEL_NAME",
-            "VIDEO_API_BASE",
-            "VIDEO_API_KEY",
-            "AUDIO_PROVIDER",
-            "AUDIO_MODEL_NAME",
-            "AUDIO_API_BASE",
-            "AUDIO_API_KEY",
-            "VISION_PROVIDER",
-            "VISION_MODEL_NAME",
-            "VISION_API_BASE",
-            "VISION_API_KEY",
-        }
 
         self._client.set_or_update_server_config(
             config=dict(config_payload or {}),
@@ -191,18 +191,8 @@ class ConfigSavedEffectCoordinator:
                 delay_seconds=3.0,
             )
 
-            if browser_runtime_keys & updated_keys:
-                restart_env = e2a_from_agent_fields(
-                    request_id=f"browser-restart-{uuid_module.uuid4().hex[:8]}",
-                    channel_id="",
-                    session_id=_RELOAD_SESSION_ID,
-                    user_id=_RELOAD_USER_ID,
-                    req_method=ReqMethod.BROWSER_RUNTIME_RESTART,
-                )
-                try:
-                    await self._client.send_request(restart_env)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning("[App] browser runtime restart failed (non-fatal): %s", e)
+            if _BROWSER_RUNTIME_KEYS & updated_keys:
+                await self._restart_browser_runtime()
 
         # 主动推荐：enabled 变更时同步 proactive.tick job（创建/删除）
         proactive_keys = {
@@ -367,3 +357,16 @@ class ConfigSavedEffectCoordinator:
             logger.warning("[App] worker could not apply persistent models: %s", payload.get("error"))
             return True
         return False
+
+    async def _restart_browser_runtime(self) -> None:
+        restart_env = e2a_from_agent_fields(
+            request_id=f"browser-restart-{uuid_module.uuid4().hex[:8]}",
+            channel_id="",
+            session_id=_RELOAD_SESSION_ID,
+            user_id=_RELOAD_USER_ID,
+            req_method=ReqMethod.BROWSER_RUNTIME_RESTART,
+        )
+        try:
+            await self._client.send_request(restart_env)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[App] browser runtime restart failed (non-fatal): %s", exc)
