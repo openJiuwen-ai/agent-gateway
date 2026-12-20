@@ -587,23 +587,37 @@ class FilePersistentBackend:
 
         return await self._run(file_layout.path, _body)
 
-    async def delete(self, name: str, key: dict[str, Any]) -> bool:
-        """按主键删除；返回是否删到记录。"""
+    async def delete(
+        self,
+        name: str,
+        key: dict[str, Any],
+        *,
+        expected: dict[str, Any] | None = None,
+    ) -> bool:
+        """按主键删除；提供 ``expected`` 时同时校验读取到的完整行快照。"""
         _, file_layout = self._layout(name)
+        values = {**dict(expected or {}), **dict(key)}
 
         def _body() -> bool:
             try:
-                path = self._resolve_file(file_layout, dict(key))
+                path = self._resolve_file(file_layout, values)
                 targets = [path]
             except StorageUnavailableError:
-                targets = [item[0] for item in self._read_files(file_layout, dict(key))]
+                targets = [item[0] for item in self._read_files(file_layout, values)]
 
             deleted = False
             for path in targets:
 
                 def _mutate(current: Path = path) -> bool:
                     records = self._load_records(current, file_layout)
-                    kept = [row for row in records if not _matches(row, key)]
+                    kept = [
+                        row
+                        for row in records
+                        if not (
+                            _matches(row, key)
+                            and (expected is None or row == expected)
+                        )
+                    ]
                     if len(kept) == len(records):
                         return False
                     self._save_records(current, file_layout, kept)

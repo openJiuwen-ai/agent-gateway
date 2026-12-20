@@ -73,6 +73,22 @@ async def test_revision_update_after_delete_does_not_recreate_row(revision_store
     assert await store.get("records", key) is None
 
 
+async def test_delete_requires_the_expected_complete_snapshot(revision_store):
+    store = revision_store
+    created = await store.create("records", {"level": "INFO"})
+    key = {"id": created["id"]}
+    stale = await store.get("records", key)
+    current = await store.update(
+        "records",
+        key,
+        {"level": "DEBUG", "revision": stale["revision"]},
+    )
+
+    assert await store.delete("records", key, expected=stale) is False
+    assert await store.get("records", key) == current
+    assert await store.delete("records", key, expected=current) is True
+
+
 @pytest.mark.parametrize("dialect, expected_flag, tz", [
     ("mysql", 0, None),
     ("postgresql", False, timezone.utc),

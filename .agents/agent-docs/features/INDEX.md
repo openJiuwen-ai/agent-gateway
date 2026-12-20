@@ -33,6 +33,7 @@ generated: true
 | [routing](#module-routing) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [storage](#module-storage) |
 | [transport](#module-transport) |
 
 <a id="module-application"></a>
@@ -96,7 +97,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_20261218_1202_section-write-snapshot](F_20261218_1202_section-write-snapshot.md) | F | 配置段写入复用同一次读取的正文、主键和版本 | mingo007 | 无独立 D：配置仓储内部读写路径优化，沿用现有存储接口与冲突重试策略，无独立设计。 |
+| [F_20261218_1202_section-write-snapshot](F_20261218_1202_section-write-snapshot.md) | F | 配置段写入复用同一次读取的正文、主键和版本 | mingo007 | 无独立 D：配置仓储内部读写路径优化，并为无主键 YAML 替换补充存储层快照条件删除；无独立设计。 |
 
 <a id="module-config-user_preference"></a>
 
@@ -198,6 +199,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1705_agentos-instance-admission](F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](../designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+
+<a id="module-storage"></a>
+
+## storage
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1202_section-write-snapshot](F_20261218_1202_section-write-snapshot.md) | F | 配置段写入复用同一次读取的正文、主键和版本 | mingo007 | 无独立 D：配置仓储内部读写路径优化，并为无主键 YAML 替换补充存储层快照条件删除；无独立设计。 |
 
 <a id="module-transport"></a>
 

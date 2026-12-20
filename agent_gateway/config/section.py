@@ -36,6 +36,9 @@ class SectionDocumentCodec(Protocol):
     def identity(self, instance_id: str = "") -> dict[str, Any]:
         """get / update / delete 主键；YAML 单文档通常为 ``{}``。"""
 
+    def retry_replace_on_conflict(self) -> bool:
+        """整段替换遇到快照冲突时是否允许重读后重试。"""
+
     def from_record(self, record: dict[str, Any]) -> SectionDocument:
         ...
 
@@ -54,6 +57,10 @@ class YamlSectionCodec:
     @staticmethod
     def identity(instance_id: str = "") -> dict[str, Any]:
         return {}
+
+    @staticmethod
+    def retry_replace_on_conflict() -> bool:
+        return True
 
     @staticmethod
     def from_record(record: dict[str, Any]) -> SectionDocument:
@@ -82,6 +89,10 @@ class DbBodySectionCodec:
     def identity(instance_id: str = "") -> dict[str, Any]:
         _ = instance_id
         return {}
+
+    @staticmethod
+    def retry_replace_on_conflict() -> bool:
+        return False
 
     @staticmethod
     def from_record(record: dict[str, Any]) -> SectionDocument:
@@ -127,6 +138,10 @@ class DbFlatSectionCodec:
     def identity(instance_id: str = "") -> dict[str, Any]:
         _ = instance_id
         return {}
+
+    @staticmethod
+    def retry_replace_on_conflict() -> bool:
+        return False
 
     def from_record(self, record: dict[str, Any]) -> SectionDocument:
         body = {
@@ -191,7 +206,13 @@ class SectionDocumentRepository:
         return self._codec.identity(self._instance_id)
 
     def _row_key(self, row: dict[str, Any]) -> dict[str, Any]:
-        return self._identity() or ({"id": row["id"]} if "id" in row else {})
+        identity = self._identity()
+        if identity:
+            return identity
+        if "id" in row:
+            return {"id": row["id"]}
+        # 无主键的 YAML 段用完整快照定位，避免空 key 匹配任意文档。
+        return dict(row)
 
     async def _load_row(self) -> dict[str, Any] | None:
         identity = self._identity()
@@ -285,7 +306,11 @@ class SectionDocumentRepository:
             document = edit(self._codec.from_record(row))
             expected = revision_of(row)
             if replace and expected is None:
-                deleted = await self._store.delete(self._store_name, self._row_key(row))
+                deleted = await self._store.delete(
+                    self._store_name,
+                    self._row_key(row),
+                    expected=row,
+                )
                 if not deleted:
                     raise RevisionConflictError(f"{self._store_name} changed before replacement")
                 return await self._create(document)
@@ -293,8 +318,12 @@ class SectionDocumentRepository:
                 document, row, expected_revision=expected, clear_absent=replace
             )
 
-        # 日志 YAML 与数据库共用名称，只有数据库轮询表替换需要向调用方报告版本冲突。
-        if replace and self._store_name in POLL_REVISION_TABLES and not isinstance(self._codec, YamlSectionCodec):
+        # 日志 YAML 与数据库共用名称，由 codec 声明替换冲突是否允许重试。
+        if (
+            replace
+            and self._store_name in POLL_REVISION_TABLES
+            and not self._codec.retry_replace_on_conflict()
+        ):
             return await once()
         return await retry_on_revision_conflict(once)
 
