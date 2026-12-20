@@ -5,6 +5,7 @@
 import json
 import os
 import tempfile
+from collections import Counter
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -68,6 +69,23 @@ def _make_file_message(file_paths: list[str]) -> Message:
         ok=True,
         req_method="chat_send",
     )
+
+
+def test_dingtalk_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
+    report = tmp_path / "report.pdf"
+    report.touch()
+    text = f'"{report}" and {report} and "report.pdf"'
+    realpath = os.path.realpath
+    probes = Counter()
+
+    def count_probes(path, *args, **kwargs):
+        probes[os.fspath(path)] += 1
+        return realpath(path, *args, **kwargs)
+
+    channel = _make_channel()
+    monkeypatch.setattr(os.path, "realpath", count_probes)
+    assert channel._detect_workspace_files(text, str(tmp_path)) == [str(report)]
+    assert probes[str(report)] == 1
 
 
 @pytest.mark.asyncio

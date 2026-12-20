@@ -9,7 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -30,6 +30,7 @@ from agent_gateway.channel_manager.im_platforms.errors import (
 )
 from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files
 from agent_gateway.common.paths import get_agent_workspace_dir
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -56,38 +57,6 @@ def _workspace_path_pattern(workspace_dir: str) -> re.Pattern[str]:
         + r'[^\s"\'」」】》]+\.\w{1,10})(?:$|["\'」」】》\s])',
         re.MULTILINE,
     )
-
-
-def _resolve_workspace_file(
-    workspace_dir: str,
-    candidate: str,
-    *,
-    filename_only: bool = False,
-) -> str | None:
-    """Return a real file path only when it stays inside the workspace."""
-    try:
-        workspace = Path(workspace_dir).resolve()
-        if filename_only:
-            filename = Path(candidate)
-            if (
-                filename.is_absolute()
-                or (os.name == "nt" and PureWindowsPath(candidate).drive)
-                or filename.name != candidate
-                or "/" in candidate
-                or "\\" in candidate
-            ):
-                return None
-            candidate_path = workspace / filename
-        else:
-            candidate_path = Path(candidate)
-
-        resolved = candidate_path.resolve()
-        resolved.relative_to(workspace)
-        if not resolved.is_file():
-            return None
-        return str(resolved)
-    except (OSError, RuntimeError, ValueError):
-        return None
 
 
 def _file_path_key(path: str) -> str:
@@ -1483,28 +1452,11 @@ class DingTalkChannel(BaseChannel):
         if not workspace_dir or not text:
             return []
 
-        found_files = []
-
-        # 模式1：完整绝对路径匹配
-        # 匹配类似 /home/xxx/.jiuwenswarm/agent/workspace/xxx.ext 的路径
-        path_pattern = _workspace_path_pattern(workspace_dir)
-        for match in path_pattern.finditer(text):
-            resolved = _resolve_workspace_file(workspace_dir, match.group(1).strip())
-            if resolved and resolved not in found_files:
-                found_files.append(resolved)
-
-        # 模式2：从引号/书名号中提取文件名
-        # 匹配 "filename.ext"、'filename.ext'、「filename.ext」、《filename.ext》
-        for match in _WORKSPACE_FILENAME_PATTERN.finditer(text):
-            filename = match.group(1).strip()
-            # Bare filenames may only resolve to a direct child of workspace.
-            resolved = _resolve_workspace_file(
-                workspace_dir, filename, filename_only=True
-            )
-            if resolved and resolved not in found_files:
-                found_files.append(resolved)
-
-        return found_files
+        return resolve_workspace_files(
+            workspace_dir,
+            paths=(m.group(1).strip() for m in _workspace_path_pattern(workspace_dir).finditer(text)),
+            filenames=(m.group(1).strip() for m in _WORKSPACE_FILENAME_PATTERN.finditer(text)),
+        )
 
     async def _send_fallback_files(self, msg: Message, content: str) -> None:
         """chat.final 兜底文件发送。
