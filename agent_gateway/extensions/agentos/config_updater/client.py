@@ -6,7 +6,6 @@ I/O only; application decisions live in ``service.py``.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import ssl
 from dataclasses import dataclass
@@ -14,20 +13,15 @@ from typing import Any, Awaitable, Callable
 
 import yaml
 
-from agent_gateway.common.etcd.client import (
-    EtcdJsonClient,
-    EtcdKv,
-    EtcdWatchReconciled,
+from agent_gateway.common.etcd.client import EtcdJsonClient, EtcdKv
+from agent_gateway.extensions.agentos.client_lifecycle import (
+    DEFAULT_FETCH_TIMEOUT,
+    EtcdClientLifecycle,
 )
-from agent_gateway.extensions.agentos.client_lifecycle import EtcdClientLifecycle
 from agent_gateway.extensions.agentos.config_updater import CONFIG_SYNC_KEY
 from agent_gateway.extensions.agentos.config_updater.merge import extract_section
 
 logger = logging.getLogger(__name__)
-
-_CONNECT_INITIAL_DELAY = 2.0
-_CONNECT_MAX_DELAY = 60.0
-_DEFAULT_FETCH_TIMEOUT = 10.0
 
 
 @dataclass
@@ -51,7 +45,7 @@ class ConfigUpdaterClient(EtcdClientLifecycle):
         *,
         etcd_endpoints: list[str],
         key: str = CONFIG_SYNC_KEY,
-        fetch_timeout_seconds: float = _DEFAULT_FETCH_TIMEOUT,
+        fetch_timeout_seconds: float = DEFAULT_FETCH_TIMEOUT,
         etcd_client_factory: Callable[..., EtcdJsonClient] | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
@@ -90,37 +84,22 @@ class ConfigUpdaterClient(EtcdClientLifecycle):
         2. The watch starts at the range snapshot revision + 1, closing the
            range-to-watch race even when applying the initial value is slow.
         """
-        delay = _CONNECT_INITIAL_DELAY
-        while True:
-            try:
-                if not self._endpoints:
-                    raise RuntimeError("etcd endpoints are empty")
+        async def refresh() -> tuple[bytes, int]:
+            fetched, revision = await self._fetch_once_with_revision()
+            if fetched is not None:
+                await on_event(fetched)
+            return self._key.encode("utf-8"), revision
 
-                fetched, snapshot_revision = await self._fetch_once_with_revision()
-                if fetched is not None:
-                    await on_event(fetched)
+        async def deliver(kv: EtcdKv) -> None:
+            await on_event(self._decode(kv))
 
-                key_bytes = self._key.encode("utf-8")
-                start_revision = snapshot_revision + 1 if snapshot_revision > 0 else None
-                async for events in self._ensure_client().watch_prefix(
-                    key_bytes,
-                    start_revision=start_revision,
-                ):
-                    kv = _pick_exact(events, key_bytes)
-                    if kv is not None:
-                        delay = _CONNECT_INITIAL_DELAY
-                        await on_event(self._decode(kv))
-                raise RuntimeError("etcd watch stream ended")
-            except EtcdWatchReconciled:
-                # Periodic full re-read, not a failure: reconnect immediately
-                # without backoff or an error log.
-                delay = _CONNECT_INITIAL_DELAY
-            except Exception as exc:  # noqa: BLE001 - keep the watcher alive
-                logger.warning(
-                    "[ConfigUpdater] watch/connect retry in %.1fs: %s", delay, exc
-                )
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, _CONNECT_MAX_DELAY)
+        def on_batch(prefix: bytes, events: list[EtcdKv]) -> Awaitable[None] | None:
+            kv = _pick_exact(events, prefix)
+            return deliver(kv) if kv is not None else None
+
+        await self._watch_with_retry(
+            refresh=refresh, on_batch=on_batch, logger=logger, tag="ConfigUpdater",
+        )
 
     @staticmethod
     def _decode(kv: EtcdKv) -> FetchResult:
