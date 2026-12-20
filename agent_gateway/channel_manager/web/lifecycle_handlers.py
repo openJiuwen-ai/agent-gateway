@@ -73,6 +73,11 @@ def _lifecycle_item_pending(item: dict) -> bool:
     )
 
 
+def _session_delete_succeeded(result: dict) -> bool:
+    # AgentServer may omit `deleted` on a successful Session deletion.
+    return bool(result.get("ok", True)) and result.get("deleted") is not False
+
+
 class _ParsedEntry(NamedTuple):
     """``_lifecycle_entry`` 的解析产物。
 
@@ -258,6 +263,24 @@ def register_lifecycle_handlers(
             if scope_key(channel.connection_user_id(ws), ws) == scope
         ]
 
+    async def notify_session_deleted(project_id, session_id):
+        if on_session_deleted is None:
+            return
+        try:
+            await on_session_deleted(project_id, session_id)
+        except Exception:
+            logging.getLogger(__name__).warning(
+                "session deletion follow-up failed", exc_info=True
+            )
+
+    def discard_pending_delete(scope, session_id):
+        pending = pending_deletes.get(scope)
+        if not pending:
+            return
+        pending.pop(session_id, None)
+        if not pending:
+            pending_deletes.pop(scope, None)
+
     async def expire_pending_deletes(scope):
         pending = pending_deletes.get(scope)
         if not pending:
@@ -271,9 +294,7 @@ def register_lifecycle_handlers(
         if not expired:
             return
         for session_id, _ in expired:
-            pending.pop(session_id, None)
-        if not pending:
-            pending_deletes.pop(scope, None)
+            discard_pending_delete(scope, session_id)
         for session_id, project_id in expired:
             try:
                 mark_sessions_idle([session_id])
@@ -281,14 +302,7 @@ def register_lifecycle_handlers(
                 logging.getLogger(__name__).warning(
                     "session idle marking failed", exc_info=True
                 )
-            if on_session_deleted is None:
-                continue
-            try:
-                await on_session_deleted(project_id, session_id)
-            except Exception:
-                logging.getLogger(__name__).warning(
-                    "session deletion follow-up failed", exc_info=True
-                )
+            await notify_session_deleted(project_id, session_id)
         logging.getLogger(__name__).warning(
             "session deletion completion timed out; released %d session context(s)",
             len(expired),
@@ -310,8 +324,8 @@ def register_lifecycle_handlers(
                     "pending session deletion expiry failed", exc_info=True
                 )
             clients = scoped_clients(user_id, scope)
-            pending = pending_deletes.get(scope, {})
-            if not clients and not pending:
+            polled_deletes = pending_deletes.get(scope, {}).copy()
+            if not clients and not polled_deletes:
                 return
             poll_ws = clients[0] if clients else watcher_contexts.get(scope) or watch_ws
             if poll_ws is None:
@@ -361,39 +375,34 @@ def register_lifecycle_handlers(
                     for event, payload, resource_id, revision, kind, completed, result in parsed_events:
                         key = (event, resource_id)
                         previous = revisions.get(key, -1)
+                        if revision < previous:
+                            continue
+                        session_event = event.startswith("session.")
+                        confirmed = completed
+                        tracked = None
+                        if completed and session_event and kind == "delete":
+                            # A retry accepted during this poll needs a fresh snapshot.
+                            tracked = pending_deletes.get(scope, {}).get(resource_id)
+                            if tracked is not polled_deletes.get(resource_id):
+                                continue
+                            confirmed = _session_delete_succeeded(result)
                         revisions[key] = revision
                         scoped_project = client_projects is not None and event.startswith("project.")
                         recipient_scoped = scoped_project or (
                             session_event_clients is not None
-                            and event.startswith("session.")
+                            and session_event
                             and payload.get("execution_blocked")
                         )
-                        if not recipient_scoped and revision <= previous:
-                            continue
-                        # Completion can precede stop/finalization cleanup.
-                        if completed and kind in {"archive", "delete"} and revision > previous:
-                            if event.startswith("session."):
-                                mark_sessions_idle([resource_id])
-                                if kind == "delete":
-                                    # Only a deletion this scope accepted as
-                                    # pending is released here; every other
-                                    # deletion was released when accepted.
-                                    pending = pending_deletes.get(scope)
-                                    tracked = pending.pop(resource_id, None) if pending else None
-                                    if tracked is not None and not pending:
-                                        pending_deletes.pop(scope, None)
-                                    if tracked is not None and on_session_deleted is not None:
-                                        try:
-                                            await on_session_deleted(
-                                                str(payload.get("project_id") or tracked[0]),
-                                                resource_id,
-                                            )
-                                        except Exception:
-                                            logging.getLogger(__name__).warning(
-                                                "session deletion follow-up failed",
-                                                exc_info=True,
-                                            )
-                        if first and not recipient_scoped:
+                        if confirmed and session_event and kind in {"archive", "delete"} and revision > previous:
+                            mark_sessions_idle([resource_id])
+                        # The first snapshot may precede the RPC reply. Reconcile an
+                        # equal revision too, but never time out a terminal failure.
+                        if tracked is not None:
+                            discard_pending_delete(scope, resource_id)
+                            if confirmed:
+                                project_id = str(payload.get("project_id") or tracked[0])
+                                await notify_session_deleted(project_id, resource_id)
+                        if not recipient_scoped and (first or revision <= previous):
                             continue
                         if scoped_project:
                             # project_id 为 list/dict 时 in ids（集合）抛 TypeError
@@ -402,7 +411,7 @@ def register_lifecycle_handlers(
                                 ws for ws, ids in client_projects
                                 if isinstance(project_id, str) and project_id in ids
                             ]
-                        elif session_event_clients is not None and event.startswith("session."):
+                        elif session_event_clients is not None and session_event:
                             recipients = session_event_clients(user_id, resource_id)
                         else:
                             recipients = clients
@@ -411,7 +420,7 @@ def register_lifecycle_handlers(
                         # break/continue 打断循环——尾部 delivered 记账缺失会让
                         # 收件级路径每 2s 重复投递同一事件、后续收件人永久漏投
                         completion_suffix = None
-                        if completed and not (
+                        if confirmed and not (
                             kind == "delete"
                             and event.startswith("project.")
                             and not result.get("deleted")
@@ -487,19 +496,28 @@ def register_lifecycle_handlers(
 
     channel.ensure_lifecycle_watch = ensure_watch
 
-    def _completed_session_ids(payload: dict) -> list[str]:
+    def record_session_results(payload: dict, *, scope, deleting: bool) -> list[dict]:
+        """Register pending deletes before any follow-up awaits; return completed items only."""
         results = payload.get("results")
         items = results if isinstance(results, list) else [payload]
-        session_ids = []
+        completed = []
         for item in items:
-            if not isinstance(item, dict) or not item.get("ok", True):
+            if not isinstance(item, dict) or not item.get("session_id") or not item.get("ok", True):
                 continue
+            session_id = str(item["session_id"])
             if _lifecycle_item_pending(item):
+                if deleting and on_session_deleted is not None:
+                    pending_deletes.setdefault(scope, {})[session_id] = (
+                        str(item.get("project_id") or ""),
+                        time.monotonic() + _PENDING_DELETE_TIMEOUT_SECONDS,
+                    )
                 continue
-            session_id = item.get("session_id")
-            if session_id:
-                session_ids.append(str(session_id))
-        return session_ids
+            if deleting:
+                if not _session_delete_succeeded(item):
+                    continue
+                discard_pending_delete(scope, session_id)
+            completed.append(item)
+        return completed
 
     def mark_sessions_idle(session_ids: list[str]) -> None:
         """Clear the cached busy flag for Sessions a lifecycle action stopped.
@@ -516,6 +534,9 @@ def register_lifecycle_handlers(
             clear(sid)
 
     def handler(method):
+        deleting = method in {"session.delete", "project.sessions.delete_archived"}
+        closing = deleting or method in {"session.archive", "project.sessions.archive"}
+
         async def handle(ws, req_id, params, session_id, user_id=None):
             ensure_watch(user_id, ws)
             if not isinstance(params, dict):
@@ -550,7 +571,7 @@ def register_lifecycle_handlers(
             elif method in {"session.archive", "session.unarchive"} and "session_id" in public:
                 # AgentServer takes the batch field, even for one Session.
                 public["session_ids"] = [public.pop("session_id")]
-            if project_ids_for_client is not None and method in {"session.delete", "project.sessions.delete_archived"}:
+            if project_ids_for_client is not None and deleting:
                 # Capture membership before deletion removes the metadata; a new
                 # Session may not have existed when its window was bound. This is
                 # context for later events: a failed lookup must not stop the deletion.
@@ -584,35 +605,15 @@ def register_lifecycle_handlers(
                 )
             else:
                 ok, payload = await call(method, public, session_id, user_id, ws)
-            if ok and on_session_deleted is not None and method in {
-                "session.delete",
-                "project.sessions.delete_archived",
-            }:
-                # (project_id, session_id) of each deleted conversation, before the caller hears back.
+            completed = []
+            if ok and closing:
                 scope = scope_key(user_id, ws)
-                for item in payload.get("results", [payload]):
-                    if not (
-                        isinstance(item, dict)
-                        and item.get("ok", True)
-                        and item.get("session_id")
-                    ):
-                        continue
-                    if _lifecycle_item_pending(item):
-                        # Acceptance is not completion: the lifecycle watcher
-                        # releases this Session when the delete finishes.
-                        pending_deletes.setdefault(scope, {})[str(item["session_id"])] = (
-                            str(item.get("project_id") or ""),
-                            time.monotonic() + _PENDING_DELETE_TIMEOUT_SECONDS,
-                        )
-                    else:
-                        try:
-                            await on_session_deleted(str(item.get("project_id") or ""), item["session_id"])
-                        except Exception:
-                            logging.getLogger(__name__).warning(
-                                "session deletion follow-up failed", exc_info=True
-                            )
-                if pending_deletes.get(scope):
-                    ensure_watch(user_id, ws)
+                completed = record_session_results(payload, scope=scope, deleting=deleting)
+                if deleting:
+                    if pending_deletes.get(scope):
+                        ensure_watch(user_id, ws)
+                    for item in completed:
+                        await notify_session_deleted(str(item.get("project_id") or ""), item["session_id"])
             await channel.send_response(
                 ws,
                 req_id,
@@ -621,15 +622,10 @@ def register_lifecycle_handlers(
                 error=None if ok else payload.get("error"),
                 code=None if ok else payload.get("code"),
             )
-            if ok and method in {
-                "session.archive",
-                "session.delete",
-                "project.sessions.archive",
-                "project.sessions.delete_archived",
-            }:
+            if ok and closing:
                 # Acceptance does not prove that file writers have stopped.
                 # Pending work keeps its busy guard until the completion poll.
-                mark_sessions_idle(_completed_session_ids(payload))
+                mark_sessions_idle([str(item["session_id"]) for item in completed])
             if ok and method == "session.unarchive":
                 project_ids = {
                     item.get("project_id") for item in payload.get("results", [payload])
@@ -665,10 +661,9 @@ def register_lifecycle_handlers(
                 if method.startswith("project.sessions."):
                     event = "session.archived" if method.endswith(".archive") else "session.deleted"
                 if method.startswith(("session.", "project.sessions.")):
-                    for item in payload.get("results", [payload]):
+                    items = completed if closing else payload.get("results", [payload])
+                    for item in items:
                         if item.get("ok", True) and item.get("session_id"):
-                            if event in {"session.archived", "session.deleted"} and _lifecycle_item_pending(item):
-                                continue
                             clear_expert = getattr(channel, "clear_expert_processing", None)
                             session_closed = (
                                 event in {"session.archived", "session.deleted"}
