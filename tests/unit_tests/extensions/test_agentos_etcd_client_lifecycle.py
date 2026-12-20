@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 import pytest
@@ -14,7 +15,10 @@ from agent_gateway.common.etcd.client import (
     EtcdRangeResult,
     EtcdWatchReconciled,
 )
-from agent_gateway.extensions.agentos.client_lifecycle import EtcdWatcherServiceBase
+from agent_gateway.extensions.agentos.client_lifecycle import (
+    EtcdClientLifecycle,
+    EtcdWatcherServiceBase,
+)
 from agent_gateway.extensions.agentos.config_updater.client import ConfigUpdaterClient
 from agent_gateway.extensions.agentos.config_updater.service import ConfigUpdaterService
 from agent_gateway.extensions.agentos.registry_watcher.client import (
@@ -68,6 +72,53 @@ async def test_agentos_etcd_clients_share_lazy_idempotent_lifecycle(
     assert len(calls) == 2
     await client.aclose()
     assert clients[1].closed is True
+
+
+async def test_shared_watch_recovers_from_snapshot_and_resets_only_for_accepted_batches(monkeypatch):
+    fake = FakeEtcd()
+    client = EtcdClientLifecycle(
+        etcd_endpoints=["http://etcd.test"], etcd_client_factory=lambda endpoints, timeout: fake,
+    )
+    starts = []
+    delays = []
+    deliveries = []
+
+    async def refresh():
+        if len(starts) == 11:
+            raise asyncio.CancelledError
+        return b"config", len(starts)
+
+    async def watch(prefix, *, start_revision=None):
+        starts.append((prefix, start_revision))
+        if len(starts) == 8:
+            raise EtcdWatchReconciled("scheduled refresh")
+        if len(starts) == 10:
+            yield [EtcdKv(key=b"config-backup", value=b"ignored")]
+        if len(starts) == 11:
+            yield [EtcdKv(key=b"config", value=b"accepted")]
+
+    async def deliver(value):
+        deliveries.append(value)
+        raise EtcdError("delivery failed")
+
+    def on_batch(prefix, events):
+        return deliver(events[0].value) if events[0].key == prefix else None
+
+    async def record_sleep(delay):
+        delays.append(delay)
+        if len(delays) > 10:
+            pytest.fail("unexpected extra retry")
+
+    monkeypatch.setattr(fake, "watch_prefix", watch)
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await client._watch_with_retry(
+            refresh=refresh, on_batch=on_batch, logger=logging.getLogger(__name__), tag="SharedWatch",
+        )
+
+    assert starts == [(b"config", rev) for rev in [None, *range(2, 12)]]
+    assert delays == [2, 4, 8, 16, 32, 60, 60, 2, 4, 2]
+    assert deliveries == [b"accepted"]
 
 
 @pytest.mark.parametrize(

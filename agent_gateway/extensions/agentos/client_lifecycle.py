@@ -66,8 +66,10 @@ class EtcdClientLifecycle:
     ) -> None:
         """Refresh on each connection, then watch from the next revision.
 
-        A batch handler returns None for unrelated keys. Only accepted events
-        reset backoff, even when delivering the event subsequently fails.
+        on_batch must be synchronous: return None for unrelated keys or an
+        awaitable for accepted events. An async def would always return a
+        coroutine and reset backoff even for an unrelated batch. Acceptance
+        resets backoff before delivery, even if that delivery fails.
         """
         delay = _CONNECT_INITIAL_DELAY
         while True:
