@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
+from typing import Any, TypeVar
 
 from agent_gateway.config.channel.codec import ChannelConfigCodec
 from agent_gateway.config.channel.models import (
@@ -13,6 +15,8 @@ from agent_gateway.config.channel.models import (
 )
 from agent_gateway.storage.protocols.persistent import PersistentStore
 from agent_gateway.storage.revision import retry_on_revision_conflict
+
+_Result = TypeVar("_Result")
 
 
 def find_xiaoyi_app(
@@ -74,15 +78,7 @@ def _with_body(
     """保留 enterprise 行上的 name / type / bot / status，只换 body。"""
     if existing is None:
         return ChannelConfig(channel_id=channel_id, body=body)
-    return ChannelConfig(
-        channel_id=channel_id,
-        body=body,
-        channel_name=existing.channel_name,
-        channel_type=existing.channel_type,
-        bot_id=existing.bot_id,
-        status=existing.status,
-        revision=existing.revision,
-    )
+    return replace(existing, channel_id=channel_id, body=body)
 
 
 class ChannelConfigRepository:
@@ -156,17 +152,29 @@ class ChannelConfigRepository:
             self._codec.identity(channel_id),
         )
 
-    async def edit_body(self, channel_id: str, edit) -> dict[str, Any]:
-        """Recompute an enterprise JSON body if another writer advances its revision."""
-        async def once():
+    async def _edit_latest(
+        self,
+        channel_id: str,
+        apply: Callable[[ChannelConfig], Awaitable[_Result]],
+    ) -> _Result:
+        """Rebuild the editable snapshot, including metadata, on every retry."""
+        async def once() -> _Result:
             existing = await self.get(channel_id)
-            current = dict(existing.body) if existing else {}
-            result = edit(current)
-            if result == current:
-                return result
-            return (await self.upsert(_with_body(existing, channel_id, result))).body
+            body = dict(existing.body) if existing else {}
+            return await apply(_with_body(existing, channel_id, body))
 
         return await retry_on_revision_conflict(once)
+
+    async def edit_body(self, channel_id: str, edit) -> dict[str, Any]:
+        """Recompute an enterprise JSON body if another writer advances its revision."""
+        async def apply(config: ChannelConfig) -> dict[str, Any]:
+            result = edit(config.body)
+            if result == config.body:
+                return result
+            config.body = result
+            return (await self.upsert(config)).body
+
+        return await self._edit_latest(channel_id, apply)
 
     async def merge_body(
         self, channel_id: str, updates: dict[str, Any]
