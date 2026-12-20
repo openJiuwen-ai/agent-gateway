@@ -7,9 +7,10 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import os
 import re
 from pathlib import PurePosixPath
+
+from agent_gateway.common import env_names
 
 RESOURCE_PREFIX = "/extension-assets/_agent"
 MAX_RESOURCE_BYTES = 1024 * 1024
@@ -19,7 +20,9 @@ MAX_RESOURCE_FILES = 64
 # may exceed 1 MiB. 5 MiB encodes to ~6.67 MiB in base64, which fits inside
 # the 8 MiB AGENT_WS_MAX_MESSAGE_BYTES unary frame budget with envelope headroom.
 MAX_STATIC_RESOURCE_BYTES = 5 * 1024 * 1024
-MAX_STATIC_RESOURCE_BYTES_ENV = "JIUWENSWARM_WEBUI_MAX_STATIC_RESOURCE_BYTES"
+# Legacy name kept for callers/tests; ``static_resource_limit_bytes`` reads the
+# registered pair (AGENT_GATEWAY_* first, then this JIUWENSWARM_* name).
+MAX_STATIC_RESOURCE_BYTES_ENV = env_names.WEBUI_MAX_STATIC_RESOURCE_BYTES.legacy[0]
 STATIC_LARGE_ASSET_SUFFIXES = frozenset({".js", ".css"})
 RESOURCE_MIME_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -43,7 +46,7 @@ _RESOURCE_ROUTE_PATTERN = re.compile(r"[A-Za-z0-9_-]+")
 
 def static_resource_limit_bytes() -> int:
     """Return the configured per-file cap for packaged static JS/CSS assets."""
-    raw = os.environ.get(MAX_STATIC_RESOURCE_BYTES_ENV, "").strip()
+    raw = (env_names.get(env_names.WEBUI_MAX_STATIC_RESOURCE_BYTES) or "").strip()
     if not raw:
         return MAX_STATIC_RESOURCE_BYTES
     try:
