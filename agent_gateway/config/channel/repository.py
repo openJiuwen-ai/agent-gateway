@@ -283,20 +283,18 @@ class ChannelConfigRepository:
     ) -> ChannelConfig:
         """合并小艺运行时字段；有 ``push_id`` 时同步到匹配的 ``apps[]``。"""
 
-        async def once() -> ChannelConfig:
-            existing = await self.get("xiaoyi")
-            body = dict(existing.body) if existing else {}
-            body.update(conf)
+        async def apply(config: ChannelConfig) -> ChannelConfig:
+            config.body.update(conf)
             push_id = conf.get("push_id")
             find_xiaoyi_app(
-                body.get("apps"),
+                config.body.get("apps"),
                 api_id,
                 agent_id,
                 push_id=str(push_id) if push_id else None,
             )
-            return await self.upsert(_with_body(existing, "xiaoyi", body))
+            return await self.upsert(config)
 
-        return await retry_on_revision_conflict(once)
+        return await self._edit_latest("xiaoyi", apply)
 
 
 __all__ = ["ChannelConfigRepository", "find_xiaoyi_app"]
