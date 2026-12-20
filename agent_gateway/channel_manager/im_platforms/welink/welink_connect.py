@@ -9,12 +9,14 @@ import logging
 import hashlib
 import json
 import re
+import threading
 import time
 from urllib.parse import urlparse
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from weakref import WeakValueDictionary
 
 from agent_gateway.channel_manager.base import BaseChannel, RobotMessageRouter
 from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_link import AssistantLink, Mention
@@ -43,6 +45,17 @@ logger = logging.getLogger(__name__)
 
 WelinkInboundHandler = Callable[[dict[str, Any]], Awaitable[Any]]
 _AUTH_RECHECK_SECONDS = 600
+
+
+class _ShareLock:
+    __slots__ = ("lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_SHARE_LOCKS: WeakValueDictionary[Path, _ShareLock] = WeakValueDictionary()
+_SHARE_LOCKS_GUARD = threading.Lock()
 
 
 def auth_recheck_due(last_success: float, now: float, *, interval: float = _AUTH_RECHECK_SECONDS) -> bool:
@@ -465,7 +478,7 @@ class WelinkChannel(BaseChannel):
             "sender_name": message.sender_name or message.sender_id,
             "received_at": getattr(message, "received_at", "") or datetime.now(timezone.utc).isoformat(),
         }
-        text, local_files = self._text_with_local_media(message)
+        text, local_files = await self._text_with_local_media(message)
         note = await asyncio.to_thread(self._mention_mail_note, message, from_mention, direct)
         if note:
             text = f"{text}\n{note}"
@@ -504,7 +517,7 @@ class WelinkChannel(BaseChannel):
             return ""
         return contact_mail_note(unique, parse_cli_json(getattr(detail, "stdout", "") or ""))
 
-    def _text_with_local_media(self, message: WelinkHistoryMessage) -> tuple[str, tuple[str, ...]]:
+    async def _text_with_local_media(self, message: WelinkHistoryMessage) -> tuple[str, tuple[str, ...]]:
         """Download cloud-drive shares and point the colleague at the local file."""
         notes: list[str] = []
         saved_paths: list[str] = []
@@ -513,7 +526,7 @@ class WelinkChannel(BaseChannel):
         for item in message.media:
             if not _share_link(item.url):
                 continue
-            saved = _download_share(self._cli, item.url, cache, item.access_code)
+            saved = await asyncio.to_thread(_download_share, self._cli, item.url, cache, item.access_code)
             if saved is None:
                 logger.info("[Welink] share file not saved group_id=%s kind=%s", message.group_id, item.kind)
                 notes.append(
@@ -544,24 +557,33 @@ def _safe_id(value: str) -> str:
 
 
 def _download_share(cli: WelinkCli, link: str, output_dir: Path, access_code: str = "") -> Path | None:
-    before = {item.name for item in output_dir.iterdir()} if output_dir.exists() else set()
-    try:
-        result = cli.download_share_link(link, output_dir, access_code)
-    except Exception:
-        logger.info("[Welink] share download failed")
-        return None
-    if not result.ok:
-        return None
+    # Mentions and a shared reader can use the same cache. The worker owns the
+    # lock because cancelling its caller does not stop an in-flight CLI process.
+    with _SHARE_LOCKS_GUARD:
+        holder = _SHARE_LOCKS.get(output_dir)
+        if holder is None:
+            holder = _ShareLock()
+            _SHARE_LOCKS[output_dir] = holder
+    # Keep the weakly indexed holder alive while waiting and during the download.
+    with holder.lock:
+        before = {item.name for item in output_dir.iterdir()} if output_dir.exists() else set()
+        try:
+            result = cli.download_share_link(link, output_dir, access_code)
+        except Exception:
+            logger.info("[Welink] share download failed")
+            return None
+        if not result.ok:
+            return None
 
-    # --force can overwrite a previous download. Defer checking old names
-    # until every new candidate has been ruled out, in directory order.
-    existing: list[Path] = []
-    for path in output_dir.iterdir():
-        if path.name in before:
-            existing.append(path)
-        elif path.is_file() and _usable_file(path):
-            return path
-    return next((path for path in existing if path.is_file() and _usable_file(path)), None)
+        # --force can overwrite a previous download. Defer checking old names
+        # until every new candidate has been ruled out, in directory order.
+        existing: list[Path] = []
+        for path in output_dir.iterdir():
+            if path.name in before:
+                existing.append(path)
+            elif path.is_file() and _usable_file(path):
+                return path
+        return next((path for path in existing if path.is_file() and _usable_file(path)), None)
 
 
 def _usable_file(path: Path) -> bool:
