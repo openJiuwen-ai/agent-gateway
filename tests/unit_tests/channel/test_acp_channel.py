@@ -185,6 +185,8 @@ def test_main_passes_explicit_agent_server_url(monkeypatch: pytest.MonkeyPatch):
 
 @pytest.mark.asyncio
 async def test_jsonrpc_initialize_and_session_new(monkeypatch):
+    # Keep the contract fixture independent of the installed host or build version.
+    monkeypatch.setattr("agent_gateway.channel_manager.protocol.acp.acp_connect.get_runtime_version", lambda: "0.2.8")
     fake_stdin = FakeStdin(
         [
             json_line({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),

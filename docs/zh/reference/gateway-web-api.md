@@ -704,7 +704,7 @@ chat.processing_status {is_processing:false, is_complete:true}
 
 - 内容流事件（delta/reasoning/final）为裁剪档投影：`{session_id, content}` + 白名单键（`role`、`member_name`、`team_name`、`request_id`、`source` 等，§3.3）。
 - 控制事件（tool_call/tool_result/processing_status/error/ask_user_question 等）全量透传。
-- 例外：`chat.processing_status` 与 `runtime.snapshot` 在网关出站口按会话投影 revision 去重（见 §4.9.8）。同一 `(事件, session, 投递作用域)` 只放行更高 revision 的帧；同一 `(session, request, 投递作用域)` 的权威终态（`is_processing=false` 且 `is_complete=true`）只放行一次。缺 revision 的帧与裸 false 帧一律放行。追加型消费方（飞书等把每条状态帧渲染成一条消息的渠道）因此不再重复渲染。
+- 例外：`chat.processing_status` 与 `runtime.snapshot` 在网关出站口按会话投影 revision 去重（见 §4.9.8）。同一 `(事件, session, 投递作用域)` 只放行更高 revision 的帧；同一 `(session, request, 投递作用域)` 的权威终态（`is_processing=false` 且 `is_complete=true`）每轮只放行一次。缺 revision 的帧不推进版本水位；裸 false 不参与终态去重。追加型消费方（飞书等把每条状态帧渲染成一条消息的渠道）因此不再重复渲染。
 - `chat.tool_call` 带 `tool_call.arguments` 与 `reasoning_content`；`chat.tool_result` 的 `rendered_result` 即模型实际看到的工具返回文本。
 - `context.usage` 事件持久化前端用量到 `context_usage.jsonl`（10MB 轮转 ×3，`web_connect.py:150-153,1808-1860`）。
 
@@ -745,7 +745,7 @@ AgentServer 的三条生产者路径（Front / Worker / Supervisor）都会把�
 | 适用范围 | 仅 `chat.processing_status` 与 `runtime.snapshot`；其它事件类型零开销直通 |
 | 水位主键 | `(事件类型, session_id, 投递作用域)`；投递作用域取 `app_id`，缺省回退 `channel_id`，保证同一 session fan-out 到多渠道 / 多 app 时不互相遮挡 |
 | 放行条件 | revision **严格高于**该主键已发布的水位；缺失 / 非法（bool、负数、非整值、字符串）时放行且不推进水位 |
-| 终态去重 | `is_processing=false` 且 `is_complete=true` 的权威终态，按 `(session_id, request_id, 投递作用域)` 只放行一次；帧内无 `request_id`（如 cron 收尾补帧）不参与 |
+| 终态去重 | `is_processing=false` 且 `is_complete=true` 的权威终态，按 `(session_id, request_id, 投递作用域)` 每轮只放行一次；同键通过版本校验的非回放 `chat.processing_status` 忙态允许下一次结束；帧内无 `request_id`（如 cron 收尾补帧）不参与 |
 | 不参与去重 | 裸 false（`is_processing=false` 但 `is_complete` 不为 true）——它表示「单个执行结束」，team 并行成员各发一条 |
 | 推进时机 | 只由**已实际发布**的帧推进，不按 `session.get_metadata` 的快照 revision 推进 |
 | 失败处理 | 判定内部异常按放行处理并告警，绝不静默吞帧 |
