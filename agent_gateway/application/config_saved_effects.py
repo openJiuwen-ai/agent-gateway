@@ -135,6 +135,7 @@ class ConfigSavedEffectCoordinator:
             config_payload: dict[str, Any] | None = None,
             reload_options: dict[str, Any] | None = None,
     ) -> bool:
+        updated_keys = set(updated_env_keys or ())
         browser_runtime_keys = {
             "MODEL_PROVIDER",
             "MODEL_NAME",
@@ -190,7 +191,7 @@ class ConfigSavedEffectCoordinator:
                 delay_seconds=3.0,
             )
 
-            if updated_env_keys and (browser_runtime_keys & set(updated_env_keys)):
+            if browser_runtime_keys & updated_keys:
                 restart_env = e2a_from_agent_fields(
                     request_id=f"browser-restart-{uuid_module.uuid4().hex[:8]}",
                     channel_id="",
@@ -207,7 +208,7 @@ class ConfigSavedEffectCoordinator:
         proactive_keys = {
             "proactive_recommendation_enabled",
         }
-        if updated_env_keys and (proactive_keys & set(updated_env_keys)):
+        if proactive_keys & updated_keys:
             try:
                 await self._sync_proactive_tick(config_payload)
             except Exception as e:  # noqa: BLE001  # 兜底：proactive 同步失败不阻断配置保存
@@ -215,14 +216,14 @@ class ConfigSavedEffectCoordinator:
 
         # YAML is already on disk. Pool seed and model swap run on AgentServer.
         should_sync_topic = bool(
-            (updated_env_keys and "topic_recommendation_enabled" in updated_env_keys)
+            "topic_recommendation_enabled" in updated_keys
             or "model" in reload_scopes
         )
         if should_sync_topic:
             self._spawn_background(
                 sync_saved_topic_recommendation(
                     self._client,
-                    updated_env_keys=updated_env_keys,
+                    updated_env_keys=updated_keys,
                     reload_scopes=reload_scopes,
                     config_payload=config_payload,
                 ),
