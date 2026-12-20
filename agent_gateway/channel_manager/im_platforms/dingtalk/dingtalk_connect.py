@@ -1217,22 +1217,23 @@ class DingTalkChannel(BaseChannel):
             return
 
         request_id = msg.id or ""
-        paths = [
-            path
-            for path in paths
-            if path and os.path.isfile(path)
-            and _file_path_key(path) not in self._sent_file_paths_by_req.get(request_id, ())
-        ]
-        if not paths:
-            return
-
-        token = await self._get_access_token()
-        if not token:
-            logger.error("钉钉文件发送: 无法获取 access_token")
-            return
-
+        token = None
         for file_path in paths:
+            if not file_path or not os.path.isfile(file_path):
+                logger.warning("钉钉文件发送: 文件不存在，跳过: %s", file_path)
+                continue
             file_path_key = _file_path_key(file_path)
+            if token is None:
+                if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
+                    continue
+                token = await self._get_access_token()
+                if not token:
+                    logger.error("钉钉文件发送: 无法获取 access_token")
+                    return
+            # 等待凭据或发送前一个文件时，其他投递可能已完成当前文件。
+            if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
+                continue
+
             # 根据文件类型选择发送方法
             ext = os.path.splitext(file_path)[1].lower()
             file_name = os.path.basename(file_path)

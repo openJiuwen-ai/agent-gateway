@@ -121,6 +121,7 @@ async def test_media_and_fallback_share_delivery_only_within_the_same_request(tm
 
     await channel._send_fallback_files(media, '"voice.mp3"')
     channel._send_audio.assert_awaited_once()
+    channel._get_access_token.assert_awaited_once()
 
     other = _make_file_message([])
     other.id = "another_request"
@@ -168,6 +169,43 @@ async def test_fallback_retries_failed_file_but_not_its_successful_sibling(tmp_p
         "first.pdf", "second.pdf", "first.pdf",
     ]
     channel._send_file_notification.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_file_delivered_during_token_refresh_is_not_sent_twice(tmp_path):
+    channel = _make_channel()
+    report = tmp_path / "report.pdf"
+    report.touch()
+    msg = _make_file_message([str(report)])
+
+    async def refresh_token():
+        channel._sent_file_paths_by_req[msg.id] = {_file_path_key(str(report))}
+        return "test_token"
+
+    channel._get_access_token = refresh_token
+    channel._send_file = AsyncMock()
+    await channel.send(msg)
+    channel._send_file.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_refresh_rechecks_later_files_before_sending(tmp_path):
+    channel = _make_channel()
+    first, second = tmp_path / "first.pdf", tmp_path / "second.pdf"
+    first.touch()
+    second.touch()
+    msg = _make_file_message([str(first), str(second)])
+
+    async def refresh_token():
+        channel._sent_file_paths_by_req[msg.id] = {_file_path_key(str(second))}
+        return "test_token"
+
+    channel._get_access_token = AsyncMock(side_effect=refresh_token)
+    channel._send_file = AsyncMock()
+    await channel.send(msg)
+    channel._get_access_token.assert_awaited_once()
+    channel._send_file.assert_awaited_once()
+    assert channel._send_file.await_args.args[0].file_path == str(first)
 
 
 # ---------------------------------------------------------------------------
