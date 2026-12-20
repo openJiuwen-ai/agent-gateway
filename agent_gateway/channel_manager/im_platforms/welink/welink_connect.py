@@ -564,4 +564,4 @@ def _usable_file(path: Path) -> bool:
             head = stream.read(8)
     except OSError:
         return False
-    return bool(head) and not head.startswith((b"{", b"<"))
+    return bool(head) and not head.startswith((b"{", b"<", b"<!", b"<!DOC"))

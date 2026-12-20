@@ -19,3 +19,16 @@ def test_validation_reads_only_the_file_header(tmp_path, monkeypatch, payload, v
     monkeypatch.setattr(Path, "open", lambda *args, **kwargs: stream)
     assert welink._usable_file(path) is valid
     read.assert_called_once_with(8)
+
+
+@pytest.mark.parametrize("payload", [b"<!-- error -->", b"<!DOCTYPE html>"])
+def test_download_rejects_html_error_pages(tmp_path, payload):
+    cli = Mock()
+
+    def download(link, output_dir, access_code):
+        (output_dir / "attachment").write_bytes(payload)
+        return Mock(ok=True)
+
+    cli.download_share_link.side_effect = download
+    assert welink._download_share(cli, "share", tmp_path) is None
+    assert (tmp_path / "attachment").read_bytes() == payload
