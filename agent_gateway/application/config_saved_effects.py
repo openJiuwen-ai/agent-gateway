@@ -36,6 +36,7 @@ _BROWSER_RUNTIME_KEYS = frozenset({
     "VISION_API_BASE",
     "VISION_API_KEY",
 })
+_PROACTIVE_KEYS = frozenset({"proactive_recommendation_enabled"})
 _RELOAD_MAX_RETRIES = 3
 _RELOAD_RETRY_BACKOFF_BASE = 2.0
 _RUNTIME_RECOVERY_ATTEMPTS = 2
@@ -195,14 +196,8 @@ class ConfigSavedEffectCoordinator:
                 await self._restart_browser_runtime()
 
         # 主动推荐：enabled 变更时同步 proactive.tick job（创建/删除）
-        proactive_keys = {
-            "proactive_recommendation_enabled",
-        }
-        if proactive_keys & updated_keys:
-            try:
-                await self._sync_proactive_tick(config_payload)
-            except Exception as e:  # noqa: BLE001  # 兜底：proactive 同步失败不阻断配置保存
-                logger.warning("[App] proactive.tick sync on config save failed: %s", e)
+        if _PROACTIVE_KEYS & updated_keys:
+            await self._run_proactive_sync(config_payload)
 
         # YAML is already on disk. Pool seed and model swap run on AgentServer.
         should_sync_topic = bool(
@@ -370,3 +365,9 @@ class ConfigSavedEffectCoordinator:
             await self._client.send_request(restart_env)
         except Exception as exc:  # noqa: BLE001
             logger.warning("[App] browser runtime restart failed (non-fatal): %s", exc)
+
+    async def _run_proactive_sync(self, config_payload: dict[str, Any] | None) -> None:
+        try:
+            await self._sync_proactive_tick(config_payload)
+        except Exception as exc:  # noqa: BLE001  # 兜底：proactive 同步失败不阻断配置保存
+            logger.warning("[App] proactive.tick sync on config save failed: %s", exc)
