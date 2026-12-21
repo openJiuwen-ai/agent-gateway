@@ -31,7 +31,7 @@ def test_full_identity_projection_writes_only_declared_keys() -> None:
     metadata = build_message_metadata(
         user_id="alice",
         routing={"group_id": "g", "bot_id": "b", "gateway_id": "gw"},
-        agent_identity={"agent_name": "svc", "agent_id": "a"},
+        agent_identity={"runtime_template_id": "svc", "agent_template_id": "a"},
         auth_session="login-1",
         extra={"method": "chat.send", "ws_id": "ws-1"},
     )
@@ -41,7 +41,7 @@ def test_full_identity_projection_writes_only_declared_keys() -> None:
         "ws_id": "ws-1",
         "user_id": "alice",
         "routing": {"group_id": "g", "bot_id": "b", "gateway_id": "gw"},
-        "agent_identity": {"agent_name": "svc", "agent_id": "a"},
+        "agent_identity": {"runtime_template_id": "svc", "agent_template_id": "a"},
         "auth_session": "login-1",
     }
 
