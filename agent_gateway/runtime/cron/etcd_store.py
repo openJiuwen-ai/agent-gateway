@@ -12,6 +12,7 @@ from agent_gateway.common.etcd.client import (
     EtcdCasError,
     EtcdError,
     EtcdJsonClient,
+    EtcdKv,
     EtcdWatchReconciled,
     etcd_ssl_context,
     prefix_range_end,
@@ -21,7 +22,7 @@ from agent_gateway.runtime.cron.cron_job_mutations import (
     apply_cron_job_patch,
     build_new_cron_job,
     ensure_proactive_deletable,
-    migrate_work_mode_on_items,
+    migrate_work_mode_on_item,
     parse_cron_jobs,
 )
 from agent_gateway.runtime.cron.models import CronJob
@@ -98,6 +99,7 @@ class EtcdCronJobStore:
         )
         self._revision = result.revision or self._revision
         jobs_raw: list[Any] = []
+        migrations: list[tuple[EtcdKv, dict[str, Any]]] = []
         for kv in result.kvs:
             try:
                 item = json.loads(kv.value.decode("utf-8"))
@@ -107,23 +109,32 @@ class EtcdCronJobStore:
                 continue
             if isinstance(item, dict):
                 jobs_raw.append(item)
+                if migrate_work_mode_on_item(item):
+                    migrations.append((kv, item))
             elif strict:
                 raise ValueError("cron job must be an object")
-        jobs_raw, changed = migrate_work_mode_on_items(jobs_raw)
-        if changed:
-            for item in jobs_raw:
-                if not isinstance(item, dict):
-                    continue
-                job_id = str(item.get("id") or "").strip()
-                if not job_id:
-                    continue
-                try:
-                    await self._client.put(
-                        self._job_key(job_id),
-                        json.dumps(item, ensure_ascii=False).encode("utf-8"),
-                    )
-                except EtcdError as exc:
-                    logger.warning("[Cron] etcd work_mode migrate put failed job=%s: %s", job_id, exc)
+
+        # Finish decoding first: a strict read must not write a partial batch.
+        for kv, item in migrations:
+            job_id = str(item.get("id") or "").strip()
+            # Revision zero is create-if-absent, not a versioned update.
+            try:
+                mod_revision = int(kv.mod_revision)
+            except (TypeError, ValueError):
+                continue
+            if not job_id or kv.key != self._job_key(job_id) or mod_revision <= 0:
+                continue
+            try:
+                await self._client.put_if_mod_revision(
+                    kv.key,
+                    json.dumps(item, ensure_ascii=False).encode("utf-8"),
+                    mod_revision=mod_revision,
+                )
+            except EtcdCasError:
+                # A newer edit or deletion wins. Reevaluate on the next read.
+                continue
+            except EtcdError as exc:
+                logger.warning("[Cron] etcd work_mode migrate put failed job=%s: %s", job_id, exc)
         return jobs_raw
 
     async def list_jobs(self, *, strict: bool = False) -> list[CronJob]:

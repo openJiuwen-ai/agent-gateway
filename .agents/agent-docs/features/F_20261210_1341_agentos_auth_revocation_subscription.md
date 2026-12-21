@@ -5,7 +5,7 @@ type: F
 author: yechenzhen
 author_email: yechenzhen1@huawei.com
 modules: [extensions/agentos]
-files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, tests/unit_tests/extensions/test_agentos_auth_revocation_event.py, tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py, tests/unit_tests/extensions/test_agentos_auth_revocation_service.py, tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py]
+files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/channel_manager/web/web_connect.py, agent_gateway/channel_manager/web/invoke.py, tests/unit_tests/extensions/test_agentos_auth_revocation_event.py, tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py, tests/unit_tests/extensions/test_agentos_auth_revocation_service.py, tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py, tests/unit_tests/channel/test_web_revocation_gate.py, tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py]
 designs: [D-20261210-1341-agentos-auth-revocation]
 design_note: null
 ---
@@ -17,7 +17,7 @@ design_note: null
 - 设计：[D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md)。
 - spec：[S_02_auth_revocation_subscription](../specs/agentos/S_02_auth_revocation_subscription.md)，适用于订阅组件被创建并启动之后的行为。
 - 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写。
-- 实际实施范围：PR1（订阅基础，已合入 develop，squash `10e21cd86`）与 PR2（连接索引，本批）共九个小 MR 中的前两个。PR2 新增 `auth_revocation/connections.py` 的 `ConnectionIndex`：按 UUID 登记/摘除本进程连接、对接订阅的引用计数，拒绝已失效账户的登记；仍未接入任何生产入口，后七个 MR（Web 接线、写出屏障与 TUI、web_proxy、关闭动作、定时任务清理、实例停止、应用装配）尚未实施。
+- 实际实施范围：PR1（订阅基础，已合入 develop，squash `10e21cd86`）、PR2（连接索引，已合入 develop）与 PR3（Web 入口接线，本批）共九个小 MR 中的前三个。PR3 把 `ConnectionIndex` 接到 Web 入口：`WebChannel` 构造新增 `revocation_gate` 参数（None 即未启用），握手拿到 IAM UUID 后登记（失效账户 1008 拒绝），`dispatch_web_request` 入口复核失效即 FORBIDDEN 拒答，断开时摘除。后六个 MR（写出屏障与 TUI、web_proxy、关闭动作、定时任务清理、实例停止、应用装配）尚未实施。
 - 契约来源：`2026-12-09 方案文档《用户删除后的登录态吊销与连接注销设计》`（第 5.3 节定义标记结构）。12-15 修订：初版按 `/mindagent/{认证域}/auth/revocations/{事件 ID}` JSON 通知实现；新版方案把标记改为 `/agentos/manager/deleted-user/{username}`，值为纯 UUID，lease 86400 秒，按 username 键、按 UUID 匹配。本文件描述修订后的现状。
 
 ## 决策归属与关系
@@ -83,6 +83,8 @@ design_note: null
 | 2026-12-15 / 检视修复回归 | 同上，检视对象为 12-15 17:31–17:33 的四条行内意见（UUID 大小写、快照阶段看门狗、收尾 fail-open、忙队列误判） | 修复后复跑同一命令；稳定性以 service+watch 两文件连跑 8 轮 | 通过 115 项（新增 4 项：大小写一致性、快照卡住、失败先关闸、忙队列不误判）；8 轮 72 项全部通过，无挂起 | 无 |
 | 2026-12-16 / PR2 连接索引 | 分支 `feature/user-revocation-connection-index`，基于 develop `5af0aa489`（PR1 已合入后） | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py --no-cov`，另跑全部五个吊销测试文件 | 新增 10 项全过（登记/摘除/重复登记幂等/未登记摘除无副作用/失效拒绝且不留引用/引用钉住标记到最后连接/大小写一致/列表排序）；五文件合计 125 项通过；connections 6 轮复跑零 flake | 无 |
 | 2026-12-16 / PR2 检视修复 | 检视对象为 !922 的机器检视（重复登记引用泄漏 P2 + 幂等用例假覆盖 P3） | 修复后复跑 connections 与全部五个吊销测试文件 | 成员检查前移到 retain 之前（重复登记不再取第二次引用）；幂等用例补引用侧断言（一次 unregister 后标记不被引用钉住）；10 项与 125 项全部通过 | 无 |
+| 2026-12-17 / PR3 Web 入口接线 | 分支 `feature/user-revocation-web-wiring`，基于 develop `ca55ec5ac`（PR2 合入后） | `python -m pytest tests/unit_tests/channel/test_web_revocation_gate.py --no-cov`；另跑五个吊销测试文件、整个 channel 目录与全量 UT/ST | 新增 6 项全过（握手按 UUID 登记并在断开时摘除；失效账户 1008 拒绝且不留引用；未认证连接不登记；连接中途失效后下一条请求 FORBIDDEN 拒答、FORBIDDEN 前无执行；活跃账户请求照常；无 gate 时握手与派发旁路）；吊销五文件 125 项、channel 目录 958+1 项通过 | 真实 etcd 未执行；gate 为替身（RecordingGate），与 ConnectionIndex 的组装在 PR9 装配批验证 |
+| 2026-12-17 / PR3 检视修复 | 检视对象为 !952 的机器检视（3×P2：扩展拦截绕过、gateway.connect 拒绝路径引用泄漏、is_revoked 契约缺口） | 修复后复跑 test_web_revocation_gate.py、五个吊销测试文件与整个 channel 目录 | ①吊销复核前移到 `_handle_request_message` 的扩展拦截之前（与企业门禁同位）；②登记挪到 gateway.connect 放行之后，被拒绝的连接不再泄漏引用；③`ConnectionIndex` 公开 `is_revoked`（转查订阅）并写入 spec 4.2a，新增真实索引构造 WebChannel 的用例。新增 3 项用例（拒绝不留登记、扩展拦截前阻断、真实索引派发复核不抛 AttributeError 且引用释放）；9 项与 1080+1 项全部通过 | 无 |
 | 2026-12-10 / 初版用例（旧 JSON 契约） | 基于 develop `c34250de2` | 同一条命令 | 通过 125 项（52/30/37/6），契约修订后缩减重写 | 旧契约的用例随契约一并替换 |
 | 2026-12-10 / 稳定性 | 初版 | 同一条命令连续运行 20 轮；自检修复后对订阅、Watch 与回环用例再连跑 10 轮 | 每轮通过，没有挂起 | 无 |
 | 2026-12-10 / 全量单元测试 | 初版，基于 develop `c34250de2` | `.venv/bin/python -m pytest tests/unit_tests tests/auth tests/unit -q --no-cov -p no:cacheprovider` | 变基后通过 8381 项，跳过 17 项，失败 0 项 | 无 |
@@ -92,19 +94,19 @@ design_note: null
 
 ### 可见行为、副作用与证据有效范围
 
-本批没有改变 Gateway 的任何对外行为：订阅组件没有被装配，进程里没有启动它的代码。可以被观察到的是组件本身：启动订阅后它读取快照、建立 Watch，报告状态、代次、已处理的修订号和已失效的账户。
+前两批没有改变 Gateway 的任何对外行为（订阅组件与连接索引没有被装配）。PR3 引入 Web 入口的接线点，但 `revocation_gate` 默认 None：未装配（PR9 之前）时握手与派发路径逐分支旁路，对外行为不变。可以被观察到的是接线本身：构造传入 gate 后，握手登记、失效拒绝 1008、派发 FORBIDDEN 拒答、断开摘除都可通过替身验证。
 
-- 模型和用户可见结果：无。
-- 真实入口：无。组件的入口是 `RevocationSubscription` 的公开方法，测试直接调用它们。
-- 独立副作用：Gateway 对 etcd 只读。测试没有写入任何外部系统。
+- 模型和用户可见结果：无（默认关闭）。
+- 真实入口：WebChannel 构造参数；测试直接构造并驱动 `handle_connection`。
+- 独立副作用：无。gate 为替身时不触任何外部系统。
 
 以上证据对应当前提交。以下情况需要重新验证：换用真实 etcd；更换 aiohttp 或 Python 的小版本；清理接线合入后。
 
 ## 验证结论
 
-- 已证明范围：删除标记（键前缀、单段 username、UUID 值）的校验；Watch 流对订阅确认、变更、进度、取消和压缩的识别，以及无法解析的内容被拒绝；订阅的状态转移、代次、活性检测、暂停和恢复；失效标记的保留和引用；在真实的 HTTP 栈上进度请求与订阅请求位于同一个请求；非 200 应答读错误体失败时不泄漏连接并换端点重试；`kv_client` 与 `endpoints` 不一致时立即报错。
-- 未覆盖或未通过的承诺：没有在真实 etcd 上运行。连接清理、实例停止和定时任务移除（第二批）没有实现，也没有验证。
-- 可支持的交付判断：第一批的范围（I-01）已经实现并经过替身验证，可以作为清理接线的基础。它不改变现有行为。
+- 已证明范围：删除标记（键前缀、单段 username、UUID 值）的校验；Watch 流对订阅确认、变更、进度、取消和压缩的识别，以及无法解析的内容被拒绝；订阅的状态转移、代次、活性检测、暂停和恢复；失效标记的保留和引用；在真实的 HTTP 栈上进度请求与订阅请求位于同一个请求；非 200 应答读错误体失败时不泄漏连接并换端点重试；`kv_client` 与 `endpoints` 不一致时立即报错；Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路。
+- 未覆盖或未通过的承诺：没有在真实 etcd 上运行。写出屏障、web_proxy、连接关闭、实例停止和定时任务移除（后续批次）没有实现，也没有验证。
+- 可支持的交付判断：前三批的范围（I-01 与 Web 入口接线）已经实现并经过替身验证，可以作为写出屏障与清理接线的基础。默认关闭下不改变现有行为。
 
 ### 覆盖与资料同步
 
@@ -119,8 +121,9 @@ design_note: null
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
 | --- | --- | --- | --- |
 | 没有在真实 etcd 上运行 | 开发环境没有 etcd | 与真实 etcd 的差异只能由实际运行发现 | 在有 etcd 的环境验证进度请求与修订号顺序 |
-| PR2 连接索引 | 已实现：`ConnectionIndex`（register/unregister/connections/user_ids），登记时 retain、摘除时 release，失效账户拒绝登记且不留引用 | 未接线，无行为变化 | PR3 起接入 |
-| PR3 Web 入口接线 / PR4 写出屏障与 TUI / PR5 web_proxy | 尚未实现 | 通知到达后没有连接被关闭，请求也不会被阻断 | 设计 6.1。按原 UUID 失效连接、停止派发与投递 |
+| PR2 连接索引 | 已实现并合入：`ConnectionIndex`（register/unregister/connections/user_ids），登记时 retain、摘除时 release，失效账户拒绝登记且不留引用 | 已由 PR3 接入 Web 入口 | 已闭合 |
+| PR3 Web 入口接线 | 已实现：`WebChannel` 构造注入 `revocation_gate`（None 旁路），握手登记/1008 拒绝，`dispatch_web_request` 复核 FORBIDDEN，断开摘除；UUID 存连接属性，路由身份不变 | `revocation_gate` 尚无生产装配方（PR9 前默认 None，行为与未引入一致）；失效连接不会被主动关闭（PR6） | PR4 起接入写出屏障；PR6 关闭动作 |
+| PR4 写出屏障与 TUI / PR5 web_proxy | 尚未实现 | 通知到达后存量连接不被关闭，在途写出不被丢弃 | 设计 6.1。按原 UUID 失效连接、停止派发与投递 |
 | PR6 关闭动作 | 尚未实现 | `on_revoke` 仍为空操作 | 设计 6.1。1008 关闭、幂等合并 |
 | PR7 定时任务清理 | 尚未实现 | 定时任务不被清理 | 设计 6.1。按归属删除 + 取消在途 |
 | PR8 实例停止 | 尚未实现 | 托管实例不被停止 | 设计 6.1。强制停止（绕过 idle 守卫）、3 次重试后告警 |

@@ -135,17 +135,35 @@ CREATE INDEX IF NOT EXISTS idx_team_route_team_id ON team_route_binding (team_id
 """
 
 
-def _row(row: sqlite3.Row) -> TeamRouteBinding:
+def clean_binding_text(value: Any) -> str:
+    """Trim a route-binding field; ``None`` and blanks collapse to ``""``."""
+    return str(value or "").strip()
+
+
+class _RowLike(Protocol):
+    """Row access used by :func:`binding_from_row` (dict / ``sqlite3.Row`` / RowMapping)."""
+
+    def __getitem__(self, key: str) -> Any:
+        ...
+
+
+def binding_from_row(row: _RowLike) -> TeamRouteBinding:
+    """Build a binding from a ``team_route_binding`` row of either backend.
+
+    Text columns that come back NULL collapse to ``""``: the shared-DB mapper
+    already did this, and the SQLite schema declares them ``NOT NULL DEFAULT
+    ''``, so the two backends now agree on every read.
+    """
     return TeamRouteBinding(
         team_session_id=row["team_session_id"],
-        team_id=row["team_id"],
+        team_id=row["team_id"] or "",
         endpoint=row["endpoint"],
-        agent_service_id=row["agent_service_id"],
-        route_request_id=row["route_request_id"],
-        owner_user_id=row["owner_user_id"],
-        owner_group_id=row["owner_group_id"],
-        owner_bot_id=row["owner_bot_id"],
-        gateway_id=row["gateway_id"],
+        agent_service_id=row["agent_service_id"] or "",
+        route_request_id=row["route_request_id"] or "",
+        owner_user_id=row["owner_user_id"] or "",
+        owner_group_id=row["owner_group_id"] or "",
+        owner_bot_id=row["owner_bot_id"] or "",
+        gateway_id=row["gateway_id"] or "",
         status=row["status"],
         route_version=int(row["route_version"]),
         created_at=float(row["created_at"]),
@@ -154,8 +172,79 @@ def _row(row: sqlite3.Row) -> TeamRouteBinding:
     )
 
 
-def _clean(value: Any) -> str:
-    return str(value or "").strip()
+def new_binding(
+    *,
+    team_session_id: str,
+    endpoint: str,
+    agent_service_id: str = "",
+    route_request_id: str = "",
+    team_id: str | None = None,
+    owner: tuple[str, str, str] | None = None,
+    gateway_id: str | None = None,
+    status: str = ROUTE_STATUS_ACTIVE,
+    now: float,
+) -> TeamRouteBinding:
+    """First write of a session: the offered owner is taken, version starts at 1.
+
+    The stores validate ``team_session_id`` / ``endpoint`` before calling.
+    """
+    return TeamRouteBinding(
+        team_session_id=clean_binding_text(team_session_id),
+        endpoint=clean_binding_text(endpoint),
+        agent_service_id=clean_binding_text(agent_service_id),
+        route_request_id=clean_binding_text(route_request_id),
+        team_id=clean_binding_text(team_id),
+        owner_group_id=clean_binding_text(owner[0]) if owner else "",
+        owner_bot_id=clean_binding_text(owner[1]) if owner else "",
+        owner_user_id=clean_binding_text(owner[2]) if owner else "",
+        gateway_id=clean_binding_text(gateway_id),
+        status=status,
+        route_version=1,
+        created_at=now,
+        updated_at=now,
+        last_heartbeat_at=now,
+    )
+
+
+def merged_binding(
+    existing: TeamRouteBinding,
+    *,
+    endpoint: str,
+    agent_service_id: str = "",
+    route_request_id: str = "",
+    team_id: str | None = None,
+    owner: tuple[str, str, str] | None = None,
+    gateway_id: str | None = None,
+    status: str = ROUTE_STATUS_ACTIVE,
+    now: float,
+) -> TeamRouteBinding:
+    """Re-bind an existing session, keeping the merge rules of both backends.
+
+    The owner is rewritten while the stored row lacks a complete triple and is
+    write-once afterwards; a blank ``team_id`` never erases the stored one; and
+    the route version advances only when the endpoint changes or a non-blank
+    ``agent_service_id`` differs - a blank one keeps the stored id and never
+    bumps the version. The stores validate ``endpoint`` before calling.
+    """
+    ep = clean_binding_text(endpoint)
+    service_id = clean_binding_text(agent_service_id) or existing.agent_service_id
+    route_changed = existing.endpoint != ep or existing.agent_service_id != service_id
+    set_owner = owner is not None and clean_binding_text(owner[2]) and not existing.has_owner
+    return replace(
+        existing,
+        endpoint=ep,
+        agent_service_id=service_id,
+        route_request_id=clean_binding_text(route_request_id) or existing.route_request_id,
+        team_id=clean_binding_text(team_id) or existing.team_id,
+        owner_group_id=clean_binding_text(owner[0]) if set_owner else existing.owner_group_id,
+        owner_bot_id=clean_binding_text(owner[1]) if set_owner else existing.owner_bot_id,
+        owner_user_id=clean_binding_text(owner[2]) if set_owner else existing.owner_user_id,
+        gateway_id=clean_binding_text(gateway_id) if gateway_id is not None else existing.gateway_id,
+        status=status,
+        route_version=existing.route_version + (1 if route_changed else 0),
+        updated_at=now,
+        last_heartbeat_at=now,
+    )
 
 
 class SqliteTeamRouteBindingStore:
@@ -194,17 +283,17 @@ class SqliteTeamRouteBindingStore:
                 self._conn = None
 
     def get_by_session(self, team_session_id: str) -> TeamRouteBinding | None:
-        sid = _clean(team_session_id)
+        sid = clean_binding_text(team_session_id)
         if not sid:
             return None
         with self._lock:
             row = self._connect().execute(
                 "SELECT * FROM team_route_binding WHERE team_session_id = ?", (sid,)
             ).fetchone()
-        return _row(row) if row else None
+        return binding_from_row(row) if row else None
 
     def get_by_team_id(self, team_id: str) -> TeamRouteBinding | None:
-        tid = _clean(team_id)
+        tid = clean_binding_text(team_id)
         if not tid:
             return None
         with self._lock:
@@ -212,7 +301,7 @@ class SqliteTeamRouteBindingStore:
                 "SELECT * FROM team_route_binding WHERE team_id = ? ORDER BY updated_at DESC LIMIT 1",
                 (tid,),
             ).fetchone()
-        return _row(row) if row else None
+        return binding_from_row(row) if row else None
 
     def upsert(
         self,
@@ -226,8 +315,8 @@ class SqliteTeamRouteBindingStore:
         gateway_id: str | None = None,
         status: str = ROUTE_STATUS_ACTIVE,
     ) -> TeamRouteBinding:
-        sid = _clean(team_session_id)
-        ep = _clean(endpoint)
+        sid = clean_binding_text(team_session_id)
+        ep = clean_binding_text(endpoint)
         if not sid or not ep:
             raise ValueError("team_session_id and endpoint are required")
         now = time.time()
@@ -237,21 +326,16 @@ class SqliteTeamRouteBindingStore:
                 "SELECT * FROM team_route_binding WHERE team_session_id = ?", (sid,)
             ).fetchone()
             if existing_row is None:
-                binding = TeamRouteBinding(
+                binding = new_binding(
                     team_session_id=sid,
                     endpoint=ep,
-                    agent_service_id=_clean(agent_service_id),
-                    route_request_id=_clean(route_request_id),
-                    team_id=_clean(team_id),
-                    owner_group_id=_clean(owner[0]) if owner else "",
-                    owner_bot_id=_clean(owner[1]) if owner else "",
-                    owner_user_id=_clean(owner[2]) if owner else "",
-                    gateway_id=_clean(gateway_id),
+                    agent_service_id=agent_service_id,
+                    route_request_id=route_request_id,
+                    team_id=team_id,
+                    owner=owner,
+                    gateway_id=gateway_id,
                     status=status,
-                    route_version=1,
-                    created_at=now,
-                    updated_at=now,
-                    last_heartbeat_at=now,
+                    now=now,
                 )
                 conn.execute(
                     "INSERT INTO team_route_binding (team_session_id, team_id, endpoint, "
@@ -268,27 +352,16 @@ class SqliteTeamRouteBindingStore:
                 )
                 return binding
 
-            existing = _row(existing_row)
-            endpoint_changed = existing.endpoint != ep or (
-                _clean(agent_service_id) and existing.agent_service_id != _clean(agent_service_id)
-            )
-            # Owner is write-once: the first identity that bound the session owns
-            # the team; later members routing through must never overwrite it.
-            set_owner = owner is not None and _clean(owner[2]) and not existing.has_owner
-            binding = replace(
-                existing,
+            binding = merged_binding(
+                binding_from_row(existing_row),
                 endpoint=ep,
-                agent_service_id=_clean(agent_service_id) or existing.agent_service_id,
-                route_request_id=_clean(route_request_id) or existing.route_request_id,
-                team_id=_clean(team_id) if team_id is not None and _clean(team_id) else existing.team_id,
-                owner_group_id=_clean(owner[0]) if set_owner else existing.owner_group_id,
-                owner_bot_id=_clean(owner[1]) if set_owner else existing.owner_bot_id,
-                owner_user_id=_clean(owner[2]) if set_owner else existing.owner_user_id,
-                gateway_id=_clean(gateway_id) if gateway_id is not None else existing.gateway_id,
+                agent_service_id=agent_service_id,
+                route_request_id=route_request_id,
+                team_id=team_id,
+                owner=owner,
+                gateway_id=gateway_id,
                 status=status,
-                route_version=existing.route_version + (1 if endpoint_changed else 0),
-                updated_at=now,
-                last_heartbeat_at=now,
+                now=now,
             )
             conn.execute(
                 "UPDATE team_route_binding SET team_id=?, endpoint=?, agent_service_id=?, "
@@ -306,7 +379,7 @@ class SqliteTeamRouteBindingStore:
             return binding
 
     def touch(self, team_session_id: str) -> None:
-        sid = _clean(team_session_id)
+        sid = clean_binding_text(team_session_id)
         if not sid:
             return
         with self._lock:
@@ -316,7 +389,7 @@ class SqliteTeamRouteBindingStore:
             )
 
     def mark_status(self, team_session_id: str, status: str) -> TeamRouteBinding | None:
-        sid = _clean(team_session_id)
+        sid = clean_binding_text(team_session_id)
         if not sid:
             return None
         with self._lock:
@@ -330,7 +403,7 @@ class SqliteTeamRouteBindingStore:
         return self.get_by_session(sid)
 
     def delete(self, team_session_id: str) -> bool:
-        sid = _clean(team_session_id)
+        sid = clean_binding_text(team_session_id)
         if not sid:
             return False
         with self._lock:
@@ -344,7 +417,7 @@ class SqliteTeamRouteBindingStore:
             rows = self._connect().execute(
                 "SELECT * FROM team_route_binding ORDER BY updated_at DESC"
             ).fetchall()
-        return [_row(r) for r in rows]
+        return [binding_from_row(r) for r in rows]
 
 
 class InMemoryTeamRouteBindingStore(SqliteTeamRouteBindingStore):
@@ -401,6 +474,10 @@ __all__ = [
     "SqliteTeamRouteBindingStore",
     "TeamRouteBinding",
     "TeamRouteBindingStore",
+    "binding_from_row",
+    "clean_binding_text",
     "get_team_route_binding_store",
+    "merged_binding",
+    "new_binding",
     "set_team_route_binding_store",
 ]

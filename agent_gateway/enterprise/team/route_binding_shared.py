@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
 from typing import Any
 
 from sqlalchemy import text
@@ -21,30 +20,11 @@ from agent_gateway.enterprise.db.team_store_actor import (
 from agent_gateway.enterprise.team.route_binding_store import (
     ROUTE_STATUS_ACTIVE,
     TeamRouteBinding,
+    binding_from_row,
+    clean_binding_text,
+    merged_binding,
+    new_binding,
 )
-
-
-def _clean(value: Any) -> str:
-    return str(value or "").strip()
-
-
-def _binding_from_row(row: dict[str, Any]) -> TeamRouteBinding:
-    return TeamRouteBinding(
-        team_session_id=row["team_session_id"],
-        team_id=row["team_id"] or "",
-        endpoint=row["endpoint"],
-        agent_service_id=row["agent_service_id"] or "",
-        route_request_id=row["route_request_id"] or "",
-        owner_user_id=row["owner_user_id"] or "",
-        owner_group_id=row["owner_group_id"] or "",
-        owner_bot_id=row["owner_bot_id"] or "",
-        gateway_id=row["gateway_id"] or "",
-        status=row["status"],
-        route_version=int(row["route_version"]),
-        created_at=float(row["created_at"]),
-        updated_at=float(row["updated_at"]),
-        last_heartbeat_at=float(row["last_heartbeat_at"]),
-    )
 
 
 _INSERT = text(
@@ -68,25 +48,6 @@ _UPDATE = text(
 )
 
 
-def _params(binding: TeamRouteBinding) -> dict[str, Any]:
-    return {
-        "team_session_id": binding.team_session_id,
-        "team_id": binding.team_id,
-        "endpoint": binding.endpoint,
-        "agent_service_id": binding.agent_service_id,
-        "route_request_id": binding.route_request_id,
-        "owner_user_id": binding.owner_user_id,
-        "owner_group_id": binding.owner_group_id,
-        "owner_bot_id": binding.owner_bot_id,
-        "gateway_id": binding.gateway_id,
-        "status": binding.status,
-        "route_version": binding.route_version,
-        "created_at": binding.created_at,
-        "updated_at": binding.updated_at,
-        "last_heartbeat_at": binding.last_heartbeat_at,
-    }
-
-
 class SharedTeamRouteBindingStore:
     """``TeamRouteBindingStore`` backed by the shared team store."""
 
@@ -100,7 +61,7 @@ class SharedTeamRouteBindingStore:
         return get_team_store_actor().call(coro_fn)
 
     def get_by_session(self, team_session_id: str) -> TeamRouteBinding | None:
-        sid = _clean(team_session_id)
+        sid = clean_binding_text(team_session_id)
         if not sid:
             return None
 
@@ -112,10 +73,10 @@ class SharedTeamRouteBindingStore:
             )
 
         row = self._run(_op)
-        return _binding_from_row(row) if row else None
+        return binding_from_row(row) if row else None
 
     def get_by_team_id(self, team_id: str) -> TeamRouteBinding | None:
-        tid = _clean(team_id)
+        tid = clean_binding_text(team_id)
         if not tid:
             return None
 
@@ -128,7 +89,7 @@ class SharedTeamRouteBindingStore:
             )
 
         row = self._run(_op)
-        return _binding_from_row(row) if row else None
+        return binding_from_row(row) if row else None
 
     def upsert(
         self,
@@ -142,8 +103,8 @@ class SharedTeamRouteBindingStore:
         gateway_id: str | None = None,
         status: str = ROUTE_STATUS_ACTIVE,
     ) -> TeamRouteBinding:
-        sid = _clean(team_session_id)
-        ep = _clean(endpoint)
+        sid = clean_binding_text(team_session_id)
+        ep = clean_binding_text(endpoint)
         if not sid or not ep:
             raise ValueError("team_session_id and endpoint are required")
         last_error: IntegrityError | None = None
@@ -190,51 +151,32 @@ class SharedTeamRouteBindingStore:
                 )
                 existing_row = result.mappings().first()
                 if existing_row is None:
-                    binding = TeamRouteBinding(
+                    binding = new_binding(
                         team_session_id=sid,
                         endpoint=ep,
-                        agent_service_id=_clean(agent_service_id),
-                        route_request_id=_clean(route_request_id),
-                        team_id=_clean(team_id),
-                        owner_group_id=_clean(owner[0]) if owner else "",
-                        owner_bot_id=_clean(owner[1]) if owner else "",
-                        owner_user_id=_clean(owner[2]) if owner else "",
-                        gateway_id=_clean(gateway_id),
+                        agent_service_id=agent_service_id,
+                        route_request_id=route_request_id,
+                        team_id=team_id,
+                        owner=owner,
+                        gateway_id=gateway_id,
                         status=status,
-                        route_version=1,
-                        created_at=now,
-                        updated_at=now,
-                        last_heartbeat_at=now,
+                        now=now,
                     )
-                    await conn.execute(_INSERT, _params(binding))
+                    await conn.execute(_INSERT, binding.to_dict())
                     return binding
 
-                existing = _binding_from_row(dict(existing_row))
-                endpoint_changed = existing.endpoint != ep or (
-                    _clean(agent_service_id)
-                    and existing.agent_service_id != _clean(agent_service_id)
-                )
-                set_owner = owner is not None and _clean(owner[2]) and not existing.has_owner
-                binding = replace(
-                    existing,
+                binding = merged_binding(
+                    binding_from_row(dict(existing_row)),
                     endpoint=ep,
-                    agent_service_id=_clean(agent_service_id) or existing.agent_service_id,
-                    route_request_id=_clean(route_request_id) or existing.route_request_id,
-                    team_id=(
-                        _clean(team_id)
-                        if team_id is not None and _clean(team_id)
-                        else existing.team_id
-                    ),
-                    owner_group_id=_clean(owner[0]) if set_owner else existing.owner_group_id,
-                    owner_bot_id=_clean(owner[1]) if set_owner else existing.owner_bot_id,
-                    owner_user_id=_clean(owner[2]) if set_owner else existing.owner_user_id,
-                    gateway_id=_clean(gateway_id) if gateway_id is not None else existing.gateway_id,
+                    agent_service_id=agent_service_id,
+                    route_request_id=route_request_id,
+                    team_id=team_id,
+                    owner=owner,
+                    gateway_id=gateway_id,
                     status=status,
-                    route_version=existing.route_version + (1 if endpoint_changed else 0),
-                    updated_at=now,
-                    last_heartbeat_at=now,
+                    now=now,
                 )
-                await conn.execute(_UPDATE, _params(binding))
+                await conn.execute(_UPDATE, binding.to_dict())
                 return binding
 
             return await run_tx(self._handler(), _tx)
@@ -242,7 +184,7 @@ class SharedTeamRouteBindingStore:
         return self._run(_op)
 
     def touch(self, team_session_id: str) -> None:
-        sid = _clean(team_session_id)
+        sid = clean_binding_text(team_session_id)
         if not sid:
             return
         now = time.time()
@@ -262,7 +204,7 @@ class SharedTeamRouteBindingStore:
         self._run(_op)
 
     def mark_status(self, team_session_id: str, status: str) -> TeamRouteBinding | None:
-        sid = _clean(team_session_id)
+        sid = clean_binding_text(team_session_id)
         if not sid:
             return None
         now = time.time()
@@ -285,7 +227,7 @@ class SharedTeamRouteBindingStore:
         return self.get_by_session(sid)
 
     def delete(self, team_session_id: str) -> bool:
-        sid = _clean(team_session_id)
+        sid = clean_binding_text(team_session_id)
         if not sid:
             return False
 
@@ -309,4 +251,4 @@ class SharedTeamRouteBindingStore:
                 {},
             )
 
-        return [_binding_from_row(row) for row in self._run(_op)]
+        return [binding_from_row(row) for row in self._run(_op)]

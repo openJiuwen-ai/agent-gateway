@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 from agent_gateway.config.enterprise.tables.quota_models import (
     WORKSPACE_QUOTA_USAGE_TABLE_DEF,
@@ -45,6 +45,17 @@ def _format_reported_at(value: Any) -> str:
     return text.replace("+00:00", "Z")
 
 
+class _UsageRow(NamedTuple):
+    user_id: str
+    group_id: str
+    bot_id: str
+    used_bytes: int
+    reported_at: Any
+
+    def rank(self) -> tuple[int, str, str, str]:
+        return -self.used_bytes, self.user_id, self.group_id, self.bot_id
+
+
 class WorkspaceQuotaUsageService:
     """读 Gateway 用量缓存；合成字段现算，不写回用量表。"""
 
@@ -68,27 +79,19 @@ class WorkspaceQuotaUsageService:
         if bid:
             filters["bot_id"] = bid
 
-        rows = await self._list_all(filters or None)
+        rows = await self._top_usage(filters or None, page_size)
         policies = await list_enabled_policies()
         items: list[dict[str, Any]] = []
         for row in rows:
-            if not isinstance(row, dict):
-                continue
-            item_user = _as_str(row.get("user_id")).strip()
-            item_group = _as_str(row.get("group_id"))
-            item_bot = _as_str(row.get("bot_id")).strip()
-            if not item_user or not item_bot:
-                continue
-            used = max(0, _as_int(row.get("used_bytes")))
             policy = pick_policy(
                 policies,
-                user_id=item_user,
-                group_id=item_group,
-                bot_id=item_bot,
+                user_id=row.user_id,
+                group_id=row.group_id,
+                bot_id=row.bot_id,
             )
             if policy is None:
                 snap = compute_quota_status(
-                    used,
+                    row.used_bytes,
                     fallback_limit_bytes(),
                     soft_percent=80,
                     hard_percent=100,
@@ -96,7 +99,7 @@ class WorkspaceQuotaUsageService:
                 )
             else:
                 snap = compute_quota_status(
-                    used,
+                    row.used_bytes,
                     _as_int(policy.get("limit_bytes"), 0),
                     soft_percent=_as_int(policy.get("soft_percent"), 80),
                     hard_percent=_as_int(policy.get("hard_percent"), 100),
@@ -104,30 +107,22 @@ class WorkspaceQuotaUsageService:
                 )
             items.append(
                 {
-                    "user_id": item_user,
-                    "group_id": item_group,
-                    "bot_id": item_bot,
+                    "user_id": row.user_id,
+                    "group_id": row.group_id,
+                    "bot_id": row.bot_id,
                     "used_bytes": snap.used_bytes,
                     "limit_bytes": snap.limit_bytes,
                     "source_policy_id": snap.source_policy_id,
                     "status": snap.status,
-                    "reported_at": _format_reported_at(row.get("reported_at")),
+                    "reported_at": _format_reported_at(row.reported_at),
                 }
             )
 
-        items.sort(
-            key=lambda it: (
-                -int(it["used_bytes"]),
-                it["user_id"],
-                it["group_id"],
-                it["bot_id"],
-            )
-        )
-        return {"items": items[:page_size]}
+        return {"items": items}
 
-    async def _list_all(self, filters: dict[str, Any] | None) -> list[dict[str, Any]]:
+    async def _top_usage(self, filters: dict[str, Any] | None, limit: int) -> list[_UsageRow]:
         repo = require_enterprise_repository(_TABLE)
-        rows: list[dict[str, Any]] = []
+        rows: list[_UsageRow] = []
         offset = 0
         while True:
             batch = await repo.list(
@@ -135,7 +130,20 @@ class WorkspaceQuotaUsageService:
                 limit=_PAGE,
                 offset=offset,
             )
-            rows.extend(batch)
+            for row in batch:
+                if not isinstance(row, dict):
+                    continue
+                user_id = _as_str(row.get("user_id")).strip()
+                bot_id = _as_str(row.get("bot_id")).strip()
+                if not user_id or not bot_id:
+                    continue
+                rows.append(_UsageRow(
+                    user_id, _as_str(row.get("group_id")), bot_id,
+                    max(0, _as_int(row.get("used_bytes"))), row.get("reported_at"),
+                ))
+            # 配额策略不影响排名。稳定排序让前页同名同用量的记录仍然优先。
+            rows.sort(key=_UsageRow.rank)
+            del rows[limit:]
             if len(batch) < _PAGE:
                 return rows
             offset += _PAGE

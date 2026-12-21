@@ -396,14 +396,20 @@ class _FakeScheduler:
 
     def __init__(self, **methods) -> None:
         self.hiding_projects: set[str] = set()
+        self.revisions: dict[str, int] = {}
         for name, func in methods.items():
             setattr(self, name, func)
 
     def close_project_admission(self, project_id: str) -> None:
         self.hiding_projects.add(project_id)
+        self.revisions[project_id] = self.revisions.get(project_id, 0) + 1
 
-    def reopen_project_admission(self, project_id: str) -> None:
+    def reopen_project_admission(self, project_id: str, *, removed: bool = False) -> None:
         self.hiding_projects.discard(project_id)
+        if removed:
+            self.revisions.pop(project_id, None)
+            return
+        self.revisions[project_id] = self.revisions.get(project_id, 0) + 1
 
     async def project_execution_allowed(self, project_id, user_id=None, group_id=None, bot_id=None) -> bool:
         return True
@@ -610,7 +616,7 @@ async def test_enterprise_create_job_requires_three_identities(monkeypatch) -> N
 async def test_enterprise_create_job_keeps_identity_and_skips_login_binding(
     monkeypatch,
 ) -> None:
-    """企业版原样保存三个身份，只校验模型名，不绑凭据、不存 MCP。"""
+    """企业版原样保存三个身份，只校验模型名，不绑凭据，并保留 MCP。"""
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setenv("GATEWAY_DB_HOST", "db.example")
     monkeypatch.setattr(
@@ -641,7 +647,7 @@ async def test_enterprise_create_job_keeps_identity_and_skips_login_binding(
     assert create_call["bot_id"] == "bot-1"
     assert create_call["user_id"] == "alice"
     assert create_call["credential_ref"] == ""
-    assert create_call["mcp"] is None
+    assert create_call["mcp"] == ["files"]
     assert create_call["model_selection"] is None
     assert create_call["model_name"] == "some-model"
     assert create_call["project_id"] == "proj_user_side"
@@ -738,6 +744,33 @@ async def test_hide_commit_rejection_restores_original_enabled_jobs():
     assert jobs["disabled"].enabled is False
     assert scheduler.reload.await_count == 2
     assert "project" not in scheduler.hiding_projects
+    assert scheduler.revisions == {"project": 2}
+
+
+@pytest.mark.asyncio
+async def test_hide_commit_releases_project_admission_state():
+    scheduler = _FakeScheduler(reload=AsyncMock(), stop_project_runs=AsyncMock())
+    controller = CronController(
+        store=SimpleNamespace(list_jobs=AsyncMock(return_value=[])), scheduler=scheduler
+    )
+
+    await controller.hide_project_jobs("project", commit=AsyncMock())
+
+    assert scheduler.revisions == {}
+    assert scheduler.hiding_projects == set()
+
+
+@pytest.mark.asyncio
+async def test_hide_without_commit_keeps_admission_revision_fence():
+    scheduler = _FakeScheduler(reload=AsyncMock(), stop_project_runs=AsyncMock())
+    controller = CronController(
+        store=SimpleNamespace(list_jobs=AsyncMock(return_value=[])), scheduler=scheduler
+    )
+
+    await controller.hide_project_jobs("project")
+
+    # 只隐藏、可恢复的项目仍需版本号作废跨隐藏窗口的在途判定。
+    assert scheduler.revisions == {"project": 2}
 
 
 @pytest.mark.asyncio
@@ -851,7 +884,7 @@ async def test_personal_update_rejects_a_different_user() -> None:
 
 
 @pytest.mark.asyncio
-async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) -> None:
+async def test_enterprise_update_requires_identity_and_keeps_mcp(monkeypatch) -> None:
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     monkeypatch.setattr(
         "agent_gateway.cron.enterprise_model.resolve_enterprise_cron_model",
@@ -866,7 +899,7 @@ async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) ->
         {
             "name": "kept",
             "model_name": "m",
-            "mcp": ["files"],
+            "mcp": [" files ", "files", ""],
             "credential_ref": "secret",
             "group_id": "hacked",
             "_agentos_project_binding_verified": True,
@@ -878,7 +911,7 @@ async def test_enterprise_update_requires_identity_and_drops_mcp(monkeypatch) ->
     _, patch = cc._store.update_calls[0]
     assert patch["name"] == "kept"
     assert patch["model_name"] == "ok-model"
-    assert "mcp" not in patch
+    assert patch["mcp"] == ["files"]
     assert "credential_ref" not in patch
     assert "group_id" not in patch
 

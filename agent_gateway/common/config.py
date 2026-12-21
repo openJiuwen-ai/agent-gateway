@@ -1146,9 +1146,10 @@ def get_available_models(
     # 登录送的模型始终叠加进列表（不再受 enable_free_models / Opencode Zen 开关约束；
     # Zen 已停用，免费模型来源就是登录）。
     try:
-        from agent_gateway.auth.model_catalog import list_login_model_entries
+        from agent_gateway.auth.model_catalog import list_login_model_entries_bounded
 
-        login_entries = list_login_model_entries(session_id)
+        # 等待必须有上限：登录服务或 APIG 卡住时，自配模型也会跟着列不出来
+        login_entries = list_login_model_entries_bounded(session_id)
     except Exception as exc:  # noqa: BLE001 — 登录模型拿不到不该影响已配置模型
         logger.debug("Skip login-provided models: %s", exc)
         return configured

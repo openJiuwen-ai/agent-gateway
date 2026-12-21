@@ -180,6 +180,7 @@ The gateway is stateless with respect to agent execution: everything that touche
 | `AGENT_SERVER_URL`                                | derived                     | AgentServer WebSocket URL (highest priority)                   |
 | `AGENT_SERVER_HOST` / `AGENT_SERVER_PORT`         | `127.0.0.1` / `18092`       | Used to build `ws://host:port` when the URL is unset           |
 | `WEB_HOST` / `WEB_PORT` / `WEB_PATH`              | `127.0.0.1` / `19000` / `/ws` | WebChannel (uvicorn) listen address                          |
+| `AGENT_GATEWAY_WEB_PLAINTEXT_HOST`                 | unset                       | Serve HTTP/WS on another IP at `WEB_PORT`. Empty or `off` disables it |
 | `GATEWAY_HOST` / `GATEWAY_PORT`                   | `127.0.0.1` / `19001`       | TUI route listen address                                       |
 | `AGENT_CONNECT_RETRY` / `AGENT_CONNECT_RETRY_INTERVAL` | `20` / `3`             | Southbound connection retries / interval in seconds            |
 

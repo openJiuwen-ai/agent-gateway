@@ -7,9 +7,11 @@ import base64
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import zipfile
+from ipaddress import IPv4Address
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -22,6 +24,70 @@ from websockets.legacy.client import connect
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "off", " OFF "])
+def test_plaintext_listener_disabled_by_default_or_explicitly(monkeypatch, value) -> None:
+    from agent_gateway.application.web import web_plaintext_host
+
+    if value is None:
+        monkeypatch.delenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", raising=False)
+    else:
+        monkeypatch.setenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", value)
+    assert web_plaintext_host("0.0.0.0", tls_enabled=False) == ""
+    assert web_plaintext_host("127.0.0.1", tls_enabled=True) == ""
+
+
+def test_plaintext_listener_cannot_silently_downgrade_primary(monkeypatch) -> None:
+    from agent_gateway.application.web import web_plaintext_host
+
+    monkeypatch.setenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", "127.0.0.2")
+    with pytest.raises(ValueError, match="AGENT_GATEWAY_WEB_TLS_CERT_FILE"):
+        web_plaintext_host("127.0.0.1", tls_enabled=False)
+    assert web_plaintext_host("127.0.0.1", tls_enabled=True) == "127.0.0.2"
+
+
+def _ipv4_text(inaddr: int) -> str:
+    # Some platforms expose socket.INADDR_* constants as signed integers.
+    return str(IPv4Address(inaddr & 0xFFFFFFFF))
+
+
+@pytest.mark.parametrize(
+    "primary, extra",
+    [
+        ("0.0.0.0", "127.0.0.2"),
+        ("::", "::1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("127.0.0.1", "0.0.0.0"),
+        ("127.0.0.1", "::"),
+        ("127.0.0.1", f"::ffff:{_ipv4_text(socket.INADDR_ANY)}"),
+        ("127.0.0.1", f"::ffff:{_ipv4_text(socket.INADDR_LOOPBACK)}"),
+        ("127.0.0.1", _ipv4_text(socket.INADDR_ALLHOSTS_GROUP)),
+        ("127.0.0.1", _ipv4_text(socket.INADDR_BROADCAST)),
+        ("127.0.0.1", f"::ffff:{_ipv4_text(socket.INADDR_BROADCAST)}"),
+        ("0:0:0:0:0:0:0:1", "::1"),
+        ("0:0:0:0:0:0:0:0", "::1"),
+        ("127.0.0.1", "127.0.0.2:19000"),
+    ],
+)
+def test_plaintext_listener_requires_distinct_bind_addresses(monkeypatch, primary, extra) -> None:
+    from agent_gateway.application.web import web_plaintext_host
+
+    monkeypatch.setenv("AGENT_GATEWAY_WEB_PLAINTEXT_HOST", extra)
+    with pytest.raises(ValueError, match="AGENT_GATEWAY_WEB_PLAINTEXT_HOST"):
+        web_plaintext_host(primary, tls_enabled=True)
+
+
+async def test_http_only_mtls_listener_rejects_plaintext_host(monkeypatch) -> None:
+    from agent_gateway.channel_manager.web import web_channel_app
+
+    app = FastAPI()
+    app.state.web_listener_ws_enabled = False
+    monkeypatch.setattr(web_channel_app, "build_web_channel_app", lambda _, *, ag_ui_store: app)
+    channel = WebChannel(WebChannelConfig(enabled=True, plaintext_host="127.0.0.2"), RobotMessageRouter())
+    with pytest.raises(ValueError, match="AGENT_GATEWAY_WEB_PLAINTEXT_HOST"):
+        await channel._start_uvicorn_server()
+    assert channel._listener is None
 
 
 def test_web_channel_import_keeps_listener_framework_lazy(tmp_path: Path) -> None:

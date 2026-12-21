@@ -169,11 +169,20 @@ class DbPersistentBackend:
             f"{table} revision conflict: expected {match_key.get('revision')}"
         )
 
-    async def delete(self, name: str, key: dict[str, Any]) -> bool:
+    async def delete(
+        self,
+        name: str,
+        key: dict[str, Any],
+        *,
+        expected: dict[str, Any] | None = None,
+    ) -> bool:
         handler = await self._connection.ensure_ready()
         table = self._table(name)
+        deletion = {**dict(expected or {}), **dict(key)}
+        if expected is not None and not deletion:
+            return False
         return bool(
-            await handler.delete(table, self._write(handler, table, dict(key)))
+            await handler.delete(table, self._write(handler, table, deletion))
         )
 
 

@@ -7,7 +7,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import inspect
+import ipaddress
 import logging
+import os
 import ssl
 import time
 from typing import Any, TYPE_CHECKING
@@ -25,6 +27,36 @@ from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_
 from agent_gateway.application.inbound import MessagePreprocessor
 
 logger = logging.getLogger("gateway")
+_PLAINTEXT_HOST_ENV = "AGENT_GATEWAY_WEB_PLAINTEXT_HOST"
+
+
+def web_plaintext_host(primary_host: str, *, tls_enabled: bool) -> str:
+    """Resolve the opt-in HTTP/WS bind address before starting any services."""
+    value = os.getenv(_PLAINTEXT_HOST_ENV, "").strip()
+    if not value or value.lower() == "off":
+        return ""
+    if not tls_enabled:
+        raise ValueError(
+            f"{_PLAINTEXT_HOST_ENV} requires TLS on the primary WebChannel listener. "
+            "Set AGENT_GATEWAY_WEB_TLS_CERT_FILE and AGENT_GATEWAY_WEB_TLS_KEY_FILE."
+        )
+    primary = _bind_ip(primary_host)
+    address = _bind_ip(value)
+    if primary == address:
+        raise ValueError(f"WEB_HOST/--host must be distinct from {_PLAINTEXT_HOST_ENV}")
+    return str(address)
+
+
+def _bind_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError as exc:
+        raise ValueError(f"WEB_HOST/--host and {_PLAINTEXT_HOST_ENV} must be IP addresses") from exc
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    if address.is_unspecified or address.is_multicast or (address.version == 4 and address.is_reserved):
+        raise ValueError(f"WEB_HOST/--host and {_PLAINTEXT_HOST_ENV} must be specific unicast IPs")
+    return address
 
 
 def assemble_web(
@@ -48,6 +80,7 @@ def assemble_web(
     credential_update_sink: CredentialUpdateSink | None = None,
     ssl_context: ssl.SSLContext | None = None,
     web_proxy_listener_ssl_context: ssl.SSLContext | None = None,
+    plaintext_host: str = "",
 ) -> tuple[Any, asyncio.Event]:
     from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import register_3rdagent_web_method
     from agent_gateway.channel_manager.web.app_web_handlers import (
@@ -67,6 +100,13 @@ def assemble_web(
         ws_permessage_deflate=web_ws_deflate,
         ssl_context=ssl_context,
         web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
+        plaintext_host=plaintext_host,
+        # An explicit opt-out retires direct access. Unset keeps older TLS deployments unchanged.
+        web_proxy_loopback_only=(
+            ssl_context is not None
+            and not plaintext_host
+            and os.getenv(_PLAINTEXT_HOST_ENV, "").strip().lower() == "off"
+        ),
     )
     from agent_gateway.application.client_policies import (
         select_attachment_overwrite,

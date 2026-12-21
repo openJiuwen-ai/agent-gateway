@@ -92,14 +92,20 @@ class _DictPersistentStore:
                 return dict(merged)
         return None
 
-    async def delete(self, name: str, key: dict[str, Any]) -> bool:
+    async def delete(
+        self,
+        name: str,
+        key: dict[str, Any],
+        *,
+        expected: dict[str, Any] | None = None,
+    ) -> bool:
         rows = self._rows(name)
         for index, row in enumerate(rows):
-            if self._matches(row, key):
+            if self._matches(row, key) and (expected is None or row == expected):
                 rows.pop(index)
                 return True
         if not key:
-            if rows:
+            if rows and expected is None:
                 rows.clear()
                 return True
             return False

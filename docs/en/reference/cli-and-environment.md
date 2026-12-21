@@ -39,6 +39,7 @@ With origin checks off and no authentication configured, any webpage that can re
 | `WEB_HOST` | `127.0.0.1` | WebChannel bind host |
 | `AGENT_GATEWAY_AG_UI_STORE_BACKEND` | `auto` | Choose `auto`, `db` or `sqlite` at startup. Personal keeps the original SQLite file. Enterprise follows the Gateway DB. Distributed, active-standby and multi-replica Enterprise deployments require a shared MariaDB or PostgreSQL database. Invalid configurations prevent startup. Local threads are not imported automatically. |
 | `WEB_PORT` | `19000` | WebChannel port |
+| `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | unset | With TLS on the primary listener, also serve plaintext HTTP/WS on another specific IP at the same port. Leave empty or set to `off` to disable. Incompatible with enforced enterprise link mTLS. |
 | `WEB_PATH` | `/ws` | WebChannel WebSocket path |
 | `WEB_WS_PERMESSAGE_DEFLATE` | Off | Enable permessage-deflate frame compression on the gateway WebSocket. Compression zlib-compresses every frame; on loopback / LAN deployments the CPU cost outweighs the bandwidth saving, so it is off by default. Public-network deployments can set it to `1` to enable |
 | `GATEWAY_HOST` | `127.0.0.1` | TUI route bind host |

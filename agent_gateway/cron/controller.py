@@ -22,7 +22,10 @@ from agent_gateway.runtime.cron.cron_expr import (
     clamp_wake_offset_for_delay_seconds,
     normalize_cron_expr,
 )
-from agent_gateway.runtime.cron.cron_job_mutations import strip_sticky_identity_fields
+from agent_gateway.runtime.cron.cron_job_mutations import (
+    require_cron_enabled_bool,
+    strip_sticky_identity_fields,
+)
 from agent_gateway.runtime.cron.models import (
     CRON_JOB_DESCRIPTION_MAX_LENGTH,
     CRON_JOB_NAME_MAX_LENGTH,
@@ -59,6 +62,8 @@ def _login_credential_ref_from_session(auth_session: str) -> str:
     try:
         session = live_session(auth_session or None, allow_refresh=False)
     except ModelAuthRequired as exc:
+        if exc.reason == "login_unavailable":
+            raise ValueError("登录凭据正在续期或登录服务暂时不可用，请稍后重试") from exc
         raise ValueError(
             "该模型需要登录华为账号后使用（未登录或登录已过期），请登录后重试"
         ) from exc
@@ -557,6 +562,7 @@ class CronController:
         self._scheduler.close_project_admission(project_id)
         enabled_job_ids: list[str] = []
         commit_started = False
+        removed = False
         try:
             jobs = [job for job in await self._store.list_jobs() if job.project_id == project_id]
             enabled_job_ids = [job.id for job in jobs if job.enabled]
@@ -572,6 +578,7 @@ class CronController:
             if commit is not None:
                 commit_started = True
                 await commit()
+                removed = True
             return {"stopped_cron_jobs": len(jobs)}
         except (Exception, asyncio.CancelledError) as exc:
             # Once the remote commit starts, cancellation cannot tell us whether
@@ -611,7 +618,7 @@ class CronController:
                 raise cancelled
             raise
         finally:
-            self._scheduler.reopen_project_admission(project_id)
+            self._scheduler.reopen_project_admission(project_id, removed=removed)
 
     async def get_job(
         self,
@@ -688,7 +695,10 @@ class CronController:
         timezone = (
             str(params.get("timezone") or "Asia/Shanghai").strip() or "Asia/Shanghai"
         )
-        enabled = bool(params.get("enabled", True))
+        if "enabled" in params:
+            enabled = require_cron_enabled_bool(params.get("enabled"))
+        else:
+            enabled = True
         description = str(params.get("description") or "")
         wake_offset_seconds = params.get("wake_offset_seconds", None)
         raw_targets = params.get("targets")
@@ -728,7 +738,6 @@ class CronController:
                 user_id=user_id,
             )
             model_selection = None
-            mcp = None
             credential_ref = ""
         else:
             group_id = normalize_tenant_id(params.get("group_id"))
@@ -783,10 +792,12 @@ class CronController:
                 if model_source == CRON_MODEL_SOURCE_LOGIN
                 else ""
             )
-            # mcp：会话级 MCP 选择，随 job 落库；调度执行时注入 chat.send 的
-            # ``mcp`` 字段走 AgentServer 的 reconcile_session_mcp。只做类型
-            # 规范化（strip/去空/去重），不校验存在性（断连后 job 应降级运行）。
-            mcp = normalize_cron_job_mcp(params.get("mcp"))
+
+        # mcp：会话级 MCP 选择，随 job 落库；调度执行时注入 chat.send 的
+        # ``mcp`` 字段走 AgentServer 的 reconcile_session_mcp。只做类型
+        # 规范化（strip/去空/去重），不校验存在性（断连后 job 应降级运行）。
+        # 企业版与个人版同样落库，保证定时任务执行会话能挂上创建时选中的连接器。
+        mcp = normalize_cron_job_mcp(params.get("mcp"))
 
         targets = self._normalize_targets(raw_targets)
 
@@ -945,7 +956,6 @@ class CronController:
 
             patch.pop("credential_ref", None)
             patch.pop("model_selection", None)
-            patch.pop("mcp", None)
             if "model_name" in patch:
                 patch["model_name"] = await resolve_enterprise_cron_model(
                     patch.get("model_name"),
@@ -994,8 +1004,9 @@ class CronController:
                     catalog=RemoteModelCatalog(remote_model_rows)
                 ).resolve(selection)
                 patch["_model_selection_remote_validated"] = True
-        if not enterprise and "mcp" in patch:
+        if "mcp" in patch:
             # 显式传 null/[] 归 None（清除选择，执行时回到全局默认集）。
+            # 企业版与个人版同样保留会话级 MCP 选择。
             patch["mcp"] = normalize_cron_job_mcp(patch.get("mcp"))
         if "targets" in patch:
             patch["targets"] = self._normalize_targets(patch["targets"])

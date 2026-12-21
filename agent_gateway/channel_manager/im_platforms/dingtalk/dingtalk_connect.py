@@ -9,7 +9,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from functools import lru_cache
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any, Callable
 
 import httpx
@@ -30,6 +30,7 @@ from agent_gateway.channel_manager.im_platforms.errors import (
 )
 from agent_gateway.channel_manager.im_platforms.inbound_dispatch import dispatch_inbound_message
 from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
+from agent_gateway.channel_manager.im_platforms.workspace_files import resolve_workspace_files
 from agent_gateway.common.paths import get_agent_workspace_dir
 from agent_gateway.routing.keys import DeliveryTarget
 from agent_gateway.routing.session_sharing import RoutingTarget
@@ -56,38 +57,6 @@ def _workspace_path_pattern(workspace_dir: str) -> re.Pattern[str]:
         + r'[^\s"\'」」】》]+\.\w{1,10})(?:$|["\'」」】》\s])',
         re.MULTILINE,
     )
-
-
-def _resolve_workspace_file(
-    workspace_dir: str,
-    candidate: str,
-    *,
-    filename_only: bool = False,
-) -> str | None:
-    """Return a real file path only when it stays inside the workspace."""
-    try:
-        workspace = Path(workspace_dir).resolve()
-        if filename_only:
-            filename = Path(candidate)
-            if (
-                filename.is_absolute()
-                or (os.name == "nt" and PureWindowsPath(candidate).drive)
-                or filename.name != candidate
-                or "/" in candidate
-                or "\\" in candidate
-            ):
-                return None
-            candidate_path = workspace / filename
-        else:
-            candidate_path = Path(candidate)
-
-        resolved = candidate_path.resolve()
-        resolved.relative_to(workspace)
-        if not resolved.is_file():
-            return None
-        return str(resolved)
-    except (OSError, RuntimeError, ValueError):
-        return None
 
 
 def _file_path_key(path: str) -> str:
@@ -1199,15 +1168,16 @@ class DingTalkChannel(BaseChannel):
 
         return chat_id, conversation_type, open_conversation_id
 
-    async def _send_file_message(self, msg: Message) -> None:
-        """发送文件消息"""
+    async def _send_file_message(self, msg: Message, *, paths: list[str] | None = None) -> None:
+        """显式文件和兜底文件共用原消息的收件人及请求级发送记录。"""
         if not self._file_service or not self.config.send_file_allowed:
             logger.warning("钉钉文件发送功能未启用")
             return
 
-        payload = msg.payload if isinstance(msg.payload, dict) else {}
-        files = payload.get("files", [])
-        if not files:
+        if paths is None:
+            payload = msg.payload if isinstance(msg.payload, dict) else {}
+            paths = [item.get("path", "") for item in (payload.get("files") or []) if isinstance(item, dict)]
+        if not paths:
             return
 
         chat_id, conversation_type, open_conversation_id = self._extract_receive_info(msg)
@@ -1215,25 +1185,22 @@ class DingTalkChannel(BaseChannel):
             logger.warning("钉钉文件发送: 未找到接收者")
             return
 
-        # 获取当前 request_id 用于去重
-        request_id = getattr(msg, "id", "") or ""
-        if request_id not in self._sent_file_paths_by_req:
-            self._sent_file_paths_by_req[request_id] = set()
-
-        token = await self._get_access_token()
-        if not token:
-            logger.error("钉钉文件发送: 无法获取 access_token")
-            return
-
-        for file_info in files:
-            file_path = file_info.get("path", "")
+        request_id = msg.id or ""
+        token = None
+        for file_path in paths:
             if not file_path or not os.path.isfile(file_path):
-                logger.warning(f"钉钉文件发送: 文件不存在 {file_path}")
+                logger.warning("钉钉文件发送: 文件不存在，跳过: %s", file_path)
                 continue
-
-            # 检查是否已发送
             file_path_key = _file_path_key(file_path)
-            if file_path_key in self._sent_file_paths_by_req[request_id]:
+            if token is None:
+                if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
+                    continue
+                token = await self._get_access_token()
+                if not token:
+                    logger.error("钉钉文件发送: 无法获取 access_token")
+                    return
+            # 等待凭据或发送前一个文件时，其他投递可能已完成当前文件。
+            if file_path_key in self._sent_file_paths_by_req.get(request_id, ()):
                 continue
 
             # 根据文件类型选择发送方法
@@ -1285,7 +1252,7 @@ class DingTalkChannel(BaseChannel):
                         )
                     )
 
-                self._sent_file_paths_by_req[request_id].add(file_path_key)
+                self._sent_file_paths_by_req.setdefault(request_id, set()).add(file_path_key)
                 logger.info(f"钉钉文件已发送: {file_name}")
 
             except Exception as e:
@@ -1485,28 +1452,11 @@ class DingTalkChannel(BaseChannel):
         if not workspace_dir or not text:
             return []
 
-        found_files = []
-
-        # 模式1：完整绝对路径匹配
-        # 匹配类似 /home/xxx/.jiuwenswarm/agent/workspace/xxx.ext 的路径
-        path_pattern = _workspace_path_pattern(workspace_dir)
-        for match in path_pattern.finditer(text):
-            resolved = _resolve_workspace_file(workspace_dir, match.group(1).strip())
-            if resolved and resolved not in found_files:
-                found_files.append(resolved)
-
-        # 模式2：从引号/书名号中提取文件名
-        # 匹配 "filename.ext"、'filename.ext'、「filename.ext」、《filename.ext》
-        for match in _WORKSPACE_FILENAME_PATTERN.finditer(text):
-            filename = match.group(1).strip()
-            # Bare filenames may only resolve to a direct child of workspace.
-            resolved = _resolve_workspace_file(
-                workspace_dir, filename, filename_only=True
-            )
-            if resolved and resolved not in found_files:
-                found_files.append(resolved)
-
-        return found_files
+        return resolve_workspace_files(
+            workspace_dir,
+            paths=(m.group(1).strip() for m in _workspace_path_pattern(workspace_dir).finditer(text)),
+            filenames=(m.group(1).strip() for m in _WORKSPACE_FILENAME_PATTERN.finditer(text)),
+        )
 
     async def _send_fallback_files(self, msg: Message, content: str) -> None:
         """chat.final 兜底文件发送。
@@ -1521,31 +1471,5 @@ class DingTalkChannel(BaseChannel):
         if not os.path.isdir(workspace_dir):
             return
 
-        # 检测文件路径
         file_paths = self._detect_workspace_files(content, workspace_dir)
-        if not file_paths:
-            return
-
-        # 获取当前 request_id 用于去重
-        request_id = getattr(msg, "id", "") or ""
-        sent_paths = self._sent_file_paths_by_req.get(request_id, set())
-
-        # 过滤已发送的文件
-        new_files = [p for p in file_paths if _file_path_key(p) not in sent_paths]
-        if not new_files:
-            return
-
-        logger.info(f"钉钉兜底文件发送: 检测到 {len(new_files)} 个未发送文件")
-
-        # 构造文件消息并发送
-        files_payload = [{"path": p, "name": os.path.basename(p)} for p in new_files]
-        fallback_msg = Message(
-            id=msg.id,
-            type=msg.type,
-            channel_id=self.name,
-            session_id=msg.session_id,
-            payload={"event_type": "chat.file", "files": files_payload},
-            metadata=msg.metadata,
-            chat_id=getattr(msg, "chat_id", None),
-        )
-        await self._send_file_message(fallback_msg)
+        await self._send_file_message(msg, paths=file_paths)

@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Agent display identity metadata contract tests (gateway side)."""
+"""Agent template reference metadata contract tests (gateway side)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def test_normalize_agent_identity_query_reads_template_id() -> None:
     assert normalize_agent_identity_query(None) == {}
 
 
-def test_normalize_agent_identity_query_maps_display_id_alias() -> None:
+def test_normalize_agent_identity_query_ignores_display_fields() -> None:
     query = {
         "agent_name": ["agent_svc_agent"],
         "agent_identity_id": ["svc_agent"],
@@ -31,8 +31,6 @@ def test_normalize_agent_identity_query_maps_display_id_alias() -> None:
     }
 
     assert normalize_agent_identity_query(query) == {
-        "agent_name": "agent_svc_agent",
-        "agent_id": "svc_agent",
         "runtime_template_id": "svc",
         "agent_template_id": "agent",
     }
@@ -51,16 +49,13 @@ def test_normalize_agent_identity_trims_and_first_wins() -> None:
 def test_normalize_agent_identity_accepts_query_lists_and_first_wins() -> None:
     identity = normalize_agent_identity(
         {
-            "agent_name": ["agent_svc_agent"],
-            "agent_identity_id": ["svc_agent"],
-            "runtime_template_id": "svc",
+            "runtime_template_id": ["svc"],
             "agent_template_id": "",
         },
-        {"agent_template_id": "agent", "agent_name": "ignored"},
+        {"agent_template_id": "agent", "runtime_template_id": "ignored"},
     )
 
     assert identity == {
-        "agent_name": "agent_svc_agent",
         "runtime_template_id": "svc",
         "agent_template_id": "agent",
     }
@@ -70,8 +65,6 @@ def test_apply_agent_identity_metadata_writes_grouped_identity() -> None:
     meta = apply_agent_identity_metadata(
         {"method": "chat.send"},
         {
-            "agent_name": "agent_svc_agent",
-            "agent_id": "svc_agent",
             "runtime_template_id": "svc",
             "agent_template_id": "agent",
             "unrelated": "drop",
@@ -80,8 +73,6 @@ def test_apply_agent_identity_metadata_writes_grouped_identity() -> None:
 
     assert meta["method"] == "chat.send"
     assert meta[AGENT_IDENTITY_METADATA_KEY] == {
-        "agent_name": "agent_svc_agent",
-        "agent_id": "svc_agent",
         "runtime_template_id": "svc",
         "agent_template_id": "agent",
     }
@@ -89,7 +80,7 @@ def test_apply_agent_identity_metadata_writes_grouped_identity() -> None:
 
 def test_apply_agent_identity_metadata_removes_empty_identity() -> None:
     meta = apply_agent_identity_metadata(
-        {AGENT_IDENTITY_METADATA_KEY: {"agent_name": "old"}},
+        {AGENT_IDENTITY_METADATA_KEY: {"runtime_template_id": "old"}},
         {},
     )
 
@@ -102,8 +93,8 @@ def test_read_agent_identity_ignores_malformed_metadata() -> None:
     assert read_agent_identity(
         {
             "agent_identity": {
-                "agent_name": " agent_svc_agent ",
-                "agent_id": "svc_agent",
+                "runtime_template_id": " svc ",
+                "agent_template_id": "agent",
             }
         }
-    ) == {"agent_name": "agent_svc_agent", "agent_id": "svc_agent"}
+    ) == {"runtime_template_id": "svc", "agent_template_id": "agent"}

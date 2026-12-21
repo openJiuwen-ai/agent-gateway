@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import asyncio
 import gzip
+import ipaddress
 import socket
+import ssl
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import AsyncMock
 
 import aiohttp
 import httpx
@@ -1404,6 +1407,97 @@ async def test_3rdagent_web_not_registered_and_not_listening() -> None:
         assert sent[-1]["payload"]["port"] == 19107
     finally:
         await _close_manager(channel)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode, scheme",
+    [("no_tls", "http"), ("tls", "https"), ("dual", "http"), ("off", None)],
+)
+async def test_registered_web_port_advertises_only_its_direct_endpoint(
+    monkeypatch, mode, scheme, unused_tcp_port: int,
+) -> None:
+    loopback = ipaddress.IPv4Address(socket.INADDR_LOOPBACK)
+    vip, node = str(loopback + 1), str(loopback + 2)
+    channel = _proxy_channel(resolver=AsyncMock(return_value="http://upstream/"), auth_enabled=False)
+    channel.web_proxy_config.listen_host = vip
+    channel.web_proxy_config.advertise_host = "" if mode == "dual" else vip
+    monkeypatch.setenv("GATEWAY_HOST", node)
+    if mode != "no_tls":
+        channel.config.ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    if mode == "dual":
+        channel.config.plaintext_host = node
+    channel.config.web_proxy_loopback_only = mode == "off"
+    port = unused_tcp_port
+    sent = _capture_send(channel)
+    try:
+        manager = await _listen(channel, {"dsh": port})
+        assert manager.port_for("dsh") == port
+        await handle_3rdagent_web(channel, _FakeWs("/ws"), "1", {"agent_type": "dsh"}, user_id="alice")
+        if mode == "off":
+            assert sent[-1]["code"] == "NO_WEB_ENDPOINT"
+            channel.web_resolver.assert_not_awaited()
+            socket.create_server((vip, port)).close()
+        else:
+            assert sent[-1]["payload"]["url"] == f"{scheme}://{vip}:{port}/?user_id=alice"
+    finally:
+        await _close_manager(channel)
+
+
+def _dual_proxy_channel() -> WebChannel:
+    loopback = ipaddress.IPv4Address(socket.INADDR_LOOPBACK)
+    channel = _proxy_channel(resolver=None, auth_enabled=False)
+    channel.web_proxy_config.listen_host = str(loopback + 1)
+    channel.config.ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    channel.config.plaintext_host = str(loopback + 2)
+    return channel
+
+
+@pytest.mark.asyncio
+async def test_cancelling_registry_removal_releases_all_web_ports(unused_tcp_port_factory) -> None:
+    channel = _dual_proxy_channel()
+    ports = {name: unused_tcp_port_factory() for name in ("dsh", "other")}
+    manager = await _listen(channel, ports)
+    try:
+        assert all(manager.port_for(name) == port for name, port in ports.items())
+        removal = asyncio.create_task(manager.reconcile({}))
+        await asyncio.sleep(0)  # The watcher stops while the first listener is draining.
+        removal.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await removal
+    finally:
+        await manager.close_all()
+    for port in ports.values():
+        for host in (channel.config.host, channel.web_proxy_config.listen_host):
+            socket.create_server((host, port)).close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("busy_vip", [True, False])
+async def test_registered_web_port_conflict_releases_both_addresses_and_retries(monkeypatch, busy_vip) -> None:
+    channel = _dual_proxy_channel()
+    primary, vip = channel.config.host, channel.web_proxy_config.listen_host
+    monkeypatch.setattr(web_proxy_listen, "_BIND_RETRY_INTERVAL", 0.1)
+    try:
+        with socket.create_server((vip if busy_vip else primary, 0)) as occupied:
+            port = occupied.getsockname()[1]
+            manager = await _listen(channel, {"dsh": port})
+            assert manager.port_for("dsh") is None
+            socket.create_server((primary if busy_vip else vip, port)).close()
+        async with asyncio.timeout(5):
+            while manager.port_for("dsh") is None:
+                await asyncio.sleep(0.02)
+        assert manager.port_for("dsh") == port
+    finally:
+        await _close_manager(channel)
+    for host in (primary, vip):
+        socket.create_server((host, port)).close()
+
+
+@pytest.mark.parametrize("listen_host", ["0.0.0.0", "127.0.0.1", "localhost"])
+def test_dual_web_proxy_requires_a_distinct_concrete_vip(listen_host) -> None:
+    with pytest.raises(ValueError):
+        web_proxy_listen._proxy_listener_hosts(_dual_proxy_channel(), listen_host)
 
 
 @pytest.mark.asyncio

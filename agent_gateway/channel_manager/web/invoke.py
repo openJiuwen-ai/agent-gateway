@@ -217,6 +217,23 @@ async def dispatch_web_request(
     ``authorization`` / ``cluster_id``（Cookie ``cluster_id``）只用于企业版上传资格校验，不写入
     params 或 metadata，因此不会被转发到 AgentServer。
     """
+    # 用户删除吊销：WS 与 HTTP 共用此入口，已删除账户的请求在此拒绝。
+    # 检查用握手认证出的 IAM UUID（存于连接上）；未启用吊销（gate 为 None）、
+    # 或连接没有认证身份（个人版）时不拦截。
+    gate = getattr(channel, "_revocation_gate", None)
+    if gate is not None:
+        ws_uuid = getattr(outbound, "_web_revocation_uuid", None)
+        if ws_uuid and gate.is_revoked(ws_uuid):
+            logger.warning(
+                "[WebChannel] request from revoked account denied method=%s request_id=%s",
+                method,
+                request_id,
+            )
+            await channel.send_response(
+                outbound, request_id, ok=False,
+                error="account revoked", code="FORBIDDEN",
+            )
+            return
     # 安装结果回写不在这里：finalize 的 res 无论是走 WS 还是 HTTP，都由
     # WebChannel.send() 的 res 分支统一调度 schedule_pending_install_result。
     # Lazy import: avoid import cycle with web_connect.

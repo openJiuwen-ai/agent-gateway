@@ -35,11 +35,23 @@ def use_current_python(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _launch(home: Path, env: dict[str, str], web_port: int, gateway_port: int, agent_server_url: str):
-    _seed_gateway_config(home)
     env["GATEWAY_HOST"] = "127.0.0.1"
     env["GATEWAY_PORT"] = str(gateway_port)
-    command = [*gateway_cmd(), "--host", "127.0.0.1", "--port", str(web_port),
-               "--agent-server-url", agent_server_url]
+    command = [*gateway_cmd(), "--agent-server-url", agent_server_url]
+    if env.get("AGENT_GATEWAY_WEB_PLAINTEXT_HOST"):
+        # The fixture seeds a ready workspace for the stub AgentServer. Do not
+        # migrate the stub config to a deployed AgentOS router on startup.
+        env.update(
+            JIUWENSWARM_RUNTIME_PROFILE="agentos", AGENT_GATEWAY_RUNTIME_WORKSPACE_READY="1",
+            WEB_HOST="127.0.0.1", WEB_PORT=str(web_port),
+        )
+        # An installed AgentOS .env must not override the service's two bind addresses.
+        config = Path(env["JIUWENSWARM_DATA_DIR"]) / "config"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / ".env").write_text("WEB_HOST=0.0.0.0\nAGENT_GATEWAY_WEB_PLAINTEXT_HOST=off\n")
+    else:
+        command.extend(["--host", "127.0.0.1", "--port", str(web_port)])
+    _seed_gateway_config(home)
     log_path = home / "gateway.log"
     return start_process(command, env, log_path), log_path
 
@@ -51,7 +63,10 @@ def _trusting(pki: TlsPki, certificate=None) -> ssl.SSLContext:
     return context
 
 
-def test_gateway_serves_wss_on_web_and_ws_on_protocol(tmp_path: Path, stub_agent_server) -> None:
+@pytest.mark.parametrize("plaintext_host", ["", "127.0.0.2"])
+def test_gateway_serves_wss_on_web_and_ws_on_protocol(
+    tmp_path: Path, stub_agent_server, plaintext_host: str,
+) -> None:
     pki = TlsPki(tmp_path)
     server = pki.issue("gateway")
     home = tmp_path / "home"
@@ -60,7 +75,12 @@ def test_gateway_serves_wss_on_web_and_ws_on_protocol(tmp_path: Path, stub_agent
     env.update({
         "AGENT_GATEWAY_WEB_TLS_CERT_FILE": server.cert,
         "AGENT_GATEWAY_WEB_TLS_KEY_FILE": server.key,
+        "AGENT_GATEWAY_WEB_PLAINTEXT_HOST": plaintext_host,
     })
+    if plaintext_host:
+        # The appliance allows Nginx to connect without a client certificate.
+        env["AGENT_GATEWAY_WEB_TLS_CA_FILE"] = pki.ca
+        env["AGENT_GATEWAY_WEB_TLS_CLIENT_AUTH"] = "optional"
     web_port, gateway_port = free_port(), free_port()
     proc, log_path = _launch(home, env, web_port, gateway_port, stub_agent_server.url)
 
@@ -81,6 +101,14 @@ def test_gateway_serves_wss_on_web_and_ws_on_protocol(tmp_path: Path, stub_agent
         with pytest.raises(_REFUSED):
             async with connect(f"ws://127.0.0.1:{web_port}/ws", open_timeout=5):
                 pass
+        legacy_url = f"ws://127.0.0.2:{web_port}/ws"
+        if plaintext_host:
+            async with connect(legacy_url, open_timeout=5) as ws:
+                assert json.loads(await asyncio.wait_for(ws.recv(), 10))["event"] == "connection.ack"
+        else:
+            with pytest.raises(OSError):
+                async with connect(legacy_url, open_timeout=5):
+                    pytest.fail("plaintext listener was not requested")
         async with connect(f"ws://127.0.0.1:{gateway_port}/tui", open_timeout=10):
             pass
         with pytest.raises(_REFUSED):

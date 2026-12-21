@@ -172,6 +172,7 @@ Gateway 不承担 Agent 执行：所有涉及工作区、模型凭据与工具�
 | `AGENT_SERVER_URL` | 自动拼接 | AgentServer WebSocket URL（优先级最高） |
 | `AGENT_SERVER_HOST` / `AGENT_SERVER_PORT` | `127.0.0.1` / `18092` | 未设置 URL 时用于拼接 `ws://host:port` |
 | `WEB_HOST` / `WEB_PORT` / `WEB_PATH` | `127.0.0.1` / `19000` / `/ws` | WebChannel（uvicorn）监听地址 |
+| `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | 未设置 | 在另一个指定 IP 上复用 `WEB_PORT` 提供明文 HTTP/WS。留空或设为 `off` 关闭 |
 | `GATEWAY_HOST` / `GATEWAY_PORT` | `127.0.0.1` / `19001` | TUI 路由监听地址 |
 | `AGENT_CONNECT_RETRY` / `AGENT_CONNECT_RETRY_INTERVAL` | `20` / `3` | 下游连接重试次数 / 间隔（秒） |
 

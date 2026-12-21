@@ -254,7 +254,7 @@ class CronLiveBus:
     ) -> None:
         self._subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
         self._replay: dict[str, deque[dict[str, Any]]] = {}
-        self._replay_deadline: dict[str, float] = {}
+        self._replay_deadline: OrderedDict[str, float] = OrderedDict()
         self._replay_size = max(1, int(replay_size))
         self._replay_ttl_seconds = max(0.01, float(replay_ttl_seconds))
         self._queue_size = max(1, int(queue_size))
@@ -265,12 +265,10 @@ class CronLiveBus:
         self._queue_seen: dict[asyncio.Queue[dict[str, Any]], OrderedDict[str, None]] = {}
         # Track fingerprints for a full replay window (plus headroom for in-flight).
         self._seen_size = max(256, self._replay_size * 2)
-        # 串行写 Redis：禁止每帧 create_task 打爆连接池（MaxConnectionsError）。
-        self._redis_pub_queue_size = max(1, int(redis_pub_queue_size))
-        # 队列元素：(sid, frame) 写帧；(sid, None) 清理回放；裸 None 停 worker。
-        self._redis_pub_queue: asyncio.Queue[
-            tuple[str, dict[str, Any] | None] | None
-        ] | None = None
+        # Only pending operations outlive the worker, never a loop-bound queue waiter.
+        self._redis_pending: deque[tuple[str, dict[str, Any] | None]] = deque(
+            maxlen=max(1, int(redis_pub_queue_size))
+        )
         self._redis_pub_worker: asyncio.Task[None] | None = None
 
     def publish(self, session_id: str, frame: dict[str, Any]) -> None:
@@ -278,16 +276,17 @@ class CronLiveBus:
         if not sid or not isinstance(frame, dict):
             return
         self._prune_expired_replay()
-        buf = self._replay.setdefault(sid, deque(maxlen=self._replay_size))
+        buf = self._replay.get(sid)
+        if buf is None:
+            buf = self._replay[sid] = deque(maxlen=self._replay_size)
         buf.append(frame)
         if self._subscribers.get(sid):
-            self._replay_deadline.pop(sid, None)
             # Mark seen so the Redis echo on this pod is dropped; do not mark when
             # nobody is subscribed yet or late local replay would be skipped.
             self._fanout_local(sid, frame, mark_seen=True)
         else:
             # Nobody watching yet (typical run-now race): TTL the buffer.
-            self._replay_deadline[sid] = time.monotonic() + self._replay_ttl_seconds
+            self._renew_replay_deadline(sid)
         self._enqueue_redis_publish(sid, frame)
 
     def subscribe(
@@ -341,7 +340,7 @@ class CronLiveBus:
             self._subscribers.pop(sid, None)
             # Keep replay briefly so a reconnect / slow run-now still catches up.
             if sid in self._replay:
-                self._replay_deadline[sid] = time.monotonic() + self._replay_ttl_seconds
+                self._renew_replay_deadline(sid)
             self._stop_redis_bridge(sid)
 
     def clear_session(self, session_id: str) -> None:
@@ -355,9 +354,7 @@ class CronLiveBus:
         sid = str(session_id or "").strip()
         if not sid:
             return
-        self._replay.pop(sid, None)
-        self._replay_deadline.pop(sid, None)
-        self._seen.pop(sid, None)
+        self._drop_local_replay(sid)
         # 与 publish 共用串行通道，保证积压帧写完后再删，避免删后被旧帧写回。
         self._enqueue_redis_publish(sid, None)
 
@@ -437,36 +434,29 @@ class CronLiveBus:
         已入队写操作之后，与 ``publish`` 保持 FIFO。
         """
         try:
-            asyncio.get_running_loop()
+            loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        if self._redis_pub_queue is None:
-            self._redis_pub_queue = asyncio.Queue(maxsize=self._redis_pub_queue_size)
+        # 与本地订阅队列相同，满时丢最旧、保最新。先入队，再启动消费者。
+        self._redis_pending.append((sid, frame))
         worker = self._redis_pub_worker
-        if worker is None or worker.done():
-            self._redis_pub_worker = asyncio.create_task(
-                self._redis_publish_loop(),
-                name="cron-live-redis-publisher",
-            )
-        assert self._redis_pub_queue is not None
-        # 与 _queue_put 一致：满时丢最旧、保最新，避免终态/清理被连续丢弃。
-        if not _queue_put(self._redis_pub_queue, (sid, frame)):
-            logger.warning(
-                "[CronLiveBus] redis publish queue full; drop %s session_id=%s event=%s",
-                "clear" if frame is None else "frame",
-                sid,
-                None if frame is None else frame.get("event"),
-            )
-
-    async def _redis_publish_loop(self) -> None:
-        queue = self._redis_pub_queue
-        if queue is None:
+        if worker is not None and not worker.done():
             return
-        while True:
-            item = await queue.get()
-            if item is None:
-                return
-            sid, frame = item
+        self._redis_pub_worker = loop.create_task(
+            self._drain_redis_pending(), name="cron-live-redis-publisher"
+        )
+        self._redis_pub_worker.add_done_callback(self._release_redis_publisher)
+
+    def _release_redis_publisher(self, worker: asyncio.Task[None]) -> None:
+        # A new burst may have started after completion but before this callback.
+        if self._redis_pub_worker is worker:
+            self._redis_pub_worker = None
+
+    async def _drain_redis_pending(self) -> None:
+        # No await between observing an empty deque and returning. A later enqueue
+        # sees a finished worker and starts a new drain on the current loop.
+        while self._redis_pending:
+            sid, frame = self._redis_pending.popleft()
             if frame is None:
                 await self._redis_clear(sid)
             else:
@@ -476,8 +466,8 @@ class CronLiveBus:
         client = _redis_client()
         if client is None:
             return
-        wire = _encode_wire(origin=self._origin, frame=frame)
         try:
+            wire = _encode_wire(origin=self._origin, frame=frame)
             push = getattr(client, "push_trim_expire_publish", None)
             if callable(push):
                 await push(
@@ -637,16 +627,24 @@ class CronLiveBus:
         if task is not None and not task.done():
             task.cancel()
 
+    def _renew_replay_deadline(self, sid: str) -> None:
+        # A fixed TTL and monotonic clock make renewal order deadline order.
+        self._replay_deadline[sid] = time.monotonic() + self._replay_ttl_seconds
+        self._replay_deadline.move_to_end(sid)
+
+    def _drop_local_replay(self, sid: str) -> None:
+        self._replay_deadline.pop(sid, None)
+        self._replay.pop(sid, None)
+        self._seen.pop(sid, None)
+
     def _prune_expired_replay(self) -> None:
         now = time.monotonic()
-        for sid, deadline in list(self._replay_deadline.items()):
-            if sid in self._subscribers:
-                self._replay_deadline.pop(sid, None)
-                continue
-            if now >= deadline:
-                self._replay.pop(sid, None)
-                self._replay_deadline.pop(sid, None)
-                self._seen.pop(sid, None)
+        # subscribe() removes the deadline until the last viewer leaves.
+        while self._replay_deadline:
+            sid, deadline = next(iter(self._replay_deadline.items()))
+            if deadline > now:
+                break
+            self._drop_local_replay(sid)
 
 
 cron_live_bus = CronLiveBus()

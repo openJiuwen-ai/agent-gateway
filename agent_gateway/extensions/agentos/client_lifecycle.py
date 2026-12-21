@@ -10,7 +10,17 @@ from collections.abc import Awaitable, Callable
 from functools import partial
 from typing import Any
 
-from agent_gateway.common.etcd.client import EtcdJsonClient, etcd_ssl_context
+from agent_gateway.common.etcd.client import (
+    EtcdError,
+    EtcdJsonClient,
+    EtcdKv,
+    EtcdWatchReconciled,
+    etcd_ssl_context,
+)
+
+_CONNECT_INITIAL_DELAY = 2.0
+_CONNECT_MAX_DELAY = 60.0
+DEFAULT_FETCH_TIMEOUT = 10.0
 
 
 def normalize_etcd_endpoints(etcd_endpoints: list[str]) -> list[str]:
@@ -25,7 +35,7 @@ class EtcdClientLifecycle:
         self,
         *,
         etcd_endpoints: list[str],
-        fetch_timeout_seconds: float = 10.0,
+        fetch_timeout_seconds: float = DEFAULT_FETCH_TIMEOUT,
         etcd_client_factory: Callable[..., EtcdJsonClient] | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
@@ -45,6 +55,43 @@ class EtcdClientLifecycle:
         if self._client is None:
             self._client = self._factory(self._endpoints, timeout=self._timeout)
         return self._client
+
+    async def _watch_with_retry(
+        self,
+        *,
+        refresh: Callable[[], Awaitable[tuple[bytes, int]]],
+        on_batch: Callable[[bytes, list[EtcdKv]], Awaitable[object] | None],
+        logger: logging.Logger,
+        tag: str,
+    ) -> None:
+        """Refresh on each connection, then watch from the next revision.
+
+        on_batch must be synchronous: return None for unrelated keys or an
+        awaitable for accepted events. An async def would always return a
+        coroutine and reset backoff even for an unrelated batch. Acceptance
+        resets backoff before delivery, even if that delivery fails.
+        """
+        delay = _CONNECT_INITIAL_DELAY
+        while True:
+            try:
+                if not self.enabled:
+                    raise EtcdError("etcd endpoints are empty")
+                prefix, revision = await refresh()
+                async for events in self._ensure_client().watch_prefix(
+                    prefix, start_revision=revision + 1 if revision > 0 else None
+                ):
+                    delivery = on_batch(prefix, events)
+                    if delivery is not None:
+                        delay = _CONNECT_INITIAL_DELAY
+                        await delivery
+                raise EtcdError("etcd watch stream ended")
+            except EtcdWatchReconciled:
+                # A scheduled full re-read is not a connection failure.
+                delay = _CONNECT_INITIAL_DELAY
+            except Exception as exc:  # noqa: BLE001 - keep the watcher alive
+                logger.warning("[%s] watch/connect retry in %.1fs: %s", tag, delay, exc)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, _CONNECT_MAX_DELAY)
 
     async def aclose(self) -> None:
         client = self._client

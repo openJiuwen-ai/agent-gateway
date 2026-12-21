@@ -93,8 +93,10 @@ def refreshed_credential_for_ref(
     """AgentServer 请求续期时调用：按句柄找到登录会话，续期后返回要推回去的参数。
 
     - 续好了（或还没到需要续的时候）→ ``{credential_ref, api_key}``
-    - 会话已注销 / 凭据过期且续不了 → ``{credential_ref, revoked: True}``，让 AgentServer
-      立刻停用，而不是拿着一个没用的 token 等到自然过期
+    - 会话已注销 / 凭据过期且 refresh_token 被拒绝 → ``{credential_ref, revoked: True}``，让
+      AgentServer 立刻停用，而不是拿着一个没用的 token 等到自然过期
+    - 凭据过期、登录服务又暂时不可用 → ``None``，什么都不推。撤销会把句柄删掉，之后
+      AgentServer 不再来要，登录服务恢复了正在跑的任务也续不回来
     - 续期暂时失败但旧 token 还能用 → 仍返回旧 token；AgentServer 按自己的重试间隔再来要
 
     这是同步 HTTP（续期），调用方要放到线程里跑。句柄格式不对返回 ``None``。
@@ -120,6 +122,8 @@ def refreshed_credential_for_ref(
     if session is None:
         return revoked
     fresh = auth_service.try_refresh(session, ahead_s=REFRESH_AHEAD_S)
+    if fresh is None and auth_service.temporarily_unavailable(session.session_id):
+        return None
     if fresh is None or fresh.credential.is_expired():
         return revoked
     return {"credential_ref": credential_ref, "api_key": fresh.credential.id_token}

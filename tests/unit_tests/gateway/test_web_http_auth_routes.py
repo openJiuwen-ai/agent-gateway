@@ -361,3 +361,31 @@ def test_quota_requires_the_callers_session(client, monkeypatch):
     response = TestClient(client.app).get("/api/v1/auth/quota")
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "not_logged_in"
+
+
+@pytest.mark.parametrize(("status", "error", "expired"), [(504, None, False), (400, "invalid_grant", True)])
+def test_expired_token_is_only_a_lost_login_when_the_refresh_is_rejected(
+    client, token_endpoint, monkeypatch, status, error, expired,
+):
+    from agent_gateway.auth import model_catalog
+
+    _remote(monkeypatch, effective=True)
+    monkeypatch.setattr(model_catalog, "_memo", None)
+    started = _authorize(client)
+    _callback(client, started["state"], code="c")
+    store = service_mod.get_auth_service().store
+    session = store.list_sessions()[0]
+    model_catalog._write_cache([model_catalog.LoginModel("glm-5", "glm-5")], session.user_id)
+    store.update_credential(session.session_id, account_kit.Credential("old", "rt", time.time() - 10))
+    token_endpoint.status, token_endpoint.payload = status, {"error": error} if error else None
+
+    body = client.get("/api/v1/auth/status").json()
+    assert body.get("expired", False) is expired
+    assert body.get("credentialUnavailable", False) is not expired
+    assert body["islogin"] is not expired
+    models = client.get("/api/v1/auth/models").json()
+    assert models["islogin"] is not expired
+    assert [item["model_name"] for item in models["models"]] == ([] if expired else ["glm-5"])
+    quota = client.get("/api/v1/auth/quota")
+    assert quota.status_code == (401 if expired else 503)
+    assert quota.json()["error"]["code"] == ("session_expired" if expired else "login_unavailable")

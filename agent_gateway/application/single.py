@@ -21,7 +21,7 @@ from agent_gateway.application.connection import (
 from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.application.optional_channels import OptionalChannels
 from agent_gateway.application.services import assemble_services
-from agent_gateway.application.web import assemble_web
+from agent_gateway.application.web import assemble_web, web_plaintext_host
 from agent_gateway.application.tui_acp import assemble_tui_acp
 from agent_gateway.common.security.link_tls import ServerTLS
 from agent_gateway.telemetry import shutdown_gateway_telemetry
@@ -156,6 +156,7 @@ async def run_single(
     log_startup_stage("run_entered")
     # Certificates load before anything connects, so bad settings stop startup.
     web_tls = ServerTLS.from_env("web")
+    plaintext_host = web_plaintext_host(web_host, tls_enabled=web_tls.enabled)
     web_ssl_context = web_tls.ssl_context(host=web_host)
     # The dynamic web-proxy ports are browser-facing and share the certificate,
     # but not 19000's optional mTLS requirement.
@@ -264,6 +265,7 @@ async def run_single(
             credential_update_sink=services.credential_update_sink,
             ssl_context=web_ssl_context,
             web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
+            plaintext_host=plaintext_host,
         )
         web_task = await start_web_core(
             web_channel, channel_manager, cron_scheduler, config_updater, log_startup_stage,

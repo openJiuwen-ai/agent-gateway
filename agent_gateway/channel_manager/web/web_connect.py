@@ -97,10 +97,13 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _WEB_CONNECTION_USER_ID_ATTR = "_web_connection_user_id"
+# 吊销登记使用的 IAM UUID（握手认证值）：断连时凭它注销引用。
+_WEB_REVOKATION_UUID_ATTR = "_web_revocation_uuid"
 # 连接注册时刻：断连清理晚于新连接注册时，用它区分「重连后继」与「早已在的其他窗口」。
 _WEB_REGISTERED_AT_ATTR = "_web_registered_at"
-# 断连窗口的重连宽限期：原连接的在途输出只允许沿同一主体、同一会话的
-# 后继连接续投，宽限之外或其他窗口一律不再继承。与 TUI 共用同一取值。
+# 断连窗口的重连宽限期：断连后只有在宽限期内、同一主体同一会话的新连接才被认作
+# 原连接的后继并继承在途输出；已认领的后继在线期间续投不受该宽限限制，其他窗口
+# 仍不继承。与 TUI 共用同一取值。
 _WEB_REATTACH_GRACE_SECONDS = REATTACH_GRACE_SECONDS
 _WEB_DETACHED_ORIGINS_KEPT = 64
 
@@ -313,6 +316,9 @@ class WebChannelConfig:
     web_proxy_listener_ssl_context: ssl.SSLContext | None = field(
         default=None, repr=False, compare=False,
     )
+    # Optional additional HTTP/WS bind on the same port, without TLS.
+    plaintext_host: str = ""
+    web_proxy_loopback_only: bool = False
 
 
 class WebChannel(BaseWsChannel):
@@ -335,9 +341,14 @@ class WebChannel(BaseWsChannel):
         credential_update_sink: CredentialUpdateSink | None = None,
         frame_projector: Callable[[Any], Any] | None = None,
         attachment_overwrite: bool | None = None,
+        revocation_gate: Any | None = None,
     ):
         super().__init__(config, router)
         self.config: WebChannelConfig = config
+        # 用户删除吊销的连接登记（auth_revocation.ConnectionIndex）；None 表示
+        # 部署未启用，握手与派发的吊销检查全部旁路，行为与未引入时一致。
+        # 装配（后续 MR）负责把已启动的订阅接到这里。
+        self._revocation_gate = revocation_gate
         # Phase 2：注入 AgentServerClient，供 _process_files 文件导入 E2A 转发使用
         self._bind_agent_client(
             agent_client, frame_projector=frame_projector,
@@ -942,18 +953,50 @@ class WebChannel(BaseWsChannel):
         if not ws_id or not session_ids:
             return
         now = time.monotonic()
-        for stale in [key for key, record in self._detached_origins.items() if record.expires_at <= now]:
-            self._detached_origins.pop(stale, None)
-        while len(self._detached_origins) >= _WEB_DETACHED_ORIGINS_KEPT:
-            self._detached_origins.pop(next(iter(self._detached_origins)), None)
         record = _DetachedWebOrigin(
             user_id=self.connection_user_id(ws),
             session_ids=frozenset(session_ids),
             expires_at=now + _WEB_REATTACH_GRACE_SECONDS,
             registered_at=getattr(ws, _WEB_REGISTERED_AT_ATTR, None),
         )
+        # 先登记新记录，使旧谱系在本次断连过渡期间仍可沿新记录的下标继续解析。
         self._detached_origins[ws_id] = record
         self._claim_registered_successor(ws, record)
+        # 清理已无认领或续投可能的记录：过期未认领，或认领链已不可达。
+        for stale in [
+            key for key in self._detached_origins
+            if key != ws_id and not self._detached_origin_resolvable(key, now)
+        ]:
+            self._detached_origins.pop(stale, None)
+        # 容量保护：优先保留刚登记的新记录；全部仍可解析时按插入顺序淘汰最早项。
+        while len(self._detached_origins) > _WEB_DETACHED_ORIGINS_KEPT:
+            oldest = next((key for key in self._detached_origins if key != ws_id), None)
+            if oldest is None:
+                break
+            self._detached_origins.pop(oldest, None)
+
+    def _detached_origin_resolvable(self, key: str, now: float) -> bool:
+        """Whether a detached origin can still be claimed or reach a live successor."""
+        origin = self._detached_origins.get(key)
+        if origin is None:
+            return False
+        if not origin.successor_ws_id:
+            return origin.expires_at > now
+        for session_id in origin.session_ids:
+            current = key
+            seen: set[str] = set()
+            while current and current not in seen:
+                seen.add(current)
+                record = self._detached_origins.get(current)
+                if record is None or not record.successor_ws_id:
+                    if record is not None and record.expires_at > now:
+                        return True
+                    break
+                current = record.successor_ws_id
+                peer = self._lookup_peer(current)
+                if peer is not None and peer in self._peers_for_session(session_id):
+                    return True
+        return False
 
     def _claim_registered_successor(self, ws: Any, record: _DetachedWebOrigin) -> None:
         """断连清理可能晚于新连接注册，此时在已注册连接里补认领一次.
@@ -1023,7 +1066,8 @@ class WebChannel(BaseWsChannel):
         """Follow the successor chain of a dropped request connection.
 
         后继只由同一主体的连接认领（匿名连接按同会话认领），链条不跨已知主体；
-        其他窗口与无会话归属的消息都不继承。
+        其他窗口与无会话归属的消息都不继承。``expires_at`` 只限制认领窗口：
+        已认领的后继在其仍在线且仍持有该会话期间继续接收在途输出。
         """
         if not session_id:
             return None
@@ -1032,7 +1076,7 @@ class WebChannel(BaseWsChannel):
         while current and current not in seen:
             seen.add(current)
             record = self._detached_origins.get(current)
-            if record is None or record.expires_at <= time.monotonic() or not record.successor_ws_id:
+            if record is None or not record.successor_ws_id:
                 return None
             current = record.successor_ws_id
             peer = self._lookup_peer(current)
@@ -1609,6 +1653,7 @@ class WebChannel(BaseWsChannel):
         self._listener = None
         self._listener_start_error = None
         self._listener_available.clear()
+        stop_login_models_events = self._announce_login_models()
         try:
             # 握手早于任何业务帧，必须在监听前开始装配扩展，否则首个 Upgrade
             # 上 gateway.handshake 会看到空注册表。装配包含同步导入，放到后台
@@ -1627,10 +1672,29 @@ class WebChannel(BaseWsChannel):
             self._listener_available.set()
             raise
         finally:
+            stop_login_models_events()
             await self._shutdown_extensions()
             self._starting = False
             self._running = False
             self._stop_trajectory_hints()
+
+    def _announce_login_models(self) -> Callable[[], None]:
+        """登录模型目录在本进程里变了就让页面重新拉，返回注销函数。
+
+        登录后的目录预取在 Gateway 进程里跑，``models.list`` 由 AgentServer 应答：预取比应答
+        晚完成时，AgentServer 不知道目录已经好了，只能从这里通知。
+        """
+        from agent_gateway.auth.model_catalog import register_updated_listener
+
+        loop = asyncio.get_running_loop()
+        pending: set[asyncio.Task[None]] = set()
+
+        def _broadcast() -> None:
+            task = loop.create_task(self.broadcast_event("models.updated", {}))
+            pending.add(task)
+            task.add_done_callback(pending.discard)
+
+        return register_updated_listener(lambda: loop.call_soon_threadsafe(_broadcast))
 
     async def wait_ready(self) -> None:
         """Wait for the current listener or propagate its startup failure."""
@@ -1748,6 +1812,8 @@ class WebChannel(BaseWsChannel):
         app = build_web_channel_app(self, ag_ui_store=await build_ag_ui_store())
         ssl_context = getattr(app.state, "web_listener_ssl_context", self.config.ssl_context)
         ws_enabled = getattr(app.state, "web_listener_ws_enabled", True)
+        if self.config.plaintext_host and not ws_enabled:
+            raise ValueError("AGENT_GATEWAY_WEB_PLAINTEXT_HOST is incompatible with the HTTP-only mTLS listener")
         scheme = ("wss" if ws_enabled else "https") if ssl_context is not None else "ws"
         listener = UvicornListener(
             app,
@@ -1757,6 +1823,7 @@ class WebChannel(BaseWsChannel):
             ssl_context=ssl_context,
             http_protocol=getattr(app.state, "web_listener_http_protocol", None),
             ws_enabled=ws_enabled,
+            plaintext_host=self.config.plaintext_host,
         )
         self._listener = listener
         self._listener_available.set()
@@ -3027,10 +3094,10 @@ class WebChannel(BaseWsChannel):
             ).identity
         _routing = dict(identity.scope)
         setattr(ws, "_web_routing", _routing)
-        # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，
-        # 每条消息再写入 metadata.agent_identity 供 AgentServer 落盘。
+        # 模板引用（Manager 下发的 runtime_template_id/agent_template_id）随连接
+        # 保存，每条消息再写入 metadata.agent_identity 供 AgentServer 消费。
         # 与 HTTP 入口共用同一个信任开关，且仅企业版采信：个人版（含回环与
-        # 显式开启信任开关）不接收展示身份，metadata 与 REST 透传均不携带。
+        # 显式开启信任开关）不接收模板引用，metadata 与 REST 透传均不携带。
         if identity.extensions["display_trusted"]:
             setattr(ws, "_web_agent_identity", dict(identity.extensions["agent_identity"]))
         if is_enterprise() and not _routing.get("bot_id"):
@@ -3172,6 +3239,24 @@ class WebChannel(BaseWsChannel):
             await self.unregister_ws(ws)
             await ws.close(code=close_code, reason="connection rejected")
             return
+        # 用户删除吊销：登记本连接（先 retain 再查失效，见 ConnectionIndex）。
+        # 已删除账户的连接在此关闭；IAM UUID 取握手认证出的值，未启用 IAM 的
+        # 部署（authenticated_user_id 为空）不登记也不检查。
+        # 放在 gateway.connect 放行之后：被扩展拒绝的连接在此摘除引用，
+        # 不会在索引里留下永不释放的登记（检视意见）。
+        gate = self._revocation_gate
+        gate_uuid = getattr(ws, "authenticated_user_id", None) if gate is not None else None
+        if gate is not None and gate_uuid:
+            if not gate.register(gate_uuid, ws):
+                logger.warning(
+                    "[WebChannel] revoked account rejected path=%s remote=%s",
+                    request_path,
+                    remote,
+                )
+                await self.unregister_ws(ws)
+                await ws.close(code=1008, reason="account revoked")
+                return
+            setattr(ws, _WEB_REVOKATION_UUID_ATTR, gate_uuid)
         welcome = getattr(connect_verdict, "welcome", None) if connect_verdict is not None else None
         if isinstance(welcome, dict) and isinstance(welcome.get("event"), str):
             welcome_payload = welcome.get("payload")
@@ -3250,6 +3335,10 @@ class WebChannel(BaseWsChannel):
                 ),
             )
         finally:
+            gate = self._revocation_gate
+            gate_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None) if gate is not None else None
+            if gate is not None and gate_uuid:
+                gate.unregister(gate_uuid, ws)
             await self.unregister_ws(ws)
 
             # 上报断连事件
@@ -3542,6 +3631,22 @@ class WebChannel(BaseWsChannel):
                     code="BAD_REQUEST",
                 )
                 return
+
+        # 用户删除吊销：与下面的企业版门禁同理，必须在扩展拦截前复核，
+        # 否则 gateway.request 扩展可抢先给出成功应答，绕过账户已删除的
+        # 拒绝（检视意见）。HTTP 侧在 dispatch_web_request 入口复核。
+        gate = self._revocation_gate
+        ws_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None) if gate is not None else None
+        if gate is not None and ws_uuid and gate.is_revoked(ws_uuid):
+            logger.warning(
+                "[WebChannel] request from revoked account denied method=%s request_id=%s",
+                method,
+                req_id,
+            )
+            await self.send_response(
+                ws, req_id, ok=False, error="account revoked", code="FORBIDDEN",
+            )
+            return
 
         # 企业版上传门禁与写保护必须在扩展拦截前执行。否则 gateway.request
         # 扩展可通过 consume/local 抢在企业门禁前给出成功应答，绕过管理面策略。

@@ -14,13 +14,13 @@
      ``Message.user_id`` / ``E2AEnvelope.user_id``
    - ``metadata["routing"] = {group_id, bot_id, gateway_id}``—— 路由维
      （E2A 上对应 ``channel_context.routing``）
-   - ``metadata["agent_identity"] = {agent_name, agent_id, runtime_template_id,
-     agent_template_id}``—— 平台展示身份（无业务路由含义，仅用于工作区落盘），
-     仅企业版入口采信并透传，个人版不写入；其中 ``agent_template_id`` 同时由
-     技能上传门禁回查 Manager 校验
+   - ``metadata["agent_identity"] = {runtime_template_id, agent_template_id}``
+     —— 模板引用（scope 路由 / 装备包解析 / 技能上传共同消费），仅企业版入口
+     采信并透传，个人版不写入；其中 ``agent_template_id`` 同时由技能上传门禁
+     回查 Manager 校验
 
    Gateway 入口统一经 :func:`build_message_metadata` 写一次；下游用
-   :func:`web_routing_identity` 一次读全（含顶层 ``user_id``）。展示身份由
+   :func:`web_routing_identity` 一次读全（含顶层 ``user_id``）。模板引用由
    :func:`normalize_agent_identity` 归一后随同一次投影写入，AgentServer 用
    :func:`read_agent_identity` 读取。
 
@@ -70,11 +70,9 @@ AUTH_SESSION_COOKIE = "jiuwenswarm_auth"
 USER_GROUPS_METADATA_KEY = "user_groups"
 
 logger = logging.getLogger(__name__)
-# 平台展示身份（由 Manager 计算），只在 metadata.agent_identity 内成组出现。
-# 其中 agent_template_id 亦供技能上传门禁使用。
+# 模板引用（Manager 下发的模板 id），只在 metadata.agent_identity 内成组出现。
+# 供 scope 路由 / 装备包解析消费；其中 agent_template_id 亦供技能上传门禁使用。
 AGENT_IDENTITY_FIELDS = (
-    "agent_name",
-    "agent_id",
     "runtime_template_id",
     "agent_template_id",
 )
@@ -96,11 +94,10 @@ def _pick_field(mapping: Mapping[str, Any], field: str) -> str | None:
 def normalize_agent_identity(
     *sources: Mapping[str, Any] | None,
 ) -> dict[str, str]:
-    """从若干 mapping 归一化平台展示身份（先出现的非空值为准）。
+    """从若干 mapping 归一化模板引用（先出现的非空值为准）。
 
-    与路由身份不同，这里没有必填项：旧 Manager 可能只返回 ``agent_name``。
-    是否足以落盘由调用方按 ``agent_name`` + ``agent_id`` 判断；整体缺失时
-    返回空 dict，由上传门禁按“无法确认”处理。
+    与路由身份不同，这里没有必填项；整体缺失时返回空 dict，由上传门禁按
+    “无法确认”处理。
     """
     identity: dict[str, str] = {}
     for source in sources:
@@ -118,17 +115,11 @@ def normalize_agent_identity(
 def normalize_agent_identity_query(
     query: Mapping[str, Any] | None,
 ) -> dict[str, str]:
-    """归一化 WS 握手 query 中的展示身份。
-
-    Query 的展示 id 键是 ``agent_identity_id``，避免与路由层的 ``agent_id``
-    （模式内 Agent id）冲突；这里映射回统一的 ``agent_id`` 字段。
-    """
+    """归一化 WS 握手 query 中的模板引用。"""
     if not isinstance(query, Mapping):
         return {}
     return normalize_agent_identity(
         {
-            "agent_name": query.get("agent_name"),
-            "agent_id": query.get("agent_identity_id"),
             "runtime_template_id": query.get("runtime_template_id"),
             "agent_template_id": query.get("agent_template_id"),
         }

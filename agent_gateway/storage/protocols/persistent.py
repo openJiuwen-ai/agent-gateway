@@ -65,8 +65,14 @@ class PersistentStore(Protocol):
             # → {"id": "web", "send_file_allowed": True, "enabled": True}
         """
 
-    async def delete(self, name: str, key: dict[str, Any]) -> bool:
-        """按主键删除；返回是否删到。"""
+    async def delete(
+        self,
+        name: str,
+        key: dict[str, Any],
+        *,
+        expected: dict[str, Any] | None = None,
+    ) -> bool:
+        """按主键删除；提供 ``expected`` 时仅删除与完整快照相等的记录。"""
 
     async def list(
         self,

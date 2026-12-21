@@ -259,7 +259,7 @@ stateDiagram-v2
 | --- | --- | --- | --- |
 | PR1 订阅基础（已提 !694） | `extensions/agentos/auth_revocation/` 的 `event.py`、`watch.py`、`service.py` | 标记解析、快照到订阅的交接、订阅确认、同一条流上的进度请求、断线与压缩的处理、重复标记和标记删除的处理 | 无。不接入任何生产入口。替身 + 回环服务器验证 |
 | PR2 连接索引 | `auth_revocation/connections.py`（新增，不接线） | 按 UUID 登记连接与引用的纯数据结构：登记、摘除、按 UUID 取连接；与 `retain_user/release_user` 对接。不含任何入口改动 | 依赖 PR1。替身单测（登记/摘除/引用/并发） |
-| PR3 Web 入口接线 | `web_channel_app.py` 握手、`web_connect.py` 登记/摘除、`invoke.py` 派发入口 | Web 握手拿到 UUID 后进索引；`dispatch_web_request` 入口查失效即 401/1008；断开时摘除。不改变未启用时的行为（默认关闭） | 依赖 PR2。测试注入验证握手竞态与派发阻断 |
+| PR3 Web 入口接线 | `web_connect.py` 构造注入 + 登记/摘除、`invoke.py` 派发入口 | WebChannel 构造新增 `revocation_gate`（None 即未启用，行为不变）；握手拿到 IAM UUID 后进索引，登记被拒（账户已失效）即 1008 关闭并摘除注册；`dispatch_web_request` 入口查失效即 FORBIDDEN 拒答（WS 与 HTTP 共用入口）；断开时摘除。UUID 存连接属性供派发复核，路由身份不变 | 依赖 PR2。替身验证握手登记、失效拒绝 1008、派发阻断、未认证不登记、默认关闭旁路 |
 | PR4 写出屏障与 TUI | `base_ws_channel.py` 写出前检查、`outbound.py` 回写目标检查、`protocol_runtime.py` TUI 补存 UUID 并接线 | 写出到网络前查失效丢弃；TUI 认证后保留 UUID 并同样登记、阻断 | 依赖 PR3。替身验证排队数据丢弃、持续流与空闲连接 |
 | PR5 web_proxy 接线 | `web_proxy_connect.py` 每请求登记与检查 | 被代理请求按 user_id 登记（`retain/release`）、派发前复核 | 依赖 PR4。替身验证持有/释放与失效阻断 |
 | PR6 关闭动作 | `connections.py` 增加 `revoke(uuid)` 关闭执行器；`on_revoke` 接线 | `on_revoke` 从 `_no_op` 改为：标记后按索引取连接，锁外逐个 `close(code=1008)`；幂等合并 | 依赖 PR5。替身验证 1008 关闭、幂等、失败不回滚标记 |

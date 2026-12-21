@@ -123,6 +123,8 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
     """
     from dotenv import load_dotenv
 
+    from agent_gateway.common.agentos_runtime import is_agentos_runtime
+
     preserve = _should_preserve_session_ports()
     preserved_keys = DESKTOP_PRESERVED_ENV_KEYS
     if os.environ.get(ELECTRON_ENV_FLAG) == "1":
@@ -133,9 +135,11 @@ def load_dotenv_runtime(dotenv_path: str | Path | None, *, override: bool = True
         else {}
     )
     # Prefer deploy-injected feature flags over .env defaults when already set.
-    deploy_saved = {
-        k: os.environ[k] for k in DEPLOY_PRESERVED_ENV_KEYS if k in os.environ
-    }
+    deploy_keys = DEPLOY_PRESERVED_ENV_KEYS
+    # AgentOS keeps the pre-TLS WEB_HOST in the shared .env for rollback.
+    if "AGENT_GATEWAY_WEB_PLAINTEXT_HOST" in os.environ and is_agentos_runtime():
+        deploy_keys += ("WEB_HOST", "AGENT_GATEWAY_WEB_PLAINTEXT_HOST")
+    deploy_saved = {k: os.environ[k] for k in deploy_keys if k in os.environ}
     loaded = load_dotenv(dotenv_path=dotenv_path, override=override)
     if saved:
         os.environ.update(saved)

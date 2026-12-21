@@ -112,9 +112,21 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | `register(user_id, connection)` | 握手通过后 | 该账户未失效返回 `True`；已失效返回 `False` | 先 `retain_user` 再查 `is_revoked`；拒绝时不留引用。同一连接重复登记幂等（只占一个引用） |
 | `unregister(user_id, connection)` | 连接断开时 | 无 | 摘除连接并 `release_user`；未登记的摘除不做任何事 |
 | `connections(user_id)` | 任意 | 该账户的连接元组，按登记顺序 | 无 |
+| `is_revoked(user_id)` | 派发前复核 | 与订阅的 `is_revoked` 一致（归一后比较） | 无。入口用它复核，保证复核的闸与放行登记的闸是同一个对象 |
 | `user_ids()` | 任意 | 有连接的账户元组，排序 | 无 |
 
 UUID 大小写与订阅一致（归一后比较）。标记的删除条件（I-3）不受本组件影响：引用只是让标记活到引用全部释放。
+
+### 4.2b Web 入口接线（PR3）
+
+- **构造：** `WebChannel(..., revocation_gate=...)`。`revocation_gate` 是 4.2a 的 `ConnectionIndex` 或按同契约实现的替身；`None`（默认）表示未启用，握手与派发的全部吊销检查旁路。
+- **身份来源：** 登记与复核用握手认证出的 IAM UUID（`ws.authenticated_user_id`），存于连接属性；路由身份（username）不变。未认证连接（个人版）不登记、不受拦。
+
+| 检查点 | 调用条件 | 结果 | 副作用与异常 |
+| --- | --- | --- | --- |
+| 握手登记 | `gateway.connect` 放行之后（被扩展拒绝的连接不登记，不留引用） | `register(uuid, ws)` 返回 `False`（账户已失效）即关闭 `1008 "account revoked"` 并结束连接 | 拒绝路径先 `unregister_ws` 摘除路由注册；登记自身的引用语义见 4.2a |
+| 派发复核 | 两处：WS 在 `_handle_request_message` 的扩展拦截之前（`gateway.request` 扩展不得先于吊销给出应答）；HTTP 在 `dispatch_web_request` 入口 | 复核失效即回 `ok=False, error="account revoked", code="FORBIDDEN"`，不执行方法 | 复核用连接属性里的 UUID，经 4.2a 的 `is_revoked`；无属性（未登记）不拦 |
+| 断开摘除 | 连接收尾 | `unregister(uuid, ws)` | 在 `unregister_ws` 之前执行；未登记的摘除不做任何事 |
 
 ### 4.3 etcd 访问 `EtcdRevocationStore` 与 `EtcdWatchStream`
 
@@ -164,8 +176,8 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 
 ## 6. 适用限制与兼容性
 
-- **当前限制：订阅尚未影响任何现有行为。** 订阅组件没有被装配进 Gateway 进程，以下能力都是待实现：
-  - 收到标记后按原 UUID 失效本地连接、停止派发与投递；
+- **当前限制：接线尚未在生产装配。** PR3 已把 Web 入口接到 4.2a 的索引（构造注入，默认 None 即旁路），但 `revocation_gate` 的生产装配方（订阅启动、etcd 端点）属于装配批；`revocation_gate` 为 None 时 Web 入口行为与未引入时一致。以下能力仍待实现：
+  - 收到标记后按原 UUID 关闭存量连接（PR6）、停止写出投递（PR4）；
   - 取消本地待执行请求、清理该用户定时任务、停止旧用户实例；
   - 断线发现后以 1013 关闭存量连接，新请求返回 503。
 - **进度确认的前提：** etcd 没有跟上存储时不回答进度请求，订阅会在 15 秒后暂停并重新开始一轮。
@@ -183,6 +195,7 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 
 - 4.1 标记的格式与校验：`tests/unit_tests/extensions/test_agentos_auth_revocation_event.py`。
 - 4.2a 连接索引的接口与引用语义：`tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py`。
+- 4.2b Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路：`tests/unit_tests/channel/test_web_revocation_gate.py`。
 - 4.3 etcd 访问、流上的消息和错误、非 200 泄漏与端点一致性：`tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py`。
 - 3 的不变量、4.2 的接口和第 5 章的状态转移：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。
