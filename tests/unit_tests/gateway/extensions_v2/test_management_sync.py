@@ -98,6 +98,60 @@ def test_bundle_projection_forces_disabled_for_an_inactive_record(tmp_path) -> N
     assert projection["overallStatus"] == "disabled"
 
 
+@pytest.fixture
+def bundle_state_read(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from agent_gateway.extensions_v2 import assembly
+
+    runtime = SimpleNamespace(config=SimpleNamespace(install_dir=tmp_path))
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    store = handlers.ExtensionInstallState.for_install_dir(tmp_path)
+    monkeypatch.setattr(handlers.ExtensionInstallState, "for_install_dir", lambda _: store)
+    read = Mock(return_value={})
+    monkeypatch.setattr(store.shared, "read", read)
+    return read
+
+
+def test_management_bundle_results_share_one_read_and_refresh_next_time(bundle_state_read) -> None:
+    member = {"package_id": "gw", "version": "1", "domain": "gateway"}
+    bundle = {
+        "bundle_id": "suite", "members": [member],
+        "member_records": [dict(member, active=True, enabled=True, status="active")],
+    }
+    old = dict(bundle, version="2", active=False)
+    latest = dict(bundle, version="10", active=True)
+    bundle_state_read.return_value = {"bundles": [old, latest]}
+    missing = {"bundleId": "suite", "version": "7", "overallStatus": "remote"}
+    payload = {
+        "bundle": {"bundleId": "suite", "label": "local"},
+        "bundles": [{"bundleId": "suite", "version": "2"}, None, {"bundleId": "suite"}, missing],
+    }
+
+    result = handlers._refresh_management_payload(payload)
+    assert bundle_state_read.call_count == 1
+    assert result["bundle"]["overallStatus"] == "enabled"
+    assert result["bundle"]["label"] == "local"
+    assert result["bundles"][0]["overallStatus"] == "disabled"
+    assert result["bundles"][1] is None
+    assert result["bundles"][2]["overallStatus"] == "enabled"
+    assert result["bundles"][2]["members"] == result["bundle"]["members"]
+    assert result["bundles"][3] is missing
+
+    bundle_state_read.return_value = {"bundles": [old]}
+    assert handlers._refresh_management_payload(payload)["bundle"]["overallStatus"] == "disabled"
+    assert bundle_state_read.call_count == 2
+
+
+def test_management_bundle_list_keeps_remote_results_when_store_is_empty(bundle_state_read) -> None:
+    assert handlers._refresh_management_payload({"bundles": [None]}) == {"bundles": [None]}
+    bundle_state_read.assert_not_called()
+    payload = {"bundles": [{"bundleId": "one"}, {"bundleId": "two", "overallStatus": "partial"}]}
+    assert handlers._refresh_management_payload(payload) == payload
+    bundle_state_read.assert_called_once_with()
+
+
 def test_management_payload_reflects_a_failed_standalone_load(tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
 
