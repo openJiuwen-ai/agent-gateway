@@ -223,7 +223,9 @@ async def test_mkdir_http_rejects_nul(browser):
 
 @pytest.mark.parametrize('entry', ['adx', 'verified'])
 @pytest.mark.parametrize('decision', ['next', 'replace', 'reject', 'discard', 'wrap', 'path'])
-@pytest.mark.parametrize('method,byte_range', [('GET', ''), ('HEAD', ''), ('GET', 'bytes=1-3'), ('HEAD', 'bytes=99-')])
+@pytest.mark.parametrize('method,byte_range', [
+    ('GET', ''), ('HEAD', ''), ('GET', 'bytes=1-3'), ('HEAD', 'bytes=99-'), ('GET', 'bytes=99-'),
+])
 async def test_download_business_boundary(monkeypatch, entry, decision, method, byte_range):
     import base64
     from dataclasses import replace
@@ -239,7 +241,20 @@ async def test_download_business_boundary(monkeypatch, entry, decision, method, 
     async def open_file(**kwargs):
         calls.append(kwargs)
         try:
-            yield httpx.Response(200, content=b'abcdef', headers={'Content-Length': '6'})
+            byte_range = kwargs.get('byte_range') or ''
+            if not byte_range:
+                yield httpx.Response(200, content=b'abcdef', headers={'Content-Length': '6'})
+                return
+            start_text, _, end_text = byte_range.removeprefix('bytes=').partition('-')
+            start = int(start_text)
+            if start >= 6:
+                yield httpx.Response(416, headers={'Content-Range': 'bytes */6', 'Content-Length': '0'})
+                return
+            end = min(int(end_text) if end_text else 5, 5)
+            chunk = b'abcdef'[start:end + 1]
+            yield httpx.Response(206, content=chunk, headers={
+                'Content-Range': f'bytes {start}-{end}/6', 'Content-Length': str(len(chunk)),
+            })
         finally:
             closed.append(True)
 
@@ -314,10 +329,17 @@ async def test_download_business_boundary(monkeypatch, entry, decision, method, 
                 expected = b'bcd' if byte_range else b'abcdef'
                 assert response.content == (expected.upper() if decision == 'wrap' else expected)
     else:
-        assert response.status_code == 200
-        if method == 'GET':
-            expected = b'ABCDEF' if decision == 'wrap' else b'abcdef'
-            assert response.content == expected
+        expected_status = 416 if byte_range == 'bytes=99-' else 206 if byte_range else 200
+        assert response.status_code == expected_status
+        if expected_status == 416:
+            assert response.headers['Content-Range'] == 'bytes */6'
+            assert response.content == b''
+        elif method == 'GET':
+            expected = b'bcd' if byte_range else b'abcdef'
+            assert response.content == (expected.upper() if decision == 'wrap' else expected)
+        if byte_range and expected_status == 206:
+            assert response.headers['Content-Range'] == 'bytes 1-3/6'
+            assert response.headers['Content-Length'] == '3'
     if entry == 'adx' and calls:
         assert closed == [True]
     assert all(source._closed for source in sources)

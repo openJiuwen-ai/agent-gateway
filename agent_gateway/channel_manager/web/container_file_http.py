@@ -292,8 +292,6 @@ def _status_for_transfer_code(code: str, upstream_status: int | None = None) -> 
         return 416
     if normalized in {"LIST_NOT_SUPPORTED", "NOT_IMPLEMENTED"}:
         return 501
-    if normalized == "SERVICE_UNAVAILABLE":
-        return 503
     return upstream_status if upstream_status is not None and 400 <= upstream_status < 500 else 502
 
 
@@ -765,7 +763,7 @@ async def serve_verified_download(
             return Rejected('NOT_SUPPORTED', 'unsupported verified file operation')
         if value.path != bound_path:
             return Rejected('FORBIDDEN', 'verified asset path cannot be changed')
-        response = await serve_file_chunks(request, _verified_chunk)
+        response = await serve_file_chunks(request, _verified_chunk, range_header=value.options.get('range'))
         if isinstance(response, JSONResponse):
             payload = json.loads(response.body)
             return Rejected(str(payload.get('code') or 'BAD_REQUEST'), str(payload.get('error') or 'download failed'))
@@ -807,10 +805,14 @@ _DOCUMENT_INLINE_CSP = (
 )
 
 
+_UNSET_RANGE = object()
+
+
 async def serve_file_chunks(
     request: Request,
     read_chunk: Callable[[int, int], Awaitable[tuple[bytes, int, str, str, bool] | JSONResponse]],
     *,
+    range_header: str | None | object = _UNSET_RANGE,
     inline: bool | None = None,
     inline_media_by_default: bool = False,
 ) -> Response:
@@ -820,7 +822,8 @@ async def serve_file_chunks(
     if isinstance(first_result, JSONResponse):
         return first_result
     _, total_size, file_name, mime_type, _ = first_result
-    range_header = str(request.headers.get("Range") or "").strip()
+    raw_range = request.headers.get("Range") if range_header is _UNSET_RANGE else range_header
+    range_header = str(raw_range or "").strip()
     byte_range = (
         parse_single_byte_range(range_header, total_size)
         if range_header
