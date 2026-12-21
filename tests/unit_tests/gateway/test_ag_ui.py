@@ -1046,3 +1046,27 @@ async def test_business_delivery_invalid_result_rejected(tmp_path, business_bus)
         events = decode(await http.post(RUN_PATH, json=body()))
     assert events[-1]["type"] == "RUN_ERROR"
     assert events[-1]["code"] == "INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize("mode", ["drop", "empty"])
+async def test_direct_response_delivery_drop_does_not_record_assistant_message(tmp_path, business_bus, mode):
+    from agent_gateway.extensions_v2.business_models import DeliveryPlan, DirectResponse, Dropped
+
+    app, _, store = make_app(tmp_path)
+
+    async def normalize(event, ops, next_handler):
+        return DirectResponse("direct reply")
+
+    async def delivery(event, ops, next_handler):
+        if str(event.event_input.event).startswith("TEXT_MESSAGE_"):
+            return Dropped() if mode == "drop" else DeliveryPlan(())
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.message_normalize", normalize, {})
+    business_bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    async with client(app) as http:
+        events = decode(await http.post(RUN_PATH, json=body()))
+    assert [event["type"] for event in events] == ["RUN_STARTED", "RUN_FINISHED"]
+    thread, active = store.load("alice", "thread")
+    assert active is None
+    assert [message["role"] for message in thread["messages"]] == ["user"]

@@ -297,7 +297,8 @@ def attach_ag_ui_routes(
             # Lifecycle frames are protocol-mandatory and cannot be suppressed by delivery policy.
             if isinstance(event, (RunStartedEvent, RunFinishedEvent, RunErrorEvent)):
                 return encoder.encode(event)
-            if await delivery(str(event.type), event.model_dump(mode="json")):
+            event_type = getattr(event.type, "value", event.type)
+            if await delivery(str(event_type), event.model_dump(mode="json")):
                 return encoder.encode(event)
             return None
 
@@ -322,6 +323,7 @@ def attach_ag_ui_routes(
                     if isinstance(normalized, Rejected):
                         raise AGUIError(normalized.message or normalized.code, normalized.code)
                     direct_value = ""
+                    direct_delivered = False
                     if isinstance(normalized, DirectResponse):
                         direct_value = normalized.value
                         if not isinstance(direct_value, str):
@@ -334,6 +336,7 @@ def attach_ag_ui_routes(
                             ):
                                 output = await encode_output(event)
                                 if output is not None:
+                                    direct_delivered = True
                                     yield output
                     # DirectResponse 和 Dropped 都已消费本次输入：登记客户端已发送的
                     # 消息、清空待提交的工具批，避免下一次 run 因历史不同步或
@@ -346,9 +349,9 @@ def attach_ag_ui_routes(
                         if message.role == "tool":
                             ref["tool_call_id"] = message.tool_call_id
                         thread["messages"].append(ref)
-                    # 空文本不会下发 TextMessage 事件，客户端历史里没有这条 assistant
+                    # 空文本或全部被 delivery 丢弃时客户端历史里没有这条 assistant
                     # 消息；登记它会让下一次 run 触发 HISTORY_MISMATCH。
-                    if direct_value:
+                    if direct_delivered:
                         thread["messages"].append({
                             "id": thread["request_id"], "role": "assistant",
                             "request_id": thread["request_id"], "local": True,
