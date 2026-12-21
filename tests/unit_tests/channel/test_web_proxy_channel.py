@@ -401,7 +401,7 @@ async def test_web_proxy_refreshes_missing_token_with_refresh_cookie() -> None:
     iam = _FakeIamClient(user_id="u1", token="fresh-token")
     channel = _proxy_channel(resolver=lambda *_a, **_k: None, iam=iam)
     try:
-        user_id, token = await _authenticate_web_proxy(
+        user_id, token, _iam_user_id = await _authenticate_web_proxy(
             channel,
             path="/?user_id=u1",
             headers={"Cookie": "refresh_token=refresh-good"},
@@ -424,7 +424,7 @@ async def test_web_proxy_retries_invalid_token_without_old_query_token() -> None
     iam = _FakeIamClient(user_id="u1", token="fresh-token")
     channel = _proxy_channel(resolver=lambda *_a, **_k: None, iam=iam)
     try:
-        user_id, token = await _authenticate_web_proxy(
+        user_id, token, _iam_user_id = await _authenticate_web_proxy(
             channel,
             path="/?access_token=expired&user_id=u1",
             headers={"Cookie": "access_token=expired; refresh_token=refresh-good"},
@@ -505,10 +505,10 @@ async def test_web_proxy_refresh_locks_are_per_refresh_token() -> None:
             ),
             timeout=1,
         )
-        assert fast_result == ("fast", "fresh-fast")
+        assert fast_result == ("fast", "fresh-fast", "fast")
         gate.set()
         slow_result = await asyncio.wait_for(slow_task, timeout=1)
-        assert slow_result == ("slow", "fresh-slow")
+        assert slow_result == ("slow", "fresh-slow", "slow")
     finally:
         gate.set()
         await slow_task

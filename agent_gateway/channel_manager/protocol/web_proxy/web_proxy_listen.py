@@ -13,6 +13,7 @@ import os
 import socket
 import ssl
 import urllib.parse
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -52,10 +53,14 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     _location_without_token,
     _merge_request_query,
     _query_access_token,
+    _proxied_account_revoked,
+    _register_proxied,
     _release_web_runtime,
     _retry_after_seconds,
+    _revoked_account_response,
     _sandbox_creating_response,
     _set_session_cookie,
+    _unregister_proxied,
 )
 from agent_gateway.southbound.orchestration.managed.agent_manager import (
     AgentCreateFailed,
@@ -507,7 +512,7 @@ async def _handle_http_proxy(app: FastAPI, request: Request, *, tail: str) -> Re
     prepared = await _prepare_http(channel, request, agent_type=agent_type, tail=tail)
     if isinstance(prepared, Response):
         return prepared
-    user_id, session_token, held_tail = prepared
+    user_id, session_token, held_tail, iam_user_id = prepared
     return await _proxy_http(
         app,
         channel,
@@ -516,6 +521,7 @@ async def _handle_http_proxy(app: FastAPI, request: Request, *, tail: str) -> Re
         user_id=user_id,
         session_token=session_token,
         tail=held_tail,
+        iam_user_id=iam_user_id,
     )
 
 
@@ -525,14 +531,14 @@ async def _prepare_http(
     *,
     agent_type: str,
     tail: str,
-) -> Response | tuple[str, str | None, str]:
+) -> Response | tuple[str, str | None, str, str]:
     referer = request.headers.get("referer") or ""
     query_user_id = (request.query_params.get("user_id") or "").strip()
     if not query_user_id:
         query_user_id = _cookie_named(request.headers, WEB_PROXY_USER_COOKIE)
     auth_path = _full_request_path(str(request.url.path or ""), str(request.url.query or ""))
     try:
-        user_id, session_token = await _resolve_web_proxy_identity(
+        user_id, session_token, iam_user_id = await _resolve_web_proxy_identity(
             channel,
             path=auth_path,
             headers=request.headers,
@@ -554,7 +560,12 @@ async def _prepare_http(
         )
     if not user_id:
         return PlainTextResponse("user_id query parameter is required", status_code=400)
-    return user_id, session_token, tail
+    # 用户删除吊销：已删除账户的请求不转发。登记一直保持到这次代理结束，
+    # 流式响应则保持到流结束（见 _proxy_http）。
+    if not _register_proxied(channel, iam_user_id, request):
+        logger.warning("[WebProxy] request from revoked account refused")
+        return _revoked_account_response()
+    return user_id, session_token, tail, iam_user_id
 
 
 def _request_has_body(request: Request) -> bool:
@@ -638,16 +649,17 @@ async def _proxy_http(
     user_id: str,
     session_token: str | None,
     tail: str,
+    iam_user_id: str = "",
 ) -> Response:
     resolver = getattr(channel, "web_resolver", None)
-    if not callable(resolver):
-        return PlainTextResponse("web resolver is not configured", status_code=503)
 
     held = False
     hold = None
     defer_release = False
     headers = getattr(request, "headers", None)
     try:
+        if not callable(resolver):
+            return PlainTextResponse("web resolver is not configured", status_code=503)
         try:
             endpoint, hold = await _resolve_upstream_endpoint(
                 resolver,
@@ -751,10 +763,18 @@ async def _proxy_http(
             async def _stream():
                 try:
                     async for chunk in upstream_resp.content.iter_any():
+                        # 账户在流进行期间被删除：之后的块不再写给客户端。
+                        if _proxied_account_revoked(channel, iam_user_id):
+                            logger.warning(
+                                "[WebProxy] stream to revoked account stopped agent=%s",
+                                agent_type,
+                            )
+                            break
                         yield chunk
                 finally:
                     await ctx.__aexit__(None, None, None)
                     await _release_web_runtime(channel, user_id, agent_type, hold)
+                    _unregister_proxied(channel, iam_user_id, request)
 
             defer_release = True
             response = StreamingResponse(_stream(), status_code=status)
@@ -785,6 +805,12 @@ async def _proxy_http(
             return PlainTextResponse("upstream timeout", status_code=504)
         finally:
             await ctx.__aexit__(None, None, None)
+        # 写出前复核：等上游应答期间账户被删除，应答内容不再交给客户端。
+        if _proxied_account_revoked(channel, iam_user_id):
+            logger.warning(
+                "[WebProxy] response to revoked account dropped agent=%s", agent_type,
+            )
+            return _revoked_account_response()
         response = Response(content=resp_body, status_code=status)
         # Upstream business headers are passed through (Set-Cookie included);
         # Content-Length is recomputed to match the bytes we actually send.
@@ -797,6 +823,9 @@ async def _proxy_http(
     finally:
         if held and not defer_release:
             await _release_web_runtime(channel, user_id, agent_type, hold)
+        # 流式响应的登记由 _stream 在流结束时摘除，其余路径在这里摘除。
+        if not defer_release:
+            _unregister_proxied(channel, iam_user_id, request)
 
 
 async def _handle_ws_proxy(app: FastAPI, websocket: WebSocket, *, tail: str) -> None:
@@ -822,7 +851,7 @@ async def _proxy_ws(
         query_user_id = _cookie_named(websocket.headers, WEB_PROXY_USER_COOKIE)
     auth_path = _full_request_path(str(websocket.url.path or ""), str(websocket.url.query or ""))
     try:
-        user_id, _session_token = await _resolve_web_proxy_identity(
+        user_id, _session_token, iam_user_id = await _resolve_web_proxy_identity(
             channel,
             path=auth_path,
             headers=websocket.headers,
@@ -838,15 +867,20 @@ async def _proxy_ws(
     if not user_id:
         await websocket.close(code=1008, reason="user_id is required")
         return
-    resolver = getattr(channel, "web_resolver", None)
-    if not callable(resolver):
-        await websocket.close(code=1013, reason="web resolver is not configured")
+    # 用户删除吊销：已删除账户的隧道不建立；登记保持到隧道结束。
+    if not _register_proxied(channel, iam_user_id, websocket):
+        logger.warning("[WebProxy] tunnel from revoked account refused agent=%s", agent_type)
+        await websocket.close(code=1008, reason="account revoked")
         return
+    resolver = getattr(channel, "web_resolver", None)
 
     held = False
     hold = None
     headers = getattr(websocket, "headers", None)
     try:
+        if not callable(resolver):
+            await websocket.close(code=1013, reason="web resolver is not configured")
+            return
         try:
             endpoint, hold = await _resolve_upstream_endpoint(
                 resolver,
@@ -925,7 +959,12 @@ async def _proxy_ws(
         await websocket.accept()
         tasks = [
             asyncio.create_task(_pump_starlette_to_upstream(websocket, ws_upstream)),
-            asyncio.create_task(_pump_upstream_to_starlette(ws_upstream, websocket)),
+            asyncio.create_task(
+                _pump_upstream_to_starlette(
+                    ws_upstream, websocket,
+                    blocked=lambda: _proxied_account_revoked(channel, iam_user_id),
+                )
+            ),
         ]
         try:
             _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -946,6 +985,7 @@ async def _proxy_ws(
     finally:
         if held:
             await _release_web_runtime(channel, user_id, agent_type, hold)
+        _unregister_proxied(channel, iam_user_id, websocket)
 
 
 async def _pump_starlette_to_upstream(
@@ -970,8 +1010,14 @@ async def _pump_starlette_to_upstream(
 async def _pump_upstream_to_starlette(
     src: aiohttp.ClientWebSocketResponse,
     dst: WebSocket,
+    *,
+    blocked: Callable[[], bool] | None = None,
 ) -> None:
     async for msg in src:
+        # 账户在隧道存续期间被删除：上游之后的消息不再转给客户端，隧道随之结束。
+        if blocked is not None and blocked():
+            logger.warning("[WebProxy] tunnel to revoked account stopped")
+            break
         if msg.type == aiohttp.WSMsgType.TEXT:
             await dst.send_text(msg.data)
         elif msg.type == aiohttp.WSMsgType.BINARY:
