@@ -606,6 +606,19 @@ def adjust_management_reports(
     reports = payload.get("reports")
     if not isinstance(reports, list):
         return payload
+    package_ids = {
+        str(report["package_id"]) for report in reports
+        if isinstance(report, dict) and report.get("status") == "SUCCESS" and report.get("package_id")
+    }
+    if not package_ids:
+        return payload
+    selected, bundles = store.selected_snapshot(package_ids)
+    by_bundle: dict[str, list[ExtensionBundleRecord]] = {}
+    member_ids: set[str] = set()
+    for bundle in bundles:
+        by_bundle.setdefault(bundle.bundle_id, []).append(bundle)
+        member_ids.update(member.package_id for member in bundle.members)
+
     failed_ids: set[str] = set()
     adjusted: list[Any] = []
     for report in reports:
@@ -613,7 +626,7 @@ def adjust_management_reports(
             adjusted.append(report)
             continue
         package_id = str(report.get("package_id") or "")
-        error = _report_mismatch(store, package_id)
+        error = _report_mismatch(selected.get(package_id), by_bundle.get(package_id, ()), package_id in member_ids)
         if not error:
             adjusted.append(report)
             continue
@@ -636,10 +649,9 @@ def adjust_management_reports(
     return result
 
 
-def _report_mismatch(store: ExtensionInstallState, package_id: str) -> str:
-    if not package_id:
-        return ""
-    bundles = [bundle for bundle in store.bundles() if bundle.bundle_id == package_id]
+def _report_mismatch(
+    record: ExtensionInstallRecord | None, bundles: Sequence[ExtensionBundleRecord], is_member: bool,
+) -> str:
     if len(bundles) == 1:
         bundle = bundles[0]
         if bundle.status == "uninstalling" and bundle.error:
@@ -649,12 +661,7 @@ def _report_mismatch(store: ExtensionInstallState, package_id: str) -> str:
         # Multi-version bundle: the reply carries no version, so do not guess
         # which tombstone produced a failure.
         return ""
-    record = store.get(package_id)
-    if (
-        record is None
-        or record.domain != DOMAIN_GATEWAY
-        or store.bundle_of(package_id) is not None
-    ):
+    if record is None or record.domain != DOMAIN_GATEWAY or is_member:
         return ""
     if record.status == "failed":
         return record.error or "package did not load"
@@ -663,6 +670,7 @@ def _report_mismatch(store: ExtensionInstallState, package_id: str) -> str:
     if record.status == "uninstalling":
         return record.error or "package uninstall did not finish"
     return ""
+
 
 def frontend_status(store: ExtensionInstallState, record: ExtensionBundleRecord | None) -> str:
     """Container state in the frontend vocabulary (enabled/partial/disabled/failed)."""

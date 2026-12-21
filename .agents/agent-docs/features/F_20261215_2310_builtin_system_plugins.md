@@ -24,6 +24,7 @@ files:
   - tests/unit_tests/gateway/extensions_v2/test_extension_workspace.py
   - tests/unit_tests/gateway/extensions_v2/test_gateway_package_management.py
   - tests/unit_tests/gateway/extensions_v2/test_management_sync.py
+  - tests/unit_tests/gateway/extensions_v2/test_package_events.py
   - tests/unit_tests/gateway/test_jiuwenswarm_compatibility_contract.py
   - tests/unit_tests/gateway/test_system_plugin_recovery_bundle.py
 designs: []
@@ -78,6 +79,12 @@ Gateway 启动
 - 首次运行时没有安装记录，按空列表处理。已有文件损坏或无法读取时，Gateway 停止本轮同步，避免误停正在运行的插件。
 - 检查工作区是否从别处复制而来时，Gateway 读取安装记录和运行报告都使用对应的文件锁。两个服务同时启动时，后拿到迁移锁的服务会重新检查安装记录中的目录。已有服务完成迁移就跳过，保留它刚写入的内置插件和冲突信息。
 - 恢复开关时，只用包含插件 ID 和版本的有效记录更新上次启用的版本。损坏的记录保留原样，其他插件可以正常恢复。
+
+### 2026-12-21：同一批管理回执使用同一份安装记录
+
+Web 和本地 CLI 在同步后调用 `adjust_management_reports()` 核对成功回执。原来逐条读取时，另一个宿主可能在两次读取之间切换版本，导致选中的版本与包状态来自不同时间。现在 `selected_snapshot()` 一次读取包、版本偏好和组合包成员关系，单包查询也使用相同的选择规则。下一批重新读取，不跨请求缓存。组合包有多个版本时，仍不根据缺少版本号的回执推断卸载失败。
+
+`test_package_events.py` 模拟两次读取间切换版本，验证批内结果一致、下一批可见新选择，没有待核对的包时不读文件。用 50 个独立 Gateway 包的成功回执对照 `40f23a8a8`，回执校正的台账读取从 200 次降为 1 次，静态台账下输出相同。
 
 ## 验证范围
 
