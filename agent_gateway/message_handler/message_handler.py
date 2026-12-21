@@ -3684,7 +3684,12 @@ class MessageHandler(ABC):
                     self._owner_terminal_streams.discard(request_id)
                     self._stream_processing_finished.discard(request_id)
             elif payload.get("is_processing") is False and payload.get("is_complete") is True:
-                if self._status_terminal_requests.is_duplicate(terminal_key):
+                # A Web Team round notice can precede the committed idle for the
+                # same request. Only the versioned status can settle the Web UI.
+                provisional = (
+                    msg.channel_id == "web" and event_type == "chat.processing_status" and revision is None
+                )
+                if self._status_terminal_requests.is_duplicate(terminal_key, provisional=provisional):
                     logger.debug(
                         "[MessageHandler] 丢弃重复权威终态: request_id=%s session_id=%s "
                         "app_scope=%s",
