@@ -5308,10 +5308,32 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                     app_ids.add(app_id)
         return app_ids
 
-    async def _cron_job_list(ws, req_id, params, session_id, user_id=None):
+    async def _cron_scope(ws, req_id, params, *, require_params=True):
+        """cron.job.* 的公共入口校验：controller 可用，params 需为对象。
+
+        两项都通过时返回 controller；任一不通过则已回错误响应并返回 ``None``。
+        ``list`` / ``meta`` 不校验 params。
+        """
         cc = _get_cron()
         if cc is None:
             await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+            return None
+        if require_params and not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return None
+        return cc
+
+    async def _cron_job_id(ws, req_id, params):
+        """取出并校验 job id；缺失时回 ``BAD_REQUEST`` 并返回 ``None``。"""
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+            return None
+        return job_id
+
+    async def _cron_job_list(ws, req_id, params, session_id, user_id=None):
+        cc = await _cron_scope(ws, req_id, params, require_params=False)
+        if cc is None:
             return
         raw = params if isinstance(params, dict) else {}
         # 总表和侧边栏不带项目编号，要这个人在每个项目下的任务。
@@ -5382,23 +5404,17 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"jobs": jobs})
 
     async def _cron_job_meta(ws, req_id, params, session_id):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params, require_params=False)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
         await channel.send_response(ws, req_id, ok=True, payload=await cc.job_metadata())
 
     async def _cron_job_get(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
         try:
             job = await _get_owned_cron_job(cc, job_id, user_id, params, ws=ws)
@@ -5411,12 +5427,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"job": job})
 
     async def _cron_job_create(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
             return
         try:
             if session_id:
@@ -5487,18 +5499,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
 
     async def _cron_job_update(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
-        job_id = str(params.get("id") or "").strip()
         patch = params.get("patch") or {}
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         if not isinstance(patch, dict):
             await channel.send_response(ws, req_id, ok=False, error="patch must be object", code="BAD_REQUEST")
             return
@@ -5555,16 +5562,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
 
     async def _cron_job_delete(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
         # proactive.tick job 由主动推荐开关自动创建/删除，禁止面板删除。
         try:
@@ -5600,18 +5602,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"deleted": True})
 
     async def _cron_job_toggle(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
-        job_id = str(params.get("id") or "").strip()
         enabled = params.get("enabled", None)
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         # 与 heartbeat toggle 一致：只接受真正的 JSON boolean。
         # bool({"not":"boolean"}) 为 True，会把禁用任务误启用（TC_SDS_CR_079）。
         if not isinstance(enabled, bool):
@@ -5644,18 +5641,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
 
     async def _cron_job_preview(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
-        job_id = str(params.get("id") or "").strip()
         count = params.get("count", 5)
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         try:
             if await _get_owned_cron_job(cc, job_id, user_id, params, ws=ws) is None:
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
@@ -5672,16 +5664,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
 
     async def _cron_job_run_now(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
         try:
             # 先取 job 拿 last_session_id（回退值），再触发 run_now 取 run_id
