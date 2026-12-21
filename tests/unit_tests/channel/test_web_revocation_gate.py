@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -474,8 +475,9 @@ def test_a_dropped_round_releases_its_request_trace() -> None:
     ws = _QueueWebSocket("/ws?user_id=alice", [])
     ws._web_revocation_uuid = ALICE
     released: list[tuple[str, int]] = []
-    operation = Any
-    operation.release_delivery = lambda **kwargs: released.append((kwargs["reason"], kwargs["count"]))  # type: ignore[attr-defined]
+    operation = SimpleNamespace(
+        release_delivery=lambda **kwargs: released.append((kwargs["reason"], kwargs["count"]))
+    )
     frame = _TraceFrame({"type": "event", "event": "chat.delta"}, operation)
 
     assert channel._filter_write_round(ws, [frame]) == []

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -131,6 +132,19 @@ async def _serve(
     await asyncio.wait_for(connection, timeout=5)
 
 
+async def _await_ack(ws: _Socket, timeout: float = 2.0) -> None:
+    """Wait until the connection acknowledgement has been written.
+
+    Tests clear ``ws.sent`` afterwards and assert on exactly what comes
+    next, so a fixed sleep would make them flaky on a loaded machine.
+    """
+    deadline = time.monotonic() + timeout
+    while not any(frame.get("event") == "connection.ack" for frame in ws.sent):
+        if time.monotonic() > deadline:
+            raise AssertionError(f"no connection.ack within {timeout}s")
+        await asyncio.sleep(0.005)
+
+
 async def _reply(runtime: ProtocolRuntime, ws: _Socket, req_id: str) -> None:
     """Deliver a reply to *ws* the way the router does, bypassing request lookup."""
     runtime._tui_request_outbound = lambda _msg: (ws, _msg)  # type: ignore[method-assign]
@@ -217,7 +231,7 @@ async def test_a_request_from_a_revoked_account_is_denied_before_any_handler() -
     runtime.register_local_handler("/tui", "test.echo", _handler)
     ws = _Socket()
     connection = await _connect(runtime, ws)
-    await asyncio.sleep(0.01)  # connection.ack is sent before the loop starts.
+    await _await_ack(ws)
     ws.sent.clear()
     gate.revoked.add(ALICE)
 
@@ -261,7 +275,7 @@ async def test_nothing_more_is_written_to_a_revoked_account() -> None:
     runtime = _runtime(gate)
     ws = _Socket()
     connection = await _connect(runtime, ws)
-    await asyncio.sleep(0.01)
+    await _await_ack(ws)
     ws.sent.clear()
     gate.revoked.add(ALICE)
 
@@ -292,7 +306,7 @@ async def test_a_live_account_still_receives_results_and_events() -> None:
     runtime = _runtime(gate)
     ws = _Socket()
     connection = await _connect(runtime, ws)
-    await asyncio.sleep(0.01)
+    await _await_ack(ws)
     ws.sent.clear()
 
     await _reply(runtime, ws, "r1")
@@ -309,7 +323,7 @@ async def test_an_unauthenticated_connection_is_never_blocked(gate: Any) -> None
     runtime = _runtime(gate, user_id=None)
     ws = _Socket()
     connection = await _connect(runtime, ws)
-    await asyncio.sleep(0.01)
+    await _await_ack(ws)
     ws.sent.clear()
 
     await _reply(runtime, ws, "r1")
@@ -329,7 +343,7 @@ async def test_a_malformed_frame_from_a_revoked_account_gets_no_reply() -> None:
     runtime = _runtime(gate)
     ws = _Socket()
     connection = await _connect(runtime, ws)
-    await asyncio.sleep(0.01)
+    await _await_ack(ws)
     ws.sent.clear()
     gate.revoked.add(ALICE)
 
@@ -392,7 +406,14 @@ async def test_no_connection_ack_is_sent_once_the_account_is_deleted() -> None:
     runtime.config.routes["/tui"].ws_channel.report_connect = lambda _ws: gate.revoked.add(ALICE)
 
     connection = await _connect(runtime, ws)
-    await asyncio.sleep(0.01)
+    # The hook that deletes the account runs right before the acknowledgement,
+    # and nothing yields in between: once the account is revoked the decision
+    # whether to acknowledge has been taken.
+    for _ in range(200):
+        if ALICE in gate.revoked:
+            break
+        await asyncio.sleep(0.005)
+    await asyncio.sleep(0)
 
     assert not any(frame.get("event") == "connection.ack" for frame in ws.sent)
     ws.incoming.put_nowait(None)
