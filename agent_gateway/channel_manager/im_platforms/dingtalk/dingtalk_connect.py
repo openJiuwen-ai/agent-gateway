@@ -1283,16 +1283,7 @@ class DingTalkChannel(BaseChannel):
             raise Exception("图片上传失败")
 
         msg_param = json.dumps({"photoURL": media_id})
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleImageMsg",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleImageMsg", msg_param)
 
     async def _send_audio(self, request: DingTalkMessageSendRequest) -> None:
         """发送音频消息"""
@@ -1301,16 +1292,7 @@ class DingTalkChannel(BaseChannel):
             raise Exception("音频上传失败")
 
         msg_param = json.dumps({"mediaId": media_id})
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleAudio",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleAudio", msg_param)
 
     async def _send_video(self, request: DingTalkMessageSendRequest) -> None:
         """发送视频消息"""
@@ -1322,16 +1304,7 @@ class DingTalkChannel(BaseChannel):
             "videoMediaId": media_id,
             "videoType": "mp4"
         })
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleVideo",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleVideo", msg_param)
 
     async def _send_file(self, request: DingTalkMessageSendRequest) -> None:
         """发送文件消息
@@ -1360,16 +1333,7 @@ class DingTalkChannel(BaseChannel):
             "fileType": ext,
         })
 
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleFile",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleFile", msg_param)
         logger.info(f"[DingTalk] 文件发送成功: {request.file_name} -> {request.chat_id}")
 
     async def _send_file_notification(self, request: DingTalkFileNotificationRequest) -> None:
@@ -1406,16 +1370,7 @@ class DingTalkChannel(BaseChannel):
             "title": "文件通知",
             "text": markdown_content,
         })
-        await self._send_media_message(
-            DingTalkMediaMessageRequest(
-                token=request.token,
-                chat_id=request.chat_id,
-                conversation_type=request.conversation_type,
-                open_conversation_id=request.open_conversation_id,
-                msg_key="sampleMarkdown",
-                msg_param=msg_param,
-            )
-        )
+        await self._send_media_with_key(request, "sampleMarkdown", msg_param)
 
     async def _send_media_message(self, request: DingTalkMediaMessageRequest) -> None:
         """发送媒体消息"""
@@ -1432,6 +1387,24 @@ class DingTalkChannel(BaseChannel):
         response = await self._http.post(url, json=data, headers=headers)
         if response.status_code != 200:
             raise Exception(f"发送失败: {response.text}")
+
+    async def _send_media_with_key(
+        self,
+        request: DingTalkImageSendRequest | DingTalkMessageSendRequest | DingTalkFileNotificationRequest,
+        msg_key: str,
+        msg_param: str,
+    ) -> None:
+        """按 msgKey 发送富媒体消息，复用请求中的 token 与会话信息。"""
+        await self._send_media_message(
+            DingTalkMediaMessageRequest(
+                token=request.token,
+                chat_id=request.chat_id,
+                conversation_type=request.conversation_type,
+                open_conversation_id=request.open_conversation_id,
+                msg_key=msg_key,
+                msg_param=msg_param,
+            )
+        )
 
     # ==================== 兜底文件发送 ====================
 
