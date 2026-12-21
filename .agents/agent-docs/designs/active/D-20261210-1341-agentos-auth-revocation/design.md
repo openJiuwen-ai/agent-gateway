@@ -274,7 +274,7 @@ stateDiagram-v2
 | 记录契约修订 | `auth_revocation/event.py`、`service.py`；S/F 文档 | 已合入的解析和订阅改为 5.2 的定稿契约：分两层键的四字段记录，按 `scope` 分派，不合法的记录跳过并告警，`sandbox` 记录按键去重 | 依赖 PR1。替身验证两种 scope、跳过与去重 |
 | PR4 写出屏障与 TUI | `base_ws_channel.py` 写出前检查、`outbound.py` 回写目标检查、`protocol_runtime.py` TUI 补存 UUID 并接线 | 写出到网络前查失效丢弃；TUI 认证后保留 UUID 并同样登记、阻断 | 依赖 PR3。替身验证排队数据丢弃、持续流与空闲连接 |
 | PR5 web_proxy 接线 | `web_proxy_connect.py`、`web_proxy_listen.py` | 被代理的请求与隧道在鉴权后按 IAM UUID 登记（`retain/release`），转发前复核；HTTP 应答、流式写出、隧道转发期间账户被删除时不再把内容交给客户端 | 依赖 PR4。替身验证登记与释放、403 与 1008 拒绝、流与隧道的停止 |
-| PR6 关闭动作 | `connections.py` 增加 `revoke(uuid)` 关闭执行器；`on_revoke` 接线 | `on_revoke` 从 `_no_op` 改为：标记后按索引取连接，锁外逐个 `close(code=1008)`；幂等合并 | 依赖 PR5。替身验证 1008 关闭、幂等、失败不回滚标记 |
+| PR6 关闭动作 | `auth_revocation/close.py`；复用 4.2a 的连接索引 | 关闭执行器：按索引取连接，逐个 `close(code=1008)`；没有关闭方法的登记对象跳过；失败或超过 5 秒只告警，不回滚失效标记；提供 `on_revoke` 回调工厂，交给订阅的时机在装配批 | 依赖 PR5。替身验证 1008 关闭、失败与超时隔离、回调按账户关闭 |
 | PR7 定时任务清理 | `auth_revocation/` 新增 cron 清理协程；`CronController` | `on_revoke` 扩展：`list_jobs(user_id=)` → 逐个 `delete_job(skip_ownership=True, delete_sessions=True)` + `finish_cancelled_session_runs` 取消在途 | 依赖 PR6。替身验证按归属删除、幂等、空操作 |
 | PR8 实例停止 | `auth_revocation/` 新增实例停止执行器；复用 `ManagedRouter.delete_agent` | `sandbox` 记录：停止 `agent_type` 对应的实例；`user` 记录：停止该用户全部类型的实例。调用 `delete_agent(user_name, agent_type)`，不传空闲超时即强制停止并释放沙箱、注销注册；不核对实例归属；失败最多 3 次重试后告警；停止在后台执行，不占用记录处理 | 依赖记录契约修订和 PR7。替身验证两种 scope、重试与告警 |
 | PR9 应用装配 | `application/services.py`、`application/single.py`；配置 | 启动装配订阅（监听前 `wait_until_ready`）、关停对称；etcd 端点随 `gateway.cron.etcd_endpoints`；启用开关（默认关）；暂停超 30 秒 1013/503；用户文档 | 依赖 PR8。与管理面和客户端联调：1008 之后客户端清凭据，1013 之后客户端保留凭据退避重连 |
