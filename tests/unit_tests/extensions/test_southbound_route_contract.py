@@ -139,8 +139,11 @@ def test_every_protocol_route_is_resolvable_by_gateway(enterprise_edition):
     for method, expected in sorted(declared.items()):
         if method in _DEPRECATED_PROTOCOL_ROUTES:
             continue
+        # team.list 额外有目录态 GET /teams（params 无 session_id 时），协议表只
+        # 登记会话态；对拍会话态时显式给业务 session_id。
+        params = {"session_id": "contract-probe"} if method == "team.list" else None
         try:
-            actual = _lookup_route(method, is_stream=False)
+            actual = _lookup_route(method, is_stream=False, params=params)
         except HttpMethodNotHandled:
             missing.append(method)
             continue
