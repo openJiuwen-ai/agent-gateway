@@ -724,6 +724,63 @@ def test_adjust_management_reports_marks_a_failed_gateway_copy(tmp_path: Path) -
     assert adjusted["installed_packages"] == []
 
 
+def test_management_reports_share_one_version_choice_per_batch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    record = {"package_id": "demo", "domain": "gateway", "active": False}
+    packages = [
+        dict(record, version="2", status="failed", error="not loaded"), dict(record, version="10"),
+        dict(record, package_id="other", version="1", active=True),
+    ]
+    reads: list[str] = []
+
+    def read() -> dict[str, Any]:
+        # Another host selects version 10 after the first snapshot.
+        selected = "10" if reads else "2"
+        reads.append(selected)
+        return {"schema_version": 2, "packages": packages, "last_active_version": {"demo": selected}}
+
+    monkeypatch.setattr(store.shared, "read", read)
+    payload = {
+        "reports": [{"package_id": key, "status": "SUCCESS"} for key in ("demo", "other", "demo")],
+        "installed_packages": [{"package_id": "demo"}, {"package_id": "other"}],
+    }
+
+    adjusted = containers.adjust_management_reports(store, payload)
+    assert [item["status"] for item in adjusted["reports"]] == ["FAILED", "SUCCESS", "FAILED"]
+    assert adjusted["installed_packages"] == [{"package_id": "other"}]
+    assert containers.adjust_management_reports(store, payload) is payload
+    assert reads == ["2", "10"]
+
+
+def test_management_reports_preserve_legacy_selection_and_bundle_exclusions(tmp_path: Path) -> None:
+    store = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    failed = ExtensionInstallRecord("demo", "2", "user", domain="gateway", status="failed", installed_at="2026-02")
+    store.upsert_many([
+        failed, replace(failed, version="10", installed_at="2026-01", status="active"),
+        replace(failed, package_id="member"), replace(failed, package_id="peer", domain="agentserver"),
+    ])
+    bundle = ExtensionBundleRecord(
+        "suite", "1", "user", members=(ExtensionBundleMember("member", "2", "gateway"),),
+        status="uninstalling", error="locked",
+    )
+    store.upsert_bundle(bundle)
+    store.upsert_bundle(replace(bundle, version="2"))
+    payload = {"reports": [{"package_id": key, "status": "SUCCESS"} for key in ("demo", "member", "peer", "suite")]}
+
+    adjusted = containers.adjust_management_reports(store, payload)
+    assert adjusted["reports"][0]["error"]["message"] == "package did not load"
+    assert adjusted["reports"][1:] == payload["reports"][1:]
+
+
+def test_management_reports_skip_read_without_a_successful_package(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ExtensionInstallState.for_install_dir(tmp_path / "extension_pkgs")
+    monkeypatch.setattr(store.shared, "read", lambda: pytest.fail("unexpected install state read"))
+    payload = {"reports": [None, {"status": "SUCCESS"}, {"status": "FAILED", "package_id": "demo"}]}
+    assert containers.adjust_management_reports(store, payload) is payload
+
+
 def test_adjust_management_reports_ignores_bundle_members(tmp_path: Path) -> None:
     install_dir = tmp_path / "extension_pkgs"
     store = ExtensionInstallState.for_install_dir(install_dir)
