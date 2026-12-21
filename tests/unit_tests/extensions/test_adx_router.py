@@ -2,6 +2,7 @@
 """Gateway business routing over public ADX Environment lifecycle APIs."""
 import asyncio
 import base64
+import inspect
 import json
 import tempfile
 from types import SimpleNamespace
@@ -617,7 +618,8 @@ async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch
         assert SouthboundAgentClient in ManagedRouter.__bases__
         assert ManagedRouter in AdxRouterClient.__bases__
         assert SouthboundAgentClient not in AdxRouterClient.__bases__
-        assert '_router' not in vars(client)
+        missing = object()
+        assert inspect.getattr_static(client, '_router', missing) is missing
         assert '__getattr__' not in vars(AdxRouterClient)
     finally:
         await loaded[0].shutdown()
