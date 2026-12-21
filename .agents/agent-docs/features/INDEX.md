@@ -20,16 +20,21 @@ generated: true
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
+| [config/enterprise/tables](#module-config-enterprise-tables) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
+| [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2](#module-extensions_v2) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
+| [southbound/control](#module-southbound-control) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
+| [storage_assembly](#module-storage_assembly) |
 
 <a id="module-application"></a>
 
@@ -64,6 +69,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261207_1141_ag_ui_default_access](F_20261207_1141_ag_ui_default_access.md) | F | AG-UI 默认启用与开放跨域访问 | Yukuan Jia | 无独立 D：本次是现有 AG-UI 入口默认行为的小范围修正，没有独立设计文档。 |
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-channel_manager-web"></a>
 
@@ -75,6 +81,7 @@ generated: true
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261217_1211_gateway_web_outbound_flow_control](F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-common"></a>
 
@@ -83,6 +90,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
+
+<a id="module-config-enterprise-tables"></a>
+
+## config/enterprise/tables
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-cron"></a>
 
@@ -108,6 +123,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261218_1121_effective-config-ttl](F_20261218_1121_effective-config-ttl.md) | F | 企业生效配置缓存按写入时间回收过期项 | mingo007 | 无独立 D：单模块内部重构，沿用已有 TTL、并发查询与失效语义。 |
 
+<a id="module-enterprise-user_plane_auth"></a>
+
+## enterprise/user_plane_auth
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
 <a id="module-extensions-agentos"></a>
 
 ## extensions/agentos
@@ -124,6 +147,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-extensions_v2"></a>
 
@@ -141,6 +165,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-routing"></a>
 
@@ -150,6 +175,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261204_0931_agentos_workspace_affinity](F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261217_1211_gateway_web_outbound_flow_control](F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
 
 <a id="module-scripts-gateway_perf"></a>
 
@@ -159,6 +185,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261210_1117_gateway_forwarding_perf](F_20261210_1117_gateway_forwarding_perf.md) | F | Gateway 转发压测工具实施记录 | Yoggaboomin | [D-20261210-0927-gateway-forwarding-perf](../designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) |
 
+<a id="module-southbound-control"></a>
+
+## southbound/control
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
 <a id="module-southbound-orchestration"></a>
 
 ## southbound/orchestration
@@ -166,3 +200,19 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1705_agentos-instance-admission](F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](../designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+
+<a id="module-southbound-orchestration-delegated"></a>
+
+## southbound/orchestration/delegated
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |
+
+<a id="module-storage_assembly"></a>
+
+## storage_assembly
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261218_1455_ag-ui-shared-thread-store](F_20261218_1455_ag-ui-shared-thread-store.md) | F | AG-UI 共享线程存储与跨副本续跑 | Yukuan Jia | [D-20261218-1209-ag-ui-shared-thread-store](../designs/active/D-20261218-1209-ag-ui-shared-thread-store/design.md) |

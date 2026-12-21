@@ -214,6 +214,30 @@ _LOGIN_EXPIRED_LOG_WINDOW_S = 60.0
 _login_expired_log_last: dict[str, float] = {}
 
 
+def _session_model_lookup_identity(env: "E2AEnvelope") -> dict[str, Any]:
+    """Keep AG-UI's internal session.get_metadata on the verified chat.send route."""
+    from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
+
+    lookup: dict[str, Any] = {"user_id": str(getattr(env, "user_id", "") or "").strip() or None}
+    if getattr(env, "channel", None) != "ag-ui" or not user_plane_enabled():
+        return lookup
+
+    from agent_gateway.common.request_identity import (
+        USER_GROUPS_METADATA_KEY, build_message_metadata, web_routing_identity,
+    )
+
+    # Copy the tenant and membership only. Never forward credentials or app state.
+    context = env.channel_context or {}
+    identity = web_routing_identity(context)
+    groups = context.get(USER_GROUPS_METADATA_KEY)
+    lookup["route_metadata"] = build_message_metadata(
+        user_id=lookup["user_id"],
+        routing={key: identity[key] for key in ("group_id", "bot_id") if key in identity},
+        extra={USER_GROUPS_METADATA_KEY: dict(groups)} if isinstance(groups, dict) else None,
+    )
+    return lookup
+
+
 def _login_expired_log_allowed(session_id: str) -> bool:
     """Whether the login-expired hint may be logged now for ``session_id``."""
     key = session_id or ""
@@ -5672,7 +5696,8 @@ class MessageHandler(ABC):
         )
 
     async def _effective_session_model(
-        self, session_id: str, params: dict[str, Any], user_id: str | None = None
+        self, session_id: str, params: dict[str, Any], user_id: str | None = None,
+        *, route_metadata: dict[str, Any] | None = None,
     ) -> str | None:
         """返回会话生效模型名；``None`` 表示读取失败（未知），空串表示明确无模型。
 
@@ -5703,6 +5728,7 @@ class MessageHandler(ABC):
                 PROVIDER_DOMAIN_SESSION_METADATA
             ).get_session_metadata_async(
                 session_id, cache_bust=True, enable_writeback=False, user_id=user_id,
+                **({"metadata": route_metadata} if route_metadata is not None else {}),
             )
         except SessionMetadataRemoteUnavailable:
             # 传输失败≠读为空：模型未知，调用方应跳过登录提示判定
@@ -5750,7 +5776,7 @@ class MessageHandler(ABC):
 
             owner = await self._session_login_bindings.lookup(session_id)
             effective_model = await self._effective_session_model(
-                session_id, params, user_id=str(getattr(env, "user_id", "") or "").strip() or None,
+                session_id, params, **_session_model_lookup_identity(env),
             )
             if effective_model is None:
                 # 模型未知（传输失败）：不下登录结论，放行本条

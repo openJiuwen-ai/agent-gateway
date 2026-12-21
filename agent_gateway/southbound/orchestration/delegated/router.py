@@ -724,13 +724,19 @@ class DelegatedRouter(SouthboundAgentClient):
         session_id, group_id, bot_id, request_id, user_id = identity_from_envelope(
             envelope, authorized_identity=authorized_identity,
         )
-        base_url, route_id = await self._route_with_retry(
-            session_id=session_id,
-            group_id=group_id,
-            bot_id=bot_id,
-            request_id=request_id,
-            user_id=user_id,
-        )
+        try:
+            base_url, route_id = await self._route_with_retry(
+                session_id=session_id,
+                group_id=group_id,
+                bot_id=bot_id,
+                request_id=request_id,
+                user_id=user_id,
+            )
+        except (Exception, asyncio.CancelledError) as exc:
+            # Preserve the original exception, including cancellation, for all
+            # callers. Never mark a reroute after an attempted HTTP dispatch.
+            setattr(exc, "_gateway_initial_route_id", request_id)
+            raise
         yielded = 0
         try:
             async for chunk in self._stream_with_touch(

@@ -53,12 +53,21 @@ class RouteError(Exception):
         self.status_code = status_code
 
 
+def initial_route_failed(error: BaseException, request_id: str) -> bool:
+    """Only the first lookup for this exact stream proves that no host was contacted."""
+    return bool(request_id) and getattr(error, "_gateway_initial_route_id", None) == request_id
+
+
 class RetryableRouteError(RouteError):
     """编排可用同一 ``request_id`` 再调 ``route``。"""
 
 
 class FatalRouteError(RouteError):
     """参数错 / 无配置，不要重试。"""
+
+
+class AgentAdmissionError(FatalRouteError):
+    """Agent authorization stopped the request before any host dispatch."""
 
 
 class RuntimeTargetControl:

@@ -30,11 +30,12 @@
 
 ### 上游入口
 
-AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 后，预检和运行请求均使用 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 校验来源。[AG-UI 接入指南](../AG-UI.md)
+AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 后，预检和运行请求均使用 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 校验来源。企业 runtime 部署须在每轮提供平台会话、组织和 Agent 信息，详见[企业版用户面认证](../AG-UI.md#企业版用户面认证)。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel 绑定地址 |
+| `AGENT_GATEWAY_AG_UI_STORE_BACKEND` | `auto` | 启动时选择 `auto`、`db` 或 `sqlite`。个人版使用原 SQLite 文件。企业版自动跟随 Gateway 数据库，分布式、主备或多副本须共享 MariaDB 或 PostgreSQL，配置错误时拒绝启动。首次切换不自动导入本地线程。 |
 | `WEB_PORT` | `19000` | WebChannel 端口 |
 | `WEB_PATH` | `/ws` | WebChannel WebSocket 路径 |
 | `WEB_WS_PERMESSAGE_DEFLATE` | 关闭 | 网关 WebSocket 是否启用 permessage-deflate 帧压缩。压缩需对每帧做 zlib，内网 / 单机部署下 CPU 开销大于带宽收益，因此默认关闭；公网弱网部署可设为 `1` 开启 |

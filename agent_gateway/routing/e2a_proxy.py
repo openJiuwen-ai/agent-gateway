@@ -36,6 +36,7 @@ from agent_gateway.common.request_identity import apply_routing_metadata
 from agent_gateway.telemetry import bind_request_trace, current_request_trace, ensure_request_trace, start_request_trace
 from agent_gateway.trace_context import trace_context_from_headers
 from agent_gateway.routing.agent_client import DuplicateRequestIdError
+from agent_gateway.southbound.control.runtime import AgentAdmissionError
 from agent_gateway.routing.agent_request_timeout import (
     AGENT_SERVER_TIMEOUT_CODE,
     AGENT_SERVER_TIMEOUT_ERROR,
@@ -307,6 +308,7 @@ async def fetch_agent_unary(
     label: str = DEFAULT_PROXY_LABEL,
     timeout_seconds: float | None = None,
     metadata: dict[str, Any] | None = None,
+    report_admission_status: bool = False,
 ) -> tuple[bool, dict[str, Any]]:
     """向目标 AgentServer 发起一次 unary E2A 请求，返回 ``(ok, payload)``。
 
@@ -314,6 +316,7 @@ async def fetch_agent_unary(
     需要消费 AgentServer 结果后自行决策的桥接场景（如 Git watch 快照计算）
     使用。目标 AgentServer 不可达/超时/失败时返回 ``(False, {error, code})``；
     失败 payload 自带整数 ``status`` 时一并转发。
+    仅显式请求 ``report_admission_status`` 的入口区分路由前的权限拒绝和依赖故障。
     """
     if _agent_unavailable(agent_client):
         return False, {
@@ -365,6 +368,12 @@ async def fetch_agent_unary(
                 exc.request_id,
             )
             return False, {"error": str(exc), "code": SERVICE_UNAVAILABLE_CODE}
+        except AgentAdmissionError as exc:
+            if not report_admission_status:
+                return False, {"error": str(exc), "code": SERVICE_UNAVAILABLE_CODE}
+            if exc.code == "FORBIDDEN":
+                return False, {"error": "Agent access denied", "code": exc.code, "status": 403}
+            return False, {"error": "Agent admission unavailable", "code": SERVICE_UNAVAILABLE_CODE, "status": 503}
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "[%s] %s 转发失败: request_id=%s error=%s",
