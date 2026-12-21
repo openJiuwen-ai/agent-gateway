@@ -162,6 +162,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261209_1436_enterprise_export_download](channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
+| [B_20261221_1122_team-catalog-quota-deleted-session](southbound/B_20261221_1122_team-catalog-quota-deleted-session.md) | B | 企业版团队目录态 team.list 被网关亲和号带入会话分支 | zmingh | 无独立 D：无独立 D，跨两仓定点修复；Worker 侧分发与生命周期守卫见 jiuwenswarm B_20261221_1122_team-catalog-quota-deleted-session。 |
 
 <a id="module-southbound-orchestration"></a>
 
