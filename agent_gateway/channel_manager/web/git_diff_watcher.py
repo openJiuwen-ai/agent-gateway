@@ -286,6 +286,25 @@ class GitDiffWatcherRegistry:
         self.commit_initial_summary(watch_id, status_dict)
         return watch
 
+    def _owned_watch(
+        self,
+        watch_id: str,
+        expected_ws: Any = None,
+        expected_project_id: str | None = None,
+    ) -> GitDiffWatch | None:
+        """返回存在且归属匹配的 watch,调用方需持有 ``_lock``。
+
+        ``expected_ws`` / ``expected_project_id`` 非空时校验归属,不匹配按不存在处理。
+        """
+        watch = self._watches.get(watch_id)
+        if watch is None:
+            return None
+        if expected_ws is not None and watch.ws is not expected_ws:
+            return None
+        if expected_project_id is not None and watch.project_id != expected_project_id:
+            return None
+        return watch
+
     async def remove_watch(
         self,
         watch_id: str,
@@ -300,10 +319,8 @@ class GitDiffWatcherRegistry:
         ``expected_ws`` 非空时校验 watch 归属,不匹配按不存在处理。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
                 return None
             if scope == "all":
                 self._remove_watch_internal(watch_id)
@@ -335,15 +352,8 @@ class GitDiffWatcherRegistry:
         交叉项目订阅导致首次快照与后续事件错配。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws, expected_project_id)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
-                return None
-            if (
-                expected_project_id is not None
-                and watch.project_id != expected_project_id
-            ):
                 return None
             watch.files_source = source
             watch.last_files_fingerprint = ""
@@ -361,15 +371,8 @@ class GitDiffWatcherRegistry:
     ) -> GitDiffFilesState | None:
         """Capture files subscription state before a tentative update."""
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws, expected_project_id)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
-                return None
-            if (
-                expected_project_id is not None
-                and watch.project_id != expected_project_id
-            ):
                 return None
             return GitDiffFilesState(
                 files_source=watch.files_source,
@@ -389,10 +392,8 @@ class GitDiffWatcherRegistry:
         ``update_files_with_restore``,内部自动管理 snapshot/restore。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws)
             if watch is None:
-                return
-            if expected_ws is not None and watch.ws is not expected_ws:
                 return
             watch.files_source = state.files_source
             watch.last_files_fingerprint = state.last_files_fingerprint
@@ -465,15 +466,8 @@ class GitDiffWatcherRegistry:
         交叉项目订阅导致首次快照与后续事件错配。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws, expected_project_id)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
-                return None
-            if (
-                expected_project_id is not None
-                and watch.project_id != expected_project_id
-            ):
                 return None
             watch.detail_source = source
             watch.detail_files = set(files)
@@ -491,15 +485,8 @@ class GitDiffWatcherRegistry:
     ) -> GitDiffDetailState | None:
         """Capture detail subscription state before a tentative update."""
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws, expected_project_id)
             if watch is None:
-                return None
-            if expected_ws is not None and watch.ws is not expected_ws:
-                return None
-            if (
-                expected_project_id is not None
-                and watch.project_id != expected_project_id
-            ):
                 return None
             return GitDiffDetailState(
                 detail_source=watch.detail_source,
@@ -520,10 +507,8 @@ class GitDiffWatcherRegistry:
         ``update_detail_with_restore``,内部自动管理 snapshot/restore。
         """
         async with self._lock:
-            watch = self._watches.get(watch_id)
+            watch = self._owned_watch(watch_id, expected_ws)
             if watch is None:
-                return
-            if expected_ws is not None and watch.ws is not expected_ws:
                 return
             watch.detail_source = state.detail_source
             watch.detail_files = set(state.detail_files)
