@@ -8,7 +8,6 @@ import hashlib
 import json
 import logging
 import os
-import sqlite3
 from collections.abc import Awaitable, Callable
 from typing import Any, TypeVar
 
@@ -140,6 +139,24 @@ class DbThreadStore:
             revision=0, updated_at=func.now(),
         )
 
+    async def _insert_run(self, conn: AsyncConnection, **values: str) -> None:
+        runs = self._runs
+        if self._engine.dialect.name == "sqlite":
+            # pysqlite3 may report only SQLITE_CONSTRAINT. Target the run key
+            # explicitly so other integrity failures still abort the request.
+            stmt = sqlite.insert(runs).values(**values, created_at=func.now())
+            result = await conn.execute(stmt.on_conflict_do_nothing(index_elements=[runs.c.run_key]))
+            if result.rowcount == 0:
+                raise _RunConflict
+            return
+
+        try:
+            await conn.execute(runs.insert().values(**values, created_at=func.now()))
+        except IntegrityError as exc:
+            if _error_code(exc) not in {"23505", "1062"}:
+                raise
+            raise _RunConflict from exc
+
     async def claim(self, key: ThreadKey, run_id: str) -> Claim:
         identity = _thread_identity(key)
         thread_key = _digest(identity)
@@ -155,15 +172,10 @@ class DbThreadStore:
             await conn.execute(self._insert_if_absent(thread_key, identity))
             snapshot, active = await self._read(conn, identity, lock=True)
             ensure_available(snapshot, active)
-            try:
-                await conn.execute(runs.insert().values(
-                    run_key=run_key, thread_key=thread_key, run_id_json=run_id_json,
-                    request_id=request_id, created_at=func.now(),
-                ))
-            except IntegrityError as exc:
-                if _error_code(exc) not in {"23505", "1062", str(sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY)}:
-                    raise
-                raise _RunConflict from exc
+            await self._insert_run(
+                conn, run_key=run_key, thread_key=thread_key, run_id_json=run_id_json,
+                request_id=request_id,
+            )
             result = await conn.execute(threads.update().where(
                 threads.c.thread_key == thread_key, threads.c.active_request_id.is_(None),
             ).values(

@@ -4,6 +4,7 @@
 
 import asyncio
 import json
+import sqlite3
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call
@@ -17,7 +18,7 @@ from fastapi import FastAPI
 pytest.importorskip("openjiuwen_runtime.foundation.db")
 from openjiuwen_runtime.foundation.db import SQLiteHandler, sqlalchemy_handler
 from sqlalchemy import event
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm import DeclarativeBase
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
@@ -415,6 +416,23 @@ class TestSqliteDbStore(DbStoreContract):
             await stores[1].load(key)
         with pytest.raises(StorageUnavailableError):
             await stores[1].claim(key, "other")
+
+    async def test_duplicate_run_without_sqlite_extended_error_codes(self, stores, key, monkeypatch):
+        # pysqlite3 does not export the stdlib's extended constraint constants.
+        monkeypatch.delattr(sqlite3, "SQLITE_CONSTRAINT_PRIMARYKEY", raising=False)
+        owner = await stores[0].claim(key, "run")
+        await stores[0].save(owner, owner.snapshot, release=True)
+        await assert_conflict(stores[1], key, "run", "DUPLICATE_RUN")
+        assert await stores[0].load(key) == (owner.snapshot, None)
+
+    async def test_unrelated_unique_constraint_is_not_a_duplicate_run(self, handlers, stores, key):
+        owner = await stores[0].claim(key, "first")
+        await stores[0].save(owner, owner.snapshot, release=True)
+        async with handlers[0].get_engine().begin() as conn:
+            await conn.exec_driver_sql("CREATE UNIQUE INDEX test_unique_thread ON ag_ui_runs (thread_key)")
+        with pytest.raises(IntegrityError):
+            await stores[1].claim(key, "second")
+        assert await stores[0].load(key) == (owner.snapshot, None)
 
     async def test_run_key_mismatch_is_not_a_duplicate(self, handlers, stores, key):
         owner = await stores[0].claim(key, "run")

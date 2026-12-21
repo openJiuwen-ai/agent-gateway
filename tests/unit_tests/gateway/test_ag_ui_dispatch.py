@@ -161,14 +161,11 @@ async def test_interrupted_first_route_is_not_a_host_execution(pending, gateways
 
 @pytest.mark.parametrize("reroute", [False, True])
 async def test_failure_after_first_dispatch_still_requires_confirmed_stop(pending, gateways, reroute):
-    calls = []
+    failure = httpx.ConnectError("connect failed") if reroute else httpx.ReadError("lost reply")
+    read_chunk = AsyncMock(side_effect=failure)
 
     async def broken_stream(env, **kwargs):
-        calls.append(env.method)
-        if reroute:
-            raise httpx.ConnectError("connect failed")
-        raise httpx.ReadError("lost reply")
-        yield  # pragma: no cover
+        yield await read_chunk(env.method)
 
     pending.pod.send_request_stream = broken_stream
     routes = [pending.target, pending.target]  # history and first chat
@@ -177,7 +174,7 @@ async def test_failure_after_first_dispatch_still_requires_confirmed_stop(pendin
     routes.append(RetryableRouteError("cancel unavailable", code="NO_POD_AVAILABLE"))
     pending.manager.route.side_effect = routes
     assert decode(await _post(pending.app, pending.payload))[-1]["type"] == "RUN_ERROR"
-    assert calls == ["chat.send"]
+    read_chunk.assert_awaited_once_with("chat.send")
     assert pending.manager.route.await_count == len(routes)
     snapshot, owner = await gateways.stores[0].load(pending.key)
     assert owner and snapshot["blocked"] and snapshot["pending"] == pending.before["pending"]

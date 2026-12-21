@@ -47,6 +47,14 @@ designs: [D-20261218-1209-ag-ui-shared-thread-store]
 
 `test_ag_ui_assembly.py` 覆盖环境配置、仅文件声明、Redis 降级、单副本和副本数缺失，另验证企业单机和个人版可以继续使用本地文件。
 
+## SQLite 驱动差异导致重复运行判定失败
+
+流水线使用 `pysqlite3-binary` 替代标准库 `sqlite3`。重复登记运行号时，驱动没有导出 `SQLITE_CONSTRAINT_PRIMARYKEY`，读取该常量触发的 `AttributeError` 掩盖了原始约束异常。本地复现时驱动仅返回通用约束错误码 19，无法据此确定冲突列。
+
+SQLite 登记运行号时使用 `ON CONFLICT (run_key) DO NOTHING`。若未插入记录，先回滚，再核对已有记录的线程和原始运行号。只有两者一致才返回 `DUPLICATE_RUN`。其他唯一约束异常继续向上传递。PostgreSQL 和 MySQL 系列保留原有错误码判断。
+
+用 `pysqlite3` 在修复前复现流水线的 6 项失败，修复后逐项通过。`test_ag_ui_db_store.py` 补充了缺少扩展常量和其他列唯一约束冲突两项回归。`test_ag_ui_dispatch.py` 在读取流时模拟异常，验证响应丢失和重选路失败时均只尝试一次 `chat.send`，且保留待办和占用。
+
 ## 兼容性
 
 个人版 SQLite 工作线程已开始写入时，上层再次取消也须等待写入完成再清理。企业 AG-UI 显式请求区分权限拒绝和依赖不可用，既有 WebChannel 的 `session.archive` 继续返回原错误码和响应体。详见[实施与验证记录](../../features/F_20261218_1455_ag-ui-shared-thread-store.md)。
