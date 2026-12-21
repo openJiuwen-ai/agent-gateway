@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 import time
 from abc import ABC
 from dataclasses import dataclass, replace
@@ -4434,6 +4435,33 @@ class MessageHandler(ABC):
         # 企业版 cron 执行页只订 /live，不挂会话 WS；send_file 的 chat.file
         # 若只进 WebChannel 会被丢掉。旁路抄进 CronLiveBus。
         self._mirror_cron_live_file_push(out)
+        # 同一帧同时累计本会话的产物项：会话轮完成通知的产物条数来源
+        # （send_file 走旁路推送，流式收尾读不到）。按会话键累计——
+        # 旁路帧带的是 AgentServer 回合 id，与流收尾的请求 id 不同空间，
+        # 而会话 id 两端一致，且与通知合并键 (source, session_id) 同构。
+        if isinstance(chunk.payload, dict) and str(
+            chunk.payload.get("event_type") or ""
+        ) == "chat.file":
+            push_sid = str(
+                session_id
+                or chunk.payload.get("session_id")
+                or ""
+            ).strip()
+            if push_sid:
+                turn_files = getattr(self, "_session_turn_files", None)
+                if turn_files is None:
+                    turn_files = {}
+                    setattr(self, "_session_turn_files", turn_files)
+                bucket = turn_files.setdefault(push_sid, [])
+                push_files = chunk.payload.get("files")
+                if isinstance(push_files, list) and push_files:
+                    bucket.extend(f for f in push_files if isinstance(f, dict))
+                else:
+                    bucket.append(dict(chunk.payload))
+                # 防泄漏：只保留最近一批会话的桶（终态通知消费后即弹出）。
+                if len(turn_files) > 200:
+                    for stale_sid in list(turn_files.keys())[: len(turn_files) - 100]:
+                        turn_files.pop(stale_sid, None)
         await self.publish_robot_messages(out)
         if isinstance(chunk.payload, dict):
             if chunk.channel_id == "web" and chunk.payload.get("event_type") == "chat.processing_status":
@@ -5198,6 +5226,107 @@ class MessageHandler(ABC):
             self._stream_processing_finished.add(chunk.request_id)
         self._maybe_release_team_busy_affinity(session_id, payload)
         return True
+
+    async def _notify_session_turn_finished(
+        self,
+        session_id: str | None,
+        request_id: str,
+        result: str,
+        request_metadata: Any,
+    ) -> None:
+        """会话轮完成通知（best-effort）：仅 web 归属人可见，定时任务轮由调度器侧负责。
+
+        定时任务判定用请求 metadata 的 cron 标记（wire 层注入
+        ``_jiuwenswarm_cron_owner_user_id``）。非 team 模式下 exec 会话
+        id 不带 ``cron_`` 前缀，前缀判据会漏判导致同一任务在铃铛出现
+        两条通知（网关 session_turn 一条 + 调度器 cron_run 一条，幂等键不同）。
+        """
+        sid = str(session_id or "").strip()
+        rid = str(request_id or "").strip()
+        if not sid or not rid:
+            return
+        # 本轮旁路 send_file 的产物项随通知消费（会话轮产物条数）。
+        # 按会话键弹出（累计侧同键）。
+        turn_files_map = getattr(self, "_session_turn_files", None)
+        turn_files = turn_files_map.pop(sid, None) if turn_files_map else None
+        meta = request_metadata if isinstance(request_metadata, dict) else {}
+        cron_owner = str(
+            meta.get("_jiuwenswarm_cron_owner_user_id") or ""
+        ).strip()
+        if cron_owner or meta.get(CRON_SESSION_STREAM_KEY) or sid.startswith("cron_"):
+            return
+        routing = meta.get("routing") if isinstance(meta.get("routing"), dict) else {}
+        owner = str(
+            routing.get("user_id") or meta.get("user_id") or ""
+        ).strip()
+        if not owner:
+            return
+        label = {
+            "completed": "已完成",
+            "aborted": "已中止",
+            "failed": "执行失败",
+            "awaiting_approval": "等待确认",
+        }.get(result, "已完成")
+        # 标题带会话名（与定时任务通知同风格）；取不到时退回通用标题。
+        # 按归属人查：会话详情做行身份匹配，无身份会按 guest 匹配查不到。
+        session_title = ""
+        try:
+            from agent_gateway.common.external_providers import provider
+            from agent_gateway.common.request_identity import apply_routing_metadata
+            from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
+
+            # 会话读取须带路由三元组：企业版 AgentServer 的身份门要求
+            # group/bot（缺省回 SERVICE_UNAVAILABLE——routing identity is
+            # required），经 metadata 透传（同 _cron_ack_route_metadata 通道）。
+            route_ids = {
+                "user_id": owner,
+                "group_id": str(routing.get("group_id") or "").strip(),
+                "bot_id": str(routing.get("bot_id") or "").strip(),
+            }
+            route_ids = {k: v for k, v in route_ids.items() if v}
+            meta = await provider(
+                PROVIDER_DOMAIN_SESSION_METADATA
+            ).get_session_metadata_async(
+                sid,
+                enable_writeback=False,
+                user_id=owner,
+                metadata=apply_routing_metadata({}, route_ids) if route_ids else None,
+            )
+            if isinstance(meta, dict):
+                session_title = str(meta.get("title") or "").strip()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[Notify] session title lookup failed session=%s owner=%s",
+                sid,
+                owner,
+                exc_info=True,
+            )
+        title = (
+            f"会话「{session_title}」{label}" if session_title else f"会话任务{label}"
+        )
+        try:
+            from agent_gateway.notifications import store as notification_store
+
+            await notification_store.record_notification(
+                user_id=owner,
+                source="session_turn",
+                result=result,
+                title=title,
+                session_id=sid,
+                request_id=rid,
+                # 产物条数：本轮 send_file 旁路累计，归一去重后计条。
+                artifacts=notification_store.normalize_artifacts(turn_files or []),
+                # 身份三元组随路由：跨租户同名用户的通知互不可见。
+                group_id=str(routing.get("group_id") or "").strip() or None,
+                bot_id=str(routing.get("bot_id") or "").strip() or None,
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[Notify] session turn notify failed session=%s request=%s",
+                sid,
+                rid,
+                exc_info=True,
+            )
 
     def _maybe_release_team_busy_affinity(
         self,
@@ -6948,6 +7077,8 @@ class MessageHandler(ABC):
         has_processing_status_false = False
         track_cron_resume = self._is_permission_resume(env, session_id)
         saw_another_pause = False
+        saw_chat_error = False
+        awaiting_user_input_pause = False
         forwarded_processing_false = False
         _proc_count = 0
         logger.debug(
@@ -7041,6 +7172,31 @@ class MessageHandler(ABC):
                             ],
                         )
                         continue
+                # chat.file 产物累计：在 publish 检查之前（部分部署形态
+                # 下 publish 可能返回 False 跳过整个事件分发，产物计数
+                # 会被归零）。send_file 的文件帧随流到达（部分部署形态
+                # 走 server_push 旁路——两路都累计，归一化按
+                # name/path/url 去重防双计）。会话轮完成通知的产物
+                # 条数来源，按会话键累计（与通知合并键同构）。
+                if isinstance(payload, dict) and str(
+                    payload.get("event_type") or ""
+                ) == "chat.file":
+                    _cf_sid = str(session_id or "").strip()
+                    if _cf_sid:
+                        turn_files = getattr(self, "_session_turn_files", None)
+                        if turn_files is None:
+                            turn_files = {}
+                            setattr(self, "_session_turn_files", turn_files)
+                        bucket = turn_files.setdefault(_cf_sid, [])
+                        _cf_files = payload.get("files")
+                        if isinstance(_cf_files, list) and _cf_files:
+                            bucket.extend(f for f in _cf_files if isinstance(f, dict))
+                        else:
+                            bucket.append(dict(payload))
+                        if len(turn_files) > 200:
+                            for stale in list(turn_files.keys())[: len(turn_files) - 100]:
+                                turn_files.pop(stale, None)
+
                 published = await self.publish_stream_chunk(
                     chunk,
                     session_id=session_id,
@@ -7061,6 +7217,24 @@ class MessageHandler(ABC):
                         if payload.get("is_processing") is False and owns_status:
                             has_processing_status_false = True
                             forwarded_processing_false = True
+                            # 完成通知：AgentServer 权威收口信号（best-effort）。
+                            await self._notify_session_turn_finished(
+                                session_id, rid,
+                                "failed" if saw_chat_error else "completed",
+                                request_metadata,
+                            )
+                    elif event_type == "chat.invocation_paused" or payload.get(
+                        "awaiting_user_input"
+                    ):
+                        if not awaiting_user_input_pause:
+                            awaiting_user_input_pause = True
+                            # 等待确认通知（best-effort）：轮次暂停等用户回复。
+                            await self._notify_session_turn_finished(
+                                session_id, f"{rid}:waiting", "awaiting_approval",
+                                request_metadata,
+                            )
+                    elif event_type == "chat.error":
+                        saw_chat_error = True
                     elif event_type == "chat.processing_status_deferred":
                         # Internal placeholder from the cluster-mode
                         # follow-up short stream: the real round-complete
@@ -7227,6 +7401,18 @@ class MessageHandler(ABC):
                     "[MessageHandler] 该 session 流式任务已结束（cancelled=%s），已发送 is_processing=false: session_id=%s",
                     cancelled,
                     session_id,
+                )
+                # 完成通知：网关兜底收口信号（best-effort）。流自身抛异常
+                # （非 chat.error 协议事件）时 finally 里 exc_info 非空，
+                # 不能报「已完成」。
+                stream_exc = sys.exc_info()[0] is not None
+                await self._notify_session_turn_finished(
+                    session_id,
+                    rid,
+                    "aborted" if cancelled else (
+                        "failed" if (saw_chat_error or stream_exc) else "completed"
+                    ),
+                    request_metadata,
                 )
 
     def _register_stream_consumer(
