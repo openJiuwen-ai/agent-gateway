@@ -198,6 +198,15 @@ async def test_business_binding_commits_only_final_result(tmp_path, business_bus
     store.save("alice", "thread", snapshot, release=True)
     assert len(host.creates) == (0 if existing else 1)
     assert candidate_ids == (["original"] if existing else ["internal-1"])
+    assert host.deletes == ([] if existing else [("alice", "internal-1")])
+
+
+async def test_created_host_session_is_kept_when_binding_commits(tmp_path):
+    app, host, _ = make_app(tmp_path)
+    async with client(app) as http:
+        assert decode(await http.post(RUN_PATH, json=body()))[-1]["type"] == "RUN_FINISHED"
+    assert len(host.creates) == 1
+    assert host.deletes == []
 
 
 
@@ -224,6 +233,7 @@ def tool_request(call_id="call1", interrupt_id="interrupt1", **extra):
 class Host:
     def __init__(self):
         self.creates = []
+        self.deletes = []
         self.inputs = []
         self.records = {}
         self.cancelled = []
@@ -234,6 +244,10 @@ class Host:
         sid = f"internal-{len(self.creates)}"
         self.records[sid] = []
         return sid
+
+    async def delete(self, principal, sid):
+        self.deletes.append((principal, sid))
+        self.records.pop(sid, None)
 
     async def history(self, principal, sid):
         return self.records[sid]
@@ -606,6 +620,10 @@ async def test_real_e2a_envelopes_and_shared_stream_preparation(tmp_path):
     create = envelopes[0]
     assert create.user_id == "alice"
     assert create.params == {"create_token": "stable-token"}
+    await backend.delete("alice", "internal")
+    assert envelopes[-1].method == ReqMethod.SESSION_DELETE.value
+    assert envelopes[-1].session_id == "internal"
+    assert envelopes[-1].params == {"session_id": "internal"}
     params = {"source": "client_tool_interrupt", "answers": [
         {"interrupt_id": "interrupt1", "request_id": "call1", "result": {
             "content": [{"type": "text", "text": "ok"}], "is_error": False}}]}

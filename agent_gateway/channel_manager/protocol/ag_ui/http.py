@@ -227,8 +227,10 @@ def attach_ag_ui_routes(
                     normalize_input(input_message(run), thread)
                     params, added = assemble_input(run, thread, normalized)
 
+            created_session_id = None
+
             async def bind(value):
-                nonlocal thread, original_thread
+                nonlocal thread, original_thread, created_session_id
                 thread = db.claim(principal, run.thread_id, run.run_id)
                 original_thread = deepcopy(thread)
                 created = thread["session_id"] is None and value.session_id is None
@@ -239,12 +241,29 @@ def attach_ag_ui_routes(
                     return BoundSession(thread["session_id"] or "")
                 if thread["session_id"] is None:
                     thread["session_id"] = await backend.create(principal, thread["create_token"])
+                    created_session_id = thread["session_id"]
                 return BoundSession(thread["session_id"], created)
 
-            bound = _checked(await invoke_business(
-                "gateway.session_bind_decide",
-                SessionBindInput(context, "thread", metadata={"thread_id": run.thread_id, "run_id": run.run_id}), bind,
-            ))
+            async def discard_created_session() -> None:
+                if created_session_id is None:
+                    return
+                try:
+                    await backend.delete(principal, created_session_id)
+                except Exception:
+                    logger.warning(
+                        "AG-UI failed to delete unused session %s", created_session_id, exc_info=True,
+                    )
+
+            try:
+                bound = _checked(await invoke_business(
+                    "gateway.session_bind_decide",
+                    SessionBindInput(context, "thread", metadata={"thread_id": run.thread_id, "run_id": run.run_id}), bind,
+                ))
+            except BaseException:
+                await discard_created_session()
+                raise
+            if created_session_id is not None and bound.session_id != created_session_id:
+                await discard_created_session()
             if thread is None:
                 # A takeover owns its mapping; only the local execution claim is acquired here.
                 thread = db.claim(principal, run.thread_id, run.run_id)
