@@ -343,6 +343,7 @@ async def test_persist_creates_locked_session_and_forwards_first_task(monkeypatc
     assert msg.session_id == "persist-session"
     assert msg.params["query"] == "跟进发布\n重点关注回滚方案"
     assert msg.params["content"] == msg.params["query"]
+    assert msg.params["mode"] == "agent.work.normal"
     assert msg.metadata["persist_session_first_task"] is True
 
 
