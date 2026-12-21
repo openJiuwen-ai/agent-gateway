@@ -11,6 +11,7 @@ import re
 import secrets
 import time
 from abc import ABC
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from html import escape
@@ -154,6 +155,9 @@ def _audit_agent_push_handle(wire: dict[str, Any], exc: BaseException) -> None:
     except Exception:  # noqa: BLE001
         logger.debug("[MessageHandler] agent_push_handle audit skipped", exc_info=True)
 
+_DEFER_SESSION_BIND_COMMIT: ContextVar[bool] = ContextVar(
+    "defer_session_bind_commit", default=False,
+)
 _DIAGNOSIS_PUSH_EVENTS = frozenset({"trajectory.diagnosis.progress", "trajectory.diagnosis.status"})
 _ACP_CHANNEL_ID = "acp"
 _ACP_ORIGINAL_SESSION_ID_KEY = "acp_original_session_id"
@@ -1644,11 +1648,13 @@ class MessageHandler(ABC):
                 create_state = ChannelControlState(mode=channel_mode_from_str(mode))
                 sid = current.session_id
                 if not sid:
-                    sid = await self._create_channel_session(
-                        candidate, create_state,
-                        persist_session=bool(current.metadata.get("persist_session")),
-                        commit_binding=False,
-                    )
+                    persist = bool(current.metadata.get("persist_session"))
+                    if persist:
+                        sid = await self._allocate_channel_session(
+                            candidate, create_state, persist_session=True,
+                        )
+                    else:
+                        sid = await self._allocate_channel_session(candidate, create_state)
                 return BoundSession(sid, created=not bool(current.session_id))
             if current.intent == "alias":
                 external_id = str(candidate.session_id or "").strip()
@@ -1658,8 +1664,8 @@ class MessageHandler(ABC):
                 sid = self._external_session_aliases.get(alias_key)
                 if sid is None:
                     mode = channel_mode_from_str(str(candidate.params.get("mode") or "agent"))
-                    sid = await self._create_channel_session(
-                        candidate, ChannelControlState(mode=mode), commit_binding=False,
+                    sid = await self._allocate_channel_session(
+                        candidate, ChannelControlState(mode=mode),
                     )
                 candidate.metadata.setdefault("external_session_id", external_id)
                 candidate.session_id = sid
@@ -1673,8 +1679,8 @@ class MessageHandler(ABC):
                 else:
                     candidate.params.setdefault("mode", binding_state.mode.value)
                 if not sid:
-                    sid = await self._create_channel_session(
-                        candidate, ChannelControlState(mode=binding_state.mode), commit_binding=False,
+                    sid = await self._allocate_channel_session(
+                        candidate, ChannelControlState(mode=binding_state.mode),
                     )
                     allocated = True
                 candidate.session_id = sid
@@ -1682,6 +1688,7 @@ class MessageHandler(ABC):
                 return Rejected("NOT_SUPPORTED", "Unknown channel binding intent")
             return BoundSession(candidate.session_id or "")
 
+        defer_token = _DEFER_SESSION_BIND_COMMIT.set(True)
         try:
             result = await invoke_business("gateway.session_bind_decide", value, native)
             if isinstance(result, Rejected):
@@ -1712,7 +1719,11 @@ class MessageHandler(ABC):
                 if allocated:
                     self._channel_states.setdefault(self._resolve_control_channel_type(candidate), binding_state)
             if alias_key is not None:
-                self._external_session_aliases[alias_key] = result.session_id
+                bind_external = getattr(self, "_bind_external_alias", None)
+                if callable(bind_external):
+                    bind_external(alias_key, result.session_id)
+                else:
+                    self._external_session_aliases[alias_key] = result.session_id
             identity_key = self._extract_identity_tuple(candidate)
             if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
                 self._session_map.set_session_id(*identity_key, result.session_id)
@@ -1720,21 +1731,16 @@ class MessageHandler(ABC):
             msg.metadata = candidate.metadata
             return result.session_id
         finally:
+            _DEFER_SESSION_BIND_COMMIT.reset(defer_token)
             if alias_locked:
                 self._external_session_alias_lock.release()
 
     async def _allocate_channel_session(
-        self, msg: "Message", state: ChannelControlState, *, persist_session: bool = False,
-    ) -> str:
-        return await self._decide_channel_session(msg, "create", state, persist_session=persist_session)
-
-    async def _create_channel_session(
         self,
         msg: "Message",
         state: ChannelControlState,
         *,
         persist_session: bool = False,
-        commit_binding: bool = True,
     ) -> str:
         """Allocate and persist a real AgentServer-owned session for a channel."""
         from e2a.gateway_normalize import e2a_from_agent_fields
@@ -1768,7 +1774,7 @@ class MessageHandler(ABC):
         sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
         if not sid:
             raise RuntimeError("session.create returned empty session_id")
-        if commit_binding:
+        if not _DEFER_SESSION_BIND_COMMIT.get():
             state.session_id = sid
             identity_key = self._extract_identity_tuple(msg)
             if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
@@ -1802,14 +1808,40 @@ class MessageHandler(ABC):
         state = self._channel_states.get(key) if key else None
         if state is None:
             state = self.get_or_create_channel_state(msg)
-        msg.session_id = await self._create_channel_session(msg, state)
+        msg.session_id = await self._allocate_channel_session(msg, state)
         # 兼容旧行为：同一次分配也留一份 channel 级状态（cancel/disconnect 的
         # mode 兜底按 channel_id 键读取）。
         self._channel_states.setdefault(channel_type, state)
 
     async def _resolve_external_channel_session(self, msg: "Message") -> None:
-        if str(msg.channel_id or "").strip() == "a2a" and msg.session_id:
-            msg.session_id = await self._decide_channel_session(msg, "alias")
+        channel_id = str(msg.channel_id or "").strip()
+        external_id = str(msg.session_id or "").strip()
+        if channel_id != "a2a" or not external_id:
+            return
+        decide = getattr(self, "_decide_channel_session", None)
+        if callable(decide):
+            msg.session_id = await decide(msg, "alias")
+            return
+        key = (channel_id, external_id)
+        resolved = self._external_session_aliases.get(key)
+        if resolved is None:
+            async with self._external_session_alias_lock:
+                resolved = self._external_session_aliases.get(key)
+                if resolved is None:
+                    raw_mode = str((msg.params or {}).get("mode") or "agent")
+                    mode = channel_mode_from_str(raw_mode)
+                    resolved = await self._allocate_channel_session(
+                        msg, ChannelControlState(mode=mode),
+                    )
+                    bind_external = getattr(self, "_bind_external_alias", None)
+                    if callable(bind_external):
+                        bind_external(key, resolved)
+                    else:
+                        self._external_session_aliases[key] = resolved
+        metadata = dict(msg.metadata or {})
+        metadata.setdefault("external_session_id", external_id)
+        msg.metadata = metadata
+        msg.session_id = resolved
 
     async def _native_resolve_external_channel_session(self, msg: "Message") -> None:
         """Map A2A protocol IDs onto AgentServer-owned product Sessions.
@@ -1832,7 +1864,7 @@ class MessageHandler(ABC):
                     # agent.fast / team.plan）会被原样解析成 ValueError 兜底为
                     # AGENT，丢失原有语义。
                     mode = channel_mode_from_str(raw_mode)
-                    resolved = await self._create_channel_session(
+                    resolved = await self._allocate_channel_session(
                         msg, ChannelControlState(mode=mode)
                     )
                     self._bind_external_alias(key, resolved)
@@ -2872,7 +2904,7 @@ class MessageHandler(ABC):
             old_sid = state.session_id
             try:
                 state.session_id = None
-                new_sid = await self._allocate_channel_session(msg, state)
+                new_sid = await self._decide_channel_session(msg, "create", state)
             except Exception:  # noqa: BLE001
                 state.session_id = old_sid
                 logger.exception(
@@ -2903,8 +2935,9 @@ class MessageHandler(ABC):
             old_sid = state.session_id
             try:
                 state.session_id = None
-                new_sid = await self._allocate_channel_session(
+                new_sid = await self._decide_channel_session(
                     msg,
+                    "create",
                     state,
                     persist_session=True,
                 )
