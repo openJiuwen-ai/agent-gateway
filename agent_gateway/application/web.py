@@ -69,7 +69,6 @@ def assemble_web(
     heartbeat_service: Any,
     cron_controller: Any,
     heartbeat_controller: Any,
-    updater_service: Any,
     host: str,
     port: int,
     path: str,
@@ -183,7 +182,6 @@ def assemble_web(
             heartbeat_service=heartbeat_service,
             cron_controller=cron_controller,
             heartbeat_controller=heartbeat_controller,
-            updater_service=updater_service,
             handler_policies=select_web_handler_policies(client),
         )
     )
