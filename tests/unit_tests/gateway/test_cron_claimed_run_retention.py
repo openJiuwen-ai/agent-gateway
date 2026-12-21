@@ -157,6 +157,7 @@ def test_frequent_renewals_keep_the_expiry_index_bounded(tmp_path) -> None:
         now[0] += 1
         scheduler._claim_run_id("manual")
 
+    assert len(scheduler._claim_expiries) > len(scheduler._claimed_run_ids)
     assert len(scheduler._claim_expiries) <= 2 * len(scheduler._claimed_run_ids) + 1
     now[0] += scheduler._CLAIM_PUSH_GRACE_SECONDS
     scheduler._prune_claimed_run_ids()

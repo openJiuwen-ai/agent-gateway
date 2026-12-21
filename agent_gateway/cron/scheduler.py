@@ -2133,6 +2133,7 @@ class CronSchedulerService:
             if self._claimed_run_ids.get(run_id) == expires_at:
                 del self._claimed_run_ids[run_id]
 
+        # 无法解析 push 时间的记录续期会留下旧堆项，堆与字典不保持等长。
         # 失效索引多于有效记录时重建，避免频繁续期使堆持续增长。
         if len(self._claim_expiries) > 2 * len(self._claimed_run_ids):
             self._claim_expiries = [(ts, rid) for rid, ts in self._claimed_run_ids.items()]
