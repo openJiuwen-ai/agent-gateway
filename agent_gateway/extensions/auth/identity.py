@@ -25,6 +25,7 @@ class IdentitySource(StrEnum):
     """身份从哪里来。"""
 
     VERIFIED = "verified"  # 当前认证器完成验证
+    EXTENSION = "extension"
     UPSTREAM_DECLARED = "upstream-declared"  # 按既有策略接受上游传入值，Gateway 没有验过平台 JWT
     FALLBACK_DECLARED = "fallback-declared"  # 沿用声明身份的兼容路径
 

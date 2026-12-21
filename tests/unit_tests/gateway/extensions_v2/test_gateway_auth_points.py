@@ -578,6 +578,7 @@ class _RecordingWebSocket:
         self.query_params = {"token": "tk_1"}
         self.url = SimpleNamespace(path="/ws", query="token=tk_1")
         self.client = SimpleNamespace(host="127.0.0.1", port=50000)
+        self.scope: dict = {}
         self.denials: list = []
 
     async def send_denial_response(self, response) -> None:
