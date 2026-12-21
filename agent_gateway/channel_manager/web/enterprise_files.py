@@ -188,9 +188,10 @@ async def _enterprise_read_result(request: Request, result) -> Response:
     from agent_gateway.extensions_v2.business_models import Rejected
 
     if isinstance(result, Rejected):
+        status_code = 503 if result.code == "SERVICE_UNAVAILABLE" else _status_for_transfer_code(result.code)
         return JSONResponse(
             {"error": "file_read_rejected", "code": result.code},
-            status_code=_status_for_transfer_code(result.code),
+            status_code=status_code,
         )
     return await _enterprise_read_content(request, result)
 

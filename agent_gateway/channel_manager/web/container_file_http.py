@@ -209,8 +209,6 @@ def _status_for_transfer_code(code: str, upstream_status: int | None = None) -> 
         return 416
     if normalized in {"LIST_NOT_SUPPORTED", "NOT_IMPLEMENTED"}:
         return 501
-    if normalized == "SERVICE_UNAVAILABLE":
-        return 503
     return upstream_status if upstream_status is not None and 400 <= upstream_status < 500 else 502
 
 
