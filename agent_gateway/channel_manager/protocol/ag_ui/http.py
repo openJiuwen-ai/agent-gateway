@@ -6,7 +6,7 @@ import asyncio
 import logging
 from contextlib import aclosing
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +26,12 @@ from agent_gateway.common.security.ws_origin import (
     is_origin_check_enabled,
 )
 from agent_gateway.extensions_v2.business_models import (
-    ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec,
+    AdmissionInput, Admitted, AnonymousPrincipal, BoundSession, BusinessContext,
+    DirectResponse, Dropped, IdentityInput, NormalizeInput, ProjectInput,
+    ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected, ResolvedPrincipal,
+    SessionBindInput,
 )
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from .adapter import assemble_input, input_message, normalize_input, validate_run
 from .backend import E2ABackend
 from .events import EXECUTION_STATUS, EventMapper, execution_state
@@ -59,17 +63,36 @@ def _cors_headers(request: Request) -> dict[str, str]:
     return headers
 
 
-async def _principal(channel: Any, request: Request) -> str:
+def _checked(result: Any) -> Any:
+    if isinstance(result, Rejected):
+        status = 401 if result.code == "UNAUTHORIZED" else 500 if result.code == "INTERNAL_ERROR" else 403
+        raise AGUIError(result.message or result.code, result.code, status)
+    return result
+
+
+async def _principal(channel: Any, request: Request) -> Any:
     result = await channel.authenticate_handshake(
         path=RUN_PATH, headers=request.headers,
         remote=request.client.host if request.client else "", channel="web",
     )
     if result is None:
-        return ANONYMOUS_PRINCIPAL
-    identity = str(getattr(result, "user_id", "") or "").strip()
-    if not bool(getattr(result, "success", False)) or not identity:
-        raise AGUIError("Unauthorized", "UNAUTHORIZED", 401)
-    return identity
+        authenticated = AnonymousPrincipal()
+        hint: dict[str, Any] = {}
+    else:
+        identity = str(getattr(result, "user_id", "") or "").strip()
+        if not bool(getattr(result, "success", False)) or not identity:
+            raise AGUIError("Unauthorized", "UNAUTHORIZED", 401)
+        authenticated = ResolvedPrincipal(identity, provenance="authenticated")
+        hint = {"authenticated": {"principal_id": identity, "provenance": "authenticated"}}
+
+    identity_input = IdentityInput(BusinessContext("ag-ui", "http"), "ag-ui", hint=hint)
+
+    async def native(value):
+        if value.provider != identity_input.provider or value.hint != identity_input.hint:
+            return Rejected("NOT_SUPPORTED", "native AG-UI identity does not support input changes")
+        return authenticated
+
+    return _checked(await invoke_business("gateway.identity_resolve", identity_input, native))
 
 
 async def _read_run(request: Request) -> RunAgentInput:
@@ -152,56 +175,115 @@ def attach_ag_ui_routes(
         thread = None
         run = None
         principal = ""
+        original_thread = None
         try:
             headers.update(_cors_headers(request))
-            principal = await _principal(channel, request)
+            identity = await _principal(channel, request)
+            principal = identity.principal_id if isinstance(identity, ResolvedPrincipal) else ANONYMOUS_PRINCIPAL
+            context = BusinessContext(
+                "ag-ui", "run", principal_id=principal,
+                tenant_id=identity.tenant_id if isinstance(identity, ResolvedPrincipal) else None,
+                provenance=identity.provenance if isinstance(identity, ResolvedPrincipal) else "anonymous",
+                attributes=identity.attributes,
+            )
+
+            async def admit(value):
+                return Admitted()
+
+            admission = _checked(await invoke_business(
+                "gateway.admission_decide", AdmissionInput(context, "run"), admit,
+            ))
+            context = replace(context, attributes={**context.attributes, **admission.attributes})
             run = await _read_run(request)
             validate_run(run)
             db = get_store()
-            thread = db.claim(principal, run.thread_id, run.run_id)
-            from agent_gateway.extensions_v2.business_models import (
-                BusinessContext, DirectResponse, Dropped, NormalizeInput, Rejected,
-            )
-            from agent_gateway.extensions_v2.business_runtime import invoke_business
-
-            context = BusinessContext(
-                "ag-ui", "message_normalize", principal_id=principal,
-                provenance="authenticated" if principal != ANONYMOUS_PRINCIPAL else "anonymous",
-            )
-
-            async def native(value):
-                return normalize_input(value.message, thread)
-
-            normalized = await invoke_business(
-                "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
-            )
-            terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
-            if terminal_input:
-                # 短路不执行宿主工具；宿主侧仍挂起的工具中断无法通过本次响应收尾，
-                # 消费这批结果会让线程与宿主状态永久分叉，因此有待办批时直接拒绝。
-                if thread["pending"]:
-                    raise AGUIError(
-                        "short-circuited runs cannot consume pending tool results",
-                        "TOOL_RESULTS_MISMATCH", 409,
-                    )
-                # 短路同样要执行原生入参校验，避免畸形或过期输入被当作已消费写入 thread。
-                normalize_input(input_message(run), thread)
-            else:
-                # 扩展直接返回 NormalizedMessages 时不会经过 native，必须在这里对原始
-                # 请求再校验一次，避免过期、缺条或错序的历史被直接交给宿主。
-                normalize_input(input_message(run), thread)
+            normalized = None
             params = None
             added = []
-            if not terminal_input:
-                params, added = assemble_input(run, thread, normalized)
+
+            async def normalize():
+                nonlocal normalized, params, added
+
+                async def native(value):
+                    return normalize_input(value.message, thread)
+
+                normalized = await invoke_business(
+                    "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
+                )
+                terminal = isinstance(normalized, (DirectResponse, Dropped, Rejected))
+                if terminal:
+                    # 短路不执行宿主工具；宿主侧仍挂起的工具中断无法通过本次响应收尾，
+                    # 消费这批结果会让线程与宿主状态永久分叉，因此有待办批时直接拒绝。
+                    if thread["pending"]:
+                        raise AGUIError(
+                            "short-circuited runs cannot consume pending tool results",
+                            "TOOL_RESULTS_MISMATCH", 409,
+                        )
+                    # 短路同样要执行原生入参校验，避免畸形或过期输入被当作已消费写入 thread。
+                    normalize_input(input_message(run), thread)
+                else:
+                    # 扩展直接返回 NormalizedMessages 时不会经过 native，必须在这里对原始
+                    # 请求再校验一次，避免过期、缺条或错序的历史被直接交给宿主。
+                    normalize_input(input_message(run), thread)
+                    params, added = assemble_input(run, thread, normalized)
+
+            created_session_id = None
+
+            async def bind(value):
+                nonlocal thread, original_thread, created_session_id
+                thread = db.claim(principal, run.thread_id, run.run_id)
+                original_thread = deepcopy(thread)
+                created = thread["session_id"] is None and value.session_id is None
+                if value.session_id is not None:
+                    thread["session_id"] = value.session_id
+                await normalize()
+                if isinstance(normalized, (DirectResponse, Dropped, Rejected)):
+                    return BoundSession(thread["session_id"] or "")
                 if thread["session_id"] is None:
                     thread["session_id"] = await backend.create(principal, thread["create_token"])
-                    db.save(principal, run.thread_id, thread)
-                elif thread["messages"]:
-                    _verify_history(thread, await backend.history(principal, thread["session_id"]))
+                    created_session_id = thread["session_id"]
+                return BoundSession(thread["session_id"], created)
+
+            async def discard_created_session() -> None:
+                if created_session_id is None:
+                    return
+                try:
+                    await backend.delete(principal, created_session_id)
+                except Exception:
+                    logger.warning(
+                        "AG-UI failed to delete unused session %s", created_session_id, exc_info=True,
+                    )
+
+            try:
+                bound = _checked(await invoke_business(
+                    "gateway.session_bind_decide",
+                    SessionBindInput(context, "thread", metadata={"thread_id": run.thread_id, "run_id": run.run_id}), bind,
+                ))
+            except BaseException:
+                await discard_created_session()
+                raise
+            if created_session_id is not None and bound.session_id != created_session_id:
+                await discard_created_session()
+            if thread is None:
+                # A takeover owns its mapping; only the local execution claim is acquired here.
+                thread = db.claim(principal, run.thread_id, run.run_id)
+                original_thread = deepcopy(thread)
+            if normalized is None:
+                await normalize()
+            terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
+            if not terminal_input and not bound.session_id:
+                raise AGUIError("empty session binding", "INVALID_BINDING", 502)
+            if not terminal_input:
+                thread["session_id"] = bound.session_id
+                context = replace(context, session_id=bound.session_id)
+            if not terminal_input and thread["messages"]:
+                _verify_history(thread, await backend.history(principal, bound.session_id))
+            if terminal_input:
+                thread = original_thread
+            db.save(principal, run.thread_id, thread)
         except BaseException as exc:
             if thread is not None and run is not None:
-                get_store().save(principal, run.thread_id, thread, release=True)
+                get_store().save(principal, run.thread_id, original_thread if original_thread is not None else thread, release=True)
             if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
                 raise
             if isinstance(exc, AGUIError):
