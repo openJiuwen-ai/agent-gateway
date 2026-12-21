@@ -215,6 +215,28 @@ def _response_headers(request_id: str, method: str = "") -> dict[str, str]:
     return headers
 
 
+def _error_response(
+    request_id: str,
+    method: str,
+    *,
+    code: str,
+    message: str,
+    status_code: int,
+    details: dict[str, Any] | None = None,
+) -> JSONResponse:
+    """Build the ``/api/v1`` error envelope shared by the HTTP entry points."""
+    return JSONResponse(
+        {
+            "request_id": request_id,
+            "ok": False,
+            "error": {"code": code, "message": message, "details": details or {}},
+            "metadata": _web_http_metadata(method),
+        },
+        status_code=status_code,
+        headers=_response_headers(request_id, method),
+    )
+
+
 def _envelope_from_res(
     frame: dict[str, Any],
     request_id: str,
@@ -774,19 +796,13 @@ def _chat_identity_error(
         body_value = str(value).strip() if value is not None else ""
         # Match routing normalization: missing/null/blank identity is unset.
         if header and body_value and body_value != header:
-            return JSONResponse(
-                {
-                    "request_id": request_id,
-                    "ok": False,
-                    "error": {
-                        "code": "IDENTITY_CONFLICT",
-                        "message": "Request header and body identity must match",
-                        "details": {"field": field},
-                    },
-                    "metadata": _web_http_metadata(method),
-                },
+            return _error_response(
+                request_id,
+                method,
+                code="IDENTITY_CONFLICT",
+                message="Request header and body identity must match",
                 status_code=400,
-                headers=_response_headers(request_id, method),
+                details={"field": field},
             )
     return None
 
@@ -895,36 +911,22 @@ async def _unary(
         )
     except RestAssemblyError as exc:
         # 缺路径占位符等入参错误：勿落成 500，与 _envelope_from_res(BAD_REQUEST) 一致。
-        return JSONResponse(
-            {
-                "request_id": req_id,
-                "ok": False,
-                "error": {
-                    "code": "BAD_REQUEST",
-                    "message": str(exc),
-                    "details": {},
-                },
-                "metadata": _web_http_metadata(method),
-            },
+        return _error_response(
+            req_id,
+            method,
+            code="BAD_REQUEST",
+            message=str(exc),
             status_code=400,
-            headers=_response_headers(req_id, method),
         )
     except InvalidProtocolId as exc:
         # swarmflow 控制入口的 run_id 入站契约（与 WS 入口同一份校验）：
         # 超长/错配的 run_id 返回 400，不透传给 AgentServer。
-        return JSONResponse(
-            {
-                "request_id": req_id,
-                "ok": False,
-                "error": {
-                    "code": "BAD_REQUEST",
-                    "message": str(exc),
-                    "details": {},
-                },
-                "metadata": _web_http_metadata(method),
-            },
+        return _error_response(
+            req_id,
+            method,
+            code="BAD_REQUEST",
+            message=str(exc),
             status_code=400,
-            headers=_response_headers(req_id, method),
         )
     except Exception as exc:  # noqa: BLE001
         if method in ASSET_PUBLISH_PATHS:
@@ -939,19 +941,12 @@ async def _unary(
             )
         logger.exception("[WebHTTP] unary %s failed: %s", method, exc)
         _emit_http_internal_error_audit(exc, req_id, method)
-        return JSONResponse(
-            {
-                "request_id": req_id,
-                "ok": False,
-                "error": {
-                    "code": "INTERNAL_ERROR",
-                    "message": str(exc),
-                    "details": {},
-                },
-                "metadata": _web_http_metadata(method),
-            },
+        return _error_response(
+            req_id,
+            method,
+            code="INTERNAL_ERROR",
+            message=str(exc),
             status_code=500,
-            headers=_response_headers(req_id, method),
         )
     finally:
         if outbound is not None:
