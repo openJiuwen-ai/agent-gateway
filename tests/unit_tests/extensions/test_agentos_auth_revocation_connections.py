@@ -10,6 +10,7 @@ the way PR2's callers will see it, not by poking internals.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
@@ -17,6 +18,7 @@ import pytest_asyncio
 
 from agent_gateway.common.etcd.client import EtcdKv, EtcdRangeResult
 from agent_gateway.extensions.agentos.auth_revocation.connections import ConnectionIndex
+from agent_gateway.extensions.agentos.auth_revocation.event import DELETION_PREFIX, user_deletion_key
 from agent_gateway.extensions.agentos.auth_revocation.service import RevocationSubscription
 from agent_gateway.extensions.agentos.auth_revocation.watch import (
     WatchCreated,
@@ -28,7 +30,7 @@ from agent_gateway.extensions.agentos.auth_revocation.watch import (
 
 ALICE = "0b9b8f6e-4c1d-4e7a-8f2b-1c3d5e7f9a0b"
 BOB = "7a6c5d4e-3f2b-4c1d-8e0f-9a8b7c6d5e4f"
-PREFIX = b"/agentos/manager/deleted-user/"
+PREFIX = DELETION_PREFIX
 FAST = {
     "progress_interval_seconds": 0.1,
     "progress_timeout_seconds": 1.5,
@@ -36,12 +38,19 @@ FAST = {
 }
 
 
-def _key(username: str) -> bytes:
-    return PREFIX + username.encode("utf-8")
+def _key() -> bytes:
+    return user_deletion_key(ALICE)
 
 
 def _mark(user_id: str = ALICE) -> bytes:
-    return user_id.encode("utf-8")
+    return json.dumps(
+        {
+            "user_id": user_id,
+            "user_name": "alice",
+            "scope": "user",
+            "agent_type": "",
+        }
+    ).encode("utf-8")
 
 
 class FakeStream:
@@ -90,7 +99,7 @@ class FakeStore:
     async def snapshot(self, prefix: bytes) -> EtcdRangeResult:
         return EtcdRangeResult(
             kvs=[
-                EtcdKv(key=_key("alice"), value=value, mod_revision=3)
+                EtcdKv(key=_key(), value=value, mod_revision=3)
                 for value in self.notifications
             ],
             revision=self.revision,
@@ -155,7 +164,7 @@ async def test_a_revoked_account_is_refused_and_leaves_no_reference_behind() -> 
     index: ConnectionIndex[Any] = ConnectionIndex(subscription)
     stream = await _make_ready(store, subscription)
     try:
-        stream.push(WatchPut(key=_key("alice"), value=_mark(), mod_revision=6, revision=6))
+        stream.push(WatchPut(key=_key(), value=_mark(), mod_revision=6, revision=6))
         await _until(lambda: subscription.is_revoked(ALICE))
         websocket = object()
 
@@ -164,7 +173,7 @@ async def test_a_revoked_account_is_refused_and_leaves_no_reference_behind() -> 
 
         # The refused handshake must not pin the mark: once the notification
         # has left etcd and the retention has run out, the mark is pruned.
-        stream.push(WatchDeleted(key=_key("alice"), mod_revision=7, revision=7))
+        stream.push(WatchDeleted(key=_key(), mod_revision=7, revision=7))
         await _until(lambda: not subscription.is_revoked(ALICE))
     finally:
         await subscription.stop()
@@ -195,9 +204,9 @@ async def test_registering_the_same_connection_twice_takes_one_reference(
     index.unregister(ALICE, websocket)
     assert index.connections(ALICE) == ()
     stream = store.streams[0]
-    stream.push(WatchPut(key=_key("alice"), value=_mark(), mod_revision=6, revision=6))
+    stream.push(WatchPut(key=_key(), value=_mark(), mod_revision=6, revision=6))
     await _until(lambda: subscription.is_revoked(ALICE))
-    stream.push(WatchDeleted(key=_key("alice"), mod_revision=7, revision=7))
+    stream.push(WatchDeleted(key=_key(), mod_revision=7, revision=7))
     await _until(lambda: subscription.applied_revision == 7)
     assert subscription.is_revoked(ALICE)  # Retention keeps it; the reference does not.
 
@@ -243,9 +252,9 @@ async def test_a_live_connection_keeps_the_mark_after_its_notification_expires()
         assert index.register(ALICE, websocket)
 
         # The mark appears via the watch, then expires.
-        stream.push(WatchPut(key=_key("alice"), value=_mark(), mod_revision=6, revision=6))
+        stream.push(WatchPut(key=_key(), value=_mark(), mod_revision=6, revision=6))
         await _until(lambda: subscription.is_revoked(ALICE))
-        stream.push(WatchDeleted(key=_key("alice"), mod_revision=7, revision=7))
+        stream.push(WatchDeleted(key=_key(), mod_revision=7, revision=7))
         await _until(lambda: subscription.applied_revision == 7)
 
         index.unregister(ALICE, websocket)  # The last reference leaves.
@@ -265,9 +274,9 @@ async def test_the_mark_survives_until_the_last_connection_is_gone() -> None:
         first, second = object(), object()
         assert index.register(ALICE, first) and index.register(ALICE, second)
 
-        stream.push(WatchPut(key=_key("alice"), value=_mark(), mod_revision=6, revision=6))
+        stream.push(WatchPut(key=_key(), value=_mark(), mod_revision=6, revision=6))
         await _until(lambda: subscription.is_revoked(ALICE))
-        stream.push(WatchDeleted(key=_key("alice"), mod_revision=7, revision=7))
+        stream.push(WatchDeleted(key=_key(), mod_revision=7, revision=7))
         await _until(lambda: subscription.applied_revision == 7)
 
         index.unregister(ALICE, first)

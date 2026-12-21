@@ -19,7 +19,7 @@ import httpx
 import pytest
 
 from agent_gateway.common.etcd.client import EtcdError, EtcdJsonClient, prefix_range_end
-from agent_gateway.extensions.agentos.auth_revocation.event import DELETED_USER_PREFIX
+from agent_gateway.extensions.agentos.auth_revocation.event import DELETION_PREFIX
 from agent_gateway.extensions.agentos.auth_revocation.watch import (
     EtcdRevocationStore,
     EtcdWatchCanceled,
@@ -32,8 +32,8 @@ from agent_gateway.extensions.agentos.auth_revocation.watch import (
     WatchPut,
 )
 
-PREFIX = DELETED_USER_PREFIX
-KEY = PREFIX + b"alice"
+PREFIX = DELETION_PREFIX
+KEY = PREFIX + b"/" + b"0b9b8f6e-4c1d-4e7a-8f2b-1c3d5e7f9a0b" + b"/generic_1a2b3c4d"
 
 
 def _b64(raw: bytes) -> str:

@@ -1,11 +1,12 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Per-process subscription to the user-deletion marks the management plane publishes.
+"""Per-process subscription to the deletion records the management plane publishes.
 
-The management plane decides whether an account is valid. After it deletes a
-user it writes one mark per username in etcd; this subscription tells one
-Gateway process, without calling the management plane on the request path,
-which accounts have been deleted and whether that knowledge is current.
+The management plane decides whether an account is valid. Every deletion it
+commits is written under its own key in etcd as a record whose ``scope`` says
+whether the user or only a sandbox was deleted; this subscription tells one
+Gateway process, without calling the management plane on the request path, which
+accounts have been deleted and whether that knowledge is current.
 
 The subscription moves between three states::
 
@@ -20,8 +21,13 @@ stream. Every time the subscription starts over it advances ``epoch``, so a
 caller that began work under an earlier epoch can tell that its knowledge is
 stale.
 
-Nothing here closes a connection, stops a task or calls the management plane.
-``on_revoke`` is where a caller adds that; this class only sequences it.
+A record that does not follow the agreed format is skipped with a warning:
+the subscription keeps serving, and the record's deletion is simply not
+applied.
+
+Nothing here closes a connection, stops an instance or calls the management
+plane. ``on_revoke`` (a deleted user) and ``on_sandbox_delete`` (a deleted
+sandbox) are where a caller adds that; this class only sequences them.
 The gate never depends on a caller's callback returning: one that stops making
 progress closes the gate, and ``stop`` closes it before anything else.
 """
@@ -40,10 +46,12 @@ from typing import Any, Protocol
 from agent_gateway.common.etcd.client import EtcdError, EtcdRangeResult
 from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 from agent_gateway.extensions.agentos.auth_revocation.event import (
-    DELETED_USER_PREFIX,
+    DELETION_PREFIX,
     MARK_LEASE_SECONDS,
-    DeletedUserMark,
-    parse_deleted_user_mark,
+    DeletionMark,
+    DeletionMarkError,
+    is_deletion_key,
+    parse_deletion_mark,
 )
 from agent_gateway.extensions.agentos.auth_revocation.watch import (
     EtcdWatchClosed,
@@ -84,7 +92,7 @@ class RevocationStore(Protocol):
     ) -> AbstractAsyncContextManager[RevocationWatchStream]: ...
 
 
-async def _no_op(mark: DeletedUserMark) -> None:
+async def _no_op(mark: DeletionMark) -> None:
     pass
 
 
@@ -112,7 +120,7 @@ class _RevokedAccounts:
     def __contains__(self, user_id: object) -> bool:
         return user_id in self._marks
 
-    def revoke(self, deletion: DeletedUserMark, now: float) -> bool:
+    def revoke(self, deletion: DeletionMark, now: float) -> bool:
         """Record *deletion*; return ``True`` only the first time its account is marked."""
         mark = self._marks.get(deletion.user_id)
         created = mark is None
@@ -182,23 +190,30 @@ _ARM_BARRIER = _ArmBarrier()
 
 
 class RevocationSubscription:
-    """Follow the user-deletion marks and keep a current set of revoked accounts.
+    """Follow the deletion records and keep a current set of revoked accounts.
 
-    Each round reads a linearizable snapshot, applies the marks it still holds,
-    then watches from the next revision. The gate only opens after etcd has
-    confirmed the watch and answered a progress request made after the
+    Each round reads a linearizable snapshot, applies the records it still
+    holds, then watches from the next revision. The gate only opens after etcd
+    has confirmed the watch and answered a progress request made after the
     snapshot, so every deletion published before that moment is already
-    applied. A watch that ends, is canceled, is compacted,
-    reports something unreadable, stays silent for ``progress_timeout_seconds``
-    or stops getting its messages applied pauses the subscription, which closes
-    the gate, and a new round starts after a reconnect delay.
+    applied. A watch that ends, is canceled, is compacted, stays silent for
+    ``progress_timeout_seconds`` or stops getting its messages applied pauses
+    the subscription, which closes the gate, and a new round starts after a
+    reconnect delay. A record that cannot be parsed is not one of those: it is
+    skipped with a warning and the subscription goes on.
+
+    A ``user`` record marks its account revoked once and calls ``on_revoke``
+    that once. A ``sandbox`` record leaves the account alone and calls
+    ``on_sandbox_delete`` once per record, so a record read again after a
+    reconnect does not stop the same sandbox again.
     """
 
     def __init__(
         self,
         *,
         store: RevocationStore,
-        on_revoke: Callable[[DeletedUserMark], Awaitable[None]] | None = None,
+        on_revoke: Callable[[DeletionMark], Awaitable[None]] | None = None,
+        on_sandbox_delete: Callable[[DeletionMark], Awaitable[None]] | None = None,
         on_state_change: Callable[[SubscriptionState, int, str], Any] | None = None,
         progress_interval_seconds: float = 5.0,
         progress_timeout_seconds: float = 15.0,
@@ -210,9 +225,12 @@ class RevocationSubscription:
             raise ValueError("progress interval must be positive and shorter than the timeout")
         if not reconnect_delays:
             raise ValueError("reconnect delays must not be empty")
-        self._prefix = DELETED_USER_PREFIX
+        # Records are watched by prefix, so a key that merely starts with the
+        # deletion prefix can also arrive; ``_apply`` leaves those alone.
+        self._prefix = DELETION_PREFIX
         self._store = store
         self._on_revoke = on_revoke or _no_op
+        self._on_sandbox_delete = on_sandbox_delete or _no_op
         self._on_state_change = on_state_change
         self._progress_interval_seconds = float(progress_interval_seconds)
         self._progress_timeout_seconds = float(progress_timeout_seconds)
@@ -220,6 +238,11 @@ class RevocationSubscription:
         self._reconnect_delays = [float(delay) for delay in reconnect_delays]
         self._clock = clock
         self._accounts = _RevokedAccounts(retention_seconds=mark_retention_seconds)
+        # The revision at which each ``sandbox`` record was applied in this
+        # process, by the record's key. It starts over with the process; the
+        # record's short lease bounds how long a restarted process can still
+        # read it.
+        self._applied_sandbox: dict[bytes, int] = {}
 
         self._state = SubscriptionState.PAUSED
         self._reason = "not started"
@@ -369,16 +392,24 @@ class RevocationSubscription:
         self._barrier_armed = False
         self._barrier_passed.clear()
         self._pending_arrivals = []
+        live_keys = {kv.key for kv in snapshot.kvs}
         self._accounts.forget_absent_notifications(
-            snapshot_revision, {kv.key for kv in snapshot.kvs}, self._clock()
+            snapshot_revision, live_keys, self._clock()
         )
+        # Likewise for the ``sandbox`` records: one the snapshot no longer
+        # lists has left etcd and cannot be read again.
+        self._applied_sandbox = {
+            key: revision
+            for key, revision in self._applied_sandbox.items()
+            if key in live_keys or revision > snapshot_revision
+        }
         log_agentos(
             logger,
             logging.INFO,
             "revocation.snapshot",
             epoch=self._epoch,
             revision=snapshot_revision,
-            marks=len(snapshot.kvs),
+            records=len(snapshot.kvs),
         )
 
         # The watchdog times this snapshot-application step like every other:
@@ -425,11 +456,15 @@ class RevocationSubscription:
     ) -> None:
         """Apply the snapshot's marks, then keep applying messages in stream order."""
         # Arrival stamps make the watchdog's message-timeout check cover this
-        # phase too: the snapshot's marks count as the first arrivals.
+        # phase too: the snapshot's records count as the first arrivals, and
+        # each one is spent as it is applied. One left behind would go on
+        # counting as a message that waits, and a snapshot of many records
+        # would look stalled long after it was applied.
         self._pending_arrivals = [self._clock()] * len(list(snapshot))
         for kv in snapshot:
             await self._apply(kv.key, kv.value, kv.mod_revision)
             self._applied_revision = max(self._applied_revision, kv.mod_revision)
+            self._pop_pending()
         await self._apply_loop(stream, queue)
 
     async def _race(self, workers: Sequence[asyncio.Task[None]], step: Awaitable[Any]) -> Any:
@@ -518,9 +553,10 @@ class RevocationSubscription:
                 self._applied_revision = max(self._applied_revision, item.revision)
                 await self._apply(item.key, item.value, item.mod_revision)
             elif isinstance(item, WatchDeleted):
-                # The notification was cleaned up; the account stays revoked.
+                # The record was cleaned up; the account stays revoked.
                 self._applied_revision = max(self._applied_revision, item.revision)
                 self._accounts.notification_deleted(item.key)
+                self._applied_sandbox.pop(item.key, None)
             self._pop_pending()
 
     def _pop_pending(self) -> None:
@@ -571,7 +607,28 @@ class RevocationSubscription:
             await asyncio.sleep(self._tick_seconds)
 
     async def _apply(self, key: bytes, value: bytes, revision: int) -> None:
-        mark = parse_deleted_user_mark(key, value, revision=revision)
+        if not is_deletion_key(key):
+            return  # Another key that merely shares the watched prefix.
+        try:
+            mark = parse_deletion_mark(key, value, revision=revision)
+        except DeletionMarkError as exc:
+            # Unapplied, and the subscription keeps serving: one record the
+            # management plane wrote wrong must not stop every other deletion.
+            log_agentos(
+                logger,
+                logging.WARNING,
+                "revocation.record_skipped",
+                epoch=self._epoch,
+                reason=str(exc),
+                revision=revision,
+            )
+            return
+        if mark.deletes_user:
+            await self._apply_user(mark)
+        else:
+            await self._apply_sandbox(mark)
+
+    async def _apply_user(self, mark: DeletionMark) -> None:
         if not self._accounts.revoke(mark, self._clock()):
             return  # Published again; the account is already revoked.
         log_agentos(
@@ -584,6 +641,24 @@ class RevocationSubscription:
             revision=mark.revision,
         )
         await self._on_revoke(mark)
+
+    async def _apply_sandbox(self, mark: DeletionMark) -> None:
+        # Every record keeps its own key, so the same key at the same revision
+        # is the same record read again, not a new deletion.
+        if self._applied_sandbox.get(mark.key) == mark.revision:
+            return
+        self._applied_sandbox[mark.key] = mark.revision
+        log_agentos(
+            logger,
+            logging.WARNING,
+            "revocation.sandbox_deletion_applied",
+            epoch=self._epoch,
+            username=mark.username,
+            user_id=mark.user_id,
+            agent_type=mark.agent_type,
+            revision=mark.revision,
+        )
+        await self._on_sandbox_delete(mark)
 
     def _enter(self, state: SubscriptionState, reason: str) -> None:
         """Move to *state* for *reason*; entering the same state for the same reason changes nothing.
