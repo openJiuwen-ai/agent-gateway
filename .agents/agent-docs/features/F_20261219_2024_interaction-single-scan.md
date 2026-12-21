@@ -27,6 +27,8 @@ design_note: 优化 PendingInteraction 的内部读取路径，不修改追问�
 查找按文件名匹配本渠道私聊和所有群聊，保留状态、principal 和目标用户过滤。
 比较创建时间，时间相同才优先私聊，以保留原先先遍历私聊的顺序。只对可能替换当前结果的记录
 构造对象，构造失败不改变已选结果。不引入跨请求缓存，每次查找仍同步读取目录内所有可见 JSON。
+目录枚举先用 `glob.escape` 转义目录，再拼接 `*.json` 并从返回路径取得文件名，不依赖
+`glob.glob` 的 `root_dir` 参数；目录名含方括号等通配符时仍只读取该目录。
 
 ## 验证
 
@@ -39,3 +41,6 @@ Windows / Python 3.14，基线 `2b2c7483c`。在临时目录中放入飞书私�
 `test_im_platform_adapter.py`、`test_im_inbound_dispatch.py`、`test_inbound_pipeline.py`、
 `test_wecom_file.py` 和 `test_feishu_*.py`。基线 239 通过，本分支 245 通过，均因 Windows 无符号链接
 权限跳过 1 项。未运行全仓测试。
+
+检视修复后补充目录名含方括号的用例，定向运行 `tests/unit_tests/routing/test_interaction_context.py`，
+7 项通过。

@@ -126,3 +126,15 @@ def test_failed_expiry_and_incomplete_candidates_do_not_hide_valid_reply(tmp_pat
     assert PendingInteraction.find_pending("feishu", "owner").interaction_id == valid.stem
     assert expired.exists() and incomplete.exists()
     assert PendingInteraction.cleanup_expired() == 0
+
+
+def test_lookup_handles_interactions_directory_with_glob_characters(tmp_path, monkeypatch):
+    interactions = tmp_path / "interactions[archive]"
+    monkeypatch.setattr(context, "get_interactions_dir", lambda: interactions)
+    dm = _save("iact_feishu_1", 10)
+    group = _save("gpq_chat_owner", 20)
+    stale = _save("iact_wecom_2", 86_401, status="answered")
+
+    assert PendingInteraction.find_pending("feishu", "owner").interaction_id == group.stem
+    assert dm.exists() and group.exists()
+    assert not stale.exists()

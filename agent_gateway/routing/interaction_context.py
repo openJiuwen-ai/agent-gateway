@@ -145,8 +145,10 @@ class PendingInteraction:
         oldest = None
         oldest_key: tuple[float, bool] | None = None
         dm_pattern = f"iact_{channel_id}_*.json" if channel_id is not None else None
-        for name in glob.glob("*.json", root_dir=d):
-            path = d / name
+        pattern = str(Path(glob.escape(str(d))) / "*.json")
+        for fp in glob.glob(pattern):
+            path = Path(fp)
+            name = path.name
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 created = float(data.get("created_at", 0))
