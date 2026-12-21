@@ -273,7 +273,6 @@ async def test_next_failure_never_publishes_binding(gateway, monkeypatch, intent
     assert len(creates) == 1
     assert not mappings
     assert not handler._channel_states
-    assert not handler._pending_alloc_state_key
     assert not handler._external_session_aliases
     assert not handler._external_session_alias_lock.locked()
     if state is not None:
@@ -311,7 +310,7 @@ async def test_rejected_binding_preserves_concurrent_commit(gateway, monkeypatch
 
     async def extension(event, ops, next_handler):
         await next_handler(event)
-        if event.event_input.metadata['params']['query'] == 'loser':
+        if event.event_input.metadata['params'].get('project_id') == 'loser':
             entered.set()
             await release.wait()
             return Rejected('DENIED', 'binding rejected')
@@ -320,7 +319,9 @@ async def test_rejected_binding_preserves_concurrent_commit(gateway, monkeypatch
     handler, client, creates = await prepare(gateway, monkeypatch, extension)
     mappings = isolate_session_map(handler, monkeypatch)
     loser = transaction_message('loser', 'shared')
+    loser.params['project_id'] = 'loser'
     winner = transaction_message('winner', 'shared' if same_target else 'other')
+    winner.params['project_id'] = 'winner'
     task = asyncio.create_task(handler._decide_channel_session(loser, 'inbound'))
     try:
         await asyncio.wait_for(entered.wait(), 5)
@@ -400,3 +401,78 @@ async def test_rewritten_alias_intent_does_not_commit_initial_alias(gateway, mon
     assert msg.session_id == 'rewritten-session'
     assert not handler._external_session_aliases
     assert not creates
+
+
+async def test_binding_input_narrows_business_fields_and_preserves_host_metadata(gateway, monkeypatch):
+    seen = {}
+
+    async def extension(event, ops, next_handler):
+        seen['input'] = event.event_input.metadata
+        return await next_handler(replace(
+            event,
+            event_input=replace(
+                event.event_input,
+                metadata={
+                    **event.event_input.metadata,
+                    'params': {'project_id': 'ext-project'},
+                },
+            ),
+        ))
+
+    handler, client, creates = await prepare(gateway, monkeypatch, extension)
+    isolate_session_map(handler, monkeypatch)
+    msg = transaction_message('narrow')
+    msg.metadata.update({
+        'gateway_identity': {'user_id': 'trusted'},
+        'feishu_open_id': 'ou_1',
+    })
+    msg.params['attachments'] = [{'type': 'image'}]
+    await handler._decide_channel_session(msg, 'inbound')
+    assert 'gateway_identity' not in seen['input']['metadata']
+    assert seen['input']['metadata']['feishu_open_id'] == 'ou_1'
+    assert 'query' not in seen['input']['params']
+    assert 'attachments' not in seen['input']['params']
+    assert msg.params['query'] == 'narrow'
+    assert msg.params['attachments'] == [{'type': 'image'}]
+    assert msg.params['project_id'] == 'ext-project'
+    assert msg.metadata['gateway_identity'] == {'user_id': 'trusted'}
+    assert msg.metadata['feishu_open_id'] == 'ou_1'
+    assert msg.metadata['ws_id'] == 'original-connection'
+
+
+async def test_missing_nested_metadata_falls_back_to_business_metadata(gateway, monkeypatch):
+    async def extension(event, ops, next_handler):
+        return await next_handler(replace(
+            event,
+            event_input=replace(
+                event.event_input,
+                metadata={
+                    key: value for key, value in event.event_input.metadata.items()
+                    if key != 'metadata'
+                },
+            ),
+        ))
+
+    handler, client, creates = await prepare(gateway, monkeypatch, extension)
+    msg = transaction_message('fallback')
+    msg.metadata['member_name'] = 'alice'
+    await handler._decide_channel_session(msg, 'inbound')
+    assert msg.session_id == 'conversation'
+    assert msg.params['mode'] == 'team'
+    assert not creates
+    assert msg.metadata['member_name'] == 'alice'
+
+
+async def test_persist_first_task_keeps_created_session(gateway, monkeypatch):
+    async def extension(event, ops, next_handler):
+        return await next_handler(event)
+
+    handler, client, creates = await prepare(gateway, monkeypatch, extension)
+    monkeypatch.setattr(handler, '_new_session_cancel_and_notice', AsyncMock())
+    await handler.publish_user_messages(message(
+        'persist', channel='feishu', query='/persist 跟进发布',
+    ))
+    await receive(handler, 'persist', event_type='chat.final')
+    assert len(creates) == 1
+    assert client.calls[0].session_id == 'created-session'
+    assert handler._channel_states['feishu:sess-input-gateway'].session_id == 'created-session'

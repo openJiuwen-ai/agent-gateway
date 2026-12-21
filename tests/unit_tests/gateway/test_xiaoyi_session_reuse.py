@@ -3,7 +3,7 @@
 """守护小艺渠道 session 复用：同一逻辑会话（conversationId）的连续 query 必须命中同一 session。
 
 背景（真实日志）：小艺每条 message/stream 的入站 session_id 是手机侧逻辑会话 id
-（conversationId，例如 5a423bc9f2ce471cab9e316d2d06edbf）。``_apply_channel_state``
+（conversationId，例如 5a423bc9f2ce471cab9e316d2d06edbf）。``_decide_channel_session``
 按 ``xiaoyi:<conversationId>`` 查状态、查不到就清空 session_id，交给 gateway 侧
 ``session.create`` 分配真实会话；分配结果必须写回同一把状态键，否则下次入站又命中不到，
 每发一条 query 就新建一个 ``xiaoyi_<hex>_<hex>`` session、上下文全丢。
@@ -78,8 +78,8 @@ def _xiaoyi_msg(request_id: str, *, conversation_id: str = _CONVERSATION_ID) -> 
 
 
 async def _drive(handler: _Harness, msg: Message) -> str | None:
-    handler._apply_channel_state(msg)
-    await handler._ensure_inbound_session(msg)
+    if handler._resolve_control_channel_type(msg) in handler._control_channel_types:
+        msg.session_id = await handler._decide_channel_session(msg, "inbound")
     return msg.session_id
 
 
@@ -130,8 +130,7 @@ async def test_non_controlled_channel_is_untouched() -> None:
     msg.channel_id = "web"
     msg.session_id = "web_1a132ebe247_d77b4e6ece33"
 
-    handler._apply_channel_state(msg)
-    await handler._ensure_inbound_session(msg)
+    await _drive(handler, msg)
 
     assert msg.session_id == "web_1a132ebe247_d77b4e6ece33"
     assert handler.allocated_session_ids == []
