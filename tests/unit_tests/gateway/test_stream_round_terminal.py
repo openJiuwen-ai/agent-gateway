@@ -101,3 +101,35 @@ async def test_push_and_stream_share_round_boundary(gateway, push_first, last_re
     assert terminals == [2, 4 if last_revision == 4 else None]
     assert rid not in handler._owner_terminal_streams
     assert rid not in handler._push_terminal_streams
+
+
+@pytest.mark.asyncio
+async def test_web_stream_round_notice_before_committed_push(gateway) -> None:
+    handler, client = gateway
+    rid = "team-slash-request"
+    notice = _status(rid, 3, False)
+    # The Team adapter only identifies the request on the stream envelope.
+    notice.payload.pop("request_id")
+    notice.payload.pop("runtime_state_revision")
+    client.scripts[rid] = [_status(rid, 3, True), notice]
+    await _start_stream(handler, rid)
+    task = handler._stream_tasks[rid]
+    # Wait until the notice is actually published before delivering the push.
+    while (msg := await handler.consume_robot_messages(timeout=2)) is not None:
+        if (msg.payload or {}).get("is_processing") is False:
+            break
+    assert msg is not None
+    assert msg.payload["request_id"] == rid
+    assert msg.payload.get("runtime_state_revision") is None
+
+    wire = encode_agent_chunk_for_wire(_status(rid, 4, False), response_id=rid, sequence=0)
+    await handler._handle_agent_server_push(wire)
+    client.release.set()
+    await asyncio.wait_for(task, timeout=2)
+
+    terminals = []
+    while (msg := await handler.consume_robot_messages(timeout=0)) is not None:
+        payload = msg.payload or {}
+        if payload.get("event_type") == "chat.processing_status" and payload.get("is_processing") is False:
+            terminals.append((payload.get("request_id"), payload.get("runtime_state_revision")))
+    assert terminals == [(rid, 4)]

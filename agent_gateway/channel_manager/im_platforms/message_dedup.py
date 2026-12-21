@@ -19,14 +19,19 @@ class MessageDeduplicator:
         if capacity < 1:
             raise ValueError("capacity must be greater than zero")
         self._capacity = capacity
-        self._seen: OrderedDict[str, None] = OrderedDict()
+        self._seen: OrderedDict[str, bool] = OrderedDict()
 
-    def is_duplicate(self, message_id: str) -> bool:
-        """Return whether an ID has been seen, recording new IDs in FIFO order."""
-        if message_id in self._seen:
+    def is_duplicate(self, message_id: str, *, provisional: bool = False) -> bool:
+        """Record an ID in FIFO order, allowing a provisional entry to be confirmed once.
+
+        A confirmation keeps the original FIFO position. Once confirmed, even
+        a late provisional message is a duplicate.
+        """
+        was_provisional = self._seen.get(message_id)
+        if was_provisional is not None and (provisional or not was_provisional):
             return True
 
-        self._seen[message_id] = None
+        self._seen[message_id] = provisional
         while len(self._seen) > self._capacity:
             self._seen.popitem(last=False)
         return False
