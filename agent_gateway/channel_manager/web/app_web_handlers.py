@@ -35,6 +35,7 @@ except ImportError:
     _psutil = None  # type: ignore[assignment]
     _HAS_PSUTIL = False
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
+from agent_gateway.channel_manager.hooks_list_handler import handle_hooks_list
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
 from agent_gateway.channel_manager.web.task_asr import (
     TaskAsrError,
@@ -6084,51 +6085,9 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
     async def _hooks_list(ws, req_id, params, session_id, user_id=None):
         """Return Gateway session hooks plus AgentServer tool hooks."""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.common.hooks_config import (
-            load_hooks_config,
-            merge_hook_summaries,
+        await handle_hooks_list(
+            channel, ws, req_id, session_id, user_id, _resolve(agent_client)
         )
-        from agent_gateway.routing.e2a_proxy import fetch_agent_unary
-
-        try:
-            gateway_hooks = load_hooks_config(get_config())
-            gateway_summary = gateway_hooks.get_event_summary()
-        except Exception as e:  # noqa: BLE001
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-            return
-
-        resolved_client = _resolve(agent_client)
-        ok, agent_payload = await fetch_agent_unary(
-            agent_client=resolved_client,
-            req_method=ReqMethod.HOOKS_LIST,
-            params={},
-            session_id=session_id,
-            user_id=user_id,
-            channel_id=channel.channel_id,
-            label="hooks.list",
-        )
-        if not isinstance(agent_payload, dict):
-            agent_payload = {}
-            ok = False
-        agent_summary = (
-            agent_payload.get("events")
-            if ok and isinstance(agent_payload.get("events"), list)
-            else []
-        )
-        agent_disable_all_hooks = (
-            bool(agent_payload.get("disable_all_hooks", False)) if ok else False
-        )
-        payload = merge_hook_summaries(
-            gateway_summary=gateway_summary,
-            agent_summary=agent_summary,
-            gateway_disable_all_hooks=gateway_hooks.disable_all_hooks,
-            agent_disable_all_hooks=agent_disable_all_hooks,
-            degraded=not ok,
-        )
-        payload["source"] = "merged" if ok else "gateway"
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
 
     channel.register_method("memory.compute", _memory_compute)
     channel.register_method("hooks.list", _hooks_list)
