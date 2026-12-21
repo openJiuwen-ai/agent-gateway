@@ -1975,10 +1975,37 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             return job.get(name, default)
         return getattr(job, name, default)
 
-    async def _cron_job_list(ws, req_id, params, session_id, user_id=None):
+    async def _cron_scope(ws, req_id, params, *, require_params=True):
+        """cron.job.* 的公共入口校验：controller 可用，params 需为对象。
+
+        两项都通过时返回 controller；任一不通过则已回错误响应并返回 ``None``。
+        ``list`` / ``meta`` 不校验 params。
+        """
         cc = _get_cron()
         if cc is None:
             await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
+            return None
+        if require_params and not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return None
+        return cc
+
+    async def _cron_job_id(ws, req_id, params):
+        """取出并校验 job id；缺失时回 ``BAD_REQUEST`` 并返回 ``None``。"""
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+            return None
+        return job_id
+
+    async def _cron_unexpected(ws, req_id, exc, label, code="INTERNAL_ERROR"):
+        """TUI 兜底：保留各方法原有的 warning 前缀并回指定 code。"""
+        logger.warning("[%s] %s", label, exc)
+        await channel.send_response(ws, req_id, ok=False, error=str(exc), code=code)
+
+    async def _cron_job_list(ws, req_id, params, session_id, user_id=None):
+        cc = await _cron_scope(ws, req_id, params, require_params=False)
+        if cc is None:
             return
         try:
             raw = params if isinstance(params, dict) else {}
@@ -1991,19 +2018,16 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             )
             await channel.send_response(ws, req_id, ok=True, payload={"jobs": jobs})
         except Exception as exc:
-            logger.warning("[cron.job.list] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+            await _cron_unexpected(ws, req_id, exc, "cron.job.list")
 
     async def _cron_job_meta(ws, req_id, params, session_id):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params, require_params=False)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
         try:
             await channel.send_response(ws, req_id, ok=True, payload=await cc.job_metadata())
         except Exception as exc:
-            logger.warning("[cron.job.meta] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+            await _cron_unexpected(ws, req_id, exc, "cron.job.meta")
 
     def _cron_lookup_ids(ws, params, user_id):
         """连接上的用户优先。没有登录用户时，用请求里写的用户。"""
@@ -2017,16 +2041,11 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         }
 
     async def _cron_job_get(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
         try:
             job = await cc.get_job(job_id, **_cron_lookup_ids(ws, params, user_id))
@@ -2035,16 +2054,11 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 return
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
         except Exception as exc:
-            logger.warning("[cron.job.get] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+            await _cron_unexpected(ws, req_id, exc, "cron.job.get")
 
     async def _cron_job_create(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
             return
         try:
             if session_id:
@@ -2112,22 +2126,16 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             job = await cc.create_job(params)
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
         except Exception as exc:
-            logger.warning("[cron.job.create] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+            await _cron_unexpected(ws, req_id, exc, "cron.job.create", code="BAD_REQUEST")
 
     async def _cron_job_update(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
-        job_id = str(params.get("id") or "").strip()
         patch = params.get("patch") or {}
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         if not isinstance(patch, dict):
             await channel.send_response(ws, req_id, ok=False, error="patch must be object", code="BAD_REQUEST")
             return
@@ -2202,23 +2210,16 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             if "job not found" in str(exc):
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
             else:
-                logger.warning("[cron.job.update] %s", exc)
-                await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+                await _cron_unexpected(ws, req_id, exc, "cron.job.update", code="BAD_REQUEST")
         except Exception as exc:
-            logger.warning("[cron.job.update] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+            await _cron_unexpected(ws, req_id, exc, "cron.job.update", code="BAD_REQUEST")
 
     async def _cron_job_delete(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
         try:
             owner_ids = _cron_lookup_ids(ws, params, user_id)
@@ -2241,22 +2242,16 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 code = "BAD_REQUEST"
             else:
                 code = getattr(exc, "code", None) or "INTERNAL_ERROR"
-            logger.warning("[cron.job.delete] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=code)
+            await _cron_unexpected(ws, req_id, exc, "cron.job.delete", code=code)
 
     async def _cron_job_toggle(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
-        job_id = str(params.get("id") or "").strip()
         enabled = params.get("enabled", None)
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         if not isinstance(enabled, bool):
             await channel.send_response(ws, req_id, ok=False, error="enabled must be boolean", code="BAD_REQUEST")
             return
@@ -2273,24 +2268,18 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except KeyError:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
         except Exception as exc:
-            logger.warning("[cron.job.toggle] %s", exc)
             # proactive.tick 守卫等服务端拒绝属于请求语义错误，不是内部错误。
             code = "BAD_REQUEST" if isinstance(exc, ValueError) else "INTERNAL_ERROR"
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=code)
+            await _cron_unexpected(ws, req_id, exc, "cron.job.toggle", code=code)
 
     async def _cron_job_preview(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
-        job_id = str(params.get("id") or "").strip()
         count = params.get("count", 5)
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return
         try:
             owner_ids = _cron_lookup_ids(ws, params, user_id)
             next_runs = await cc.preview_job(
@@ -2304,20 +2293,14 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except KeyError:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
         except Exception as exc:
-            logger.warning("[cron.job.preview] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+            await _cron_unexpected(ws, req_id, exc, "cron.job.preview", code="BAD_REQUEST")
 
     async def _cron_job_run_now(ws, req_id, params, session_id, user_id=None):
-        cc = _get_cron()
+        cc = await _cron_scope(ws, req_id, params)
         if cc is None:
-            await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+        job_id = await _cron_job_id(ws, req_id, params)
+        if job_id is None:
             return
         try:
             # 先取 job 拿 last_session_id（回退值），再触发 run_now 取 run_id
@@ -2338,8 +2321,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except KeyError:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
         except Exception as exc:
-            logger.warning("[cron.job.run_now] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+            await _cron_unexpected(ws, req_id, exc, "cron.job.run_now")
 
     channel.register_local_handler(path, "cron.job.list", _cron_job_list)
     channel.register_local_handler(path, "cron.job.meta", _cron_job_meta)
