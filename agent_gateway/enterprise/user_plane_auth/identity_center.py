@@ -23,7 +23,6 @@ import httpx
 from agent_gateway.extensions.auth.common import header_values
 
 _SESSION_PATH = "/v1/auth/user-session"
-_USER_SURFACE_HEADER = "X-Jiuwen-Web-Surface"
 # 身份中心用这一项表示“用户不属于任何组织”。
 NO_ORGANIZATION = "__none__"
 # 占位组织的显示名是固定文案，与 user-backend 的 ``User.groups`` 相同。身份中心为
@@ -115,7 +114,7 @@ class IdentityCenterClient:
         try:
             response = await self._http().get(
                 f"{self._base_url}{_SESSION_PATH}",
-                headers={"Authorization": authorization, _USER_SURFACE_HEADER: "user"},
+                headers={"Authorization": authorization},
             )
         except httpx.HTTPError as exc:
             # 类名足以定位问题；异常文本里可能带有 URL，不写入日志。
