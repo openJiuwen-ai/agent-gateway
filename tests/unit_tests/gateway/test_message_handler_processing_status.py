@@ -177,6 +177,48 @@ async def test_frames_without_revision_are_never_dropped_by_the_watermark() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("channel_id", "app_id"), [("web", None), ("web", "app-1"), ("feishu", "app-1")])
+@pytest.mark.parametrize("from_metadata", [False, True])
+async def test_web_round_notice_cannot_mask_committed_idle(
+    channel_id: str, app_id: str | None, from_metadata: bool,
+) -> None:
+    handler = _publishing_handler()
+    target = {"channel_id": channel_id, "app_id": app_id}
+    busy = _status_frame(**target, revision=3, is_processing=True)
+    notice = _status_frame(**target, is_processing=False, is_complete=True, session_usage={"revision": 9})
+    idle = _status_frame(
+        **target, revision=None if from_metadata else 4,
+        metadata={"runtime_state_revision": 4} if from_metadata else None,
+        is_processing=False, is_complete=True,
+    )
+    await handler.publish_robot_messages(busy)
+    await handler.publish_robot_messages(notice)
+    handler.publish_robot_messages_nowait(notice)
+    handler.publish_robot_messages_nowait(idle)
+    await handler.publish_robot_messages(idle)
+    await handler.publish_robot_messages(notice)
+    handler.publish_robot_messages_nowait(busy)
+
+    queue = handler._robot_messages
+    expected = [busy, notice, idle] if channel_id == "web" else [busy, notice]
+    assert [queue.get_nowait() for _ in range(queue.qsize())] == expected
+
+
+@pytest.mark.asyncio
+async def test_committed_web_idle_still_suppresses_late_round_notice() -> None:
+    handler = _publishing_handler()
+    terminal = {"channel_id": "web", "is_processing": False, "is_complete": True}
+    idle = _status_frame(**terminal, revision=4)
+    notice = _status_frame(**terminal)
+
+    await handler.publish_robot_messages(idle)
+    await handler.publish_robot_messages(notice)
+
+    assert handler._robot_messages.get_nowait() == idle
+    assert handler._robot_messages.empty()
+
+
+@pytest.mark.asyncio
 async def test_bare_false_is_not_deduplicated_but_authoritative_terminal_is() -> None:
     handler = _publishing_handler()
     frames = [
