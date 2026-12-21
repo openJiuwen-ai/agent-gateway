@@ -504,6 +504,12 @@ def _attach_package_allowlist_header(headers: dict[str, str]) -> None:
     attach_expert_packages_header(headers)
 
 
+# team.list 目录态（TeamPanel）：params 无业务 session_id。会话选择器仍走
+# /sessions/{session_id}/teams（复用 REST_ROUTES 里的路径，避免两处维护）。
+_TEAM_LIST_CATALOG_ROUTE: tuple[str, str] = ("GET", "/teams")
+_TEAM_LIST_SESSION_ROUTE: tuple[str, str] = REST_ROUTES["team.list"]
+
+
 def declared_http_routes() -> tuple[tuple[str, str, str], ...]:
     """本仓声明的南向网址清单：``(方法名, 动词, 路径)``。
 
@@ -514,6 +520,8 @@ def declared_http_routes() -> tuple[tuple[str, str, str], ...]:
     同一条网址的别名方法取先声明的规范名（键序即优先级）。
     """
     chosen: dict[tuple[str, str], str] = {}
+    # 目录态与会话态两条 URL 都要挂上；表里的 team.list 只保留会话路径。
+    chosen.setdefault(_TEAM_LIST_CATALOG_ROUTE, "team.list")
     for method, (verb, path) in REST_ROUTES.items():
         key = (verb, path)
         if key not in chosen:
@@ -524,12 +532,21 @@ def declared_http_routes() -> tuple[tuple[str, str, str], ...]:
     return tuple((method, verb, path) for (verb, path), method in chosen.items())
 
 
-def _lookup_route(method: str, *, is_stream: bool) -> tuple[str, str]:
+def _lookup_route(
+    method: str,
+    *,
+    is_stream: bool,
+    params: Mapping[str, Any] | None = None,
+) -> tuple[str, str]:
     if method in {"chat.send", "chat.resume"}:
         path = "/chat/completions" if method == "chat.send" else "/chat/resume"
         return "POST", path
     if method == "history.get" and is_stream:
         return "GET", "/sessions/{session_id}/history/stream"
+    if method == "team.list":
+        # 业务 params 有 session_id → 会话选择器；否则目录态（勿用信封亲和号分路）。
+        sid = str((params or {}).get("session_id") or "").strip()
+        return _TEAM_LIST_SESSION_ROUTE if sid else _TEAM_LIST_CATALOG_ROUTE
     found = None
     if method not in TEAM_CONTROL_METHODS or is_enterprise():
         found = REST_ROUTES.get(method) or _enterprise_pod_route(method)
@@ -609,12 +626,23 @@ def assemble_rest_request(envelope: E2AEnvelope, *, base_url: str) -> AssembledR
     if not method:
         raise RestAssemblyError("envelope.method 为空，无法组装 REST")
 
-    verb, template = _lookup_route(method, is_stream=bool(envelope.is_stream))
     values: dict[str, Any] = dict(envelope.params or {})
+    verb, template = _lookup_route(
+        method,
+        is_stream=bool(envelope.is_stream),
+        params=values,
+    )
+    is_team_list_catalog = (
+        method == "team.list" and template == _TEAM_LIST_CATALOG_ROUTE[1]
+    )
     if method in _METHODS_WITHOUT_PARAM_SESSION_ID:
         # 勿 setdefault 信封 session_id；并剥掉 params 里误带的客户端临时 id。
         values.pop("session_id", None)
+    elif is_team_list_catalog:
+        # 目录态不带业务会话号：清掉空串/空白等占位值，也不回填信封亲和号。
+        values.pop("session_id", None)
     elif envelope.session_id and not values.get("session_id"):
+        # 仅目录态 team.list 例外；其他路由保持原有信封回填行为（含无占位符路由）。
         values["session_id"] = envelope.session_id
     if method == "project.lifecycle" and (
         values.get("events") or values.get("inventory")
@@ -631,6 +659,9 @@ def assemble_rest_request(envelope: E2AEnvelope, *, base_url: str) -> AssembledR
 
     accept = "text/event-stream" if envelope.is_stream else "application/json"
     headers = identity_headers(envelope, accept=accept)
+    if is_team_list_catalog:
+        # 目录态不把信封亲和号透传给 AgentServer；信封自身仍留给网关内部路由。
+        headers.pop("X-Session-Id", None)
     if (
         method in ASSET_PUBLISH_PATHS
         and (envelope.channel_context or {}).get("transport") == "web-http"
