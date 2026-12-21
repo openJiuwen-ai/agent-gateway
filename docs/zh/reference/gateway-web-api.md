@@ -1492,7 +1492,8 @@ Gateway 注册（`lifecycle_handlers.py:164-172`）：`session.archive` / `sessi
 - **`delete_after_run`**：一次性提醒语义——下一次执行完成后自动删除 job；无下次触发点时 job 标记 `expired:true` 并停用。
 - **`model_name`**：解析链 = config.yaml 自配模型 → Zen 免费缓存 → 登录免费模型；别名会解析为 canonical 名；未知模型报错并附前 20 个可用模型名。登录模型需要连接的登录会话有效，否则 `BAD_REQUEST "该模型需要登录华为账号后使用"`。
 - **`mcp`**：本轮执行启用的 MCP 服务器名单；只做格式清洗**不校验存在性**（服务器断连时降级运行，不阻断任务）。
-- **`project_id` / `project_dir` / `work_mode`**：三者决定任务归属项目与执行目录——显式 `project_id`（校验存在且未隐藏）优先；否则按 `(work_mode, project_dir)` 解析；都缺省归默认项目。匹配不到归默认项目，非绝对路径的 `project_dir` 报错；`work_mode` 传 `design` 拒绝。
+- 显式传入 `project_id` 时以项目编号为准。`default` 对应 `work`，`default_code` 对应 `code`，即使同时传入另一种有效的 `work_mode` 也按编号确定模式。具体项目必须存在且未隐藏。
+- 未传项目编号时按 `(work_mode, project_dir)` 解析，未指定目录或未匹配到项目时归入对应模式的默认项目。非绝对路径的 `project_dir` 或 `work_mode="design"` 会被拒绝。
 - **`timeout_seconds`**：单次执行上限，超时中断；到达上限前 AgentServer 会先收到取消。
 - **`session_id`**：仅作 IM 渠道回发身份解析的线索（从绑定的会话找 chat_id）；web 创建时被 handler 无条件覆盖为当前会话，cron 执行**不**复用该会话（每次触发预建独立执行会话，§8.1.10）。
 

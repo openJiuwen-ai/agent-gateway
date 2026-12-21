@@ -48,9 +48,15 @@ logger = logging.getLogger(__name__)
 # 列表/调度等批量路径查询"项目准入"闸门时的最大并发数。
 _GATE_QUERY_CONCURRENCY = 8
 
+# 与 AgentServer 的定时任务绑定规则一致，显式默认编号优先于提交的工作模式。
+_DEFAULT_PROJECT_MODES = {
+    DEFAULT_PROJECT_ID_WORK: DEFAULT_WEB_WORK_MODE,
+    DEFAULT_PROJECT_ID_CODE: DEFAULT_TUI_WORK_MODE,
+}
+
 
 def _resolve_default_cron_patch(patch: dict[str, Any], existing_mode: str) -> tuple[str, str]:
-    """只在本地解析默认项目。清空项目时沿用任务模式，显式默认编号决定模式。"""
+    """校验本地更新，清空绑定且未指定模式时沿用原任务模式。"""
     project_id = patch.get("project_id")
     project_dir = patch.get("project_dir")
     if any(value is not None and not isinstance(value, str) for value in (project_id, project_dir)):
@@ -65,9 +71,7 @@ def _resolve_default_cron_patch(patch: dict[str, Any], existing_mode: str) -> tu
     mode, error = resolve_request_work_mode({"work_mode": raw_mode}, "web")
     if error or mode not in EXECUTION_WORK_MODES:
         raise ValueError(f"invalid cron work_mode: {raw_mode!r}")
-    if project_id:
-        mode = DEFAULT_TUI_WORK_MODE if project_id == DEFAULT_PROJECT_ID_CODE else DEFAULT_WEB_WORK_MODE
-    return resolve_default_project_id(mode), mode
+    return project_id or resolve_default_project_id(mode), mode
 
 
 def _login_credential_ref_from_session(auth_session: str) -> str:
@@ -753,13 +757,7 @@ class CronController:
         work_mode, mode_err = resolve_request_work_mode(params, default_channel)
         if mode_err is not None:
             raise ValueError(f"invalid work_mode: {params.get('work_mode')!r}")
-        # project_id / project_dir → project_id 解析(设计文档 §6.1 + work_mode 隔离)。
-        # A3g：项目绑定统一由入口在目标 AgentServer 完成——web/tui 经
-        # PROJECT_CRON_RESOLVE_BINDING，agent 工具经 server 侧 CronTools——
-        # controller 把结果作为不透明值持久化，gateway 本地 project_store
-        # 反查已删除。marker 缺失时仅放行无项目字段/默认项目的系统路径
-        # （proactive.tick 等）；真实 project_id/project_dir 必须先经
-        # AgentServer 解析，防止绑定被部署侧同名项目污染。
+        # 真实项目和非空目录由目标 AgentServer 解析，默认项目由 Gateway 本地确定。
         raw_project_id = str(params.get("project_id") or "").strip()
         project_dir_raw = params.get("project_dir")
         project_dir_val = (
@@ -772,11 +770,9 @@ class CronController:
             raise ValueError(
                 "cron project binding must be resolved by the target AgentServer"
             )
-        caller_work_mode = str(params.get("work_mode") or "").strip()
-        if caller_work_mode in ("code", "work"):
-            work_mode = caller_work_mode
         if work_mode not in EXECUTION_WORK_MODES:
             raise ValueError(f"cron is not supported for work_mode: {work_mode!r}")
+        work_mode = _DEFAULT_PROJECT_MODES.get(raw_project_id, work_mode)
         resolved_project_id = raw_project_id or resolve_default_project_id(work_mode)
         app_id = str(params.get("app_id") or "").strip()
         if not await self._scheduler.project_execution_allowed(
@@ -968,7 +964,8 @@ class CronController:
             patch.pop("project_dir", None)
         elif "work_mode" in patch:
             raise ValueError("work_mode patch requires project re-resolution via target AgentServer")
-        patch["work_mode"] = work_mode
+        project_id = str(patch.get("project_id") or "").strip()
+        patch["work_mode"] = _DEFAULT_PROJECT_MODES.get(project_id, work_mode)
 
         final_targets = str(patch.get("targets") or existing.targets).strip()
         if "session_id" in patch:
