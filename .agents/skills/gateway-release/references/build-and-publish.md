@@ -72,7 +72,7 @@ git diff --quiet <构建时的提交> upstream/release/0.1.x && echo "内容一�
 - 元数据：包名、版本、Python 版本范围、依赖版本。
 - 目标 PyPI 项目是 `openjiuwen-agent-gateway`，以及它上面已经有的版本。
 - token 对 `openjiuwen-agent-gateway` 有上传权限。这个项目在 PyPI 上只有一个维护者账号 `openjiuwen`。
-- 需要用户知道的口径问题，例如内核的 Python 版本上限低于网关声明的范围、WorkSwarm 基线版本。
+- 需要用户知道的口径问题，例如内核的 Python 版本上限低于网关声明的范围。
 
 token 不要出现在回复、日志或仓库文件里。建议用户把 token 存成只有本人可读的文件（权限 600）再告知路径。如果用户把 token 直接贴在对话里，用完后提醒吊销。
 
