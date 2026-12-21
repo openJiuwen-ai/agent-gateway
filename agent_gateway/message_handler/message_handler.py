@@ -6792,6 +6792,31 @@ class MessageHandler(ABC):
                             ],
                         )
                         continue
+                # chat.file 产物累计：在 publish 检查之前（部分部署形态
+                # 下 publish 可能返回 False 跳过整个事件分发，产物计数
+                # 会被归零）。send_file 的文件帧随流到达（部分部署形态
+                # 走 server_push 旁路——两路都累计，归一化按
+                # name/path/url 去重防双计）。会话轮完成通知的产物
+                # 条数来源，按会话键累计（与通知合并键同构）。
+                if isinstance(payload, dict) and str(
+                    payload.get("event_type") or ""
+                ) == "chat.file":
+                    _cf_sid = str(session_id or "").strip()
+                    if _cf_sid:
+                        turn_files = getattr(self, "_session_turn_files", None)
+                        if turn_files is None:
+                            turn_files = {}
+                            setattr(self, "_session_turn_files", turn_files)
+                        bucket = turn_files.setdefault(_cf_sid, [])
+                        _cf_files = payload.get("files")
+                        if isinstance(_cf_files, list) and _cf_files:
+                            bucket.extend(f for f in _cf_files if isinstance(f, dict))
+                        else:
+                            bucket.append(dict(payload))
+                        if len(turn_files) > 200:
+                            for stale in list(turn_files.keys())[: len(turn_files) - 100]:
+                                turn_files.pop(stale, None)
+
                 published = await self.publish_stream_chunk(
                     chunk,
                     session_id=session_id,
@@ -6828,26 +6853,6 @@ class MessageHandler(ABC):
                                 session_id, f"{rid}:waiting", "awaiting_approval",
                                 request_metadata,
                             )
-                    if event_type == "chat.file" and isinstance(payload, dict):
-                        # 产物累计：send_file 的文件帧随流到达（部分部署形态
-                        # 走 server_push 旁路——两路都累计，归一化按
-                        # name/path/url 去重防双计）。会话轮完成通知的产物
-                        # 条数来源，按会话键累计（与通知合并键同构）。
-                        stream_sid = str(session_id or "").strip()
-                        if stream_sid:
-                            turn_files = getattr(self, "_session_turn_files", None)
-                            if turn_files is None:
-                                turn_files = {}
-                                setattr(self, "_session_turn_files", turn_files)
-                            bucket = turn_files.setdefault(stream_sid, [])
-                            stream_files = payload.get("files")
-                            if isinstance(stream_files, list) and stream_files:
-                                bucket.extend(f for f in stream_files if isinstance(f, dict))
-                            else:
-                                bucket.append(dict(payload))
-                            if len(turn_files) > 200:
-                                for stale in list(turn_files.keys())[: len(turn_files) - 100]:
-                                    turn_files.pop(stale, None)
                     elif event_type == "chat.error":
                         saw_chat_error = True
                     elif event_type == "chat.processing_status_deferred":
