@@ -156,8 +156,11 @@ async def test_invalid_route_shape_rejected(boundary):
 ])
 async def test_business_exception_does_not_leak_details(boundary, monkeypatch, error, code, message):
     b = boundary
+    calls = 0
 
     async def boom(*args, **kwargs):
+        nonlocal calls
+        calls += 1
         raise error
 
     monkeypatch.setattr(
@@ -167,3 +170,6 @@ async def test_business_exception_does_not_leak_details(boundary, monkeypatch, e
     assert b.frames[-1]["error"]["code"] == code
     assert b.frames[-1]["error"]["message"] == message
     assert "secret" not in b.frames[-1]["error"]["message"]
+    # 瞬时内部错误不应被缓存为永久拒绝，下一次请求仍需重新判定。
+    await b.request()
+    assert calls == 2

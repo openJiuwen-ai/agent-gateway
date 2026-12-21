@@ -108,6 +108,34 @@ async def test_claimed_rpc_identity_is_still_anonymous(boundary):
     assert b.messages[0].user_id is None
 
 
+async def test_connection_decisions_do_not_serialize_across_connections(boundary):
+    b = boundary
+    first_started = asyncio.Event()
+    release_first = asyncio.Event()
+    calls = []
+
+    async def identify(event, ops, next_handler):
+        calls.append(event.event_input.context.attributes["transport"])
+        if len(calls) == 1:
+            first_started.set()
+            await release_first.wait()
+        return AnonymousPrincipal()
+
+    b.bus.register_event_handler("gateway.identity_resolve", identify, {})
+    first_ws = SimpleNamespace()
+    second_ws = SimpleNamespace()
+    first = asyncio.create_task(b.bridge.ensure_connection(first_ws, transport="first"))
+    await first_started.wait()
+    second = asyncio.create_task(b.bridge.ensure_connection(second_ws, transport="second"))
+    try:
+        second_result = await asyncio.wait_for(second, timeout=0.5)
+        assert second_result is not None
+    finally:
+        release_first.set()
+        await asyncio.wait_for(first, timeout=0.5)
+    assert calls == ["first", "second"]
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("denied", [False, True])
 async def test_stdio_raw_entry_identity_and_admission(boundary, monkeypatch, legacy, denied):
@@ -262,7 +290,9 @@ async def test_stdio_session_binding_takeover_uses_bound_session(boundary, monke
 
 @pytest.mark.parametrize("decision", ["resolved", "anonymous", "identity_denied", "admission_denied"])
 async def test_runtime_connection_gate_precedes_registration(boundary, decision):
-    from tests.unit_tests.gateway.test_app_gateway_acp import IterableFakeWebSocket, build_server
+    from tests.unit_tests.gateway.test_app_gateway_acp import (
+        IterableFakeWebSocket, _FakeRequestHeaders, build_server,
+    )
 
     b = boundary
     server = build_server()
@@ -271,6 +301,10 @@ async def test_runtime_connection_gate_precedes_registration(boundary, decision)
         json.dumps({"jsonrpc": "2.0", "id": 2, "method": "session/prompt", "params": {"sessionId": "s1", "text": "hello"}}),
     ])
     ws._gateway_iam_username = "untrusted-for-acp"
+    ws.request = SimpleNamespace(
+        headers=_FakeRequestHeaders({"X-User-Id": "claimed-acp"}),
+        path="/acp?user_id=claimed-query",
+    )
     calls, hooks, messages = [], [], []
     server._acp_bridge._on_message_cb = messages.append
 

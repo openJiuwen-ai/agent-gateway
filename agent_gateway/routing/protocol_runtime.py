@@ -1449,10 +1449,11 @@ class ProtocolRuntime(BaseWebChannel):
                 return
             ws_user_id = tui_identity.identity.user_id
         elif route.channel_id != "acp":
-            # ACP 等入口保持接入前口径，不经过 TUI 门禁。
+            # 非 ACP/TUI 入口保持接入前口径，不经过 TUI 门禁。
             ws_user_id = iam_username if isinstance(iam_username, str) else self._extract_ws_user_id(ws)
         else:
-            ws_user_id = acp_principal_id or self._extract_ws_user_id(ws)
+            # ACP 身份只取连接业务决策结果，不信任客户端声明的 Header/query。
+            ws_user_id = acp_principal_id
         setattr(ws, "_gateway_user_id", ws_user_id)
         setattr(ws, "_gateway_agent_type", "jiuwenswarm")
         uid_marker = "" if ws_user_id else " uid_empty=yes"

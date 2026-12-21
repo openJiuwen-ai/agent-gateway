@@ -182,7 +182,7 @@ class AcpGatewayBridge:
     ) -> None:
         self._on_message_cb = on_message_cb
         self._connection_contexts: dict[int, tuple[Any, BusinessContext | Rejected]] = {}
-        self._connection_lock = asyncio.Lock()
+        self._connection_locks: dict[int, tuple[Any, asyncio.Lock]] = {}
         self._bind_session_client = bind_session_client
         self._channel_id = str(channel_id or "acp").strip() or "acp"
         self._idle_finalize_seconds = idle_finalize_seconds
@@ -296,6 +296,9 @@ class AcpGatewayBridge:
         known_context = self._connection_contexts.get(id(ws))
         if known_context is not None and known_context[0] is ws:
             self._connection_contexts.pop(id(ws), None)
+        known_lock = self._connection_locks.get(id(ws))
+        if known_lock is not None and known_lock[0] is ws:
+            self._connection_locks.pop(id(ws), None)
         known = self._known_sessions_by_ws.get(id(ws))
         if known is not None and known[0] is ws:
             self._known_sessions_by_ws.pop(id(ws), None)
@@ -340,8 +343,16 @@ class AcpGatewayBridge:
         return await invoke_business(event_type, current, native, runtime=runtime)
 
     async def ensure_connection(self, connection: Any, *, transport: str = "websocket") -> BusinessContext | Rejected:
-        async with self._connection_lock:
-            known = self._connection_contexts.get(id(connection))
+        key = id(connection)
+        known = self._connection_contexts.get(key)
+        if known is not None and known[0] is connection:
+            return known[1]
+        lock_entry = self._connection_locks.get(key)
+        if lock_entry is None or lock_entry[0] is not connection:
+            lock_entry = (connection, asyncio.Lock())
+            self._connection_locks[key] = lock_entry
+        async with lock_entry[1]:
+            known = self._connection_contexts.get(key)
             if known is not None and known[0] is connection:
                 return known[1]
             context = BusinessContext("acp", "identity", attributes={"transport": transport})
@@ -377,9 +388,10 @@ class AcpGatewayBridge:
                         context, attributes={**context.attributes, **admission.attributes},
                     )
             except Exception:
-                logger.warning("ACP connection business decision failed")
-                result = Rejected("CONNECTION_DENIED", "ACP connection decision failed")
-            self._connection_contexts[id(connection)] = (connection, result)
+                # Transient host errors must not be cached as a permanent connection denial.
+                logger.warning("ACP connection business decision failed", exc_info=True)
+                return Rejected("INTERNAL_ERROR", "ACP connection decision failed")
+            self._connection_contexts[key] = (connection, result)
             return result
 
     def _business_context(self, ws: Any, phase: str, params: dict[str, Any]) -> BusinessContext:
