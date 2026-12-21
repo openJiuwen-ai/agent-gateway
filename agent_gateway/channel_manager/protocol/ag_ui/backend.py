@@ -37,6 +37,11 @@ class E2ABackend:
             raise AGUIError("session.create returned no session ID", "HOST_PROTOCOL_ERROR", 502)
         return sid
 
+    async def delete(self, principal: str, session_id: str) -> None:
+        await self.unary(
+            ReqMethod.SESSION_DELETE, principal, session_id, {"session_id": session_id},
+        )
+
     async def history(self, principal: str, session_id: str) -> list[dict]:
         records = []
         page = 1
