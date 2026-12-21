@@ -18,10 +18,10 @@ from ...schemas.template_schemas import (
     normalize_hook_schedule,
 )
 from .persistence import (
-    delete_template_row,
     get_template_row,
     upsert_template_row,
 )
+from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = EXTENSION_CONFIG_TEMPLATE_TABLE_DEF.table_name
@@ -178,12 +178,6 @@ class ExtensionConfigTemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        if template_id is None:
-            raise ValueError("extension_config_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        await delete_template_row(repo, tid)
-        logger.info(
-            "[ManagerConfigReceiver] extension_config_templates delete template_id=%s",
-            tid,
+        await delete_template_via_service(
+            _TABLE, template_id, entity="extension_config_templates", logger=logger
         )

@@ -21,10 +21,10 @@ from ...schemas.template_schemas import (
 )
 from .persistence import (
     apply_template_update,
-    delete_template_row,
     get_template_row,
     upsert_template_row,
 )
+from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = SOURCE_CONFIG_TEMPLATE_TABLE_DEF.table_name
@@ -121,14 +121,7 @@ class SourceConfigTemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        if template_id is None:
-            raise ValueError("source_config_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        deleted = await delete_template_row(repo, tid)
-        if not deleted:
-            raise ValueError(f"source config template template_id={tid!r} not found")
-        logger.info(
-            "[ManagerConfigReceiver] source_config_templates delete template_id=%s",
-            tid,
+        await delete_template_via_service(
+            _TABLE, template_id, entity="source_config_templates", logger=logger,
+            not_found_label="source config template",
         )

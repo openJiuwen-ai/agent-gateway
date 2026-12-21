@@ -15,9 +15,9 @@ from ...infrastructure.utils import normalize_template_ref
 from ...schemas.template_schemas import AgentTemplateUpdateRequest
 from .persistence import (
     apply_template_update,
-    delete_template_row,
     upsert_template_row,
 )
+from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = AGENT_TEMPLATE_TABLE_DEF.table_name
@@ -102,14 +102,8 @@ class AgentTemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        if template_id is None:
-            raise ValueError("agent_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        await delete_template_row(repo, tid)
-        logger.info(
-            "[ManagerConfigReceiver] agent_templates delete template_id=%s",
-            tid,
+        await delete_template_via_service(
+            _TABLE, template_id, entity="agent_templates", logger=logger
         )
 
 

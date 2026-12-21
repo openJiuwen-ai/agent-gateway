@@ -16,10 +16,10 @@ from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import SkillPrebuiltTemplateUpdateRequest
 from .persistence import (
-    delete_template_row,
     get_template_row,
     upsert_template_row,
 )
+from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = SKILL_PREBUILT_TEMPLATE_TABLE_DEF.table_name
@@ -244,13 +244,7 @@ class SkillPrebuiltTemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        if template_id is None:
-            raise ValueError("skill_prebuilt_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        await delete_template_row(repo, tid)
-        logger.info(
-            "[ManagerConfigReceiver] skill_prebuilt_templates delete template_id=%s",
-            tid,
+        await delete_template_via_service(
+            _TABLE, template_id, entity="skill_prebuilt_templates", logger=logger
         )
 
