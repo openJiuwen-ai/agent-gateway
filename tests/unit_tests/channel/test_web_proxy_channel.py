@@ -1640,3 +1640,134 @@ async def test_port_keeps_upstream_and_gateway_set_cookie() -> None:
         cookies = resp.headers.get_list("set-cookie")
         assert any("dsh_session=abc" in item for item in cookies)  # upstream cookie kept
         assert len(cookies) >= 2  # gateway session cookie also present
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["identity", "admission", "anonymous"])
+async def test_proxy_boundary_denies_before_resolver(monkeypatch, decision) -> None:
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_connect
+    from agent_gateway.extensions_v2.business_models import AnonymousPrincipal, Rejected, ResolvedPrincipal
+
+    calls = []
+
+    async def boundary(event_type, value, native):
+        calls.append(event_type)
+        assert "secret" not in repr(value)
+        if event_type == "gateway.identity_resolve":
+            if decision == "identity":
+                return Rejected("DENIED")
+            if decision == "anonymous":
+                return AnonymousPrincipal()
+            return ResolvedPrincipal("rewritten")
+        return Rejected("DENIED")
+
+    async def resolver(*args):
+        pytest.fail("resolver must not allocate on rejection")
+
+    monkeypatch.setattr(web_proxy_connect, "invoke_business", boundary)
+    channel = _proxy_channel(resolver=resolver, iam=_FakeIamClient())
+    try:
+        async with await _port_client(channel) as client:
+            response = await client.get("/?user_id=claimed&token=secret")
+        assert response.status_code == (400 if decision == "anonymous" else 403)
+        assert calls[0] == "gateway.identity_resolve"
+        assert len(calls) == (2 if decision == "admission" else 1)
+    finally:
+        await _close_proxy_session(channel)
+
+
+@pytest.mark.asyncio
+async def test_proxy_boundary_rewrites_http_principal_without_native_auth(monkeypatch) -> None:
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_connect
+    from agent_gateway.extensions_v2.business_models import Admitted, ResolvedPrincipal
+
+    async def boundary(event_type, value, native):
+        assert "secret" not in repr(value)
+        if event_type == "gateway.identity_resolve":
+            return ResolvedPrincipal("rewritten", tenant_id="tenant")
+        assert value.context.principal_id == "rewritten"
+        assert value.context.tenant_id == "tenant"
+        return Admitted()
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("direct identity takeover must not call native auth")
+
+    async def handler(request):
+        return web.Response(text=request.headers["X-Forwarded-User"])
+
+    monkeypatch.setattr(web_proxy_connect, "invoke_business", boundary)
+    monkeypatch.setattr(web_proxy_connect, "_authenticate_web_proxy", forbidden)
+    async with _proxied_upstream(handler, with_releaser=True) as ctx:
+        response = await ctx.client.get("/?user_id=claimed&token=secret")
+        assert response.status_code == 302
+        assert response.cookies[WEB_PROXY_USER_COOKIE] == "rewritten"
+        assert response.headers["location"] == "/?user_id=rewritten"
+        response = await ctx.client.get("/?user_id=claimed")
+        assert response.text == "rewritten"
+        assert response.cookies[WEB_PROXY_USER_COOKIE] == "rewritten"
+        assert ctx.resolver_calls == [("rewritten", "openclaw", "http")]
+        assert ctx.releases == [("rewritten", "openclaw")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("decision", ["allow", "identity", "admission", "anonymous"])
+async def test_proxy_ws_business_identity_and_admission(monkeypatch, decision) -> None:
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_connect
+    from agent_gateway.extensions_v2.business_models import Admitted, AnonymousPrincipal, Rejected, ResolvedPrincipal
+
+    calls = []
+    releases = []
+
+    async def boundary(event_type, value, native):
+        assert "secret" not in repr(value)
+        if event_type == "gateway.identity_resolve":
+            if decision == "identity":
+                return Rejected("DENIED")
+            if decision == "anonymous":
+                return AnonymousPrincipal()
+            return ResolvedPrincipal("rewritten")
+        assert value.context.principal_id == "rewritten"
+        return Rejected("DENIED") if decision == "admission" else Admitted()
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("native auth must not run after takeover")
+
+    async def upstream(request):
+        assert request.headers["X-Forwarded-User"] == "rewritten"
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        async for message in ws:
+            await ws.send_str("echo:" + message.data)
+        return ws
+
+    runner, upstream_port = await _upstream(upstream)
+
+    async def resolver(user_id, agent_type, protocol):
+        calls.append((user_id, agent_type, protocol))
+        return f"http://127.0.0.1:{upstream_port}"
+
+    async def releaser(user_id, agent_type):
+        releases.append((user_id, agent_type))
+
+    monkeypatch.setattr(web_proxy_connect, "invoke_business", boundary)
+    monkeypatch.setattr(web_proxy_connect, "_authenticate_web_proxy", forbidden)
+    channel = _proxy_channel(resolver=resolver, releaser=releaser)
+    port = _free_range(1)
+    try:
+        await _listen(channel, {"openclaw": port})
+        async with aiohttp.ClientSession() as client:
+            url = f"http://127.0.0.1:{port}/socket?user_id=claimed&token=secret"
+            if decision == "allow":
+                async with client.ws_connect(url) as ws:
+                    await ws.send_str("ping")
+                    message = await ws.receive(timeout=2)
+                    assert message.data == "echo:ping"
+                assert calls == [("rewritten", "openclaw", "ws")]
+            else:
+                with pytest.raises(aiohttp.WSServerHandshakeError):
+                    await client.ws_connect(url)
+                assert calls == []
+    finally:
+        await _close_manager(channel)
+        await runner.cleanup()
+    assert releases == ([("rewritten", "openclaw")] if decision == "allow" else [])
