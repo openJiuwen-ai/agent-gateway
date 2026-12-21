@@ -275,7 +275,7 @@ stateDiagram-v2
 | PR4 写出屏障与 TUI（已关闭） | 不再实施 | 12-22 关闭：一体机不向用户提供 TUI 和 ACP 入口；WebSocket 连接在账户失效后由 PR6 关闭，关闭之后不再有写出 | 无 |
 | PR5 web_proxy 接线 | `web_proxy_connect.py`、`web_proxy_listen.py` | 被代理的请求与隧道在鉴权后按 IAM UUID 登记（`retain/release`），转发前复核；HTTP 应答、流式写出、隧道转发期间账户被删除时不再把内容交给客户端 | 依赖 PR3。替身验证登记与释放、403 与 1008 拒绝、流与隧道的停止 |
 | PR6 关闭动作 | `auth_revocation/close.py`、`auth_revocation/jobs.py`；复用 4.2a 的连接索引 | 关闭执行器：按索引取连接，逐个 `close(code=1008)`；没有关闭方法的登记对象跳过；失败或超过 5 秒只告警，不回滚失效标记。关闭在后台执行：`on_revoke` 只把账户交给 `BackgroundJobs`（按键合并、并发上限 4）并立即返回；回调交给订阅的时机在装配批 | 依赖 PR5。替身验证 1008 关闭、失败与超时隔离、回调先返回、后台任务按键合并与并发上限 |
-| PR7 定时任务清理 | `auth_revocation/` 新增 cron 清理协程；`CronController` | `on_revoke` 扩展：`list_jobs(user_id=)` → 逐个 `delete_job(skip_ownership=True, delete_sessions=True)` + `finish_cancelled_session_runs` 取消在途 | 依赖 PR6。替身验证按归属删除、幂等、空操作 |
+| PR7 定时任务清理 | `auth_revocation/cron_cleanup.py`；`CronController.jobs_of_user` | 定时任务清理执行器：按记录里的 `user_name`（以及 `user_id`）列出该账户的全部任务，逐个 `delete_job(force=True, delete_sessions=True, skip_ownership=True)`，连同会话和正在执行的任务一起处理；单个任务失败不影响其余，没有整体预算。清理在后台执行：`CronCleaner` 的 `on_revoke` 只把账户交给它自己的 `BackgroundJobs` 并立即返回；回调交给订阅的时机在装配批 | 依赖 PR6。替身验证查找范围、删除参数、失败隔离、回调先返回 |
 | 实例停止（原 PR8，已由 !951 提供） | `auth_revocation/instance_stop.py`；`ManagedRouter.stop_instance`、`stop_user_instances` | 处理器处理两种 scope：`sandbox` 记录按沙箱 ID 停止那一个实例，`user` 记录停止该用户的全部实例；实例定位和代次复核在路由器内完成；分发器在后台任务里执行并重试。装配在 PR9 | 已合入 develop，尚未装配；替身验证 |
 | PR9 应用装配 | `application/services.py`、`application/single.py`；配置 | 启动装配订阅（监听前 `wait_until_ready`）、关停对称；etcd 端点随 `gateway.cron.etcd_endpoints`；启用开关（默认关）；暂停超 30 秒 1013/503；用户文档 | 依赖 PR7 和 !951。与管理面和客户端联调：1008 之后客户端清凭据，1013 之后客户端保留凭据退避重连 |
 
@@ -309,6 +309,7 @@ stateDiagram-v2
 | V-14 | 订阅暂停超过 30 秒 | 持续暂停 | 以 1013 关闭存量 WebSocket，新请求返回 503 | 联调（装配批次） |
 | V-15 | 订阅健康期间持续发送业务请求 | 统计对 Manager 的调用 | 调用次数不随业务请求或时间增长 | 替身与联调（第三批） |
 | V-16 | 删除用户 A | 观察用户 B | 用户 B 的连接和请求不受影响 | 替身与联调（清理接线批次） |
+| V-17 | 被删除的账户有定时任务，其中有的正在执行 | 应用它的 `user` 记录 | 该账户的全部定时任务被删除，正在执行的被停止；其他用户的不受影响；单个任务删除失败不影响其余；整体超过 10 秒后停止并告警 | 替身 |
 
 ## 8. 设计风险与已知限制
 
@@ -339,6 +340,7 @@ stateDiagram-v2
 | 2026-12-15 | yechenzhen | 粒度再细化 | 修订 | 按用户指示，后续 MR 也拆成小 PR：连接索引、Web 接线、写出屏障与 TUI、web_proxy、关闭动作、定时任务清理、实例停止、应用装配各成一个 MR，共 PR1–PR9 线性依赖逐个合入；每个 MR 单一主题、默认关闭不改变未启用时的行为 |
 | 2026-12-21 | yechenzhen | 记录契约定稿，实例停止并入本方案 | 修订 | 记录改为四字段 JSON，新增只删沙箱的 `scope=sandbox`；不合法的记录跳过而不暂停；停止实例不核对归属；另行提交的停止实例改动不单独合入，并入 PR8；为此增加记录契约修订 MR。当天的第一稿把所有记录写在一个固定键上 |
 | 2026-12-21 | yechenzhen | 删除记录改为分两层的键 | 修订 | 共用一个键时，新删除会替换尚未读走的旧记录，处理过慢时排队中的记录也无法补读，而且键上只有一个租约。键改为 `/agentos/manager/delete/{user_id}`（删用户）和 `/agentos/manager/delete/{user_id}/{inst_id}`（删实例），每条记录自带租约；`inst_id` 定为被删除沙箱的 ID（注册表实例行的 `instance_id`），使 Gateway 能核对实例身份；`sandbox` 记录的去重改为按键和修订号；同时修正订阅在应用快照里的记录后没有销掉到达时间戳的问题（记录多于三条时会反复误判为处理过慢）。契约由管理面写入，键方案变更需同步给管理面 |
+| 2026-12-22 | yechenzhen | 定时任务清理改为后台执行，去掉整体预算 | 修订 | 按 PR6 检视意见的方向，定时任务清理由 `CronCleaner` 登记到自己的 `BackgroundJobs` 后在后台执行。一次删除要等正在执行的任务停止（最多 10 秒）并请求删除会话（最长 120 秒），10 秒的整体预算会打断正常的删除；订阅不再等待清理，预算随之去掉（实施记录决策 43） |
 | 2026-12-22 | yechenzhen | 实例停止改由 !951 提供，原 PR8 不再单独提交；订阅的 Watch 传输改为 gRPC 优先 | 修订 | !951 合入 develop：处理器、分发器和路由器的两个停止方法已在仓库中，装配仍留在 PR9；`EtcdRevocationStore` 优先用 gRPC 建立 Watch，端点带路径前缀或无法等价复用 TLS 配置时沿用 HTTP。订阅尚未装配进生产进程，真实 etcd 上的首次就绪、重连和压缩在装配前验证 |
 | 2026-12-22 | yechenzhen | 关闭动作改为后台执行；写出屏障与 TUI 不再实施 | 修订 | 检视意见指出，关闭循环放在订阅的回调里执行时，一个账户的多个连接都卡住就会超过看门狗的超时。改为回调只登记后台任务（按键合并、并发上限 4），订阅应用记录不再受关闭快慢的影响（实施记录决策 39–41）。PR4（写出屏障与 TUI）关闭：一体机不向用户提供 TUI 和 ACP 入口，连接关闭后不再有写出 |
 

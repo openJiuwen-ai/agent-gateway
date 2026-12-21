@@ -514,6 +514,20 @@ class CronController:
             job, user_id=user_id, group_id=group_id, bot_id=bot_id
         )
 
+    async def jobs_of_user(self, user_id: str) -> list[Any]:
+        """某个用户的全部任务，不核对归属，也不做项目准入。
+
+        供系统清理使用，例如账户被删除后清理它留下的任务；业务查询请用
+        ``list_jobs``。身份为空时返回空列表，不会列出“没有身份”的任务。
+        """
+        wanted = normalize_tenant_id(user_id)
+        if not wanted:
+            return []
+        return [
+            job for job in await self._store.list_jobs()
+            if normalize_tenant_id(getattr(job, "user_id", None)) == wanted
+        ]
+
     async def list_jobs(
         self,
         *,
