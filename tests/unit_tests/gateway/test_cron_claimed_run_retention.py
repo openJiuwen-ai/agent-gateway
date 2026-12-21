@@ -106,35 +106,17 @@ def test_run_claimed_at_wake_survives_until_push_after_long_wake_offset(
     assert scheduler._push_allowed(run_id) is True
 
 
-def test_unparsable_run_id_falls_back_to_a_fixed_retention(tmp_path, monkeypatch) -> None:
-    """形状不是 ``<job_id>:<push_ts>`` 的 run_id 退回固定保留期，不会立刻被清。"""
+def test_malformed_run_id_is_rejected_without_recording_a_claim(tmp_path, monkeypatch) -> None:
+    """生产入口不会生成无 push 时间的 run_id，私有入口应明确拒绝。"""
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
     now = [1700000000.0]
     scheduler = _scheduler(tmp_path, now)
 
-    scheduler._claim_run_id("manual-run-xyz")
+    with pytest.raises(ValueError, match="integer push timestamp"):
+        scheduler._claim_run_id("manual-run-xyz")
 
-    assert scheduler._push_allowed("manual-run-xyz") is True
-    now[0] = 1700000000.0 + scheduler._CLAIM_FALLBACK_RETENTION_SECONDS + 1
-    scheduler._claim_run_id("job-1:%d" % int(now[0]))
-    assert "manual-run-xyz" not in scheduler._claimed_run_ids
-
-
-def test_reclaimed_fallback_run_expires_only_after_its_latest_deadline(tmp_path, monkeypatch) -> None:
-    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
-    now = [1700000000.0]
-    scheduler = _scheduler(tmp_path, now)
-    scheduler._claim_run_id("manual")
-    now[0] += DAY
-    scheduler._claim_run_id("manual")
-
-    now[0] += scheduler._CLAIM_FALLBACK_RETENTION_SECONDS
-    scheduler._claim_run_id(f"tick:{int(now[0])}")
-    assert scheduler._push_allowed("manual")
-
-    now[0] += 1
-    scheduler._claim_run_id(f"tick:{int(now[0])}")
-    assert not scheduler._push_allowed("manual")
+    assert not scheduler._claimed_run_ids
+    assert not scheduler._claim_expiries
 
 
 def test_repeated_claims_of_one_run_do_not_grow_the_table(tmp_path) -> None:
@@ -147,25 +129,29 @@ def test_repeated_claims_of_one_run_do_not_grow_the_table(tmp_path) -> None:
 
     assert list(scheduler._claimed_run_ids) == ["job-1:1700000000"]
     assert len(scheduler._claim_expiries) == 1
+    assert {run_id for _, run_id in scheduler._claim_expiries} == set(
+        scheduler._claimed_run_ids
+    )
 
 
-def test_frequent_renewals_keep_the_expiry_index_bounded(tmp_path) -> None:
+def test_expiry_index_stays_one_to_one_after_pruning(tmp_path) -> None:
+    """到期清理不能给认领表留下多余或缺失的索引项。"""
     now = [1700000000.0]
     scheduler = _scheduler(tmp_path, now)
-    scheduler._claim_run_id("scheduled:1700000000")
-    for _ in range(100):
-        now[0] += 1
-        scheduler._claim_run_id("manual")
+    due = ("first:1700000000", "second:1700000000")
+    later = f"later:{int(now[0]) + DAY}"
+    for run_id in (*due, later, *due):
+        scheduler._claim_run_id(run_id)
 
-    assert len(scheduler._claim_expiries) > len(scheduler._claimed_run_ids)
-    assert len(scheduler._claim_expiries) <= 2 * len(scheduler._claimed_run_ids) + 1
-    now[0] += scheduler._CLAIM_PUSH_GRACE_SECONDS
+    assert len(scheduler._claim_expiries) == len(scheduler._claimed_run_ids)
+    assert {run_id for _, run_id in scheduler._claim_expiries} == set(
+        scheduler._claimed_run_ids
+    )
+
+    now[0] += scheduler._CLAIM_PUSH_GRACE_SECONDS + 1
     scheduler._prune_claimed_run_ids()
-    assert set(scheduler._claimed_run_ids) == {"manual"}
-    now[0] += scheduler._CLAIM_FALLBACK_RETENTION_SECONDS
-    scheduler._prune_claimed_run_ids()
-    assert not scheduler._claimed_run_ids
-    assert not scheduler._claim_expiries
+    assert list(scheduler._claimed_run_ids) == [later]
+    assert [run_id for _, run_id in scheduler._claim_expiries] == [later]
 
 
 @pytest.mark.asyncio

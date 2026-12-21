@@ -392,11 +392,6 @@ class _Event:
 class CronSchedulerService:
     """Async scheduler that wakes agent and pushes results to channels."""
 
-    # 认领记录的最短存活窗口：run_id 里带着这一趟的 push 时间，正常按
-    # 「push 时间 + 执行超时上界」判定过期；解析不出 push 时间的 run_id 才退回
-    # 固定保留期。固定值不能用来判活，因为认领发生在 wake、推送发生在 push_dt，
-    # 两者间隔等于 job 的 wake_offset_seconds，月度任务可以接近 30 天。
-    _CLAIM_FALLBACK_RETENTION_SECONDS = 7 * 24 * 3600
     # 一趟从 push 到终态补发之间的最长耗时：执行超时在入库处钳在
     # CRON_MAX_TIMEOUT_SECONDS，补发排在这一趟结束之后。
     _CLAIM_PUSH_GRACE_SECONDS = CRON_MAX_TIMEOUT_SECONDS
@@ -438,7 +433,7 @@ class CronSchedulerService:
         self._run_tasks: dict[str, asyncio.Task] = {}
         # 本机认领的 run_id -> 补发截止时间。企业版推送只放行这些记录。
         self._claimed_run_ids: dict[str, float] = {}
-        # 各任务提前唤醒的时长不同，认领顺序不代表到期顺序。
+        # 每个认领 run_id 恰好一个堆项；各任务提前唤醒的时长不同，按截止时间排序。
         self._claim_expiries: list[tuple[float, str]] = []
         # run_id -> job_id.  A run skipped during crash recovery must stay
         # suppressed across later store reloads; otherwise a reload after the
@@ -2103,24 +2098,20 @@ class CronSchedulerService:
         return ok
 
     @staticmethod
-    def _run_id_push_ts(run_id: str) -> float | None:
-        """从 ``<job_id>:<push_ts>`` 里取出 push 时间戳；形状不符时返回 None。"""
+    def _run_id_push_ts(run_id: str) -> float:
+        """从 ``<job_id>:<push_ts>`` 里取出 push 时间戳；形状不符时拒绝。"""
         _job_id, sep, raw = run_id.rpartition(":")
         if not sep or not raw.isdigit():
-            return None
+            raise ValueError("cron run_id must end with an integer push timestamp")
         return float(int(raw))
 
     def _claim_run_id(self, run_id: str) -> None:
         """记下本机认领的这一趟，并顺带回收已经不可能再推送的旧记录。"""
-        self._prune_claimed_run_ids()
         push_ts = self._run_id_push_ts(run_id)
-        expires_at = (
-            push_ts + self._CLAIM_PUSH_GRACE_SECONDS
-            if push_ts is not None
-            else self._now_fn() + self._CLAIM_FALLBACK_RETENTION_SECONDS
-        )
-        if self._claimed_run_ids.get(run_id) == expires_at:
+        self._prune_claimed_run_ids()
+        if run_id in self._claimed_run_ids:
             return
+        expires_at = push_ts + self._CLAIM_PUSH_GRACE_SECONDS
         self._claimed_run_ids[run_id] = expires_at
         heapq.heappush(self._claim_expiries, (expires_at, run_id))
 
@@ -2128,16 +2119,8 @@ class CronSchedulerService:
         """回收 push 与终态补发窗口都已过去的认领记录，避免 run_id 只进不出。"""
         current = self._now_fn()
         while self._claim_expiries and self._claim_expiries[0][0] < current:
-            expires_at, run_id = heapq.heappop(self._claim_expiries)
-            # 无 push 时间的记录可续期，旧截止时间不能清掉新认领。
-            if self._claimed_run_ids.get(run_id) == expires_at:
-                del self._claimed_run_ids[run_id]
-
-        # 无法解析 push 时间的记录续期会留下旧堆项，堆与字典不保持等长。
-        # 失效索引多于有效记录时重建，避免频繁续期使堆持续增长。
-        if len(self._claim_expiries) > 2 * len(self._claimed_run_ids):
-            self._claim_expiries = [(ts, rid) for rid, ts in self._claimed_run_ids.items()]
-            heapq.heapify(self._claim_expiries)
+            _, run_id = heapq.heappop(self._claim_expiries)
+            self._claimed_run_ids.pop(run_id, None)
 
     def _push_allowed(self, run_id: str) -> bool:
         """没抢到这一趟的机器不推结果。个人版始终可以推。"""
