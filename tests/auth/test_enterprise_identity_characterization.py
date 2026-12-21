@@ -32,8 +32,6 @@ HTTP_HEADERS = {
         "X-Group-Id": "g1",
         "X-Bot-Id": "b1",
         "X-Gateway-Id": "gw1",
-        "X-Agent-Name": "An",
-        "X-Agent-Identity-Id": "aid",
         "X-Runtime-Template-Id": "rt",
         "X-Agent-Template-Id": "at",
     },
@@ -42,8 +40,6 @@ HTTP_HEADERS = {
 }
 
 AGENT_IDENTITY_FULL = {
-    "agent_name": "An",
-    "agent_id": "aid",
     "runtime_template_id": "rt",
     "agent_template_id": "at",
 }
@@ -143,7 +139,7 @@ def _capture_dispatch(monkeypatch) -> dict[str, Any]:
 def test_http_dispatch_identity_follows_the_trust_switch(
     monkeypatch, trust_env, edition, client_host, headers_name
 ):
-    """开关 × 版本 × 来源地址 × 请求头：user_id、路由身份、query 投影与展示身份的取值"""
+    """开关 × 版本 × 来源地址 × 请求头：user_id、路由身份、query 投影与模板引用的取值"""
     headers = HTTP_HEADERS[headers_name]
     _set_edition(monkeypatch, edition, trust_env)
     trusted = _expected_trust(trust_env, edition, client_host)
@@ -285,15 +281,15 @@ def test_ws_connection_user_id_follows_the_existing_order(verified, query, heade
         ("", None),
         ("user_id=bob", "bob"),
         ("user_id=bob&group_id=g1&bot_id=b1&gateway_id=gw1", "bob"),
-        ("group_id=g1&agent_name=An&agent_identity_id=aid", None),
+        ("group_id=g1&runtime_template_id=rt&agent_template_id=at", None),
     ],
-    ids=["bare", "user", "user_and_scope", "scope_and_display"],
+    ids=["bare", "user", "user_and_scope", "scope_and_template"],
 )
 @pytest.mark.asyncio
 async def test_ws_connect_identity_and_routing(
     monkeypatch, trust_env, edition, remote_host, verified, query, expected_user
 ):
-    """连接建立时：连接身份、路由身份与展示身份；展示身份仅企业版且来源被信任时采信"""
+    """连接建立时：连接身份、路由身份与模板引用；模板引用仅企业版且来源被信任时采信"""
     _set_edition(monkeypatch, edition, trust_env)
     trusted = _expected_trust(trust_env, edition, remote_host)
     channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
@@ -321,7 +317,7 @@ async def test_ws_connect_identity_and_routing(
     assert ws._web_routing == normalize_routing_identity(
         {"user_id": user} if user else None, flat_query
     )
-    # 展示身份另要求企业版：个人版即使显式开启信任开关也不采信。
+    # 模板引用另要求企业版：个人版即使显式开启信任开关也不采信。
     if edition == "enterprise" and trusted:
         assert ws._web_agent_identity == normalize_agent_identity_query(flat_query)
     else:
