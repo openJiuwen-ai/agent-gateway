@@ -52,7 +52,7 @@ class TestUserSession:
         assert user.groups == {}
 
     @pytest.mark.asyncio
-    async def test_request_carries_the_credential_and_the_user_surface(self):
+    async def test_request_uses_bearer_without_an_entry_header(self):
         seen: list[httpx.Request] = []
 
         def handler(request: httpx.Request) -> httpx.Response:
@@ -63,7 +63,7 @@ class TestUserSession:
         request = seen[0]
         assert str(request.url) == f"{_BASE}/v1/auth/user-session"
         assert request.headers["Authorization"] == "Bearer abc"
-        assert request.headers["X-Jiuwen-Web-Surface"] == "user"
+        assert "X-Jiuwen-Web-Surface" not in request.headers
 
     @pytest.mark.asyncio
     async def test_trailing_slash_in_base_url_is_tolerated(self):
