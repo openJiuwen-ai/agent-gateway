@@ -1221,6 +1221,8 @@ class ProtocolRuntime(BaseWebChannel):
                             self._log_outbound_resolution(msg, _res)
                             return
                         if client is not None and self._ws_is_open(client):
+                            if self._revocation_blocks(client):
+                                return  # 已删除账户的连接不再收到任何数据。
                             data = json.dumps(frame, ensure_ascii=False)
                             try:
                                 await client.send(data)
@@ -1237,16 +1239,19 @@ class ProtocolRuntime(BaseWebChannel):
                     ):
                         clients = self._find_channel_clients(channel_id)
                         if clients:
-                            data = json.dumps(frame, ensure_ascii=False)
-                            logger.info(
-                                "[GatewayServer] broadcast policy (no session_id): "
-                                "channel_id=%s clients=%d id=%s type=%s",
-                                channel_id, len(clients), getattr(msg, "id", None), msg.type,
-                            )
-                            await asyncio.gather(
-                                *[c.send(data) for c in clients],
-                                return_exceptions=True,
-                            )
+                            # 广播逐个连接检查：已删除账户的连接不在收件人之列。
+                            clients = [item for item in clients if not self._revocation_blocks(item)]
+                            if clients:
+                                data = json.dumps(frame, ensure_ascii=False)
+                                logger.info(
+                                    "[GatewayServer] broadcast policy (no session_id): "
+                                    "channel_id=%s clients=%d id=%s type=%s",
+                                    channel_id, len(clients), getattr(msg, "id", None), msg.type,
+                                )
+                                await asyncio.gather(
+                                    *[c.send(data) for c in clients],
+                                    return_exceptions=True,
+                                )
                             return
                 # delivery target 没注册上：附 sess_table_keys 便于反查为何反查不到 ws
                 logger.warning(
@@ -1585,18 +1590,20 @@ class ProtocolRuntime(BaseWebChannel):
             raise
 
         # connection.ack
-        try:
-            await ws.send(json.dumps({
-                "type": "event",
-                "event": "connection.ack",
-                "payload": {
-                    "protocol_version": "1.0",
-                    "transport": route.channel_id,
-                },
-            }, ensure_ascii=False))
-        except Exception:
-            await self._teardown_connection(route, ws, request_path, normal_close=False)
-            return
+        # 登记与应答之间账户可能刚好被删除，所以这里同样先检查。
+        if not self._revocation_blocks(ws):
+            try:
+                await ws.send(json.dumps({
+                    "type": "event",
+                    "event": "connection.ack",
+                    "payload": {
+                        "protocol_version": "1.0",
+                        "transport": route.channel_id,
+                    },
+                }, ensure_ascii=False))
+            except Exception:
+                await self._teardown_connection(route, ws, request_path, normal_close=False)
+                return
 
         normal_close = False
         try:
@@ -1613,11 +1620,28 @@ class ProtocolRuntime(BaseWebChannel):
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
+            if self._revocation_blocks(ws):
+                return  # 已删除账户的连接不再收到任何应答，包括格式错误提示。
             await ws.send(
                 json.dumps(
                     {"type": "res", "id": "", "ok": False, "error": "invalid json"},
                     ensure_ascii=False,
                 )
+            )
+            return
+
+        # 用户删除吊销：握手可能早于删除，这里在任何处理（含 ACP 桥与原始帧
+        # 拦截）之前按 IAM UUID 复核。能取到请求标识时以拒绝应答回复。
+        if self._revocation_blocks(ws):
+            req_id = str(data.get("id") or "").strip() if isinstance(data, dict) else ""
+            method = str(data.get("method") or "").strip() if isinstance(data, dict) else ""
+            logger.warning(
+                "[Gateway] TUI request from revoked account denied method=%s request_id=%s",
+                method,
+                req_id,
+            )
+            await self.send_response(
+                ws, req_id, ok=False, error=REVOKED_ACCOUNT_ERROR, code=REVOKED_ACCOUNT_CODE,
             )
             return
 
@@ -1662,18 +1686,6 @@ class ProtocolRuntime(BaseWebChannel):
                     {"type": "res", "id": req_id, "ok": False, "error": "invalid request"},
                     ensure_ascii=False,
                 )
-            )
-            return
-
-        # 用户删除吊销：握手可能早于删除，这里在派发前按 IAM UUID 复核。
-        if self._revocation_blocks(ws):
-            logger.warning(
-                "[Gateway] TUI request from revoked account denied method=%s request_id=%s",
-                method,
-                req_id,
-            )
-            await self.send_response(
-                ws, req_id, ok=False, error=REVOKED_ACCOUNT_ERROR, code=REVOKED_ACCOUNT_CODE,
             )
             return
 

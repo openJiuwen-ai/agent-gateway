@@ -523,7 +523,8 @@ class BaseWsChannel(BaseWebChannel):
             if getattr(ws, "closed", False):
                 logger.debug("[%s] writer skip on closed ws ws_id=%s", self.channel_id, ws_id)
                 return
-            if self._drop_write_round(ws, frames):
+            frames = self._filter_write_round(ws, frames)
+            if not frames:
                 continue
             for frame in frames:
                 if frame is None:
@@ -531,9 +532,12 @@ class BaseWsChannel(BaseWebChannel):
                 if await self._write_frame(ws, ws_id, frame) == WRITE_EXIT:
                     return
 
-    def _drop_write_round(self, ws: Any, frames: list[Any]) -> bool:
-        """这一轮取出的帧是否不能写出。子类按自己的理由覆写；默认都写出。"""
-        return False
+    def _filter_write_round(self, ws: Any, frames: list[Any]) -> list[Any]:
+        """这一轮里仍要写出的帧。子类按自己的理由剔除帧；默认全部写出。
+
+        返回的列表必须保持原有顺序，``None`` 收尾哨兵不能被剔除，否则 writer 不会退出。
+        """
+        return frames
 
     async def _write_frame(
         self, ws: Any, ws_id: str, frame: Any, wire: str | None = None,

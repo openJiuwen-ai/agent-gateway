@@ -831,17 +831,23 @@ class WebChannel(BaseWsChannel):
         ws_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None)
         return bool(ws_uuid) and gate.is_revoked(ws_uuid)
 
-    def _drop_write_round(self, ws: Any, frames: list[Any]) -> bool:
-        if not self._revocation_blocks(ws) or is_revoked_account_reply(frames[0]):
-            return False
-        # 没有发出的帧同样结清追踪，否则请求追踪会一直停在“等待投递”。
+    def _filter_write_round(self, ws: Any, frames: list[Any]) -> list[Any]:
+        if not self._revocation_blocks(ws):
+            return frames
+        # 按帧而不是按整轮判断：一轮里可能同时有流式片段和紧跟其后的拒绝
+        # 应答（或收尾哨兵），后两者必须照常处理。没有写出的帧同样结清追踪，
+        # 否则请求追踪会一直停在“等待投递”。
+        kept: list[Any] = []
         for frame in frames:
+            if frame is None or is_revoked_account_reply(frame):
+                kept.append(frame)
+                continue
             operation = getattr(frame, "operation", None)
             if operation is not None:
                 operation.release_delivery(
                     reason="account_revoked", count=getattr(frame, "pending_count", 1),
                 )
-        return True
+        return kept
 
     async def _writer_loop(self, ws: Any, ws_id: str) -> None:
         buffer = self._send_queues.get(ws_id)
@@ -868,16 +874,21 @@ class WebChannel(BaseWsChannel):
                 logger.debug("[%s] writer skip on closed ws ws_id=%s", self.channel_id, ws_id)
                 self._finish_write_round(buffer, frames, 0, "connection_closed")
                 return
-            if self._revocation_blocks(ws) and not is_revoked_account_reply(data):
-                # 账户已删除：这一轮的帧都不写出，拒绝应答在下一轮单独到达。
-                self._finish_write_round(buffer, frames, 0, "account_revoked")
-                continue
+            # 账户已删除：这一轮里只写拒绝应答，其余帧跳过（它们可能与应答在同一轮）。
+            skipped: set[int] = set()
+            if self._revocation_blocks(ws):
+                skipped = {
+                    index for index, frame in enumerate(frames)
+                    if frame is not None and not is_revoked_account_reply(frame)
+                }
             # 这一轮从 unsent_from 起的帧没有发出，原因记在 unsent_reason。
             unsent_from, unsent_reason = len(frames), ""
             for index, frame in enumerate(frames):
                 if frame is None:
                     buffer.finish_round()
                     return
+                if index in skipped:
+                    continue
                 # 停止接纳后，每一帧只能用剩余的排空时间，时限从过载那一刻算起。
                 timeout = SEND_TIMEOUT_SECONDS
                 if buffer.stop_reason:
@@ -898,7 +909,7 @@ class WebChannel(BaseWsChannel):
                     buffer.mark_stopped("send_timeout")
                     unsent_from, unsent_reason = index + 1, "send_timeout"
                     break
-            self._finish_write_round(buffer, frames, unsent_from, unsent_reason)
+            self._finish_write_round(buffer, frames, unsent_from, unsent_reason, skipped)
             if buffer.stop_reason and (
                 buffer.stop_reason == "send_timeout"
                 or buffer.empty()
@@ -909,16 +920,27 @@ class WebChannel(BaseWsChannel):
 
     def _finish_write_round(
         self, buffer: WsOutboundBuffer, frames: list[Any], unsent_from: int, reason: str,
+        skipped: set[int] | None = None,
     ) -> None:
-        """结束一轮写入：归还预算，并把这一轮里没有发出的帧按 ``reason`` 结清追踪。"""
+        """结束一轮写入：归还预算，并把这一轮里没有发出的帧结清追踪。
+
+        ``unsent_from`` 起的帧按 ``reason`` 结清；``skipped`` 里是账户已删除而
+        被跳过的帧，按 ``account_revoked`` 结清。
+        """
         unsent = 0
-        for frame in frames[unsent_from:]:
+        for index, frame in enumerate(frames):
             if frame is None:
+                continue
+            if index >= unsent_from:
+                frame_reason = reason
+            elif skipped is not None and index in skipped:
+                frame_reason = "account_revoked"
+            else:
                 continue
             unsent += 1
             operation = getattr(frame, "operation", None)
             if operation is not None:
-                operation.release_delivery(reason=reason, count=getattr(frame, "pending_count", 1))
+                operation.release_delivery(reason=frame_reason, count=getattr(frame, "pending_count", 1))
         buffer.finish_round(unsent)
 
     async def _close_stopped_connection(self, ws: Any, buffer: WsOutboundBuffer) -> None:

@@ -146,12 +146,12 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 
 ### 4.2c 写出屏障（PR4）
 
-已登记的连接在账户失效后不再收到数据。检查在帧写到网络之前进行，已经排队但尚未写出的帧同样被丢弃；已经交给传输层的一帧无法收回。
+已登记的连接在账户失效后不再收到数据。检查在帧写到网络之前进行，已经排队但尚未写出的帧同样被丢弃；已经交给传输层的一帧无法收回。检查按帧进行：writer 会把一个流式片段和紧跟其后的另一帧并入同一轮写出，被丢弃的只有普通帧，同一轮里的拒绝应答和收尾哨兵照常处理。
 
 | 写出路径 | 检查位置 | 结果 |
 | --- | --- | --- |
-| WebSocket，按预算的出站缓冲（`outbound_flow_control` 开启，默认） | `WebChannel._write_budgeted_frames` 取出一轮帧之后 | 这一轮的帧不写出，按 `account_revoked` 结清追踪并归还预算；writer 继续运行 |
-| WebSocket，普通队列（`outbound_flow_control` 关闭） | `BaseWsChannel._write_frames` 调用 `_drop_write_round`，由 `WebChannel` 按吊销状态回答 | 同上 |
+| WebSocket，按预算的出站缓冲（`outbound_flow_control` 开启，默认） | `WebChannel._write_budgeted_frames` 逐帧写出之前 | 这一轮里的普通帧跳过，按 `account_revoked` 结清追踪并归还预算；writer 继续运行 |
+| WebSocket，普通队列（`outbound_flow_control` 关闭） | `BaseWsChannel._write_frames` 调用 `_filter_write_round` 取出仍要写出的帧，`WebChannel` 覆写它 | 同上 |
 | HTTP / SSE 出站对象 | `WebChannel._enqueue_projected` 把帧交给出站对象之前 | 帧不进入出站队列 |
 
 - **判断依据：** 与 4.2b 相同：`revocation_gate` 不为空、连接属性里有 IAM UUID，并且 `gate.is_revoked(uuid)` 为真。未启用吊销或没有认证身份的连接不受影响。
@@ -167,8 +167,8 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | 检查点 | 调用条件 | 结果 | 副作用与异常 |
 | --- | --- | --- | --- |
 | 握手登记 | TUI 门禁放行之后、发送 `connection.ack` 之前 | `register(uuid, ws)` 返回 `False`（账户已失效）即以 1008 `account revoked` 关闭连接 | 不发送 `connection.ack`；被拒绝的登记不留引用 |
-| 派发复核 | `_handle_raw_message` 解析出请求标识之后、调用任何处理函数之前 | 复核失效即回 `ok=False, error="account revoked", code="FORBIDDEN"`，请求不交给本地处理函数，也不转发下游 | 复核用连接属性里的 UUID |
-| 写出屏障 | `send` 写网络之前；`send_response`、`send_event` 同样检查 | 失效后不再写出，拒绝应答除外 | TUI 直接写 socket，没有出站队列 |
+| 派发复核 | `_handle_raw_message` 解析出 JSON 之后、任何处理之前（含 ACP 桥和原始帧拦截） | 复核失效即回 `ok=False, error="account revoked", code="FORBIDDEN"`，请求不交给本地处理函数，也不转发下游；帧不是合法 JSON 时不回复 | 复核用连接属性里的 UUID |
+| 写出屏障 | `send` 的每一条写出路径：按会话定位连接、无会话广播（逐个连接判断）、请求级定位之后；`send_response`、`send_event`、`connection.ack` 同样检查 | 失效后不再写出，拒绝应答除外；`connection.ack` 不写时连接照常进入消息循环 | TUI 直接写 socket，没有出站队列 |
 | 断开摘除 | `_teardown_connection` 开头 | `unregister(uuid, ws)` | 未登记的摘除不做任何事 |
 
 ### 4.3 etcd 访问 `EtcdRevocationStore` 与 `EtcdWatchStream`
@@ -242,8 +242,8 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 - 4.1 记录的格式与校验（键的两种形态、键与值在账户和 scope 上一致、四个字段、各种不合法的形态）：`tests/unit_tests/extensions/test_agentos_auth_revocation_event.py`。
 - 4.2a 连接索引的接口与引用语义：`tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py`。
 - 4.2b Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路：`tests/unit_tests/channel/test_web_revocation_gate.py`。
-- 4.2c 写出屏障（两条 WebSocket 写出路径、HTTP 出站对象、拒绝应答放行）：同上。
-- 4.2d TUI 入口的握手登记、1008 拒绝、派发阻断、写出屏障与断开摘除：`tests/unit_tests/gateway/test_tui_revocation_gate.py`。
+- 4.2c 写出屏障（两条 WebSocket 写出路径、HTTP 出站对象、拒绝应答与收尾哨兵在同一轮里照常处理）：同上。
+- 4.2d TUI 入口的握手登记、1008 拒绝、派发阻断、各条写出路径的屏障与断开摘除：`tests/unit_tests/gateway/test_tui_revocation_gate.py`。
 - 4.3 etcd 访问、流上的消息和错误、非 200 泄漏与端点一致性：`tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py`。
 - 3 的不变量、4.2 的接口、第 5 章的状态转移，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。

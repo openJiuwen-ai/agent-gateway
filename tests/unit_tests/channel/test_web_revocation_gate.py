@@ -478,5 +478,71 @@ def test_a_dropped_round_releases_its_request_trace() -> None:
     operation.release_delivery = lambda **kwargs: released.append((kwargs["reason"], kwargs["count"]))  # type: ignore[attr-defined]
     frame = _TraceFrame({"type": "event", "event": "chat.delta"}, operation)
 
-    assert channel._drop_write_round(ws, [frame]) is True
+    assert channel._filter_write_round(ws, [frame]) == []
     assert released == [("account_revoked", 1)]
+
+
+REFUSAL = {"type": "res", "id": "r2", "ok": False, "error": "account revoked", "code": "FORBIDDEN"}
+
+
+@pytest.mark.parametrize("flow_control", [True, False], ids=["budgeted-buffer", "plain-queue"])
+async def test_a_refusal_queued_behind_a_stream_chunk_is_still_written(flow_control: bool) -> None:
+    # The writer merges a stream chunk with the frame queued right behind it
+    # into one round. Dropping the whole round would lose the refusal.
+    gate = RecordingGate()
+    channel = WebChannel(
+        WebChannelConfig(enabled=True, outbound_flow_control=flow_control),
+        RobotMessageRouter(),
+        revocation_gate=gate,
+    )
+    ws = _StalledWebSocket("/ws?user_id=alice", [])
+    ws.authenticated_user_id = ALICE
+
+    async def _queue_chunk_then_refusal() -> None:
+        await channel.send_event(ws, "chat.delta", {"request_id": "s1", "content": "a"})
+        await ws.sending.wait()
+        await channel.send_event(ws, "chat.delta", {"request_id": "s1", "content": "b"})
+        channel._enqueue_send(ws, dict(REFUSAL))  # What the dispatch barrier answers with.
+        gate.revoked.add(ALICE)
+        ws.release.set()
+
+    ws._inbound.insert(0, _queue_chunk_then_refusal)
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    assert _streamed(ws.sent) == ["a"]
+    assert ws.sent[-1] == REFUSAL
+
+
+@pytest.mark.parametrize("flow_control", [True, False], ids=["budgeted-buffer", "plain-queue"])
+async def test_the_exit_sentinel_survives_a_dropped_round(flow_control: bool) -> None:
+    # Teardown queues the exit sentinel behind the revoked account's frames.
+    # Dropping it with them would leave the writer waiting until teardown's
+    # 5-second timeout.
+    gate = RecordingGate()
+    channel = WebChannel(
+        WebChannelConfig(enabled=True, outbound_flow_control=flow_control),
+        RobotMessageRouter(),
+        revocation_gate=gate,
+    )
+    ws = _StalledWebSocket("/ws?user_id=alice", [])
+    ws.authenticated_user_id = ALICE
+
+    async def _queue_chunk_then_revoke() -> None:
+        await channel.send_event(ws, "chat.delta", {"request_id": "s1", "content": "a"})
+        await ws.sending.wait()
+        await channel.send_event(ws, "chat.delta", {"request_id": "s1", "content": "b"})
+        gate.revoked.add(ALICE)
+
+    ws._inbound.insert(0, _queue_chunk_then_revoke)
+    connection = asyncio.create_task(channel.handle_connection(ws, path=ws.path))
+    for _ in range(200):  # The chunk and the sentinel are both waiting now.
+        queues = list(channel._send_queues.values())
+        if queues and queues[0].qsize() >= 2:
+            break
+        await asyncio.sleep(0.01)
+    ws.release.set()
+
+    await asyncio.wait_for(connection, timeout=3)
+
+    assert _streamed(ws.sent) == ["a"]

@@ -19,6 +19,11 @@ import pytest
 from e2a.message import Message
 
 from agent_gateway.app_gateway import RouteConfig
+from agent_gateway.routing.outbound_resolution import (
+    OutboundOutcome,
+    OutboundResolution,
+    TargetLevel,
+)
 from agent_gateway.routing.protocol_runtime import (
     ProtocolRuntime,
     ProtocolRuntimeConfig,
@@ -314,3 +319,81 @@ async def test_an_unauthenticated_connection_is_never_blocked(gate: Any) -> None
     await asyncio.wait_for(connection, timeout=5)
     if gate is not None:
         assert gate.registered == []
+
+
+# ── Direct writes that bypass the queue ───────────────────────────────────────
+
+
+async def test_a_malformed_frame_from_a_revoked_account_gets_no_reply() -> None:
+    gate = RecordingGate()
+    runtime = _runtime(gate)
+    ws = _Socket()
+    connection = await _connect(runtime, ws)
+    await asyncio.sleep(0.01)
+    ws.sent.clear()
+    gate.revoked.add(ALICE)
+
+    await _serve(runtime, ws, ["not json", json.dumps({"type": "event", "id": "x"})], connection)
+
+    # Neither the "invalid json" nor the "invalid request" hint is written.
+    assert [frame.get("code") for frame in ws.sent] == ["FORBIDDEN"]
+    assert ws.sent[0]["id"] == "x"
+
+
+async def test_a_session_routed_message_to_a_revoked_connection_is_dropped() -> None:
+    # send() writes session-routed messages straight to the socket, without
+    # going through the check at the end of send().
+    gate = RecordingGate(revoked={ALICE})
+    runtime = _runtime(gate)
+    ws = _Socket()
+    ws._gateway_iam_user_id = ALICE  # As the handshake leaves it.
+
+    def _lookup(table, *_args, **_kwargs):
+        # Only the session table resolves; nothing is pending for this reply.
+        found = ws if table is runtime._session_to_client else None
+        resolution = OutboundResolution(OutboundOutcome.DELIVERED, TargetLevel.SESSION, "tui", "")
+        return found, resolution
+
+    runtime._lookup_client_resolution = _lookup  # type: ignore[method-assign]
+    runtime._extract_routing_session_id = lambda _msg, **_kwargs: "s1"  # type: ignore[method-assign]
+
+    await runtime.send(
+        Message(id="m1", session_id="", channel_id="tui", type="res", ok=True, params={},
+                payload={"session_id": "s1", "secret": "result"}, timestamp=0.0)
+    )
+
+    assert ws.sent == []
+
+
+async def test_a_broadcast_skips_the_connections_of_a_revoked_account() -> None:
+    gate = RecordingGate(revoked={ALICE})
+    runtime = _runtime(gate)
+    deleted = _Socket()
+    deleted._gateway_iam_user_id = ALICE
+    other = _Socket()
+    other._gateway_iam_user_id = "0b9b8f6e-4c1d-4e7a-8f2b-1c3d5e7f9a0c"
+    runtime._find_channel_clients = lambda _channel: [deleted, other]  # type: ignore[method-assign]
+
+    cron_push = Message(
+        id="cron-push-1", session_id="", channel_id="tui", type="event", ok=True, params={},
+        payload={"cron": {"job_id": "j1"}}, timestamp=0.0,
+    )
+    await runtime.send(cron_push)
+
+    assert deleted.sent == []
+    assert len(other.sent) == 1
+
+
+async def test_no_connection_ack_is_sent_once_the_account_is_deleted() -> None:
+    # The account is deleted between the registration and the acknowledgement.
+    gate = RecordingGate()
+    runtime = _runtime(gate)
+    ws = _Socket()
+    runtime.config.routes["/tui"].ws_channel.report_connect = lambda _ws: gate.revoked.add(ALICE)
+
+    connection = await _connect(runtime, ws)
+    await asyncio.sleep(0.01)
+
+    assert not any(frame.get("event") == "connection.ack" for frame in ws.sent)
+    ws.incoming.put_nowait(None)
+    await asyncio.wait_for(connection, timeout=5)

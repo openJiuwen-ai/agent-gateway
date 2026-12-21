@@ -105,9 +105,10 @@ design_note: null
 32. **快照里的记录处理完一条就销掉一条到达时间戳。** 此前快照阶段应用的记录不销时间戳。单键时快照最多一条，问题没有暴露；改为多条记录后，残留的时间戳被看门狗当作“已到达却未被应用的消息”，快照里的记录达到四条时，订阅在就绪约 15 秒后误判为处理过慢，暂停后重开一轮，如此反复。用 20 条记录的快照复现了这个问题（间隔 0.1 秒、超时 1.5 秒时 3 秒内重开一轮）；修正后同一场景保持就绪（12-21）。
 33. **写出屏障放在写网络之前，而不是入队时。** 账户失效前已经排队的帧也必须丢弃，所以检查放在 writer 取出一轮帧之后；入队时不拦（12-21，PR4）。
 34. **拒绝应答复过屏障。** 屏障按帧的形状识别入口对已失效账户的拒绝应答并放行，其余帧一律丢弃。Web 有两条 writer 路径、TUI 直接写 socket，判定集中在 `is_revoked_account_reply` 一处，PR3 里写死的应答文字同时改为引用同一组常量（12-21，PR4）。
-35. **普通队列路径通过基类钩子拦截。** `BaseWsChannel._write_frames` 调用 `_drop_write_round`，默认不丢弃；`WebChannel` 覆写它并结清被丢弃帧的请求追踪。按预算的缓冲路径已有按轮结清的入口，直接在那里拦截（12-21，PR4）。
+35. **写出检查按帧进行，普通队列路径通过基类钩子实现。** writer 会把流式片段和紧跟其后的另一帧并入同一轮，整轮丢弃会连带丢掉拒绝应答或收尾哨兵。基类的 `_write_frames` 调用 `_filter_write_round` 取出仍要写出的帧，`WebChannel` 覆写它；按预算的缓冲路径在写循环里逐帧跳过（12-21，PR4，机器检视意见）。
 36. **TUI 在 TUI 门禁放行之后登记。** 与 Web 在 `gateway.connect` 放行之后登记同理：握手被门禁拒绝的连接不会在索引里留下登记。TUI 的 IAM UUID 取握手认证结果的 `user_id`，未启用 IAM 时该值为空，连接不登记（12-21，PR4）。
 37. **HTTP 出站对象不补身份。** 写出屏障对带 IAM UUID 属性的出站对象生效，但目前只有 WebSocket 握手会写入这个属性；单独发起的 HTTP 请求由 Manager 逐次鉴权（12-21，PR4，见“与设计的偏差”）。
+38. **TUI 的复核放在任何处理之前，写检查覆盖每一条直写路径。** `send` 里有按会话直写和无会话广播两条不经过末尾的路径，它们逐个连接判断；`connection.ack` 与格式错误提示同样受检（12-21，PR4，机器检视意见）。
 
 - 模型和用户可见结果：无（默认关闭）。
 - 真实入口：WebChannel 构造参数；测试直接构造并驱动 `handle_connection`。
@@ -120,6 +121,9 @@ design_note: null
 | 2026-12-21 / 记录改为两层键 | 分支 `feature/user-revocation-mark-contract`，基于 develop `40f23a8a8`；etcd 为替身 | 对吊销相关的六个测试文件逐个运行 `.venv/bin/python -m pytest <文件> --no-cov -q -p no:cacheprovider` | 通过 168 项：记录解析 61 项，订阅 49 项，连接索引 10 项，Watch 流 33 项，回环 HTTP 6 项，Web 入口 9 项。覆盖键的两种形态、键与值在账户和 scope 上一致、多条记录的快照、`sandbox` 记录按键去重与遗忘、同一个键再次写入时重新应用，以及快照记录很多时订阅不再误判停滞（去掉修正后该用例失败） | 真实 etcd 未执行 |
 | 2026-12-21 / 记录改为两层键的全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 10009 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`，用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`。该文件和被测代码与 develop 一致（在不含本批改动的另一个工作区里单独运行同样失败），与本批改动无关 |
 | 2026-12-21 / 记录改为两层键的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
+| 2026-12-21 / PR4 检视修复 | 同 PR4，检视对象为 !1116 的机器检视（2 条中等优先级：TUI 直写分支绕过写出检查；合并写出的一轮里拒绝应答被整轮丢弃） | 修复后复跑两个入口测试文件、全量单元测试与 ST | 改为按帧丢弃并保留拒绝应答与收尾哨兵；TUI 的复核前移到任何处理之前，按会话直写、广播、`connection.ack` 都先检查。新增 8 项用例（Web、TUI 各 4 项），两个文件合计 35 项通过 | 无 |
+| 2026-12-21 / PR4 检视修复后的全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 10001 项，跳过 18 项，失败 7 项 | 7 项失败与修复前相同，都是开发机无法绑定 `127.0.0.2` 的上游用例 |
+| 2026-12-21 / PR4 检视修复后的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
 | 2026-12-21 / PR4 写出屏障与 TUI | 分支 `feature/user-revocation-write-barrier`，基于 develop `40f23a8a8`（PR3 合入后）；gate 与握手认证为替身 | `.venv/bin/python -m pytest tests/unit_tests/channel/test_web_revocation_gate.py tests/unit_tests/gateway/test_tui_revocation_gate.py --no-cov -q -p no:cacheprovider` | 通过 27 项。Web 入口 15 项，其中新增 6 项：两条写出路径上已排队的帧不再写出、账户未失效时照常写出、HTTP 出站对象只收到拒绝应答、被丢弃的帧结清请求追踪。TUI 入口 12 项：握手保留 UUID、登记与摘除、1008 拒绝、派发前复核、写出屏障、拒绝应答照常写出、未认证连接不受影响 | HTTP 出站对象在真实入口上不带 IAM UUID，用例用带该属性的替身对象验证；真实 etcd 未执行 |
 | 2026-12-21 / PR4 全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 9993 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`：用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`（`Errno 49`）。该文件和被测代码与 develop 一致，与本批改动无关 |
 | 2026-12-21 / PR4 的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
