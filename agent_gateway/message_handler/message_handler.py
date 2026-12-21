@@ -626,13 +626,6 @@ class MessageHandler(ABC):
             channel_id=channel_id,
         )
 
-    def trigger_session_start_hook(self, session_id: str, source: str = "startup") -> None:
-        """供 Channel 层调用，触发 SessionStart hook."""
-        if self._gateway_hook_handler:
-            asyncio.create_task(
-                self._gateway_hook_handler.on_session_start(session_id, source=source)
-            )
-
     def set_inbound_pipeline(self, pipeline: Any) -> None:
         self._inbound_pipeline = pipeline
 
@@ -1849,36 +1842,6 @@ class MessageHandler(ABC):
                         bind_external(key, resolved)
                     else:
                         self._external_session_aliases[key] = resolved
-        metadata = dict(msg.metadata or {})
-        metadata.setdefault("external_session_id", external_id)
-        msg.metadata = metadata
-        msg.session_id = resolved
-
-    async def _native_resolve_external_channel_session(self, msg: "Message") -> None:
-        """Map A2A protocol IDs onto AgentServer-owned product Sessions.
-
-        SSH is AgentOS relay-only and must not allocate a jiuwenswarm Session.
-        """
-        channel_id = str(msg.channel_id or "").strip()
-        external_id = str(msg.session_id or "").strip()
-        if channel_id != "a2a" or not external_id:
-            return
-        key = (channel_id, external_id)
-        resolved = self._external_session_aliases.get(key)
-        if resolved is None:
-            async with self._external_session_alias_lock:
-                resolved = self._external_session_aliases.get(key)
-                if resolved is None:
-                    raw_mode = str((msg.params or {}).get("mode") or "agent")
-                    # 与 /mode 分发同源：旧 canonical 先经 deprecate_mode 映射到
-                    # 新 canonical 再构造 ChannelMode，否则 a2a 通道的旧值（如
-                    # agent.fast / team.plan）会被原样解析成 ValueError 兜底为
-                    # AGENT，丢失原有语义。
-                    mode = channel_mode_from_str(raw_mode)
-                    resolved = await self._allocate_channel_session(
-                        msg, ChannelControlState(mode=mode)
-                    )
-                    self._bind_external_alias(key, resolved)
         metadata = dict(msg.metadata or {})
         metadata.setdefault("external_session_id", external_id)
         msg.metadata = metadata
@@ -3644,28 +3607,6 @@ class MessageHandler(ABC):
             not ChannelMode.is_team_mode(mode)
             for mode in self._iter_active_stream_modes()
         )
-
-    def active_chat_request_ids(self) -> frozenset[str]:
-        """Request ids of the user chat tasks this gateway is still running (read-only)."""
-        return frozenset(
-            [rid for rid in self._stream_modes if self._is_chat_stream(rid)]
-            + [*self._active_chat_tasks]
-        )
-
-    def active_non_team_modes(self) -> list[tuple[str, str]]:
-        """非 team 活跃对话任务的 (request_id, mode) 明细（只读，调试/日志用）。
-
-        口径与 ``_iter_active_stream_modes`` 一致，再按 team 排除。
-        供保存锁拒绝日志定位“是哪个 rid 让运行态误判为 true”。
-        """
-        result: list[tuple[str, str]] = []
-        for rid, mode in self._stream_modes.items():
-            if self._is_chat_stream(rid) and not ChannelMode.is_team_mode(mode):
-                result.append((rid, mode))
-        for rid, mode in self._active_chat_tasks.items():
-            if not ChannelMode.is_team_mode(mode):
-                result.append((rid, mode))
-        return result
 
     async def _broadcast_task_global_running(self) -> None:
         """向所有 web ws 客户端广播当前全局运行态快照（task.global_running）。
