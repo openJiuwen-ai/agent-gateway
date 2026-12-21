@@ -22,6 +22,7 @@ from agent_gateway.common.request_identity import (
 )
 from agent_gateway.common.request_method import request_method_name
 from agent_gateway.enterprise import is_enterprise
+from agent_gateway.routing.base_ws_channel import REVOKED_ACCOUNT_CODE, REVOKED_ACCOUNT_ERROR
 
 logger = logging.getLogger(__name__)
 _dispatch_context = ContextVar("web_dispatch_context", default=None)
@@ -231,7 +232,7 @@ async def dispatch_web_request(
             )
             await channel.send_response(
                 outbound, request_id, ok=False,
-                error="account revoked", code="FORBIDDEN",
+                error=REVOKED_ACCOUNT_ERROR, code=REVOKED_ACCOUNT_CODE,
             )
             return
     # 安装结果回写不在这里：finalize 的 res 无论是走 WS 还是 HTTP，都由

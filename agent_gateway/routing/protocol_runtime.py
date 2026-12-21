@@ -41,6 +41,11 @@ from agent_gateway.routing.agent_request_timeout import (
     coerce_client_timeout_ms,
     resolve_agent_request_timeout_seconds,
 )
+from agent_gateway.routing.base_ws_channel import (
+    REVOKED_ACCOUNT_CODE,
+    REVOKED_ACCOUNT_ERROR,
+    is_revoked_account_reply,
+)
 from agent_gateway.routing.outbound_policy import allows_session_less_broadcast
 from agent_gateway.routing.outbound_resolution import (
     REATTACH_GRACE_SECONDS,
@@ -220,12 +225,15 @@ class ProtocolRuntime(BaseWebChannel):
     本地 handler 优先处理请求，未处理或无匹配则 forward 到 MessageHandler。
     """
 
-    def __init__(self, config: ProtocolRuntimeConfig, router) -> None:
+    def __init__(self, config: ProtocolRuntimeConfig, router, *, revocation_gate: Any | None = None) -> None:
         from agent_gateway.channel_manager.protocol.acp.acp_connect import AcpGatewayBridge
 
         super().__init__(config, router)
         self.config = config
         self.bus = router
+        # 用户删除吊销的连接登记（与 WebChannel 的 revocation_gate 是同一种对象，
+        # 见 auth_revocation.ConnectionIndex）；None 表示未启用，握手与写出都不检查。
+        self._revocation_gate = revocation_gate
         self._listener: WebSocketListener | None = None
         self._running = False
         self._on_message_cb = None
@@ -970,6 +978,10 @@ class ProtocolRuntime(BaseWebChannel):
                 username = extensions.get("username") if isinstance(extensions, dict) else None
                 if isinstance(username, str) and username.strip():
                     connection._gateway_iam_username = username.strip()
+                # 握手认证出的 IAM UUID 留在连接上，供吊销登记与检查使用。
+                iam_user_id = str(getattr(result, "user_id", "") or "").strip()
+                if iam_user_id:
+                    connection._gateway_iam_user_id = iam_user_id
             return None
         logger.warning(
             "GatewayServer 握手拒绝 path=%s channel=%s reason=unauthorized",
@@ -1028,6 +1040,8 @@ class ProtocolRuntime(BaseWebChannel):
             frame["error"] = error or "request failed"
             if code:
                 frame["code"] = code
+        if self._revocation_blocks(ws) and not is_revoked_account_reply(frame):
+            return
         try:
             await ws.send(json.dumps(frame, ensure_ascii=False))
         except Exception:
@@ -1041,10 +1055,30 @@ class ProtocolRuntime(BaseWebChannel):
     ) -> None:
         """向指定客户端发送 event 帧（供本地 handler 使用）。"""
         frame: dict[str, Any] = {"type": "event", "event": event, "payload": payload}
+        if self._revocation_blocks(ws):
+            return
         try:
             await ws.send(json.dumps(frame, ensure_ascii=False))
         except Exception:
             logger.debug("send_event failed (client disconnected?)", exc_info=True)
+
+    def _revocation_blocks(self, ws: Any) -> bool:
+        """已删除账户的连接不再写出任何数据，只有拒绝应答（见 is_revoked_account_reply）除外。
+
+        与握手登记、派发前复核用的是同一个 gate 和握手认证出的 IAM UUID；未启用
+        吊销（gate 为 None）、或连接没有认证身份（个人版）时不拦。
+        """
+        gate = self._revocation_gate
+        if gate is None:
+            return False
+        ws_uuid = getattr(ws, "_gateway_iam_user_id", None)
+        return bool(ws_uuid) and gate.is_revoked(ws_uuid)
+
+    def _register_revocation(self, ws: Any) -> bool:
+        """向吊销 gate 登记本连接；已删除账户返回 ``False``，由调用方关闭连接。"""
+        gate = self._revocation_gate
+        ws_uuid = getattr(ws, "_gateway_iam_user_id", None) if gate is not None else None
+        return gate is None or not ws_uuid or gate.register(ws_uuid, ws)
 
     async def start(self) -> None:
         if self._running or not self.config.enabled:
@@ -1266,6 +1300,10 @@ class ProtocolRuntime(BaseWebChannel):
                     )
                 break
 
+        # 写出屏障：账户在请求执行期间被删除时，结果不再写到网络。
+        if self._revocation_blocks(ws):
+            return
+
         if msg.type == "res":
             payload = dict(msg.payload or {}) if isinstance(msg.payload, dict) else {}
             frame: dict[str, Any] = {
@@ -1301,6 +1339,11 @@ class ProtocolRuntime(BaseWebChannel):
                 route.channel_id,
             )
         self._clients.discard(ws)
+        # 用户删除吊销：摘除握手后的登记，归还它在订阅上持有的引用。
+        gate = self._revocation_gate
+        gate_uuid = getattr(ws, "_gateway_iam_user_id", None) if gate is not None else None
+        if gate is not None and gate_uuid:
+            gate.unregister(gate_uuid, ws)
         stale_request_keys = [
             key for key, client in self._request_to_client.items() if client is ws
         ]
@@ -1448,6 +1491,16 @@ class ProtocolRuntime(BaseWebChannel):
                 await ws.close(code=1008, reason="unauthorized")
                 return
             ws_user_id = tui_identity.identity.user_id
+            # 用户删除吊销：TUI 门禁放行后登记本连接（先 retain 再查失效，见
+            # ConnectionIndex）。已删除账户的连接在此关闭；连接没有认证身份时不登记。
+            if not self._register_revocation(ws):
+                logger.warning(
+                    "[Gateway] TUI handshake refused: account revoked path=%s",
+                    request_path,
+                )
+                self._clients.discard(ws)
+                await ws.close(code=1008, reason=REVOKED_ACCOUNT_ERROR)
+                return
         elif route.channel_id != "acp":
             # 非 ACP/TUI 入口保持接入前口径，不经过 TUI 门禁。
             ws_user_id = iam_username if isinstance(iam_username, str) else self._extract_ws_user_id(ws)
@@ -1609,6 +1662,18 @@ class ProtocolRuntime(BaseWebChannel):
                     {"type": "res", "id": req_id, "ok": False, "error": "invalid request"},
                     ensure_ascii=False,
                 )
+            )
+            return
+
+        # 用户删除吊销：握手可能早于删除，这里在派发前按 IAM UUID 复核。
+        if self._revocation_blocks(ws):
+            logger.warning(
+                "[Gateway] TUI request from revoked account denied method=%s request_id=%s",
+                method,
+                req_id,
+            )
+            await self.send_response(
+                ws, req_id, ok=False, error=REVOKED_ACCOUNT_ERROR, code=REVOKED_ACCOUNT_CODE,
             )
             return
 

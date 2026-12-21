@@ -38,6 +38,22 @@ WRITE_CONTINUE = 0
 WRITE_FRAME_DROPPED = 1
 WRITE_EXIT = 2
 
+# 入口拒绝已删除账户的请求时给出的应答。它不含账户的任何数据，是客户端得知
+# 自己被拒绝的唯一途径，所以写出屏障只放行它，其余发往该连接的帧一律丢弃。
+REVOKED_ACCOUNT_ERROR = "account revoked"
+REVOKED_ACCOUNT_CODE = "FORBIDDEN"
+
+
+def is_revoked_account_reply(frame: Any) -> bool:
+    """``frame`` 是否为入口对已删除账户请求的拒绝应答。"""
+    return (
+        isinstance(frame, dict)
+        and frame.get("type") == "res"
+        and frame.get("ok") is False
+        and frame.get("error") == REVOKED_ACCOUNT_ERROR
+        and frame.get("code") == REVOKED_ACCOUNT_CODE
+    )
+
 
 class _TraceFrame(dict):
     def __init__(self, data: dict, operation: Any) -> None:
@@ -507,11 +523,17 @@ class BaseWsChannel(BaseWebChannel):
             if getattr(ws, "closed", False):
                 logger.debug("[%s] writer skip on closed ws ws_id=%s", self.channel_id, ws_id)
                 return
+            if self._drop_write_round(ws, frames):
+                continue
             for frame in frames:
                 if frame is None:
                     return
                 if await self._write_frame(ws, ws_id, frame) == WRITE_EXIT:
                     return
+
+    def _drop_write_round(self, ws: Any, frames: list[Any]) -> bool:
+        """这一轮取出的帧是否不能写出。子类按自己的理由覆写；默认都写出。"""
+        return False
 
     async def _write_frame(
         self, ws: Any, ws_id: str, frame: Any, wire: str | None = None,

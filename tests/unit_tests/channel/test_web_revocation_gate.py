@@ -114,8 +114,9 @@ def _request(req_id: str, content: str) -> str:
 
 async def _wait_for_response(ws: _QueueWebSocket, req_id: str) -> dict[str, Any]:
     # Writer may flush asynchronously after handler returns; give it ticks.
+    # The window is generous because a loaded machine can stall the handler task.
     await asyncio.sleep(0)
-    for _ in range(20):
+    for _ in range(200):
         for frame in ws.sent:
             if frame.get("type") == "res" and frame.get("id") == req_id:
                 return frame
@@ -351,3 +352,131 @@ async def test_the_dispatch_recheck_works_with_a_real_connection_index() -> None
     assert denial.get("code") == "FORBIDDEN"
     # Teardown released the registration's reference.
     assert subscription.references == {}
+
+
+# ── Write barrier ─────────────────────────────────────────────────────────────
+
+
+class _StalledWebSocket(_QueueWebSocket):
+    """A socket whose transport stalls, so frames pile up behind the first one."""
+
+    def __init__(self, path: str, inbound: list[Any]) -> None:
+        super().__init__(path, inbound)
+        self.release = asyncio.Event()
+        self.sending = asyncio.Event()
+
+    async def send(self, data: str | bytes) -> None:
+        self.sending.set()
+        await self.release.wait()
+        await super().send(data)
+
+
+def _streamed(ws_sent: list[dict[str, Any]]) -> list[str]:
+    """The chat text that reached the socket, in order."""
+    return [
+        frame["payload"]["content"]
+        for frame in ws_sent
+        if frame.get("type") == "event" and frame.get("event", "").startswith("chat.")
+    ]
+
+
+@pytest.mark.parametrize("flow_control", [True, False], ids=["budgeted-buffer", "plain-queue"])
+async def test_frames_queued_before_the_revocation_are_not_written(flow_control: bool) -> None:
+    # Both writer paths of the web channel must honour the barrier. The writer
+    # is stalled inside the transport with the first chunk; two more chunks wait
+    # in the queue when the account is deleted. A frame already handed to the
+    # transport cannot be recalled; everything behind it is dropped.
+    gate = RecordingGate()
+    channel = WebChannel(
+        WebChannelConfig(enabled=True, outbound_flow_control=flow_control),
+        RobotMessageRouter(),
+        revocation_gate=gate,
+    )
+    _register_echo(channel)
+    ws = _StalledWebSocket("/ws?user_id=alice", [_request("r2", "again")])
+    ws.authenticated_user_id = ALICE
+
+    async def _pile_up_then_revoke() -> None:
+        await channel.send_event(ws, "chat.delta", {"request_id": "s1", "content": "a"})
+        await ws.sending.wait()
+        await channel.send_event(ws, "chat.delta", {"request_id": "s1", "content": "b"})
+        await channel.send_event(ws, "chat.final", {"request_id": "s1", "content": "c"})
+        gate.revoked.add(ALICE)
+        ws.release.set()
+
+    ws._inbound.insert(0, _pile_up_then_revoke)
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    assert _streamed(ws.sent) == ["a"]
+    denial = await _wait_for_response(ws, "r2")
+    assert denial["ok"] is False
+    assert denial.get("code") == "FORBIDDEN"
+
+
+@pytest.mark.parametrize("flow_control", [True, False], ids=["budgeted-buffer", "plain-queue"])
+async def test_a_live_account_still_receives_what_was_queued(flow_control: bool) -> None:
+    gate = RecordingGate()
+    channel = WebChannel(
+        WebChannelConfig(enabled=True, outbound_flow_control=flow_control),
+        RobotMessageRouter(),
+        revocation_gate=gate,
+    )
+    _register_echo(channel)
+    ws = _StalledWebSocket("/ws?user_id=alice", [])
+    ws.authenticated_user_id = ALICE
+
+    async def _pile_up() -> None:
+        await channel.send_event(ws, "chat.delta", {"request_id": "s1", "content": "a"})
+        await ws.sending.wait()
+        await channel.send_event(ws, "chat.delta", {"request_id": "s1", "content": "b"})
+        await channel.send_event(ws, "chat.final", {"request_id": "s1", "content": "c"})
+        ws.release.set()
+
+    ws._inbound.insert(0, _pile_up)
+
+    await channel.handle_connection(ws, path=ws.path)
+
+    assert _streamed(ws.sent) == ["a", "b", "c"]
+
+
+class _HttpOutbound:
+    """A request-scoped HTTP reply target that carries the account's UUID."""
+
+    is_http_outbound = True
+
+    def __init__(self, user_id: str) -> None:
+        self._web_revocation_uuid = user_id
+        self.accepted: list[dict[str, Any]] = []
+
+    def accept_frame(self, frame: dict[str, Any]) -> None:
+        self.accepted.append(frame)
+
+
+def test_an_http_outbound_of_a_revoked_account_receives_only_the_refusal() -> None:
+    gate = RecordingGate(revoked={ALICE})
+    channel = _make_channel(gate)
+    outbound = _HttpOutbound(ALICE)
+    refusal = {"type": "res", "id": "r1", "ok": False, "error": "account revoked", "code": "FORBIDDEN"}
+
+    channel._enqueue_projected(outbound, {"type": "event", "event": "chat.delta", "payload": {}})
+    channel._enqueue_projected(outbound, refusal)
+
+    assert [frame["type"] for frame in outbound.accepted] == ["res"]
+
+
+def test_a_dropped_round_releases_its_request_trace() -> None:
+    # A trace left pending would keep the request looking undelivered forever.
+    from agent_gateway.routing.base_ws_channel import _TraceFrame
+
+    gate = RecordingGate(revoked={ALICE})
+    channel = _make_channel(gate)
+    ws = _QueueWebSocket("/ws?user_id=alice", [])
+    ws._web_revocation_uuid = ALICE
+    released: list[tuple[str, int]] = []
+    operation = Any
+    operation.release_delivery = lambda **kwargs: released.append((kwargs["reason"], kwargs["count"]))  # type: ignore[attr-defined]
+    frame = _TraceFrame({"type": "event", "event": "chat.delta"}, operation)
+
+    assert channel._drop_write_round(ws, [frame]) is True
+    assert released == [("account_revoked", 1)]

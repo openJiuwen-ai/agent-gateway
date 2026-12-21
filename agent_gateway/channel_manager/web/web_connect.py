@@ -66,10 +66,13 @@ from agent_gateway.enterprise.capabilities.skill_upload.guard import schedule_pe
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.routing import outbound_policy
 from agent_gateway.routing.base_ws_channel import (
+    REVOKED_ACCOUNT_CODE,
+    REVOKED_ACCOUNT_ERROR,
     SEND_TIMEOUT_SECONDS,
     WRITE_EXIT,
     WRITE_FRAME_DROPPED,
     BaseWsChannel,
+    is_revoked_account_reply,
 )
 from agent_gateway.routing.keys import AgentRef, RoutingKey
 from agent_gateway.routing.outbound_resolution import (
@@ -694,6 +697,8 @@ class WebChannel(BaseWsChannel):
     def _enqueue_projected(self, ws: Any, data: Any) -> None:
         # HTTP/SSE Outbound：不入 WS writer 队列，直接投递到请求级队列。
         if getattr(ws, "is_http_outbound", False):
+            if self._revocation_blocks(ws) and not is_revoked_account_reply(data):
+                return
             from agent_gateway.channel_manager.web.outbound import _normalize_frame
 
             frame = _normalize_frame(data)
@@ -814,6 +819,30 @@ class WebChannel(BaseWsChannel):
             buffer.pending_events, buffer.pending_bytes, buffer.peak_events, buffer.peak_bytes,
         )
 
+    def _revocation_blocks(self, ws: Any) -> bool:
+        """已删除账户的连接不再收到任何数据，只有拒绝应答（见 is_revoked_account_reply）除外。
+
+        与握手登记、派发前复核用的是同一个 gate 和同一个 IAM UUID；未启用吊销
+        （gate 为 None）或连接没有认证身份时不拦。
+        """
+        gate = self._revocation_gate
+        if gate is None:
+            return False
+        ws_uuid = getattr(ws, _WEB_REVOKATION_UUID_ATTR, None)
+        return bool(ws_uuid) and gate.is_revoked(ws_uuid)
+
+    def _drop_write_round(self, ws: Any, frames: list[Any]) -> bool:
+        if not self._revocation_blocks(ws) or is_revoked_account_reply(frames[0]):
+            return False
+        # 没有发出的帧同样结清追踪，否则请求追踪会一直停在“等待投递”。
+        for frame in frames:
+            operation = getattr(frame, "operation", None)
+            if operation is not None:
+                operation.release_delivery(
+                    reason="account_revoked", count=getattr(frame, "pending_count", 1),
+                )
+        return True
+
     async def _writer_loop(self, ws: Any, ws_id: str) -> None:
         buffer = self._send_queues.get(ws_id)
         if not isinstance(buffer, WsOutboundBuffer):
@@ -839,6 +868,10 @@ class WebChannel(BaseWsChannel):
                 logger.debug("[%s] writer skip on closed ws ws_id=%s", self.channel_id, ws_id)
                 self._finish_write_round(buffer, frames, 0, "connection_closed")
                 return
+            if self._revocation_blocks(ws) and not is_revoked_account_reply(data):
+                # 账户已删除：这一轮的帧都不写出，拒绝应答在下一轮单独到达。
+                self._finish_write_round(buffer, frames, 0, "account_revoked")
+                continue
             # 这一轮从 unsent_from 起的帧没有发出，原因记在 unsent_reason。
             unsent_from, unsent_reason = len(frames), ""
             for index, frame in enumerate(frames):
@@ -3660,7 +3693,7 @@ class WebChannel(BaseWsChannel):
                 req_id,
             )
             await self.send_response(
-                ws, req_id, ok=False, error="account revoked", code="FORBIDDEN",
+                ws, req_id, ok=False, error=REVOKED_ACCOUNT_ERROR, code=REVOKED_ACCOUNT_CODE,
             )
             return
 

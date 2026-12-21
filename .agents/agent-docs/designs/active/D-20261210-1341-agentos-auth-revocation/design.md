@@ -272,7 +272,7 @@ stateDiagram-v2
 | PR2 连接索引（已合入） | `auth_revocation/connections.py` | 按 UUID 登记连接与引用的数据结构：登记、摘除、按 UUID 取连接；与 `retain_user/release_user` 对接 | 依赖 PR1。替身单测（登记/摘除/引用） |
 | PR3 Web 入口接线（已合入） | `web_connect.py`、`invoke.py`、`connections.py` | WebChannel 构造注入 `revocation_gate`（None 即未启用）；握手登记、派发前检查、断开摘除 | 依赖 PR2。替身验证登记、1008 拒绝、派发阻断 |
 | 记录契约修订 | `auth_revocation/event.py`、`service.py`；S/F 文档 | 已合入的解析和订阅改为 5.2 的定稿契约：分两层键的四字段记录，按 `scope` 分派，不合法的记录跳过并告警，`sandbox` 记录按键去重 | 依赖 PR1。替身验证两种 scope、跳过与去重 |
-| PR4 写出屏障与 TUI | `base_ws_channel.py` 写出前检查、`outbound.py` 回写目标检查、`protocol_runtime.py` TUI 补存 UUID 并接线 | 写出到网络前查失效丢弃；TUI 认证后保留 UUID 并同样登记、阻断 | 依赖 PR3。替身验证排队数据丢弃、持续流与空闲连接 |
+| PR4 写出屏障与 TUI | `web_connect.py` 两条写出路径的检查、`base_ws_channel.py` 写出钩子与拒绝应答的定义、`protocol_runtime.py` TUI 补存 UUID 并接线 | 写出到网络前查失效丢弃，已排队的帧同样丢弃，只放行拒绝应答；TUI 认证后保留 UUID 并同样登记、复核、阻断写出。HTTP 出站对象目前不带 IAM UUID，不在本批范围内 | 依赖 PR3。替身验证两条写出路径上的排队数据丢弃、HTTP 出站对象、TUI 的登记与阻断 |
 | PR5 web_proxy 接线 | `web_proxy_connect.py` 每请求登记与检查 | 被代理请求按 user_id 登记（`retain/release`）、派发前复核 | 依赖 PR4。替身验证持有/释放与失效阻断 |
 | PR6 关闭动作 | `connections.py` 增加 `revoke(uuid)` 关闭执行器；`on_revoke` 接线 | `on_revoke` 从 `_no_op` 改为：标记后按索引取连接，锁外逐个 `close(code=1008)`；幂等合并 | 依赖 PR5。替身验证 1008 关闭、幂等、失败不回滚标记 |
 | PR7 定时任务清理 | `auth_revocation/` 新增 cron 清理协程；`CronController` | `on_revoke` 扩展：`list_jobs(user_id=)` → 逐个 `delete_job(skip_ownership=True, delete_sessions=True)` + `finish_cancelled_session_runs` 取消在途 | 依赖 PR6。替身验证按归属删除、幂等、空操作 |
@@ -309,6 +309,7 @@ stateDiagram-v2
 | V-14 | 订阅暂停超过 30 秒 | 持续暂停 | 以 1013 关闭存量 WebSocket，新请求返回 503 | 联调（装配批次） |
 | V-15 | 订阅健康期间持续发送业务请求 | 统计对 Manager 的调用 | 调用次数不随业务请求或时间增长 | 替身与联调（第三批） |
 | V-16 | 删除用户 A | 观察用户 B | 用户 B 的连接和请求不受影响 | 替身与联调（清理接线批次） |
+| V-17 | 账户失效前已有帧在出站队列中，失效后仍持续产生帧 | 持续流 | 队列中的帧和之后的帧都不写出；拒绝应答照常写出 | 替身 |
 
 ## 8. 设计风险与已知限制
 
