@@ -191,7 +191,6 @@ async def run_single(
         heartbeat_service = services.heartbeat_service
         config_updater = services.config_updater
         channel_manager = services.channel_manager
-        updater_service = services.updater_service
         initial_channels_conf = services.initial_channels_conf
         full_cfg = services.full_cfg
         prewarm_sync_debounce_task: asyncio.Task[None] | None = None
@@ -258,7 +257,7 @@ async def run_single(
             agent_client=client, message_handler=message_handler, channel_manager=channel_manager,
             extension_registry=services.extension_registry, on_config_saved=_on_config_saved,
             heartbeat_service=heartbeat_service, cron_controller=cron_controller,
-            heartbeat_controller=heartbeat_controller, updater_service=updater_service,
+            heartbeat_controller=heartbeat_controller,
             host=web_host, port=web_port, path=web_path, ws_permessage_deflate=web_ws_deflate,
             preprocessor=preprocessor, log_stage=log_startup_stage,
             auth_service_provider=services.auth_service_provider,

@@ -28,9 +28,15 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from agent_gateway.common._build_config import DISPLAY_NAME
-
 logger = logging.getLogger(__name__)
+
+_APP_DISPLAY_NAME_ENV = "AGENT_GATEWAY_APP_DISPLAY_NAME"
+_DEFAULT_APP_DISPLAY_NAME = "AgentGateway"
+
+
+def _app_display_name() -> str:
+    """Host product display name injected by the launcher; gateway-owned fallback."""
+    return os.getenv(_APP_DISPLAY_NAME_ENV, "").strip() or _DEFAULT_APP_DISPLAY_NAME
 
 
 class _LazyHttpx:
@@ -253,7 +259,7 @@ def _runtime_site_packages(cli_agent: str) -> Path:
             Path.home()
             / "Library"
             / "Application Support"
-            / DISPLAY_NAME
+            / _app_display_name()
             / "runtime"
             / "external-cli"
             / cli_agent
@@ -324,7 +330,7 @@ def install_external_cli_runtime(
     activate_external_cli_runtime_paths()
     if _is_frozen_windows():
         with tempfile.TemporaryDirectory(
-            prefix=f"{DISPLAY_NAME}-{cli_agent}-runtime-",
+            prefix=f"{_app_display_name()}-{cli_agent}-runtime-",
         ) as temporary_directory:
             artifact_directory = Path(temporary_directory)
             _download_external_cli_runtime_artifacts(

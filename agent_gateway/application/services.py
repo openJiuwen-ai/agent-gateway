@@ -55,7 +55,6 @@ class GatewayServices:
     heartbeat_service: Any
     config_updater: Any
     channel_manager: Any
-    updater_service: Any
     initial_channels_conf: Any
     full_cfg: Any
     _hold_release_task: Any
@@ -144,7 +143,6 @@ async def assemble_services(
     from agent_gateway.cleanup import start_background_cleanup
     from agent_gateway.common.config import get_config
     from agent_gateway.common.config_panel.config_set_handlers import CONFIG_SET_ENV_MAP
-    from agent_gateway.common.updater import UpdaterService
     from agent_gateway.cron import CronController, CronSchedulerService, create_gateway_cron_store
     from agent_gateway.extensions.manager import ExtensionManager
     from agent_gateway.extensions.registry import ExtensionRegistry
@@ -443,7 +441,6 @@ async def assemble_services(
     # 回填引用：MessageHandler 实例化早于 ChannelManager，广播全局事件时需经它取 web channel。
     message_handler.set_channel_manager(channel_manager)
 
-    updater_service = UpdaterService()
     return GatewayServices(
         client=client,
         third_agent=third_agent,
@@ -461,7 +458,6 @@ async def assemble_services(
         heartbeat_service=heartbeat_service,
         config_updater=config_updater,
         channel_manager=channel_manager,
-        updater_service=updater_service,
         initial_channels_conf=initial_channels_conf,
         full_cfg=full_cfg,
         _hold_release_task=_hold_release_task,

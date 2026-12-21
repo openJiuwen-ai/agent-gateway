@@ -2167,7 +2167,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 **公共**：`path.set` 与 `updater.download/upgrade/reset_source/set_conf` 命中企业版写保护（invoke 统一 guard，WS/HTTP 双入口 → `FORBIDDEN "企业版配置由管理面统一下发"`）。
 
-**UpdateStatus 字段**（`common/updater.py:97-135`，四个状态方法共用）：`current_version`、`current_build_date`、`latest_version`、`state`、`has_update`、`install_mode`、`release_notes`、`published_at`、`source_type`、`asset_name`、`matched_asset`、`download_url`、`downloaded_path`、`downloaded_bytes/total_bytes`、`error`、`checked_at`、`installing`、`restart_command`；`get_status` 附加 `platform`/`platform_supported`。**state 十值枚举**：`idle / checking / downloading / upgrading / error / disabled / up_to_date / update_available / downloaded / restarting`。
+**UpdateStatus 字段**（`jiuwenswarm/common/updater.py`，由 jiuwenswarm updater 扩展注册，四个状态方法共用）：`current_version`、`current_build_date`、`latest_version`、`state`、`has_update`、`install_mode`、`release_notes`、`published_at`、`source_type`、`asset_name`、`matched_asset`、`download_url`、`downloaded_path`、`downloaded_bytes/total_bytes`、`error`、`checked_at`、`installing`、`restart_command`；`get_status` 附加 `platform`/`platform_supported`。**state 十值枚举**：`idle / checking / downloading / upgrading / error / disabled / up_to_date / update_available / downloaded / restarting`。
 
 #### updater.get_status / check / download / upgrade
 
