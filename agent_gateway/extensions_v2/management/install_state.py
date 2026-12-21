@@ -307,20 +307,28 @@ class ExtensionInstallState:
     # ── package records ───────────────────────────────────────────────────
 
     def get(self, package_id: str, version: str = "") -> ExtensionInstallRecord | None:
-        records = [
-            record
-            for record in self._load()[0].values()
-            if record.package_id == package_id and (not version or record.version == version)
-        ]
-        if not records:
-            return None
+        selected, _ = self.selected_snapshot({package_id}, version=version)
+        return selected.get(package_id)
+
+    def selected_snapshot(
+        self, package_ids: set[str], *, version: str = "",
+    ) -> tuple[dict[str, ExtensionInstallRecord], Collection[ExtensionBundleRecord]]:
+        """Select requested copies and read bundle ownership from the same ledger generation."""
         data = self.shared.read()
-        if data.get("schema_version") == STATE_VERSION:
-            last = data.get("last_active_version", {}).get(package_id)
-            return max(records, key=lambda item: (
-                item.active, item.enabled, item.version == last, _version_text_key(item.version),
-            ))
-        return max(records, key=_record_preference)
+        packages, bundles = self._decode(data)
+        candidates: dict[str, list[ExtensionInstallRecord]] = {}
+        for record in packages.values():
+            if record.package_id in package_ids and (not version or record.version == version):
+                candidates.setdefault(record.package_id, []).append(record)
+
+        def preference(record: ExtensionInstallRecord) -> tuple:
+            if data.get("schema_version") != STATE_VERSION:
+                return _record_preference(record)
+            last = data.get("last_active_version", {}).get(record.package_id)
+            return record.active, record.enabled, record.version == last, _version_text_key(record.version)
+
+        selected = {key: max(records, key=preference) for key, records in candidates.items()}
+        return selected, bundles.values()
 
     def record_snapshot(self) -> tuple[Collection[ExtensionInstallRecord], Collection[ExtensionBundleRecord]]:
         """Return unordered package and bundle records from one read of the shared file."""
