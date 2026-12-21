@@ -245,6 +245,21 @@ async def test_file_next_rewrites_final_upload_and_cannot_change_prefix(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [None, ["invalid"], {"url": b"bytes"}])
+async def test_file_upload_invalid_metadata_fails_closed(monkeypatch, metadata):
+    from agent_gateway.extensions_v2.business_models import FileWritten
+
+    async def handler(event, ops, next_handler):
+        return FileWritten("owned.txt", metadata)
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _file_request()
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "error": "invalid_upload_result"}
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_file_rejected_delete_never_removes_and_hides_message(monkeypatch):
     from agent_gateway.extensions_v2.business_models import Rejected
 
@@ -480,6 +495,40 @@ async def test_enterprise_read_invalid_metadata_fails_closed(monkeypatch, metada
     assert response.status_code == 502
     assert response.json() == {"error": "invalid file result"}
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code,status", [
+    ("GONE", 410),
+    ("RANGE_NOT_SATISFIABLE", 416),
+    ("SERVICE_UNAVAILABLE", 503),
+])
+async def test_enterprise_read_rejected_codes_preserve_http_status(monkeypatch, code, status):
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    async def handler(event, ops, next_handler):
+        return Rejected(code, "rejected")
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _read_request("raw-file")
+    assert response.status_code == status
+    assert response.json() == {"error": "file_read_rejected", "code": code}
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_enterprise_raw_unsatisfiable_range_keeps_416(monkeypatch):
+    rpc = _read_rpc(monkeypatch)
+
+    async def handler(event, ops, next_handler):
+        return await next_handler(event)
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _read_request("raw-file", headers={"Range": "bytes=99-"})
+    assert response.status_code == 416
+    assert response.headers["content-range"] == "bytes */6"
+    assert len(calls) == 1
+    assert rpc.await_count == 1
 
 
 @pytest.mark.asyncio

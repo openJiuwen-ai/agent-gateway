@@ -425,7 +425,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 return Rejected(str(payload.get("code") or "INTERNAL_ERROR"))
             content = wrap_stream(response.body_iterator) if isinstance(response, StreamingResponse) else response.body
             return FileRead(content, {"status_code": response.status_code, "headers": dict(response.headers),
-                                      "media_type": response.media_type})
+                                      "media_type": response.media_type or "application/octet-stream"})
 
         try:
             result = await invoke_business(
@@ -537,10 +537,19 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         if not isinstance(result, FileWritten):
             _audit_file_upload(success=False, user_id=user_id, filename=filename, message="invalid_upload_result")
             return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
+        if not isinstance(result.metadata, Mapping):
+            _audit_file_upload(success=False, user_id=user_id, filename=filename, message="invalid_upload_result")
+            return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
+        payload = {**result.metadata, "ok": True}
+        try:
+            json.dumps(payload, allow_nan=False)
+        except (TypeError, ValueError):
+            _audit_file_upload(success=False, user_id=user_id, filename=filename, message="invalid_upload_result")
+            return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
         _audit_file_upload(
             success=True, user_id=user_id, filename=filename, message="uploaded",
         )
-        return JSONResponse({**result.metadata, "ok": True})
+        return JSONResponse(payload)
 
     @router.delete("/file-api/upload-obs")
     async def remove_upload(request: Request) -> JSONResponse:

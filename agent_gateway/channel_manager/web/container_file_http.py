@@ -201,10 +201,16 @@ def _status_for_transfer_code(code: str, upstream_status: int | None = None) -> 
         return 404
     if normalized == "CONFLICT":
         return 409
+    if normalized == "GONE":
+        return 410
     if normalized in {"PAYLOAD_TOO_LARGE", "FILE_TOO_LARGE"}:
         return 413
+    if normalized == "RANGE_NOT_SATISFIABLE":
+        return 416
     if normalized in {"LIST_NOT_SUPPORTED", "NOT_IMPLEMENTED"}:
         return 501
+    if normalized == "SERVICE_UNAVAILABLE":
+        return 503
     return upstream_status if upstream_status is not None and 400 <= upstream_status < 500 else 502
 
 
