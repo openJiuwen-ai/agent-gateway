@@ -10,7 +10,7 @@ files:
   - agent_gateway/routing/interaction_context.py
   - tests/unit_tests/routing/test_interaction_context.py
 designs: []
-design_note: 优化 PendingInteraction 的内部读取路径，不修改追问文件格式、接口或渠道投递协议。
+design_note: 优化 PendingInteraction 的内部读取路径，保留生产调用接口，不修改追问文件格式或渠道投递协议。
 ---
 
 # 用一次目录扫描完成待回复追问查找和过期清理
@@ -21,8 +21,12 @@ design_note: 优化 PendingInteraction 的内部读取路径，不修改追问�
 
 飞书和企业微信在数字分身收到本人私聊时，先前分别查找本渠道私聊、群聊追问，
 再为过期清理读取所有 JSON 文件。现在用同一个时间点、一次目录枚举和每个文件一次解码
-判断是否清理或参与匹配。清理仍覆盖其他渠道和已答复记录，独立调用 `cleanup_expired`
-仍可指定 TTL，且不要求文件能构造出完整追问对象。单个文件解析或删除失败不影响其他记录。
+判断是否清理或参与匹配。清理仍覆盖其他渠道和已答复记录，且不要求文件能构造出完整追问对象。
+单个文件解析或删除失败不影响其他记录。
+
+检视后确认仓内生产代码只调用 `find_pending`，`cleanup_expired` 仅剩测试使用，因此移除该独立
+入口；`find_pending` 直接承载单次扫描逻辑，不再通过返回二元组的内部方法做浅封装。查找仍使用
+默认 TTL，清理不要求文件能构造出完整追问对象。
 
 查找按文件名匹配本渠道私聊和所有群聊，保留状态、principal 和目标用户过滤。
 比较创建时间，时间相同才优先私聊，以保留原先先遍历私聊的顺序。只对可能替换当前结果的记录
@@ -39,8 +43,8 @@ Windows / Python 3.14，基线 `2b2c7483c`。在临时目录中放入飞书私�
 临时优先加载仓库指定的 `agent-core` 源码 `c08d6f8a5`，运行 `pytest --no-cov -q`：
 `tests/unit_tests/routing`、`gateway` 下的 `test_im_*.py` 和 `test_feishu_*.py`，以及 `channel` 下的
 `test_im_platform_adapter.py`、`test_im_inbound_dispatch.py`、`test_inbound_pipeline.py`、
-`test_wecom_file.py` 和 `test_feishu_*.py`。基线 239 通过，本分支 245 通过，均因 Windows 无符号链接
-权限跳过 1 项。未运行全仓测试。
+`test_wecom_file.py` 和 `test_feishu_*.py`。初次实现时基线 239 通过，本分支 245 通过，均因 Windows
+无符号链接权限跳过 1 项。未运行全仓测试。
 
 检视修复后补充目录名含方括号的用例，定向运行 `tests/unit_tests/routing/test_interaction_context.py`，
-7 项通过。
+并移除无生产调用方的独立清理入口；收敛后定向测试 6 项通过。

@@ -105,7 +105,44 @@ class PendingInteraction:
 
     @classmethod
     def find_pending(cls, channel_id: str, principal_id: str) -> "PendingInteraction | None":
-        oldest, _ = cls._scan_interactions(_DEFAULT_TTL, channel_id=channel_id, principal_id=principal_id)
+        d = _get_interactions_dir()
+        count = 0
+        now = time.time()
+        oldest = None
+        oldest_key: tuple[float, bool] | None = None
+        dm_pattern = f"iact_{channel_id}_*.json"
+        pattern = str(Path(glob.escape(str(d))) / "*.json")
+        for fp in glob.glob(pattern):
+            path = Path(fp)
+            name = path.name
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                created = float(data.get("created_at", 0))
+                if now - created > _DEFAULT_TTL:
+                    path.unlink()
+                    count += 1
+                    continue
+                if data.get("status", "pending") != "pending":
+                    continue
+                is_group = fnmatch(name, "gpq_*.json")
+                if not is_group and not fnmatch(name, dm_pattern):
+                    continue
+                if data.get("principal_id") and data["principal_id"] != principal_id:
+                    continue
+                if data.get("target_user_id") and data["target_user_id"] != principal_id:
+                    continue
+                # Cleanup accepts numeric strings, but reply timestamps must be numbers.
+                if not isinstance(data.get("created_at"), (int, float)):
+                    continue
+                # The former two-pass lookup visited DMs first, even on a timestamp tie.
+                key = (data["created_at"], is_group)
+                if oldest_key is None or key < oldest_key:
+                    oldest = cls(**{k: data[k] for k in data if k in cls.__dataclass_fields__})
+                    oldest_key = key
+            except Exception as e:
+                logger.debug("[PendingInteraction] 扫描交互文件 %s 失败: %s", path, e)
+        if count:
+            logger.info("[PendingInteraction] find_pending: removed %d expired files", count)
         return oldest
 
     @classmethod
@@ -128,56 +165,6 @@ class PendingInteraction:
     def find_group_pending(cls, session_id: str, user_id: str) -> "PendingInteraction | None":
         interaction_id = f"gpq_{session_id}_{user_id}"
         return cls.load(interaction_id)
-
-    @classmethod
-    def cleanup_expired(cls, ttl: int = _DEFAULT_TTL) -> int:
-        _, count = cls._scan_interactions(ttl)
-        return count
-
-    @classmethod
-    def _scan_interactions(
-        cls, ttl: int, *, channel_id: str | None = None, principal_id: str = "",
-    ) -> tuple[PendingInteraction | None, int]:
-        """Expire records across all channels and optionally select a pending reply in the same pass."""
-        d = _get_interactions_dir()
-        count = 0
-        now = time.time()
-        oldest = None
-        oldest_key: tuple[float, bool] | None = None
-        dm_pattern = f"iact_{channel_id}_*.json" if channel_id is not None else None
-        pattern = str(Path(glob.escape(str(d))) / "*.json")
-        for fp in glob.glob(pattern):
-            path = Path(fp)
-            name = path.name
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                created = float(data.get("created_at", 0))
-                if now - created > ttl:
-                    path.unlink()
-                    count += 1
-                    continue
-                if dm_pattern is None or data.get("status", "pending") != "pending":
-                    continue
-                is_group = fnmatch(name, "gpq_*.json")
-                if not is_group and not fnmatch(name, dm_pattern):
-                    continue
-                if data.get("principal_id") and data["principal_id"] != principal_id:
-                    continue
-                if data.get("target_user_id") and data["target_user_id"] != principal_id:
-                    continue
-                # Cleanup accepts numeric strings, but reply timestamps must be numbers.
-                if not isinstance(data.get("created_at"), (int, float)):
-                    continue
-                # The former two-pass lookup visited DMs first, even on a timestamp tie.
-                key = (data["created_at"], is_group)
-                if oldest_key is None or key < oldest_key:
-                    oldest = cls(**{k: data[k] for k in data if k in cls.__dataclass_fields__})
-                    oldest_key = key
-            except Exception as e:
-                logger.debug("[PendingInteraction] 扫描交互文件 %s 失败: %s", path, e)
-        if count:
-            logger.info("[PendingInteraction] cleanup_expired: removed %d files", count)
-        return oldest, count
 
     def build_resume_content(self, answer: str) -> str:
         if self.mode == "dm":

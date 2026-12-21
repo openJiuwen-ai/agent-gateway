@@ -85,24 +85,13 @@ def test_filters_both_identities_and_status_while_preserving_ttl_boundary(tmp_pa
     _save("unrelated", 40)
     invalid = tmp_path / "gpq_missing_fields.json"
     invalid.write_text(json.dumps({"created_at": _NOW - 30}), encoding="utf-8")
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({"created_at": str(_NOW - 86_401)}), encoding="utf-8")
     assert PendingInteraction.find_pending("feishu", "owner").interaction_id == boundary.stem
-    assert not expired.exists()
+    assert not expired.exists() and not legacy.exists()
     boundary.unlink()
     assert PendingInteraction.find_pending("feishu", "owner") is None
     assert invalid.exists()
-
-
-def test_standalone_cleanup_uses_custom_ttl_without_requiring_full_records(tmp_path):
-    old = _save("gpq_old", 61)
-    recent = _save("iact_wecom_current", 60)
-    partial = tmp_path / "legacy.json"
-    partial.write_text(json.dumps({"created_at": str(_NOW - 90)}), encoding="utf-8")
-    invalid = tmp_path / "invalid.json"
-    invalid.write_text("not JSON", encoding="utf-8")
-    assert PendingInteraction.cleanup_expired(ttl=60) == 2
-    assert not old.exists() and not partial.exists()
-    assert recent.exists() and invalid.exists()
-    assert PendingInteraction.cleanup_expired(ttl=60) == 0
 
 
 def test_failed_expiry_and_incomplete_candidates_do_not_hide_valid_reply(tmp_path, monkeypatch):
@@ -125,7 +114,6 @@ def test_failed_expiry_and_incomplete_candidates_do_not_hide_valid_reply(tmp_pat
     monkeypatch.setattr(Path, "unlink", fail_one)
     assert PendingInteraction.find_pending("feishu", "owner").interaction_id == valid.stem
     assert expired.exists() and incomplete.exists()
-    assert PendingInteraction.cleanup_expired() == 0
 
 
 def test_lookup_handles_interactions_directory_with_glob_characters(tmp_path, monkeypatch):
