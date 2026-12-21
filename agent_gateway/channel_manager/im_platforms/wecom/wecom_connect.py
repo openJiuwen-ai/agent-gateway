@@ -1427,8 +1427,23 @@ class WecomChannel(BaseChannel):
 
     # ==================== 文件消息处理方法 ====================
 
-    async def _handle_image_message(self, frame: dict) -> None:
-        """处理图片消息"""
+    async def _handle_media_message(
+        self,
+        frame: dict,
+        *,
+        body_key: str,
+        label: str,
+        id_prefix: str,
+        file_category: str,
+        with_filename: bool = False,
+    ) -> None:
+        """下载 ``body[body_key]`` 中的媒体并转交消息处理器。
+
+        图片 / 文件 / 语音 / 视频四类消息流程一致：校验下载开关与文件服务、取
+        url / aeskey、下载落盘、拼装内容文本后交给 ``_send_file_message_to_handler``；
+        差异只在 body 键、提示文案、message_id 前缀、落盘子目录，以及文件消息
+        额外携带 ``filename``。
+        """
         if not self.config.enable_file_download:
             logger.debug("WecomChannel 文件下载功能已禁用")
             return
@@ -1438,26 +1453,30 @@ class WecomChannel(BaseChannel):
             return
 
         body = frame.get("body", {})
-        image_data = body.get("image", {})
-        url = image_data.get("url", "")
-        aes_key = image_data.get("aeskey", "")
+        media_data = body.get(body_key, {})
+        url = media_data.get("url", "")
+        aes_key = media_data.get("aeskey", "")
+        filename = media_data.get("filename", "unknown_file") if with_filename else None
 
         if not url or not aes_key:
-            logger.warning("WecomChannel 图片消息缺少 url 或 aeskey")
+            logger.warning(f"WecomChannel {label}消息缺少 url 或 aeskey")
             return
 
         # 提取消息信息
         chatid, req_id, _ = self._extract_frame_info(frame)
-        message_id = req_id or f"img_{int(time.time() * 1000)}"
+        message_id = req_id or f"{id_prefix}_{int(time.time() * 1000)}"
 
-        # 下载图片
+        # 下载媒体
         try:
-            file_info = await self._file_service.download_file(
-                url=url,
-                aes_key=aes_key,
-                message_id=message_id,
-                file_category="images",
-            )
+            download_kwargs = {
+                "url": url,
+                "aes_key": aes_key,
+                "message_id": message_id,
+                "file_category": file_category,
+            }
+            if with_filename:
+                download_kwargs["filename"] = filename
+            file_info = await self._file_service.download_file(**download_kwargs)
         except AttachmentPersistError:
             logger.warning(
                 "[WecomChannel] 附件落盘失败（AgentServer 不可达），整条消息按可重试错误失败"
@@ -1466,156 +1485,44 @@ class WecomChannel(BaseChannel):
             return
 
         if not file_info:
-            content = "[图片: 下载失败]"
+            content = (
+                f"[{label}: {filename} 下载失败]" if with_filename else f"[{label}: 下载失败]"
+            )
         else:
-            content = "[图片]"
-            logger.info(f"WecomChannel 图片下载成功: {file_info['path']}")
+            content = f"[{label}: {filename}]" if with_filename else f"[{label}]"
+            logger.info(f"WecomChannel {label}下载成功: {file_info['path']}")
 
         # 构建消息并发送
         await self._send_file_message_to_handler(frame, content, [file_info] if file_info else None)
+
+    async def _handle_image_message(self, frame: dict) -> None:
+        """处理图片消息"""
+        await self._handle_media_message(
+            frame, body_key="image", label="图片", id_prefix="img", file_category="images"
+        )
 
     async def _handle_file_message(self, frame: dict) -> None:
         """处理文件消息"""
-        if not self.config.enable_file_download:
-            logger.debug("WecomChannel 文件下载功能已禁用")
-            return
-
-        if not self._file_service:
-            logger.warning("WecomChannel 文件服务未初始化")
-            return
-
-        body = frame.get("body", {})
-        file_data = body.get("file", {})
-        url = file_data.get("url", "")
-        aes_key = file_data.get("aeskey", "")
-        filename = file_data.get("filename", "unknown_file")
-
-        if not url or not aes_key:
-            logger.warning("WecomChannel 文件消息缺少 url 或 aeskey")
-            return
-
-        # 提取消息信息
-        chatid, req_id, _ = self._extract_frame_info(frame)
-        message_id = req_id or f"file_{int(time.time() * 1000)}"
-
-        # 下载文件
-        try:
-            file_info = await self._file_service.download_file(
-                url=url,
-                aes_key=aes_key,
-                message_id=message_id,
-                file_category="files",
-                filename=filename,
-            )
-        except AttachmentPersistError:
-            logger.warning(
-                "[WecomChannel] 附件落盘失败（AgentServer 不可达），整条消息按可重试错误失败"
-            )
-            await self._send_attachment_error_reply(frame)
-            return
-
-        if not file_info:
-            content = f"[文件: {filename} 下载失败]"
-        else:
-            content = f"[文件: {filename}]"
-            logger.info(f"WecomChannel 文件下载成功: {file_info['path']}")
-
-        # 构建消息并发送
-        await self._send_file_message_to_handler(frame, content, [file_info] if file_info else None)
+        await self._handle_media_message(
+            frame,
+            body_key="file",
+            label="文件",
+            id_prefix="file",
+            file_category="files",
+            with_filename=True,
+        )
 
     async def _handle_voice_message(self, frame: dict) -> None:
         """处理语音消息"""
-        if not self.config.enable_file_download:
-            logger.debug("WecomChannel 文件下载功能已禁用")
-            return
-
-        if not self._file_service:
-            logger.warning("WecomChannel 文件服务未初始化")
-            return
-
-        body = frame.get("body", {})
-        voice_data = body.get("voice", {})
-        url = voice_data.get("url", "")
-        aes_key = voice_data.get("aeskey", "")
-
-        if not url or not aes_key:
-            logger.warning("WecomChannel 语音消息缺少 url 或 aeskey")
-            return
-
-        # 提取消息信息
-        chatid, req_id, _ = self._extract_frame_info(frame)
-        message_id = req_id or f"voice_{int(time.time() * 1000)}"
-
-        # 下载语音
-        try:
-            file_info = await self._file_service.download_file(
-                url=url,
-                aes_key=aes_key,
-                message_id=message_id,
-                file_category="voice",
-            )
-        except AttachmentPersistError:
-            logger.warning(
-                "[WecomChannel] 附件落盘失败（AgentServer 不可达），整条消息按可重试错误失败"
-            )
-            await self._send_attachment_error_reply(frame)
-            return
-
-        if not file_info:
-            content = "[语音: 下载失败]"
-        else:
-            content = "[语音]"
-            logger.info(f"WecomChannel 语音下载成功: {file_info['path']}")
-
-        # 构建消息并发送
-        await self._send_file_message_to_handler(frame, content, [file_info] if file_info else None)
+        await self._handle_media_message(
+            frame, body_key="voice", label="语音", id_prefix="voice", file_category="voice"
+        )
 
     async def _handle_video_message(self, frame: dict) -> None:
         """处理视频消息"""
-        if not self.config.enable_file_download:
-            logger.debug("WecomChannel 文件下载功能已禁用")
-            return
-
-        if not self._file_service:
-            logger.warning("WecomChannel 文件服务未初始化")
-            return
-
-        body = frame.get("body", {})
-        video_data = body.get("video", {})
-        url = video_data.get("url", "")
-        aes_key = video_data.get("aeskey", "")
-
-        if not url or not aes_key:
-            logger.warning("WecomChannel 视频消息缺少 url 或 aeskey")
-            return
-
-        # 提取消息信息
-        chatid, req_id, _ = self._extract_frame_info(frame)
-        message_id = req_id or f"video_{int(time.time() * 1000)}"
-
-        # 下载视频
-        try:
-            file_info = await self._file_service.download_file(
-                url=url,
-                aes_key=aes_key,
-                message_id=message_id,
-                file_category="video",
-            )
-        except AttachmentPersistError:
-            logger.warning(
-                "[WecomChannel] 附件落盘失败（AgentServer 不可达），整条消息按可重试错误失败"
-            )
-            await self._send_attachment_error_reply(frame)
-            return
-
-        if not file_info:
-            content = "[视频: 下载失败]"
-        else:
-            content = "[视频]"
-            logger.info(f"WecomChannel 视频下载成功: {file_info['path']}")
-
-        # 构建消息并发送
-        await self._send_file_message_to_handler(frame, content, [file_info] if file_info else None)
+        await self._handle_media_message(
+            frame, body_key="video", label="视频", id_prefix="video", file_category="video"
+        )
 
     async def _handle_mixed_message(self, frame: dict) -> None:
         """处理图文混排消息"""
