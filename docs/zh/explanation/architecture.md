@@ -96,6 +96,12 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 受限组合（如 AgentOS 下的 IM、个人/企业下的代理通道、企业下的普通 A2A）保持明确状态。
 完整矩阵见[北向通道支持矩阵](../reference/northbound-support-matrix.md)。
 
+### 一体机的 ADX 南向客户端
+
+在 ADX 部署中，`agentos_router` 扩展返回的 `AdxRouterClient` 直接复用 `ManagedRouter` 的实例管理和请求编排。
+业务请求、文件操作和 SSH 中继共用同一份实例记录。V2 业务扩展通过 `ops.targets()` 可以只读查询当前已验证用户的已有实例，
+每条记录只含实例 ID、Agent 类型和状态。查询不会创建或唤醒实例。
+
 ## 关键设计决策
 
 - **团队轮次与工作流分别收尾**：同一轮可并行执行多个 SwarmFlow 工作流。Gateway 和 AgentServer 按 `workflow.id` 跟踪运行状态。只要还有工作流运行、团队任务未完成、成员在忙或队长工具未返回，队长的 `chat.final` 就只是一段回复。所有工作结束后，新的队长总结才可用于推断整轮完成。显式的 `team.completed` 仍可结束轮次。

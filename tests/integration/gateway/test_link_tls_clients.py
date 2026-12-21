@@ -246,7 +246,7 @@ async def test_adx_ingress_tls_reaches_control_agent_and_web_proxy(
 ) -> None:
     _use_gateway_certificate(monkeypatch, pki, "ADX")
     router = AdxRouterClient(_adx_config(monkeypatch, upstream, tmp_path))
-    agent = router._router._ws_pool._factory()
+    agent = router._ws_pool._factory()
     try:
         assert (await router._control.http.get(f"{upstream}/web")).text == "upstream"
         with pytest.raises(ValueError, match="requires a wss:// URL"):
@@ -268,7 +268,7 @@ async def test_adx_ingress_tls_reaches_control_agent_and_web_proxy(
                     pass
             async with session.ws_connect(upstream.replace("https://", "wss://") + "/relative-redirect") as ws:
                 assert json.loads((await ws.receive()).data)["event"] == "connection.ack"
-        assert router._router._ssh_relay._ssl_context is router.ingress_ssl_context
+        assert router._ssh_relay._ssl_context is router.ingress_ssl_context
     finally:
         await agent.disconnect()
         await router.shutdown()

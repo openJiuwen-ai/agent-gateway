@@ -100,6 +100,14 @@ supported, and restricted combinations (IM under AgentOS, proxy channels under
 personal/enterprise, plain A2A under enterprise) keep an explicit state. See the
 [northbound channel support matrix](../reference/northbound-support-matrix.md).
 
+### ADX southbound client on appliances
+
+In ADX deployments, the `agentos_router` extension returns an `AdxRouterClient` that inherits
+instance management and request orchestration from `ManagedRouter`. Business requests, file
+operations and SSH relays share the same instance records. V2 business extensions can call
+`ops.targets()` to list the verified caller's existing instances. Each entry contains only the
+instance ID, agent type and status. The query never creates or wakes an instance.
+
 ## Key design decisions
 
 - **Team rounds and workflows finish separately**: a round can run several SwarmFlow workflows in parallel. The Gateway and AgentServer track each run by `workflow.id`. A leader's `chat.final` cannot end the round while a workflow is running, a team task is open, a member is busy, or a leader tool call is pending. Once that work settles, a new leader summary can end the round. Explicit `team.completed` events still take precedence.
