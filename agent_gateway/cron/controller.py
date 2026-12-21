@@ -12,7 +12,11 @@ from agent_gateway.common.scheduled_task_policy import is_scheduled_task_support
 from agent_gateway.common.work_mode import (
     DEFAULT_PROJECT_ID_CODE,
     DEFAULT_PROJECT_ID_WORK,
+    DEFAULT_TUI_WORK_MODE,
+    DEFAULT_WEB_WORK_MODE,
     EXECUTION_WORK_MODES,
+    is_default_project_id,
+    resolve_default_project_id,
 )
 from agent_gateway.enterprise import is_enterprise
 from agent_gateway.cron.cron_expr import (
@@ -37,11 +41,33 @@ from agent_gateway.cron.proactive_cron_sync import PROACTIVE_JOB_ID
 from agent_gateway.cron.scheduler import CronSchedulerService, _cron_next_push_dt
 from agent_gateway.cron.store_base import CronJobStoreBackend
 from agent_gateway.runtime.cron.cron_job_mutations import strip_sticky_identity_fields
+from agent_gateway.runtime.work_mode import resolve_request_work_mode
 
 logger = logging.getLogger(__name__)
 
 # 列表/调度等批量路径查询"项目准入"闸门时的最大并发数。
 _GATE_QUERY_CONCURRENCY = 8
+
+
+def _resolve_default_cron_patch(patch: dict[str, Any], existing_mode: str) -> tuple[str, str]:
+    """只在本地解析默认项目。清空项目时沿用任务模式，显式默认编号决定模式。"""
+    project_id = patch.get("project_id")
+    project_dir = patch.get("project_dir")
+    if any(value is not None and not isinstance(value, str) for value in (project_id, project_dir)):
+        raise ValueError("project_id and project_dir must be strings or null")
+    project_id = (project_id or "").strip()
+    if not is_default_project_id(project_id) or (project_dir or "").strip():
+        raise ValueError("cron project binding must be resolved by the target AgentServer")
+
+    raw_mode = patch.get("work_mode")
+    if raw_mode is None or (isinstance(raw_mode, str) and not raw_mode.strip()):
+        raw_mode = existing_mode
+    mode, error = resolve_request_work_mode({"work_mode": raw_mode}, "web")
+    if error or mode not in EXECUTION_WORK_MODES:
+        raise ValueError(f"invalid cron work_mode: {raw_mode!r}")
+    if project_id:
+        mode = DEFAULT_TUI_WORK_MODE if project_id == DEFAULT_PROJECT_ID_CODE else DEFAULT_WEB_WORK_MODE
+    return resolve_default_project_id(mode), mode
 
 
 def _login_credential_ref_from_session(auth_session: str) -> str:
@@ -721,11 +747,6 @@ class CronController:
         timeout_seconds = params.get("timeout_seconds")
         # work_mode 解析(严格校验:非法值由 resolve_request_work_mode 返回 BAD_REQUEST);
         # 默认值按 controller 目标通道推断(tui→code,web/未设置→work)
-        from agent_gateway.runtime.work_mode import (
-            resolve_default_project_id,
-            resolve_request_work_mode,
-        )
-
         default_channel = (
             self._target_channel.value if self._target_channel is not None else "web"
         )
@@ -746,11 +767,7 @@ class CronController:
             if isinstance(project_dir_raw, str) and project_dir_raw.strip()
             else ""
         )
-        # 默认项目 ID（default/default_code）直接映射 work_mode，无需查表放行
-        is_default_project = raw_project_id in (DEFAULT_PROJECT_ID_WORK, DEFAULT_PROJECT_ID_CODE)
-        needs_agentos_resolution = bool(project_dir_val) or (
-            bool(raw_project_id) and not is_default_project
-        )
+        needs_agentos_resolution = bool(project_dir_val) or not is_default_project_id(raw_project_id)
         if needs_agentos_resolution and not allow_unresolved_project_id:
             raise ValueError(
                 "cron project binding must be resolved by the target AgentServer"
@@ -808,9 +825,7 @@ class CronController:
         bot_id: str = "",
     ) -> dict[str, Any]:
         patch = dict(patch or {})
-        allow_unresolved_project_id = bool(
-            patch.pop("_agentos_project_binding_verified", False)
-        )
+        binding_verified = bool(patch.pop("_agentos_project_binding_verified", False))
         # 登录会话 id（服务端专有键，见 create_job）——改选登录模型时重绑凭据。
         auth_session = str(patch.pop("_auth_session", "") or "").strip()
         # 身份只从函数参数核对，补丁改不了创建时定死的身份。
@@ -943,30 +958,17 @@ class CronController:
                 str(patch.get("description") or ""), name
             )
 
-        # work_mode / project_id / project_dir 重解析:
-        # A3g：项目字段的重解析统一由入口经目标 AgentServer 完成（marker 标记），
-        # gateway 本地 project_store 反查已删除。marker 缺失的 patch 不允许
-        # 携带项目字段（必须先经 AgentServer 解析）；work_mode 单独 patch
-        # 沿用原规则拒绝（仅能伴随项目重解析生效）。
-        from agent_gateway.common.work_mode import DEFAULT_WEB_WORK_MODE
-
-        caller_work_mode = str(patch.get("work_mode") or "").strip()
-        has_project_fields = "project_id" in patch or "project_dir" in patch
-        patch_touches_binding = has_project_fields or "work_mode" in patch
-        if patch_touches_binding and not allow_unresolved_project_id:
-            if has_project_fields:
-                raise ValueError(
-                    "cron project binding must be resolved by the target AgentServer"
-                )
-            # 值本身可能合法，真正原因是 work_mode 不能脱离项目重解析单独 patch
-            raise ValueError(
-                "work_mode patch requires project re-resolution via target AgentServer"
-            )
-        patch["work_mode"] = (
-            caller_work_mode
-            if caller_work_mode in ("code", "work")
-            else (existing.work_mode or DEFAULT_WEB_WORK_MODE)
-        )
+        work_mode = existing.work_mode or DEFAULT_WEB_WORK_MODE
+        if binding_verified:
+            resolved_mode = str(patch.get("work_mode") or "").strip()
+            if resolved_mode in EXECUTION_WORK_MODES:
+                work_mode = resolved_mode
+        elif "project_id" in patch or "project_dir" in patch:
+            patch["project_id"], work_mode = _resolve_default_cron_patch(patch, work_mode)
+            patch.pop("project_dir", None)
+        elif "work_mode" in patch:
+            raise ValueError("work_mode patch requires project re-resolution via target AgentServer")
+        patch["work_mode"] = work_mode
 
         final_targets = str(patch.get("targets") or existing.targets).strip()
         if "session_id" in patch:

@@ -1286,6 +1286,50 @@ async def test_cron_create_with_project_asks_the_agent(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("old_id", "old_mode", "binding", "new_id", "new_mode"),
+    [
+        ("default", "work", {"project_id": "default", "work_mode": "work"}, "default", "work"),
+        ("default_code", "code", {"project_id": "default_code", "work_mode": "code"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": ""}, "default_code", "code"),
+        ("proj_1", "code", {"project_dir": "", "work_mode": None}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": None}, "default", "work"),
+        ("proj_1", "code", {"project_dir": None, "work_mode": " "}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": "", "work_mode": "code"}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": "default_code"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": "default"}, "default", "work"),
+        ("proj_1", "work", {"project_id": "default_code", "work_mode": "work"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": "", "_agentos_project_binding_verified": True}, "default_code", "code"),
+    ],
+)
+async def test_cron_update_default_binding_without_agent(
+    monkeypatch, old_id, old_mode, binding, new_id, new_mode,
+) -> None:
+    """工作台回传默认项目或主动取消项目绑定，都应保存规范化的项目和工作模式。"""
+    monkeypatch.setattr(
+        "agent_gateway.routing.e2a_proxy.resolve_agent_cron_project_binding",
+        _fail_if_asked_agent_binding,
+    )
+    owner = {"user_id": "u1", "group_id": "g1", "bot_id": "b1"}
+    data = dict(owner, id="job-1", project_id=old_id, work_mode=old_mode, targets="web")
+    job = SimpleNamespace(**data, to_dict=lambda: dict(data))
+    store = SimpleNamespace(get_job=AsyncMock(return_value=job), update_job=AsyncMock(return_value=job))
+    scheduler = SimpleNamespace(project_execution_allowed=AsyncMock(return_value=True), reload=AsyncMock())
+    channel = _bind(cron_controller=CronController(store=store, scheduler=scheduler))
+
+    await channel.methods["cron.job.update"](
+        SimpleNamespace(_web_routing=owner), "req-1",
+        {"id": "job-1", "patch": {"name": "new", **binding}}, None, "u1",
+    )
+
+    assert channel.responses[-1]["ok"] is True, channel.responses[-1]
+    store.update_job.assert_awaited_once_with(
+        "job-1", {"name": "new", "project_id": new_id, "work_mode": new_mode},
+    )
+    scheduler.project_execution_allowed.assert_awaited_once_with(new_id, "u1", "g1", "b1")
+
+
+@pytest.mark.asyncio
 async def test_agentos_cron_update_project_fields_with_dict_job(monkeypatch) -> None:
     class _AgentOSClient:
         server_ready = True
