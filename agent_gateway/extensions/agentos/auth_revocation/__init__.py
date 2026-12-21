@@ -2,30 +2,34 @@
 
 """Account revocation for the AgentOS IAM auth domain.
 
-The management plane is the authority on account validity. When it deletes a
-user it publishes a short-lived mark in etcd; every Gateway process reads the
-marks, marks the account revoked and closes what belongs to it. Nothing in
-this package writes to etcd, decides that an account is valid again, or
-cleans up user resources.
+The management plane is the authority on account validity. Every deletion it
+commits is published as a short-lived record under a key of its own in etcd;
+every Gateway process reads the records, marks a deleted account revoked and
+closes what belongs to it. Nothing in this package writes to etcd, decides that
+an account is valid again, or cleans up user resources.
 
-- :mod:`.event` parses and checks one deletion mark.
+- :mod:`.event` parses and checks one deletion record.
 - :mod:`.watch` reads a linearizable snapshot and follows one duplex watch stream.
 - :mod:`.service` keeps the subscription and the set of revoked accounts current.
+- :mod:`.connections` indexes this process's connections by account.
 
 The etcd endpoint must be restricted to trusted networks; deployments grant
 the management plane write access and each Gateway read-only access to the
-mark prefix.
+deletion records.
 """
 
 from __future__ import annotations
 
 from agent_gateway.extensions.agentos.auth_revocation.event import (
-    DELETED_USER_PREFIX,
+    DELETION_PREFIX,
     MARK_LEASE_SECONDS,
-    DeletedUserMark,
-    DeletedUserMarkError,
-    parse_deleted_user_mark,
-    username_from_key,
+    DeletionMark,
+    DeletionMarkError,
+    DeletionScope,
+    instance_deletion_key,
+    is_deletion_key,
+    parse_deletion_mark,
+    user_deletion_key,
 )
 from agent_gateway.extensions.agentos.auth_revocation.service import (
     RevocationSubscription,
@@ -40,17 +44,20 @@ from agent_gateway.extensions.agentos.auth_revocation.watch import (
 )
 
 __all__ = [
-    "DELETED_USER_PREFIX",
+    "DELETION_PREFIX",
+    "DeletionMark",
+    "DeletionMarkError",
+    "DeletionScope",
     "EtcdRevocationStore",
     "EtcdWatchCanceled",
     "EtcdWatchClosed",
     "EtcdWatchStalled",
     "EtcdWatchStream",
     "MARK_LEASE_SECONDS",
-    "DeletedUserMark",
-    "DeletedUserMarkError",
     "RevocationSubscription",
     "SubscriptionState",
-    "parse_deleted_user_mark",
-    "username_from_key",
+    "instance_deletion_key",
+    "is_deletion_key",
+    "parse_deletion_mark",
+    "user_deletion_key",
 ]

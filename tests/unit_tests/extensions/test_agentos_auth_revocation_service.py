@@ -10,6 +10,7 @@ Timings are shortened so that the liveness and pause paths run in milliseconds.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
@@ -18,7 +19,13 @@ import pytest_asyncio
 
 from agent_gateway.common.etcd.client import EtcdError, EtcdKv, EtcdRangeResult
 from agent_gateway.extensions.agentos.auth_revocation import service as service_module
-from agent_gateway.extensions.agentos.auth_revocation.event import DELETED_USER_PREFIX, DeletedUserMark
+from agent_gateway.extensions.agentos.auth_revocation.event import (
+    DELETION_PREFIX,
+    DeletionMark,
+    DeletionScope,
+    instance_deletion_key,
+    user_deletion_key,
+)
 from agent_gateway.extensions.agentos.auth_revocation.service import RevocationSubscription, SubscriptionState
 from agent_gateway.extensions.agentos.auth_revocation.watch import (
     EtcdWatchCanceled,
@@ -41,21 +48,51 @@ FAST = {
 }
 
 
-def _key(username: str) -> bytes:
-    return DELETED_USER_PREFIX + username.encode("utf-8")
+def _user_key(user_id: str = ALICE) -> bytes:
+    # An account's record is published under the account alone, an instance's
+    # record under the account and the instance.
+    return user_deletion_key(user_id)
 
 
-def _mark_value(user_id: str = ALICE) -> bytes:
-    return user_id.encode("utf-8")
+def _inst_key(inst_id: str = "i1", user_id: str = ALICE) -> bytes:
+    return instance_deletion_key(user_id, inst_id)
 
 
-def _put(username: str, user_id: str = ALICE, revision: int = 6) -> WatchPut:
+def _mark_value(
+    user_id: str = ALICE, username: str = "alice", scope: str = "user", agent_type: str = ""
+) -> bytes:
+    return json.dumps(
+        {
+            "user_id": user_id,
+            "user_name": username,
+            "scope": scope,
+            "agent_type": agent_type,
+        }
+    ).encode("utf-8")
+
+
+def _put(
+    username: str = "alice",
+    user_id: str = ALICE,
+    revision: int = 6,
+    inst_id: str | None = None,
+    **fields: Any,
+) -> WatchPut:
+    """A record for *username* that etcd sends at *revision*.
+
+    It is an instance's record when *inst_id* is given, the account's otherwise.
+    """
+    key = _inst_key(inst_id, user_id) if inst_id else _user_key(user_id)
     return WatchPut(
-        key=_key(username),
-        value=_mark_value(user_id),
+        key=key,
+        value=_mark_value(user_id, username, **fields),
         mod_revision=revision,
         revision=revision,
     )
+
+
+def _sandbox_put(inst_id: str, agent_type: str, revision: int = 6) -> WatchPut:
+    return _put(revision=revision, inst_id=inst_id, scope="sandbox", agent_type=agent_type)
 
 
 class FakeStream:
@@ -95,7 +132,11 @@ class FakeStream:
 
 
 class FakeStore:
-    """etcd as the subscription sees it: a snapshot and the streams it opens."""
+    """etcd as the subscription sees it: a snapshot and the streams it opens.
+
+    The snapshot lists ``notifications``, each under a key of its own, unless
+    a test supplies ``records`` as explicit ``(key, value, mod_revision)``.
+    """
 
     def __init__(
         self,
@@ -104,9 +145,11 @@ class FakeStore:
         notifications: Sequence[bytes] = (),
         answer_progress: bool = True,
         snapshot_error: Exception | None = None,
+        records: Sequence[tuple[bytes, bytes, int]] | None = None,
     ) -> None:
         self.revision = revision
         self.notifications = list(notifications)
+        self.records = records
         self.snapshot_error = snapshot_error
         self.snapshot_calls = 0
         self.prefixes: list[bytes] = []
@@ -119,13 +162,14 @@ class FakeStore:
         self.prefixes.append(prefix)
         if self.snapshot_error is not None:
             raise self.snapshot_error
-        return EtcdRangeResult(
-            kvs=[
-                EtcdKv(key=_key("alice"), value=value, mod_revision=3)
+        if self.records is not None:
+            kvs = [EtcdKv(key=key, value=value, mod_revision=mod) for key, value, mod in self.records]
+        else:
+            kvs = [
+                EtcdKv(key=_key_of(index, value), value=value, mod_revision=3)
                 for index, value in enumerate(self.notifications)
-            ],
-            revision=self.revision,
-        )
+            ]
+        return EtcdRangeResult(kvs=kvs, revision=self.revision)
 
     def open_watch(self, prefix: bytes, *, start_revision: int) -> FakeStream:
         self.prefixes.append(prefix)
@@ -137,6 +181,12 @@ class FakeStore:
     def on_progress(self, stream: FakeStream) -> None:
         if self.answer_progress:
             stream.push(WatchProgress(revision=self.revision))
+
+
+def _key_of(index: int, value: bytes) -> bytes:
+    """The key a notification in a snapshot is listed under: by its scope."""
+    scope = json.loads(value).get("scope")
+    return _inst_key(f"i{index}") if scope == "sandbox" else _user_key()
 
 
 @pytest_asyncio.fixture
@@ -174,10 +224,10 @@ async def _bring_ready(
     return stream
 
 
-def _recorder() -> tuple[list[DeletedUserMark], Any]:
-    seen: list[DeletedUserMark] = []
+def _recorder() -> tuple[list[DeletionMark], Any]:
+    seen: list[DeletionMark] = []
 
-    async def on_revoke(mark: DeletedUserMark) -> None:
+    async def on_revoke(mark: DeletionMark) -> None:
         seen.append(mark)
 
     return seen, on_revoke
@@ -279,11 +329,11 @@ async def test_an_event_revokes_its_account_exactly_once(make_subscription: Any)
 
     stream.push(_put("alice"))
     await _until(lambda: bool(revoked))
-    stream.push(_put("alice", revision=7))  # Published again with a new lease.
-    stream.push(_put("alice2", revision=8))  # Another mark for the same account.
-    await _until(lambda: subscription.applied_revision == 8)
+    stream.push(_put("alice", revision=7))  # The account's record written again.
+    await _until(lambda: subscription.applied_revision == 7)
 
     assert [mark.username for mark in revoked] == ["alice"]
+    assert revoked[0].key == _user_key()
     assert subscription.is_revoked(ALICE)
     assert not subscription.is_revoked(BOB)
 
@@ -298,7 +348,7 @@ async def test_deleting_a_mark_never_makes_its_account_valid_again(
 
     stream.push(_put("alice"))
     await _until(lambda: subscription.is_revoked(ALICE))
-    stream.push(WatchDeleted(key=_key("alice"), mod_revision=7, revision=7))
+    stream.push(WatchDeleted(key=_user_key(), mod_revision=7, revision=7))
     await _until(lambda: subscription.applied_revision == 7)
     await asyncio.sleep(0.05)
 
@@ -313,7 +363,7 @@ async def test_a_mark_outlives_its_lease_and_is_then_dropped(
     await subscription.start()
     stream = await _bring_ready(subscription, store)
 
-    stream.push(WatchDeleted(key=_key("alice"), mod_revision=6, revision=6))
+    stream.push(WatchDeleted(key=_user_key(), mod_revision=6, revision=6))
     await _until(lambda: subscription.applied_revision == 6)
     assert subscription.is_revoked(ALICE)  # The notification is gone; its lease may not be.
 
@@ -327,7 +377,7 @@ async def test_a_reference_keeps_a_mark_until_it_is_released(make_subscription: 
     await subscription.start()
     stream = await _bring_ready(subscription, store)
 
-    stream.push(WatchDeleted(key=_key("alice"), mod_revision=6, revision=6))
+    stream.push(WatchDeleted(key=_user_key(), mod_revision=6, revision=6))
     await _until(lambda: subscription.applied_revision == 6)
     await asyncio.sleep(0.3)
     assert subscription.is_revoked(ALICE)
@@ -366,25 +416,238 @@ async def test_a_mark_a_new_snapshot_no_longer_lists_is_forgotten(
     assert not subscription.is_revoked(ALICE)
 
 
-async def test_a_malformed_mark_pauses_instead_of_being_skipped(
+async def test_a_malformed_record_is_skipped_and_the_subscription_keeps_serving(
     make_subscription: Any,
 ) -> None:
     store = FakeStore()
     revoked, on_revoke = _recorder()
-    states, on_state_change = _states()
-    subscription = make_subscription(store, on_revoke=on_revoke, on_state_change=on_state_change)
+    subscription = make_subscription(store, on_revoke=on_revoke)
     await subscription.start()
     stream = await _bring_ready(subscription, store)
 
-    stream.push(WatchPut(key=_key("alice"), value=b"not-a-uuid", mod_revision=6, revision=6))
-
-    await _until(
-        lambda: subscription.state is SubscriptionState.PAUSED
-        and "DeletedUserMarkError" in subscription.reason
+    # One record the management plane wrote wrong, then a well-formed one.
+    stream.push(
+        WatchPut(key=_user_key(), value=b"not-a-record", mod_revision=6, revision=6),
+        WatchPut(key=_user_key(), value=_mark_value(), mod_revision=7, revision=7),
     )
-    assert not subscription.is_ready
+    await _until(lambda: revoked)
+
+    assert subscription.is_ready
+    assert subscription.state is SubscriptionState.READY
+    assert subscription.is_revoked(ALICE)
+    assert len(store.streams) == 1  # No round was restarted.
+
+
+async def test_records_published_at_other_keys_are_ignored(make_subscription: Any) -> None:
+    store = FakeStore()
+    revoked, on_revoke = _recorder()
+    subscription = make_subscription(store, on_revoke=on_revoke)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    # Keys that share the watched prefix without being a record's key are
+    # ignored without a word.
+    stream.push(
+        WatchPut(key=DELETION_PREFIX + b"-backup", value=_mark_value(), mod_revision=6, revision=6),
+        WatchPut(key=_inst_key("", ALICE), value=_mark_value(), mod_revision=7, revision=7),
+        WatchPut(key=_inst_key("i1") + b"/extra", value=_mark_value(), mod_revision=8, revision=8),
+    )
+    await _until(lambda: subscription.applied_revision == 8)
     assert revoked == []
-    await _until(lambda: len(store.streams) == 2)  # A new round starts on its own.
+
+    # A record whose key and value disagree, on the account or on what was
+    # deleted, is skipped with a warning; no account is touched.
+    stream.push(WatchPut(key=_inst_key("i9", BOB), value=_mark_value(), mod_revision=9, revision=9))
+    stream.push(WatchPut(key=_inst_key("i9"), value=_mark_value(), mod_revision=10, revision=10))
+    stream.push(
+        WatchPut(key=_user_key(), value=_mark_value(scope="sandbox", agent_type="team"), mod_revision=11, revision=11)
+    )
+    await _until(lambda: subscription.applied_revision == 11)
+    assert revoked == []
+    assert not subscription.is_revoked(BOB)
+
+    stream.push(_put("alice", ALICE, revision=12))
+    await _until(lambda: revoked)
+
+    assert [event.user_id for event in revoked] == [ALICE]
+    assert subscription.is_ready
+    assert len(store.streams) == 1  # No round was restarted.
+
+
+async def test_every_record_a_snapshot_lists_is_applied(make_subscription: Any) -> None:
+    # A process that was not watching for a while finds every deletion that
+    # is still in etcd, each under its own key.
+    store = FakeStore(
+        records=[
+            (_user_key(BOB), _mark_value(BOB, "bob"), 3),
+            (_inst_key("i1"), _mark_value(scope="sandbox", agent_type="team"), 4),
+            (_user_key(), _mark_value(), 5),
+        ]
+    )
+    revoked, on_revoke = _recorder()
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(
+        store, on_revoke=on_revoke, on_sandbox_delete=on_sandbox_delete
+    )
+    await subscription.start()
+
+    await _until(lambda: len(revoked) == 2 and deleted)
+
+    assert sorted(event.user_id for event in revoked) == sorted([ALICE, BOB])
+    assert {event.key for event in revoked} == {_user_key(), _user_key(BOB)}
+    assert [mark.key for mark in deleted] == [_inst_key("i1")]
+    assert [mark.agent_type for mark in deleted] == ["team"]
+
+
+def _sandbox_recorder() -> tuple[list[DeletionMark], Any]:
+    seen: list[DeletionMark] = []
+
+    async def on_sandbox_delete(mark: DeletionMark) -> None:
+        seen.append(mark)
+
+    return seen, on_sandbox_delete
+
+
+async def test_a_sandbox_record_stops_the_sandbox_without_revoking_the_user(
+    make_subscription: Any,
+) -> None:
+    store = FakeStore()
+    revoked, on_revoke = _recorder()
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(
+        store, on_revoke=on_revoke, on_sandbox_delete=on_sandbox_delete
+    )
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    stream.push(_sandbox_put("s1", "jiuwenswarm"))
+    await _until(lambda: deleted)
+
+    assert deleted[0].scope is DeletionScope.SANDBOX
+    assert deleted[0].agent_type == "jiuwenswarm"
+    assert deleted[0].user_id == ALICE
+    assert revoked == []
+    assert not subscription.is_revoked(ALICE)
+    assert subscription.is_ready
+
+
+async def test_two_sandbox_deletions_of_one_account_are_both_applied(
+    make_subscription: Any,
+) -> None:
+    # Each instance has its own key, so the second does not replace the first.
+    store = FakeStore()
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(store, on_sandbox_delete=on_sandbox_delete)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    stream.push(_sandbox_put("i1", "team"), _sandbox_put("i2", "jiuwenswarm", revision=7))
+    await _until(lambda: len(deleted) == 2)
+
+    assert [mark.agent_type for mark in deleted] == ["team", "jiuwenswarm"]
+
+
+async def test_a_sandbox_record_read_again_after_a_reconnect_is_applied_once(
+    make_subscription: Any,
+) -> None:
+    store = FakeStore(notifications=[_mark_value(scope="sandbox", agent_type="jiuwenswarm")])
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(store, on_sandbox_delete=on_sandbox_delete)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    assert len(deleted) == 1  # Applied from the snapshot.
+    stream.push(_sandbox_put("i0", "jiuwenswarm", revision=3))  # Delivered again.
+    await asyncio.sleep(0.05)
+    stream.fail(EtcdWatchClosed("etcd ended the watch stream"))
+    await _stream_of(store, 2)
+    await _bring_ready(subscription, store, count=2)  # The next snapshot still lists it.
+    await asyncio.sleep(0.05)
+
+    assert len(deleted) == 1
+
+
+async def test_sandbox_records_in_a_snapshot_are_applied_whatever_order_it_lists_them_in(
+    make_subscription: Any,
+) -> None:
+    # etcd lists keys in order of the key, not of the revision; one record
+    # must not be mistaken for another because of the revisions.
+    store = FakeStore(
+        records=[
+            (_inst_key("i2"), _mark_value(scope="sandbox", agent_type="team"), 9),
+            (_inst_key("i1"), _mark_value(scope="sandbox", agent_type="jiuwenswarm"), 4),
+        ]
+    )
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(store, on_sandbox_delete=on_sandbox_delete)
+    await subscription.start()
+
+    await _until(lambda: len(deleted) == 2)
+
+    assert sorted(mark.agent_type for mark in deleted) == ["jiuwenswarm", "team"]
+
+
+async def test_an_instance_deleted_again_is_stopped_again(make_subscription: Any) -> None:
+    # Within the lease an instance can be deleted, created again and deleted
+    # again. The second deletion rewrites the same key at a new revision, and
+    # is a new deletion: it must not be mistaken for the first one read again.
+    store = FakeStore()
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(store, on_sandbox_delete=on_sandbox_delete)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    stream.push(_sandbox_put("i1", "team", revision=6))
+    await _until(lambda: len(deleted) == 1)
+    stream.push(_sandbox_put("i1", "team", revision=9))
+    await _until(lambda: len(deleted) == 2)
+
+    assert [mark.revision for mark in deleted] == [6, 9]
+
+
+async def test_a_sandbox_record_is_forgotten_once_its_key_leaves_etcd(
+    make_subscription: Any,
+) -> None:
+    # What has been applied is remembered by key only while the key is in
+    # etcd, so the memory it takes does not grow with every deletion.
+    store = FakeStore()
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(store, on_sandbox_delete=on_sandbox_delete)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    stream.push(_sandbox_put("i1", "team"), _sandbox_put("i2", "team", revision=7))
+    await _until(lambda: len(deleted) == 2)
+    stream.push(WatchDeleted(key=_inst_key("i1"), mod_revision=8, revision=8))
+    stream.push(_sandbox_put("i1", "team", revision=9))  # Written again after it expired.
+    await _until(lambda: len(deleted) == 3)
+
+    # A departure this process did not see is learned from the next snapshot:
+    # the stream died, and etcd no longer lists i2.
+    store.records = []
+    store.revision = 10
+    stream.fail(EtcdWatchClosed("etcd ended the watch stream"))
+    stream = await _bring_ready(subscription, store, count=2)
+    stream.push(_sandbox_put("i2", "team", revision=11))
+    await _until(lambda: len(deleted) == 4)
+
+
+async def test_a_sandbox_record_followed_by_a_user_record_revokes_the_account(
+    make_subscription: Any,
+) -> None:
+    store = FakeStore()
+    revoked, on_revoke = _recorder()
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(store, on_revoke=on_revoke, on_sandbox_delete=on_sandbox_delete)
+    await subscription.start()
+    stream = await _bring_ready(subscription, store)
+
+    stream.push(_sandbox_put("i1", "team"), _put(revision=7))
+    await _until(lambda: revoked)
+
+    assert subscription.is_revoked(ALICE)
+    assert len(deleted) == 1
+    assert revoked[0].scope is DeletionScope.USER
 
 
 async def test_a_failing_revoke_handler_pauses_the_subscription(make_subscription: Any) -> None:
@@ -721,7 +984,7 @@ async def test_lookups_and_references_agree_on_uuid_case(make_subscription: Any)
 
     assert subscription.is_revoked(ALICE.upper())  # Lookup agrees on case.
     subscription.retain_user(ALICE.upper())  # A handshake under the upper-case form.
-    stream.push(WatchDeleted(key=_key("alice"), mod_revision=6, revision=6))
+    stream.push(WatchDeleted(key=_user_key(), mod_revision=6, revision=6))
     await _until(lambda: subscription.applied_revision == 6)
     await asyncio.sleep(0.05)
     assert subscription.is_revoked(ALICE)  # The reference holds under the other case.
@@ -736,7 +999,7 @@ async def test_a_stuck_revoke_during_the_snapshot_pauses_the_subscription(
     store = FakeStore(notifications=[_mark_value()])
     released = asyncio.Event()
 
-    async def stuck_revoke(mark: DeletedUserMark) -> None:
+    async def stuck_revoke(mark: DeletionMark) -> None:
         await released.wait()
 
     subscription = make_subscription(store, on_revoke=stuck_revoke)
@@ -768,7 +1031,7 @@ async def test_a_round_that_fails_closes_the_gate_before_the_callback_finishes(
     store = FakeStore()
     released = asyncio.Event()
 
-    async def swallowing_revoke(mark: DeletedUserMark) -> None:
+    async def swallowing_revoke(mark: DeletionMark) -> None:
         while not released.is_set():
             try:
                 await released.wait()
@@ -800,11 +1063,41 @@ async def test_a_queue_that_keeps_busy_is_not_mistaken_for_stalled(
     stream = await _bring_ready(subscription, store)
 
     for revision in range(6, 14):
-        stream.push(_put(f"alice-{revision}", revision=revision))
+        stream.push(_put(revision=revision))
         await _until(lambda: subscription.applied_revision == revision)
 
     await asyncio.sleep(0.3)  # Several ticks of the watchdog pass.
     assert subscription.is_ready  # Busy, not stalled.
+
+
+async def test_a_snapshot_of_many_records_does_not_look_stalled_once_it_is_applied(
+    make_subscription: Any,
+) -> None:
+    # A record's arrival stamp must be spent when the record is applied. Left
+    # behind, the stamps of a large snapshot go on counting as messages that
+    # wait, and the watchdog pauses the round a while after it became ready.
+    count = 20
+    store = FakeStore(
+        records=[
+            (_inst_key(f"i{index}"), _mark_value(scope="sandbox", agent_type="team"), 3 + index)
+            for index in range(count)
+        ]
+    )
+    deleted, on_sandbox_delete = _sandbox_recorder()
+    subscription = make_subscription(
+        store,
+        on_sandbox_delete=on_sandbox_delete,
+        progress_interval_seconds=0.05,
+        progress_timeout_seconds=0.5,
+    )
+    await subscription.start()
+    await _bring_ready(subscription, store)
+
+    await asyncio.sleep(1.2)  # More than twice the timeout.
+
+    assert len(deleted) == count
+    assert subscription.is_ready
+    assert len(store.streams) == 1  # The watchdog did not end the round.
 
 
 async def test_reconnects_start_from_the_shortest_delay(
