@@ -2155,6 +2155,14 @@ class MessageHandler(ABC):
         pending.setdefault(sid, set()).add(request_id)
         return sid
 
+    def _pause_result_window_superseded(self, session_id: str) -> bool:
+        """Whether a newer pause or active round owns the session now."""
+        pending_pauses = getattr(self, "_pending_team_pauses", None) or {}
+        current_pause = pending_pauses.get(session_id)
+        if current_pause is not None and current_pause is not asyncio.current_task():
+            return True
+        return self._session_has_streams_blocking_processing_false(session_id)
+
     async def _end_pause_result_window(
         self, session_id: str, request_id: str,
     ) -> None:
@@ -2178,7 +2186,21 @@ class MessageHandler(ABC):
             if not deferred:
                 return
             wires = deferred.pop(session_id, [])
-            for wire in wires:
+            if not wires:
+                return
+            if self._pause_result_window_superseded(session_id):
+                logger.info(
+                    "[MessageHandler] dropped stale deferred pause completion pushes: "
+                    "session_id=%s count=%d", session_id, len(wires),
+                )
+                return
+            for index, wire in enumerate(wires):
+                if self._pause_result_window_superseded(session_id):
+                    logger.info(
+                        "[MessageHandler] dropped remaining stale deferred pause pushes: "
+                        "session_id=%s dropped=%d", session_id, len(wires) - index,
+                    )
+                    break
                 try:
                     await self._handle_agent_server_push_ordered(wire)
                 except Exception:
