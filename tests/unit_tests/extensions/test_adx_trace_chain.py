@@ -179,14 +179,14 @@ async def test_user_waiting_for_background_reconnect_keeps_own_trace(tmp_path, m
         runtime = await router._resolve_agent(_request())
         router._agent_manager.increment_user_connections("alice")
         started, release = asyncio.Event(), asyncio.Event()
-        connect = router._router._connect_ws_until_ready
+        connect = router._connect_ws_until_ready
 
         async def delayed_connect(**kwargs):
             started.set()
             await release.wait()
             return await connect(**kwargs)
 
-        monkeypatch.setattr(router._router, "_connect_ws_until_ready", delayed_connect)
+        monkeypatch.setattr(router, "_connect_ws_until_ready", delayed_connect)
         info = runtime.info
         await router._schedule_pre_reconnect(
             user_id=info.user_id, agent_type=info.agent_type, session_id="", instance_id=info.sandbox_id,

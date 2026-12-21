@@ -88,31 +88,62 @@ async def test_missing_catalog_and_unsupported_filters(monkeypatch):
     assert (await ops.sessions()).code == "UNAVAILABLE"
 
 
-async def test_target_catalog_does_not_create_or_expose_resources(monkeypatch):
-    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+@pytest.fixture(params=["managed", "adx"])
+async def target_client(request, monkeypatch):
     from agent_gateway.southbound.orchestration.managed.agent_manager import AgentManager
+    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
+
+    if request.param == "managed":
+        client = object.__new__(ManagedRouter)
+        client._agent_manager = AgentManager()
+        yield client
+        return
+
+    from agent_gateway.extensions.agentos.agentos_router.extension import AgentOSRouter
+    from tests.unit_tests.extensions.test_adx_router import _config
+
+    extension = AgentOSRouter(_config(monkeypatch))
+    try:
+        yield extension.get_client()
+    finally:
+        await extension.shutdown()
+
+
+async def test_target_catalog_does_not_create_or_expose_resources(monkeypatch, target_client):
+    from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, AgentStatus
+    from agent_gateway.southbound.orchestration.managed.agent_manager import AgentRuntime
 
     ops, runtime, _ = await _fixture(monkeypatch)
-    manager = AgentManager()
-    client = object.__new__(ManagedRouter)
-    client._agent_manager = manager
-    runtime.channel.agent_client = client
+    runtime.channel.agent_client = target_client
+    manager = target_client._agent_manager
     assert await ops.targets() == bm.TargetPage(())
     assert await manager.list_all_agents() == []
-    from agent_gateway.southbound.orchestration.managed.agent_manager import AgentRuntime
-    from agent_gateway.extensions.agentos.agentos_router.models import AgentInfo, AgentStatus
 
-    info = AgentInfo(
-        agent_id="internal-agent", user_id="owner", agent_type="main", status=AgentStatus.READY,
-        sandbox_id="instance-1", public_key="private",
-        metadata={"agent_url": "ws://secret", "relay_server_url": "ws://relay", "Authorization": "secret"},
-    )
-    manager._runtimes[("owner", "main")] = AgentRuntime(info=info, key=("owner", "main"))
-    page = await ops.targets(bm.TargetQuery(instance_id="instance-1"))
+    for user_id, instance_id in [("owner", "instance-1"), ("another-owner", "instance-2")]:
+        info = AgentInfo(
+            user_id=user_id, agent_type="main", status=AgentStatus.READY,
+            sandbox_id=instance_id, public_key="private",
+            metadata={"agent_url": "ws://secret", "relay_server_url": "ws://relay", "Authorization": "secret"},
+        )
+        key = (user_id, "main")
+        manager._runtimes[key] = AgentRuntime(info=info, key=key)
+
+    page = await ops.targets()
     assert page == bm.TargetPage((bm.TargetResourceView("instance-1", "main", "ready"),))
-    assert "secret" not in repr(page) and "relay" not in repr(page)
-    info.user_id = "another-owner"
+    assert set(asdict(page.items[0])) == {"instance_id", "agent_type", "status"}
+    assert await ops.targets(bm.TargetQuery(instance_id="instance-1")) == page
+    assert await ops.targets(bm.TargetQuery(instance_id="instance-2")) == bm.TargetPage(())
+
+    # A stale manager key cannot grant access after the record's owner changes.
+    manager._runtimes[("owner", "main")].info.user_id = "another-owner"
     assert await ops.targets() == bm.TargetPage(())
+
+    runtime.channel.clients[0].verified_user_id = None
+    assert (await ops.targets()).code == "FORBIDDEN"
+    # A declared user name alone cannot grant access to that user's instances.
+    runtime.channel.connection_user_id = lambda ws: "owner"
+    assert (await ops.targets()).code == "FORBIDDEN"
+    assert len(await manager.list_all_agents()) == 2
 
 
 async def test_cursor_cannot_cross_resource_kind_or_filter(monkeypatch):
