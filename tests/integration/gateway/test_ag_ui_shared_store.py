@@ -12,6 +12,7 @@ import os
 import re
 
 import pytest
+import pytest_asyncio
 
 pytest.importorskip("openjiuwen_runtime.foundation.db")
 from openjiuwen_runtime.foundation.db import MySQLHandler, PostgreSQLHandler
@@ -20,9 +21,10 @@ from sqlalchemy.engine import make_url
 from tests.unit_tests.gateway.test_ag_ui_db_store import DbStoreContract, connected_handlers
 
 
+@pytest.mark.asyncio
 @pytest.mark.integration
 class TestEnterpriseDbStore(DbStoreContract):
-    @pytest.fixture(params=["mariadb", "postgresql"])
+    @pytest_asyncio.fixture(params=["mariadb", "postgresql"])
     async def handlers(self, request, monkeypatch):
         variable = f"AG_UI_TEST_{request.param.upper()}_URL"
         value = os.getenv(variable)
