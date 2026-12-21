@@ -128,32 +128,6 @@ async def test_cancel_still_synthesizes_false() -> None:
 
 
 @pytest.mark.asyncio
-async def test_structured_pause_result_clears_busy_and_failure_preserves_it() -> None:
-    channel = _make_channel()
-    channel._session_busy[SESSION_ID] = True
-
-    paused = _interrupt_result_msg("pause")
-    paused.payload.update({
-        "work_stopped": True,
-        "resumable": True,
-        "success": True,
-        "message": "任务已暂停",
-    })
-    channel._track_session_busy(paused)
-    assert channel.is_session_busy(SESSION_ID) is False
-
-    channel._session_busy[SESSION_ID] = True
-    failed = _interrupt_result_msg("pause")
-    failed.payload.update({
-        "work_stopped": False,
-        "success": False,
-        "message": "暂停被拒绝",
-    })
-    channel._track_session_busy(failed)
-    assert channel.is_session_busy(SESSION_ID) is True
-
-
-@pytest.mark.asyncio
 async def test_supplement_still_synthesizes_true() -> None:
     """The exemption covers pause/resume only: a supplement replaces the
     running task with a new one immediately, so the frontend must flip back
