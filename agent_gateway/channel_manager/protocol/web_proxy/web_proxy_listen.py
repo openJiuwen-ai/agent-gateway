@@ -35,6 +35,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     WebProxyAuthError,
     WebProxyChannelConfig,
     _append_tail,
+    _resolve_web_proxy_identity,
     _auth_error_response,
     _authenticate_web_proxy,
     _client_remote,
@@ -457,28 +458,6 @@ async def _proxy_inbound_active(app: FastAPI, channel: Any) -> bool:
     return await _activity_begin(app)
 
 
-async def _authenticate_inbound_request(
-    channel: Any,
-    inbound: Request | WebSocket,
-) -> tuple[str, str | None]:
-    referer = inbound.headers.get("referer") or ""
-    query_user_id = (inbound.query_params.get("user_id") or "").strip()
-    if not query_user_id:
-        query_user_id = _cookie_named(inbound.headers, WEB_PROXY_USER_COOKIE)
-    auth_path = _full_request_path(
-        str(inbound.url.path or ""),
-        str(inbound.url.query or ""),
-    )
-    return await _authenticate_web_proxy(
-        channel,
-        path=auth_path,
-        headers=inbound.headers,
-        remote=_client_remote(inbound.client),
-        query_user_id=query_user_id,
-        referer=referer,
-    )
-
-
 async def _resolve_upstream_endpoint(
     resolver: Any,
     *,
@@ -547,10 +526,21 @@ async def _prepare_http(
     agent_type: str,
     tail: str,
 ) -> Response | tuple[str, str | None, str]:
-    del agent_type
+    referer = request.headers.get("referer") or ""
+    query_user_id = (request.query_params.get("user_id") or "").strip()
+    if not query_user_id:
+        query_user_id = _cookie_named(request.headers, WEB_PROXY_USER_COOKIE)
+    auth_path = _full_request_path(str(request.url.path or ""), str(request.url.query or ""))
     try:
-        user_id, session_token = await _authenticate_inbound_request(
-            channel, request
+        user_id, session_token = await _resolve_web_proxy_identity(
+            channel,
+            path=auth_path,
+            headers=request.headers,
+            remote=_client_remote(request.client),
+            query_user_id=query_user_id,
+            referer=referer,
+            agent_type=agent_type,
+            protocol="http",
         )
     except WebProxyAuthError as exc:
         return _auth_error_response(exc)
@@ -826,9 +816,21 @@ async def _proxy_ws(
     agent_type: str,
     tail: str,
 ) -> None:
+    referer = websocket.headers.get("referer") or ""
+    query_user_id = (websocket.query_params.get("user_id") or "").strip()
+    if not query_user_id:
+        query_user_id = _cookie_named(websocket.headers, WEB_PROXY_USER_COOKIE)
+    auth_path = _full_request_path(str(websocket.url.path or ""), str(websocket.url.query or ""))
     try:
-        user_id, _session_token = await _authenticate_inbound_request(
-            channel, websocket
+        user_id, _session_token = await _resolve_web_proxy_identity(
+            channel,
+            path=auth_path,
+            headers=websocket.headers,
+            remote=_client_remote(websocket.client),
+            query_user_id=query_user_id,
+            referer=referer,
+            agent_type=agent_type,
+            protocol="ws",
         )
     except WebProxyAuthError:
         await websocket.close(code=1008, reason="unauthorized")
