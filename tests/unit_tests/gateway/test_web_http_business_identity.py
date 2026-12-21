@@ -237,7 +237,7 @@ async def test_native_gate_runs_once_and_identity_replacement_is_authoritative(m
     await channel.unregister_request_outbound(outbound)
 
 
-@pytest.mark.parametrize("client_host, expected_user", [("localhost", "header-user"), ("203.0.113.1", None)])
+@pytest.mark.parametrize("client_host, expected_user", [("localhost", "header-user"), ("remote.example", None)])
 async def test_native_trusted_header_and_anonymous_paths(monkeypatch, entry, client_host, expected_user):
     channel, forward = entry
     monkeypatch.delenv("GATEWAY_WEB_HTTP_TRUST_CLIENT_HEADERS", raising=False)
