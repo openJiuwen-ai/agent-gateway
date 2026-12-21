@@ -143,9 +143,9 @@ def _router(config, *, auth_client=None):
 async def test_adx_ws_retry_keeps_jitter_with_strict_headers(monkeypatch):
     router, _ = _router(_config(monkeypatch))
     connect = AsyncMock(return_value=object())
-    monkeypatch.setattr(router._router._ws_pool, 'connect_until_ready', connect)
+    monkeypatch.setattr(router._ws_pool, 'connect_until_ready', connect)
     try:
-        result = await router._router._connect_ws_until_ready(
+        result = await router._connect_ws_until_ready(
             instance_id='test-alice+jiuwenswarm', agent_port=18092,
             user_id='alice', session_id='session', agent_type='jiuwenswarm',
         )
@@ -226,7 +226,7 @@ async def test_startup_cleanup_retires_untracked_environments_for_all_runtimes(
         unregister_instance=AsyncMock(return_value={'deleted': True}),
         close=AsyncMock(),
     )
-    router._router._registry = registry
+    router._registry = registry
     try:
         await router.connect('')
         if router._stale_cleanup_task is not None:
@@ -253,7 +253,7 @@ async def test_connect_warmup_survives_a_timed_out_foreground_waiter(monkeypatch
         await finish.wait()
         return await original_create(info)
 
-    router._router._create_agent = delayed_create
+    router._create_agent = delayed_create
     await router.connect('')
     try:
         router._schedule_connect_warmup('alice')
@@ -317,7 +317,7 @@ async def test_users_and_first_creates_are_isolated_and_coalesced(monkeypatch):
 @pytest.mark.parametrize('remote_deleted', [False, True])
 async def test_unknown_delete_retains_operation_until_lookup_confirms_result(monkeypatch, remote_deleted):
     router, clients = _router(_config(monkeypatch))
-    router._router._probe_settings = replace(router._probe_settings,
+    router._probe_settings = replace(router._probe_settings,
         wait_running_timeout_seconds=0.2, wait_running_interval_seconds=0.01)
     await router.connect('')
     try:
@@ -570,7 +570,7 @@ async def test_sandbox_probe_reclaims_terminal_environment(monkeypatch, status):
 
         scheduled = []
         monkeypatch.setattr(
-            router._router, "_schedule_connect_warmup",
+            router, "_schedule_connect_warmup",
             lambda user_id, *, require_online=False: scheduled.append(
                 (user_id, require_online)
             ),
@@ -578,7 +578,7 @@ async def test_sandbox_probe_reclaims_terminal_environment(monkeypatch, status):
 
         # The probe uses the same 1s idle grace as disconnect cleanup.
         await asyncio.sleep(1.1)
-        assert await router._router._probe_ready_sandboxes_once() == 1
+        assert await router._probe_ready_sandboxes_once() == 1
         assert await router._agent_manager.get_agent("alice", "jiuwenswarm") is None
         assert scheduled == [("alice", True)]
 
@@ -591,6 +591,8 @@ async def test_sandbox_probe_reclaims_terminal_environment(monkeypatch, status):
 async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch):
     from agent_gateway.extensions.agentos.agentos_router import extension
     from agent_gateway.extensions.loader import ExtensionLoader
+    from agent_gateway.southbound.client import SouthboundAgentClient
+    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
 
     monkeypatch.setenv('ROUTER_BACKEND_TEST_TOKEN', 'test-only-token')
     settings = {'gateway': {'agent_client': {'type': 'agentos_router'}, 'adx': {
@@ -609,6 +611,14 @@ async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch
     try:
         assert len(loaded) == 1 and loaded == clients == third
         assert loaded[0].metadata.id == 'agentos_router'
-        assert isinstance(loaded[0].get_client(), AdxRouterClient)
+        client = loaded[0].get_client()
+        assert isinstance(client, AdxRouterClient)
+        assert isinstance(client, ManagedRouter)
+        assert SouthboundAgentClient in ManagedRouter.__bases__
+        assert ManagedRouter in AdxRouterClient.__bases__
+        assert SouthboundAgentClient not in AdxRouterClient.__bases__
+        assert '_router' not in vars(client)
+        assert '__getattr__' not in vars(AdxRouterClient)
     finally:
         await loaded[0].shutdown()
+    assert client._control.http.is_closed

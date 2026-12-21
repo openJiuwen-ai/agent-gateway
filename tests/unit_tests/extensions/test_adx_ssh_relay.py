@@ -130,6 +130,39 @@ def test_adx_extension_delegates_third_party_and_key_issuer(monkeypatch,tmp_path
 
 
 @pytest.mark.asyncio
+async def test_adx_ssh_relay_forwards_trace_and_releases_activity(monkeypatch, tmp_path):
+    from agent_gateway.southbound.orchestration.managed import router as managed
+    from tests.unit_tests.extensions.test_agentos_ssh_relay import _relay_session, _ssh_envelope
+
+    extension = AgentOSRouter(settings(monkeypatch, tmp_path))
+    client = extension.get_client()
+    session = _relay_session()
+    trace_id = '12345678-1234-1234-1234-123456789abc'
+    # Only the SSH entry point sees this ID. AgentManager must receive it through ADX.
+    monkeypatch.setattr(managed, 'current_trace_id', lambda: trace_id)
+    create = AsyncMock(side_effect=lambda info: replace(info, sandbox_id='test-alice'))
+    monkeypatch.setattr(client, '_create_agent', create)
+
+    async def run(session, instance_id, *, user_id):
+        runtime = await client._agent_manager.get_agent(user_id, 'opencode')
+        assert runtime.task_count == 1
+        assert runtime.info.metadata['trace_id'] == trace_id
+
+    relay = AsyncMock(side_effect=run)
+    monkeypatch.setattr(client._ssh_relay, 'run', relay)
+    try:
+        await client.connect('')
+        response = await client.send_request(_ssh_envelope(session, agent_type='opencode'))
+        assert response.ok
+        await asyncio.wait_for(session.relay_task, timeout=5)
+        relay.assert_awaited_once_with(session, 'test-alice', user_id='alice')
+        runtime = await client._agent_manager.get_agent('alice', 'opencode')
+        assert runtime.task_count == 0
+    finally:
+        await extension.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_restart_policy_and_rootfs_mounts_are_forwarded_only_when_configured(monkeypatch,tmp_path):
     from agent_gateway.extensions.adx.control_client import AdxControlClient
     policy={'maxAttempts':3,'initialBackoffSeconds':1,'maxBackoffSeconds':5}

@@ -10,6 +10,7 @@ import pytest
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
+from agent_gateway.extensions.adx.router_client import AdxRouterClient
 from agent_gateway.extensions_v2.business_models import EventStreamResult, Rejected, UnaryResult
 from agent_gateway.extensions_v2.business_streams import wrap_stream
 from agent_gateway.southbound import client as client_module
@@ -18,7 +19,7 @@ from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
 from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 
 
-CLIENTS = (StaticAgentClient, ManagedRouter, DelegatedRouter)
+CLIENTS = (StaticAgentClient, ManagedRouter, AdxRouterClient, DelegatedRouter)
 
 
 def envelope():

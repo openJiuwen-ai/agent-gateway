@@ -2,6 +2,7 @@
 import asyncio
 import shlex
 from contextlib import asynccontextmanager
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -71,7 +72,7 @@ async def file_router(monkeypatch):
 
 def _alice_instance(router):
     creates = [body for body in router.test_api.creates
-               if body['mounts'][0]['host_path'].endswith('/alice')]
+               if Path(body['mounts'][0]['host_path']).name == 'alice']
     assert len(creates) == 1
     body = creates[0]
     return body['namespace'] + '-' + body['name']
@@ -98,7 +99,7 @@ def _business_authenticator():
     return SimpleNamespace(authenticate=AsyncMock(side_effect=authenticate))
 
 
-async def test_composed_adx_client_mounts_file_routes(monkeypatch):
+async def test_managed_adx_client_mounts_file_routes(monkeypatch):
     from fastapi import FastAPI
     from agent_gateway.channel_manager.web.container_file_http import attach_container_file_routes
     from agent_gateway.extensions.agentos.agentos_router.router_client import AgentOSRouterClient
@@ -106,7 +107,7 @@ async def test_composed_adx_client_mounts_file_routes(monkeypatch):
 
     router, control = _files(monkeypatch, auth_client=_business_authenticator())
     assert not isinstance(router, AgentOSRouterClient)
-    assert isinstance(router._router, ManagedRouter)
+    assert isinstance(router, ManagedRouter)
     app = FastAPI()
     attach_container_file_routes(app, _file_channel(router))
     await router.connect('')
@@ -116,6 +117,7 @@ async def test_composed_adx_client_mounts_file_routes(monkeypatch):
                                      headers={'Authorization': 'Bearer business-test-token'}) as client:
             response = await client.get('/file-api/list-files', params={'dir': '/home/agentos', 'user_id': 'alice'})
             assert response.status_code == 200
+        assert control.invoke.await_args.args[1] == 'file.list'
         runtime = await router._agent_manager.get_agent('alice', 'jiuwenswarm')
         assert runtime.task_count == 0
     finally:
@@ -124,6 +126,7 @@ async def test_composed_adx_client_mounts_file_routes(monkeypatch):
 
 @pytest.mark.parametrize('connected', [True, False])
 async def test_gateway_health_check_is_mocked_without_activation(monkeypatch, connected):
+    from agent_gateway.southbound import client as southbound
     from agent_gateway.health_check import (
         HEALTH_CHECK_OK,
         GatewayHealthCheckService,
@@ -131,7 +134,9 @@ async def test_gateway_health_check_is_mocked_without_activation(monkeypatch, co
     )
 
     router, control = _files(monkeypatch)
-    router._factory = lambda: pytest.fail('Health check must not open a user connection')
+    dispatch = AsyncMock()
+    monkeypatch.setattr(southbound, 'invoke_business', dispatch)
+    monkeypatch.setattr(router._ws_pool, '_factory', lambda: pytest.fail('Unexpected user connection'))
     messages = SimpleNamespace(publish_robot_messages=AsyncMock())
     service = GatewayHealthCheckService(
         router,
@@ -150,6 +155,7 @@ async def test_gateway_health_check_is_mocked_without_activation(monkeypatch, co
         else:
             messages.publish_robot_messages.assert_not_awaited()
         assert router.test_api.requests == []
+        dispatch.assert_not_awaited()
         control.invoke.assert_not_awaited()
     finally:
         await router.shutdown()
@@ -437,30 +443,35 @@ async def test_nonrecursive_mkdir_preserves_filesystem_contract(file_router, mon
     import subprocess
     from agent_gateway.routing import container_files
 
-    monkeypatch.setattr(container_files, 'AGENT_FILE_PATH_ROOT', str(tmp_path))
+    # ADX runs a POSIX shell. Use its view of the temporary directory on every host.
+    pwd = await asyncio.to_thread(subprocess.check_output, ['sh', '-c', 'pwd'], cwd=tmp_path, encoding='utf-8')
+    root = PurePosixPath(pwd.strip())
+    monkeypatch.setattr(container_files, 'AGENT_FILE_PATH_ROOT', str(root))
     router, control = file_router
+
     async def invoke(environment, action, args):
         assert action == 'cmd.run'
-        value = await asyncio.to_thread(subprocess.run, args['cmd'], shell=True,
-                                       capture_output=True, text=True)
+        value = await asyncio.to_thread(subprocess.run, ['sh', '-c', args['cmd']],
+                                       capture_output=True, encoding='utf-8')
         return {'exit_code': value.returncode, 'stdout': value.stdout, 'stderr': value.stderr}
+
     control.invoke.side_effect = invoke
-    missing = tmp_path / 'missing/deep'
+    missing = root / 'missing/deep'
     with pytest.raises(AgentOSFileTransferError) as error:
         await router.mkdir_container_dir(user_id='alice', path=str(missing))
     assert error.value.code == 'BAD_REQUEST'
-    assert not missing.parent.exists()
+    assert not (tmp_path / 'missing').exists()
 
-    target = tmp_path / "quoted '; echo unsafe #"
+    target = root / "quoted '; echo unsafe #"
     result = await router.mkdir_container_dir(user_id='alice', path=str(target))
     assert result == {'success': True, 'path': str(target), 'created': True}
-    assert target.is_dir()
+    assert (tmp_path / target.name).is_dir()
     result = await router.mkdir_container_dir(user_id='alice', path=str(target))
     assert result['created'] is False
 
     regular = tmp_path / 'regular'
     regular.write_text('retained')
     with pytest.raises(AgentOSFileTransferError) as error:
-        await router.mkdir_container_dir(user_id='alice', path=str(regular))
+        await router.mkdir_container_dir(user_id='alice', path=str(root / regular.name))
     assert error.value.code == 'BAD_REQUEST'
     assert regular.read_text() == 'retained'
