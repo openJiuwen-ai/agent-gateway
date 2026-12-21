@@ -24,6 +24,8 @@ The `LOG_LEVEL` environment variable only overrides the **console** level; it do
 
 `agent_server` and `permissions` can also be written inside the `server` section. When `gateway` or `channel` is written as the section of its directory, the level goes inside that section.
 
+In Enterprise Edition, set the independent `permissions` level in YAML. The configured level still applies when the management plane updates other log levels.
+
 The two configuration templates shipped with Gateway no longer carry levels, so in a new installation changing `config.yaml` alone also governs the gateway's own logs. When an existing `config-gateway.yaml` holds these levels, they take precedence and the levels in `config.yaml` do not apply to the gateway's own logs; delete them from the `logging` section of `config-gateway.yaml` to make the logs follow `config.yaml`.
 
 The location of the logs is also set in the `logging` section: `unified_dir` is the directory of all logs, and `gateway` and `runtime` can each be a section whose `dir` is the location of that directory. The location is also read from `config-gateway.yaml` first, then from the `config.yaml` shared with JiuwenSwarm for what that file does not set. See the JiuwenSwarm log documentation for the form and the rules.

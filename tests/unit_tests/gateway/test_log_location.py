@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import closing
 
 import pytest
 
@@ -108,6 +109,23 @@ def test_a_directory_that_cannot_be_used_falls_back_to_the_default(data_dir, cap
     assert "cannot be used" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("invalid_path", ["~unmapped_openjiuwen_test_user/logs", r"bad\0path"])
+def test_a_malformed_directory_does_not_interrupt_startup(data_dir, capsys, invalid_path, monkeypatch) -> None:
+    expanduser = paths.Path.expanduser
+
+    def expand_known_homes(path):
+        if path.parts[0] == "~unmapped_openjiuwen_test_user":
+            raise RuntimeError("Could not determine home directory")
+        return expanduser(path)
+
+    monkeypatch.setattr(paths.Path, "expanduser", expand_known_homes)
+    _write(paths.get_config_file(), f'  unified_dir: "{invalid_path}"\n')
+
+    assert paths.get_logs_dir() == data_dir / "logs"
+    assert paths.get_gateway_logs_dir() == data_dir / "logs" / "gateway"
+    assert capsys.readouterr().err.count("cannot be used") == 1
+
+
 def test_the_settings_are_read_once_until_the_caches_are_forgotten(data_dir) -> None:
     config = paths.get_config_file()
     _write(config, "  level: INFO\n")
@@ -155,3 +173,51 @@ def test_saving_a_level_keeps_the_directory_written_in_the_section_of_the_same_n
     monkeypatch.setattr(logging_setup, "get_config_file", lambda: config)
     assert logging_setup._resolve_logging_levels(None).gateway == logging.DEBUG
     assert paths.get_gateway_logs_dir() == data_dir / "gateway-elsewhere"
+
+
+@pytest.mark.parametrize("use_repository", [False, True], ids=["direct-yaml", "yaml-repository"])
+async def test_saving_server_levels_keeps_their_location_and_reloads_them(data_dir, monkeypatch, use_repository) -> None:
+    from agent_gateway.common import config as gateway_config
+    from agent_gateway.config.logging import LoggingConfigRepository, YamlSectionCodec, access
+    from agent_gateway.storage import FileLayout, FilePersistentBackend, StoreLayout, StoreRegistry
+
+    config = paths.get_config_file()
+    _write(config, (
+        "  level: INFO\n"
+        "  server:\n    dir: server-logs\n    agent_server: WARNING\n    permissions: ERROR\n"
+        "  gateway:\n    dir: gateway-logs\n    gateway: WARNING\n"
+    ))
+    monkeypatch.setattr(gateway_config, "CONFIG_YAML_PATH", config)
+    monkeypatch.setattr(logging_setup, "get_config_file", lambda: config)
+    monkeypatch.setattr(access, "_repo", None)
+    if use_repository:
+        registry = StoreRegistry()
+        registry.register("logging_config", StoreLayout(file=FileLayout(
+            path=str(config), format="yaml", yaml_pointer="/logging",
+        )))
+        access.set_logging_config_repository(
+            LoggingConfigRepository(FilePersistentBackend(registry=registry), YamlSectionCodec()),
+        )
+
+    root = logging.getLogger("gateway")
+    monkeypatch.setattr(root, "handlers", [])
+    old_level = root.level
+    with closing(logging.FileHandler(data_dir / "permissions.log")) as permissions_log:
+        root.addHandler(permissions_log)
+        try:
+            await access.merge_logging_levels_in_config({
+                "agent_server": "ERROR", "permissions": "DEBUG", "gateway": "INFO",
+            })
+            assert permissions_log.level == logging.DEBUG
+        finally:
+            root.removeHandler(permissions_log)
+            root.setLevel(old_level)
+
+    saved = paths.parse_logging_section(config.read_text(encoding="utf-8"))
+    assert saved == {
+        "level": "INFO",
+        "server": {"dir": "server-logs", "agent_server": "ERROR", "permissions": "DEBUG"},
+        "gateway": {"dir": "gateway-logs", "gateway": "INFO"},
+    }
+    levels = logging_setup._resolve_logging_levels(None)
+    assert (levels.agent_server, levels.permissions, levels.gateway) == (logging.ERROR, logging.DEBUG, logging.INFO)

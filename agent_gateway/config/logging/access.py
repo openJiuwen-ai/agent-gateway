@@ -11,8 +11,9 @@ from e2a.logging_config import (
 )
 
 from agent_gateway.config.logging.repository import (
-    LOGGING_LEVEL_FIELDS,
+    YAML_LOGGING_LEVEL_FIELDS,
     LoggingConfigRepository,
+    merge_yaml_logging_levels,
 )
 from agent_gateway.storage.async_bridge import run_awaitable, schedule_awaitable
 
@@ -42,44 +43,27 @@ def _apply_runtime_levels(payload: dict[str, Any] | None) -> None:
     apply_logging_config_payload(payload)
 
 
-def _legacy_persist_logging_levels(updates: dict[str, Any]) -> None:
+def _legacy_persist_logging_levels(updates: dict[str, Any]) -> bool:
     from agent_gateway.common.config import update_config
 
     cleaned = {
         key: value
         for key, value in updates.items()
-        if key in LOGGING_LEVEL_FIELDS and value is not None
+        if key in YAML_LOGGING_LEVEL_FIELDS and value is not None
     }
     if not cleaned:
-        return
+        return False
 
     def _mutate(data: dict[str, Any]) -> dict[str, Any]:
         section = data.get("logging")
         if not isinstance(section, dict):
             section = {}
             data["logging"] = section
-        for key, value in cleaned.items():
-            current = section.get(key)
-            if isinstance(current, dict):
-                # gateway、channel 也是日志目录那一段的名字。写成那一段时，段里别的键留着，级别写到段里面。
-                section[key] = {**current, key: value}
-            else:
-                section[key] = value
+        merge_yaml_logging_levels(section, cleaned)
         return data
 
     update_config(_mutate)
-
-
-def _runtime_kwargs_from_updates(updates: dict[str, Any]) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {}
-    if updates.get("level") is not None:
-        kwargs["log_level"] = str(updates["level"])
-    for key in LOGGING_LEVEL_FIELDS:
-        if key == "level":
-            continue
-        if updates.get(key) is not None:
-            kwargs[key] = str(updates[key])
-    return kwargs
+    return True
 
 
 async def get_logging_body_in_config() -> dict[str, Any]:
@@ -104,16 +88,13 @@ async def merge_logging_levels_in_config(updates: dict[str, Any]) -> None:
         raise ValueError("logging updates must be an object")
     repo = get_logging_config_repository()
     if repo is None:
-        from agent_gateway.common.logging_setup import update_gateway_log_levels
-
-        _legacy_persist_logging_levels(updates)
-        kwargs = _runtime_kwargs_from_updates(updates)
-        if kwargs:
-            update_gateway_log_levels(**kwargs)
+        if _legacy_persist_logging_levels(updates):
+            _apply_runtime_levels(None)
         return
 
     document = await repo.merge_levels(updates)
-    _apply_runtime_levels(document.body)
+    # The persisted YAML may group levels inside directory sections.
+    _apply_runtime_levels(None if repo.stores_yaml else document.body)
 
 
 async def replace_logging_in_config(body: dict[str, Any]) -> None:
@@ -123,12 +104,8 @@ async def replace_logging_in_config(body: dict[str, Any]) -> None:
     cleaned = {
         key: value
         for key, value in body.items()
-        if key in LOGGING_LEVEL_FIELDS and value is not None
+        if key not in YAML_LOGGING_LEVEL_FIELDS or value is not None
     }
-    # 保留非级别字段（如 preview_user_content）
-    for key, value in body.items():
-        if key not in LOGGING_LEVEL_FIELDS:
-            cleaned[key] = value
 
     repo = get_logging_config_repository()
     if repo is None:
@@ -139,11 +116,11 @@ async def replace_logging_in_config(body: dict[str, Any]) -> None:
             return data
 
         update_config(_mutate)
-        _apply_runtime_levels(cleaned)
+        _apply_runtime_levels(None)
         return
 
     document = await repo.replace(cleaned)
-    _apply_runtime_levels(document.body)
+    _apply_runtime_levels(None if repo.stores_yaml else document.body)
 
 
 async def delete_logging_in_config() -> bool:

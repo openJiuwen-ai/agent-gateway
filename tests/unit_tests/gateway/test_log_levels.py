@@ -78,6 +78,15 @@ def test_agent_server_is_also_read_from_the_server_section(data_dir) -> None:
     assert ls._resolve_logging_levels(None).agent_server == logging.WARNING
 
 
+def test_gateway_levels_take_priority_over_shared_server_section(data_dir) -> None:
+    _write(_shared_file(data_dir), "  server:\n    agent_server: WARNING\n    permissions: ERROR\n")
+    _write(_own_file(data_dir), "  agent_server: INFO\n  permissions: DEBUG\n")
+
+    levels = ls._resolve_logging_levels(None)
+
+    assert (levels.agent_server, levels.permissions) == (logging.INFO, logging.DEBUG)
+
+
 def test_permissions_log_has_a_level_of_its_own_only_when_one_is_written(data_dir) -> None:
     _write(_own_file(data_dir), "  level: INFO\n  server:\n    agent_server: WARNING\n")
     levels = ls._resolve_logging_levels(None)
@@ -111,7 +120,7 @@ def test_permissions_log_follows_a_level_changed_at_runtime_unless_it_has_its_ow
 
 
 def test_permissions_log_takes_its_own_level_when_the_handlers_are_built(data_dir, monkeypatch, tmp_path) -> None:
-    _write(_own_file(data_dir), "  level: INFO\n  server:\n    permissions: ERROR\n")
+    _write(_own_file(data_dir), "  level: INFO\n  server:\n    permissions: DEBUG\n")
     root = logging.getLogger("gateway")
     monkeypatch.setattr(root, "handlers", [])
     monkeypatch.setattr(root, "level", logging.INFO)
@@ -126,7 +135,8 @@ def test_permissions_log_takes_its_own_level_when_the_handlers_are_built(data_di
             for handler in root.handlers
             if isinstance(handler, logging.FileHandler)
         }
-        assert (levels["permissions.log"], levels["agent_server.log"]) == (logging.ERROR, logging.INFO)
+        assert (levels["permissions.log"], levels["agent_server.log"]) == (logging.DEBUG, logging.INFO)
+        assert root.isEnabledFor(logging.DEBUG)
     finally:
         for handler in list(root.handlers):
             handler.close()

@@ -17,6 +17,7 @@ files:
   - agent_gateway/common/openjiuwen_logging.py
   - agent_gateway/common/paths.py
   - agent_gateway/config/logging/access.py
+  - agent_gateway/config/logging/repository.py
   - agent_gateway/resources/config.yaml
   - agent_gateway/resources/config.agentos.yaml
   - agent_gateway/telemetry.py
@@ -57,8 +58,8 @@ design_note: 网关与 JiuwenSwarm 使用相同的服务日志目录和消息关
 - `logging.unified_dir` 设置日志根目录，`logging.gateway.dir` 和 `logging.runtime.dir` 可单独指定服务目录。相对路径基于数据目录解析。目录首次使用时检查可写性，不可用时回退到默认位置并输出提示。路径设置按数据目录缓存，切换数据目录时重新读取。
 - `AGENTOS_GATEWAY_LOG_DIR` 可以为网关组件的 `gateway.log` 指定目录。指定的目录不可写时使用默认位置。通过 `setup_gateway_logger(log_directory=...)` 可为整组组件日志指定独立目录。
 - `level` 的默认值为 `INFO`。`console_level` 设置控制台级别，可由环境变量 `LOG_LEVEL` 覆盖。组件日志文件可以分别设定级别。使用网关自带模板部署时，可在共用的 `config.yaml` 设置日志级别。
-- `gateway` 和 `channel` 写成映射时，从段内的同名键读取级别。`agent_server` 和 `permissions` 也可以写在 `server` 段内。`permissions.log` 默认跟随 `agent_server` 的级别及其运行时调整。`runtime.openjiuwen_runtime` 设置 Runtime 文件日志的级别，缺省时采用 `level`。
-- 个人版按字段保存日志级别时，会保留 `unified_dir` 和各段的 `dir`。替换整个 `logging` 段时采用提交的配置，删除整个段时会一并删除目录设置。企业版将运行时日志级别保存在数据库中，日志目录从 YAML 配置读取。
+- `gateway` 和 `channel` 写成映射时，从段内的同名键读取级别。`agent_server` 和 `permissions` 也可以写在 `server` 段内。`permissions.log` 支持独立级别，未设置时跟随 `agent_server` 的级别及其运行时调整。`runtime.openjiuwen_runtime` 设置 Runtime 文件日志的级别，缺省时采用 `level`。
+- 个人版按字段保存日志级别时，会保留已有级别项的位置、`unified_dir` 和各段的 `dir`。替换整个 `logging` 段时采用提交的配置，删除整个段时会一并删除目录设置。企业版将管理面下发的级别保存在数据库中，日志目录和独立的 `permissions` 级别从 YAML 配置读取。
 
 ## 启动与框架日志
 
@@ -76,8 +77,8 @@ design_note: 网关与 JiuwenSwarm 使用相同的服务日志目录和消息关
 
 | 场景 | 结果 |
 | --- | --- |
-| 目录与迁移 | 从空数据目录启动，网关在服务目录内创建组件日志和崩溃栈文件。设定 `unified_dir` 后，兼容链接的创建记录写入指定目录，旧日志保留在原处 |
-| 级别控制 | 共用配置设为 `level: WARNING`、`console_level: INFO` 时，组件 `gateway.log` 记录 WARNING 及以上日志，控制台仍输出 INFO。网关独立配置中的显式级别优先 |
+| 目录与迁移 | 从空数据目录启动，网关在服务目录内创建组件日志和崩溃栈文件。设定 `unified_dir` 后，兼容链接的创建记录写入指定目录，旧日志保留在原处。无法展开或包含非法字符的路径回退到默认目录 |
+| 级别控制 | 共用配置设为 `level: WARNING`、`console_level: INFO` 时，组件 `gateway.log` 记录 WARNING 及以上日志，控制台仍输出 INFO。独立的 `permissions` 级别可启用 DEBUG。通过两种个人版 YAML 保存路径更新 `server` 段里的级别后，重读配置可取得更新后的值，目录设置得到保留 |
 | 框架日志 | 内置配置下，网关启动时没有在工作目录生成 SDK 日志文件 |
 | 请求关联 | 与 JiuwenSwarm 一起运行时，消息处理期间的日志关联列包含会话 ID 和请求 ID，处理作用域外的关联列为空 |
 

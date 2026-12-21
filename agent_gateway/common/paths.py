@@ -516,7 +516,11 @@ def _log_dir_path(value: Any, key: str) -> Path | None:
     value = value.strip()
     if not value:
         return None
-    location = Path(value).expanduser()
+    try:
+        location = Path(value).expanduser()
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"[agent-gateway] logging.{key} cannot be used ({exc})", file=sys.stderr)
+        return None
     return location if location.is_absolute() else get_user_workspace_dir() / location
 
 
@@ -576,7 +580,7 @@ def _directory_usable(directory: Path) -> bool:
         probe = directory / f".write_probe_{os.getpid()}"
         probe.touch()
         probe.unlink()
-    except OSError:
+    except (OSError, ValueError):
         return False
     return True
 

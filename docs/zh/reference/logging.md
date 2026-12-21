@@ -24,6 +24,8 @@
 
 `agent_server`、`permissions` 也可以写在 `server` 一段里；`gateway`、`channel` 写成目录那一段时，级别写在段里面。
 
+企业版的 `permissions` 独立级别在 YAML 中配置。管理面更新其他日志级别时，已配置的 `permissions` 级别继续生效。
+
 网关自带的两份配置模板里不再带级别，新安装时只改 `config.yaml` 就能管到网关自己的日志。已有的 `config-gateway.yaml` 里如果写着这些级别，以它为准，`config.yaml` 里的级别对网关自己的日志不起作用；把 `config-gateway.yaml` 里 `logging` 段的这些级别删掉以后，才会跟着 `config.yaml` 走。
 
 日志的位置也在 `logging` 段改：`unified_dir` 是所有日志的目录；`gateway`、`runtime` 可以各写一段，段里的 `dir` 是这个目录的位置。位置同样先看 `config-gateway.yaml`，那里没有写时，看和 JiuWenSwarm 共用的 `config.yaml`。写法和规则见 JiuwenSwarm 的日志文档。
