@@ -1554,7 +1554,10 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
 | `id` | string | 是 | `str()` 强转；不存在/非本人 → `NOT_FOUND` | 任务 id |
-| `patch` | dict | 是 | 可改字段：name/cron_expr/timezone/description/enabled/wake_offset_seconds/targets/mode/model_name/model_selection/mcp/session_id/project 字段（身份字段不可改——sticky 剥离）；work_mode 单独 patch / 无 marker 的项目字段 patch 被拒 | 补丁 |
+| `patch` | dict | 是 | 可修改 name、cron_expr、timezone、description、enabled、wake_offset_seconds、targets、mode、model_name、model_selection、mcp、session_id 及项目字段。身份字段不可修改，不能单独修改 `work_mode` | 更新的字段 |
+
+- 省略 `project_id` 和 `project_dir` 时保留原绑定。明确传入 `default` 或 `default_code` 时，工作模式分别为 `work` 或 `code`。
+- 传空串或 `null` 清空项目且未指定其他项目或目录时，Gateway 根据本次提交的工作模式选择默认项目。未指定模式时沿用任务原模式。具体项目编号或非空目录仍由目标 AgentServer 解析。
 - **响应**：`{job}`。cron 变更时重新试算；model 变更时重算凭据绑定。**错误**：企业版三元缺一 → `BAD_REQUEST`；`NOT_FOUND`/`BAD_REQUEST`/`SERVICE_UNAVAILABLE`。
 
 #### 8.1.6 cron.job.delete
@@ -5324,7 +5327,7 @@ ws.addEventListener('open', async () => {
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"job": {"id": "<job_id>", "enabled": false}}}
 ```
 
-| `cron.job.update` | 纯本地 | 网关内执行，不触达 AgentServer |
+| `cron.job.update` | 本地更新 | 默认项目在网关解析，具体项目编号或非空目录由目标 AgentServer 解析 |
 
 
 **请求/返回帧**：

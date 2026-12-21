@@ -529,13 +529,44 @@ async def test_update_job_tolerates_user_side_project_id() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("binding", "error"),
+    [
+        ({"project_id": "default", "work_mode": "design"}, "work_mode"),
+        ({"project_id": "", "work_mode": "invalid"}, "work_mode"),
+        ({"project_id": False}, "strings or null"),
+        ({"project_dir": []}, "strings or null"),
+    ],
+)
+async def test_update_invalid_default_binding_does_not_write(binding, error) -> None:
+    cc = _make_controller()
+    with pytest.raises(ValueError, match=error):
+        await cc.update_job("job-1", binding)
+    assert not cc.store.update_calls
+
+
+@pytest.mark.asyncio
+async def test_update_name_only_keeps_real_project_and_mode() -> None:
+    cc = _make_controller()
+    existing = await cc.store.get_job("job-1")
+    existing.project_id = "proj_1"
+    existing.work_mode = "code"
+    cc.store.get_job = AsyncMock(return_value=existing)
+    await cc.update_job("job-1", {"name": "renamed"})
+    assert cc.store.update_calls == [("job-1", {"name": "renamed", "work_mode": "code"})]
+
+
+@pytest.mark.asyncio
 async def test_update_job_rejects_unresolved_project_fields() -> None:
-    """marker 缺失 + 项目字段：必须先经目标 AgentServer 解析。"""
+    """真实项目或非空目录必须先经目标 AgentServer 解析，即使同时传了默认编号。"""
     cc = _make_controller()
     with pytest.raises(ValueError, match="resolved by the target AgentServer"):
         await cc.update_job("job-1", {"project_id": "proj_user_side"})
     with pytest.raises(ValueError, match="resolved by the target AgentServer"):
         await cc.update_job("job-1", {"project_dir": "/home/user/project"})
+    with pytest.raises(ValueError, match="resolved by the target AgentServer"):
+        await cc.update_job("job-1", {"project_id": "default", "project_dir": "/work"})
+    assert not cc.store.update_calls
 
 
 @pytest.mark.asyncio
