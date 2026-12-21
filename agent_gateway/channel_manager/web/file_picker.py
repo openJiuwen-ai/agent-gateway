@@ -30,6 +30,7 @@ from agent_gateway.channel_manager.web.dialog_capture import (
     run_osascript_dialog,
     run_tk_dialog,
 )
+from agent_gateway.common.attachment_safety import FORBIDDEN_DOCUMENT_EXTENSIONS
 
 logger = logging.getLogger(__name__)
 
@@ -49,39 +50,7 @@ _IMAGE_MIME_BY_EXTENSION = {
     ".webp": "image/webp",
 }
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
-FORBIDDEN_DOCUMENT_EXTENSIONS = frozenset(
-    {
-        ".exe",
-        ".dll",
-        ".msi",
-        ".scr",
-        ".bat",
-        ".cmd",
-        ".ps1",
-        ".vbs",
-        ".wsf",
-        ".hta",
-        ".jar",
-        ".lnk",
-        ".bin",
-        ".so",
-        ".dylib",
-        ".app",
-        ".dmg",
-        ".pkg",
-        ".command",
-        ".scpt",
-        ".scptd",
-        ".workflow",
-        ".xpc",
-        ".bundle",
-        ".framework",
-        ".kext",
-        ".prefpane",
-        ".saver",
-        ".component",
-    }
-)
+# 上传黑名单与 ``common.attachment_safety`` 共用同一份，避免两处各自维护后漂移。
 # Keep in sync with InputArea ATTACHMENT_ACCEPT / desktop ATTACHMENT_DIALOG_EXTENSIONS.
 # Intentionally omits FORBIDDEN_DOCUMENT_EXTENSIONS (no *.* either).
 ATTACHMENT_DIALOG_EXTENSIONS: tuple[str, ...] = (
