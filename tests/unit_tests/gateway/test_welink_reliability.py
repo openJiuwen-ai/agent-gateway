@@ -120,6 +120,20 @@ def test_other_message_never_consumes_the_only_mention_slot():
     assert link._take_slot('mention-1', 'g').reply_message_id == 'reply'
 
 
+def test_reply_without_source_uses_oldest_remaining_slot_in_its_group():
+    link = AssistantLink('ak', 'sk')
+    link._add_slot_locked(slot('unrelated', group_id='other'))
+    link._add_slot_locked(slot('first'))
+    link._add_slot_locked(slot('second'))
+    link._add_slot_locked(slot('third'))
+
+    assert link._take_slot('second', 'g').message_id == 'second'
+    assert link._take_slot('', 'g').message_id == 'first'
+    assert link._take_slot('', 'g').message_id == 'third'
+    assert link._take_slot('', 'g') is None
+    assert link._take_slot('', 'other').message_id == 'unrelated'
+
+
 def test_history_alias_preserves_original_mention_key():
     link = AssistantLink('ak', 'sk')
     link._add_slot_locked(slot())
@@ -155,8 +169,8 @@ def test_ambiguous_history_waits_for_one_remaining_mention(remove, monkeypatch):
     )
     link = AssistantLink('ak', 'sk', slot_ttl_seconds=5)
     link._add_slot_locked(slot('old'))
-    link._add_slot_locked(replace(slot('new'), tool_session_id='other', created_at=1.0))
     link._add_slot_locked(replace(slot('unrelated', group_id='other'), tool_session_id='other'))
+    link._add_slot_locked(replace(slot('new'), tool_session_id='other', created_at=1.0))
     socket = SimpleNamespace(send=lambda raw: None)
 
     assert not link.claim_polled('g', 'history', 'hello', sender_id='u')
@@ -176,6 +190,50 @@ def test_ambiguous_history_waits_for_one_remaining_mention(remove, monkeypatch):
     assert link.canonical_message_id('g', 'history') == 'new'
     assert not link.claim_polled('g', 'duplicate', 'hello', sender_id='u')
     assert link._take_slot('history', 'g').message_id == 'new'
+
+
+def test_expiry_closes_only_due_slots_in_opening_order(monkeypatch):
+    monkeypatch.setattr(
+        'agent_gateway.channel_manager.im_platforms.welink.welink_assistant_link.time',
+        SimpleNamespace(monotonic=lambda: 5.0),
+    )
+    link = AssistantLink('ak', 'sk', slot_ttl_seconds=5)
+    link._add_slot_locked(replace(slot('first'), tool_session_id='one'))
+    link._add_slot_locked(replace(slot('second', group_id='other'), tool_session_id='two'))
+    link._add_slot_locked(replace(slot('live'), created_at=0.1))
+    frames = []
+
+    def send(raw):
+        assert not link._lock.locked()
+        frame = json.loads(raw)
+        frames.append((frame['toolSessionId'], frame.get('event', frame)['type']))
+
+    link._expire_slots(SimpleNamespace(send=send))
+
+    assert frames == [('one', 'step.done'), ('one', 'tool_done'), ('two', 'step.done'), ('two', 'tool_done')]
+    assert link.claim_polled('g', 'history', 'hello', sender_id='u')
+    assert link._take_slot('history', 'g').message_id == 'live'
+    assert link._take_slot('', 'other') is None
+
+
+def test_failed_expiry_send_leaves_remaining_tasks_for_reconnect():
+    link = AssistantLink('ak', 'sk', slot_ttl_seconds=0)
+    link._add_slot_locked(slot('first'))
+    link._add_slot_locked(replace(slot('second'), tool_session_id='remaining'))
+
+    def disconnect(raw):
+        raise OSError('disconnected')
+
+    with pytest.raises(OSError, match='disconnected'):
+        link._expire_slots(SimpleNamespace(send=disconnect))
+
+    frames = []
+    link._expire_slots(SimpleNamespace(send=lambda raw: frames.append(json.loads(raw))))
+    assert [(frame['toolSessionId'], frame['type']) for frame in frames] == [
+        ('remaining', 'tool_event'), ('remaining', 'tool_done'),
+    ]
+    assert not link._slots
+    assert not link._unclaimed
 
 
 def test_history_alias_can_be_rebound_after_task_closes():
