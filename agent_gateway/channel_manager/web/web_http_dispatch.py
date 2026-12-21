@@ -35,13 +35,6 @@ from agent_gateway.enterprise import is_enterprise
 from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled, user_plane_gates_method
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
-from agent_gateway.channel_manager.web.invoke import dispatch_web_request as invoke_web_request
-from agent_gateway.channel_manager.web.outbound import (
-    HttpJsonOutbound,
-    HttpSseOutbound,
-    bind_http_session,
-)
-
 from agent_gateway.extensions_v2.business_models import (
     Admitted,
     AdmissionInput,
