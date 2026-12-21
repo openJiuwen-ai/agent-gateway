@@ -299,7 +299,7 @@ def test_note_push_terminal_ignores_frames_outside_tracked_streams() -> None:
     assert handler._push_terminal_streams == set()
 
 
-def test_note_push_terminal_records_only_processing_status_false() -> None:
+def test_note_push_terminal_requires_authoritative_terminal() -> None:
     handler = _publishing_handler()
     # 只关心 membership，占位对象即可，不必真的起 Task。
     handler._stream_tasks["req-1"] = object()
@@ -311,7 +311,76 @@ def test_note_push_terminal_records_only_processing_status_false() -> None:
     )
     assert handler._push_terminal_streams == set()
 
+    # 裸 false（is_complete 不为 True）不是权威终态，不能登记为本流终态。
+    handler._note_push_processing_terminal(
+        "req-1",
+        {"event_type": "chat.processing_status", "is_processing": False, "is_complete": False},
+    )
     handler._note_push_processing_terminal(
         "req-1", {"event_type": "chat.processing_status", "is_processing": False},
     )
+    # 暂停帧（awaiting_user_input）同样不算本轮完成。
+    handler._note_push_processing_terminal(
+        "req-1",
+        {
+            "event_type": "chat.processing_status",
+            "is_processing": False,
+            "is_complete": True,
+            "awaiting_user_input": True,
+        },
+    )
+    assert handler._push_terminal_streams == set()
+
+    handler._note_push_processing_terminal(
+        "req-1",
+        {"event_type": "chat.processing_status", "is_processing": False, "is_complete": True},
+    )
     assert handler._push_terminal_streams == {"req-1"}
+
+
+@pytest.mark.asyncio
+async def test_request_becoming_busy_again_revives_terminal_admission() -> None:
+    """同一 request 跨轮复用：重新变忙撤销终态登记，新一轮终态照常放行。"""
+    handler = _publishing_handler()
+    frames = [
+        _status_frame(is_processing=False, is_complete=True),
+        _status_frame(is_processing=True),
+        _status_frame(is_processing=False, is_complete=True),
+    ]
+
+    assert await _publish_all(handler, frames) == 3
+
+
+@pytest.mark.asyncio
+async def test_busy_forget_is_scoped_by_delivery_target() -> None:
+    handler = _publishing_handler()
+    frames = [
+        _status_frame(app_id="app-1", is_processing=False, is_complete=True),
+        _status_frame(app_id="app-2", is_processing=True),
+        # app-2 的 true 帧不能撤销 app-1 的终态登记。
+        _status_frame(app_id="app-1", is_processing=False, is_complete=True),
+    ]
+
+    assert await _publish_all(handler, frames) == 2
+
+
+@pytest.mark.asyncio
+async def test_web_only_frames_bypass_status_dedup() -> None:
+    """Web 端自带 revision 单调门，Front 恢复回放只对 web 触发，网关不吞重放帧。"""
+    handler = _publishing_handler()
+    frames = [
+        _status_frame(channel_id="web", app_id="", revision=7, is_processing=False, is_complete=True),
+        _status_frame(channel_id="web", app_id="", revision=7, is_processing=False, is_complete=True),
+        # 带 fan_out_targets 的团队广播同时投给 IM 渠道，仍走网关去重。
+        _status_frame(
+            channel_id="web", app_id="", revision=7, is_processing=False, is_complete=True,
+            metadata={"fan_out_targets": [{"intent": "godview"}]},
+        ),
+        _status_frame(
+            channel_id="web", app_id="", revision=7, is_processing=False, is_complete=True,
+            metadata={"fan_out_targets": [{"intent": "godview"}]},
+        ),
+    ]
+
+    assert await _publish_all(handler, frames) == 3
+    assert len(handler._status_frame_watermark) == 1

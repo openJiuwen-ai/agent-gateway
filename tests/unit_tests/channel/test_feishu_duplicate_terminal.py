@@ -13,6 +13,9 @@ from agent_gateway.channel_manager.im_platforms.feishu.feishu_connect import (
     FeishuChannel,
     FeishuConfig,
 )
+from agent_gateway.channel_manager.im_platforms.feishu.feishu_streaming_card import (
+    CardKitError,
+)
 
 
 def _channel() -> FeishuChannel:
@@ -22,7 +25,15 @@ def _channel() -> FeishuChannel:
     )
 
 
-def _terminal(request_id: str = "req-1") -> Message:
+def _terminal(request_id: str = "req-1", *, rid: str | None = None) -> Message:
+    payload = {
+        "event_type": "chat.processing_status",
+        "request_id": request_id,
+        "is_processing": False,
+        "is_complete": True,
+    }
+    if rid is not None:
+        payload["rid"] = rid
     return Message(
         id=request_id,
         type="event",
@@ -31,18 +42,13 @@ def _terminal(request_id: str = "req-1") -> Message:
         params={},
         timestamp=0.0,
         ok=True,
-        payload={
-            "event_type": "chat.processing_status",
-            "request_id": request_id,
-            "is_processing": False,
-            "is_complete": True,
-        },
+        payload=payload,
         metadata={"feishu_chat_id": "oc_chat"},
     )
 
 
-def _busy(request_id: str = "req-1") -> Message:
-    message = _terminal(request_id)
+def _busy(request_id: str = "req-1", *, rid: str | None = None) -> Message:
+    message = _terminal(request_id, rid=rid)
     message.payload = {
         **message.payload,
         "is_processing": True,
@@ -107,3 +113,66 @@ async def test_terminals_of_different_delivery_targets_are_independent() -> None
 
     assert await _dispatch(channel, _terminal()) is True
     assert await _dispatch(channel, other) is True
+
+
+@pytest.mark.asyncio
+async def test_failed_finalize_does_not_consume_terminal_mark() -> None:
+    """finalize 失败（无会话）时不能记账，否则后续重试被吞，卡片永远关不掉。"""
+    channel = _channel()
+    key = "req-1\0oc_chat\0chat_id"
+
+    # 首次终态没有卡片会话 → 返回 False，不写标记。
+    assert await _dispatch(channel, _terminal()) is False
+    assert channel._status_terminals.contains("req-1\0oc_chat\0chat_id") is False
+
+    # 重试终态到达时卡片已建好，必须仍能进入 finalize。
+    session = AsyncMock()
+    channel._cardkit_sessions[key] = session
+    assert await _dispatch(channel, _terminal()) is True
+    session.finalize.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cardkit_error_does_not_consume_terminal_mark() -> None:
+    channel = _channel()
+    key = "req-1\0oc_chat\0chat_id"
+    failing = AsyncMock()
+    failing.finalize.side_effect = CardKitError("boom")
+    channel._cardkit_sessions[key] = failing
+
+    assert await _dispatch(channel, _terminal()) is False
+    assert channel._status_terminals.contains("req-1\0oc_chat\0chat_id") is False
+
+
+@pytest.mark.asyncio
+async def test_late_busy_frame_does_not_reopen_rendered_terminal(monkeypatch) -> None:
+    """终态渲染后到达的同轮迟到 true 帧不能清掉标记，随后重发终态仍被吞。"""
+    channel = _channel()
+    key = "req-1\0oc_chat\0chat_id"
+    session = AsyncMock()
+    channel._cardkit_sessions[key] = session
+    assert await _dispatch(channel, _terminal()) is True
+
+    # 迟到 true 帧：此时没有卡片可重开，不应撤销终态标记。
+    monkeypatch.setattr(channel, "_start_cardkit_session", AsyncMock(return_value=False))
+    assert await _dispatch(channel, _busy()) is False
+
+    # 再来的重复终态仍须被吞掉（不回落发送）。
+    assert await _dispatch(channel, _terminal()) is True
+    session.finalize.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_late_busy_of_previous_round_does_not_reopen_current_terminal(monkeypatch) -> None:
+    """不同轮次 rid 的 true 帧不会撤销当前轮的终态标记。"""
+    channel = _channel()
+    key = "req-1\0oc_chat\0chat_id"
+    channel._cardkit_sessions[key] = AsyncMock()
+    assert await _dispatch(channel, _terminal(rid="round-2")) is True
+
+    # 上一轮迟到的 true 帧只会撤销上一轮自己的标记。
+    monkeypatch.setattr(channel, "_start_cardkit_session", AsyncMock(return_value=True))
+    await _dispatch(channel, _busy(rid="round-1"))
+
+    # 当前轮的重复终态仍然被吞。
+    assert await _dispatch(channel, _terminal(rid="round-2")) is True

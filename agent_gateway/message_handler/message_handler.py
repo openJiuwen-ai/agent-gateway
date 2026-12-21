@@ -3666,7 +3666,12 @@ class MessageHandler(ABC):
         - 权威终态去重：上游一轮内可能产生多条 (state, reason) 不同的终态帧，
           revision 各不相同，单调门拦不住；但它们对追加型消费方完全是噪音。
           裸 false（is_processing=False 但 is_complete 不为 True）不参与，它表示
-          「单个执行结束」，team 并行成员各自结束都会发一条。
+          「单个执行结束」，team 并行成员各自结束都会发一条。同一 request 重新
+          变忙（续跑/补问/team 常驻流新一轮）时撤销登记，新一轮终态照常放行。
+
+        只投给 Web 消费方的状态帧（channel_id=web 且无 fan_out_targets）不做
+        进程级裁决：Web 客户端自带 revision 单调门，且上游 Front 的恢复回放
+        只对 channel_id=web 触发，入队前吞掉同 revision 重放会堵死恢复通道。
         """
         # 出站帧构造方包含 SimpleNamespace 等桩对象，可能没有 payload 属性；
         # 缺属性或非 dict 一律按非状态帧放行，与其它事件的行为保持一致。
@@ -3676,17 +3681,21 @@ class MessageHandler(ABC):
         event_type = payload.get("event_type")
         if event_type not in self._STATUS_FRAME_EVENTS:
             return True
+        metadata = getattr(msg, "metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        if getattr(msg, "channel_id", "") == "web" and not metadata.get("fan_out_targets"):
+            return True
         try:
             session_id = str(msg.session_id or payload.get("session_id") or "")
             # 同一 session 会 fan-out 到多个渠道 / 多个飞书 app，也可能同时投给
             # 会话主链路与 session_live 旁路订阅，分区键必须带上投递作用域，
             # 否则先到的投递会挡掉后到投递的同一 revision 终态。
-            metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
             app_scope = msg.app_id or msg.channel_id or ""
             delivery_scope = str(metadata.get("delivery_scope") or "")
             if delivery_scope:
                 app_scope = f"{app_scope}\0{delivery_scope}"
-            revision = read_revision(payload, msg.metadata)
+            revision = read_revision(payload, metadata)
             if not self._status_frame_watermark.admit(
                 ("status", event_type, session_id, app_scope), revision,
             ):
@@ -3696,20 +3705,27 @@ class MessageHandler(ABC):
                     event_type, msg.id, session_id, app_scope, revision,
                 )
                 return False
-            if payload.get("is_processing") is False and payload.get("is_complete") is True:
-                # 只认帧里显式携带的 request_id：cron 的 team idle 补帧没有这个字段，
-                # 拿 msg.id 兜底会把「cron-status-<run_id>」纳入终态去重，改变
-                # cron 收尾帧的既有语义。
-                request_id = str(payload.get("request_id") or "")
-                if request_id and session_id:
-                    terminal_key = f"{session_id}\0{request_id}\0{app_scope}"
-                    if self._status_terminal_requests.is_duplicate(terminal_key):
-                        logger.debug(
-                            "[MessageHandler] 丢弃重复权威终态: request_id=%s session_id=%s "
-                            "app_scope=%s",
-                            request_id, session_id, app_scope,
-                        )
-                        return False
+            # 只认帧里显式携带的 request_id：cron 的 team idle 补帧没有这个字段，
+            # 拿 msg.id 兜底会把「cron-status-<run_id>」纳入终态去重，改变
+            # cron 收尾帧的既有语义。
+            request_id = str(payload.get("request_id") or "")
+            terminal_key = (
+                f"{session_id}\0{request_id}\0{app_scope}"
+                if request_id and session_id
+                else ""
+            )
+            if terminal_key and payload.get("is_processing") is False and payload.get("is_complete") is True:
+                if self._status_terminal_requests.is_duplicate(terminal_key):
+                    logger.debug(
+                        "[MessageHandler] 丢弃重复权威终态: request_id=%s session_id=%s "
+                        "app_scope=%s",
+                        request_id, session_id, app_scope,
+                    )
+                    return False
+            elif terminal_key and payload.get("is_processing") is True:
+                # 同一 request 跨轮复用（Worker 持久执行 / pause→resume / team 常驻流）：
+                # 重新变忙说明上一轮已收口，撤销终态登记，让新一轮终态放行。
+                self._status_terminal_requests.forget(terminal_key)
         except Exception:  # pylint: disable=broad-exception-caught
             # 判定失败不能吞帧：退回纯透传语义并留下告警。
             logger.warning(
@@ -5311,6 +5327,11 @@ class MessageHandler(ABC):
         if payload.get("event_type") != "chat.processing_status":
             return
         if payload.get("is_processing") is not False:
+            return
+        # 与 _maybe_release_team_busy_affinity / owner_round_terminal 同口径：
+        # 只有权威终态（is_complete=True 且不是等待用户输入的暂停帧）才算本流
+        # 已下发终态；裸 false / 暂停帧登记进来会吞掉 finally 本该补发的收尾 false。
+        if payload.get("is_complete") is not True or payload.get("awaiting_user_input") is True:
             return
         self._push_terminal_streams.add(rid)
 

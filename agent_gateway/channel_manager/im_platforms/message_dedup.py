@@ -26,10 +26,20 @@ class MessageDeduplicator:
         if message_id in self._seen:
             return True
 
+        self.remember(message_id)
+        return False
+
+    def remember(self, message_id: str) -> None:
+        """Record an ID as seen without reporting whether it was already present."""
+        if message_id in self._seen:
+            return
         self._seen[message_id] = None
         while len(self._seen) > self._capacity:
             self._seen.popitem(last=False)
-        return False
+
+    def contains(self, message_id: str) -> bool:
+        """Return whether an ID has been recorded, without recording it."""
+        return message_id in self._seen
 
     def forget(self, message_id: str) -> None:
         """Drop one recorded ID so it can be admitted again.

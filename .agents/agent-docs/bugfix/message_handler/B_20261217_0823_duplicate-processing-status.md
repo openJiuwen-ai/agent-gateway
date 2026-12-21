@@ -79,6 +79,18 @@ design_note: null
 - **可复用模式**：去重主键必须包含投递作用域。同一 session 会 fan-out 到多渠道 / 多 app，也会同时投给会话主链路与 `delivery_scope=session_live` 旁路，先到的不能挡后到的。
 - 已同步：`docs/zh/reference/gateway-web-api.md` §4.9.2「全量透传」补充去重例外，新增 §4.9.8 状态帧出站去重；`specs/message_handler/S_01_processing-status-dedup.md` 记录去重主键、读数顺序、缺失放行、裸 false 不参与、水印推进时机。
 
+## 检视意见修订（2026-12-19）
+
+处理 PR !979 检视意见时发现 4 条实质问题并已修复（2 条部分为文档对齐）：
+
+1. **终态登记不撤销**（211332570）：同一 `request_id` 在 Worker 持久执行、pause→resume、team 常驻流跨轮复用时，上一轮权威终态登记后新一轮先发 `is_processing=True`，随后新一轮终态被误判重复吞掉。修复：`_admit_status_frame()` 放行同一 `(session_id, request_id, app_scope)` 的 `is_processing=True` 帧时 `forget(terminal_key)`；更新 spec I-10。
+2. **push 终态登记口径过宽**（211332571）：`_note_push_processing_terminal()` 仅看 `is_processing is False`，把裸 false / `awaiting_user_input=True` 暂停帧也记为本流终态，吞掉 finally 收尾补发 false。修复：对齐 `owner_round_terminal`/`_maybe_release_team_busy_affinity` 口径，要求 `is_complete is True` 且 `awaiting_user_input is not True`；更新 spec §4.3。
+3. **水位吞掉 Web 重放/恢复帧**（211564955，部分成立）：Front `replay_committed_state` 只对 `channel_id=web` 回放且会进网关 server_push 路径；`WebStatusRecovery._relay_idle` 的恢复帧也可被同主键更高水位挡住。修复：仅投给 Web 消费方（`channel_id=web` 且无 `fan_out_targets`）的状态帧整体绕过 `_admit_status_frame()`，Web 客户端自身已有 revision 单调门；带 `fan_out_targets` 的团队广播仍走网关去重（追加型 IM 渠道需要）。更新 spec I-11 与用户文档 §4.9.2/§4.9.8。
+4. **飞书终态标记先记账后 finalize**（211567618）：`is_duplicate()` 在 `_finalize_cardkit_session()` 前消耗标记，session 缺失 / `CardKitError` 返回 False 后重试终态被吞；且任意 `is_processing=True` 即 `forget`，迟到 true 会清掉已渲染标记。修复：`MessageDeduplicator` 增加 `remember()`/`contains()`；飞书只在 finalize 返回 True 后 `remember(terminal_key)`，且仅在 `is_processing=True` 且成功打开新卡片会话时 `forget()`；标记键带上 payload 的轮次 `rid`。更新 spec I-12/§4.4 与测试。
+5. **返回值与 busy 映射**（211575802，部分成立）：`publish_robot_messages()` 沿用既有 `bool` 契约（`False`=未入队），规约「保持 None」不准确，已改 spec §4.1；唯一依赖返回值的 `_send_interrupt_result_notification` 只发 `chat.interrupt_result` 不会走白名单去重；`_session_busy` 不因丢帧残留旧值（去重只丢同 key 旧 revision / 重复终态，同 revision `is_processing` 唯一）。
+
+修订后测试：`test_revision_watermark.py`、`test_message_handler_processing_status.py`、`test_feishu_duplicate_terminal.py`、`test_im_message_deduplicator.py` 59 passed；`test_message_handler_stream_cancel.py` 129 passed；`test_cron_scheduler.py` 198 passed；`test_issue_5448_zombie_stream_terminal_frame.py` 37 passed / 4 failed（环境既有 `ModuleNotFoundError: No module named 'openjiuwen.core.events'`，与本次改动无关）。
+
 ## 遗留与后续
 
 - 设计文档仍为 `status: draft`、`reviewers: []`，留在 `designs/proposals/`；待评审确认后按生命周期移入 `designs/active/`。
