@@ -16,9 +16,17 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
-MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
-    table_name="model_template",
-    columns=with_reserve_columns([
+
+def _template_head(
+    *,
+    id_column: str = "template_id",
+    name_column: str = "template_name",
+) -> list[ColumnDefinition]:
+    """模板表公共前缀列：自增主键 + 业务主键 / 名称 / 描述。
+
+    每次调用返回新的 ``ColumnDefinition`` 实例，表之间不共享对象。
+    """
+    return [
         ColumnDefinition(
             "id",
             "integer",
@@ -26,9 +34,16 @@ MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
             autoincrement=True,
             nullable=False,
         ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
+        ColumnDefinition(id_column, "string", length=100, nullable=False),
+        ColumnDefinition(name_column, "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
+    ]
+
+
+MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
+    table_name="model_template",
+    columns=with_reserve_columns([
+        *_template_head(),
         ColumnDefinition("model_type", "json", nullable=False),
         ColumnDefinition("model_tags", "json", nullable=True),
         ColumnDefinition("api_base", "string", length=512, nullable=False),
@@ -52,16 +67,7 @@ MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
 EMBEDDING_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="embedding_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("embed_tags", "json", nullable=True),
         ColumnDefinition("api_base", "string", length=512, nullable=False),
         ColumnDefinition("api_key", "string", length=4096, nullable=False),
@@ -82,16 +88,7 @@ EMBEDDING_TEMPLATE_TABLE_DEF = TableDefinition(
 EXTENSION_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="extension_config_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("component", "string", length=32, nullable=False),
         ColumnDefinition("hook_type", "string", length=32, nullable=False),
         ColumnDefinition("hook_config", "json", nullable=False),
@@ -109,16 +106,7 @@ EXTENSION_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 SKILL_PREBUILT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="skill_prebuilt_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("skill_id", "string", length=512, nullable=False),
         ColumnDefinition("package_url", "string", length=2048, nullable=True),
         ColumnDefinition("source_id", "string", length=64, nullable=True),
@@ -136,16 +124,7 @@ SKILL_PREBUILT_TEMPLATE_TABLE_DEF = TableDefinition(
 EXPERT_PACKAGE_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="expert_package_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("packages", "json", nullable=False),
         # Swarmflow 企业策略（企业最小接入设计方案 §4.2）：JSON 对象。
         # 缺省/null 表示未配置，运行时沿用引擎默认。键：allowed / default_enabled /
@@ -163,16 +142,7 @@ EXPERT_PACKAGE_TEMPLATE_TABLE_DEF = TableDefinition(
 MCP_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="mcp_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("mcp_entry", "json", nullable=False),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("data", "json", nullable=True),
@@ -188,16 +158,7 @@ MCP_TEMPLATE_TABLE_DEF = TableDefinition(
 SOURCE_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="source_config_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("kind", "string", length=32, nullable=False),
         ColumnDefinition("source_entry", "json", nullable=False),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
@@ -215,16 +176,7 @@ SOURCE_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 PERMISSIONS_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="permissions_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("body", "json", nullable=False),
         ColumnDefinition("data", "json", nullable=True),
@@ -239,16 +191,7 @@ PERMISSIONS_TEMPLATE_TABLE_DEF = TableDefinition(
 EXECUTION_GUARD_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="execution_guard_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("body", "json", nullable=False),
         ColumnDefinition("data", "json", nullable=True),
@@ -264,16 +207,7 @@ EXECUTION_GUARD_TEMPLATE_TABLE_DEF = TableDefinition(
 ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="advanced_config_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition(
             "progressive_tool_enabled",
@@ -308,16 +242,7 @@ ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 RECOMMENDATION_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="recommendation_template",
     columns=[
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("topic_enabled", "boolean", nullable=False, default=False),
         ColumnDefinition("prompt_enabled", "boolean", nullable=False, default=True),
@@ -343,16 +268,7 @@ RECOMMENDATION_TEMPLATE_TABLE_DEF = TableDefinition(
 A2UI_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2ui_template",
     columns=[
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("a2ui_enabled", "boolean", nullable=False, default=False),
         ColumnDefinition(
@@ -386,16 +302,7 @@ A2UI_TEMPLATE_TABLE_DEF = TableDefinition(
 AGENT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="agent_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("agent_tags", "json", nullable=True),
         ColumnDefinition("template_ref", "json", nullable=True),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
@@ -411,16 +318,7 @@ AGENT_TEMPLATE_TABLE_DEF = TableDefinition(
 A2A_OUTBOUND_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("a2a_tags", "json", nullable=True),
         ColumnDefinition("source_url", "string", length=2048, nullable=False),
         ColumnDefinition("card_path", "string", length=512, nullable=False),
@@ -442,16 +340,7 @@ A2A_OUTBOUND_TEMPLATE_TABLE_DEF = TableDefinition(
 A2A_ACCESS_POLICY_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2a_access_policy_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("policy_id", "string", length=100, nullable=False),
-        ColumnDefinition("policy_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(id_column="policy_id", name_column="policy_name"),
         ColumnDefinition("mode", "string", length=16, nullable=False),
         ColumnDefinition("member_template_ids", "json", nullable=False),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
@@ -467,16 +356,7 @@ A2A_ACCESS_POLICY_TEMPLATE_TABLE_DEF = TableDefinition(
 REACT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="react_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
-        ColumnDefinition("template_id", "string", length=100, nullable=False),
-        ColumnDefinition("template_name", "string", length=128, nullable=False),
-        ColumnDefinition("description", "string", length=512, nullable=True),
+        *_template_head(),
         ColumnDefinition("enabled", "boolean", nullable=False, default=True),
         ColumnDefinition("data", "json", nullable=True),
         ColumnDefinition("created_at", "datetime", nullable=False),
