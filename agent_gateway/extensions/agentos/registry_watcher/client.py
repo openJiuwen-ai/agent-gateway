@@ -8,25 +8,19 @@ deltas) keeps the consumer idempotent and makes reconnect alignment trivial.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import ssl
 from typing import Awaitable, Callable
 
-from agent_gateway.common.etcd.client import (
-    EtcdJsonClient,
-    EtcdWatchReconciled,
-    prefix_range_end,
+from agent_gateway.common.etcd.client import EtcdJsonClient, prefix_range_end
+from agent_gateway.extensions.agentos.client_lifecycle import (
+    DEFAULT_FETCH_TIMEOUT,
+    EtcdClientLifecycle,
 )
-from agent_gateway.extensions.agentos.client_lifecycle import EtcdClientLifecycle
 from agent_gateway.extensions.agentos.registry_watcher import registry_prefix
 from agent_gateway.extensions.agentos.registry_watcher.decode import decode_record
 
 logger = logging.getLogger(__name__)
-
-_CONNECT_INITIAL_DELAY = 2.0
-_CONNECT_MAX_DELAY = 60.0
-_DEFAULT_FETCH_TIMEOUT = 10.0
 
 # on_change receives the full desired ``{agent_type: port}`` map.
 DesiredHandler = Callable[[dict[str, int]], Awaitable[None]]
@@ -40,7 +34,7 @@ class RegistryWatcherClient(EtcdClientLifecycle):
         *,
         etcd_endpoints: list[str],
         namespace: str | None = None,
-        fetch_timeout_seconds: float = _DEFAULT_FETCH_TIMEOUT,
+        fetch_timeout_seconds: float = DEFAULT_FETCH_TIMEOUT,
         etcd_client_factory: Callable[..., EtcdJsonClient] | None = None,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
@@ -77,33 +71,17 @@ class RegistryWatcherClient(EtcdClientLifecycle):
         whole prefix and emits the rebuilt map; a reconnect re-ranges too, so
         events missed while the stream was down are reconciled.
         """
-        delay = _CONNECT_INITIAL_DELAY
-        while True:
-            try:
-                if not self._endpoints:
-                    raise RuntimeError("etcd endpoints are empty")
+        async def refresh() -> tuple[bytes, int]:
+            desired, revision = await self._fetch_with_revision()
+            await on_change(dict(desired))
+            return self._prefix, revision
 
-                desired, snapshot_revision = await self._fetch_with_revision()
-                await on_change(dict(desired))
-
-                start_revision = snapshot_revision + 1 if snapshot_revision > 0 else None
-                async for _events in self._ensure_client().watch_prefix(
-                    self._prefix, start_revision=start_revision
-                ):
-                    delay = _CONNECT_INITIAL_DELAY
-                    desired, _ = await self._fetch_with_revision()
-                    await on_change(dict(desired))
-                raise RuntimeError("etcd watch stream ended")
-            except EtcdWatchReconciled:
-                # Periodic full re-read, not a failure: reconnect immediately
-                # without backoff or an error log.
-                delay = _CONNECT_INITIAL_DELAY
-            except Exception as exc:  # noqa: BLE001 - keep the watcher alive
-                logger.warning(
-                    "[RegistryWatcher] watch/connect retry in %.1fs: %s", delay, exc
-                )
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, _CONNECT_MAX_DELAY)
+        await self._watch_with_retry(
+            refresh=refresh,
+            on_batch=lambda _prefix, _events: refresh(),
+            logger=logger,
+            tag="RegistryWatcher",
+        )
 
 
 __all__ = ["RegistryWatcherClient", "DesiredHandler"]

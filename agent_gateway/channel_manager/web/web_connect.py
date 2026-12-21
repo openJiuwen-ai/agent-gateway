@@ -101,8 +101,9 @@ _WEB_CONNECTION_USER_ID_ATTR = "_web_connection_user_id"
 _WEB_REVOKATION_UUID_ATTR = "_web_revocation_uuid"
 # 连接注册时刻：断连清理晚于新连接注册时，用它区分「重连后继」与「早已在的其他窗口」。
 _WEB_REGISTERED_AT_ATTR = "_web_registered_at"
-# 断连窗口的重连宽限期：原连接的在途输出只允许沿同一主体、同一会话的
-# 后继连接续投，宽限之外或其他窗口一律不再继承。与 TUI 共用同一取值。
+# 断连窗口的重连宽限期：断连后只有在宽限期内、同一主体同一会话的新连接才被认作
+# 原连接的后继并继承在途输出；已认领的后继在线期间续投不受该宽限限制，其他窗口
+# 仍不继承。与 TUI 共用同一取值。
 _WEB_REATTACH_GRACE_SECONDS = REATTACH_GRACE_SECONDS
 _WEB_DETACHED_ORIGINS_KEPT = 64
 
@@ -952,18 +953,50 @@ class WebChannel(BaseWsChannel):
         if not ws_id or not session_ids:
             return
         now = time.monotonic()
-        for stale in [key for key, record in self._detached_origins.items() if record.expires_at <= now]:
-            self._detached_origins.pop(stale, None)
-        while len(self._detached_origins) >= _WEB_DETACHED_ORIGINS_KEPT:
-            self._detached_origins.pop(next(iter(self._detached_origins)), None)
         record = _DetachedWebOrigin(
             user_id=self.connection_user_id(ws),
             session_ids=frozenset(session_ids),
             expires_at=now + _WEB_REATTACH_GRACE_SECONDS,
             registered_at=getattr(ws, _WEB_REGISTERED_AT_ATTR, None),
         )
+        # 先登记新记录，使旧谱系在本次断连过渡期间仍可沿新记录的下标继续解析。
         self._detached_origins[ws_id] = record
         self._claim_registered_successor(ws, record)
+        # 清理已无认领或续投可能的记录：过期未认领，或认领链已不可达。
+        for stale in [
+            key for key in self._detached_origins
+            if key != ws_id and not self._detached_origin_resolvable(key, now)
+        ]:
+            self._detached_origins.pop(stale, None)
+        # 容量保护：优先保留刚登记的新记录；全部仍可解析时按插入顺序淘汰最早项。
+        while len(self._detached_origins) > _WEB_DETACHED_ORIGINS_KEPT:
+            oldest = next((key for key in self._detached_origins if key != ws_id), None)
+            if oldest is None:
+                break
+            self._detached_origins.pop(oldest, None)
+
+    def _detached_origin_resolvable(self, key: str, now: float) -> bool:
+        """Whether a detached origin can still be claimed or reach a live successor."""
+        origin = self._detached_origins.get(key)
+        if origin is None:
+            return False
+        if not origin.successor_ws_id:
+            return origin.expires_at > now
+        for session_id in origin.session_ids:
+            current = key
+            seen: set[str] = set()
+            while current and current not in seen:
+                seen.add(current)
+                record = self._detached_origins.get(current)
+                if record is None or not record.successor_ws_id:
+                    if record is not None and record.expires_at > now:
+                        return True
+                    break
+                current = record.successor_ws_id
+                peer = self._lookup_peer(current)
+                if peer is not None and peer in self._peers_for_session(session_id):
+                    return True
+        return False
 
     def _claim_registered_successor(self, ws: Any, record: _DetachedWebOrigin) -> None:
         """断连清理可能晚于新连接注册，此时在已注册连接里补认领一次.
@@ -1033,7 +1066,8 @@ class WebChannel(BaseWsChannel):
         """Follow the successor chain of a dropped request connection.
 
         后继只由同一主体的连接认领（匿名连接按同会话认领），链条不跨已知主体；
-        其他窗口与无会话归属的消息都不继承。
+        其他窗口与无会话归属的消息都不继承。``expires_at`` 只限制认领窗口：
+        已认领的后继在其仍在线且仍持有该会话期间继续接收在途输出。
         """
         if not session_id:
             return None
@@ -1042,7 +1076,7 @@ class WebChannel(BaseWsChannel):
         while current and current not in seen:
             seen.add(current)
             record = self._detached_origins.get(current)
-            if record is None or record.expires_at <= time.monotonic() or not record.successor_ws_id:
+            if record is None or not record.successor_ws_id:
                 return None
             current = record.successor_ws_id
             peer = self._lookup_peer(current)

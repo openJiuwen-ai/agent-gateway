@@ -16,11 +16,13 @@ generated: true
 |---|
 | [auth](#module-auth) |
 | [channel_manager](#module-channel_manager) |
+| [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
 | [cron](#module-cron) |
+| [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions_v2](#module-extensions_v2) |
@@ -44,6 +46,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261208_2134_enterprise-models-catalog](channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
+
+<a id="module-channel_manager-im_platforms-dingtalk"></a>
+
+## channel_manager/im_platforms/dingtalk
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261219_1541_dingtalk-file-delivery](channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 
@@ -72,6 +83,7 @@ generated: true
 | [B_20261207_1444_team-pause-stream-scope](message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
 | [B_20261208_0918_welink-bindings-edition-check-at-import](channel_manager/web/B_20261208_0918_welink-bindings-edition-check-at-import.md) | B | WeLink 本地接口在并行单测中偶发被判为企业版而拒绝 | yechenzhen | 无独立 D：单模块的测试隔离缺陷修复，WeLink 本地接口的企业版判定规则没有变化，无独立设计。 |
 | [B_20261209_1436_enterprise_export_download](channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
+| [B_20261220_1321_session-delete-completion](channel_manager/web/B_20261220_1321_session-delete-completion.md) | B | 会话删除失败时保留上下文，完成快照先到时仍能释放 | mingo007 | 无独立 D：修正既有会话删除结果的判断和轮询时序，不改变 RPC 或事件格式。 |
 
 <a id="module-common"></a>
 
@@ -80,6 +92,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
 <a id="module-cron"></a>
 
@@ -90,6 +103,15 @@ generated: true
 | [B_20261204_1115_etcd_watch_reload_retry](cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
 | [B_20261204_1517_workspace_result_push_retry](cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
+| [B_20261219_1749_cron-redis-publisher](cron/B_20261219_1749_cron-redis-publisher.md) | B | 定时任务直播的 Redis 发布任务在排空后退出 | mingo007 | 无独立 D：仅调整进程内串行发布任务的生命周期，不改变订阅接口和 Redis 协议。 |
+
+<a id="module-enterprise-config-effective"></a>
+
+## enterprise/config/effective
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261219_1710_effective-config-lock-release](enterprise/B_20261219_1710_effective-config-lock-release.md) | B | 企业生效配置缓存的按键锁随最后一个使用者释放 | mingo007 | 无独立 D：沿用 #242 已确认的按键锁引用计数方案，在最新 develop 的缓存基类上合并为单一实现。 |
 
 <a id="module-enterprise-user_plane_auth"></a>
 
@@ -131,6 +153,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
 <a id="module-southbound-data"></a>
 

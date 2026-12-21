@@ -1,6 +1,7 @@
 """Tests for Feishu workspace file fallback detection."""
 
 import os
+from collections import Counter
 
 import pytest
 
@@ -15,6 +16,23 @@ def _make_channel() -> FeishuChannel:
     channel = FeishuChannel.__new__(FeishuChannel)
     channel.config = config
     return channel
+
+
+def test_feishu_detection_resolves_each_candidate_once(tmp_path, monkeypatch):
+    report = tmp_path / "report.pdf"
+    report.touch()
+    text = f'"{report}" and {report} and "report.pdf"'
+    realpath = os.path.realpath
+    probes = Counter()
+
+    def count_probes(path, *args, **kwargs):
+        probes[os.fspath(path)] += 1
+        return realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr("agent_gateway.common.paths.get_agent_workspace_dir", lambda: tmp_path)
+    monkeypatch.setattr(os.path, "realpath", count_probes)
+    assert _make_channel()._detect_workspace_files(text) == [str(report)]
+    assert probes[str(report)] == 1
 
 
 def test_detects_absolute_path_inside_workspace(tmp_path, monkeypatch):

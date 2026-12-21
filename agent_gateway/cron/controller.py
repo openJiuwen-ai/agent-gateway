@@ -562,6 +562,7 @@ class CronController:
         self._scheduler.close_project_admission(project_id)
         enabled_job_ids: list[str] = []
         commit_started = False
+        removed = False
         try:
             jobs = [job for job in await self._store.list_jobs() if job.project_id == project_id]
             enabled_job_ids = [job.id for job in jobs if job.enabled]
@@ -577,6 +578,7 @@ class CronController:
             if commit is not None:
                 commit_started = True
                 await commit()
+                removed = True
             return {"stopped_cron_jobs": len(jobs)}
         except (Exception, asyncio.CancelledError) as exc:
             # Once the remote commit starts, cancellation cannot tell us whether
@@ -616,7 +618,7 @@ class CronController:
                 raise cancelled
             raise
         finally:
-            self._scheduler.reopen_project_admission(project_id)
+            self._scheduler.reopen_project_admission(project_id, removed=removed)
 
     async def get_job(
         self,

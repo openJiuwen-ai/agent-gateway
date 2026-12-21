@@ -100,6 +100,21 @@ async def test_duplicate_and_missing_mutations_preserve_state(file_store):
     assert await backend(layout).get("records", {"id": "alpha"}) is None
 
 
+async def test_delete_requires_the_expected_complete_snapshot(tmp_path):
+    store = backend(FileLayout(path=str(tmp_path / "records.json")))
+    original = {"value": "original"}
+    await store.create("records", original)
+
+    assert await store.delete("records", {}, expected={"value": "stale"}) is False
+    assert await store.list("records") == [original]
+    assert await store.delete("records", {}, expected=original) is True
+
+    await store.create("records", {})
+    await store.update("records", {}, {"value": "recreated"})
+    assert await store.delete("records", {}, expected={}) is False
+    assert await store.list("records") == [{"value": "recreated"}]
+
+
 async def test_filter_sort_and_page_across_partitioned_files(tmp_path):
     layout = FileLayout(
         path=str(tmp_path / "{scope}" / "records.json"), key_fields=("id",), shape="list",

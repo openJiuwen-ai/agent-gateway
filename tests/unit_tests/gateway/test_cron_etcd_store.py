@@ -88,6 +88,131 @@ def _store(client: FakeEtcdJsonClient | None = None) -> tuple[EtcdCronJobStore, 
     return store, fake
 
 
+def _legacy_job(job_id: str) -> dict:
+    return {
+        "id": job_id, "name": "daily", "cron_expr": "0 9 * * *", "timezone": "UTC",
+        "description": "reminder", "targets": [{"channel_id": "tui"}], "custom": 42,
+    }
+
+
+@pytest.mark.asyncio
+async def test_work_mode_migration_only_writes_changed_keys():
+    store, fake = _store()
+    legacy = _legacy_job("legacy")
+    key = store._job_key("legacy")
+    await fake.put(key, json.dumps(legacy).encode())
+    for index in range(100):
+        job = {**_legacy_job(str(index)), "work_mode": "work"}
+        await fake.put(store._job_key(job["id"]), json.dumps(job).encode())
+    before = fake.kvs.copy()
+    revision = fake.revision
+
+    jobs = await store.list_jobs_read_failure_safe()
+
+    assert len(jobs) == 101
+    assert {job.id for job in jobs if job.work_mode == "code"} == {"legacy"}
+    assert json.loads(fake.kvs[key][0]) == {**legacy, "work_mode": "code"}
+    assert fake.revision - revision == 1
+    assert all(fake.kvs[k] == original for k, original in before.items() if k != key)
+    assert len(await store.list_jobs(strict=True)) == 101
+    assert fake.revision - revision == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delete", [False, True])
+async def test_work_mode_migration_does_not_revert_a_concurrent_change(monkeypatch, delete):
+    store, fake = _store()
+    key = store._job_key("legacy")
+    legacy = _legacy_job("legacy")
+    await fake.put(key, json.dumps(legacy).encode())
+    newer = {**legacy, "name": "edited", "work_mode": "work"}
+    read = fake.range
+
+    async def race(*args, **kwargs):
+        snapshot = await read(*args, **kwargs)
+        if delete:
+            await fake.delete(key)
+        else:
+            await fake.put(key, json.dumps(newer).encode())
+        return snapshot
+
+    monkeypatch.setattr(fake, "range", race)
+    jobs = await store.list_jobs()
+
+    assert [(job.id, job.work_mode) for job in jobs] == [("legacy", "code")]
+    if delete:
+        assert key not in fake.kvs
+    else:
+        assert json.loads(fake.kvs[key][0]) == newer
+
+
+@pytest.mark.asyncio
+async def test_strict_decode_error_prevents_partial_migration():
+    store, fake = _store()
+    await fake.put(store._job_key("legacy"), json.dumps(_legacy_job("legacy")).encode())
+    await fake.put(store._job_key("broken"), b"not-json")
+    before = fake.kvs.copy()
+
+    with pytest.raises(json.JSONDecodeError):
+        await store.list_jobs(strict=True)
+    assert fake.kvs == before
+
+
+@pytest.mark.asyncio
+async def test_migration_requires_matching_key_and_positive_revision(monkeypatch):
+    store, fake = _store()
+    await fake.put(store._job_key("other"), json.dumps(_legacy_job("legacy")).encode())
+    fake.kvs[store._job_key("unversioned")] = (json.dumps(_legacy_job("unversioned")).encode(), 0)
+    before = fake.kvs.copy()
+    write = AsyncMock(wraps=fake.put_if_mod_revision)
+    monkeypatch.setattr(fake, "put_if_mod_revision", write)
+
+    jobs = await store.list_jobs()
+
+    assert {job.id: job.work_mode for job in jobs} == {"legacy": "code", "unversioned": "code"}
+    write.assert_not_awaited()
+    assert fake.kvs == before
+
+
+@pytest.mark.asyncio
+async def test_migration_normalizes_string_revision_and_skips_invalid_values(monkeypatch):
+    store, fake = _store()
+    records = [
+        SimpleNamespace(key=store._job_key(job), value=json.dumps(_legacy_job(job)).encode(), mod_revision=revision)
+        for job, revision in (("invalid", "bad"), ("missing", None), ("zero", "0"), ("legacy", "7"))
+    ]
+    monkeypatch.setattr(fake, "range", AsyncMock(return_value=EtcdRangeResult(kvs=records, revision=7)))
+    write = AsyncMock()
+    monkeypatch.setattr(fake, "put_if_mod_revision", write)
+
+    assert len(await store.list_jobs(strict=True)) == 4
+    write.assert_awaited_once()
+    assert write.await_args.args[0] == store._job_key("legacy")
+    assert write.await_args.kwargs == {"mod_revision": 7}
+
+
+@pytest.mark.asyncio
+async def test_failed_migration_does_not_block_other_jobs(monkeypatch):
+    store, fake = _store()
+    first, second = store._job_key("first"), store._job_key("second")
+    await fake.put(first, json.dumps(_legacy_job("first")).encode())
+    await fake.put(second, json.dumps({**_legacy_job("second"), "targets": "web"}).encode())
+    original = fake.kvs[first]
+    write = fake.put_if_mod_revision
+
+    async def fail_first(key, value, *, mod_revision):
+        if key == first:
+            raise EtcdError("write unavailable")
+        return await write(key, value, mod_revision=mod_revision)
+
+    monkeypatch.setattr(fake, "put_if_mod_revision", fail_first)
+    jobs = await store.list_jobs_read_failure_safe()
+
+    assert {job.id: job.work_mode for job in jobs} == {"first": "code", "second": "work"}
+    assert fake.kvs[first] == original
+    assert json.loads(fake.kvs[second][0])["work_mode"] == "work"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "extra_fields",
