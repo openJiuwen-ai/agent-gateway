@@ -36,6 +36,7 @@ from openjiuwen.core.extension.conflicts import ConflictDiagnostics, StartupConf
 from agent_gateway.common.extension_conflicts import ConflictChoiceError, conflict_failure_message
 from agent_gateway.common.extension_packages import PreparedPackages, collision_message
 from agent_gateway.extensions_v2.management.install_state import (
+    ExtensionBundleRecord,
     ExtensionInstallRecord,
     ExtensionInstallState,
 )
@@ -1297,21 +1298,33 @@ def _refresh_management_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
     store = ExtensionInstallState.for_install_dir(runtime.config.install_dir)
     refreshed = containers.adjust_management_reports(store, dict(payload))
+    bundles = refreshed.get("bundles")
+    index: dict[tuple[str, str], ExtensionBundleRecord] | None = None
+    if isinstance(bundles, list) and any(isinstance(item, dict) for item in bundles):
+        index = {}
+        for record in store.bundles():
+            index[record.bundle_id, record.version] = record
+            # bundles() returns the newest version first, as required for unversioned projections.
+            index.setdefault((record.bundle_id, ""), record)
+
     single = refreshed.get("bundle")
     if isinstance(single, dict):
-        refreshed["bundle"] = _project_bundle(store, single)
-    bundles = refreshed.get("bundles")
+        refreshed["bundle"] = _project_bundle(store, single, index)
     if isinstance(bundles, list):
         refreshed["bundles"] = [
-            _project_bundle(store, item) if isinstance(item, dict) else item for item in bundles
+            _project_bundle(store, item, index) if isinstance(item, dict) else item for item in bundles
         ]
     return refreshed
 
 
-def _project_bundle(store: ExtensionInstallState, projection: dict[str, Any]) -> dict[str, Any]:
+def _project_bundle(
+    store: ExtensionInstallState,
+    projection: dict[str, Any],
+    index: Mapping[tuple[str, str], ExtensionBundleRecord] | None = None,
+) -> dict[str, Any]:
     bundle_id = str(projection.get("bundleId") or "")
     version = str(projection.get("version") or "")
-    record = store.get_bundle(bundle_id, version)
+    record = store.get_bundle(bundle_id, version) if index is None else index.get((bundle_id, version))
     if record is None:
         return projection
     members: list[dict[str, Any]] = []
