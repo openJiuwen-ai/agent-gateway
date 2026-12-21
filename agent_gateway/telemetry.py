@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING, Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
+from agent_gateway.common.log_context import log_message_scope
+
 if TYPE_CHECKING:
     from e2a.models import E2AEnvelope
 
@@ -1209,7 +1211,10 @@ def queue_response_trace(message: object) -> object:
 def bind_message_trace(message: object):
     """Restore a message's scope while a long-lived queue consumer uses it."""
     operation = get_message_trace(message)
-    with bind_request_trace(operation):
+    # The ids of the message also label the log lines written while it is handled.
+    with bind_request_trace(operation), log_message_scope(
+        getattr(message, "session_id", None), getattr(message, "id", None),
+    ):
         response_token = _response.set(operation if getattr(message, "type", None) in {"event", "res"} else None)
         try:
             if operation is not None:

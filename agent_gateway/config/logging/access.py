@@ -58,7 +58,13 @@ def _legacy_persist_logging_levels(updates: dict[str, Any]) -> None:
         if not isinstance(section, dict):
             section = {}
             data["logging"] = section
-        section.update(cleaned)
+        for key, value in cleaned.items():
+            current = section.get(key)
+            if isinstance(current, dict):
+                # gateway、channel 也是日志目录那一段的名字。写成那一段时，段里别的键留着，级别写到段里面。
+                section[key] = {**current, key: value}
+            else:
+                section[key] = value
         return data
 
     update_config(_mutate)

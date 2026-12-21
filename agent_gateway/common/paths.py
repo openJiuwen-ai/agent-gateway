@@ -20,11 +20,13 @@ import os
 import shutil
 import stat
 import subprocess
+import re
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 from agent_gateway.common import env_names
 
@@ -62,6 +64,7 @@ def set_user_home(path: Path, initialized: bool = False) -> None:
     _config_dir = None
     _workspace_dir = None
     _root_dir = None
+    _forget_log_dirs()
 
 
 def get_user_workspace_dir() -> Path:
@@ -325,7 +328,8 @@ def _record_link_creation(link: Path, target_abs: Path, link_type: str) -> None:
             _rel(link),
             _rel(target_abs),
         )
-        inventory = get_user_workspace_dir() / "logs" / "link_inventory.txt"
+        # The same inventory as in jiuwenswarm: in the logs directory, also when that directory is set in the configuration.
+        inventory = get_logs_dir() / "link_inventory.txt"
         inventory.parent.mkdir(parents=True, exist_ok=True)
         first = not inventory.exists()
         with portalocker.Lock(str(inventory), mode="a", timeout=2) as stream:
@@ -399,7 +403,8 @@ def repair_windows_legacy_links() -> None:
 def _migrate_legacy_checkpoint_and_logs() -> None:
     """把旧平铺布局中的业务数据迁入 profile，并保留旧路径入口。
 
-    系统目录（config、logs、auth、runtime 等）继续位于数据根，不做迁移。
+    系统目录（config、logs、auth、runtime 等）继续位于数据根，不做迁移；
+    旧日志留在原来的位置，不搬迁也不建链接。
     未发布的 domain/infra 中间布局不属于升级路径。
     """
     global _legacy_migration_done
@@ -410,20 +415,14 @@ def _migrate_legacy_checkpoint_and_logs() -> None:
     root = get_user_workspace_dir()
     profile = get_profile_data_dir()
     legacy_business_paths = _legacy_business_paths(root, profile)
-
-    # 两种早期平铺日志位置都迁入仍处于根目录的 logs/agent。
-    current_logs = get_logs_dir() / "agent"
-    legacy_logs = root / ".logs"
     legacy_agent_logs = root / "agent" / ".logs"
-    had_legacy_logs = legacy_logs.exists() and not _is_directory_link(legacy_logs)
-    had_agent_logs = legacy_agent_logs.exists() and not _is_directory_link(legacy_agent_logs)
-    _move_if_absent(legacy_logs, current_logs)
-    _move_if_absent(legacy_agent_logs, current_logs)
+
     for legacy, current in legacy_business_paths.items():
         if legacy == root / "agent" and not _is_directory_link(legacy) and (
             legacy_agent_logs.exists() or _is_directory_link(legacy_agent_logs)
         ):
-            # A conflicting log must stay Pod-local, not be moved into profile.
+            # Logs are Pod-local and stay where they are: a legacy log directory
+            # keeps the old agent directory in place instead of moving it into profile.
             for child in list(legacy.iterdir()):
                 if child.name != ".logs":
                     _move_if_absent(child, current / child.name)
@@ -433,18 +432,14 @@ def _migrate_legacy_checkpoint_and_logs() -> None:
         if had_legacy:
             links_ok = _link_legacy_path(legacy, current) and links_ok
 
-    # A retained legacy agent directory (e.g. conflicting logs) must still
-    # expose checkpoint data that was successfully moved into profile.
+    # A retained legacy agent directory (e.g. one still holding logs) must
+    # still expose checkpoint data that was successfully moved into profile.
     legacy_agent = root / "agent"
     if legacy_agent.is_dir() and not _is_directory_link(legacy_agent):
         links_ok = _link_legacy_path(
             legacy_agent / ".checkpoint", profile / "agent" / ".checkpoint"
         ) and links_ok
 
-    if had_legacy_logs:
-        links_ok = _link_legacy_path(legacy_logs, current_logs) and links_ok
-    if had_agent_logs and _is_directory_link(root / "agent"):
-        links_ok = _link_legacy_path(profile / "agent" / ".logs", current_logs) and links_ok
     _legacy_migration_done = links_ok
 
 
@@ -452,9 +447,196 @@ def get_checkpoint_dir() -> Path:
     return get_agent_root_dir() / ".checkpoint"
 
 
-def get_logs_dir() -> Path:
-    """Return the Pod-local log root; component logs use subdirectories here."""
+# --- 日志的位置 ---
+# logging 段可以改日志的位置：unified_dir 是所有日志的目录；每个目录一段，段里的 dir 是这个目录的位置。
+# 网关先看自己的配置文件（config-gateway.yaml），那里没有写时，看和母仓共用的 config/config.yaml。
+# 位置只在进程里读一次，改了要重启才生效。各个函数和母仓 ``common/paths.py`` 里的同名函数保持一致。
+
+# ``dir`` 的值不是一个位置：没有值、注释、""、''、~、null。
+_NO_DIRECTORY = r"(?![ \t\r]*(?:$|#|[\"']{2}[ \t\r]*(?:$|#)|(?i:~|null)[ \t\r]*(?:$|#)))"
+
+# logging 段里和日志位置有关的写法：``unified_dir`` 或 ``dir`` 写了位置，或者这一段是别的段的别名。
+# 模板里这两个键的值都是空的，这样的配置不用解析 YAML。
+_LOG_DIR_SETTING = re.compile(
+    r"(?m)(?<!\w)(?:unified_)?dir[\"']?\s*:\s*" + _NO_DIRECTORY + r"\S|\*[A-Za-z0-9_]+"
+)
+
+_logging_section_lock = threading.RLock()
+# (数据目录, logging 段给各个目录写的位置)；None 表示还没有读。换了数据目录就重新读。
+_configured_dirs: tuple[Path, dict[str, Path | None]] | None = None
+# 目录名 -> (数据目录, 这个目录最后用的位置)。
+_log_dirs: dict[str, tuple[Path, Path]] = {}
+
+
+def _forget_log_dirs() -> None:
+    """丢掉已经读到的日志位置，下次取目录时重新读配置。"""
+    global _configured_dirs
+    with _logging_section_lock:
+        _configured_dirs = None
+        _log_dirs.clear()
+
+
+def _logging_section_text(content: str) -> str | None:
+    """配置文件的内容里 logging 段那一段文字；logging 没有单独成段时返回 None。"""
+    section = re.search(r'(?m)^(?:logging|["\']logging["\'])\s*:', content)
+    if section is None:
+        # A valid flow mapping need not have a standalone logging section.
+        return None
+    boundary = re.search(r"(?m)^[^\s#]", content[section.end():])
+    end = section.end() + boundary.start() if boundary else len(content)
+    return content[section.start():end]
+
+
+def parse_logging_section(content: str) -> dict[str, Any]:
+    """配置文件内容里的 logging 段；没有这一段，或者它不是一个映射时，返回空字典。"""
+    from ruamel.yaml import YAML
+
+    section = _logging_section_text(content)
+    if section is None:
+        data = YAML(typ="safe").load(content) or {}
+    else:
+        try:
+            data = YAML(typ="safe").load(section) or {}
+        except Exception:
+            # A logging alias may reference an anchor from another section.
+            data = YAML(typ="safe").load(content) or {}
+    if not isinstance(data, dict):
+        return {}
+    raw = data.get("logging")
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _log_dir_path(value: Any, key: str) -> Path | None:
+    """logging 段里写的一个位置；没写，或者写的不是字符串时，返回 None。相对路径接在数据目录后面。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        print(f"[agent-gateway] logging.{key} in the configuration must be a path; it is not used", file=sys.stderr)
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    location = Path(value).expanduser()
+    return location if location.is_absolute() else get_user_workspace_dir() / location
+
+
+def _logging_config_files() -> list[Path]:
+    """logging 段可能在的配置文件：网关自己的在前，和母仓共用的在后。"""
+    files = []
+    for config in (get_config_file(), get_user_workspace_dir() / "config" / "config.yaml"):
+        if config not in files:
+            files.append(config)
+    return files
+
+
+def _read_configured_log_dirs() -> dict[str, Path | None]:
+    """从配置文件的 logging 段读出各个目录的位置。前面的文件里写了的，不再看后面的文件。"""
+    dirs: dict[str, Path | None] = {"logs": None, "gateway": None, "runtime": None}
+    for config in _logging_config_files():
+        try:
+            content = config.read_text(encoding="utf-8") if config.is_file() else ""
+        except OSError as exc:
+            print(f"[agent-gateway] cannot read {config}; logs go to the default directories ({exc})", file=sys.stderr)
+            continue
+        section = _logging_section_text(content)
+        if not _LOG_DIR_SETTING.search(section if section is not None else content):
+            continue
+        try:
+            settings = parse_logging_section(content)
+        except Exception as exc:
+            print(
+                f"[agent-gateway] cannot read the logging section of {config}; "
+                f"logs go to the default directories ({exc})",
+                file=sys.stderr,
+            )
+            continue
+        if dirs["logs"] is None:
+            dirs["logs"] = _log_dir_path(settings.get("unified_dir"), "unified_dir")
+        for name in ("gateway", "runtime"):
+            entry = settings.get(name)
+            if dirs[name] is None and isinstance(entry, dict):
+                dirs[name] = _log_dir_path(entry.get("dir"), f"{name}.dir")
+    return dirs
+
+
+def _configured_log_dirs() -> dict[str, Path | None]:
+    """logging 段给各个目录写的位置。每个数据目录只读一次，换了数据目录就重新读。"""
+    global _configured_dirs
+    workspace = get_user_workspace_dir()
+    with _logging_section_lock:
+        if _configured_dirs is None or _configured_dirs[0] != workspace:
+            _configured_dirs = (workspace, _read_configured_log_dirs())
+        return _configured_dirs[1]
+
+
+def _directory_usable(directory: Path) -> bool:
+    """这个位置能不能建出目录、能不能在里面写文件。"""
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        probe = directory / f".write_probe_{os.getpid()}"
+        probe.touch()
+        probe.unlink()
+    except OSError:
+        return False
+    return True
+
+
+def _log_dir(name: str, default: Path) -> Path:
+    """这个日志目录在这个进程里用的位置。
+
+    配置给了位置、这个位置又能用，就用它；否则用默认位置，并在控制台提示一句。
+    """
+    workspace = get_user_workspace_dir()
+    with _logging_section_lock:
+        cached = _log_dirs.get(name)
+        if cached is None or cached[0] != workspace:
+            location = default
+            configured = _configured_log_dirs().get(name)
+            if configured is not None:
+                if _directory_usable(configured):
+                    location = configured
+                else:
+                    print(
+                        f"[agent-gateway] log directory {configured} cannot be used; logs go to {default} instead",
+                        file=sys.stderr,
+                    )
+            _log_dirs[name] = cached = (workspace, location)
+        return cached[1]
+
+
+def get_default_logs_dir() -> Path:
+    """数据目录下的 ``logs/``，不看配置。"""
     return get_user_workspace_dir() / "logs"
+
+
+def get_logs_dir() -> Path:
+    """日志的上级目录：默认是数据目录下的 ``logs/``，logging 段写了 ``unified_dir`` 时是它指定的目录。"""
+    return _log_dir("logs", get_default_logs_dir())
+
+
+def get_gateway_logs_dir() -> Path:
+    """网关进程的日志目录（``logs/gateway/``），与母仓同名目录一致。logging 段里 ``gateway`` 一段的 ``dir`` 可以改它。"""
+    return _log_dir("gateway", get_logs_dir() / "gateway")
+
+
+def get_agent_gateway_logs_dir() -> Path:
+    """网关包自带日志 handler 的输出目录（``logs/gateway/agent_gateway/``）。"""
+    return get_gateway_logs_dir() / "agent_gateway"
+
+
+def get_runtime_logs_dir() -> Path:
+    """openjiuwen_runtime foundation 日志目录（``logs/runtime/``），与母仓同名目录一致。logging 段里 ``runtime`` 一段的 ``dir`` 可以改它。"""
+    return _log_dir("runtime", get_logs_dir() / "runtime")
+
+
+def get_async_dump_dir() -> Path:
+    """各服务共用的现场快照目录（``logs/async_dump/``），与母仓同名目录一致。"""
+    return get_logs_dir() / "async_dump"
+
+
+def get_run_dir() -> Path:
+    """Return the runtime directory of the data root (``run/``), as the mother repository does."""
+    return get_user_workspace_dir() / "run"
 
 
 def get_gateway_log_dir() -> Optional[Path]:
@@ -620,6 +802,8 @@ __all__ = [
     "get_agent_sessions_dir",
     "get_agent_skills_dir",
     "get_agent_workspace_dir",
+    "get_agent_gateway_logs_dir",
+    "get_async_dump_dir",
     "get_bundled_resources_dir",
     "get_checkpoint_dir",
     "get_config_dir",
@@ -629,10 +813,13 @@ __all__ = [
     "get_user_workspace_dir",
     "get_env_file",
     "get_gateway_log_dir",
+    "get_gateway_logs_dir",
+    "get_run_dir",
     "get_interactions_dir",
     "get_logs_dir",
     "get_profile_data_dir",
     "get_root_dir",
+    "get_runtime_logs_dir",
     "get_user_home",
     "get_user_workspace_dir",
     "get_workspace_dir",
@@ -644,13 +831,13 @@ __all__ = [
     "set_user_home",
 ]
 
-# 旧平铺 checkpoint/logs 迁移在导入期执行一次：先于本包任何目录创建
+# 旧平铺 checkpoint 迁移在导入期执行一次：先于本包任何目录创建
 # 行为（_resolve_paths 的 mkdir、prepare_runtime_workspace），保证迁移
 # 目标位不被抢占。失败仅降级告警：迁移幂等，下次启动重试。
 try:
     _migrate_legacy_checkpoint_and_logs()
 except Exception:  # noqa: BLE001
     logger.warning(
-        "legacy checkpoint/logs migration failed; retried on next start",
+        "legacy checkpoint migration failed; retried on next start",
         exc_info=True,
     )

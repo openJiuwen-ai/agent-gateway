@@ -106,7 +106,7 @@ health_check:
 | --- | --- |
 | `<root>/config/config.yaml` | Gateway / channel configuration |
 | `<root>/profile/agent/sessions/` | Session data (written by the AgentServer) |
-| `<root>/logs/agent/` | Gateway, AgentServer, and combined logs |
+| `<root>/logs/gateway/` | Logs of the gateway process; the gateway package's own log handlers write under `logs/gateway/agent_gateway/` |
 | `<root>/.gateway.lock` | Workspace singleton lock |
 | `<root>/profile/gateway/cron/cron_jobs.json` | Cron job store (maintained by the gateway) |
 
@@ -116,11 +116,11 @@ Enterprise deployments mount only `<root>/profile/` on shared PVC/NFS storage; s
 paths such as `config/`, `logs/`, `auth/`, and `runtime/` stay in the flat data root and
 remain Pod-local. Do not mount the entire data root. Personal deployments use the same
 paths as ordinary directories. Runtime logs, including `context_usage.jsonl`, belong in
-`logs/agent/` and are collected through stdout in enterprise deployments.
+`logs/gateway/` and are collected through stdout in enterprise deployments.
 
 On upgrade from the earlier flat layout, known durable business directories are moved
 under `profile/`; their former paths are kept as symlinks when the platform permits.
-System directories remain in place. The unreleased intermediate `domain/infra` layout is not a supported upgrade path.
+System directories and existing logs remain in place; logs are neither moved nor linked. The unreleased intermediate `domain/infra` layout is not a supported upgrade path.
 
 ## Exit behavior
 
