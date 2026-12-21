@@ -436,10 +436,10 @@ class CronSchedulerService:
         self._lifecycle_owner_store = LifecycleOwners(_cron_lifecycle_source(store))
         self._runs: dict[str, CronRunState] = {}  # run_id -> state
         self._run_tasks: dict[str, asyncio.Task] = {}
-        # 企业版库表认领成功的 run_id -> 认领时间。推送时只放行这些，避免没抢到的机器也推结果。
-        # run_id 形如 ``<job_id>:<fire_ts>``，一趟一生、不会复用；旧条目按保留期回收，
-        # 否则每个任务每次到点都在这里留一条，进程跑得越久集合越大。
+        # 本机认领的 run_id -> 补发截止时间。企业版推送只放行这些记录。
         self._claimed_run_ids: dict[str, float] = {}
+        # 各任务提前唤醒的时长不同，认领顺序不代表到期顺序。
+        self._claim_expiries: list[tuple[float, str]] = []
         # run_id -> job_id.  A run skipped during crash recovery must stay
         # suppressed across later store reloads; otherwise a reload after the
         # boot grace period could schedule the same orphaned wake again.
@@ -2114,22 +2114,29 @@ class CronSchedulerService:
         """记下本机认领的这一趟，并顺带回收已经不可能再推送的旧记录。"""
         self._prune_claimed_run_ids()
         push_ts = self._run_id_push_ts(run_id)
-        self._claimed_run_ids[run_id] = (
+        expires_at = (
             push_ts + self._CLAIM_PUSH_GRACE_SECONDS
             if push_ts is not None
             else self._now_fn() + self._CLAIM_FALLBACK_RETENTION_SECONDS
         )
+        if self._claimed_run_ids.get(run_id) == expires_at:
+            return
+        self._claimed_run_ids[run_id] = expires_at
+        heapq.heappush(self._claim_expiries, (expires_at, run_id))
 
     def _prune_claimed_run_ids(self) -> None:
         """回收 push 与终态补发窗口都已过去的认领记录，避免 run_id 只进不出。"""
         current = self._now_fn()
-        stale = [
-            run_id
-            for run_id, expires_at in self._claimed_run_ids.items()
-            if current > expires_at
-        ]
-        for run_id in stale:
-            self._claimed_run_ids.pop(run_id, None)
+        while self._claim_expiries and self._claim_expiries[0][0] < current:
+            expires_at, run_id = heapq.heappop(self._claim_expiries)
+            # 无 push 时间的记录可续期，旧截止时间不能清掉新认领。
+            if self._claimed_run_ids.get(run_id) == expires_at:
+                del self._claimed_run_ids[run_id]
+
+        # 失效索引多于有效记录时重建，避免频繁续期使堆持续增长。
+        if len(self._claim_expiries) > 2 * len(self._claimed_run_ids):
+            self._claim_expiries = [(ts, rid) for rid, ts in self._claimed_run_ids.items()]
+            heapq.heapify(self._claim_expiries)
 
     def _push_allowed(self, run_id: str) -> bool:
         """没抢到这一趟的机器不推结果。个人版始终可以推。"""

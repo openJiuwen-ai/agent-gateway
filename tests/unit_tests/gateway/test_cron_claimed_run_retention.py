@@ -60,6 +60,26 @@ def test_claims_inside_the_push_window_are_kept(tmp_path, monkeypatch) -> None:
     assert scheduler._push_allowed("job-1:1700000000") is True
 
 
+def test_claims_expire_by_push_time_not_wake_order(tmp_path, monkeypatch) -> None:
+    """先唤醒的远期任务不能挡住同一时刻到期的两条记录，截止时刻仍可补发。"""
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    now = [1700000000.0]
+    scheduler = _scheduler(tmp_path, now)
+    later = f"monthly:{int(now[0]) + 30 * DAY}"
+    due = ("first:1700000000", "second:1700000000")
+    for run_id in (later, *due):
+        scheduler._claim_run_id(run_id)
+
+    now[0] += scheduler._CLAIM_PUSH_GRACE_SECONDS
+    scheduler._claim_run_id(later)
+    assert all(scheduler._push_allowed(run_id) for run_id in due)
+
+    now[0] += 1
+    scheduler._claim_run_id(later)
+    assert not any(scheduler._push_allowed(run_id) for run_id in due)
+    assert scheduler._push_allowed(later)
+
+
 def test_run_claimed_at_wake_survives_until_push_after_long_wake_offset(
     tmp_path, monkeypatch
 ) -> None:
@@ -100,6 +120,23 @@ def test_unparsable_run_id_falls_back_to_a_fixed_retention(tmp_path, monkeypatch
     assert "manual-run-xyz" not in scheduler._claimed_run_ids
 
 
+def test_reclaimed_fallback_run_expires_only_after_its_latest_deadline(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    now = [1700000000.0]
+    scheduler = _scheduler(tmp_path, now)
+    scheduler._claim_run_id("manual")
+    now[0] += DAY
+    scheduler._claim_run_id("manual")
+
+    now[0] += scheduler._CLAIM_FALLBACK_RETENTION_SECONDS
+    scheduler._claim_run_id(f"tick:{int(now[0])}")
+    assert scheduler._push_allowed("manual")
+
+    now[0] += 1
+    scheduler._claim_run_id(f"tick:{int(now[0])}")
+    assert not scheduler._push_allowed("manual")
+
+
 def test_repeated_claims_of_one_run_do_not_grow_the_table(tmp_path) -> None:
     """同一 run_id 重复认领只留一条。"""
     now = [1700000000.0]
@@ -109,6 +146,25 @@ def test_repeated_claims_of_one_run_do_not_grow_the_table(tmp_path) -> None:
         scheduler._claim_run_id("job-1:1700000000")
 
     assert list(scheduler._claimed_run_ids) == ["job-1:1700000000"]
+    assert len(scheduler._claim_expiries) == 1
+
+
+def test_frequent_renewals_keep_the_expiry_index_bounded(tmp_path) -> None:
+    now = [1700000000.0]
+    scheduler = _scheduler(tmp_path, now)
+    scheduler._claim_run_id("scheduled:1700000000")
+    for _ in range(100):
+        now[0] += 1
+        scheduler._claim_run_id("manual")
+
+    assert len(scheduler._claim_expiries) <= 2 * len(scheduler._claimed_run_ids) + 1
+    now[0] += scheduler._CLAIM_PUSH_GRACE_SECONDS
+    scheduler._prune_claimed_run_ids()
+    assert set(scheduler._claimed_run_ids) == {"manual"}
+    now[0] += scheduler._CLAIM_FALLBACK_RETENTION_SECONDS
+    scheduler._prune_claimed_run_ids()
+    assert not scheduler._claimed_run_ids
+    assert not scheduler._claim_expiries
 
 
 @pytest.mark.asyncio
