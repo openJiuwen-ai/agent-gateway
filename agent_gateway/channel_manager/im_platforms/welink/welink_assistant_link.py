@@ -18,8 +18,9 @@ import re
 import threading
 import time
 import uuid
-from dataclasses import dataclass, replace
+from collections import OrderedDict
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable
 
 from agent_gateway.channel_manager.im_platforms.welink.welink_assistant_send import (
@@ -212,7 +213,9 @@ class AssistantLink:
         self._heartbeat_seconds = heartbeat_seconds
         self._slot_ttl_seconds = slot_ttl_seconds
         self._commands: queue.Queue[Any] = queue.Queue()
-        self._slots: dict[str, _QaSlot] = {}
+        # Slots open under the lock on a monotonic clock and share one TTL.
+        # Keep the oldest live slot cheap to reach even after many removals.
+        self._slots: OrderedDict[str, _QaSlot] = OrderedDict()
         self._aliases: dict[tuple[str, str], str] = {}
         self._aliased_ids: set[str] = set()
         self._unclaimed: dict[_MatchKey, set[str]] = {}
@@ -530,11 +533,8 @@ class AssistantLink:
                 if slot is not None and slot.group_id == group_id:
                     return self._pop_slot_locked(canonical)
                 return None
-            matches = [slot for slot in self._slots.values() if slot.group_id == group_id]
-            if not matches:
-                return None
-            oldest = min(matches, key=lambda slot: slot.created_at)
-            return self._pop_slot_locked(oldest.message_id)
+            oldest = next((slot for slot in self._slots.values() if slot.group_id == group_id), None)
+            return self._pop_slot_locked(oldest.message_id) if oldest is not None else None
 
     def _close_slot(self, socket: Any, message_id: str, *, quiet: bool) -> None:
         with self._lock:
@@ -547,8 +547,13 @@ class AssistantLink:
 
     def _expire_slots(self, socket: Any) -> None:
         now = time.monotonic()
+        expired = []
         with self._lock:
-            expired = [key for key, slot in self._slots.items() if now - slot.created_at >= self._slot_ttl_seconds]
+            for key, slot in self._slots.items():
+                if now - slot.created_at < self._slot_ttl_seconds:
+                    break
+                expired.append(key)
+        # Pop only as each close is sent: a failed write leaves the rest for reconnect.
         for key in expired:
             logger.info("[Welink] mention session closed without a reply message_id=%s", key)
             self._close_slot(socket, key, quiet=True)
