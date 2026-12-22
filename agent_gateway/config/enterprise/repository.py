@@ -12,8 +12,6 @@ from agent_gateway.config.enterprise.catalog import (
 from agent_gateway.storage.protocols.persistent import PersistentStore
 from agent_gateway.storage.revision import POLL_REVISION_TABLES, revision_of
 
-_LIST_ALL_CAP = 10_000
-
 
 class EnterpriseRecordRepository:
     """企业配置 / 模板 / 密钥等表的通用 CRUD。
@@ -43,20 +41,6 @@ class EnterpriseRecordRepository:
     @property
     def key_fields(self) -> tuple[str, ...]:
         return self._spec.key_fields
-
-    def for_table(
-        self,
-        store_name: str,
-        *,
-        spec: EnterpriseRecordSpec | None = None,
-    ) -> EnterpriseRecordRepository:
-        """复用同一 ``PersistentStore`` 与实例 scope，访问另一张企业表。"""
-        return EnterpriseRecordRepository(
-            self._store,
-            store_name,
-            instance_id=self._instance_id,
-            spec=spec,
-        )
 
     def _scope_filters(self) -> dict[str, Any]:
         field = self._spec.scope_field
@@ -209,62 +193,6 @@ class EnterpriseRecordRepository:
         if await self.get_by_row_id(row_id) is None:
             return False
         return await self._store.delete(self._store_name, {"id": int(row_id)})
-
-    async def sync_by_business_key(
-        self,
-        records: list[dict[str, Any]],
-        *,
-        key_field: str | None = None,
-    ) -> dict[str, int]:
-        """按业务主键 upsert，并删除不在 incoming 集合中的行。
-
-        默认 ``key_field`` 取 ``spec.key_fields[0]``（如 ``policy_id`` / ``template_id``）。
-        无业务主键（单文档表）时只支持 0～1 条：有则 upsert，空列表则 delete。
-        """
-        fields = self._spec.key_fields
-        if not fields:
-            if not records:
-                existing = await self.list(limit=1)
-                deleted = 0
-                if existing:
-                    if await self.delete():
-                        deleted = 1
-                return {"synced_count": 0, "deleted_count": deleted}
-            if len(records) > 1:
-                raise ValueError(
-                    f"{self._store_name}.sync: single-document store accepts at most one record"
-                )
-            await self.upsert(records[0])
-            return {"synced_count": 1, "deleted_count": 0}
-
-        field = key_field or fields[0]
-        if field not in fields:
-            raise ValueError(
-                f"{self._store_name}.sync: key_field {field!r} not in {fields}"
-            )
-
-        incoming: set[str] = set()
-        synced = 0
-        for item in records:
-            if not isinstance(item, dict):
-                raise ValueError(f"{self._store_name}.sync records must be objects")
-            raw = str(item.get(field) or "").strip()
-            if not raw:
-                raise ValueError(f"{self._store_name}.sync record missing {field}")
-            incoming.add(raw)
-            row = dict(item)
-            row[field] = raw
-            await self.upsert(row)
-            synced += 1
-
-        deleted = 0
-        existing_rows = await self.list(limit=_LIST_ALL_CAP)
-        for row in existing_rows:
-            value = str(row.get(field) or "")
-            if value and value not in incoming:
-                if await self.delete({field: value}):
-                    deleted += 1
-        return {"synced_count": synced, "deleted_count": deleted}
 
 
 __all__ = ["EnterpriseRecordRepository"]
