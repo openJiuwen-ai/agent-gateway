@@ -15,6 +15,7 @@ from typing import Any, Mapping, Sequence
 
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
 from agent_gateway.common.http_paths import normalize_route_path
+from agent_gateway.common.protocol_methods import SKILL_UPLOAD_FINALIZE, SKILL_UPLOAD_STAGE
 from agent_gateway.common.request_method import ASSET_PUBLISH_PATHS
 
 
@@ -633,13 +634,13 @@ _SKILLS_ROUTES: tuple[WebHttpMappedRoute, ...] = (
         bind_session_param=True,
     ),
     WebHttpMappedRoute(
-        "POST", "/skills/actions/upload-stage", "skills.upload.stage",
+        "POST", "/skills/actions/upload-stage", SKILL_UPLOAD_STAGE,
         "skills", "企业版：暂存上传包并返回签名描述符",
         accept_body=True,
         bind_session_param=True,
     ),
     WebHttpMappedRoute(
-        "POST", "/skills/actions/upload-finalize", "skills.upload.finalize",
+        "POST", "/skills/actions/upload-finalize", SKILL_UPLOAD_FINALIZE,
         "skills", "企业版：按审批结果安装暂存包",
         accept_body=True,
         bind_session_param=True,
