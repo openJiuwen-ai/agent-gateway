@@ -33,7 +33,6 @@ logger = logging.getLogger(__name__)
 
 _CONFIG_MODULE_DIR = get_config_dir()
 CONFIG_YAML_PATH = get_config_file()
-SWARMFLOW_BUDGET_CONFIG_PATH = ("modes", "team", "jiuwen_team", "swarmflow_budget")
 EXTERNAL_CLI_AGENTS_CONFIG_PATH = ("modes", "team", "jiuwen_team", "external_cli_agents")
 EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH = ("modes", "team", "jiuwen_team", "external_cli_path_histories")
 EXTERNAL_TRANSPORT_CONFIG_PATH = ("modes", "team", "jiuwen_team", "external_transport")
@@ -1389,37 +1388,6 @@ def update_external_cli_agents_in_config(agents: list[str | dict[str, Any]], pub
     else:
         current.pop(EXTERNAL_TRANSPORT_CONFIG_PATH[-1], None)
 
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
-def update_swarmflow_budget_in_config(budget: str) -> None:
-    """Update ``modes.team.jiuwen_team.swarmflow_budget`` in config.yaml.
-
-    Pass an empty string or ``"none"`` to remove the budget ceiling.
-    """
-    clear_budget = not budget or budget.strip().lower() in ("none", "null")
-    if clear_budget:
-        data = load_yaml_round_trip(CONFIG_YAML_PATH)
-        current = data
-        for segment in SWARMFLOW_BUDGET_CONFIG_PATH[:-1]:
-            if segment not in current or not isinstance(current, dict):
-                return  # path doesn't exist, nothing to clear
-            current = current[segment]
-        current.pop(SWARMFLOW_BUDGET_CONFIG_PATH[-1], None)
-        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-        return
-
-    try:
-        value = int(budget)
-    except (ValueError, TypeError):
-        raise ValueError(f"swarmflow_budget must be a positive integer, got {budget!r}") from None
-    if value <= 0:
-        raise ValueError(f"swarmflow_budget must be a positive integer, got {value}")
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    for segment in SWARMFLOW_BUDGET_CONFIG_PATH[:-1]:
-        current = _ensure_config_object(current, segment, ".".join(SWARMFLOW_BUDGET_CONFIG_PATH))
-    current[SWARMFLOW_BUDGET_CONFIG_PATH[-1]] = value
     dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
