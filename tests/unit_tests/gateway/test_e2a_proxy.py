@@ -343,7 +343,7 @@ async def test_fetch_agent_unary_retries_with_new_request_id_on_duplicate() -> N
         channel_id="web",
     )
 
-    assert ok is True
+    assert ok is False
     assert payload == {"archived": 3}
     assert len(agent.request_ids) == 2
     assert agent.request_ids[0] != agent.request_ids[1]
@@ -582,3 +582,65 @@ async def test_fetch_agent_unary_forwards_reported_http_status() -> None:
 
     assert ok is False
     assert payload == {"error": "missing", "code": "NOT_FOUND", "status": 404}
+
+
+@pytest.mark.asyncio
+async def test_fetch_agent_unary_rejects_non_dict_success_payload() -> None:
+    class ListPayloadClient:
+        server_ready = True
+
+        def __init__(self, ok, payload):
+            self._ok = ok
+            self._payload = payload
+
+        async def send_request(self, envelope, *, timeout=None):
+            return type("Resp", (), {"ok": self._ok, "payload": self._payload})()
+
+    ok, payload = await fetch_agent_unary(
+        agent_client=ListPayloadClient(True, ["a", "b"]),
+        req_method=ReqMethod.PROJECT_SESSIONS_ARCHIVE,
+        params={},
+        session_id=None,
+        user_id="u1",
+        channel_id="web",
+    )
+    assert ok is False
+    assert payload.get("error")
+    assert payload.get("code") == "BAD_REQUEST"
+
+    ok, payload = await fetch_agent_unary(
+        agent_client=ListPayloadClient(True, None),
+        req_method=ReqMethod.PROJECT_SESSIONS_ARCHIVE,
+        params={},
+        session_id=None,
+        user_id="u1",
+        channel_id="web",
+    )
+    assert ok is True
+    assert payload == {}
+
+
+    for bad in ("nope", 3, 1.5, True):
+        ok, payload = await fetch_agent_unary(
+            agent_client=ListPayloadClient(True, bad),
+            req_method=ReqMethod.PROJECT_SESSIONS_ARCHIVE,
+            params={},
+            session_id=None,
+            user_id="u1",
+            channel_id="web",
+        )
+        assert ok is False, bad
+        assert payload.get("code") == "BAD_REQUEST"
+
+    ok, payload = await fetch_agent_unary(
+        agent_client=ListPayloadClient(False, ["nope"]),
+        req_method=ReqMethod.PROJECT_SESSIONS_ARCHIVE,
+        params={},
+        session_id=None,
+        user_id="u1",
+        channel_id="web",
+    )
+    assert ok is False
+    assert isinstance(payload, dict)
+    assert payload.get("error")
+    assert payload.get("code")
