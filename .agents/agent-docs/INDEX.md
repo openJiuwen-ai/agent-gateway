@@ -39,6 +39,7 @@ generated: true
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2](#module-extensions_v2) |
 | [extensions_v2/handler_ops](#module-extensions_v2-handler_ops) |
+| [heartbeat](#module-heartbeat) |
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
@@ -305,6 +306,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
+
+<a id="module-heartbeat"></a>
+
+## heartbeat
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_1312_heartbeat-job-request](features/F_20261222_1312_heartbeat-job-request.md) | F | Heartbeat 代理统一按任务 ID 组装请求 | mingo007 | 无独立 D：单模块内部去重，保留现有代理接口、请求字段和异常语义。 |
 
 <a id="module-hooks"></a>
 
