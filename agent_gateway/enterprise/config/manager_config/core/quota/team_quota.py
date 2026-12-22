@@ -17,8 +17,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.exc import DataError
 
-from agent_gateway.common.match_expr import coerce_match_expr
-from agent_gateway.config.enterprise.expressions import matches, validate_match_expr
+from agent_gateway.config.enterprise.expressions import validate_match_expr
 from agent_gateway.enterprise.db.team_store_actor import (
     fetch_all,
     get_team_store_actor,
@@ -29,11 +28,10 @@ from agent_gateway.enterprise.db.team_store_actor import (
     upsert_policy_sql,
     use_shared_team_store,
 )
-from agent_gateway.enterprise.policy_selection import (
-    expr_mentions_bot,
-    is_org_policy,
-    is_unconditional_match,
-    policy_rank,
+from agent_gateway.enterprise.team_quota_selection import (
+    QuotaLimits,
+    select_limits as _select_limits,
+    select_org_limit as _select_org_limit,
 )
 
 from ...schemas.quota_schemas import INT32_MAX, INT32_MIN, TeamQuotaPolicyUpsertRequest
@@ -42,8 +40,6 @@ KIND_TEAM_CREATE = "team_create"
 KIND_TEAMMATE_SPAWN = "teammate_spawn"
 STATUS_COMMITTED = "committed"
 STATUS_RESERVED = "reserved"
-DEFAULT_MAX_TEAMS_PER_USER = 5
-DEFAULT_MAX_TEAMMATES_PER_TEAM = 5
 DEFAULT_LEADER_MEMBER_NAME = "team-leader"
 
 #: Team statuses that still hold quota. Mirrors the AgentServer control-store
@@ -68,118 +64,8 @@ class OwnerIdentity:
     bot_id: str
 
 
-@dataclass
-class QuotaLimits:
-    max_teams_per_user: int
-    max_teammates_per_team: int
-    default_teams: int = DEFAULT_MAX_TEAMS_PER_USER
-    default_teammates: int = DEFAULT_MAX_TEAMMATES_PER_TEAM
-    policy_id: str = ""
-    # 0 表示组织团队总数不设限。
-    max_teams_per_org: int = 0
-    default_org_teams: int = 0
-
-
 def _clean(value: Any) -> str:
     return str(value or "").strip()
-
-
-def _org_limit_value(row: dict[str, Any]) -> int:
-    raw = row.get("max_teams_per_org")
-    if raw is None or raw == "":
-        return 0
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return 0
-    return 0 if value < 0 else min(value, 1000)
-
-
-def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> QuotaLimits:
-    ident = {
-        "user_id": identity.user_id,
-        "group_id": identity.group_id,
-        "bot_id": identity.bot_id,
-    }
-    default_teams = DEFAULT_MAX_TEAMS_PER_USER
-    default_teammates = DEFAULT_MAX_TEAMMATES_PER_TEAM
-    for row in policies:
-        if bool(row.get("enabled", True)) and is_unconditional_match(
-            row.get("match_expr")
-        ):
-            default_teams = max(1, int(row.get("max_teams_per_user") or default_teams))
-            default_teammates = max(
-                1, int(row.get("max_teammates_per_team") or default_teammates)
-            )
-            break
-    hits: list[dict[str, Any]] = []
-    for row in policies:
-        if not bool(row.get("enabled", True)):
-            continue
-        try:
-            if matches(coerce_match_expr(row.get("match_expr")), ident):
-                hits.append(row)
-        except Exception:  # noqa: BLE001 - 单条策略非法不应影响整体用量
-            continue
-    if not hits:
-        return QuotaLimits(
-            max_teams_per_user=default_teams,
-            max_teammates_per_team=default_teammates,
-            default_teams=default_teams,
-            default_teammates=default_teammates,
-        )
-    hits.sort(key=policy_rank, reverse=True)
-    top = hits[0]
-    limits = QuotaLimits(
-        max_teams_per_user=max(1, int(top.get("max_teams_per_user") or default_teams)),
-        max_teammates_per_team=max(
-            1, int(top.get("max_teammates_per_team") or default_teammates)
-        ),
-        default_teams=default_teams,
-        default_teammates=default_teammates,
-        policy_id=_clean(top.get("policy_id")),
-    )
-    # 把命中策略的 Z 暴露给调用方，用于无组织级策略时回落。含 bot_id 的
-    # agent 级策略不参与回落，避免单 agent 约束被放大为全组织上限。
-    if not expr_mentions_bot(top.get("match_expr")):
-        limits.max_teams_per_org = _org_limit_value(top)
-    return limits
-
-
-def _select_org_limit(
-    policies: list[dict[str, Any]], group_id: str
-) -> tuple[int, int, bool]:
-    """返回 ``(limit, default, found)``；0 表示不限制。
-
-    ``found`` 为 False 仅当没有任何启用的组织级策略匹配本 group；调用方据
-    此决定是否回落到用户策略 Z。显式设 Z=0 的组织策略为 ``found`` 且
-    ``limit == 0``，显式"不限制"被原样保留，不会被回落反向收紧。
-    """
-    default_org = 0
-    for row in policies:
-        if not bool(row.get("enabled", True)):
-            continue
-        expr = row.get("match_expr")
-        if not is_unconditional_match(expr) or not is_org_policy(expr):
-            continue
-        default_org = _org_limit_value(row)
-        break
-    ident = {"user_id": "", "group_id": group_id, "bot_id": ""}
-    hits: list[dict[str, Any]] = []
-    for row in policies:
-        if not bool(row.get("enabled", True)) or not is_org_policy(
-            row.get("match_expr")
-        ):
-            continue
-        try:
-            if matches(coerce_match_expr(row.get("match_expr")), ident):
-                hits.append(row)
-        except Exception:  # noqa: BLE001 - 单条策略非法不应影响整体用量
-            continue
-    if not hits:
-        return default_org, default_org, False
-    hits.sort(key=policy_rank, reverse=True)
-    return _org_limit_value(hits[0]), default_org, True
 
 
 def _row_occupies(row: dict[str, Any], now: float) -> bool:
