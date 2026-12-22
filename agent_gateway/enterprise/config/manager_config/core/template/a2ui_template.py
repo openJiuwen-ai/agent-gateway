@@ -24,7 +24,7 @@ from ...schemas.a2ui_fields import (
 from ...schemas.template_schemas import A2UITemplateUpdateRequest
 from .persistence import (
     apply_template_update,
-    delete_template_row,
+    delete_template_via_service,
     get_template_row,
     upsert_template_row,
 )
@@ -136,12 +136,4 @@ class A2UITemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        if template_id is None:
-            raise ValueError("a2ui_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        await delete_template_row(repo, tid)
-        logger.info(
-            "[ManagerConfigReceiver] a2ui_templates delete template_id=%s",
-            tid,
-        )
+        await delete_template_via_service(_TABLE, template_id, logger=logger)
