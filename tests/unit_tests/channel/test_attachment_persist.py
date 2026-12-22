@@ -320,6 +320,23 @@ def test_legacy_single_user_keeps_file_service_local_persistence():
 
 
 @pytest.mark.asyncio
+async def test_rebinding_attachment_hook_reselects_guard_for_new_client():
+    from agent_gateway.channel_manager.channel_manager import ChannelManager
+
+    handler = _FakeMessageHandlerWithClient(agent_client=object())
+    original_guard = MagicMock()
+    manager = ChannelManager(handler, im_attachment_guard=original_guard)
+    channel = _FakePersistChannel()
+    manager._try_wire_file_persist_hook(channel)
+
+    handler.agent_client = SimpleNamespace(managed_routing=True)
+    manager._try_wire_file_persist_hook(channel)
+    with pytest.raises(RuntimeError, match="authenticated AgentOS user_id"):
+        await channel.hook(b"x", "images", "a.png")
+    original_guard.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_agentos_attachment_never_falls_back_to_gateway_workspace():
     """缺少 IM user_id 路由键时必须失败，不能写 Gateway 本地目录。
 
