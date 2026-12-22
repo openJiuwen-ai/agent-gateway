@@ -18,6 +18,7 @@ generated: true
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
+| [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/web](#module-channel_manager-web) |
@@ -78,6 +79,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261219_1411_welink-mention-lookup](F_20261219_1411_welink-mention-lookup.md) | F | WeLink 历史消息按群、发送者和正文匹配待回复任务 | mingo007 | 无独立 D：单渠道内部查询优化，保持既有消息关联规则及投递协议。 |
 | [F_20261219_2017_welink-inbound-media](F_20261219_2017_welink-inbound-media.md) | F | 将 WeLink 入站附件下载与文件校验移出事件循环 | mingo007 | 无独立 D：只调整 WeLink 入站附件的内部 I/O 调度和文件选择，不改 CLI、消息协议或游标提交规则。 |
+
+<a id="module-channel_manager-im_platforms-xiaoyi"></a>
+
+## channel_manager/im_platforms/xiaoyi
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_0046_xiaoyi-orphaned-helpers](F_20261223_0046_xiaoyi-orphaned-helpers.md) | F | 删除 XiaoYi 适配器里无调用方的响应构造与图片提取代码 | mingo007 | 无独立 D：纯删除无调用方代码，不改任何在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-channel_manager-protocol-acp"></a>
 
