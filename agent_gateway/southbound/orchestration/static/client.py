@@ -36,6 +36,10 @@ from agent_gateway.southbound.orchestration.static.router import (
 
 logger = logging.getLogger(__name__)
 
+# Operation params a cancel handler needs to tell requests apart and locate
+# targets; ``CancelInput`` cannot carry them, so the trusted context keeps them.
+_CANCEL_OPERATION_PARAMS = ("intent", "mode", "target_request_id", "target_team_id", "wait_for_stop")
+
 
 def _handshake_status(exc: InvalidHandshake) -> int | None:
     """Read the HTTP status from either WebSocket client implementation."""
@@ -268,14 +272,20 @@ class StaticAgentClient(SouthboundAgentClient):
 
         response = None
         native_result = None
+        native_called = False
+        native_error: BaseException | None = None
         source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
         initial_run_id = source_params.get("run_id")
         initial_reason = str(source_params.get("reason") or "")
 
-        async def native(current):
+        async def execute_native(current):
             nonlocal response, native_result
             params_changed = current.run_id != initial_run_id or current.reason != initial_reason
             if params_changed:
+                if current.run_id is not None and not isinstance(current.run_id, str):
+                    return Rejected("INVALID_ARGUMENT", "run_id must be a string")
+                if not isinstance(current.reason, str):
+                    return Rejected("INVALID_ARGUMENT", "reason must be a string")
                 params = deepcopy(source_params)
                 if current.run_id != initial_run_id:
                     if current.run_id is None:
@@ -284,11 +294,9 @@ class StaticAgentClient(SouthboundAgentClient):
                         params["run_id"] = current.run_id
                 if current.reason != initial_reason:
                     params["reason"] = current.reason
-                if "session_id" in params:
-                    params["session_id"] = current.context.session_id
-                rewritten = replace(envelope, session_id=current.context.session_id, params=params)
-            elif current.context.session_id != envelope.session_id:
-                rewritten = replace(envelope, session_id=current.context.session_id)
+                # The pinned context cannot change the session, so the envelope
+                # session and its params are not rewritten here.
+                rewritten = replace(envelope, params=params)
             else:
                 rewritten = envelope
             response = await self._send_fixed_request(rewritten, timeout=timeout)
@@ -296,25 +304,59 @@ class StaticAgentClient(SouthboundAgentClient):
             if not response.ok or payload.get("success") is False:
                 native_result = Rejected(str(payload.get("code") or "CANCEL_REJECTED"),
                                          str(payload.get("error") or "cancel rejected"))
+            # AgentServer does not currently return these two keys.
             elif payload.get("already_terminal"):
                 native_result = AlreadyTerminal(current.run_id)
             elif payload.get("not_found"):
                 native_result = CancelNotFound(current.run_id)
             else:
-                native_result = Cancelled(({"session_id": current.context.session_id,
-                                            "run_id": current.run_id},))
+                # A queued or unconfirmed stop stays visible to handlers.
+                native_result = Cancelled(({
+                    "session_id": current.context.session_id,
+                    "run_id": current.run_id,
+                    "queued": payload.get("queued") is True,
+                    "stop_confirmed": payload.get("stop_confirmed"),
+                    "outcome": payload.get("outcome"),
+                },))
             return native_result
 
-        result = await invoke_business(
-            "gateway.southbound_cancel",
-            CancelInput(BusinessContext(protocol="e2a", phase="southbound_cancel",
-                                        session_id=envelope.session_id),
-                        source="static_router", request_id=str(envelope.request_id or ""),
-                        run_id=initial_run_id, reason=initial_reason),
-            native,
+        async def native(current):
+            nonlocal native_result, native_called, native_error
+            if native_called:
+                # ``ops.gateway.cancel`` bypasses the runtime result cache, so a
+                # second native call would send a second cancel to AgentServer.
+                if native_error is not None:
+                    raise native_error
+                return native_result
+            native_called = True
+            try:
+                native_result = await execute_native(current)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            native_error = None
+            return native_result
+
+        value = CancelInput(
+            BusinessContext(protocol=str(envelope.channel or "e2a"), phase="southbound_cancel",
+                            principal_id=str(envelope.user_id or "").strip() or None,
+                            session_id=envelope.session_id,
+                            attributes={key: source_params[key] for key in _CANCEL_OPERATION_PARAMS
+                                        if key in source_params}),
+            source="static_router", request_id=str(envelope.request_id or ""),
+            run_id=initial_run_id, reason=initial_reason,
         )
+        if self._is_cancel_intent(envelope):
+            result = await invoke_business("gateway.southbound_cancel", value, native)
+        else:
+            # Pause, resume, supplement and organization stop reuse
+            # chat.interrupt with their own operation params: they never
+            # become a cancel event and keep the plain native path.
+            result = await native(value)
         if result is native_result and response is not None:
             return response
+        if not isinstance(result, (Cancelled, AlreadyTerminal, CancelNotFound, Rejected)):
+            result = Rejected("INVALID_ARGUMENT", "unsupported cancel result")
         if isinstance(result, Rejected):
             return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
                                  ok=False, payload={"code": result.code, "error": result.message})
@@ -324,10 +366,37 @@ class StaticAgentClient(SouthboundAgentClient):
             payload["already_terminal"] = True
         elif isinstance(result, CancelNotFound):
             payload["not_found"] = True
-        elif isinstance(result, Cancelled):
-            payload["cancelled_runs"] = list(result.targets)
+        else:
+            targets = result.targets
+            if not isinstance(targets, (list, tuple)) or not all(isinstance(target, Mapping) for target in targets):
+                return AgentResponse(request_id=str(envelope.request_id or ""),
+                                     channel_id=str(envelope.channel or ""), ok=False,
+                                     payload={"code": "INVALID_ARGUMENT", "error": "invalid cancel targets"})
+            payload["cancelled_runs"] = [dict(target) for target in targets]
+        # A rewritten result keeps the AgentServer verdict so downstream consumers
+        # can still confirm the stop.
+        verdict = response.payload if response is not None and isinstance(response.payload, Mapping) else {}
+        for key in ("intent", "target_request_id", "stop_confirmed", "work_stopped",
+                    "outcome", "message", "has_active_task", "resumable"):
+            if key in verdict:
+                payload[key] = verdict[key]
         return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
                              ok=True, payload=payload)
+
+    @staticmethod
+    def _is_cancel_intent(envelope: E2AEnvelope) -> bool:
+        """Only a plain cancel request may enter ``gateway.southbound_cancel``.
+
+        Pause, resume, supplement and organization stop reuse the same
+        chat.interrupt protocol and keep their own operation params.
+        """
+        params = envelope.params if isinstance(envelope.params, Mapping) else {}
+        if params.get("organization_owner_stop") is True or params.get("organization_stop") is True:
+            return False
+        intent = params.get("intent")
+        if intent is None:
+            return True
+        return isinstance(intent, str) and intent.strip().lower() == "cancel"
 
     async def _send_request_stream_native(self, envelope: E2AEnvelope) -> AsyncIterator[AgentResponseChunk]:
         async with (
