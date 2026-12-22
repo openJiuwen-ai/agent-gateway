@@ -13,9 +13,9 @@ from agent_gateway.config.enterprise.tables.template_models import (
 )
 
 from ...infrastructure.repository_access import require_enterprise_repository
-from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import PermissionsTemplateUpdateRequest
 from .persistence import (
+    apply_template_update,
     delete_template_row,
     get_template_row,
     upsert_template_row,
@@ -41,25 +41,15 @@ async def update_permissions_template(
     *,
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    tid = normalize_template_id(template_id)
-    row = existing if existing is not None else await get_template_row(repo, tid)
-    if row is None:
-        return None
+    def _normalize_updates(updates: dict[str, Any]) -> None:
+        if "template_name" in updates and updates["template_name"] is not None:
+            updates["template_name"] = updates["template_name"].strip()
+        if "body" in updates and updates["body"] is not None:
+            updates["body"] = _normalize_body(updates["body"])
 
-    updates = request.model_dump(exclude_unset=True)
-    if "template_name" in updates and updates["template_name"] is not None:
-        updates["template_name"] = updates["template_name"].strip()
-    if "body" in updates and updates["body"] is not None:
-        updates["body"] = _normalize_body(updates["body"])
-
-    if not updates:
-        raise ValueError("请求未包含任何可更新的业务字段")
-
-    updates["updated_at"] = utc_now()
-    updated = await repo.update({"template_id": tid}, updates)
-    if updated is None:
-        return None
-    return {"template_id": str(updated.get("template_id", tid))}
+    return await apply_template_update(
+        repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
+    )
 
 
 def _build_row_from_template(
