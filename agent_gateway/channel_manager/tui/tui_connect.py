@@ -950,34 +950,42 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
         return None, 0
 
-    async def _session_rewind(ws, req_id, params, session_id, user_id=None):
-        """session.rewind: E2A → AgentServer（权威写入者），不可达即报错."""
-        from e2a.message import ReqMethod
-
+    async def _resolve_rewind_target(ws, req_id, params, session_id):
+        """校验并解析回退目标（session + turn）；失败时已回 BAD_REQUEST 响应并返回 None。"""
         if not isinstance(params, dict):
             await channel.send_response(
                 ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST"
             )
-            return
+            return None
         target_sid = str(params.get("session_id") or session_id or "").strip()
         turn_index = params.get("turn_index")
         if not target_sid:
             await channel.send_response(
                 ws, req_id, ok=False, error="session_id is required", code="BAD_REQUEST"
             )
-            return
+            return None
         if turn_index is None:
             await channel.send_response(
                 ws, req_id, ok=False, error="turn_index is required", code="BAD_REQUEST"
             )
-            return
+            return None
         try:
             turn_index = int(turn_index)
         except (ValueError, TypeError):
             await channel.send_response(
                 ws, req_id, ok=False, error="turn_index must be an integer", code="BAD_REQUEST"
             )
+            return None
+        return target_sid, turn_index
+
+    async def _session_rewind(ws, req_id, params, session_id, user_id=None):
+        """session.rewind: E2A → AgentServer（权威写入者），不可达即报错."""
+        from e2a.message import ReqMethod
+
+        target = await _resolve_rewind_target(ws, req_id, params, session_id)
+        if target is None:
             return
+        target_sid, turn_index = target
 
         await _forward_rewind_e2a(
             ForwardRewindE2AParams(
@@ -1013,30 +1021,10 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         """session.rewind_and_restore: E2A → AgentServer（权威写入者），不可达即报错."""
         from e2a.message import ReqMethod
 
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST"
-            )
+        target = await _resolve_rewind_target(ws, req_id, params, session_id)
+        if target is None:
             return
-        target_sid = str(params.get("session_id") or session_id or "").strip()
-        turn_index = params.get("turn_index")
-        if not target_sid:
-            await channel.send_response(
-                ws, req_id, ok=False, error="session_id is required", code="BAD_REQUEST"
-            )
-            return
-        if turn_index is None:
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index is required", code="BAD_REQUEST"
-            )
-            return
-        try:
-            turn_index = int(turn_index)
-        except (ValueError, TypeError):
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index must be an integer", code="BAD_REQUEST"
-            )
-            return
+        target_sid, turn_index = target
 
         await _forward_rewind_e2a(
             ForwardRewindE2AParams(
@@ -1054,30 +1042,10 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         """session.restore_files: 仅恢复文件，不截断对话；不可达即报错."""
         from e2a.message import ReqMethod
 
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST"
-            )
+        target = await _resolve_rewind_target(ws, req_id, params, session_id)
+        if target is None:
             return
-        target_sid = str(params.get("session_id") or session_id or "").strip()
-        turn_index = params.get("turn_index")
-        if not target_sid:
-            await channel.send_response(
-                ws, req_id, ok=False, error="session_id is required", code="BAD_REQUEST"
-            )
-            return
-        if turn_index is None:
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index is required", code="BAD_REQUEST"
-            )
-            return
-        try:
-            turn_index = int(turn_index)
-        except (ValueError, TypeError):
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index must be an integer", code="BAD_REQUEST"
-            )
-            return
+        target_sid, turn_index = target
         forward_params = dict(params)
         forward_params["session_id"] = target_sid
         forward_params["turn_index"] = turn_index
@@ -1088,31 +1056,11 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
     async def _command_rewind_compact(ws, req_id, params, session_id, user_id=None):
         """command.rewind_compact: LLM 摘要(E2A→AgentServer) + 截断 + 记录写入(AgentServer E2A)。"""
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST"
-            )
+        target = await _resolve_rewind_target(ws, req_id, params, session_id)
+        if target is None:
             return
-        target_sid = str(params.get("session_id") or session_id or "").strip()
-        turn_index = params.get("turn_index")
+        target_sid, turn_index = target
         direction = str(params.get("direction") or "from").strip()
-        if not target_sid:
-            await channel.send_response(
-                ws, req_id, ok=False, error="session_id is required", code="BAD_REQUEST"
-            )
-            return
-        if turn_index is None:
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index is required", code="BAD_REQUEST"
-            )
-            return
-        try:
-            turn_index = int(turn_index)
-        except (ValueError, TypeError):
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index must be an integer", code="BAD_REQUEST"
-            )
-            return
         if direction not in ("from", "up_to"):
             await channel.send_response(
                 ws, req_id, ok=False, error="direction must be 'from' or 'up_to'", code="BAD_REQUEST"
