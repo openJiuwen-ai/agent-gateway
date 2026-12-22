@@ -14,6 +14,7 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 SINGLE_INSTANCE_ID = "local"
+DEFAULT_RETENTION_DAYS = 90
 _TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSE_VALUES = frozenset({"0", "false", "no", "off", ""})
 
@@ -32,6 +33,8 @@ class ArchiveSettings:
     max_pending_records: int = 20000
     max_pending_bytes: int = 128 * 1024 * 1024
     disk_soft_limit_bytes: int = 1024 * 1024 * 1024
+    # 归档文件保留多少天：写入日期超过这么多天的文件自动删除，0 表示不自动删除。
+    retention_days: int = DEFAULT_RETENTION_DAYS
 
 
 def get_archive_directory() -> Path:
@@ -66,6 +69,9 @@ def load_archive_settings(config: dict[str, Any] | None = None) -> ArchiveSettin
         ),
         disk_soft_limit_bytes=_as_number(
             archive, "disk_soft_limit_bytes", default=1024 * 1024 * 1024, integer=True
+        ),
+        retention_days=_as_number(
+            archive, "retention_days", default=DEFAULT_RETENTION_DAYS, minimum=0, integer=True
         ),
     )
 

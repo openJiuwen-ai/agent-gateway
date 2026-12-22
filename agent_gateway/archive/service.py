@@ -12,12 +12,19 @@ import time
 from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from agent_gateway.archive.settings import ArchiveSettings
 from agent_gateway.archive.source import ArchiveSource
 from agent_gateway.archive.store_base import ArchiveStoreBackend
-from agent_gateway.archive.types import ArchiveRecord, canonical_json, finalize
+from agent_gateway.archive.types import (
+    ArchiveFilter,
+    ArchiveRecord,
+    ArchiveStats,
+    canonical_json,
+    finalize,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +87,7 @@ class RetentionArchive:
         self._backpressured = False
         self._storage_bytes = 0
         self._storage_over_limit = False
+        self._expired_removed = 0
         self._collected = 0
         self._written = 0
         self._changed_while_written = 0
@@ -106,6 +114,8 @@ class RetentionArchive:
             "backpressured": self._backpressured,
             "storage_bytes": self._storage_bytes,
             "storage_over_soft_limit": self._storage_over_limit,
+            "retention_days": self._settings.retention_days,
+            "expired_records_removed": self._expired_removed,
         }
 
     # ---- 生命周期
@@ -121,9 +131,10 @@ class RetentionArchive:
         self._task = asyncio.create_task(self._scan_loop(), name="archive-scan")
         self._usage_task = asyncio.create_task(self._usage_loop(), name="archive-usage")
         logger.info(
-            "[Archive] started scan_interval=%.2fs batch_size=%d location=%s",
+            "[Archive] started scan_interval=%.2fs batch_size=%d retention_days=%d location=%s",
             self._settings.scan_interval,
             self._settings.batch_size,
+            self._settings.retention_days,
             getattr(self._store, "directory", type(self._store).__name__),
         )
 
@@ -193,13 +204,22 @@ class RetentionArchive:
                 await asyncio.sleep(1.0)
 
     async def _usage_loop(self) -> None:
-        """定时查看存储占用，超过软上限时告警。"""
+        """定时查看存储占用：先删除超过保留天数的归档，占用仍然超过软上限时告警。"""
         while True:
-            try:
-                stats = await asyncio.to_thread(self._store.stats)
-            except Exception:  # noqa: BLE001 - 查不到占用不影响写入
-                logger.warning("[Archive] storage usage check failed", exc_info=True)
-            else:
+            stats = await self._read_stats()
+            if stats is not None:
+                removed = await self._purge_expired()
+                if removed:
+                    files_before = stats.files
+                    # 删除之后重新读一次占用，告警和统计都按删除之后的大小算。
+                    stats = await self._read_stats() or stats
+                    logger.info(
+                        "[Archive] removed %d expired archive record(s) in %d file(s); "
+                        "retention_days=%d",
+                        removed,
+                        max(files_before - stats.files, 0),
+                        self._settings.retention_days,
+                    )
                 self._storage_bytes = stats.bytes
                 self._storage_over_limit = (
                     stats.bytes >= self._settings.disk_soft_limit_bytes
@@ -207,11 +227,49 @@ class RetentionArchive:
                 if self._storage_over_limit:
                     logger.warning(
                         "[Archive] archive storage uses %d bytes, above the soft limit "
-                        "of %d bytes; nothing is deleted automatically",
+                        "of %d bytes; %s",
                         stats.bytes,
                         self._settings.disk_soft_limit_bytes,
+                        self._over_limit_hint(),
                     )
             await asyncio.sleep(_USAGE_CHECK_INTERVAL_SECONDS)
+
+    async def _read_stats(self) -> ArchiveStats | None:
+        try:
+            return await asyncio.to_thread(self._store.stats)
+        except Exception:  # noqa: BLE001 - 查不到占用不影响写入
+            logger.warning("[Archive] storage usage check failed", exc_info=True)
+            return None
+
+    async def _purge_expired(self) -> int:
+        """删除写入日期早于保留天数的归档，返回删除的记录数。
+
+        保留天数为 0 时不删除。清理只针对以往日期的整个文件，当天的文件不动；
+        文件后端清理时持有文件锁，和同时运行的运维命令不会互相破坏。
+        """
+        days = int(self._settings.retention_days)
+        if days <= 0:
+            return 0
+        cutoff = datetime.fromtimestamp(self._now_fn(), tz=timezone.utc).date() - timedelta(
+            days=days
+        )
+        try:
+            removed = await asyncio.to_thread(
+                self._store.purge, ArchiveFilter(written_before=cutoff)
+            )
+        except Exception:  # noqa: BLE001 - 清理失败不影响写入，下一个周期再试
+            logger.warning(
+                "[Archive] removing archive files written before %s failed", cutoff, exc_info=True
+            )
+            return 0
+        self._expired_removed += removed
+        return removed
+
+    def _over_limit_hint(self) -> str:
+        days = int(self._settings.retention_days)
+        if days > 0:
+            return f"archive files written more than {days} day(s) ago are removed automatically"
+        return "nothing is deleted automatically"
 
     # ---- 收集、写入、释放
 

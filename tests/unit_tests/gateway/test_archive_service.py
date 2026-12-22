@@ -5,7 +5,10 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -20,7 +23,7 @@ from agent_gateway.archive import (
 )
 from agent_gateway.archive import settings as archive_settings
 from agent_gateway.archive.json_store import JsonFileArchiveStore
-from agent_gateway.archive.types import finalize
+from agent_gateway.archive.types import canonical_json, finalize
 
 DAY = 1_800_000_000.0
 
@@ -461,6 +464,7 @@ def test_settings_default_to_enabled_with_the_file_backend() -> None:
     assert settings.max_pending_records == 20000
     assert settings.max_pending_bytes == 128 * 1024 * 1024
     assert settings.disk_soft_limit_bytes == 1024 * 1024 * 1024
+    assert settings.retention_days == 90
 
 
 def test_settings_are_read_from_gateway_archive_with_environment_style_values() -> None:
@@ -475,6 +479,7 @@ def test_settings_are_read_from_gateway_archive_with_environment_style_values() 
                     "scan_interval": "2",
                     "batch_size": "128",
                     "body_max_bytes": "1024",
+                    "retention_days": "30",
                 }
             }
         }
@@ -486,16 +491,18 @@ def test_settings_are_read_from_gateway_archive_with_environment_style_values() 
     assert settings.scan_interval == 2.0
     assert settings.batch_size == 128
     assert settings.body_max_bytes == 1024
+    assert settings.retention_days == 30
 
 
 def test_invalid_settings_fall_back_to_their_defaults() -> None:
     settings = load_archive_settings(
-        {"gateway": {"archive": {"batch_size": "many", "flush_interval": -1, "enabled": "maybe"}}}
+        {"gateway": {"archive": {"batch_size": "many", "flush_interval": -1, "enabled": "maybe", "retention_days": -1}}}
     )
 
     assert settings.batch_size == 64
     assert settings.flush_interval == 0.5
     assert settings.enabled is True
+    assert settings.retention_days == 90
 
 
 def test_an_unimplemented_backend_is_rejected_instead_of_falling_back_to_files() -> None:
@@ -569,3 +576,121 @@ async def test_written_records_can_be_read_by_another_process(tmp_path) -> None:
         assert record.instance_id == "gw-1"
         assert record.content_hash
         assert record.archived_at > 0
+
+
+# ---- 自动清理
+
+
+def _day(offset: float) -> str:
+    """相对 ``DAY`` 的一个 UTC 日期，用作归档文件名。"""
+    moment = datetime.fromtimestamp(DAY, tz=timezone.utc) + timedelta(days=offset)
+    return moment.strftime("%Y%m%d")
+
+
+def _write_day_files(directory: Path, *days: str) -> Path:
+    """在归档目录里造出指定日期的文件，每个文件一条记录。"""
+    target = directory / "cron_run" / "retired-instance"
+    target.mkdir(parents=True)
+    for day in days:
+        record = finalize(_record(f"run-{day}", namespace="cron.run"), body_max_bytes=64 * 1024)
+        (target / f"{day}.jsonl").write_text(
+            canonical_json(record.to_dict()) + "\n", encoding="utf-8"
+        )
+    return target
+
+
+def _file_archive(directory: Path, now: list[float], **overrides) -> RetentionArchive:
+    """接真实文件后端的归档组件，时钟和文件后端共用。"""
+    store = JsonFileArchiveStore(directory, writer_instance_id="gw-1", now_fn=lambda: now[0])
+    return RetentionArchive(
+        store,
+        _settings(dir=str(directory), **overrides),
+        instance_id="gw-1",
+        now_fn=lambda: now[0],
+    )
+
+
+async def test_archive_files_older_than_the_retention_are_deleted_automatically(
+    tmp_path,
+) -> None:
+    """默认保留 90 天：写入日期更早的文件在占用检查时被删除，其余文件保留。"""
+    now = [DAY]
+    target = _write_day_files(tmp_path, _day(-91), _day(-90), _day(-1), _day(0))
+    archive = _file_archive(tmp_path, now)
+
+    async with _started(archive):
+        await _wait_for(lambda: archive.stats()["expired_records_removed"] == 1)
+
+    # 目录返回文件的顺序因文件系统而异，按名称排序之后再比较。
+    assert sorted(path.name for path in target.iterdir()) == [
+        f"{_day(-90)}.jsonl",
+        f"{_day(-1)}.jsonl",
+        f"{_day(0)}.jsonl",
+    ]
+
+
+async def test_the_retention_can_be_set_in_days(tmp_path) -> None:
+    """保留天数可以配置：保留 30 天时，写入日期在 30 天之前的文件被删除。"""
+    now = [DAY]
+    target = _write_day_files(tmp_path, _day(-31), _day(-30))
+    archive = _file_archive(tmp_path, now, retention_days=30)
+
+    async with _started(archive):
+        await _wait_for(lambda: archive.stats()["expired_records_removed"] == 1)
+
+    assert [path.name for path in target.iterdir()] == [f"{_day(-30)}.jsonl"]
+
+
+async def test_automatic_cleanup_is_off_when_the_retention_is_zero(tmp_path) -> None:
+    """保留天数设为 0 时不自动删除。"""
+    now = [DAY]
+    target = _write_day_files(tmp_path, _day(-400))
+    archive = _file_archive(tmp_path, now, retention_days=0)
+
+    async with _started(archive):
+        await _wait_for(lambda: archive.stats()["storage_bytes"] > 0)
+
+    assert [path.name for path in target.iterdir()] == [f"{_day(-400)}.jsonl"]
+    assert archive.stats()["expired_records_removed"] == 0
+
+
+async def test_a_failed_cleanup_does_not_stop_the_usage_check(caplog) -> None:
+    """清理失败只告警，占用检查照常进行。"""
+
+    class FailingPurgeStore(MemoryStore):
+        def purge(self, flt=None) -> int:
+            raise OSError(13, "Permission denied")
+
+    archive = RetentionArchive(
+        FailingPurgeStore(), _settings(), instance_id="gw-1", now_fn=lambda: DAY
+    )
+
+    with caplog.at_level(logging.WARNING, logger="agent_gateway.archive.service"):
+        async with _started(archive):
+            await _wait_for(lambda: "removing archive files written before" in caplog.text)
+
+            assert archive._usage_task is not None and not archive._usage_task.done()
+
+
+async def test_the_soft_limit_warning_says_whether_old_files_are_removed(caplog) -> None:
+    """超过软上限时的告警说明归档会不会自动删除。"""
+
+    class LargeStore(MemoryStore):
+        def stats(self, *, with_records: bool = False) -> ArchiveStats:
+            return ArchiveStats(location="memory", files=9, bytes=2 * 1024 * 1024 * 1024)
+
+    with caplog.at_level(logging.WARNING, logger="agent_gateway.archive.service"):
+        for retention_days, hint in (
+            (90, "are removed automatically"),
+            (0, "nothing is deleted automatically"),
+        ):
+            archive = RetentionArchive(
+                LargeStore(),
+                _settings(retention_days=retention_days),
+                instance_id="gw-1",
+                now_fn=lambda: DAY,
+            )
+            async with _started(archive):
+                await _wait_for(lambda: archive.stats()["storage_over_soft_limit"])
+
+            assert hint in caplog.text

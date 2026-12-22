@@ -112,8 +112,11 @@ gateway:
     # 等待写盘的记录最多积压多少（条数、字节数），超出后暂停启动新的定时任务运行。
     max_pending_records: 20000
     max_pending_bytes: 134217728
-    # 归档占用超过这个字节数时告警，不会自动删除。
+    # 归档占用超过这个字节数时告警。
     disk_soft_limit_bytes: 1073741824
+    # 归档文件保留多少天：写入日期超过这么多天的文件，在每小时的占用检查时自动删除。
+    # 0 表示不自动删除。
+    retention_days: ${GATEWAY_ARCHIVE_RETENTION_DAYS:-90}
 
   # AgentClient 配置 - Gateway 连接到 AgentServer 的方式
   # type: websocket（默认） | agentos_router（AgentOS 扩展）

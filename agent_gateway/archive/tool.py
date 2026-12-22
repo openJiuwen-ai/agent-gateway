@@ -11,6 +11,9 @@
     python -m agent_gateway.archive.tool purge --before 2026-01-01 --confirm
 
 命令通过同一个创建函数得到存储后端，所以更换存储后这些命令不需要修改。
+
+网关运行时会自动删除写入日期超过 ``gateway.archive.retention_days`` 的归档文件，
+这里的 ``purge`` 用于在此之前手动清理。
 """
 
 from __future__ import annotations
