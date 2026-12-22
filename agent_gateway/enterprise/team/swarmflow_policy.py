@@ -24,8 +24,10 @@ from agent_gateway.enterprise.policy_selection import (
     is_unconditional_match,
     policy_rank,
 )
-from agent_gateway.enterprise.team.policy_store_base import TeamPolicyStoreBase
-from agent_gateway.enterprise.team.quota_policy import OwnerIdentity
+from agent_gateway.enterprise.team.quota_policy import (
+    OwnerIdentity,
+    TeamPolicyStoreBase,
+)
 
 logger = logging.getLogger(__name__)
 
