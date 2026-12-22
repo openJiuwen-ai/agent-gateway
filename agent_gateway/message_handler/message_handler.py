@@ -1310,21 +1310,42 @@ class MessageHandler(ABC):
         return ChannelMode.is_ptc_mode(str(msg.params.get("mode") or ""))
 
     @classmethod
-    def _is_unknown_team_mode_send(cls, msg: "Message") -> bool:
-        """True when a chat.send mode starts with "team" but is not a known team mode.
+    def _is_unknown_mode_send(
+        cls,
+        msg: "Message",
+        *,
+        prefix: str,
+        is_known_mode: Callable[[str], bool],
+    ) -> bool:
+        """True when a chat.send mode starts with ``prefix`` but is not a known mode of that family.
 
-        Only team.* is tightened; other unknown modes keep the lenient path.
+        Only that family is tightened; other unknown modes keep the lenient path.
         """
         if not cls._is_chat_send_message(msg):
             return False
         params = msg.params if isinstance(msg.params, dict) else {}
         mode = str(params.get("mode") or "").strip().lower()
-        if not mode or mode.split(".", 1)[0] != "team":
+        if not mode or mode.split(".", 1)[0] != prefix:
             return False
-        return not ChannelMode.is_team_mode(mode)
+        return not is_known_mode(mode)
 
-    async def _reject_unknown_team_mode_send(self, msg: "Message") -> None:
-        """Reply with an error listing the known team modes."""
+    @classmethod
+    def _is_unknown_team_mode_send(cls, msg: "Message") -> bool:
+        """True when a chat.send mode starts with "team" but is not a known team mode."""
+        return cls._is_unknown_mode_send(
+            msg, prefix="team", is_known_mode=ChannelMode.is_team_mode
+        )
+
+    async def _reject_unknown_mode_send(
+        self,
+        msg: "Message",
+        *,
+        prefix: str,
+        notice: str,
+        code: str,
+        known_inputs: tuple[str, ...],
+    ) -> None:
+        """Reply with an error listing the known modes of one family."""
         from e2a.message import EventType, Message
 
         params = msg.params if isinstance(msg.params, dict) else {}
@@ -1340,10 +1361,8 @@ class MessageHandler(ABC):
             ok=False,
             payload={
                 "event_type": EventType.CHAT_ERROR.value,
-                "error": _UNKNOWN_TEAM_MODE_NOTICE.format(
-                    mode=mode, valid=", ".join(_KNOWN_TEAM_MODE_INPUTS)
-                ),
-                "code": "UNKNOWN_TEAM_MODE",
+                "error": notice.format(mode=mode, valid=", ".join(known_inputs)),
+                "code": code,
                 "is_complete": True,
             },
             event_type=EventType.CHAT_ERROR,
@@ -1355,96 +1374,84 @@ class MessageHandler(ABC):
             attach_message_trace(out, operation)
         await self.publish_robot_messages(out)
         logger.warning(
-            "[MessageHandler] rejected unknown team.* chat.send: "
+            f"[MessageHandler] rejected unknown {prefix}.* chat.send: "
             "channel_id=%s session_id=%s mode=%s",
             msg.channel_id,
             msg.session_id,
             mode,
+        )
+
+    async def _reject_unknown_team_mode_send(self, msg: "Message") -> None:
+        """Reply with an error listing the known team modes."""
+        await self._reject_unknown_mode_send(
+            msg,
+            prefix="team",
+            notice=_UNKNOWN_TEAM_MODE_NOTICE,
+            code="UNKNOWN_TEAM_MODE",
+            known_inputs=_KNOWN_TEAM_MODE_INPUTS,
         )
 
     @classmethod
     def _is_unknown_ptc_mode_send(cls, msg: "Message") -> bool:
         """True when a chat.send mode starts with "ptc" but is not a known PTC mode."""
-        if not cls._is_chat_send_message(msg):
-            return False
-        params = msg.params if isinstance(msg.params, dict) else {}
-        mode = str(params.get("mode") or "").strip().lower()
-        if not mode or mode.split(".", 1)[0] != "ptc":
-            return False
-        return not ChannelMode.is_ptc_mode(mode)
+        return cls._is_unknown_mode_send(
+            msg, prefix="ptc", is_known_mode=ChannelMode.is_ptc_mode
+        )
 
     async def _reject_unknown_ptc_mode_send(self, msg: "Message") -> None:
         """Reply with an error listing the known PTC modes."""
-        from e2a.message import EventType, Message
-
-        params = msg.params if isinstance(msg.params, dict) else {}
-        mode = str(params.get("mode") or "").strip()
-        metadata = msg.metadata if isinstance(msg.metadata, dict) else None
-        out = Message(
-            id=msg.id,
-            type="event",
-            channel_id=msg.channel_id,
-            session_id=msg.session_id,
-            params={},
-            timestamp=time.time(),
-            ok=False,
-            payload={
-                "event_type": EventType.CHAT_ERROR.value,
-                "error": _UNKNOWN_PTC_MODE_NOTICE.format(
-                    mode=mode, valid=", ".join(_KNOWN_PTC_MODE_INPUTS)
-                ),
-                "code": "UNKNOWN_PTC_MODE",
-                "is_complete": True,
-            },
-            event_type=EventType.CHAT_ERROR,
-            metadata=metadata,
-            enable_streaming=False,
-        )
-        operation = get_message_trace(msg)
-        if operation is not None:
-            attach_message_trace(out, operation)
-        await self.publish_robot_messages(out)
-        logger.warning(
-            "[MessageHandler] rejected unknown ptc.* chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            mode,
+        await self._reject_unknown_mode_send(
+            msg,
+            prefix="ptc",
+            notice=_UNKNOWN_PTC_MODE_NOTICE,
+            code="UNKNOWN_PTC_MODE",
+            known_inputs=_KNOWN_PTC_MODE_INPUTS,
         )
 
     @classmethod
-    def _is_unsupported_non_stream_team_send(cls, msg: "Message") -> bool:
-        """Whether this is a team ``chat.send`` on a non-streaming channel.
+    def _is_unsupported_non_stream_send(
+        cls,
+        msg: "Message",
+        *,
+        is_mode_chat_send: Callable[["Message"], bool],
+    ) -> bool:
+        """Whether this is a guarded-family ``chat.send`` on a non-streaming channel.
 
         Team rounds only exist on the streaming path: ``process_message_impl``
         has no team branch, so a non-streaming request would silently run as a
-        single agent. Rejecting at the gateway keeps that surprise out of the
+        single agent. PTC execution activity and the PTC rail are delivered by
+        the streaming AgentServer path; the unary path has no PTC branch and
+        would otherwise execute the same request as a regular single Agent
+        turn. Rejecting at the gateway keeps that surprise out of the
         conversation instead of answering as the wrong runtime.
 
         Args:
             msg: The inbound message, after session binding injected mode.
+            is_mode_chat_send: Whether the message is a ``chat.send`` of the
+                guarded family.
 
         Returns:
             True when the request must be refused.
         """
         if getattr(msg, "enable_streaming", True):
             return False
-        return cls._is_chat_send_message(msg) and cls._is_team_chat_send(msg)
+        return cls._is_chat_send_message(msg) and is_mode_chat_send(msg)
 
     @classmethod
-    def _is_unsupported_non_stream_ptc_send(cls, msg: "Message") -> bool:
-        """Whether this is a PTC ``chat.send`` on a non-streaming channel.
+    def _is_unsupported_non_stream_team_send(cls, msg: "Message") -> bool:
+        """Whether this is a team ``chat.send`` on a non-streaming channel."""
+        return cls._is_unsupported_non_stream_send(
+            msg, is_mode_chat_send=cls._is_team_chat_send
+        )
 
-        PTC execution activity and the PTC rail are delivered by the streaming
-        AgentServer path.  The unary path has no PTC branch and would otherwise
-        execute the same request as a regular single Agent turn.
-        """
-        if getattr(msg, "enable_streaming", True):
-            return False
-        return cls._is_chat_send_message(msg) and cls._is_ptc_chat_send(msg)
-
-    async def _reject_non_stream_team_send(self, msg: "Message") -> None:
-        """Answer a non-streaming team request with an explanation."""
+    async def _reject_non_stream_send(
+        self,
+        msg: "Message",
+        *,
+        notice: str,
+        label: str,
+    ) -> None:
+        """Answer a non-streaming request of one guarded family with an explanation."""
         from e2a.message import EventType, Message
 
         metadata = msg.metadata if isinstance(msg.metadata, dict) else None
@@ -1458,7 +1465,7 @@ class MessageHandler(ABC):
             ok=True,
             payload={
                 "event_type": EventType.CHAT_FINAL.value,
-                "content": _NON_STREAM_TEAM_NOTICE,
+                "content": notice,
                 "is_complete": True,
             },
             event_type=EventType.CHAT_FINAL,
@@ -1470,45 +1477,30 @@ class MessageHandler(ABC):
             attach_message_trace(out, operation)
         await self.publish_robot_messages(out)
         logger.warning(
-            "[MessageHandler] rejected non-streaming team chat.send: "
+            f"[MessageHandler] rejected non-streaming {label} chat.send: "
             "channel_id=%s session_id=%s mode=%s",
             msg.channel_id,
             msg.session_id,
             (msg.params or {}).get("mode") if isinstance(msg.params, dict) else None,
+        )
+
+    async def _reject_non_stream_team_send(self, msg: "Message") -> None:
+        """Answer a non-streaming team request with an explanation."""
+        await self._reject_non_stream_send(
+            msg, notice=_NON_STREAM_TEAM_NOTICE, label="team"
+        )
+
+    @classmethod
+    def _is_unsupported_non_stream_ptc_send(cls, msg: "Message") -> bool:
+        """Whether this is a PTC ``chat.send`` on a non-streaming channel."""
+        return cls._is_unsupported_non_stream_send(
+            msg, is_mode_chat_send=cls._is_ptc_chat_send
         )
 
     async def _reject_non_stream_ptc_send(self, msg: "Message") -> None:
         """Answer a non-streaming PTC request with an explanation."""
-        from e2a.message import EventType, Message
-
-        metadata = msg.metadata if isinstance(msg.metadata, dict) else None
-        out = Message(
-            id=msg.id,
-            type="event",
-            channel_id=msg.channel_id,
-            session_id=msg.session_id,
-            params={},
-            timestamp=time.time(),
-            ok=True,
-            payload={
-                "event_type": EventType.CHAT_FINAL.value,
-                "content": _NON_STREAM_PTC_NOTICE,
-                "is_complete": True,
-            },
-            event_type=EventType.CHAT_FINAL,
-            metadata=metadata,
-            enable_streaming=False,
-        )
-        operation = get_message_trace(msg)
-        if operation is not None:
-            attach_message_trace(out, operation)
-        await self.publish_robot_messages(out)
-        logger.warning(
-            "[MessageHandler] rejected non-streaming PTC chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            (msg.params or {}).get("mode") if isinstance(msg.params, dict) else None,
+        await self._reject_non_stream_send(
+            msg, notice=_NON_STREAM_PTC_NOTICE, label="PTC"
         )
 
     @classmethod
