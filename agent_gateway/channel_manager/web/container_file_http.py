@@ -186,6 +186,8 @@ def _status_for_transfer_code(code: str, upstream_status: int | None = None) -> 
         "MISSING_FILE_CONTENT",
         "ONLY_MARKDOWN_SUPPORTED",
         "FORBIDDEN_DIR",
+        "INVALID_ARGUMENT",
+        "NOT_SUPPORTED",
     }:
         return 400
     if normalized in {"UNAUTHORIZED", "AUTH_REQUIRED"}:

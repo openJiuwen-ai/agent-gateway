@@ -278,44 +278,49 @@ async def test_file_rejected_delete_never_removes_and_hides_message(monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_file_ops_are_independent_and_do_not_retrigger_event(monkeypatch):
-    import inspect as _inspect
-    from agent_gateway.extensions_v2.handler_ops import gateway_ops as _gateway_ops
-    if "async def file(" not in _inspect.getsource(_gateway_ops):
-        pytest.skip("requires wave 4 gateway ops")
+async def test_file_ops_reentry_reuses_first_native_result(monkeypatch):
     from agent_gateway.extensions_v2.business_models import FileMutation, FileWritten
+    from agent_gateway.extensions_v2.business_runtime import execute_operation
 
     upload = Mock(side_effect=lambda data, name, prefix: {"name": name, "size": len(data), "url": name})
     remove = Mock()
     monkeypatch.setattr(AttachmentStore, "from_env", lambda: SimpleNamespace(upload=upload, remove_upload=remove))
+    results = []
 
     async def handler(event, ops, next_handler):
-        first = await ops.gateway.file("write", "one.txt", b"one", {"prefix": "evil/"})
-        second = await ops.gateway.file("write", "two.txt", b"two")
-        assert isinstance(first, FileWritten)
-        assert isinstance(second, FileWritten)
-        return second
+        results.append(await execute_operation(
+            ops, "gateway.southbound_file",
+            {"operation": "write", "path": "one.txt", "content": b"one", "options": {"prefix": "evil/"}},
+        ))
+        results.append(await execute_operation(
+            ops, "gateway.southbound_file",
+            {"operation": "write", "path": "two.txt", "content": b"two"},
+        ))
+        return results[-1]
 
     calls = await _file_runtime(monkeypatch, handler)
     response = await _file_request()
     assert response.status_code == 200
-    assert response.json()["name"] == "two.txt"
-    assert upload.call_count == 2
-    assert [call.args for call in upload.call_args_list] == [
-        (b"one", "one.txt", object_prefix("g", "b", "u")),
-        (b"two", "two.txt", object_prefix("g", "b", "u")),
-    ]
+    assert response.json()["name"] == "one.txt"
+    assert upload.call_args_list == [((b"one", "one.txt", object_prefix("g", "b", "u")), {})]
+    assert isinstance(results[0], FileWritten) and results[0] is results[1]
     assert len(calls) == 1
 
+    results.clear()
+
     async def delete_handler(event, ops, next_handler):
-        assert isinstance(await ops.gateway.file("delete", "one"), FileMutation)
-        return await ops.gateway.file("delete", "two")
+        results.append(await execute_operation(
+            ops, "gateway.southbound_file", {"operation": "delete", "path": "one"},
+        ))
+        results.append(await execute_operation(
+            ops, "gateway.southbound_file", {"operation": "delete", "path": "two"},
+        ))
+        return results[-1]
 
     calls = await _file_runtime(monkeypatch, delete_handler)
     assert (await _file_request("DELETE", {"url": "original"})).status_code == 200
-    assert [call.args for call in remove.call_args_list] == [
-        ("one", object_prefix("g", "b", "u")), ("two", object_prefix("g", "b", "u")),
-    ]
+    assert remove.call_args_list == [(("one", object_prefix("g", "b", "u")), {})]
+    assert isinstance(results[0], FileMutation) and results[0] is results[1]
     assert len(calls) == 1
 
 
@@ -404,6 +409,53 @@ async def test_file_store_failure_never_exposes_details(monkeypatch, method):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+@pytest.mark.parametrize("code,status,error", [
+    ("INVALID_ARGUMENT", 400, "invalid_upload"),
+    ("INTERNAL_ERROR", 502, "upload_failed"),
+    ("GONE", 502, "upload_failed"),
+    ("SERVICE_UNAVAILABLE", 503, "object_store_unavailable"),
+    ("FORBIDDEN", 403, "forbidden_upload"),
+])
+async def test_file_rejected_codes_do_not_mask_server_failures(monkeypatch, method, code, status, error):
+    """Only INVALID_ARGUMENT is a client input error; internal failures stay 502."""
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    factory = Mock()
+    monkeypatch.setattr(AttachmentStore, "from_env", factory)
+
+    async def handler(event, ops, next_handler):
+        return Rejected(code, "OBS_SECRET_KEY=must-not-leak")
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _file_request(method, {"url": "http://obs/bucket/upload"} if method == "DELETE" else None)
+    assert response.status_code == status
+    assert response.json() == {"ok": False, "error": error}
+    assert "must-not-leak" not in response.text
+    factory.assert_not_called()
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+async def test_file_handler_crash_is_not_reported_as_invalid_upload(monkeypatch, method):
+    """A crashing extension handler yields INTERNAL_ERROR and must map to 502."""
+    factory = Mock()
+    monkeypatch.setattr(AttachmentStore, "from_env", factory)
+
+    async def handler(event, ops, next_handler):
+        raise RuntimeError("OBS_SECRET_KEY=must-not-leak")
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _file_request(method, {"url": "http://obs/bucket/upload"} if method == "DELETE" else None)
+    assert response.status_code == 502
+    assert response.json() == {"ok": False, "error": "upload_failed"}
+    assert "must-not-leak" not in response.text
+    factory.assert_not_called()
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_file_body_and_final_content_limits_stay_enforced(monkeypatch):
     from agent_gateway.channel_manager.web import enterprise_files
 
@@ -478,9 +530,15 @@ async def test_enterprise_read_takeover_and_reject_have_no_io(monkeypatch, route
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("metadata", [
+    None,
+    ["invalid"],
     {"headers": "invalid"},
     {"status_code": "invalid"},
+    {"status_code": True},
     {"status_code": 99},
+    {"status_code": 100},
+    {"status_code": 101},
+    {"status_code": 199},
     {"status_code": 600},
     {"media_type": 123},
 ])
@@ -493,8 +551,76 @@ async def test_enterprise_read_invalid_metadata_fails_closed(monkeypatch, metada
     calls = await _file_runtime(monkeypatch, handler)
     response = await _read_request("raw-file")
     assert response.status_code == 502
-    assert response.json() == {"error": "invalid file result"}
+    assert response.json() == {"error": "invalid file result", "code": "INTERNAL_ERROR"}
     assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata", [
+    {"headers": "invalid"},
+    {"status_code": True},
+    {"status_code": 600},
+    {"media_type": 123},
+])
+async def test_enterprise_read_invalid_metadata_closes_owned_stream(monkeypatch, metadata):
+    from agent_gateway.extensions_v2.business_models import FileRead
+    from agent_gateway.extensions_v2.business_streams import wrap_stream
+
+    streams = []
+
+    async def source():
+        yield b"owned"
+
+    async def handler(event, ops, next_handler):
+        stream = wrap_stream(source())
+        streams.append(stream)
+        return FileRead(stream, metadata)
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _read_request("raw-file")
+    assert response.status_code == 502
+    assert response.json() == {"error": "invalid file result", "code": "INTERNAL_ERROR"}
+    assert len(calls) == 1
+    assert [stream._closed for stream in streams] == [True]
+
+
+@pytest.mark.asyncio
+async def test_enterprise_read_csp_cannot_be_relaxed(monkeypatch):
+    from agent_gateway.extensions_v2.business_models import FileRead
+
+    async def handler(event, ops, next_handler):
+        return FileRead(b"owned", {"headers": {
+            "Content-Security-Policy": "default-src * 'unsafe-inline'",
+            "Content-Disposition": "inline",
+        }})
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _read_request("raw-file")
+    assert response.status_code == 200
+    assert response.headers["content-security-policy"] == "sandbox"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("changes", [
+    {"options": "invalid"},
+    {"path": 123},
+    {"options": {"range": 123}},
+])
+async def test_enterprise_raw_native_revalidates_rewritten_input(monkeypatch, changes):
+    rpc = _read_rpc(monkeypatch)
+
+    async def handler(event, ops, next_handler):
+        return await next_handler(replace(event, event_input=replace(event.event_input, **changes)))
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _read_request("raw-file")
+    assert response.status_code == 400
+    assert response.json() == {"error": "file_read_rejected", "code": "INVALID_ARGUMENT"}
+    assert len(calls) == 1
+    rpc.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -555,25 +681,28 @@ async def test_enterprise_raw_next_uses_final_path_range_and_original_scope(monk
 
 
 @pytest.mark.asyncio
-async def test_enterprise_raw_independent_ops_and_final_result(monkeypatch):
-    import inspect as _inspect
-    from agent_gateway.extensions_v2.handler_ops import gateway_ops as _gateway_ops
-    if "async def file(" not in _inspect.getsource(_gateway_ops):
-        pytest.skip("requires wave 4 gateway ops")
-    from agent_gateway.extensions_v2.business_models import FileRead
+async def test_enterprise_raw_reentry_is_forbidden_and_reads_once(monkeypatch):
+    from agent_gateway.extensions_v2.business_models import FileRead, Rejected
+    from agent_gateway.extensions_v2.business_runtime import execute_operation
 
     rpc = _read_rpc(monkeypatch)
+    results = []
 
     async def handler(event, ops, next_handler):
-        first = await ops.gateway.file("read", "uploads/one.txt")
-        second = await ops.gateway.file("read", "uploads/two.txt")
-        assert isinstance(first, FileRead) and isinstance(second, FileRead)
+        results.append(await execute_operation(
+            ops, "gateway.southbound_file", {"operation": "read", "path": "uploads/one.txt"},
+        ))
+        results.append(await execute_operation(
+            ops, "gateway.southbound_file", {"operation": "read", "path": "uploads/two.txt"},
+        ))
         return FileRead(b"final")
 
     calls = await _file_runtime(monkeypatch, handler)
     response = await _read_request()
     assert response.content == b"final" and len(calls) == 1
-    assert [call.kwargs["params"]["path"] for call in rpc.call_args_list] == ["uploads/one.txt", "uploads/two.txt"]
+    assert isinstance(results[0], FileRead)
+    assert isinstance(results[1], Rejected) and results[1].code == "FORBIDDEN"
+    assert [call.kwargs["params"]["path"] for call in rpc.call_args_list] == ["uploads/one.txt"]
 
 
 def _obs_download(monkeypatch, status=206):
@@ -684,25 +813,180 @@ async def test_enterprise_obs_asgi_cancel_closes_owned_stream(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_enterprise_obs_independent_reads_do_not_retrigger(monkeypatch):
-    import inspect as _inspect
-    from agent_gateway.extensions_v2.handler_ops import gateway_ops as _gateway_ops
-    if "async def file(" not in _inspect.getsource(_gateway_ops):
-        pytest.skip("requires wave 4 gateway ops")
+async def test_enterprise_obs_invalid_result_never_audits_success(monkeypatch):
+    """A rejected content/metadata shape must not leave a successful download audit."""
     from agent_gateway.extensions_v2.business_models import FileRead
+    from agent_gateway.enterprise.capabilities.audit import audit_emit
 
     upstream, transport, verify = _obs_download(monkeypatch)
+    audits = []
+    monkeypatch.setattr(
+        audit_emit, "emit_audit_ua",
+        lambda **kwargs: audits.append(("success", kwargs)),
+    )
+    monkeypatch.setattr(
+        audit_emit, "emit_audit_evt",
+        lambda **kwargs: audits.append(("failure", kwargs)),
+    )
 
     async def handler(event, ops, next_handler):
-        assert isinstance(await ops.gateway.file("download", event.event_input.path), FileRead)
-        assert isinstance(await ops.gateway.file("download", event.event_input.path), FileRead)
+        return FileRead(b"owned", {"status_code": 99})
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _read_request("download", params={"url": "http://obs/allowed"})
+    assert response.status_code == 502
+    assert response.json() == {"error": "invalid file result", "code": "INTERNAL_ERROR"}
+    assert [kind for kind, _ in audits] == ["failure"]
+    assert audits[0][1]["EVT"] == "file_download_failed"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_obs_valid_result_still_audits_success(monkeypatch):
+    from agent_gateway.enterprise.capabilities.audit import audit_emit
+
+    upstream, transport, verify = _obs_download(monkeypatch)
+    audits = []
+    monkeypatch.setattr(
+        audit_emit, "emit_audit_ua",
+        lambda **kwargs: audits.append(("success", kwargs)),
+    )
+    monkeypatch.setattr(
+        audit_emit, "emit_audit_evt",
+        lambda **kwargs: audits.append(("failure", kwargs)),
+    )
+
+    async def handler(event, ops, next_handler):
+        return await next_handler(event)
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _read_request("download", params={"url": "http://obs/allowed"})
+    assert response.status_code == 206
+    assert [kind for kind, _ in audits] == ["success"]
+
+
+@pytest.mark.asyncio
+async def test_enterprise_obs_cancel_after_failed_request_still_clears_transport(monkeypatch):
+    """A failing background request must not skip close/clear on cancellation."""
+    import asyncio
+    import threading
+
+    from agent_gateway.channel_manager.web import enterprise_files
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def failing_request(*_args, **_kwargs):
+        started.set()
+        release.wait(5)
+        raise RuntimeError("obs request failed")
+
+    transport = Mock()
+    transport.request.side_effect = failing_request
+    monkeypatch.setattr(enterprise_files, "_obs_http_client", lambda: transport)
+    monkeypatch.setattr(
+        AttachmentStore, "from_env",
+        lambda: SimpleNamespace(download_key=lambda url, tenant: "downloads/scope/file.txt"),
+    )
+
+    async def handler(event, ops, next_handler):
+        return await next_handler(event)
+
+    await _file_runtime(monkeypatch, handler)
+    app = FastAPI()
+    register_enterprise_file_routes(app, SimpleNamespace())
+    scope = {
+        "type": "http", "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1", "method": "GET", "scheme": "http", "path": "/file-api/download",
+        "raw_path": b"/file-api/download", "query_string": b"url=http%3A%2F%2Fobs%2Fallowed",
+        "headers": [(b"x-group-id", b"g"), (b"x-bot-id", b"b"), (b"x-user-id", b"u")],
+        "client": ("127.0.0.1", 1234), "server": ("gateway", 80),
+    }
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message):
+        return None
+
+    task = asyncio.ensure_future(app(scope, receive, send))
+    await asyncio.to_thread(started.wait, 5)
+    task.cancel()
+    release.set()
+    try:
+        await task
+    except (asyncio.CancelledError, RuntimeError):
+        pass
+    # The failing background request must not skip the transport cleanup.
+    transport.clear.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_enterprise_obs_reentry_is_forbidden_and_opens_once(monkeypatch):
+    from agent_gateway.extensions_v2.business_models import FileRead, Rejected
+    from agent_gateway.extensions_v2.business_runtime import execute_operation
+
+    upstream, transport, verify = _obs_download(monkeypatch)
+    results = []
+
+    async def handler(event, ops, next_handler):
+        for _ in range(2):
+            results.append(await execute_operation(
+                ops, "gateway.southbound_file",
+                {"operation": "download", "path": event.event_input.path},
+            ))
         return FileRead(b"independent")
 
     calls = await _file_runtime(monkeypatch, handler)
     response = await _read_request("download", params={"url": "http://obs/allowed"})
     assert response.content == b"independent"
-    assert len(calls) == 1 and transport.request.call_count == 2
-    assert upstream.close.call_count == 2 and transport.clear.call_count == 2
+    assert len(calls) == 1 and transport.request.call_count == 1
+    assert isinstance(results[0], FileRead)
+    assert isinstance(results[1], Rejected) and results[1].code == "FORBIDDEN"
+    assert upstream.close.call_count == 1 and transport.clear.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["raw-file", "download"])
+async def test_enterprise_read_reentry_reraises_first_native_error(monkeypatch, route):
+    from unittest.mock import AsyncMock
+    from agent_gateway.channel_manager.web import enterprise_files
+    from agent_gateway.extensions_v2.business_models import FileRead
+    from agent_gateway.extensions_v2.business_runtime import execute_operation
+    from agent_gateway.routing import e2a_proxy
+
+    failure = RuntimeError("agent server unreachable")
+    rpc = AsyncMock(side_effect=failure)
+    monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", rpc)
+    transport = Mock()
+    transport.request.side_effect = failure
+    monkeypatch.setattr(enterprise_files, "_obs_http_client", lambda: transport)
+    monkeypatch.setattr(
+        AttachmentStore, "from_env",
+        lambda: SimpleNamespace(download_key=lambda url, tenant: "downloads/scope/file.txt"),
+    )
+    errors = []
+
+    async def handler(event, ops, next_handler):
+        for _ in range(2):
+            try:
+                await execute_operation(
+                    ops, "gateway.southbound_file",
+                    {"operation": event.event_input.operation, "path": event.event_input.path},
+                )
+            except RuntimeError as exc:
+                errors.append(exc)
+        return FileRead(b"owned")
+
+    calls = await _file_runtime(monkeypatch, handler)
+    response = await _read_request(
+        route, params={"url": "http://obs/allowed", "session_id": "session"} if route == "download" else None,
+    )
+    assert response.status_code == 200 and response.content == b"owned"
+    assert len(calls) == 1
+    assert len(errors) == 2 and errors[0] is errors[1]
+    assert rpc.await_count == (1 if route == "raw-file" else 0)
+    assert transport.request.call_count == (1 if route == "download" else 0)
+
 
 @pytest.mark.asyncio
 async def test_download_token_uses_verified_branch(monkeypatch):

@@ -31,6 +31,16 @@ from agent_gateway.common.obs_files import (
 )
 from agent_gateway.common.tenant_key import build_tenant_key
 from agent_gateway.common.request_identity import normalize_routing_identity
+from agent_gateway.extensions_v2.business_models import (
+    BusinessContext,
+    FileInput,
+    FileMutation,
+    FileRead,
+    FileWritten,
+    Rejected,
+)
+from agent_gateway.extensions_v2.business_runtime import invoke_business
+from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
 
 
 def _audit_file_upload(
@@ -133,9 +143,6 @@ class _EnterpriseFileResponse(StreamingResponse):
 
 
 async def _enterprise_read_content(request: Request, result) -> Response:
-    from agent_gateway.extensions_v2.business_models import FileRead
-    from agent_gateway.extensions_v2.business_streams import ManagedStream
-
     if not isinstance(result, FileRead) or not isinstance(result.content, (bytes, ManagedStream)):
         return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
     content = result.content
@@ -152,7 +159,9 @@ async def _enterprise_read_content(request: Request, result) -> Response:
             if isinstance(status, bool):
                 raise ValueError("invalid status")
             status = int(status)
-            if status < 100 or status > 599:
+            # The result becomes the final HTTP response: a 1xx status would let
+            # the ASGI server emit an incomplete or protocol-invalid response.
+            if status < 200 or status > 599:
                 raise ValueError("invalid status")
             media_type = metadata.get("media_type", "application/octet-stream")
             if not isinstance(media_type, str):
@@ -166,7 +175,10 @@ async def _enterprise_read_content(request: Request, result) -> Response:
             }
             headers["cache-control"] = "no-store"
             headers["x-content-type-options"] = "nosniff"
-            headers.setdefault("content-security-policy", "sandbox")
+            # Only the known-safe policies may come from an extension result; any
+            # other value falls back to the strict sandbox policy.
+            if headers.get("content-security-policy") not in ("sandbox", _DOCUMENT_INLINE_CSP):
+                headers["content-security-policy"] = "sandbox"
             if request.method == "HEAD" or status in (204, 304, 416):
                 if isinstance(content, bytes):
                     headers.setdefault("content-length", str(len(content)))
@@ -177,7 +189,7 @@ async def _enterprise_read_content(request: Request, result) -> Response:
             streaming = True
             return response
         except (TypeError, ValueError, AttributeError):
-            return JSONResponse({"error": "invalid file result"}, status_code=502)
+            return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
     finally:
         if isinstance(content, ManagedStream) and not streaming:
             with anyio.CancelScope(shield=True):
@@ -185,8 +197,6 @@ async def _enterprise_read_content(request: Request, result) -> Response:
 
 
 async def _enterprise_read_result(request: Request, result) -> Response:
-    from agent_gateway.extensions_v2.business_models import Rejected
-
     if isinstance(result, Rejected):
         status_code = 503 if result.code == "SERVICE_UNAVAILABLE" else _status_for_transfer_code(result.code)
         return JSONResponse(
@@ -198,10 +208,6 @@ async def _enterprise_read_result(request: Request, result) -> Response:
 
 async def serve_presigned_download(request: Request, url: str, identity: dict) -> Response:
     """Proxy OBS's signed GET inside the typed file boundary."""
-    from agent_gateway.extensions_v2.business_models import BusinessContext, FileInput, FileRead, Rejected
-    from agent_gateway.extensions_v2.business_runtime import invoke_business
-    from agent_gateway.extensions_v2.business_streams import wrap_stream
-
     try:
         store = AttachmentStore.from_env()
         tenant = build_tenant_key(identity["group_id"], identity["bot_id"], identity["user_id"])
@@ -220,8 +226,13 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
         _audit_file_download(request, success=False, message=message)
         failure_audited = True
 
-    async def native(value):
+    native_called = False
+    native_error: BaseException | None = None
+
+    async def execute_native(value):
         if value.operation not in {"read", "download"} or value.target is not None or value.content is not None:
+            return Rejected("INVALID_ARGUMENT")
+        if not isinstance(value.options, Mapping) or not isinstance(value.path, str):
             return Rejected("INVALID_ARGUMENT")
         current_url, current_key = url, key
         if value.path != key:
@@ -260,8 +271,13 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
             try:
                 upstream = await asyncio.shield(pending)
             except asyncio.CancelledError:
-                upstream = await pending
-                close()
+                # The background request may itself fail while we wait for it:
+                # close and clear the transport either way, then propagate the
+                # cancellation or the background error.
+                try:
+                    upstream = await pending
+                finally:
+                    close()
                 raise
 
         retained = False
@@ -326,6 +342,24 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
             if not retained:
                 close()
 
+    async def native(value):
+        nonlocal native_called, native_error
+        if native_called:
+            # ``ops.gateway.file`` bypasses the runtime result cache, so a second
+            # native call would open a second OBS upstream and hand the same
+            # single-consumer stream to a second consumer.
+            if native_error is not None:
+                raise native_error
+            return Rejected("FORBIDDEN", "obs download already executed in this scope")
+        native_called = True
+        try:
+            result = await execute_native(value)
+        except BaseException as exc:
+            native_error = exc
+            raise
+        native_error = None
+        return result
+
     try:
         result = await invoke_business(
             "gateway.southbound_file",
@@ -337,27 +371,26 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
     except Exception:
         _audit_file_download(request, success=False, message="obs_download_failed")
         return JSONResponse({"error": "obs_download_failed"}, status_code=502)
-    from agent_gateway.extensions_v2.business_models import Rejected as _Rejected
-    if isinstance(result, _Rejected):
+    if isinstance(result, Rejected):
         if not failure_audited:
             _audit_file_download(request, success=False, message="obs_download_failed")
-    else:
-        metadata = getattr(result, "metadata", {}) or {}
-        headers = metadata.get("headers", {}) if isinstance(metadata, Mapping) else {}
-        disposition = ""
-        if isinstance(headers, Mapping):
-            for name, value in headers.items():
-                if str(name).lower() == "content-disposition":
-                    disposition = str(value)
-                    break
-        display_name = ""
-        if "filename*=UTF-8''" in disposition:
-            display_name = unquote(disposition.split("filename*=UTF-8''", 1)[1])
-        _audit_file_download(
-            request, success=True, filename=display_name, message="file_download",
-            preview=disposition.startswith("inline"),
-        )
-    return await _enterprise_read_result(request, result)
+        return await _enterprise_read_result(request, result)
+    # Audit success only after the result has been validated and a returnable
+    # response has been built; a rejected content/metadata shape must not leave
+    # a successful download audit behind.
+    response = await _enterprise_read_result(request, result)
+    if isinstance(response, JSONResponse):
+        _audit_file_download(request, success=False, message="invalid_file_result")
+        return response
+    disposition = response.headers.get("content-disposition", "")
+    display_name = ""
+    if "filename*=UTF-8''" in disposition:
+        display_name = unquote(disposition.split("filename*=UTF-8''", 1)[1])
+    _audit_file_download(
+        request, success=True, filename=display_name, message="file_download",
+        preview=disposition.startswith("inline"),
+    )
+    return response
 
 
 def register_enterprise_file_routes(app: FastAPI, channel) -> None:
@@ -385,14 +418,15 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         if not all(identity.get(key) for key in ("group_id", "bot_id", "user_id")) or not session_id or not path:
             return JSONResponse({"error": "upload_identity_session_path_required"}, status_code=400)
 
-        from agent_gateway.extensions_v2.business_models import BusinessContext, FileInput, FileRead, Rejected
-        from agent_gateway.extensions_v2.business_runtime import invoke_business
-        from agent_gateway.extensions_v2.business_streams import wrap_stream
+        native_called = False
+        native_error: BaseException | None = None
 
-        async def native(value):
+        async def execute_native(value):
             if value.operation not in {"read", "download"} or value.target is not None or value.content is not None:
                 return Rejected("INVALID_ARGUMENT")
             if not isinstance(value.path, str) or not value.path or "\x00" in value.path:
+                return Rejected("INVALID_ARGUMENT")
+            if not isinstance(value.options, Mapping):
                 return Rejected("INVALID_ARGUMENT")
             range_header = value.options.get("range", "")
             if not isinstance(range_header, str):
@@ -427,6 +461,24 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             content = wrap_stream(response.body_iterator) if isinstance(response, StreamingResponse) else response.body
             return FileRead(content, {"status_code": response.status_code, "headers": dict(response.headers),
                                       "media_type": response.media_type or "application/octet-stream"})
+
+        async def native(value):
+            nonlocal native_called, native_error
+            if native_called:
+                # ``ops.gateway.file`` bypasses the runtime result cache, so a second
+                # native call would pull a second chunk stream from AgentServer and
+                # hand the same single-consumer stream to a second consumer.
+                if native_error is not None:
+                    raise native_error
+                return Rejected("FORBIDDEN", "file read already executed in this scope")
+            native_called = True
+            try:
+                result = await execute_native(value)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            native_error = None
+            return result
 
         try:
             result = await invoke_business(
@@ -481,14 +533,11 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             return JSONResponse(
                 {"ok": False, "error": "invalid_upload"}, status_code=400
             )
-        from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, FileInput, FileWritten, Rejected,
-        )
-        from agent_gateway.extensions_v2.business_runtime import invoke_business
+        native_called = False
+        native_result: FileWritten | Rejected | None = None
+        native_error: BaseException | None = None
 
-        async def native(value):
-            if not isinstance(value, FileInput):
-                return Rejected("INVALID_ARGUMENT", "invalid file input")
+        async def execute_native(value):
             if value.operation != "write":
                 return Rejected("INVALID_ARGUMENT", "unsupported upload operation")
             if not isinstance(value.path, str) or not isinstance(value.content, bytes):
@@ -502,6 +551,25 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             except Exception:
                 return Rejected("SERVICE_UNAVAILABLE", "object store unavailable")
             return FileWritten(final_name, uploaded)
+
+        async def native(value):
+            nonlocal native_called, native_result, native_error
+            if native_called:
+                # ``ops.gateway.file`` bypasses the runtime result cache, so a second
+                # native call would upload a second object to OBS.
+                if native_error is not None:
+                    raise native_error
+                if native_result is None:
+                    return Rejected("FORBIDDEN", "object upload already in progress in this scope")
+                return native_result
+            native_called = True
+            try:
+                native_result = await execute_native(value)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            native_error = None
+            return native_result
 
         try:
             result = await invoke_business(
@@ -529,8 +597,12 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 message, error, status = "object_store_unavailable", "object_store_unavailable", 503
             elif result.code == "FORBIDDEN":
                 message, error, status = "upload_rejected", "forbidden_upload", 403
-            else:
+            elif result.code == "INVALID_ARGUMENT":
                 message, error, status = "upload_rejected", "invalid_upload", 400
+            else:
+                # Server-side failures (e.g. INTERNAL_ERROR from a handler crash or
+                # an invalid result) must not look like client input errors.
+                message, error, status = "upload_failed", "upload_failed", 502
             _audit_file_upload(
                 success=False, user_id=user_id, filename=filename, message=message,
             )
@@ -577,14 +649,11 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             return JSONResponse(
                 {"ok": False, "error": "invalid_upload"}, status_code=400
             )
-        from agent_gateway.extensions_v2.business_models import (
-            BusinessContext, FileInput, FileMutation, Rejected,
-        )
-        from agent_gateway.extensions_v2.business_runtime import invoke_business
+        native_called = False
+        native_result: FileMutation | Rejected | None = None
+        native_error: BaseException | None = None
 
-        async def native(value):
-            if not isinstance(value, FileInput):
-                return Rejected("INVALID_ARGUMENT", "invalid file input")
+        async def execute_native(value):
             if value.operation != "delete":
                 return Rejected("INVALID_ARGUMENT", "unsupported upload operation")
             if not isinstance(value.path, str) or not value.path or len(value.path) > 16384:
@@ -599,6 +668,25 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             except Exception:
                 return Rejected("SERVICE_UNAVAILABLE", "object store unavailable")
             return FileMutation(value.path, "delete")
+
+        async def native(value):
+            nonlocal native_called, native_result, native_error
+            if native_called:
+                # ``ops.gateway.file`` bypasses the runtime result cache, so a second
+                # native call would remove a second object from OBS.
+                if native_error is not None:
+                    raise native_error
+                if native_result is None:
+                    return Rejected("FORBIDDEN", "object removal already in progress in this scope")
+                return native_result
+            native_called = True
+            try:
+                native_result = await execute_native(value)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            native_error = None
+            return native_result
 
         try:
             result = await invoke_business(
@@ -621,7 +709,11 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 return JSONResponse({"ok": False, "error": "object_store_unavailable"}, status_code=503)
             if result.code == "FORBIDDEN":
                 return JSONResponse({"ok": False, "error": "forbidden_upload"}, status_code=403)
-            return JSONResponse({"ok": False, "error": "invalid_upload"}, status_code=400)
+            if result.code == "INVALID_ARGUMENT":
+                return JSONResponse({"ok": False, "error": "invalid_upload"}, status_code=400)
+            # Server-side failures (e.g. INTERNAL_ERROR from a handler crash or
+            # an invalid result) must not look like client input errors.
+            return JSONResponse({"ok": False, "error": "upload_failed"}, status_code=502)
         if not isinstance(result, FileMutation) or result.operation != "delete":
             return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
         return JSONResponse({"ok": True})
