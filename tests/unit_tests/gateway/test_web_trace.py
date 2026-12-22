@@ -240,6 +240,39 @@ async def test_send_completion_and_wire_contents(monkeypatch, event_limit_reache
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('method,payload,outcome', [
+    ('chat.cancel', {'event_type': 'chat.interrupt_result', 'success': False}, 'failed'),
+    ('chat.interrupt', {'event_type': 'chat.interrupt_result', 'success': False}, 'failed'),
+    ('chat.cancel', {'event_type': 'chat.interrupt_result', 'success': True}, 'success'),
+    ('chat.interrupt', {'event_type': 'chat.interrupt_result', 'killed': 0}, 'success'),
+    ('chat.send', {'event_type': 'chat.interrupt_result', 'success': False}, 'success'),
+    ('chat.interrupt', {'event_type': 'chat.tool_result', 'success': False}, 'success'),
+])
+async def test_interrupt_outcome_survives_successful_write(method, payload, outcome):
+    ws = Socket('one')
+    channel = setup_channel(ws)
+    op = Operation(ws)
+    op.method = method
+    assert channel._track_request_trace(ws, op)
+    msg = Message(
+        id=op.request_id, type='event', channel_id='web', session_id='s', params={},
+        timestamp=0, ok=True, event_type=payload['event_type'], payload=payload,
+    )
+    with telemetry.bind_request_trace(op):
+        queued = telemetry.queue_response_trace(msg)
+    with telemetry.bind_message_trace(queued):
+        channel._enqueue_send(ws, {'type': 'event', 'event': queued.event_type, 'payload': queued.payload})
+    telemetry.release_response_trace(queued)
+    op.complete()
+
+    ws.release.set()
+    channel._writers['one'] = asyncio.create_task(channel._writer_loop(ws, 'one'))
+    await asyncio.wait_for(channel._drain_and_cleanup_writer(ws, 'one'), 1)
+    assert any(name == 'client.written' for name, _ in op.events)
+    assert op.span.attributes['gateway.outcome'] == outcome
+
+
+@pytest.mark.asyncio
 async def test_send_failure_and_pending_request_cleanup(monkeypatch):
     ws = Socket('one')
     ws.fail = True
