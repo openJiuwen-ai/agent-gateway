@@ -2487,7 +2487,9 @@ class WebChannel(BaseWsChannel):
         if not isinstance(params, dict):
             params = {}
 
-        from agent_gateway.telemetry import bind_request_trace, bind_request_trace_start, start_request_trace
+        from agent_gateway.telemetry import (
+            bind_request_trace, bind_request_trace_start, is_control_plane_action, start_request_trace,
+        )
 
         operation = None
         started = False
@@ -2505,6 +2507,7 @@ class WebChannel(BaseWsChannel):
                     user_id=self._connection_user_id(ws) or "",
                     session_id=explicit_session if isinstance(explicit_session, str) else "",
                     goal_action=params.get("action") if method == "command.goal" else None,
+                    control_plane=is_control_plane_action(method, params),
                     trace_context=(
                         data.get("trace_context") or _trace_context_from_ws(ws)
                     ),
@@ -2519,6 +2522,8 @@ class WebChannel(BaseWsChannel):
         if method in {
             "models.list", "chat.send", "history.get", "chat.interrupt",
             "chat.resume", "chat.user_answer", "chat.swarmflow_reply",
+            # Large attachments send file.upload_chunk before the final proxy call.
+            "media.persist", "document.persist",
         }:
             start(req_id, self.channel_id)
         with bind_request_trace(operation), bind_request_trace_start(start):

@@ -1,6 +1,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import base64
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExport
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.sdk.trace.sampling import ALWAYS_ON, ParentBased
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from e2a.agent_models import AgentResponse, AgentResponseChunk
@@ -26,9 +28,12 @@ from e2a.message import ReqMethod
 from agent_gateway import app_gateway, telemetry
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.channel_manager import ChannelManager
+from agent_gateway.channel_manager.web.app_web_handlers import WebHandlersBindParams, _register_web_handlers
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+from agent_gateway.channel_manager.web.webui_handlers import register_webui_handlers
 from agent_gateway.common.log_sanitize import mask_sensitive
 from agent_gateway.message_handler.message_handler import MessageHandler
+from agent_gateway.routing import agent_http_bridge
 from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.routing.e2a_proxy import proxy_unary_request
 from agent_gateway.routing.keys import AgentRef, RoutingKey
@@ -210,18 +215,25 @@ async def wait_finished(operation):
         await asyncio.sleep(0)
 
 
+_BROWSER_PARENT = {"traceparent": "00-11111111111111111111111111111111-2222222222222222-01"}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("response_ok", [True, False])
-@pytest.mark.parametrize("req_method", [
-    ReqMethod.MODELS_LIST, ReqMethod.SESSION_LIST, ReqMethod.CONFIG_GET, ReqMethod.MODELS_GET,
-])
-@pytest.mark.parametrize("incoming", [
-    {"traceparent": "00-11111111111111111111111111111111-2222222222222222-01"},
-    {"trace_id": "11111111-1111-1111-1111-111111111111"},
-    None,
+@pytest.mark.parametrize("req_method,action,sampled,incoming,response_ok", [
+    (method, None, method == ReqMethod.MODELS_GET, incoming, ok)
+    for method in (ReqMethod.MODELS_LIST, ReqMethod.SESSION_LIST, ReqMethod.CONFIG_GET, ReqMethod.MODELS_GET)
+    for incoming in (_BROWSER_PARENT, {"trace_id": "1" * 32}, None)
+    for ok in (True, False)
+] + [
+    # The delivery matrix above covers success and failure. Exercise each sampling decision once.
+    (ReqMethod.WEBUI_DISPATCH, "ui.ready", False, _BROWSER_PARENT, True),
+    (ReqMethod.WEBUI_DISPATCH, "ui.click", True, None, True),
+    (ReqMethod.PLUGIN_PACKAGES_LIST, None, False, None, True),
+    (ReqMethod.COMMAND_MCP, "show", False, _BROWSER_PARENT, True),
+    (ReqMethod.COMMAND_MCP, "connect", True, None, False),
 ])
 async def test_registered_unary_exports_after_actual_client_write(
-    collector, agent_tracer, monkeypatch, response_ok, req_method, incoming,
+    collector, agent_tracer, monkeypatch, response_ok, req_method, action, sampled, incoming,
 ):
     endpoint, requests = collector
     monkeypatch.delenv("OTEL_ENABLED", raising=False)
@@ -252,10 +264,21 @@ async def test_registered_unary_exports_after_actual_client_write(
             req_method=req_method,
         )
 
-    channel.register_method(req_method.value, proxy_request)
+    params = {}
+    if req_method == ReqMethod.WEBUI_DISPATCH:
+        register_webui_handlers(channel, lambda: client)
+        params = {
+            "session_id": "session", "event": action,
+            "target": {"slot_id": "message.assistant.meta", "instance_key": "turn"},
+            "payload": {} if action == "ui.ready" else {"value": "private input"},
+        }
+    else:
+        if req_method == ReqMethod.COMMAND_MCP:
+            params = {"action": action}
+        channel.register_method(req_method.value, proxy_request)
     await channel.ensure_extensions()
     task = asyncio.create_task(channel._handle_raw_message(socket, json.dumps({
-        "type": "req", "id": "rpc-example", "method": req_method.value, "params": {},
+        "type": "req", "id": "rpc-example", "method": req_method.value, "params": params,
         "trace_context": incoming,
     }), {}))
     try:
@@ -271,14 +294,14 @@ async def test_registered_unary_exports_after_actual_client_write(
         assert operation.delivery_pending and not operation.finished
         runtime.provider.force_flush(timeout_millis=5000)
         assert not any(span.name == "gw.session.message" for span in spans(requests))
-        assert sum(s.name == "gw.e2a.request" for s in spans(requests)) == int(req_method == ReqMethod.MODELS_GET)
+        assert sum(s.name == "gw.e2a.request" for s in spans(requests)) == int(sampled)
 
         socket.release.set()
         await asyncio.wait_for(wait_finished(operation), 5)
         runtime.provider.force_flush(timeout_millis=5000)
         found = spans(requests)
-        # Control RPCs finish locally too, but only the business request is exported.
-        sampled = req_method == ReqMethod.MODELS_GET
+        if req_method == ReqMethod.WEBUI_DISPATCH:
+            assert "private input" not in str(found)
         assert_delivery_chain(
             found, operation, agent.requests[0].traceparent, sampled=sampled,
             stream=False, outcome="success" if response_ok else "failed",
@@ -320,6 +343,93 @@ async def test_registered_unary_exports_after_actual_client_write(
         await asyncio.gather(task, return_exceptions=True)
         await channel._shutdown_all_writers()
         await telemetry.shutdown_gateway_telemetry()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method,incoming,size,failed_call,chunks", [
+    pytest.param("media.persist", None, 150, None, 3, id="image-chunked"),
+    pytest.param("document.persist", _BROWSER_PARENT, 150, None, 3, id="document-chunked"),
+    pytest.param("document.persist", None, 8, None, 0, id="inline"),
+    pytest.param("media.persist", _BROWSER_PARENT, 150, 2, 2, id="chunk-fallback"),
+    pytest.param("document.persist", None, 150, 4, 3, id="persist-failed"),
+])
+async def test_attachment_pre_upload_trace(monkeypatch, method, incoming, size, failed_call, chunks):
+    """Pre-upload chunks and final persistence must share the browser request's span."""
+    monkeypatch.setattr(agent_http_bridge, "E2A_PAYLOAD_MAX_BYTES", 128)
+    monkeypatch.setattr(agent_http_bridge, "_E2A_UPLOAD_CHUNK_BYTES", 64)
+    client = WebSocketAgentServerClient()
+    calls = []
+
+    class UploadSocket:
+        closed = False
+
+        async def send(self, value):
+            req = E2AEnvelope.from_dict(json.loads(value))
+            calls.append(req)
+            ok = len(calls) != failed_call
+            response = AgentResponse(
+                request_id=req.request_id, channel_id="web", ok=ok,
+                payload={"path": "uploads/saved"} if ok else {"error": "upload rejected"},
+            )
+            client._message_queues[req.request_id].put_nowait(
+                encode_agent_response_for_wire(response, response_id=req.request_id),
+            )
+
+    client._ws = UploadSocket()
+    client._server_ready = True
+    channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    channel.on_message(lambda message: False)
+    _register_web_handlers(WebHandlersBindParams(channel=channel, agent_client=client))
+    socket = ClientSocket()
+    channel._resolve_connection_user_id({"user_id": "alice"}, socket)
+    if method == "media.persist":
+        field, item = "media_items", {"type": "image", "mimeType": "image/png", "filename": "example.png"}
+    else:
+        field, item = "documents", {"type": "document", "filename": "example.txt"}
+    item["base64Data"] = base64.b64encode(b"x" * size).decode("ascii")
+    frame = {
+        "type": "req", "id": "save", "method": method, "trace_context": incoming,
+        "params": {"session_id": "session", field: [item]},
+    }
+
+    monkeypatch.delenv("OTEL_ENABLED", raising=False)
+    monkeypatch.delenv("OTEL_TRACES_SAMPLER", raising=False)
+    monkeypatch.setattr(telemetry, "_runtime", None)
+    runtime = telemetry.configure_gateway_telemetry({"telemetry": {"enabled": True, "exporter": "none"}})
+    exporter = InMemorySpanExporter()
+    runtime.provider.add_span_processor(SimpleSpanProcessor(exporter))
+    try:
+        await channel.register_ws(socket, None)
+        await channel.ensure_extensions()
+        await channel._handle_raw_message(socket, json.dumps(frame), {})
+    finally:
+        await channel.unregister_ws(socket)
+        await telemetry.shutdown_gateway_telemetry()
+
+    assert [req.method for req in calls] == ["file.upload_chunk"] * chunks + [method]
+    persisted = failed_call != len(calls)
+    reply, = [frame for frame in socket.sent if frame.get("type") == "res"]
+    assert reply["ok"] is persisted
+    finished = exporter.get_finished_spans()
+    root, = [s for s in finished if s.name == "gw.session.message"]
+    if incoming:
+        assert root.context.trace_id == int("1" * 32, 16)
+        assert root.parent.span_id == int("2" * 16, 16)
+    else:
+        assert root.parent is None
+    assert root.attributes["gateway.outcome"] == ("success" if persisted else "failed")
+    assert any(event.name == "client.written" for event in root.events)
+    children = [s for s in finished if s.name in ("gw.agent.request", "gw.e2a.request")]
+    assert [s.name for s in children] == ["gw.agent.request"] * chunks + ["gw.e2a.request"]
+    for index, (req, child) in enumerate(zip(calls, children), start=1):
+        assert child.parent.span_id == root.context.span_id
+        assert child.context.trace_id == root.context.trace_id
+        assert child.attributes["request_id"] == req.request_id
+        assert child.attributes["gateway.outcome"] == ("failed" if index == failed_call else "success")
+        context = TraceContextTextMapPropagator().extract({"traceparent": req.traceparent})
+        wire = trace.get_current_span(context).get_span_context()
+        assert wire.trace_flags.sampled
+        assert (wire.trace_id, wire.span_id) == (child.context.trace_id, child.context.span_id)
 
 
 @pytest.mark.asyncio
