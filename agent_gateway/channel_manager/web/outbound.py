@@ -336,7 +336,7 @@ class HttpJsonOutbound(_HttpOutboundBase):
                         "payload": payload,
                     }
 
-# 出站队列满时写入错误帧，前端按这个码重拉历史，避免把残缺流当成成功结束。
+# 出站队列满时写入错误帧，避免把残缺流当成成功结束。
 SSE_OUTBOUND_OVERFLOW = "SSE_OUTBOUND_OVERFLOW"
 
 
