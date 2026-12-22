@@ -203,8 +203,9 @@ def test_bind_http_session_sessionless_default_reads_share_one_route():
     info, info_params = outbound_mod.bind_http_session("project.info", {**user, "project_id": "p1"})
     config, config_params = outbound_mod.bind_http_session("config.get", user)
     models, models_params = outbound_mod.bind_http_session("models.list", user)
-    assert sessions == archived == info == config == models == "shared_user_user1"
-    for params in (sessions_params, archived_params, info_params, config_params, models_params):
+    quota, quota_params = outbound_mod.bind_http_session("team.quota.get", user)
+    assert sessions == archived == info == config == models == quota == "shared_user_user1"
+    for params in (sessions_params, archived_params, info_params, config_params, models_params, quota_params):
         assert "session_id" not in params
     # A read carrying an explicit client session still routes to that session.
     explicit, explicit_params = outbound_mod.bind_http_session(
