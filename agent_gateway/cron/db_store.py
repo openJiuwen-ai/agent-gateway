@@ -28,6 +28,7 @@ from agent_gateway.storage.protocols.persistent import PersistentStore
 logger = logging.getLogger(__name__)
 
 _TABLE = "cron_job"
+_A4P_CRON_TOKEN_TABLE = "a4p_cron_intent_token"
 # 没填提前唤醒时按到点执行，和个人版默认一样。
 _DEFAULT_WAKE_OFFSET_SECONDS = 0
 
@@ -396,6 +397,15 @@ class GatewayDbCronJobStore:
                 ensure_proactive_deletable(await self.get_job(job_id), force=False)
             deleted = await store.delete(_TABLE, identity)
             if deleted:
+                try:
+                    await store.delete(_A4P_CRON_TOKEN_TABLE, identity)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "[GatewayDbCronJobStore] delete A4P cron token failed "
+                        "job_id=%s: %s",
+                        job_id,
+                        exc,
+                    )
                 self._bump_revision()
             return bool(deleted)
 
