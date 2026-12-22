@@ -238,51 +238,35 @@ class PermissionsConfigRepository(SectionDocumentRepository):
         await self.mutate(_mutate)
         return merged_result
 
-    async def delete_rule(self, rule_id: str) -> bool:
-        rid = str(rule_id or "").strip()
-        if not rid:
+    async def _delete_list_item(self, section_key: str, item_id: str) -> bool:
+        """Drop the entry whose ``id`` matches ``item_id`` from a list section."""
+        target = str(item_id or "").strip()
+        if not target:
             raise ValueError("id is required")
         found = {"value": False}
 
         def _mutate(body: dict[str, Any]) -> None:
-            rules = body.get("rules")
-            if not isinstance(rules, list):
+            items = body.get(section_key)
+            if not isinstance(items, list):
                 return
-            new_rules = []
-            for item in rules:
-                if isinstance(item, dict) and str(item.get("id") or "").strip() == rid:
+            kept = []
+            for item in items:
+                if isinstance(item, dict) and str(item.get("id") or "").strip() == target:
                     continue
-                new_rules.append(item)
-            if len(new_rules) == len(rules):
+                kept.append(item)
+            if len(kept) == len(items):
                 return
-            body["rules"] = new_rules
+            body[section_key] = kept
             found["value"] = True
 
         await self.mutate(_mutate)
         return bool(found["value"])
+
+    async def delete_rule(self, rule_id: str) -> bool:
+        return await self._delete_list_item("rules", rule_id)
 
     async def delete_approval_override(self, override_id: str) -> bool:
-        oid = str(override_id or "").strip()
-        if not oid:
-            raise ValueError("id is required")
-        found = {"value": False}
-
-        def _mutate(body: dict[str, Any]) -> None:
-            overrides = body.get("approval_overrides")
-            if not isinstance(overrides, list):
-                return
-            new_overrides = []
-            for item in overrides:
-                if isinstance(item, dict) and str(item.get("id") or "").strip() == oid:
-                    continue
-                new_overrides.append(item)
-            if len(new_overrides) == len(overrides):
-                return
-            body["approval_overrides"] = new_overrides
-            found["value"] = True
-
-        await self.mutate(_mutate)
-        return bool(found["value"])
+        return await self._delete_list_item("approval_overrides", override_id)
 
 
 __all__ = [
