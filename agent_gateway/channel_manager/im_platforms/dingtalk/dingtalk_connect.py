@@ -992,28 +992,40 @@ class DingTalkChannel(BaseChannel):
 
     # ==================== 文件下载处理方法 ====================
 
+    async def _handle_media_message(
+            self, raw_data: dict, sender_id: str, *,
+            label: str, download_method: str, with_duration: bool = False,
+    ) -> tuple[str, list[dict] | None]:
+        """图片/音频/视频消息共用的下载流程。"""
+        if not self.config.enable_file_download:
+            return f"[{label}: 文件下载功能已禁用]", None
+
+        if not self._file_service:
+            return f"[{label}: 文件服务未初始化]", None
+
+        content = raw_data.get("content", {})
+        download_code = content.get("downloadCode", "")
+        duration = content.get("duration", 0) if with_duration else 0
+        message_id = raw_data.get("msgId", sender_id)
+
+        if not download_code:
+            return f"[{label}: 缺少下载码]", None
+
+        downloader = getattr(self._file_service, download_method)
+        file_info = await downloader(download_code, message_id)
+        if not file_info:
+            return f"[{label}: 下载失败]", None
+
+        duration_str = f" {duration / 1000:.1f}s" if duration else ""
+        return f"[{label}{duration_str}]", [file_info]
+
     async def handle_picture_message(
             self, raw_data: dict, sender_id: str, conversation_id: str, conversation_type: str
     ) -> tuple[str, list[dict] | None]:
         """处理图片消息"""
-        if not self.config.enable_file_download:
-            return "[图片: 文件下载功能已禁用]", None
-
-        if not self._file_service:
-            return "[图片: 文件服务未初始化]", None
-
-        content = raw_data.get("content", {})
-        download_code = content.get("downloadCode", "")
-        message_id = raw_data.get("msgId", sender_id)
-
-        if not download_code:
-            return "[图片: 缺少下载码]", None
-
-        file_info = await self._file_service.download_image(download_code, message_id)
-        if not file_info:
-            return "[图片: 下载失败]", None
-
-        return "[图片]", [file_info]
+        return await self._handle_media_message(
+            raw_data, sender_id, label="图片", download_method="download_image",
+        )
 
     async def handle_file_message(
             self, raw_data: dict, sender_id: str, conversation_id: str, conversation_type: str
@@ -1054,51 +1066,19 @@ class DingTalkChannel(BaseChannel):
             self, raw_data: dict, sender_id: str, conversation_id: str, conversation_type: str
     ) -> tuple[str, list[dict] | None]:
         """处理音频消息"""
-        if not self.config.enable_file_download:
-            return "[音频: 文件下载功能已禁用]", None
-
-        if not self._file_service:
-            return "[音频: 文件服务未初始化]", None
-
-        content = raw_data.get("content", {})
-        download_code = content.get("downloadCode", "")
-        duration = content.get("duration", 0)
-        message_id = raw_data.get("msgId", sender_id)
-
-        if not download_code:
-            return "[音频: 缺少下载码]", None
-
-        file_info = await self._file_service.download_audio(download_code, message_id)
-        if not file_info:
-            return "[音频: 下载失败]", None
-
-        duration_str = f" {duration / 1000:.1f}s" if duration else ""
-        return f"[音频{duration_str}]", [file_info]
+        return await self._handle_media_message(
+            raw_data, sender_id, label="音频", download_method="download_audio",
+            with_duration=True,
+        )
 
     async def handle_video_message(
             self, raw_data: dict, sender_id: str, conversation_id: str, conversation_type: str
     ) -> tuple[str, list[dict] | None]:
         """处理视频消息"""
-        if not self.config.enable_file_download:
-            return "[视频: 文件下载功能已禁用]", None
-
-        if not self._file_service:
-            return "[视频: 文件服务未初始化]", None
-
-        content = raw_data.get("content", {})
-        download_code = content.get("downloadCode", "")
-        duration = content.get("duration", 0)
-        message_id = raw_data.get("msgId", sender_id)
-
-        if not download_code:
-            return "[视频: 缺少下载码]", None
-
-        file_info = await self._file_service.download_video(download_code, message_id)
-        if not file_info:
-            return "[视频: 下载失败]", None
-
-        duration_str = f" {duration / 1000:.1f}s" if duration else ""
-        return f"[视频{duration_str}]", [file_info]
+        return await self._handle_media_message(
+            raw_data, sender_id, label="视频", download_method="download_video",
+            with_duration=True,
+        )
 
     async def handle_incoming_message(self, message: DingTalkInboundMessage) -> None:
         """处理传入消息（由DingTalkHandler调用）
