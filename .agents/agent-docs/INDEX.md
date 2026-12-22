@@ -85,6 +85,7 @@ generated: true
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) | D | 版本化下行帧的单调去重 | liangfuqi | — |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261222_2005_heartbeat-job-rpc-share](features/F_20261222_2005_heartbeat-job-rpc-share.md) | F | TUI 与 Web 共用 heartbeat.job.* RPC 适配 | mingo007 | 无独立 D：两侧同构处理器去重，不改公开契约、错误码、payload 与异常语义；渠道差异按参数显式保留。 |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
@@ -317,6 +318,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261222_1312_heartbeat-job-request](features/F_20261222_1312_heartbeat-job-request.md) | F | Heartbeat 代理统一按任务 ID 组装请求 | mingo007 | 无独立 D：单模块内部去重，保留现有代理接口、请求字段和异常语义。 |
+| [F_20261222_2005_heartbeat-job-rpc-share](features/F_20261222_2005_heartbeat-job-rpc-share.md) | F | TUI 与 Web 共用 heartbeat.job.* RPC 适配 | mingo007 | 无独立 D：两侧同构处理器去重，不改公开契约、错误码、payload 与异常语义；渠道差异按参数显式保留。 |
 
 <a id="module-hooks"></a>
 

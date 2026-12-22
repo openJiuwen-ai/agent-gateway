@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -17,6 +18,7 @@ from agent_gateway.heartbeat import (
     HeartbeatControllerProxy,
     HeartbeatServiceUnavailableError,
 )
+from agent_gateway.heartbeat.job_rpc import make_heartbeat_job_handlers
 from agent_gateway.message_handler import MessageHandler
 
 
@@ -157,3 +159,371 @@ async def test_gateway_proxy_preserves_error_classes(code, error_type) -> None:
             "job-1",
             access_session_id="session-1",
         )
+
+
+HEARTBEAT_JOB_ACTIONS = (
+    "list",
+    "meta",
+    "get",
+    "create",
+    "update",
+    "delete",
+    "toggle",
+    "preview",
+    "run_now",
+    "cancel",
+)
+
+_UNSET = object()
+
+
+class _RecordingChannel:
+    """记录 ``send_response`` 的最小渠道替身。"""
+
+    def __init__(self) -> None:
+        self.responses: list[dict] = []
+
+    async def send_response(self, ws, req_id, *, ok, payload=None, error=None, code=None):
+        self.responses.append(
+            {"id": req_id, "ok": ok, "payload": payload, "error": error, "code": code}
+        )
+
+
+class _StubHeartbeatController:
+    """记录每次调用，并按 ``result`` / ``error`` 返回或抛出。"""
+
+    def __init__(self, *, result=_UNSET, error: BaseException | None = None) -> None:
+        self.calls: list[tuple] = []
+        self.result = {} if result is _UNSET else result
+        self.error = error
+
+    async def _call(self, name, *args, **kwargs):
+        self.calls.append((name, *args, kwargs))
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+    async def list_jobs(self, params, **kwargs):
+        return await self._call("list_jobs", params, **kwargs)
+
+    async def get_meta(self, **kwargs):
+        return await self._call("get_meta", **kwargs)
+
+    async def get_job(self, job_id, **kwargs):
+        return await self._call("get_job", job_id, **kwargs)
+
+    async def create_job(self, params, **kwargs):
+        return await self._call("create_job", params, **kwargs)
+
+    async def update_job(self, job_id, patch, **kwargs):
+        return await self._call("update_job", job_id, patch, **kwargs)
+
+    async def delete_job(self, job_id, **kwargs):
+        return await self._call("delete_job", job_id, **kwargs)
+
+    async def toggle_job(self, job_id, enabled, **kwargs):
+        return await self._call("toggle_job", job_id, enabled, **kwargs)
+
+    async def preview_job(self, job_id, **kwargs):
+        return await self._call("preview_job", job_id, **kwargs)
+
+    async def run_now(self, job_id, **kwargs):
+        return await self._call("run_now", job_id, **kwargs)
+
+    async def cancel_run(self, job_id, **kwargs):
+        return await self._call("cancel_run", job_id, **kwargs)
+
+
+def _job_rpc(controller=None, **kwargs):
+    channel = _RecordingChannel()
+    handlers = make_heartbeat_job_handlers(
+        channel, controller, channel_id="web", source="web_rpc", **kwargs
+    )
+    return channel, handlers
+
+
+def test_job_rpc_registers_every_heartbeat_job_method() -> None:
+    _channel, handlers = _job_rpc(_StubHeartbeatController())
+    assert set(handlers) == {f"heartbeat.job.{action}" for action in HEARTBEAT_JOB_ACTIONS}
+
+
+@pytest.mark.parametrize("action", HEARTBEAT_JOB_ACTIONS)
+@pytest.mark.parametrize("controller", [None, {"value": None}])
+async def test_job_rpc_reports_unavailable_without_controller(action, controller) -> None:
+    channel, handlers = _job_rpc(controller)
+    await handlers[f"heartbeat.job.{action}"](object(), "req-1", {}, "sess-1", user_id="user-1")
+    assert channel.responses == [
+        {
+            "id": "req-1",
+            "ok": False,
+            "payload": None,
+            "error": "heartbeat not available",
+            "code": "SERVICE_UNAVAILABLE",
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    ("action", "params", "error"),
+    [
+        ("get", "not-an-object", "params must be object"),
+        ("update", None, "params must be object"),
+        ("toggle", [1], "params must be object"),
+        ("create", "not-an-object", "params must be object"),
+        ("get", {}, "id is required"),
+        ("delete", {"id": "  "}, "id is required"),
+        ("preview", {"id": None}, "id is required"),
+        ("update", {"id": "job-1"}, "patch must be object"),
+        ("update", {"id": "job-1", "patch": "x"}, "patch must be object"),
+        ("toggle", {"id": "job-1"}, "enabled must be boolean"),
+        ("toggle", {"id": "job-1", "enabled": "yes"}, "enabled must be boolean"),
+        ("run_now", {"id": "job-1", "reschedule": "yes"}, "reschedule must be boolean"),
+        ("cancel", {"id": "job-1", "pause_schedule": "yes"}, "pause_schedule must be boolean"),
+    ],
+)
+async def test_job_rpc_rejects_invalid_params_before_calling_controller(
+    action, params, error
+) -> None:
+    controller = _StubHeartbeatController()
+    channel, handlers = _job_rpc(controller)
+    await handlers[f"heartbeat.job.{action}"](object(), "req-1", params, "sess-1", user_id="user-1")
+    assert controller.calls == []
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    assert channel.responses[-1]["error"] == error
+
+
+@pytest.mark.parametrize(
+    ("action", "error", "code", "message"),
+    [
+        ("list", ValueError("bad"), "BAD_REQUEST", "bad"),
+        ("list", PermissionError("denied"), "FORBIDDEN", "denied"),
+        ("list", HeartbeatServiceUnavailableError("offline"), "SERVICE_UNAVAILABLE", "offline"),
+        ("create", ValueError("bad"), "BAD_REQUEST", "bad"),
+        ("create", HeartbeatServiceUnavailableError("offline"), "SERVICE_UNAVAILABLE", "offline"),
+        ("meta", HeartbeatServiceUnavailableError("offline"), "SERVICE_UNAVAILABLE", "offline"),
+        ("update", KeyError("missing"), "NOT_FOUND", "job not found"),
+        ("update", ValueError("bad"), "BAD_REQUEST", "bad"),
+        ("update", PermissionError("denied"), "FORBIDDEN", "denied"),
+        ("update", HeartbeatServiceUnavailableError("offline"), "SERVICE_UNAVAILABLE", "offline"),
+        ("delete", RuntimeError("conflict"), "CONFLICT", "conflict"),
+        ("cancel", KeyError("missing"), "NOT_FOUND", "job not found"),
+    ],
+)
+async def test_job_rpc_maps_controller_errors(action, error, code, message) -> None:
+    controller = _StubHeartbeatController(error=error)
+    channel, handlers = _job_rpc(controller)
+    params = {} if action in {"list", "meta", "create"} else {"id": "job-1", "patch": {}, "enabled": True}
+    await handlers[f"heartbeat.job.{action}"](object(), "req-1", params, "sess-1", user_id="user-1")
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["code"] == code
+    assert channel.responses[-1]["error"] == message
+
+
+async def test_job_rpc_get_propagates_errors_outside_its_known_set() -> None:
+    """get 只捕获 PermissionError / KeyError / 不可用，其余上抛给渠道调度器。"""
+    controller = _StubHeartbeatController(error=ValueError("bad"))
+    _channel, handlers = _job_rpc(controller)
+    with pytest.raises(ValueError):
+        await handlers["heartbeat.job.get"](
+            object(), "req-1", {"id": "job-1"}, "sess-1", user_id="user-1"
+        )
+
+
+@pytest.mark.parametrize(
+    ("action", "params", "result", "call", "payload"),
+    [
+        (
+            "list",
+            {"a": 1},
+            {"jobs": [{"id": "job-1"}]},
+            ("list_jobs", {"a": 1}, {"access_session_id": "sess-1", "user_id": "user-1"}),
+            {"jobs": [{"id": "job-1"}]},
+        ),
+        (
+            "meta",
+            {},
+            {"statuses": []},
+            ("get_meta", {"user_id": "user-1"}),
+            {"statuses": []},
+        ),
+        (
+            "get",
+            {"id": " job-1 "},
+            {"id": "job-1"},
+            ("get_job", "job-1", {"access_session_id": "sess-1", "user_id": "user-1"}),
+            {"job": {"id": "job-1"}},
+        ),
+        (
+            "create",
+            {"name": "n", "channel_id": "other", "session_id": "other", "source": "x"},
+            {"id": "job-1"},
+            (
+                "create_job",
+                {
+                    "name": "n",
+                    "channel_id": "web",
+                    "session_id": "sess-1",
+                    "source": "web_rpc",
+                },
+                {"user_id": "user-1"},
+            ),
+            {"job": {"id": "job-1"}},
+        ),
+        (
+            "update",
+            {"id": "job-1", "patch": {"name": "new"}},
+            {"id": "job-1"},
+            (
+                "update_job",
+                "job-1",
+                {"name": "new"},
+                {"access_session_id": "sess-1", "user_id": "user-1"},
+            ),
+            {"job": {"id": "job-1"}},
+        ),
+        (
+            "delete",
+            {"id": "job-1"},
+            {"deleted": True},
+            ("delete_job", "job-1", {"access_session_id": "sess-1", "user_id": "user-1"}),
+            {"deleted": True},
+        ),
+        (
+            "toggle",
+            {"id": "job-1", "enabled": False},
+            {"id": "job-1"},
+            ("toggle_job", "job-1", False, {"access_session_id": "sess-1", "user_id": "user-1"}),
+            {"job": {"id": "job-1"}},
+        ),
+        (
+            "preview",
+            {"id": "job-1", "count": 3},
+            {"runs": []},
+            (
+                "preview_job",
+                "job-1",
+                {"count": 3, "access_session_id": "sess-1", "user_id": "user-1"},
+            ),
+            {"runs": []},
+        ),
+        (
+            "run_now",
+            {"id": "job-1", "reschedule": True},
+            {"started": True},
+            (
+                "run_now",
+                "job-1",
+                {"reschedule": True, "access_session_id": "sess-1", "user_id": "user-1"},
+            ),
+            {"started": True},
+        ),
+        (
+            "cancel",
+            {"id": "job-1", "pause_schedule": True},
+            {"cancelled": True},
+            (
+                "cancel_run",
+                "job-1",
+                {"pause_schedule": True, "access_session_id": "sess-1", "user_id": "user-1"},
+            ),
+            {"cancelled": True},
+        ),
+    ],
+)
+async def test_job_rpc_forwards_scoped_requests(action, params, result, call, payload) -> None:
+    controller = _StubHeartbeatController(result=result)
+    channel, handlers = _job_rpc(controller)
+    await handlers[f"heartbeat.job.{action}"](object(), "req-1", params, "sess-1", user_id="user-1")
+    assert controller.calls == [call]
+    assert channel.responses[-1] == {
+        "id": "req-1",
+        "ok": True,
+        "payload": payload,
+        "error": None,
+        "code": None,
+    }
+
+
+async def test_job_rpc_defaults_preview_count_and_boolean_flags() -> None:
+    controller = _StubHeartbeatController()
+    _channel, handlers = _job_rpc(controller)
+    await handlers["heartbeat.job.preview"](object(), "req-1", {"id": "job-1"}, "sess-1")
+    await handlers["heartbeat.job.preview"](object(), "req-2", {"id": "job-1", "count": 0}, "sess-1")
+    await handlers["heartbeat.job.run_now"](object(), "req-3", {"id": "job-1"}, "sess-1")
+    await handlers["heartbeat.job.cancel"](object(), "req-4", {"id": "job-1"}, "sess-1")
+    assert [call[-1] for call in controller.calls] == [
+        {"count": 5, "access_session_id": "sess-1", "user_id": ""},
+        {"count": 5, "access_session_id": "sess-1", "user_id": ""},
+        {"reschedule": False, "access_session_id": "sess-1", "user_id": ""},
+        {"pause_schedule": False, "access_session_id": "sess-1", "user_id": ""},
+    ]
+
+
+async def test_job_rpc_get_reports_missing_job() -> None:
+    controller = _StubHeartbeatController(result=None)
+    channel, handlers = _job_rpc(controller)
+    await handlers["heartbeat.job.get"](object(), "req-1", {"id": "job-1"}, "sess-1")
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["code"] == "NOT_FOUND"
+    assert channel.responses[-1]["error"] == "job not found"
+
+
+@pytest.mark.parametrize(
+    ("action", "uses_actor"),
+    [
+        ("list", False),
+        ("meta", False),
+        ("get", False),
+        ("create", True),
+        ("update", True),
+        ("delete", True),
+        ("toggle", True),
+        ("preview", True),
+        ("run_now", True),
+        ("cancel", True),
+    ],
+)
+async def test_job_rpc_applies_actor_user_id_to_job_writes_only(action, uses_actor) -> None:
+    controller = _StubHeartbeatController()
+    _channel, handlers = _job_rpc(
+        controller,
+        actor_user_id=lambda ws, user_id: str(
+            user_id or getattr(ws, "_gateway_user_id", None) or ""
+        ),
+    )
+    ws = SimpleNamespace(_gateway_user_id="conn-user")
+    params = {"id": "job-1", "patch": {}, "enabled": True}
+    await handlers[f"heartbeat.job.{action}"](ws, "req-1", params, "sess-1")
+    assert controller.calls[0][-1]["user_id"] == ("conn-user" if uses_actor else "")
+
+
+async def test_job_rpc_converts_unexpected_error_only_for_declared_actions(caplog) -> None:
+    controller = _StubHeartbeatController(error=TypeError("boom"))
+    channel, handlers = _job_rpc(
+        controller,
+        internal_error_actions=frozenset({"update"}),
+        log_internal_error=True,
+    )
+    with caplog.at_level(logging.WARNING):
+        await handlers["heartbeat.job.update"](object(), "req-1", {"id": "job-1", "patch": {}}, "sess-1")
+    assert channel.responses[-1]["ok"] is False
+    assert channel.responses[-1]["code"] == "INTERNAL_ERROR"
+    assert channel.responses[-1]["error"] == "boom"
+    assert "[heartbeat.job.update] boom" in caplog.text
+
+    with pytest.raises(TypeError):
+        await handlers["heartbeat.job.delete"](object(), "req-2", {"id": "job-1"}, "sess-1")
+
+
+@pytest.mark.parametrize(
+    ("checks_enabled_first", "error"),
+    [(False, "id is required"), (True, "enabled must be boolean")],
+)
+async def test_job_rpc_toggle_validation_order(checks_enabled_first, error) -> None:
+    controller = _StubHeartbeatController()
+    channel, handlers = _job_rpc(controller, toggle_checks_enabled_first=checks_enabled_first)
+    await handlers["heartbeat.job.toggle"](object(), "req-1", {"enabled": "yes"}, "sess-1")
+    assert controller.calls == []
+    assert channel.responses[-1]["code"] == "BAD_REQUEST"
+    assert channel.responses[-1]["error"] == error
