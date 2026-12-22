@@ -8,7 +8,7 @@ author: yechenzhen
 author_email: yechenzhen1@huawei.com
 reviewers: [yechenzhen]
 created: 2026-12-10
-updated: 2026-12-21
+updated: 2026-12-22
 domain: security
 modules: [extensions/agentos, channel_manager, routing, application]
 tags: [agentos, auth, revocation, etcd]
@@ -255,10 +255,10 @@ stateDiagram-v2
 ### 5.7 并发与一致性
 
 - **握手与通知的竞态**：握手时的令牌校验和连接登记不是一步完成的。握手开始时记下订阅代次；登记时如果代次已经变化，这次校验的结果不能使用，必须重新校验或者拒绝。无论记录先到还是登记先到，失效标记都能拦住这个连接。已领取的后台触发、创建中的实例在实际派发前同样检查原 UUID 失效状态。
-- **登记、派发和写出共用一个检查**：连接登记、把请求交给下游之前、以及把数据写到网络之前，都检查闸门和账户的失效标记。尚未交给下游的请求被取消，已经排队但尚未写出的数据被丢弃。重复处理幂等：同进程以原 UUID 合并正在执行的清理，不同进程，以及重启后重读到的 `sandbox` 记录，允许重复删除定时记录、停止同一旧实例，复用现有幂等接口，不新增分布式清理锁。
+- **登记、派发和写出共用一个检查**：连接登记、把请求交给下游之前、以及把数据写到网络之前，都检查闸门和账户的失效标记。尚未交给下游的请求被取消，已经排队但尚未写出的数据被丢弃。其中写出前的检查和“取消尚未交给下游的请求”没有实施：12-22 起 WebSocket 连接在账户失效后直接关闭，关闭之后不再有写出；被代理的请求在写出前复核（PR5）。重复处理幂等：同进程以原 UUID 合并正在执行的清理，不同进程，以及重启后重读到的 `sandbox` 记录，允许重复删除定时记录、停止同一旧实例，复用现有幂等接口，不新增分布式清理锁。
 - **进度检查不依赖事件处理**：请求进度、判断流是否静默的工作与事件处理分开进行。关闭连接较慢时，流的静默仍然能被发现；反过来，关闭连接较慢也不会被误判为流静默。
 - **进度确认的顺序**：进度请求由按顺序处理消息的那一方发出。它之前收到的消息全部处理完之后，紧随其后的进度确认才作为放行的依据。
-- **关闭连接在锁之外进行**：应用 `user` 记录时，先在同步的范围内标记失效并取出受影响的连接，再在范围之外取消任务和关闭连接，不在持有索引锁时等待网络操作。清理不只处理当前有连接的实例，也不能把连接关闭当成执行停止：通过既有实例归属找到全部托管实例，复用 ADX 已有 stop 终止任务、子任务和工具进程。
+- **关闭连接在锁之外进行**：应用 `user` 记录时，先在同步的范围内标记失效并取出受影响的连接，再在范围之外取消任务和关闭连接，不在持有索引锁时等待网络操作。关闭连接在后台任务里进行，订阅的回调只登记任务并立即返回（12-22，见 6.1 的 PR6）。清理不只处理当前有连接的实例，也不能把连接关闭当成执行停止：通过既有实例归属找到全部托管实例，复用 ADX 已有 stop 终止任务、子任务和工具进程。
 
 ## 6. 影响面与实施设计
 
@@ -272,12 +272,12 @@ stateDiagram-v2
 | PR2 连接索引（已合入） | `auth_revocation/connections.py` | 按 UUID 登记连接与引用的数据结构：登记、摘除、按 UUID 取连接；与 `retain_user/release_user` 对接 | 依赖 PR1。替身单测（登记/摘除/引用） |
 | PR3 Web 入口接线（已合入） | `web_connect.py`、`invoke.py`、`connections.py` | WebChannel 构造注入 `revocation_gate`（None 即未启用）；握手登记、派发前检查、断开摘除 | 依赖 PR2。替身验证登记、1008 拒绝、派发阻断 |
 | 记录契约修订 | `auth_revocation/event.py`、`service.py`；S/F 文档 | 已合入的解析和订阅改为 5.2 的定稿契约：分两层键的四字段记录，按 `scope` 分派，不合法的记录跳过并告警，`sandbox` 记录按键去重 | 依赖 PR1。替身验证两种 scope、跳过与去重 |
-| PR4 写出屏障与 TUI | `base_ws_channel.py` 写出前检查、`outbound.py` 回写目标检查、`protocol_runtime.py` TUI 补存 UUID 并接线 | 写出到网络前查失效丢弃；TUI 认证后保留 UUID 并同样登记、阻断 | 依赖 PR3。替身验证排队数据丢弃、持续流与空闲连接 |
-| PR5 web_proxy 接线 | `web_proxy_connect.py`、`web_proxy_listen.py` | 被代理的请求与隧道在鉴权后按 IAM UUID 登记（`retain/release`），转发前复核；HTTP 应答、流式写出、隧道转发期间账户被删除时不再把内容交给客户端 | 依赖 PR4。替身验证登记与释放、403 与 1008 拒绝、流与隧道的停止 |
-| PR6 关闭动作 | `connections.py` 增加 `revoke(uuid)` 关闭执行器；`on_revoke` 接线 | `on_revoke` 从 `_no_op` 改为：标记后按索引取连接，锁外逐个 `close(code=1008)`；幂等合并 | 依赖 PR5。替身验证 1008 关闭、幂等、失败不回滚标记 |
+| PR4 写出屏障与 TUI（已关闭） | 不再实施 | 12-22 关闭：一体机不向用户提供 TUI 和 ACP 入口；WebSocket 连接在账户失效后由 PR6 关闭，关闭之后不再有写出 | 无 |
+| PR5 web_proxy 接线 | `web_proxy_connect.py`、`web_proxy_listen.py` | 被代理的请求与隧道在鉴权后按 IAM UUID 登记（`retain/release`），转发前复核；HTTP 应答、流式写出、隧道转发期间账户被删除时不再把内容交给客户端 | 依赖 PR3。替身验证登记与释放、403 与 1008 拒绝、流与隧道的停止 |
+| PR6 关闭动作 | `auth_revocation/close.py`、`auth_revocation/jobs.py`；复用 4.2a 的连接索引 | 关闭执行器：按索引取连接，逐个 `close(code=1008)`；没有关闭方法的登记对象跳过；失败或超过 5 秒只告警，不回滚失效标记。关闭在后台执行：`on_revoke` 只把账户交给 `BackgroundJobs`（按键合并、并发上限 4）并立即返回；回调交给订阅的时机在装配批 | 依赖 PR5。替身验证 1008 关闭、失败与超时隔离、回调先返回、后台任务按键合并与并发上限 |
 | PR7 定时任务清理 | `auth_revocation/` 新增 cron 清理协程；`CronController` | `on_revoke` 扩展：`list_jobs(user_id=)` → 逐个 `delete_job(skip_ownership=True, delete_sessions=True)` + `finish_cancelled_session_runs` 取消在途 | 依赖 PR6。替身验证按归属删除、幂等、空操作 |
-| PR8 实例停止 | `auth_revocation/` 新增实例停止执行器；复用 `ManagedRouter.delete_agent` | `sandbox` 记录：停止 `agent_type` 对应的实例；`user` 记录：停止该用户全部类型的实例。调用 `delete_agent(user_name, agent_type)`，不传空闲超时即强制停止并释放沙箱、注销注册；不核对实例归属；失败最多 3 次重试后告警；停止在后台执行，不占用记录处理 | 依赖记录契约修订和 PR7。替身验证两种 scope、重试与告警 |
-| PR9 应用装配 | `application/services.py`、`application/single.py`；配置 | 启动装配订阅（监听前 `wait_until_ready`）、关停对称；etcd 端点随 `gateway.cron.etcd_endpoints`；启用开关（默认关）；暂停超 30 秒 1013/503；用户文档 | 依赖 PR8。与管理面和客户端联调：1008 之后客户端清凭据，1013 之后客户端保留凭据退避重连 |
+| 实例停止（原 PR8，已由 !951 提供） | `auth_revocation/instance_stop.py`；`ManagedRouter.stop_instance`、`stop_user_instances` | 处理器处理两种 scope：`sandbox` 记录按沙箱 ID 停止那一个实例，`user` 记录停止该用户的全部实例；实例定位和代次复核在路由器内完成；分发器在后台任务里执行并重试。装配在 PR9 | 已合入 develop，尚未装配；替身验证 |
+| PR9 应用装配 | `application/services.py`、`application/single.py`；配置 | 启动装配订阅（监听前 `wait_until_ready`）、关停对称；etcd 端点随 `gateway.cron.etcd_endpoints`；启用开关（默认关）；暂停超 30 秒 1013/503；用户文档 | 依赖 PR7 和 !951。与管理面和客户端联调：1008 之后客户端清凭据，1013 之后客户端保留凭据退避重连 |
 
 ### 6.2 文档同步
 
@@ -339,6 +339,8 @@ stateDiagram-v2
 | 2026-12-15 | yechenzhen | 粒度再细化 | 修订 | 按用户指示，后续 MR 也拆成小 PR：连接索引、Web 接线、写出屏障与 TUI、web_proxy、关闭动作、定时任务清理、实例停止、应用装配各成一个 MR，共 PR1–PR9 线性依赖逐个合入；每个 MR 单一主题、默认关闭不改变未启用时的行为 |
 | 2026-12-21 | yechenzhen | 记录契约定稿，实例停止并入本方案 | 修订 | 记录改为四字段 JSON，新增只删沙箱的 `scope=sandbox`；不合法的记录跳过而不暂停；停止实例不核对归属；另行提交的停止实例改动不单独合入，并入 PR8；为此增加记录契约修订 MR。当天的第一稿把所有记录写在一个固定键上 |
 | 2026-12-21 | yechenzhen | 删除记录改为分两层的键 | 修订 | 共用一个键时，新删除会替换尚未读走的旧记录，处理过慢时排队中的记录也无法补读，而且键上只有一个租约。键改为 `/agentos/manager/delete/{user_id}`（删用户）和 `/agentos/manager/delete/{user_id}/{inst_id}`（删实例），每条记录自带租约；`inst_id` 定为被删除沙箱的 ID（注册表实例行的 `instance_id`），使 Gateway 能核对实例身份；`sandbox` 记录的去重改为按键和修订号；同时修正订阅在应用快照里的记录后没有销掉到达时间戳的问题（记录多于三条时会反复误判为处理过慢）。契约由管理面写入，键方案变更需同步给管理面 |
+| 2026-12-22 | yechenzhen | 实例停止改由 !951 提供，原 PR8 不再单独提交；订阅的 Watch 传输改为 gRPC 优先 | 修订 | !951 合入 develop：处理器、分发器和路由器的两个停止方法已在仓库中，装配仍留在 PR9；`EtcdRevocationStore` 优先用 gRPC 建立 Watch，端点带路径前缀或无法等价复用 TLS 配置时沿用 HTTP。订阅尚未装配进生产进程，真实 etcd 上的首次就绪、重连和压缩在装配前验证 |
+| 2026-12-22 | yechenzhen | 关闭动作改为后台执行；写出屏障与 TUI 不再实施 | 修订 | 检视意见指出，关闭循环放在订阅的回调里执行时，一个账户的多个连接都卡住就会超过看门狗的超时。改为回调只登记后台任务（按键合并、并发上限 4），订阅应用记录不再受关闭快慢的影响（实施记录决策 39–41）。PR4（写出屏障与 TUI）关闭：一体机不向用户提供 TUI 和 ACP 入口，连接关闭后不再有写出 |
 
 ## 10. 参考与交接
 
