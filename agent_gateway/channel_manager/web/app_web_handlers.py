@@ -3374,6 +3374,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         """Forward project soft-deletion; stop its cron jobs, clean Git watchers."""
         from e2a.message import ReqMethod
 
+        from agent_gateway.common.request_identity import apply_routing_metadata
         from agent_gateway.routing.e2a_proxy import fetch_agent_unary
 
         project_id = str((params or {}).get("project_id") or "").strip()
@@ -3428,6 +3429,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 req_method=ReqMethod.PROJECT_REMOVE,
                 channel_id="web",
                 label="project.remove",
+                # Enterprise routing picks the AgentServer from the trusted identity
+                # on channel_context. Unlike proxy_unary_request, fetch_agent_unary
+                # does not attach the Web connection identity by itself.
+                metadata=apply_routing_metadata(None, getattr(ws, "_web_routing", None)),
             )
             if not ok:
                 raise _RemoveCommitError(payload)
