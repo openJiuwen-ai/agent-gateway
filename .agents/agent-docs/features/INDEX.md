@@ -59,6 +59,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261217_1211_gateway_web_outbound_flow_control](F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261222_1333_channel-lazy-exports](F_20261222_1333_channel-lazy-exports.md) | F | 集中声明渠道包的成对惰性导出 | mingo007 | 无独立 D：单模块内部重构，保留既有公开导出与按需加载契约。 |
 
 <a id="module-channel_manager-im_platforms"></a>
 

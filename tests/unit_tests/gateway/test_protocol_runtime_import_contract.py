@@ -131,6 +131,46 @@ for module in ('openjiuwen.core.events', 'openai', 'mcp', 'agent_gateway.extensi
     assert result.returncode == 0, result.stderr
 
 
+def test_channel_package_loads_only_the_requested_export_pair(tmp_path: Path) -> None:
+    script = """
+import sys
+from types import ModuleType
+from unittest.mock import patch
+import agent_gateway.channel_manager as channels
+
+pair = {'TelegramChannel', 'TelegramChannelConfig'}
+path = 'agent_gateway.channel_manager.im_platforms.telegram.telegram_connect'
+assert pair.issubset(dir(channels))
+assert pair.isdisjoint(vars(channels))
+partial = ModuleType(path)
+partial.TelegramChannel = object()
+with patch.dict(sys.modules, {path: partial}):
+    try:
+        channels.TelegramChannel
+    except ImportError as exc:
+        assert exc.name == path and 'TelegramChannelConfig' in str(exc)
+    else:
+        raise AssertionError('an incomplete export pair must fail to import')
+    assert pair.isdisjoint(vars(channels))
+
+config = channels.TelegramChannelConfig
+direct = sys.modules[path]
+assert config is direct.TelegramChannelConfig
+assert vars(channels)['TelegramChannel'] is direct.TelegramChannel
+assert vars(channels)['TelegramChannelConfig'] is config
+assert 'agent_gateway.channel_manager.im_platforms.discord.discord_connect' not in sys.modules
+assert 'agent_gateway.channel_manager.protocol.acp.acp_connect' not in sys.modules
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env=_isolated_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_channel_package_preserves_lazy_acp_exports(tmp_path: Path) -> None:
     script = """
 import agent_gateway.channel_manager as channels
