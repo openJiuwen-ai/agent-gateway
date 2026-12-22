@@ -106,3 +106,6 @@ _ensure_req_method("SKILLS_UPDATE", "skills.update")
 # 企业连接器广场多源：与 Agent 侧 message.py 的 MCP_SOURCES_PROVIDERS 对齐。
 # 缺失时 mcp.sources.providers 在转发门禁被 METHOD_NOT_FOUND，前端显示「加载连接器源失败」。
 _ensure_req_method("MCP_SOURCES_PROVIDERS", "mcp.sources.providers")
+# /compact 异步任务状态查询：与 Agent 侧 message.py 的 COMMAND_COMPACT_STATUS 对齐。
+# 缺失时 command.compact.status 在转发门禁被 METHOD_NOT_FOUND，前端轮询拿不到结果。
+_ensure_req_method("COMMAND_COMPACT_STATUS", "command.compact.status")

@@ -291,6 +291,8 @@ class _MethodHandlerInvocation:
     params: dict[str, Any]
     session_id: str
     handler: MethodHandler
+    #: 进站已采信的 metadata 投影；声明了 metadata 参数的 handler 按签名注入。
+    metadata: Mapping[str, Any] | None = None
 
 
 @dataclass
@@ -1470,8 +1472,11 @@ class WebChannel(BaseWsChannel):
             invocation: _MethodHandlerInvocation,
     ) -> bool:
         kwargs: dict[str, Any] = {}
-        if "user_id" in inspect.signature(invocation.handler).parameters:
+        sig_params = inspect.signature(invocation.handler).parameters
+        if "user_id" in sig_params:
             kwargs["user_id"] = self._connection_user_id(invocation.ws)
+        if "metadata" in sig_params:
+            kwargs["metadata"] = invocation.metadata
         try:
             await invocation.handler(
                 invocation.ws,

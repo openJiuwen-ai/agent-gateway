@@ -310,7 +310,11 @@ async def _fetch_slot_entities(
     return entities
 
 
-async def _fetch_instance_agent_resource(resource_id: str) -> dict[str, Any] | None:
+async def fetch_instance_agent_resource(resource_id: str) -> dict[str, Any] | None:
+    """读实例 Agent 资源行（含 ``ref_template_id``）；企业版走行级缓存。
+
+    公共行读取 API：供企业配置加载与 Web 命令门禁/目录过滤复用。
+    """
     rid = str(resource_id or "").strip()
     if not rid:
         return None
@@ -327,7 +331,11 @@ async def _fetch_instance_agent_resource(resource_id: str) -> dict[str, Any] | N
     return await _resource_row_cache.get_or_fetch(f"iar:{rid}", _load)
 
 
-async def _fetch_agent_template_row(template_id: str) -> dict[str, Any] | None:
+async def fetch_agent_template_row(template_id: str) -> dict[str, Any] | None:
+    """读 Agent 模板行（含 ``data.slash_commands`` 等模板配置）；企业版走行级缓存。
+
+    公共行读取 API：供企业配置加载与 Web 命令门禁/目录过滤复用。
+    """
     tid = str(template_id or "").strip()
     if not tid:
         return None
@@ -387,7 +395,7 @@ async def load_effective_enterprise_config(
 
     load_slots = frozenset(slot.value for slot in slots)
 
-    resource_row = await _fetch_instance_agent_resource(rid)
+    resource_row = await fetch_instance_agent_resource(rid)
     if resource_row is None:
         logger.warning(
             "[enterprise_config] instance_agent_resource not found or disabled: "
@@ -404,7 +412,7 @@ async def load_effective_enterprise_config(
         )
         return None
 
-    agent_template_row = await _fetch_agent_template_row(ref_template_id)
+    agent_template_row = await fetch_agent_template_row(ref_template_id)
     if agent_template_row is None:
         logger.warning(
             "[enterprise_config] agent_template not found or disabled: "
@@ -491,6 +499,8 @@ __all__ = (
     "DEFAULT_AGENT_LOAD_SLOTS",
     "EffectiveEnterpriseConfig",
     "TemplateRefSlot",
+    "fetch_agent_template_row",
+    "fetch_instance_agent_resource",
     "invalidate_enterprise_config_caches",
     "invalidate_template_entity_cache",
     "load_effective_enterprise_config",

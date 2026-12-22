@@ -97,6 +97,11 @@ _GATEWAY_ONLY: dict[str, str] = {
         "统一资产导入：AgentServer 已提供 POST /assets/import；"
         "协议包尚未登记，Gateway 先行对齐南向 path"
     ),
+    "command.compact.status": (
+        "企业版 Web /compact 异步状态查询：AgentServer 已登记 "
+        "GET /sessions/{session_id}/commands/compact/{operation_id}；"
+        "协议包 RUNTIME_HTTP_ROUTES 尚未登记，待 agent-protocol 补声明后移出本白名单"
+    ),
 }
 
 #: 协议包仍声明、Gateway 已下线的方法。新增项必须写明为什么、以及何时移除。

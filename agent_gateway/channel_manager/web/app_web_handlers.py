@@ -538,6 +538,7 @@ _FORWARD_REQ_METHODS = frozenset({
     "command.goal",
     "command.btw",
     "command.compact",
+    "command.compact.status",
     "command.mcp",
     "chat.send",
     "chat.interrupt",
@@ -777,6 +778,7 @@ _FORWARD_NO_LOCAL_HANDLER_METHODS = frozenset({
     "command.goal",
     "command.btw",
     "command.compact",
+    "command.compact.status",
     "command.mcp",
     "team.snapshot",
     "team.history.get",
@@ -4091,13 +4093,23 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                                     payload={"rss_mb": rss_mb, "total_mb": total_mb,
                                              "available_mb": available_mb})
 
-    async def _commands_list(ws, req_id, params, session_id):
-        """下发快捷面板命令清单（静态元数据，本地直接返回，不转发 AgentServer）。"""
+    async def _commands_list(ws, req_id, params, session_id, metadata=None):
+        """下发快捷面板命令清单（静态元数据，本地直接返回，不转发 AgentServer）。
+
+        企业版目录过滤的身份只取 dispatch 按签名注入的受信 metadata（与执行
+        门禁同一份判定）；客户端 params 里的身份键不参与过滤。
+        """
         try:
             from agent_gateway.message_handler.command_parser.slash_command import (
                 list_builtin_commands,
             )
             payload = list_builtin_commands(params if isinstance(params, dict) else {})
+            from agent_gateway.enterprise import is_enterprise
+            if is_enterprise():
+                from agent_gateway.channel_manager.web.slash_command_guard import (
+                    filter_commands_for_enterprise,
+                )
+                payload = await filter_commands_for_enterprise(payload, metadata)
             await channel.send_response(ws, req_id, ok=True, payload=payload)
         except Exception as e:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
