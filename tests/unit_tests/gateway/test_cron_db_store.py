@@ -26,7 +26,21 @@ from agent_gateway.runtime.cron.store import FileCronJobStore
 
 class _MemoryPersistent:
     def __init__(self) -> None:
-        self.rows: list[dict[str, Any]] = []
+        self._tables: dict[str, list[dict[str, Any]]] = {
+            "cron_job": [],
+            "a4p_cron_intent_token": [],
+        }
+
+    @property
+    def rows(self) -> list[dict[str, Any]]:
+        return self._tables["cron_job"]
+
+    @rows.setter
+    def rows(self, value: list[dict[str, Any]]) -> None:
+        self._tables["cron_job"] = value
+
+    def _bucket(self, name: str) -> list[dict[str, Any]]:
+        return self._tables.setdefault(name, [])
 
     async def ensure_ready(self) -> None:
         return None
@@ -35,15 +49,13 @@ class _MemoryPersistent:
         return None
 
     async def get(self, name: str, key: dict[str, Any]) -> dict[str, Any] | None:
-        del name
-        for row in self.rows:
+        for row in self._bucket(name):
             if row.get("job_id") == key.get("job_id"):
                 return dict(row)
         return None
 
     async def create(self, name: str, record: dict[str, Any]) -> dict[str, Any]:
-        del name
-        self.rows.append(dict(record))
+        self._bucket(name).append(dict(record))
         return dict(record)
 
     async def update(
@@ -52,18 +64,18 @@ class _MemoryPersistent:
         key: dict[str, Any],
         updates: dict[str, Any],
     ) -> dict[str, Any] | None:
-        del name
-        for row in self.rows:
+        for row in self._bucket(name):
             if row.get("job_id") == key.get("job_id"):
                 row.update(updates)
                 return dict(row)
         return None
 
     async def delete(self, name: str, key: dict[str, Any]) -> bool:
-        del name
-        before = len(self.rows)
-        self.rows = [row for row in self.rows if row.get("job_id") != key.get("job_id")]
-        return len(self.rows) != before
+        bucket = self._bucket(name)
+        kept = [row for row in bucket if row.get("job_id") != key.get("job_id")]
+        deleted = len(kept) != len(bucket)
+        self._tables[name] = kept
+        return deleted
 
     async def list(
         self,
@@ -74,11 +86,11 @@ class _MemoryPersistent:
         limit: int | None = None,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
-        del name, order_by, offset
+        del order_by, offset
         filters = filters or {}
         out = [
             dict(row)
-            for row in self.rows
+            for row in self._bucket(name)
             if all(row.get(key) == value for key, value in filters.items())
         ]
         if limit is not None:
@@ -213,6 +225,36 @@ def test_enterprise_registry_registers_cron_job_table():
     assert layout.db is not None
     assert layout.db.table == "cron_job"
     assert layout.file is None
+    token_layout = registry.get("a4p_cron_intent_token")
+    assert token_layout is not None
+    assert token_layout.db is not None
+    assert token_layout.db.table == "a4p_cron_intent_token"
+
+
+@pytest.mark.asyncio
+async def test_db_store_delete_job_also_deletes_a4p_cron_token(memory_store):
+    store = GatewayDbCronJobStore()
+    job = await store.create_job(
+        job_id="job-with-token",
+        name="授权任务",
+        cron_expr="0 0 9 * * ? *",
+        timezone="Asia/Shanghai",
+        description="写文件",
+        targets="web",
+    )
+    await memory_store.create(
+        "a4p_cron_intent_token",
+        {
+            "job_id": job.id,
+            "token_json": {},
+            "expire_at": "2099-01-01 00:00:00",
+            "created_at": "2099-01-01 00:00:00",
+            "updated_at": "2099-01-01 00:00:00",
+        },
+    )
+    assert await store.delete_job(job.id) is True
+    assert await memory_store.get("cron_job", {"job_id": job.id}) is None
+    assert await memory_store.get("a4p_cron_intent_token", {"job_id": job.id}) is None
 
 
 def test_should_use_db_schedule_follows_edition(monkeypatch):

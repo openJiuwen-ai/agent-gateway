@@ -22,6 +22,7 @@ from .a2a_models import (
     A2A_OUTBOUND_RUNTIME_STATE_TABLE_DEF,
     A2A_OUTBOUND_USER_STATE_TABLE_DEF,
 )
+from .a4p_cron_intent_token_models import A4P_CRON_INTENT_TOKEN_TABLE_DEF
 from .application_config_models import (
     AUDIT_LOG_CONFIG_TABLE_DEF,
     CHANNEL_CONFIG_TABLE_DEF,
@@ -103,6 +104,7 @@ ALL_TABLE_DEFINITIONS: tuple[TableDefinition, ...] = (
     CRON_POLICY_TABLE_DEF,
     *QUOTA_TABLE_DEFINITIONS,
     CRON_JOB_TABLE_DEF,
+    A4P_CRON_INTENT_TOKEN_TABLE_DEF,
     SESSION_MAP_TABLE_DEF,
 )
 
