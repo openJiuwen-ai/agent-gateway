@@ -57,7 +57,6 @@ _MAX_RETRY_DELAY_SECONDS = 5.0
 _INTERRUPT_METHODS = frozenset({"chat.interrupt"})
 _ROUTELESS_METHODS = frozenset(
     {
-        "hub.expert_packages.catalog",
         "agent.reload_config",
         "agent.prewarm.sync",
         "agent.prewarm_sync",
