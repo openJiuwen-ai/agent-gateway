@@ -157,6 +157,7 @@ generated: true
 | [F_20261218_2012_web_plaintext_compat](features/F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
 | [F_20261222_1049_channel-get-conf-registration](features/F_20261222_1049_channel-get-conf-registration.md) | F | Web 按渠道类型注册配置读取方法 | mingo007 | 无独立 D：仅收敛已有 Web 配置读取方法的注册逻辑，RPC 契约不变。 |
 | [F_20261222_1113_channel-set-conf-registration](features/F_20261222_1113_channel-set-conf-registration.md) | F | Web 按渠道类型绑定配置写入方法 | mingo007 | 无独立 D：仅调整既有 Web 配置写入处理器的绑定方式，RPC 契约不变。 |
+| [F_20261223_0007_web-http-outbound-release](features/F_20261223_0007_web-http-outbound-release.md) | F | Web HTTP 处理函数共用请求 Outbound 释放 | mingo007 | 无独立 D：重复的 finally 释放块收敛为共享助手，响应、释放序列与日志逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](bugfix/message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |

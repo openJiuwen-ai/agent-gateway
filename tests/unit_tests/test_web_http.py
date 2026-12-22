@@ -27,6 +27,7 @@ ROOT = Path(agent_gateway.__file__).resolve().parent
 OUTBOUND_PATH = ROOT / "channel_manager" / "web" / "outbound.py"
 HTTP_PATH = ROOT / "channel_manager" / "web" / "web_http_routes.py"
 TIMEOUTS_PATH = ROOT / "channel_manager" / "web" / "web_http_timeouts.py"
+RELEASE_PATH = ROOT / "channel_manager" / "web" / "web_http_outbound_release.py"
 ROUTES_PATH = ROOT / "channel_manager" / "web" / "http_routes" / "mapped.py"
 
 
@@ -120,6 +121,12 @@ def app_with_mock(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, AsyncMock]:
     _load_module(
         "agent_gateway.channel_manager.web.web_http_timeouts",
         TIMEOUTS_PATH,
+    )
+
+    # ... and the shared outbound release helper (stdlib-only).
+    _load_module(
+        "agent_gateway.channel_manager.web.web_http_outbound_release",
+        RELEASE_PATH,
     )
 
     web_http_routes = _load_module("jw_web_http_api_routes_under_test", HTTP_PATH)

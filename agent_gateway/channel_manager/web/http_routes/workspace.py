@@ -18,6 +18,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from agent_gateway.channel_manager.web.web_http_dispatch import dispatch_http_request
+from agent_gateway.channel_manager.web.web_http_outbound_release import release_request_outbound
 from agent_gateway.channel_manager.web.web_http_timeouts import resolve_web_http_unary_timeout
 
 logger = logging.getLogger(__name__)
@@ -162,8 +163,4 @@ async def workspace_download_response(request: Request, channel: Any) -> Respons
             status_code=500,
         )
     finally:
-        if outbound is not None:
-            try:
-                await channel.unregister_request_outbound(outbound)
-            except Exception:  # noqa: BLE001
-                logger.debug("[WebHTTP] unregister_request_outbound failed", exc_info=True)
+        await release_request_outbound(channel, outbound, caller_logger=logger)
