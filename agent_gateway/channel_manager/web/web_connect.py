@@ -2880,8 +2880,10 @@ class WebChannel(BaseWsChannel):
         事件语义:
           - chat.processing_status: 直接取 payload.is_processing,
             session_id 缺失时回退 msg.session_id
-          - 团队 pause 结果不改变 busy，由 chat.processing_status 更新；
-            其他中断维持原有 intent 判定。
+          - 携带 work_stopped 的结构化团队 pause 结果按 work_stopped/
+            success 更新 busy；旧协议（无 work_stopped）的团队 pause 结果
+            不改 busy，由 chat.processing_status 更新；其他中断维持原有
+            intent 判定。
         """
         if isinstance(msg.payload, dict) and msg.payload.get("output_suppressed") is True:
             return

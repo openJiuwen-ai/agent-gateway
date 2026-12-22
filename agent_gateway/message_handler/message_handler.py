@@ -2155,16 +2155,25 @@ class MessageHandler(ABC):
         pending.setdefault(sid, set()).add(request_id)
         return sid
 
-    def _pause_result_window_superseded(self, session_id: str) -> bool:
-        """Whether a newer pause or active round owns the session now."""
+    def _pause_result_window_superseded(
+        self, session_id: str, *, check_busy: bool = True,
+    ) -> bool:
+        """Whether a newer pause or active round owns the session now.
+
+        ``check_busy`` is disabled for directed or refused pauses: those
+        requests intentionally leave existing stream consumers alive, so an
+        active stream is not evidence that the deferred completion is stale.
+        """
         pending_pauses = getattr(self, "_pending_team_pauses", None) or {}
         current_pause = pending_pauses.get(session_id)
         if current_pause is not None and current_pause is not asyncio.current_task():
             return True
+        if not check_busy:
+            return False
         return self._session_has_streams_blocking_processing_false(session_id)
 
     async def _end_pause_result_window(
-        self, session_id: str, request_id: str,
+        self, session_id: str, request_id: str, *, check_busy: bool = True,
     ) -> None:
         """Release deferred pause completion pushes in original order."""
         if not session_id:
@@ -2188,14 +2197,14 @@ class MessageHandler(ABC):
             wires = deferred.pop(session_id, [])
             if not wires:
                 return
-            if self._pause_result_window_superseded(session_id):
+            if self._pause_result_window_superseded(session_id, check_busy=check_busy):
                 logger.info(
                     "[MessageHandler] dropped stale deferred pause completion pushes: "
                     "session_id=%s count=%d", session_id, len(wires),
                 )
                 return
             for index, wire in enumerate(wires):
-                if self._pause_result_window_superseded(session_id):
+                if self._pause_result_window_superseded(session_id, check_busy=check_busy):
                     logger.info(
                         "[MessageHandler] dropped remaining stale deferred pause pushes: "
                         "session_id=%s dropped=%d", session_id, len(wires) - index,
@@ -2232,6 +2241,7 @@ class MessageHandler(ABC):
             return not msg.session_id or self._pending_team_pauses.get(msg.session_id) is pause_task
 
         defer_session_id = self._begin_pause_result_window(msg.session_id, msg.id)
+        check_busy_on_release = False
         try:
             sender = self._send_interrupt_to_agent
             interrupt_kwargs = {
@@ -2316,6 +2326,7 @@ class MessageHandler(ABC):
                 )
                 return
 
+            check_busy_on_release = True
             had_active_work = await self._cancel_streams_for_paused_session(
                 msg.session_id, snapshot,
             )
@@ -2343,7 +2354,9 @@ class MessageHandler(ABC):
                 should_publish=session_still_idle,
             )
         finally:
-            await self._end_pause_result_window(defer_session_id, msg.id)
+            await self._end_pause_result_window(
+                defer_session_id, msg.id, check_busy=check_busy_on_release,
+            )
 
     async def _cancel_agent_work_for_session(
         self,
@@ -8322,6 +8335,8 @@ class MessageHandler(ABC):
         # 在飞的 host 请求等不到 SESSION_REQUEST_COMPLETED_EVENT（:4078 是它唯一的
         # 弹出点），停机后这些 request_id 再也不会命中，留着只是残留。
         self._awaiting_host_completion.clear()
+        self._pause_result_pending.clear()
+        self._deferred_pause_pushes.clear()
 
         # 取消转发循环
         if self._forward_task is not None:
