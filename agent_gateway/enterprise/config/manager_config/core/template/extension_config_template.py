@@ -18,10 +18,10 @@ from ...schemas.template_schemas import (
     normalize_hook_schedule,
 )
 from .persistence import (
+    delete_template_via_service,
     get_template_row,
     upsert_template_row,
 )
-from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = EXTENSION_CONFIG_TEMPLATE_TABLE_DEF.table_name
@@ -178,6 +178,4 @@ class ExtensionConfigTemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        await delete_template_via_service(
-            _TABLE, template_id, entity="extension_config_templates", logger=logger
-        )
+        await delete_template_via_service(_TABLE, template_id, logger=logger)

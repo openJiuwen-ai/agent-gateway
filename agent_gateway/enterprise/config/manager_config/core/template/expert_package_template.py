@@ -16,10 +16,10 @@ from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import ExpertPackageTemplateUpdateRequest
 from .persistence import (
+    delete_template_via_service,
     get_template_row,
     upsert_template_row,
 )
-from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = EXPERT_PACKAGE_TEMPLATE_TABLE_DEF.table_name
@@ -189,6 +189,4 @@ class ExpertPackageTemplateService:
     async def delete(self, template_id: str) -> None:
         if not template_id:
             raise ValueError("expert_package_templates.delete requires template_id")
-        await delete_template_via_service(
-            _TABLE, template_id, entity="expert_package_templates", logger=logger
-        )
+        await delete_template_via_service(_TABLE, template_id, logger=logger)

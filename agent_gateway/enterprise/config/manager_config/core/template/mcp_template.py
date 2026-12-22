@@ -17,10 +17,10 @@ from ...infrastructure.utils import parse_iso_datetime
 from ...schemas.template_schemas import McpTemplateUpdateRequest, validate_mcp_entry
 from .persistence import (
     apply_template_update,
+    delete_template_via_service,
     get_template_row,
     upsert_template_row,
 )
-from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = MCP_TEMPLATE_TABLE_DEF.table_name
@@ -115,6 +115,5 @@ class McpTemplateService:
 
     async def delete(self, template_id: str) -> None:
         await delete_template_via_service(
-            _TABLE, template_id, entity="mcp_templates", logger=logger,
-            not_found_label="mcp template",
+            _TABLE, template_id, logger=logger, not_found_label="mcp template",
         )

@@ -14,9 +14,9 @@ from ...infrastructure.repository_access import require_enterprise_repository
 from ...schemas.template_schemas import EmbeddingTemplateUpdateRequest
 from .persistence import (
     apply_template_update,
+    delete_template_via_service,
     upsert_template_row,
 )
-from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = EMBEDDING_TEMPLATE_TABLE_DEF.table_name
@@ -110,6 +110,4 @@ class EmbeddingTemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        await delete_template_via_service(
-            _TABLE, template_id, entity="embedding_templates", logger=logger
-        )
+        await delete_template_via_service(_TABLE, template_id, logger=logger)

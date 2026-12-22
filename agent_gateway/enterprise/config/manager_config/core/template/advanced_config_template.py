@@ -22,10 +22,10 @@ from ...schemas.advanced_config_fields import (
 from ...schemas.template_schemas import AdvancedConfigTemplateUpdateRequest
 from .persistence import (
     apply_template_update,
+    delete_template_via_service,
     get_template_row,
     upsert_template_row,
 )
-from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = ADVANCED_CONFIG_TEMPLATE_TABLE_DEF.table_name
@@ -127,6 +127,4 @@ class AdvancedConfigTemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        await delete_template_via_service(
-            _TABLE, template_id, entity="advanced_config_templates", logger=logger
-        )
+        await delete_template_via_service(_TABLE, template_id, logger=logger)

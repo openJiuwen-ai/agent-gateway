@@ -21,10 +21,10 @@ from ...schemas.template_schemas import (
 )
 from .persistence import (
     apply_template_update,
+    delete_template_via_service,
     get_template_row,
     upsert_template_row,
 )
-from .service_ops import delete_template_via_service
 from .template_id import normalize_template_id
 
 _TABLE = SOURCE_CONFIG_TEMPLATE_TABLE_DEF.table_name
@@ -122,6 +122,5 @@ class SourceConfigTemplateService:
 
     async def delete(self, template_id: str) -> None:
         await delete_template_via_service(
-            _TABLE, template_id, entity="source_config_templates", logger=logger,
-            not_found_label="source config template",
+            _TABLE, template_id, logger=logger, not_found_label="source config template",
         )
