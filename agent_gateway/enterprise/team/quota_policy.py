@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from agent_gateway.config.enterprise.expressions import validate_match_expr
-from agent_gateway.enterprise.team import TeamPolicyStoreBase
+from agent_gateway.enterprise.team.policy_store_base import TeamPolicyStoreBase
 from agent_gateway.enterprise.team_quota_selection import (
     DEFAULT_MAX_TEAMMATES_PER_TEAM,
     DEFAULT_MAX_TEAMS_PER_USER,
