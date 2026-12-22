@@ -2313,6 +2313,25 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             ws, req_id, ok=False, error=str(error), code="SERVICE_UNAVAILABLE"
         )
 
+    async def _hb_job_error(ws, req_id, exc):
+        """把 heartbeat.job.* RPC 抛出的异常翻译成既有的错误响应。
+
+        各处理器捕获的异常集合保持不变（见各自的 ``except`` 元组），这里只负责
+        按异常类型回对应的 code / error；未列出的异常继续上抛。
+        """
+        if isinstance(exc, PermissionError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
+        elif isinstance(exc, KeyError):
+            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
+        elif isinstance(exc, ValueError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+        elif isinstance(exc, RuntimeError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="CONFLICT")
+        elif isinstance(exc, HeartbeatServiceUnavailableError):
+            await _heartbeat_unavailable(ws, req_id, exc)
+        else:
+            raise
+
     async def _hb_job_list(ws, req_id, params, session_id, user_id=None):
         hc = _get_heartbeat()
         if hc is None:
@@ -2369,12 +2388,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
                 return
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (PermissionError, KeyError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.get] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2432,14 +2447,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except ValueError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.update] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2463,14 +2472,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except RuntimeError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="CONFLICT")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, RuntimeError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.delete] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2499,14 +2502,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except ValueError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.toggle] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2535,14 +2532,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except ValueError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.preview] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2571,14 +2562,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except ValueError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.run_now] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2613,12 +2598,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.cancel] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
