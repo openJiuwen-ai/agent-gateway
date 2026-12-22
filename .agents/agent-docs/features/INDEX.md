@@ -20,6 +20,7 @@ generated: true
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
+| [channel_manager/tui](#module-channel_manager-tui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
 | [config](#module-config) |
@@ -95,6 +96,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261207_1141_ag_ui_default_access](F_20261207_1141_ag_ui_default_access.md) | F | AG-UI 默认启用与开放跨域访问 | Yukuan Jia | 无独立 D：本次是现有 AG-UI 入口默认行为的小范围修正，没有独立设计文档。 |
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
+
+<a id="module-channel_manager-tui"></a>
+
+## channel_manager/tui
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2134_tui-dispatched-user-id](F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
 
 <a id="module-channel_manager-web"></a>
 

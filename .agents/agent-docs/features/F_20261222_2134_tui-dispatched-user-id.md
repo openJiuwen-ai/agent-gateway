@@ -1,0 +1,34 @@
+---
+id: F_20261222_2134_tui-dispatched-user-id
+title: TUI 本地方法统一使用分发时的用户身份
+type: F
+author: mingo007
+author_email: maoqiming1@huawei.com
+modules: [agent_gateway/channel_manager/tui]
+files:
+  - agent_gateway/channel_manager/tui/tui_connect.py
+  - tests/unit_tests/gateway/test_channel_dispatch_contracts.py
+designs: []
+design_note: 沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。
+---
+
+# TUI 本地方法统一使用分发时的用户身份
+
+2026-12-22，Refs #121。沿用 !1143 中 `hooks.list` 的做法：`ProtocolRuntime` 在请求分发时
+去掉连接身份的首尾空白，将空值归为 `None`，再向声明 `user_id` 的本地方法传入该值。
+`None` 也是有效的分发结果。回读 WebSocket 会把纯空白重新当作身份，异步任务还可能读到请求之后的值。
+
+本地方法直接使用注入值，`tui.disconnect` 的延迟和即时清理也接收该参数。Cron 列表复用
+`_cron_lookup_ids`，仍然只在没有连接身份时使用请求中的用户；更新任务时按同一组条件查询和写入。
+物理断线回调没有请求上下文，保留其连接读取。未修改出站连接筛选或认证逻辑。
+
+## 验证
+
+- Windows、Python 3.14，基线 `bf6309cd7`，使用锁定的 agent-core `c08d6f8a5` 和 agent-protocol
+  `3d70ab8a9`。`python -m pytest --no-cov tests/unit_tests/gateway/test_channel_dispatch_contracts.py`
+  在原实现上 3 项失败（心跳创建及两条主动退出清理路径收到原始空白），修改后 7 项通过。
+- 扩展到 TUI、CLI、协议运行时、ACP、Cron、心跳、HarmonyOS 和 E2A 代理相关单测，合计 585 项通过，
+  8 项因平台、符号链接或通道委托条件跳过。
+- 从 `_handle_raw_message` 输入带首尾空格、纯空白和无身份的请求，核对会话创建、项目重绑、
+  HarmonyOS 两种初始化、模型命令、第三方 Agent 列表及切换的下游参数，21 组通过。
+  使用模拟客户端和控制器，未对接真实 AgentServer。
