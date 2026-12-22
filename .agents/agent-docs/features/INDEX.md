@@ -17,6 +17,7 @@ generated: true
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
+| [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
@@ -67,6 +68,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1534_im-workspace-file-dedup](F_20261219_1534_im-workspace-file-dedup.md) | F | 共享工作区文件候选解析器 | mingo007 | 无独立 D：IM 渠道内部共享文件筛选逻辑，保留各渠道的候选提取规则。 |
+
+<a id="module-channel_manager-im_platforms-wecom"></a>
+
+## channel_manager/im_platforms/wecom
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_1635_wecom-media-download](F_20261222_1635_wecom-media-download.md) | F | 企业微信按媒体类型处理附件下载 | mingo007 | 无独立 D：仅合并企微内部的媒体下载流程，保持消息和附件契约不变。 |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 
