@@ -233,6 +233,49 @@ async def test_register_cli_handlers_registers_local_methods():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("user_id", [None, "request-user"])
+async def test_hooks_list_uses_current_client_and_prefers_request_user(user_id):
+    server = FakeGatewayServer()
+    client_ref = {}
+    _register(server, agent_client=client_ref)
+    client = FakeAgentClient({"events": [{"name": "PreToolUse", "total_hooks": 2}]})
+    client_ref["value"] = client
+    ws = SimpleNamespace(_gateway_user_id="connection-user")
+
+    await server.local_handlers["/tui"]["hooks.list"](
+        ws, "req-hooks", {}, "sess-hooks", user_id=user_id,
+    )
+
+    (request,) = client.requests
+    assert request.method == ReqMethod.HOOKS_LIST.value
+    assert request.user_id == (user_id or "connection-user")
+    assert request.session_id == "sess-hooks"
+    payload = server.responses[-1]["payload"]
+    assert payload["source"] == "merged"
+    assert payload["degraded"] is False
+    assert {"name": "PreToolUse", "total_hooks": 2, "owner": "agent"} in payload["events"]
+
+
+@pytest.mark.asyncio
+async def test_hooks_list_config_error_stops_before_agent_request(monkeypatch):
+    server = FakeGatewayServer()
+    client = FakeAgentClient()
+    _register(server, agent_client=client)
+
+    def fail_config():
+        raise ValueError("invalid hooks config")
+
+    monkeypatch.setattr("agent_gateway.common.config.get_config", fail_config)
+    await server.local_handlers["/tui"]["hooks.list"](object(), "req-hooks", {}, "sess-hooks")
+
+    assert not client.requests
+    (response,) = server.responses
+    assert response["ok"] is False
+    assert response["code"] == "INTERNAL_ERROR"
+    assert response["error"] == "invalid hooks config"
+
+
+@pytest.mark.asyncio
 async def test_memory_list_forwards_to_agentserver_with_routing_user():
     server = FakeGatewayServer()
     client = FakeAgentClient({"files": [], "mode": "code"})

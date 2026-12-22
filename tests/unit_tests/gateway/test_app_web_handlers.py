@@ -2104,6 +2104,7 @@ async def test_hooks_list_degrades_when_agent_is_unavailable(monkeypatch) -> Non
         object(), "hooks-degraded", {}, "session-1", "user-1",
     )
 
+    assert fetch.await_args.kwargs["user_id"] == "user-1"
     payload = channel.responses[-1]["payload"]
     assert payload["degraded"] is True
     assert payload["source"] == "gateway"
@@ -2118,12 +2119,16 @@ async def test_hooks_list_degrades_on_non_dict_agent_payload(monkeypatch) -> Non
     client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
     fetch = AsyncMock(return_value=(True, "not-a-dict"))
     monkeypatch.setattr(e2a_proxy, "fetch_agent_unary", fetch)
-    channel = _bind(agent_client=client)
+    client_ref = {}
+    channel = _bind(agent_client=client_ref)
+    client_ref["value"] = client
 
     await channel.methods["hooks.list"](
-        object(), "hooks-bad-payload", {}, "session-1", "user-1",
+        SimpleNamespace(_gateway_user_id="tui-only"), "hooks-bad-payload", {}, "session-1",
     )
 
+    assert fetch.await_args.kwargs["agent_client"] is client
+    assert fetch.await_args.kwargs["user_id"] is None
     payload = channel.responses[-1]["payload"]
     assert payload["degraded"] is True
     assert payload["source"] == "gateway"

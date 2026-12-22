@@ -35,7 +35,6 @@ except ImportError:
     _psutil = None  # type: ignore[assignment]
     _HAS_PSUTIL = False
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
-from agent_gateway.channel_manager.hooks_list_handler import handle_hooks_list
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
 from agent_gateway.channel_manager.web.task_asr import (
     TaskAsrError,
@@ -6083,14 +6082,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("path.select_files", _path_select_files)
     channel.register_method("path.select_file", _path_select_file)
 
-    async def _hooks_list(ws, req_id, params, session_id, user_id=None):
-        """Return Gateway session hooks plus AgentServer tool hooks."""
-        await handle_hooks_list(
-            channel, ws, req_id, session_id, user_id, _resolve(agent_client)
-        )
+    from agent_gateway.hooks.handler import make_hooks_list_handler
 
     channel.register_method("memory.compute", _memory_compute)
-    channel.register_method("hooks.list", _hooks_list)
+    channel.register_method("hooks.list", make_hooks_list_handler(channel, lambda: _resolve(agent_client)))
     # 注意：commands.list 是本地 handler，刻意不加入 _FORWARD_REQ_METHODS（否则会被
     # 转发到 AgentServer 与本地 handler 冲突）。静态元数据本地返回最快、依赖最少。
     channel.register_method("commands.list", _commands_list)
