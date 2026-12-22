@@ -20,6 +20,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -437,6 +438,34 @@ def _openai_account_auth_error_payload(exc: OpenAIAccountAuthError) -> dict[str,
         "status_code": exc.status_code,
         "relogin_required": exc.relogin_required,
     }
+
+
+async def _openai_account_respond(
+        channel: Any,
+        ws: Any,
+        req_id: Any,
+        action: str,
+        build_payload: Callable[[], dict[str, Any]],
+) -> None:
+    """Run one account payload builder off the event loop and map its failures."""
+    try:
+        payload = await asyncio.to_thread(build_payload)
+        await channel.send_response(ws, req_id, ok=True, payload=payload)
+    except LifecycleError as exc:
+        await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
+    except _openai_account_error_types("OpenAIAccountAuthError") as exc:
+        logger.warning("[%s] %s", action, exc)
+        await channel.send_response(
+            ws,
+            req_id,
+            ok=False,
+            error=str(exc),
+            code=exc.code,
+            payload=_openai_account_auth_error_payload(exc),
+        )
+    except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
+        logger.warning("[%s] %s", action, exc)
+        await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
 
 # 仅满足 Channel 构造所需，不入队、不路由；仅用 channel_manager + message_handler 做入站/出站
@@ -2931,71 +2960,21 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
     async def _openai_account_auth_status(ws, req_id, params, session_id):
         del params, session_id
-        try:
-            payload = await asyncio.to_thread(_openai_account_auth_status_payload)
-            await channel.send_response(ws, req_id, ok=True, payload=payload)
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.status] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.status] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel, ws, req_id, "openai_account.auth.status", _openai_account_auth_status_payload
+        )
 
     async def _openai_account_auth_start_login(ws, req_id, params, session_id):
         del params, session_id
-        try:
-            payload = await asyncio.to_thread(_openai_account_start_login_payload)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=True,
-                payload=payload,
-            )
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.start_login] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.start_login] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel, ws, req_id, "openai_account.auth.start_login", _openai_account_start_login_payload
+        )
 
     async def _openai_account_auth_pending_login(ws, req_id, params, session_id):
         del params, session_id
-        try:
-            payload = await asyncio.to_thread(_openai_account_pending_login_payload)
-            await channel.send_response(ws, req_id, ok=True, payload=payload)
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.pending_login] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.pending_login] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel, ws, req_id, "openai_account.auth.pending_login", _openai_account_pending_login_payload
+        )
 
     async def _openai_account_auth_poll_login(ws, req_id, params, session_id):
         del session_id
@@ -3006,55 +2985,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         if not login_id:
             await channel.send_response(ws, req_id, ok=False, error="login_id is required", code="BAD_REQUEST")
             return
-        try:
-            payload = await asyncio.to_thread(_openai_account_poll_login_payload, login_id)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=True,
-                payload=payload,
-            )
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.poll_login] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.poll_login] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel,
+            ws,
+            req_id,
+            "openai_account.auth.poll_login",
+            lambda: _openai_account_poll_login_payload(login_id),
+        )
 
     async def _openai_account_auth_logout(ws, req_id, params, session_id):
         del params, session_id
-        try:
-            payload = await asyncio.to_thread(_openai_account_logout_payload)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=True,
-                payload=payload,
-            )
-        except LifecycleError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code=exc.code)
-        except _openai_account_error_types("OpenAIAccountAuthError") as exc:
-            logger.warning("[openai_account.auth.logout] %s", exc)
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=str(exc),
-                code=exc.code,
-                payload=_openai_account_auth_error_payload(exc),
-            )
-        except _OPENAI_ACCOUNT_LOCAL_ERRORS as exc:
-            logger.warning("[openai_account.auth.logout] %s", exc)
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+        await _openai_account_respond(
+            channel, ws, req_id, "openai_account.auth.logout", _openai_account_logout_payload
+        )
 
     async def _openai_account_models_list(ws, req_id, params, session_id):
         del params, session_id
