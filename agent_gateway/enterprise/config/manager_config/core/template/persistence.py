@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved
 
-"""企业模板落库的共享原语：按 template_id 读取 / upsert / 更新 / 删除单行。
+"""企业模板落库的共享原语：按 template_id 读取 / upsert / 更新 / 删除单行，以及服务层 delete 的共享外壳。
 
 各模板模块只保留自身的字段建模与校验，读写与时间戳策略统一走这里，
 避免各模块各抄一份流程：get / upsert / delete 覆盖全部 14 个模板模块，
@@ -10,11 +10,13 @@ skill_prebuilt 仍自维护各自的更新流程。
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
 from agent_gateway.config.enterprise.repository import EnterpriseRecordRepository
 
+from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import parse_iso_datetime, utc_now
 from .template_id import normalize_template_id
 
@@ -86,6 +88,30 @@ async def delete_template_row(repo: EnterpriseRecordRepository, template_id: Any
     return await repo.delete(template_id=tid)
 
 
+async def delete_template_via_service(
+    table: str,
+    template_id: Any,
+    *,
+    logger: logging.Logger,
+    not_found_label: str | None = None,
+) -> None:
+    """服务层 ``delete`` 的共享外壳：校验 template_id、取 Repository、删行并记日志。
+
+    ``table`` 是各模块的 ``_TABLE``，既用于取 Repository，也用于守卫与日志文案；
+    ``not_found_label`` 非空时（mcp / source_config）删不到行会抛
+    ``f"{not_found_label} template_id={tid!r} not found"``，其余模块保持"删不到也正常
+    返回"的既有语义。
+    """
+    if template_id is None:
+        raise ValueError(f"{table}.delete requires template_id")
+    tid = normalize_template_id(template_id)
+    repo = require_enterprise_repository(table)
+    deleted = await delete_template_row(repo, tid)
+    if not_found_label is not None and not deleted:
+        raise ValueError(f"{not_found_label} template_id={tid!r} not found")
+    logger.info("[ManagerConfigReceiver] %s delete template_id=%s", table, tid)
+
+
 __all__ = (
     "RowBuilder",
     "UpdatesNormalizer",
@@ -93,4 +119,5 @@ __all__ = (
     "get_template_row",
     "upsert_template_row",
     "delete_template_row",
+    "delete_template_via_service",
 )
