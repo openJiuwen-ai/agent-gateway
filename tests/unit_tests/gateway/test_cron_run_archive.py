@@ -473,3 +473,22 @@ async def test_a_run_still_waiting_for_approval_is_not_archived_at_shutdown(tmp_
 
     assert run_id in scheduler._runs
     assert _archived(tmp_path) == {}
+
+
+async def test_a_run_whose_id_has_no_push_time_is_left_alone_and_does_not_block_others(
+    tmp_path,
+) -> None:
+    """运行编号里读不出到点时间的记录不沉淀，也不影响其他记录沉淀。"""
+    now = [BASE]
+    scheduler = _scheduler(tmp_path, now)
+    scheduler._jobs["job-1"] = _job()
+    scheduler._runs["manual-run-xyz"] = _run("manual-run-xyz", finished_at=BASE - RETENTION - 30)
+    run_id = _run_id(BASE - RETENTION - 60)
+    scheduler._runs[run_id] = _run(run_id, finished_at=BASE - RETENTION - 30)
+    archive = _archive(tmp_path, now)
+    scheduler.attach_archive(archive)
+
+    assert await _flush(archive) is True
+
+    assert list(scheduler._runs) == ["manual-run-xyz"]
+    assert list(_archived(tmp_path)) == [run_id]

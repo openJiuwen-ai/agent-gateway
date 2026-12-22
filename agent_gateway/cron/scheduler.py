@@ -2181,6 +2181,14 @@ class CronSchedulerService:
             raise ValueError("cron run_id must end with an integer push timestamp")
         return float(int(raw))
 
+    @staticmethod
+    def _run_push_ts(run_id: str) -> float | None:
+        """到点时间。运行编号的形状不符时返回 None：这一条记录不回收，也不沉淀。"""
+        try:
+            return CronSchedulerService._run_id_push_ts(run_id)
+        except ValueError:
+            return None
+
     def _claim_run_id(self, run_id: str) -> None:
         """记下本机认领的这一趟，并顺带回收已经不可能再推送的旧记录。"""
         push_ts = self._run_id_push_ts(run_id)
@@ -2232,7 +2240,7 @@ class CronSchedulerService:
         now = self._now_fn()
         stale: list[str] = []
         for run_id, state in self._runs.items():
-            push_ts = self._run_id_push_ts(run_id)
+            push_ts = self._run_push_ts(run_id)
             if push_ts is None:
                 continue
             keep_until = self._run_keep_until(state, push_ts)
@@ -2315,7 +2323,7 @@ class CronSchedulerService:
                 # 任务已经删除：这一趟不会再有推送，收尾之后就可以沉淀。
                 found.append((run_id, "job_removed"))
                 continue
-            push_ts = self._run_id_push_ts(run_id)
+            push_ts = self._run_push_ts(run_id)
             if push_ts is None:
                 continue
             keep_until = self._run_keep_until(state, push_ts)
@@ -2348,7 +2356,7 @@ class CronSchedulerService:
             record_id=run_id,
             status=state.status,
             # 业务时间取这一趟结束的时间。
-            occurred_at=state.finished_at or state.started_at or self._run_id_push_ts(run_id) or 0.0,
+            occurred_at=state.finished_at or state.started_at or self._run_push_ts(run_id) or 0.0,
             payload=payload,
             owner_user_id=state.exec_user_id or "",
             owner_app_id=state.exec_app_id or "",
