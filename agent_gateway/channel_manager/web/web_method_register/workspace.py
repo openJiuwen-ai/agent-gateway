@@ -550,8 +550,14 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
             user_id=user_id,
         )
 
-    async def _forward_payload(ws, req_id, p, session_id, user_id, req_method):
-        """转发一次 workspace 调用；失败时已回错误响应并返回 ``None``。"""
+    async def _forward_payload(
+        ws, req_id, p, session_id, user_id, req_method, *, identity=None
+    ):
+        """转发一次 workspace 调用；失败时已回错误响应并返回 ``None``。
+
+        给出 ``identity`` 时，成功后再回写用量缓存、剥离 ``used_bytes`` 并回 ok 响应，
+        同样返回 ``None``；未给出时成功返回 Agent 载荷。
+        """
         ok, payload, err, code = await _forward_to_agent(
             _fwd(
                 ws=ws,
@@ -567,7 +573,23 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
                 ws, req_id, ok=False, error=err or "failed", code=code or "BAD_REQUEST"
             )
             return None
-        return payload
+        if identity is None:
+            return payload
+        if payload is None:
+            # 沿用既有哨兵语义：转发成功但无载荷时不回响应，由调用方直接返回。
+            return None
+        uid, gid, bid = identity
+        used = _parse_used_bytes(payload.get("used_bytes"))
+        if used is not None:
+            await upsert_usage_cache(
+                user_id=uid,
+                group_id=gid,
+                bot_id=bid,
+                used_bytes=used,
+            )
+        data = {k: v for k, v in payload.items() if k != "used_bytes"}
+        await channel.send_response(ws, req_id, ok=True, payload=data)
+        return None
 
     async def _tree(ws, req_id, params, session_id, user_id=None):
         p = dict(params) if isinstance(params, dict) else {}
@@ -579,21 +601,15 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         relative_path = p.get("relative_path")
         try:
             if not _use_local_workspace():
-                payload = await _forward_payload(
-                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_TREE
+                await _forward_payload(
+                    ws,
+                    req_id,
+                    p,
+                    session_id,
+                    user_id,
+                    ReqMethod.WORKSPACE_TREE,
+                    identity=(uid, gid, bid),
                 )
-                if payload is None:
-                    return
-                used = _parse_used_bytes(payload.get("used_bytes"))
-                if used is not None:
-                    await upsert_usage_cache(
-                        user_id=uid,
-                        group_id=gid,
-                        bot_id=bid,
-                        used_bytes=used,
-                    )
-                data = {k: v for k, v in payload.items() if k != "used_bytes"}
-                await channel.send_response(ws, req_id, ok=True, payload=data)
                 return
 
             data = await asyncio.to_thread(_local_list_tree, p, relative_path)
@@ -708,21 +724,15 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
             return
         try:
             if not _use_local_workspace():
-                payload = await _forward_payload(
-                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_ENTRIES_DELETE
+                await _forward_payload(
+                    ws,
+                    req_id,
+                    p,
+                    session_id,
+                    user_id,
+                    ReqMethod.WORKSPACE_ENTRIES_DELETE,
+                    identity=(uid, gid, bid),
                 )
-                if payload is None:
-                    return
-                used = _parse_used_bytes(payload.get("used_bytes"))
-                data = {k: v for k, v in payload.items() if k != "used_bytes"}
-                if used is not None:
-                    await upsert_usage_cache(
-                        user_id=uid,
-                        group_id=gid,
-                        bot_id=bid,
-                        used_bytes=used,
-                    )
-                await channel.send_response(ws, req_id, ok=True, payload=data)
                 return
 
             path_list = [str(x) for x in paths]
