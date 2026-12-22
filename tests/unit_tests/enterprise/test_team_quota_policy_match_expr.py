@@ -21,6 +21,7 @@ except ModuleNotFoundError:  # pragma: no cover
     _expr.validate_match_expr = lambda *_a, **_k: None  # type: ignore[attr-defined]
     sys.modules["agent_gateway.config.enterprise.expressions"] = _expr
 
+from agent_gateway.enterprise import team_quota_selection  # noqa: E402
 from agent_gateway.enterprise.team import quota_policy  # noqa: E402
 from agent_gateway.enterprise.team.quota_policy import OwnerIdentity  # noqa: E402
 
@@ -31,7 +32,7 @@ class TestInvalidMatchExprFallback:
         def _boom(_expr, _ident):
             raise ValueError("malformed match expression")
 
-        monkeypatch.setattr(quota_policy, "matches", _boom)
+        monkeypatch.setattr(team_quota_selection, "matches", _boom)
         limits = quota_policy._select_limits(
             [
                 {
@@ -48,7 +49,7 @@ class TestInvalidMatchExprFallback:
 
     @staticmethod
     def test_matching_expression_is_used(monkeypatch):
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
         limits = quota_policy._select_limits(
             [
                 {
@@ -74,7 +75,7 @@ class TestUserPolicyZFallback:
 
     @staticmethod
     def test_select_limits_surfaces_user_policy_z(monkeypatch):
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
         limits = quota_policy._select_limits(
             [
                 {
@@ -94,7 +95,7 @@ class TestUserPolicyZFallback:
     @staticmethod
     def test_select_limits_skips_bot_scoped_z(monkeypatch):
         """An agent-scoped (bot_id) policy must not widen its Z into an org cap."""
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
         limits = quota_policy._select_limits(
             [
                 {
@@ -113,7 +114,7 @@ class TestUserPolicyZFallback:
 
     @staticmethod
     def test_limits_for_rows_falls_back_to_user_policy_z(monkeypatch):
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
 
         class _Store(quota_policy.TeamQuotaPolicyStore):
             pass
@@ -144,7 +145,7 @@ class TestUserPolicyZFallback:
         The fallback must not tighten an explicit "no org cap" (Z=0) to the
         user-policy Z. Only a missing org-scoped policy triggers the fallback.
         """
-        monkeypatch.setattr(quota_policy, "matches", lambda _expr, _ident: True)
+        monkeypatch.setattr(team_quota_selection, "matches", lambda _expr, _ident: True)
 
         class _Store(quota_policy.TeamQuotaPolicyStore):
             pass
