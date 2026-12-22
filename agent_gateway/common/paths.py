@@ -15,6 +15,7 @@ Gateway 与母仓共用同一份用户工作区与 ``config`` 目录（配置文
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import shutil
@@ -29,6 +30,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from agent_gateway.common import env_names
+from agent_gateway.common.runtime_platform import is_harmony_managed
 
 logger = logging.getLogger(__name__)
 
@@ -787,13 +789,22 @@ def prepare_runtime_workspace(*, cleanup_stale_descs: bool = True) -> None:
         config_file.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=config_file.parent) as temp_dir:
             staged = Path(temp_dir) / config_file.name
-            # 模板资源名固定为 config.yaml（未随落盘名 config-gateway.yaml
-            # 改名）；staged 用落盘名，硬链接落位后即 config-gateway.yaml
             shutil.copyfile(get_bundled_resources_dir() / "config.yaml", staged)
             try:
                 os.link(staged, config_file)
             except FileExistsError:
-                pass
+                return
+            except OSError as exc:
+                if not is_harmony_managed() or exc.errno not in (
+                    errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP,
+                ):
+                    raise
+                # 沙箱可能在检查目标前就拒绝硬链接。保留期间出现的文件或链接。
+                # replace 本身允许覆盖，启动器必须串行化首次配置初始化。
+                try:
+                    config_file.lstat()
+                except FileNotFoundError:
+                    os.replace(staged, config_file)
 
 
 __all__ = [
