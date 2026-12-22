@@ -534,8 +534,10 @@ class MessageHandler(ABC):
         # is_processing=False 写入（含挂在本次请求上的外部专家终态），不能直接
         # 当作「本流自己的完成证据」，否则会吞掉本该补发的收尾 false。
         self._push_terminal_streams: set[str] = set()
+        # Only an owner terminal, not a nested expert's false, suppresses EOF fallback.
+        self._owner_terminal_streams: set[str] = set()
         # 版本化状态帧出站去重：同一 (事件, session, app 作用域) 只放行更高 revision，
-        # 以及同一 (session, request) 的权威终态只放行一次。这两张表让追加型消费方
+        # 以及同一 (session, request) 每轮的权威终态只放行一次。这两张表让追加型消费方
         # （飞书等把每条状态帧渲染成一条消息的渠道）不再重复渲染上游重发的状态。
         # AgentServer 三条生产者路径（Front / Worker / Supervisor）都会把同一个会话
         # 投影 revision 附在帧上重发；Web 自己用 revision 单调门丢弃，网关此前是纯透传。
@@ -1972,6 +1974,7 @@ class MessageHandler(ABC):
         self._stream_metadata.pop(rid, None)
         self._stream_processing_finished.discard(rid)
         self._push_terminal_streams.discard(rid)
+        self._owner_terminal_streams.discard(rid)
         self._stream_user_ids.pop(rid, None)
         self._stream_emits_processing_status.pop(rid, None)
         self._stream_methods.pop(rid, None)
@@ -3961,25 +3964,39 @@ class MessageHandler(ABC):
             if delivery_scope:
                 app_scope = f"{app_scope}\0{delivery_scope}"
             revision = read_revision(payload, metadata)
-            if not self._status_frame_watermark.admit(
-                ("status", event_type, session_id, app_scope), revision,
-            ):
+            status_key = ("status", event_type, session_id, app_scope)
+            if not self._status_frame_watermark.admit(status_key, revision):
                 logger.debug(
                     "[MessageHandler] 丢弃重复状态帧: event=%s request_id=%s session_id=%s "
                     "app_scope=%s revision=%s",
                     event_type, msg.id, session_id, app_scope, revision,
                 )
                 return False
-            # 只认帧里显式携带的 request_id：cron 的 team idle 补帧没有这个字段，
-            # 拿 msg.id 兜底会把「cron-status-<run_id>」纳入终态去重，改变
-            # cron 收尾帧的既有语义。
+            # cron 补帧没有显式 request_id，不能用 msg.id 兜底。
             request_id = str(payload.get("request_id") or "")
-            terminal_key = (
-                f"{session_id}\0{request_id}\0{app_scope}"
-                if request_id and session_id
-                else ""
-            )
-            if terminal_key and payload.get("is_processing") is False and payload.get("is_complete") is True:
+            if not request_id or not session_id:
+                return True
+            terminal_key = f"{session_id}\0{request_id}\0{app_scope}"
+            marker = payload.get("runtime_event")
+            if (
+                event_type == "chat.processing_status"
+                and payload.get("is_processing") is True
+                # 兼容从未发过版本的旧渠道；已有水位后，无版本忙态不能重开。
+                and (revision is not None or self._status_frame_watermark.peek(status_key) is None)
+                and payload.get("live_replay") is not True
+                and not (isinstance(marker, dict) and marker.get("replayed") is True)
+            ):
+                self._status_terminal_requests.forget(terminal_key)
+                if (
+                    request_id in self._stream_tasks
+                    and self._stream_sessions.get(request_id) == session_id
+                    and not delivery_scope
+                    and (self._stream_app_ids.get(request_id) or self._stream_channels.get(request_id)) == app_scope
+                ):
+                    self._push_terminal_streams.discard(request_id)
+                    self._owner_terminal_streams.discard(request_id)
+                    self._stream_processing_finished.discard(request_id)
+            elif payload.get("is_processing") is False and payload.get("is_complete") is True:
                 if self._status_terminal_requests.is_duplicate(terminal_key):
                     logger.debug(
                         "[MessageHandler] 丢弃重复权威终态: request_id=%s session_id=%s "
@@ -3987,10 +4004,6 @@ class MessageHandler(ABC):
                         request_id, session_id, app_scope,
                     )
                     return False
-            elif terminal_key and payload.get("is_processing") is True:
-                # 同一 request 跨轮复用（Worker 持久执行 / pause→resume / team 常驻流）：
-                # 重新变忙说明上一轮已收口，撤销终态登记，让新一轮终态放行。
-                self._status_terminal_requests.forget(terminal_key)
         except Exception:  # pylint: disable=broad-exception-caught
             # 判定失败不能吞帧：退回纯透传语义并留下告警。
             logger.warning(
@@ -4828,7 +4841,8 @@ class MessageHandler(ABC):
         # 企业版 cron 执行页只订 /live，不挂会话 WS；send_file 的 chat.file
         # 若只进 WebChannel 会被丢掉。旁路抄进 CronLiveBus。
         self._mirror_cron_live_file_push(out)
-        await self.publish_robot_messages(out)
+        if await self.publish_robot_messages(out) is False:
+            return
         if isinstance(chunk.payload, dict):
             if chunk.channel_id == "web" and chunk.payload.get("event_type") == "chat.processing_status":
                 self._web_status.observe(rid, session_id, chunk.payload, wmd)
@@ -5584,7 +5598,8 @@ class MessageHandler(ABC):
             metadata=request_metadata,
             app_id=self._stream_app_ids.get(chunk.request_id, ""),
         )
-        await self.publish_robot_messages(out)
+        if await self.publish_robot_messages(out) is False:
+            return False
         if (
             isinstance(payload, dict)
             and payload.get("event_type") == "chat.processing_status"
@@ -7362,7 +7377,6 @@ class MessageHandler(ABC):
         has_processing_status_false = False
         track_cron_resume = self._is_permission_resume(env, session_id)
         saw_another_pause = False
-        forwarded_processing_false = False
         _proc_count = 0
         logger.debug(
             "[MessageHandler] process_stream started: request_id=%s channel=%s session_id=%s",
@@ -7473,8 +7487,7 @@ class MessageHandler(ABC):
                         if tracked_session and owns_status:
                             self._web_status.observe(rid, session_id, payload, chunk.metadata)
                         if payload.get("is_processing") is False and owns_status:
-                            has_processing_status_false = True
-                            forwarded_processing_false = True
+                            self._owner_terminal_streams.add(rid)
                     elif event_type == "chat.processing_status_deferred":
                         # Internal placeholder from the cluster-mode
                         # follow-up short stream: the real round-complete
@@ -7531,7 +7544,7 @@ class MessageHandler(ABC):
                 )
                 await self.publish_robot_messages(self._build_error_out_message(request_message, exc))
                 return
-            if self._enterprise_parked_read_timeout(exc, forwarded_processing_false):
+            if self._enterprise_parked_read_timeout(exc, rid in self._owner_terminal_streams):
                 # 结束灯已经送到浏览器。队长流空挂到读超时不是用户可见的失败，
                 # 补一帧不带 idle 的 false，让企业版 SSE 按现有规则收口。
                 logger.warning(
@@ -7597,6 +7610,7 @@ class MessageHandler(ABC):
             # 补发判定必须在 pop 之前取值：_pop_stream_tracking() 会 discard 掉
             # _push_terminal_streams，晚读恒为假，server_push 路径已下发的终态
             # 就又会被补发一条。
+            has_processing_status_false = has_processing_status_false or rid in self._owner_terminal_streams
             push_terminal_published = rid in self._push_terminal_streams
             if owns_tracking:
                 await self._pop_stream_tracking_and_broadcast([rid])
@@ -8396,6 +8410,7 @@ class MessageHandler(ABC):
         self._stream_metadata.clear()
         self._stream_processing_finished.clear()
         self._push_terminal_streams.clear()
+        self._owner_terminal_streams.clear()
         # 出站状态帧去重的两张表是进程内投影，停机后必须与新进程一致地重来，
         # 否则单例复用会把上一轮的 revision 水位带进下一轮。
         self._status_frame_watermark.clear()
