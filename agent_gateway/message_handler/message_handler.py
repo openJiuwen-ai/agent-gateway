@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import os
 import re
@@ -2285,27 +2284,12 @@ class MessageHandler(ABC):
         defer_session_id = self._begin_pause_result_window(msg.session_id, msg.id)
         check_busy_on_release = False
         try:
-            sender = self._send_interrupt_to_agent
-            interrupt_kwargs = {
-                "channel_id": msg.channel_id,
-                "session_id": msg.session_id,
-                "metadata": msg.metadata if isinstance(msg.metadata, dict) else None,
-            }
-            try:
-                sender_params = inspect.signature(sender).parameters
-                sender_accepts_context = (
-                    any(
-                        param.kind is inspect.Parameter.VAR_KEYWORD
-                        for param in sender_params.values()
-                    )
-                    or set(interrupt_kwargs) <= set(sender_params)
-                )
-            except (TypeError, ValueError):
-                sender_accepts_context = True
-            if sender_accepts_context:
-                resp = await sender(env, **interrupt_kwargs)
-            else:
-                resp = await sender(env)
+            resp = await self._send_interrupt_to_agent(
+                env,
+                channel_id=msg.channel_id,
+                session_id=msg.session_id,
+                metadata=msg.metadata if isinstance(msg.metadata, dict) else None,
+            )
             payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
             params = env.params if isinstance(env.params, dict) else {}
             metadata = dict(msg.metadata) if isinstance(msg.metadata, dict) else {}

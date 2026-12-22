@@ -286,7 +286,7 @@ async def test_legacy_pause_after_natural_completion_reports_finished(gateway, w
     assert await asyncio.wait_for(client.started.get(), 2) == "old-round"
     old_task = handler._stream_tasks["old-round"]
 
-    async def finish_before_reply(_env):
+    async def finish_before_reply(_env, **_kwargs):
         client.release.set()
         await asyncio.wait_for(old_task, 2)
         return _pause_response()
@@ -408,7 +408,7 @@ async def test_pause_ack_only_closes_streams_registered_before_request(gateway, 
     sent = asyncio.Event()
     reply = asyncio.get_running_loop().create_future()
 
-    async def send_interrupt(_env):
+    async def send_interrupt(_env, **_kwargs):
         sent.set()
         return await reply
 
@@ -461,7 +461,7 @@ async def test_confirmed_pause_ends_only_the_original_sse_without_clearing_busy(
         )
         assert await asyncio.wait_for(client.started.get(), 2) == rid
 
-    async def send_interrupt(_env):
+    async def send_interrupt(_env, **_kwargs):
         await begin_round("new-round")
         await client.updates["new-round"].put(AgentResponseChunk(
             request_id="new-round", channel_id="web", payload={
@@ -517,7 +517,7 @@ async def test_http_pause_settles_original_request_without_freezing_new_round(ga
         await _start_stream(handler, "new-round")
         assert await asyncio.wait_for(client.started.get(), 2) == "new-round"
 
-    async def send_interrupt(_env):
+    async def send_interrupt(_env, **_kwargs):
         if start_new_round == "before_ack":
             await begin_round()
         return _pause_response(work_stopped=True, resumable=True, outcome="parked", has_active_task=True)
