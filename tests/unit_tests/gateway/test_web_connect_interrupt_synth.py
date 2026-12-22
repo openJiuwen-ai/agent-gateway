@@ -35,6 +35,7 @@ def _make_channel() -> WebChannel:
 
     channel = object.__new__(WebChannel)
     channel._session_busy = {}
+    channel._expert_processing_requests = {}
     channel._clients_by_key = {}
     channel._ws_by_id = {}
     channel._send_queues = {}
@@ -127,6 +128,32 @@ async def test_cancel_still_synthesizes_false() -> None:
 
 
 @pytest.mark.asyncio
+async def test_structured_pause_result_clears_busy_and_failure_preserves_it() -> None:
+    channel = _make_channel()
+    channel._session_busy[SESSION_ID] = True
+
+    paused = _interrupt_result_msg("pause")
+    paused.payload.update({
+        "work_stopped": True,
+        "resumable": True,
+        "success": True,
+        "message": "任务已暂停",
+    })
+    channel._track_session_busy(paused)
+    assert channel.is_session_busy(SESSION_ID) is False
+
+    channel._session_busy[SESSION_ID] = True
+    failed = _interrupt_result_msg("pause")
+    failed.payload.update({
+        "work_stopped": False,
+        "success": False,
+        "message": "暂停被拒绝",
+    })
+    channel._track_session_busy(failed)
+    assert channel.is_session_busy(SESSION_ID) is True
+
+
+@pytest.mark.asyncio
 async def test_supplement_still_synthesizes_true() -> None:
     """The exemption covers pause/resume only: a supplement replaces the
     running task with a new one immediately, so the frontend must flip back
@@ -139,3 +166,36 @@ async def test_supplement_still_synthesizes_true() -> None:
     synth = [c for c in calls if c.get("event") == "chat.processing_status"]
     assert len(synth) == 1
     assert synth[0]["payload"]["is_processing"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("work_stopped", "success", "expected_busy"),
+    [
+        (True, True, False),
+        # Work confirmed stopped clears busy even when the pause request failed.
+        (True, False, False),
+        (False, False, True),
+        (False, True, True),
+    ],
+)
+async def test_team_structured_pause_result_updates_web_busy_state(
+    work_stopped, success, expected_busy,
+) -> None:
+    """``work_stopped`` decides busy before ``success``: it always clears busy
+    when True; when False, a failed pause keeps busy and anything else sets it."""
+    channel = _make_channel()
+    channel._session_busy[SESSION_ID] = True
+    calls = await _capture_broadcast(channel)
+    message = _interrupt_result_msg("pause")
+    message.metadata = {"mode": "team.work.normal"}
+    message.payload.update({
+        "work_stopped": work_stopped,
+        "success": success,
+        "message": "团队已暂停",
+    })
+
+    await channel.send(message)
+
+    assert channel._session_busy[SESSION_ID] is expected_busy
+    assert [frame["event"] for frame in calls] == ["chat.interrupt_result"]

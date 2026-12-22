@@ -2885,8 +2885,11 @@ class WebChannel(BaseWsChannel):
         事件语义:
           - chat.processing_status: 直接取 payload.is_processing,
             session_id 缺失时回退 msg.session_id
-          - 团队 pause 结果不改变 busy，由 chat.processing_status 更新；
-            其他中断维持原有 intent 判定。
+          - 携带 work_stopped 的结构化 pause 结果（含 Team 模式）按
+            work_stopped 优先于 success 更新 busy：work_stopped 为 True 时
+            一律清除 busy；为 False 时 success=False 保持 busy，其余置 busy。
+            旧协议（无 work_stopped）的团队 pause 结果不改 busy，由
+            chat.processing_status 更新；其他中断维持原有 intent 判定。
         """
         if isinstance(msg.payload, dict) and msg.payload.get("output_suppressed") is True:
             return
@@ -2941,10 +2944,22 @@ class WebChannel(BaseWsChannel):
                 self._session_busy[sid] = bool(payload.get("is_processing", False))
         elif event_name == "chat.interrupt_result":
             intent = payload.get("intent", "cancel") if payload is not None else "cancel"
-            if intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
+            sid = msg.session_id
+            if sid and intent == "pause" and payload is not None and "work_stopped" in payload:
+                # Structured pause result: follow the backend-confirmed state,
+                # including Team mode before the legacy team-mode short-circuit.
+                if payload.get("work_stopped") is True:
+                    self._session_busy[sid] = False
+                elif payload.get("success") is False:
+                    # A failed pause must keep the session busy.
+                    pass
+                else:
+                    self._session_busy[sid] = True
+            elif intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
                 return
-            if msg.session_id:
-                self._session_busy[msg.session_id] = intent in ("pause", "supplement", "resume")
+            elif sid:
+                # Legacy protocol without structured work_stopped fields.
+                self._session_busy[sid] = intent in ("pause", "supplement", "resume")
 
         if event_name in {"chat.processing_status", "chat.ask_user_question"} and payload is not None:
             sid = payload.get("session_id") or msg.session_id
