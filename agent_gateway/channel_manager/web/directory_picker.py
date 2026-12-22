@@ -107,17 +107,31 @@ def _select_file_macos(initial_dir: str, title: str) -> str | None:
     return _normalize_selected(stdout)
 
 
+def _run_linux_file_dialog(
+    program: str,
+    select_flag: str,
+    *,
+    directory: bool,
+    initial_dir: str,
+    title: str,
+) -> str | None:
+    """zenity / yad 共用的文件选择调用：目录模式多带 ``--directory``。"""
+    command = [program, select_flag]
+    if directory:
+        command.append("--directory")
+    command += [
+        f"--title={title}",
+        f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
+    ]
+    completed = run_dialog_capture(command)
+    return _normalize_selected(decode_dialog_stdout(completed, failure_label=f"{program} failed"))
+
+
 def _try_zenity(initial_dir: str) -> str | None:
-    completed = run_dialog_capture(
-        [
-            "zenity",
-            "--file-selection",
-            "--directory",
-            f"--title={_DIALOG_TITLE}",
-            f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
-        ],
+    return _run_linux_file_dialog(
+        "zenity", "--file-selection",
+        directory=True, initial_dir=initial_dir, title=_DIALOG_TITLE,
     )
-    return _normalize_selected(decode_dialog_stdout(completed, failure_label="zenity failed"))
 
 
 def _try_kdialog(initial_dir: str) -> str | None:
@@ -128,28 +142,17 @@ def _try_kdialog(initial_dir: str) -> str | None:
 
 
 def _try_yad(initial_dir: str) -> str | None:
-    completed = run_dialog_capture(
-        [
-            "yad",
-            "--file",
-            "--directory",
-            f"--title={_DIALOG_TITLE}",
-            f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
-        ],
+    return _run_linux_file_dialog(
+        "yad", "--file",
+        directory=True, initial_dir=initial_dir, title=_DIALOG_TITLE,
     )
-    return _normalize_selected(decode_dialog_stdout(completed, failure_label="yad failed"))
 
 
 def _try_zenity_file(initial_dir: str, title: str) -> str | None:
-    completed = run_dialog_capture(
-        [
-            "zenity",
-            "--file-selection",
-            f"--title={title}",
-            f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
-        ],
+    return _run_linux_file_dialog(
+        "zenity", "--file-selection",
+        directory=False, initial_dir=initial_dir, title=title,
     )
-    return _normalize_selected(decode_dialog_stdout(completed, failure_label="zenity failed"))
 
 
 def _try_kdialog_file(initial_dir: str, title: str) -> str | None:
@@ -160,15 +163,10 @@ def _try_kdialog_file(initial_dir: str, title: str) -> str | None:
 
 
 def _try_yad_file(initial_dir: str, title: str) -> str | None:
-    completed = run_dialog_capture(
-        [
-            "yad",
-            "--file",
-            f"--title={title}",
-            f"--filename={initial_dir.rstrip(os.sep) + os.sep}",
-        ],
+    return _run_linux_file_dialog(
+        "yad", "--file",
+        directory=False, initial_dir=initial_dir, title=title,
     )
-    return _normalize_selected(decode_dialog_stdout(completed, failure_label="yad failed"))
 
 
 def _try_tkinter_subprocess(initial_dir: str) -> str | None:
