@@ -1821,7 +1821,9 @@ class WebChannel(BaseWsChannel):
         from agent_gateway.storage_assembly.ag_ui import build_ag_ui_store
         from agent_gateway.transport.uvicorn_listener import UvicornListener
 
-        app = build_web_channel_app(self, ag_ui_store=await build_ag_ui_store())
+        ag_ui_store = await build_ag_ui_store()
+        app = build_web_channel_app(self)
+        app.state.ag_ui_store = ag_ui_store
         ssl_context = getattr(app.state, "web_listener_ssl_context", self.config.ssl_context)
         ws_enabled = getattr(app.state, "web_listener_ws_enabled", True)
         if self.config.plaintext_host and not ws_enabled:

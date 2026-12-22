@@ -24,7 +24,6 @@ from agent_gateway.extensions.application_host import (
 )
 
 if TYPE_CHECKING:
-    from agent_gateway.channel_manager.protocol.ag_ui.store import ThreadStoreProtocol
     from agent_gateway.channel_manager.web.web_connect import WebChannel
     from agent_gateway.extensions_v2.models import GatewayHandshakeOutput
 
@@ -46,7 +45,7 @@ def normalize_web_ws_path(path: str | None) -> str:
     return text
 
 
-def build_web_channel_app(channel: WebChannel, *, ag_ui_store: ThreadStoreProtocol | None = None) -> FastAPI:
+def build_web_channel_app(channel: WebChannel) -> FastAPI:
     """Build the same-port HTTP+WS app bound to one WebChannel instance.
 
     WebSocket endpoints for ``channel.config.path`` (default ``/ws``) and
@@ -63,7 +62,7 @@ def build_web_channel_app(channel: WebChannel, *, ag_ui_store: ThreadStoreProtoc
     app.state.web_channel = channel
     plugin_registry = getattr(channel, "application_plugin_registry", None)
 
-    register_http_routes(app, channel, ag_ui_store=ag_ui_store)
+    register_http_routes(app, channel)
     mount_application_plugin_http_routes(app, plugin_registry)
 
     main_path = normalize_web_ws_path(channel.config.path)
@@ -114,9 +113,7 @@ def build_web_channel_app(channel: WebChannel, *, ag_ui_store: ThreadStoreProtoc
     return app
 
 
-def register_http_routes(
-    app: FastAPI, channel: WebChannel, *, ag_ui_store: ThreadStoreProtocol | None = None,
-) -> None:
+def register_http_routes(app: FastAPI, channel: WebChannel) -> None:
     """Register optional HTTP routes on the WebChannel port.
 
     Container file APIs are mounted when ``channel.container_file_client`` is an
@@ -188,7 +185,7 @@ def register_http_routes(
         from agent_gateway.channel_manager.web.personal_share_api import register_personal_share_routes
 
         register_personal_share_routes(app, channel)
-    attach_ag_ui_routes(app, channel, store=ag_ui_store)
+    attach_ag_ui_routes(app, channel)
 
 
 async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) -> None:

@@ -3,7 +3,7 @@
 """企业版用户面门禁：按固定顺序组合平台会话认证、声明身份对账和实例准入。
 
 顺序与 user-backend 相同：取凭据并校验会话；收集并核对声明值；按路径判断是否必须带
-``bot_id`` 和 ``group_id``；确认实例准入。任何一步不通过即拒绝。身份中心或 Manager 库不可用时抛出
+``bot_id``；确认实例准入。任何一步不通过即拒绝。身份中心或 Manager 库不可用时抛出
 ``UserPlaneUnavailable``，由各入口按自己的故障语义处理，不当成拒绝，也不放行。
 
 通过的请求得到一个身份：用户取自会话，作用域里的 ``group_id``、``bot_id`` 取客户端
@@ -23,7 +23,7 @@ from agent_gateway.common.request_identity import (
     normalize_agent_identity,
     normalize_routing_identity,
 )
-from agent_gateway.enterprise.user_plane_auth.enabled import bot_id_required, full_agent_scope_required
+from agent_gateway.enterprise.user_plane_auth.enabled import bot_id_required
 from agent_gateway.enterprise.user_plane_auth.grants import ManagerDbGrantSource
 from agent_gateway.enterprise.user_plane_auth.identity_center import (
     IdentityCenterClient,
@@ -213,10 +213,6 @@ class UserPlaneGate:
         if bot_id_required(facts.path, websocket=websocket) and not declared["bot_id"]:
             return self._finish(UserPlaneVerdict.reject(_AGENT_SCOPE_REQUIRED), websocket)
         principal = _with_scope(identity, declared, facts.headers, credential)
-        if not websocket and full_agent_scope_required(facts.path) and not (
-            principal.scope.get("group_id") and principal.scope.get("bot_id")
-        ):
-            return self._finish(UserPlaneVerdict.reject(_AGENT_SCOPE_REQUIRED), websocket)
         admission = await self._authorizer.evaluate(
             AuthorizationRequest(principal=principal, operation="instance.access")
         )

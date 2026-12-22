@@ -156,7 +156,7 @@ async def test_web_channel_does_not_listen_if_store_unavailable(enterprise, monk
     listener.assert_not_called()
 
 
-async def test_web_channel_injects_one_store_into_http_route(monkeypatch):
+async def test_web_channel_prepares_one_app_scoped_store_before_listening(monkeypatch):
     store = AsyncMock()
     store.claim.side_effect = AGUIError("busy", "THREAD_BUSY", 409)
     build = AsyncMock(return_value=store)
@@ -167,8 +167,12 @@ async def test_web_channel_injects_one_store_into_http_route(monkeypatch):
     await channel._start_uvicorn_server()
     listener.return_value.start.assert_awaited_once()
     app = listener.call_args.args[0]
+    assert app.state.ag_ui_store is store
+    build.assert_awaited_once()
     async with client(app) as http:
         response = await http.post(RUN_PATH, json=body())
+        repeated = await http.post(RUN_PATH, json=body())
     assert (response.status_code, response.json()["code"]) == (409, "THREAD_BUSY")
-    store.claim.assert_awaited_once()
+    assert (repeated.status_code, repeated.json()["code"]) == (409, "THREAD_BUSY")
+    assert store.claim.await_count == 2
     build.assert_awaited_once()

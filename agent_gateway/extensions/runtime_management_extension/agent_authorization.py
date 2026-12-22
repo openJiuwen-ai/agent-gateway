@@ -255,19 +255,21 @@ def legacy_result(decision: AuthorizationDecision) -> tuple[str, str, str] | Non
     if decision.outcome is Outcome.NOT_APPLICABLE:
         return None
     message, code = decision.legacy or _DENIED
-    raise AgentAdmissionError(message, code=code)
+    raise FatalRouteError(message, code=code)
 
 
 async def authorize_agent(envelope: E2AEnvelope) -> tuple[str, str, str] | None:
     """既有调用点的适配器：委托路由器的两处 ``_authorize(envelope)`` 仍然只拿三元组或异常。"""
     try:
-        decision = await evaluate_agent_admission(envelope)
+        return legacy_result(await evaluate_agent_admission(envelope))
     except Exception as exc:
-        # Repository failures precede dispatch, just like a policy denial. Do
-        # not pass database diagnostics to the protocol or the client.
+        # Only AG-UI needs proof that no dispatch occurred to release a pending run.
+        if getattr(envelope, "channel", None) != "ag-ui":
+            raise
+        if isinstance(exc, FatalRouteError):
+            raise AgentAdmissionError(str(exc), code=exc.code) from None
         logger.warning("Agent admission unavailable error=%s", type(exc).__name__)
         raise AgentAdmissionError("Agent admission unavailable", code="SERVICE_UNAVAILABLE") from None
-    return legacy_result(decision)
 
 
 __all__ = [

@@ -61,7 +61,7 @@ WebChannel 启动时根据版本、部署形态和 Gateway 数据库配置自动
 
 企业版在以下任一条件成立时要求共享数据库：配置文件 `gateway.deployment_mode` 或环境变量 `DEPLOYMENT_MODE` 声明 `distributed`、`active-standby`，或 `GATEWAY_REPLICAS` 大于 1。分布式或主备部署缩容到单个 Pod、Redis 降级时仍须使用共享库。
 
-用 `uv sync --locked --extra enterprise` 安装企业版依赖。所有副本须指向同一个逻辑 Gateway 的同一可写主库和 schema。沿用 Gateway DB 配置，MariaDB 使用 `GATEWAY_DB_TYPE=mysql`，PostgreSQL 使用 `GATEWAY_DB_TYPE=postgresql`。启动时检查实际方言及 `ag_ui_threads`、`ag_ui_runs` 两张表的可读性、列和主键。共享库不可用时禁止回退到本地文件。
+用 `uv sync --extra enterprise` 安装企业版依赖。所有副本须指向同一个逻辑 Gateway 的同一可写主库和 schema。沿用 Gateway DB 配置，MariaDB 使用 `GATEWAY_DB_TYPE=mysql`，PostgreSQL 使用 `GATEWAY_DB_TYPE=postgresql`。启动时检查实际方言及 `ag_ui_threads`、`ag_ui_runs` 两张表的可读性、列和主键。共享库不可用时禁止回退到本地文件。
 
 首次切换前暂停新请求，排空执行，备份各实例的 SQLite 文件。此版本不会导入旧文件。若仍有会话或待审批工具需要保留，应先完成数据迁移和逐项核对，再切换流量。避免旧版 SQLite 和共享库实例同时处理同一批线程。新库产生写入后，回退镜像也必须兼容该库。
 

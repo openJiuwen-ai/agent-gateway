@@ -4,13 +4,11 @@ title: AG-UI 共享线程存储与跨副本续跑
 type: F
 author: "Yukuan Jia"
 author_email: "jiayukuan@huawei.com"
-modules: [agent_gateway/channel_manager/protocol/ag_ui, agent_gateway/channel_manager/web, agent_gateway/storage_assembly, agent_gateway/config/enterprise/tables, agent_gateway/enterprise/user_plane_auth, agent_gateway/extensions/runtime_management_extension, agent_gateway/message_handler, agent_gateway/routing, agent_gateway/southbound/control, agent_gateway/southbound/orchestration/delegated]
+modules: [agent_gateway/channel_manager/protocol/ag_ui, agent_gateway/channel_manager/web, agent_gateway/storage_assembly, agent_gateway/config/enterprise/tables, agent_gateway/extensions/runtime_management_extension, agent_gateway/message_handler, agent_gateway/routing, agent_gateway/southbound/control, agent_gateway/southbound/orchestration/delegated]
 files:
   - agent_gateway/channel_manager/protocol/ag_ui/http.py
   - agent_gateway/channel_manager/protocol/ag_ui/identity.py
   - agent_gateway/channel_manager/protocol/ag_ui/backend.py
-  - agent_gateway/enterprise/user_plane_auth/enabled.py
-  - agent_gateway/enterprise/user_plane_auth/user_plane_gate.py
   - agent_gateway/extensions/runtime_management_extension/agent_authorization.py
   - agent_gateway/routing/e2a_proxy.py
   - agent_gateway/southbound/control/runtime.py
@@ -19,7 +17,6 @@ files:
   - agent_gateway/channel_manager/protocol/ag_ui/store.py
   - agent_gateway/channel_manager/protocol/ag_ui/db_store.py
   - agent_gateway/channel_manager/web/web_connect.py
-  - agent_gateway/channel_manager/web/web_channel_app.py
   - agent_gateway/storage_assembly/ag_ui.py
   - agent_gateway/config/enterprise/tables/ag_ui_models.py
   - agent_gateway/config/enterprise/tables/table_init.py
@@ -41,17 +38,17 @@ designs: [D-20261218-1209-ag-ui-shared-thread-store]
 
 ## 实施决策
 
-- WebChannel 在监听前根据部署声明、副本数和 Gateway 数据库配置自动选库并检查企业表。AG-UI 不提供单独的存储开关，避免同一部署的副本因配置不同而分散写入。个人版不导入企业数据库驱动，原同步接口由工作线程适配。
+- WebChannel 在监听前根据部署声明、副本数和 Gateway 数据库配置自动选库并检查企业表。就绪实例放在 `app.state.ag_ui_store`，应用构建和路由注册保持原签名。AG-UI 不提供单独的存储开关，避免同一部署的副本因配置不同而分散写入。个人版不导入企业数据库驱动，原同步接口由工作线程适配。
 - 复用 Runtime Foundation `a359e1ea` 的表定义、连接池和 SQLAlchemy 事务。通用逐条 CRUD 无法将运行登记与线程占用一起回滚。两表使用版本化 JSON 键的固定长度摘要，精确复核原值，规避数据库索引长度和排序规则差异。先创建可加锁的线程行，避免空行并发。只重试明确回滚的事务冲突。
 - 终态快照与释放在同一条条件更新内完成，详见[终帧竞态复盘](../bugfix/ag_ui/B_20261218_1455_ag-ui-terminal-release.md)。claim 的 COMMIT 回执丢失时，联查两表核对本次令牌、原始键及快照。终态保存异常时，回读已释放且含本次请求的完整快照。证据不足时不派发或不发成功帧。
-- Runtime 的 PostgreSQL handler 需要 asyncpg。企业版和测试 extra 补充该驱动。重建锁文件时一并补齐基线与项目依赖声明间的差异，包括 security-mask 和上游 openjiuwen-security 的依赖，保持 Runtime 和 E2A 的原 Git 固定版本。
+- Runtime 的 PostgreSQL handler 使用 `asyncpg`。仅在企业版和测试 extra 增加该驱动，锁文件只保留对应条目。
 
 ## 共享存储阶段验证（身份适配前）
 
 2026-12-18 在 Python 3.12、PostgreSQL 16.2、MariaDB 10.11.18 下使用本分支工作区。按集成测试文件头说明分别设置 `AG_UI_TEST_POSTGRESQL_URL` 和 `AG_UI_TEST_MARIADB_URL`，只指向可丢弃的测试库。未设置 URL 时对应实库用例会跳过。
 
 ```bash
-uv sync --locked --offline --extra enterprise --extra test
+uv sync --offline --extra enterprise --extra test
 .venv/bin/python -m pytest --no-cov -o log_cli=false -q -q --tb=short \
   tests/unit_tests/gateway/test_ag_ui*.py \
   tests/unit_tests/gateway/test_web_http_edition_mount.py \
@@ -78,7 +75,7 @@ uv sync --locked --offline --extra enterprise --extra test
 
 ## 企业用户面身份路由
 
-同日追加确认，将企业身份路由纳入 P0。企业 runtime 每次 POST 都由 WebChannel 的 `decide_user_plane_http` 核对平台会话、组织和实例准入。线程占用与业务扩展之前，按 `chat.send` 预检 Agent 资源权限。即使扩展直接应答也会检查权限。既有握手扩展可以额外拒绝请求，不能替代平台身份。
+同日追加确认，将企业身份路由纳入 P0。企业 runtime 每次 POST 都由 WebChannel 的 `decide_user_plane_http` 核对平台会话、组织和实例准入。实例准入通过后，AG-UI 单独校验 `group_id` 和 `bot_id`，再按 `chat.send` 预检 Agent 资源权限。上述检查都在线程占用和业务扩展之前完成。即使扩展直接应答也会检查权限。既有握手扩展可以额外拒绝请求，不能替代平台身份。
 
 - 线程键按版本、组织、Agent 和用户有序编码，配合 threadId 隔离状态。凭据和组织列表均不持久化。令牌刷新后可续跑，其他身份无法消费原工具结果。
 - `session.create`、`history.get`、`chat.send`、`chat.interrupt`（定向取消） 和模型查询触发的 `session.get_metadata` 复用已核验用户、路由与组织列表。由 Runtime 再校验具体操作并选择目标和工作空间。
@@ -106,6 +103,12 @@ uv sync --locked --offline --extra enterprise --extra test
 ### 自动选库验证
 
 2026-12-22 在未设置 AG-UI 专用存储参数的环境中，相关回归 2267 项通过，真实 PostgreSQL 契约 13 项通过。两个 WebChannel 进程共享 PostgreSQL，分别声明主备和分布式部署，均以单副本配置模拟 Redis 不可用。两种模式均拒绝 SQLite，分别完成 20 个线程的跨进程续跑，包含审批期间重启。身份中心、远端 Manager 和 AgentServer 使用替身。个人版独立环境保留旧配置值时 328 项通过，26 项因缺少企业依赖跳过。
+
+### 公共接口兼容性复测
+
+恢复 WebChannel 构建接口和用户面公共门禁后，定向回归 2727 项通过、2 项因依赖未启用跳过。个人版独立环境 359 项通过、26 项因无企业 Runtime 跳过。PostgreSQL 实库契约 13 项通过。主备和分布式模式下各 20 个线程完成双进程续跑，外部服务使用前述替身。授权取消的复现见[占用恢复记录](../bugfix/ag_ui/B_20261218_1725_ag-ui-claim-recovery.md)。
+
+本分支与 develop `c263b6c4f` 的原始锁文件均因缺少同一项基线约束未通过 `uv lock --check --offline`。在两个临时目录分别离线重新解析后，依赖差异只有企业和测试 extra 的 `asyncpg`。本次保留这一项差异，未提交基线的其他锁文件更新。
 
 ## 范围偏差和遗留
 

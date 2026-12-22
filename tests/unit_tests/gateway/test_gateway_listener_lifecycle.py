@@ -83,7 +83,7 @@ async def test_http_only_mtls_listener_rejects_plaintext_host(monkeypatch) -> No
 
     app = FastAPI()
     app.state.web_listener_ws_enabled = False
-    monkeypatch.setattr(web_channel_app, "build_web_channel_app", lambda _, *, ag_ui_store: app)
+    monkeypatch.setattr(web_channel_app, "build_web_channel_app", lambda _: app)
     channel = WebChannel(WebChannelConfig(enabled=True, plaintext_host="127.0.0.2"), RobotMessageRouter())
     with pytest.raises(ValueError, match="AGENT_GATEWAY_WEB_PLAINTEXT_HOST"):
         await channel._start_uvicorn_server()

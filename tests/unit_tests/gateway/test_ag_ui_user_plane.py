@@ -115,6 +115,24 @@ async def test_refreshed_session_resumes_tools_on_another_gateway_with_current_g
     assert "original-token" not in stored and "refreshed-token" not in stored
 
 
+@pytest.mark.parametrize("missing", ["group", "bot"])
+async def test_missing_scope_cannot_consume_pending_tools_or_run_id(gateways, sources, monkeypatch, missing):
+    payload = await _pending_run(gateways)
+    principal, sid, _, _ = gateways.host.inputs[0]
+    key = ThreadKey(principal.storage_principal(), "thread")
+    before = await gateways.stores[0].load(key)
+    sources.get.reset_mock()
+    with monkeypatch.context() as patch:
+        patch.setattr(gateways.stores[1], "claim", AsyncMock())
+        denied = await _post(gateways.second, payload, **{missing: ""})
+        assert (denied.status_code, denied.json()["code"]) == (403, "AGENT_SCOPE_REQUIRED")
+        gateways.stores[1].claim.assert_not_awaited()
+        sources.get.assert_not_awaited()
+    assert await gateways.stores[0].load(key) == before
+    assert decode(await _post(gateways.second, payload))[-1]["outcome"]["type"] == "success"
+    assert gateways.host.inputs[-1][1] == sid
+
+
 @pytest.mark.parametrize(("dependency", "result", "status", "code"), [
     ("user_session", IdentityCenterDenied(401), 401, "UNAUTHORIZED"),
     ("user_session", IdentityCenterUnavailable(), 503, "SERVICE_UNAVAILABLE"),

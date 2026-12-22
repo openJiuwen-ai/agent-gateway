@@ -61,7 +61,6 @@ async def resolve_enterprise_identity(request: Request, body: dict) -> AgUIIdent
 
 async def _admit_run(request: Request, body: dict) -> AgUIIdentity:
     from agent_gateway.channel_manager.web.web_http_dispatch import decide_user_plane_http
-    from agent_gateway.enterprise.user_plane_auth.enabled import AG_UI_RUN_PATH
     from agent_gateway.enterprise.user_plane_auth.platform_session_authenticator import GROUPS_KEY
     from agent_gateway.extensions.auth.authorization import AuthorizationRequest, Outcome
     from agent_gateway.extensions.runtime_management_extension.agent_authorization import (
@@ -69,9 +68,9 @@ async def _admit_run(request: Request, body: dict) -> AgUIIdentity:
         AgentAdmissionAuthorizer,
     )
 
-    # Keep multi-value containers intact for reconciliation. The mounted URL may include a root path.
+    # Keep multi-value containers intact for the shared user-plane checks.
     verdict = await decide_user_plane_http(
-        path=AG_UI_RUN_PATH, headers=request.headers, query=request.query_params, body=body,
+        path=request.url.path, headers=request.headers, query=request.query_params, body=body,
     )
     if verdict is None:
         raise _unavailable()
@@ -80,6 +79,7 @@ async def _admit_run(request: Request, body: dict) -> AgUIIdentity:
     principal = verdict.identity
     if principal is None or not principal.user_id or principal.user_id != principal.user_id.strip():
         raise _unavailable()
+    # Only AG-UI requires both fields for its persistent thread key.
     group_id = principal.scope.get("group_id")
     bot_id = principal.scope.get("bot_id")
     if not group_id or not bot_id:

@@ -11,7 +11,7 @@ from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import ReqMethod
 
 from agent_gateway.routing.e2a_proxy import fetch_agent_unary
-from agent_gateway.southbound.control.runtime import AgentAdmissionError, initial_route_failed
+from agent_gateway.southbound.control.runtime import AgentAdmissionError, failed_before_dispatch
 
 from .identity import AgUIIdentity
 from .store import AGUIError
@@ -24,7 +24,7 @@ class DispatchRejected(AGUIError):
 def cancelled_before_dispatch(exc: BaseException, request_id: str) -> bool:
     # asyncio.timeout wraps the original cancellation as its direct cause.
     cancelled = exc.__cause__ if isinstance(exc, TimeoutError) else exc
-    return isinstance(cancelled, asyncio.CancelledError) and initial_route_failed(cancelled, request_id)
+    return isinstance(cancelled, asyncio.CancelledError) and failed_before_dispatch(cancelled, request_id)
 
 
 def _routing(principal: str | AgUIIdentity) -> tuple[str, dict[str, Any] | None]:
@@ -107,7 +107,7 @@ class E2ABackend:
                 raise DispatchRejected("Agent access denied", exc.code, 403) from None
             raise DispatchRejected("Agent admission unavailable", "SERVICE_UNAVAILABLE", 503) from None
         except Exception as exc:
-            if not initial_route_failed(exc, request_id):
+            if not failed_before_dispatch(exc, request_id):
                 raise
             raise DispatchRejected("Agent route unavailable", "SERVICE_UNAVAILABLE", 503) from None
 

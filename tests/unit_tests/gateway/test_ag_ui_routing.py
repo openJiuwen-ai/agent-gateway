@@ -12,6 +12,7 @@ from e2a.provider_domains import PROVIDER_DOMAIN_SESSION_METADATA
 
 from agent_gateway.channel_manager.protocol.ag_ui.backend import E2ABackend
 from agent_gateway.common import external_providers, model_selection_store
+from agent_gateway.extensions.auth.authorization import AuthorizationDecision
 from agent_gateway.extensions.runtime_management_extension import agent_authorization
 from agent_gateway.extensions.runtime_management_extension.invoke_ids import apply_invoke_ids_to_envelope
 from agent_gateway.message_handler import MessageHandler
@@ -22,6 +23,23 @@ from agent_gateway.southbound.orchestration.delegated.router import identity_fro
 ROUTING = {"group_id": "group", "bot_id": "bot"}
 GROUPS = {"group": "Operations", "other": "Sales"}
 CONTEXT = {"user_id": "alice", "routing": ROUTING, "user_groups": GROUPS}
+
+
+@pytest.mark.parametrize("channel_id", ["web", "gateway"])
+async def test_non_ag_ui_admission_preserves_original_errors(monkeypatch, channel_id):
+    from agent_gateway.southbound.control.runtime import FatalRouteError
+
+    env = E2AEnvelope(channel=channel_id, user_id="alice", channel_context=CONTEXT, method="chat.send")
+    deny = AuthorizationDecision.deny("disabled", ("Agent access denied", "FORBIDDEN"))
+    failure = OSError("repository unavailable")
+    evaluate = AsyncMock(side_effect=[deny, failure])
+    monkeypatch.setattr(agent_authorization, "evaluate_agent_admission", evaluate)
+    with pytest.raises(FatalRouteError) as denied:
+        await agent_authorization.authorize_agent(env)
+    assert denied.type is FatalRouteError and denied.value.code == "FORBIDDEN"
+    with pytest.raises(OSError) as caught:
+        await agent_authorization.authorize_agent(env)
+    assert caught.value is failure
 
 
 class RecordingClient:

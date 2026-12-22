@@ -130,18 +130,28 @@ async def test_first_route_failure_releases_pending_batch(pending, gateways, fai
     assert len(gateways.host.inputs[1][3]["answers"]) == 2
 
 
+@pytest.mark.parametrize("phase", ["admission", "route"])
 @pytest.mark.parametrize("disconnect", [False, True])
-async def test_interrupted_first_route_is_not_a_host_execution(pending, gateways, disconnect):
+async def test_interrupted_before_dispatch_preserves_pending_tools(pending, gateways, sources, phase, disconnect):
     waiting = asyncio.Event()
+
+    async def resource(**kwargs):
+        # On resume the resource is read for preflight, history.get and chat.send.
+        if phase == "admission" and sources.get.await_count == 3:
+            waiting.set()
+            await asyncio.Event().wait()
+        return {"enabled": True}
 
     async def route(**kwargs):
         if pending.manager.route.await_count == 1:
             return pending.target  # history
-        if pending.manager.route.await_count == 2:
+        if phase == "route" and pending.manager.route.await_count == 2:
             waiting.set()
             await asyncio.Event().wait()
         raise FatalRouteError("unexpected cancellation", code="CONFIG_NOT_FOUND")
 
+    sources.get.reset_mock()
+    sources.get.side_effect = resource
     pending.manager.route.side_effect = route
     task = asyncio.create_task(_post(pending.app, pending.payload))
     await asyncio.wait_for(waiting.wait(), timeout=5)
@@ -151,7 +161,7 @@ async def test_interrupted_first_route_is_not_a_host_execution(pending, gateways
             await task
     else:
         assert decode(await task)[-1]["code"] == "EXECUTION_TIMEOUT"
-    assert pending.manager.route.await_count == 2
+    assert pending.manager.route.await_count == (1 if phase == "admission" else 2)
     pending.pod.send_request_stream.assert_not_called()
     assert await gateways.stores[0].load(pending.key) == (pending.before, None)
     retry = await _post(gateways.first, {**pending.payload, "runId": "r3"})

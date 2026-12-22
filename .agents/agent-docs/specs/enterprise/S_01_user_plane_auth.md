@@ -72,12 +72,12 @@ files: [agent_gateway/enterprise/user_plane_auth/__init__.py, agent_gateway/ente
 2. 用凭据调用身份中心 `GET /v1/auth/user-session`。401 或 403：按同样的状态码拒绝。其他故障：按 503 处理。
 3. 收集三个身份字段的声明值（请求头、query，以及入口读取到的 JSON 正文）。同一个字段出现不同的值：403 `AMBIGUOUS_USER_ID`。
 4. 核对声明值。声明的用户不是认证出的用户：403 `USER_MISMATCH`。声明的组织不在用户的组织列表里：403 `GROUP_NOT_MEMBER`。
-5. HTTP 路径为 `api/v1/sessions` 或以 `api/v1/chat/`、`api/v1/sessions/` 开头时要求 `bot_id`。WS 握手除 `/ws/git` 外也要求 `bot_id`。AG-UI 同时要求 `group_id` 和 `bot_id`，在 2 MiB 上限内核对原始顶层声明。缺少必填项返回 403 `AGENT_SCOPE_REQUIRED`。
+5. 判断入口是否必须带 `bot_id`。HTTP 路径等于 `api/v1/sessions`，或以 `api/v1/chat/`、`api/v1/sessions/` 开头；WS 握手的路径不是 `/ws/git`。必须带而没有带：403 `AGENT_SCOPE_REQUIRED`。
 6. 实例准入：读取授权给该用户或其所属组织所在实例的行（占位组织 `__none__` 不算组织，不参与查询），只看启用且未过期的；`login_policy=deny` 的行进入拒绝集合，其余进入允许集合；允许集合非空且拒绝集合为空才通过。不通过：403 `INSTANCE_NOT_ADMITTED`。读取失败或超时：503。
 
 ### 3.3 HTTP 结果
 
-AG-UI 保留 `{"error", "code"}` 响应结构。用户面通过后按 `chat.send` 预检资源权限，权限拒绝返回 403，授权依赖不可用返回 503。具体作用域及下游约束见 [AG-UI HTTP 入口规约](../ag_ui/S_01_http_ingress.md)。
+AG-UI 保留 `{"error", "code"}` 响应结构。公共门禁核对请求头、query 和 2 MiB 上限内的 JSON 顶层声明。实例准入通过后，AG-UI 单独要求 `group_id` 和 `bot_id`，缺失时返回 403 `AGENT_SCOPE_REQUIRED`。随后按 `chat.send` 检查 Agent 执行权限，拒绝返回 403，授权依赖不可用返回 503。详见 [AG-UI HTTP 入口规约](../ag_ui/S_01_http_ingress.md)。
 
 | 结论 | 状态码 | `/api/v1` 响应体 | 另外两组入口的响应体 |
 | --- | --- | --- | --- |

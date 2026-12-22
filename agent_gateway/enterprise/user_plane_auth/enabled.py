@@ -16,9 +16,8 @@ RUNTIME_MODE = "runtime"
 
 # 握手时可以不带 bot_id 的唯一路径。
 _WS_PATH_WITHOUT_BOT = "/ws/git"
-# AG-UI 在线程占用前必须确定完整的组织、Agent 和用户作用域。
-AG_UI_RUN_PATH = "/api/ag-ui/run"
-_BOT_ID_HTTP_PATHS = frozenset({"api/v1/sessions", AG_UI_RUN_PATH.lstrip("/")})
+# 必须带 bot_id 的 HTTP 路径：列会话，以及聊天和会话的单项操作。
+_BOT_ID_HTTP_PATH = "api/v1/sessions"
 _BOT_ID_HTTP_PREFIXES = ("api/v1/chat/", "api/v1/sessions/")
 # 不读取用户身份的方法，与 /api/v1/health 一样不经过门禁；就绪探针可以不带会话凭据。
 _OPEN_METHODS = frozenset({"connection.status"})
@@ -41,12 +40,7 @@ def bot_id_required(path: str, *, websocket: bool = False) -> bool:
     if websocket:
         return str(path or "") != _WS_PATH_WITHOUT_BOT
     normalized = str(path or "").lstrip("/")
-    return normalized in _BOT_ID_HTTP_PATHS or normalized.startswith(_BOT_ID_HTTP_PREFIXES)
-
-
-def full_agent_scope_required(path: str) -> bool:
-    """AG-UI 的线程按组织和 Agent 隔离；无组织用户也须显式选择占位组织。"""
-    return str(path or "").lstrip("/") == AG_UI_RUN_PATH.lstrip("/")
+    return normalized == _BOT_ID_HTTP_PATH or normalized.startswith(_BOT_ID_HTTP_PREFIXES)
 
 
 def user_plane_gates_method(method: str) -> bool:
@@ -70,11 +64,9 @@ def validate_user_plane_configuration(settings=None) -> None:
 
 
 __all__ = [
-    "AG_UI_RUN_PATH",
     "RUNTIME_MODE",
     "UserPlaneConfigurationError",
     "bot_id_required",
-    "full_agent_scope_required",
     "user_plane_enabled",
     "user_plane_gates_method",
     "validate_user_plane_configuration",

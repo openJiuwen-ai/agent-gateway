@@ -26,7 +26,7 @@ from agent_gateway.common.security.ws_origin import (
     is_allowed_browser_origin,
     is_origin_check_enabled,
 )
-from agent_gateway.enterprise.user_plane_auth.enabled import AG_UI_RUN_PATH, user_plane_enabled
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 from agent_gateway.extensions_v2.business_models import (
     AdmissionInput, Admitted, AnonymousPrincipal, BoundSession, BusinessContext,
     DirectResponse, Dropped, IdentityInput, NormalizeInput, NormalizeResult, ProjectInput,
@@ -41,7 +41,7 @@ from .identity import AgUIIdentity, resolve_enterprise_identity
 from .store import AGUIError, Claim, SqliteThreadStore, ThreadKey, ThreadStore, ThreadStoreProtocol
 
 logger = logging.getLogger(__name__)
-RUN_PATH = AG_UI_RUN_PATH
+RUN_PATH = "/api/ag-ui/run"
 MAX_BODY_BYTES = 2 * 1024 * 1024
 ANONYMOUS_PRINCIPAL = "anonymous"
 _T = TypeVar("_T")
@@ -264,13 +264,17 @@ def attach_ag_ui_routes(
 
     async def get_store() -> ThreadStoreProtocol:
         nonlocal db
-        # Standalone FastAPI embedders can omit the WebChannel startup injection.
-        if db is None:
-            async with init_lock:
-                if db is None:
-                    from agent_gateway.storage_assembly.ag_ui import build_ag_ui_store
+        if db is not None:
+            return db
+        # WebChannel prepares its store before listening. Standalone apps may omit it.
+        ready_store = getattr(app.state, "ag_ui_store", None)
+        if ready_store is not None:
+            return ready_store
+        async with init_lock:
+            if db is None:
+                from agent_gateway.storage_assembly.ag_ui import build_ag_ui_store
 
-                    db = await build_ag_ui_store(config.store_path)
+                db = await build_ag_ui_store(config.store_path)
         return db
 
     @app.options(RUN_PATH)

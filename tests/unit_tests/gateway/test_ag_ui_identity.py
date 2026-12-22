@@ -86,9 +86,7 @@ async def test_no_organization_uses_explicit_placeholder_and_individual_grants(s
 
 @pytest.mark.parametrize(("headers", "query", "body", "status", "code"), [
     ([_GROUP, _BOT], b"token=ignored", {}, 401, "UNAUTHORIZED"),
-    ([_TOKEN, _GROUP], b"", {}, 403, "AGENT_SCOPE_REQUIRED"),
-    ([_TOKEN, _GROUP], b"", {"bot_id": "  "}, 403, "AGENT_SCOPE_REQUIRED"),
-    ([_TOKEN, _BOT], b"", {"state": {"group_id": "org"}}, 403, "AGENT_SCOPE_REQUIRED"),
+    ([], b"", {}, 401, "UNAUTHORIZED"),
     ([_TOKEN, _GROUP, _BOT, (b"x-bot-id", b"other")], b"", {}, 403, "AMBIGUOUS_USER_ID"),
     ([_TOKEN, _BOT], b"group_id=org&group_id=other", {}, 403, "AMBIGUOUS_USER_ID"),
     ([_TOKEN, _GROUP, _BOT], b"", {"bot_id": "other"}, 403, "AMBIGUOUS_USER_ID"),
@@ -103,10 +101,36 @@ async def test_rejection_precedes_grant_lookups(sources, headers, query, body, s
     sources.get.assert_not_awaited()
 
 
-async def test_instance_denial_precedes_agent_lookup(sources):
+@pytest.mark.parametrize(("headers", "body"), [
+    ([_TOKEN, _GROUP], {}),
+    ([_TOKEN, _GROUP], {"bot_id": "  "}),
+    ([_TOKEN, _BOT], {"state": {"group_id": "org"}}),
+])
+async def test_ag_ui_requires_complete_scope_after_instance_admission(sources, headers, body):
+    with pytest.raises(AGUIError) as caught:
+        await resolve_enterprise_identity(_request(*headers), body)
+    assert (caught.value.status, caught.value.code) == (403, "AGENT_SCOPE_REQUIRED")
+    sources.active_grants.assert_awaited_once_with("user", {"org": "Team"})
+    sources.get.assert_not_awaited()
+
+
+@pytest.mark.parametrize("path, websocket", [
+    ("/api/v1/chat/send", False), ("/api/v1/sessions", False), ("/ws", True),
+])
+async def test_web_gate_still_accepts_bot_without_group(sources, path, websocket):
+    facts = user_plane_gate.RequestFacts(
+        path=path, headers={"Authorization": "Bearer token", "X-Bot-Id": "bot"},
+    )
+    verdict = await user_plane_gate.get_user_plane_gate().decide(facts, websocket=websocket)
+    assert verdict.allowed and verdict.identity.scope["bot_id"] == "bot"
+    assert not verdict.identity.scope.get("group_id")
+
+
+@pytest.mark.parametrize("headers", [(_TOKEN, _GROUP, _BOT), (_TOKEN, _BOT)])
+async def test_instance_denial_precedes_agent_lookup(sources, headers):
     sources.active_grants.return_value = []
     with pytest.raises(AGUIError) as caught:
-        await resolve_enterprise_identity(_request(_TOKEN, _GROUP, _BOT), {})
+        await resolve_enterprise_identity(_request(*headers), {})
     assert (caught.value.status, caught.value.code) == (403, "INSTANCE_NOT_ADMITTED")
     sources.get.assert_not_awaited()
 
