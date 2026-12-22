@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -35,6 +36,7 @@ except ImportError:
     _psutil = None  # type: ignore[assignment]
     _HAS_PSUTIL = False
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
 from agent_gateway.channel_manager.web.task_asr import (
     TaskAsrError,
@@ -4722,8 +4724,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.exception("[channel.xiaoyi.set_conf] 异常, req_id=%s: %s", req_id, e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    async def _channel_telegram_get_conf(ws, req_id, params, session_id):
-        """返回 TelegramChannel 的当前配置（由 ChannelManager 管理）。"""
+    async def _channel_get_conf(channel_type: ChannelType, ws, req_id, params, session_id) -> None:
         cm = _resolve(channel_manager)
         if cm is None:
             await channel.send_response(
@@ -4735,10 +4736,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             )
             return
         try:
-            conf = cm.get_conf("telegram")
+            conf = cm.get_conf(channel_type.value)
             await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
         except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.telegram.get_conf] %s", e)
+            logger.exception(f"[channel.{channel_type.value}.get_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_telegram_set_conf(ws, req_id, params, session_id):
@@ -4828,24 +4829,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.exception("[channel.dingtalk.set_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    async def _channel_whatsapp_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("whatsapp")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.whatsapp.get_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
     async def _channel_whatsapp_set_conf(ws, req_id, params, session_id):
         cm = _resolve(channel_manager)
         if cm is None:
@@ -4878,24 +4861,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
         except Exception as e:  # noqa: BLE001
             logger.exception("[channel.whatsapp.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_discord_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("discord")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.discord.get_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_discord_set_conf(ws, req_id, params, session_id):
@@ -4932,24 +4897,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.exception("[channel.discord.set_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    async def _channel_slack_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("slack")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.slack.get_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
     async def _channel_slack_set_conf(ws, req_id, params, session_id):
         cm = _resolve(channel_manager)
         if cm is None:
@@ -4984,24 +4931,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.exception("[channel.slack.set_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    async def _channel_wecom_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("wecom")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.wecom.get_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
     async def _channel_wecom_set_conf(ws, req_id, params, session_id):
         cm = _resolve(channel_manager)
         if cm is None:
@@ -5034,24 +4963,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
         except Exception as e:  # noqa: BLE001
             logger.exception("[channel.wecom.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_wechat_get_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        try:
-            conf = cm.get_conf("wechat")
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.wechat.get_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_wechat_set_conf(ws, req_id, params, session_id):
@@ -6222,19 +6133,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("channel.feishu.set_conf", _channel_feishu_set_conf)
     channel.register_method("channel.xiaoyi.get_conf", _channel_xiaoyi_get_conf)
     channel.register_method("channel.xiaoyi.set_conf", _channel_xiaoyi_set_conf)
-    channel.register_method("channel.telegram.get_conf", _channel_telegram_get_conf)
+    channel.register_method("channel.telegram.get_conf", partial(_channel_get_conf, ChannelType.TELEGRAM))
     channel.register_method("channel.telegram.set_conf", _channel_telegram_set_conf)
     channel.register_method("channel.dingtalk.get_conf", _channel_dingtalk_get_conf)
     channel.register_method("channel.dingtalk.set_conf", _channel_dingtalk_set_conf)
-    channel.register_method("channel.whatsapp.get_conf", _channel_whatsapp_get_conf)
+    channel.register_method("channel.whatsapp.get_conf", partial(_channel_get_conf, ChannelType.WHATSAPP))
     channel.register_method("channel.whatsapp.set_conf", _channel_whatsapp_set_conf)
-    channel.register_method("channel.discord.get_conf", _channel_discord_get_conf)
+    channel.register_method("channel.discord.get_conf", partial(_channel_get_conf, ChannelType.DISCORD))
     channel.register_method("channel.discord.set_conf", _channel_discord_set_conf)
-    channel.register_method("channel.slack.get_conf", _channel_slack_get_conf)
+    channel.register_method("channel.slack.get_conf", partial(_channel_get_conf, ChannelType.SLACK))
     channel.register_method("channel.slack.set_conf", _channel_slack_set_conf)
-    channel.register_method("channel.wecom.get_conf", _channel_wecom_get_conf)
+    channel.register_method("channel.wecom.get_conf", partial(_channel_get_conf, ChannelType.WECOM))
     channel.register_method("channel.wecom.set_conf", _channel_wecom_set_conf)
-    channel.register_method("channel.wechat.get_conf", _channel_wechat_get_conf)
+    channel.register_method("channel.wechat.get_conf", partial(_channel_get_conf, ChannelType.WECHAT))
     channel.register_method("channel.wechat.set_conf", _channel_wechat_set_conf)
     channel.register_method("channel.wechat.get_login_ui", _channel_wechat_get_login_ui)
     channel.register_method("channel.wechat.unbind", _channel_wechat_unbind)

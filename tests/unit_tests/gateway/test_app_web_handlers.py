@@ -3311,6 +3311,19 @@ def test_normalize_xiaoyi_conf_apps_empty_list():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "whatsapp", "discord", "slack", "wecom", "wechat"])
+async def test_channel_get_conf_reads_registered_platform(platform):
+    cm = FakeChannelManager()
+    cm.configs[platform] = {"enabled": True}
+    channel = _bind(channel_manager=cm)
+
+    await channel.methods[f"channel.{platform}.get_conf"](object(), "req-1", {}, "sess-1")
+
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"config": {"enabled": True}}
+
+
+@pytest.mark.asyncio
 async def test_channel_feishu_get_conf_normalizes(monkeypatch):
     cm = FakeChannelManager()
     cm.configs["feishu"] = {"app_id": "old_id", "app_secret": "old_secret"}
