@@ -7,9 +7,9 @@
 | 类型 | spec |
 | 编号 / slug | `S_08 / appearance` |
 | 所属模块 | Gateway `webui/`（接口、校验、分层记录、合成与投递）；Web 前端 `features/webui/`（派生与应用、主页品牌显示） |
-| 最近一次修订日期 | 2026-11-23 |
-| 契约状态 | 配色派生（第 3.1、3.2 节）已实现。外观部件、分层叠加、快照帧与主页品牌显示（第 1～6 节，EXTV2-GW-16）：Gateway 侧与 jiuwenswarm 前端均已实现，尚未合入；新帧与旧前端不兼容，两侧须随同一次 agent-gateway 固定提交升级交付（[F_16](../features/F_16_layered-appearance-and-brand.md) 第 7 节） |
-| 关联文档 | [F_11](../features/F_11_controlled-appearance.md)、[F_16](../features/F_16_layered-appearance-and-brand.md)、[S_06 浏览器桥接](S_06_local-browser-bridge.md)、[S_07 媒体容器](S_07_media-surface.md)、[S_09 启动门控](S_09_startup-splash.md) |
+| 最近一次修订日期 | 2026-12-21 |
+| 契约状态 | 配色派生（第 3.1、3.2 节）已实现。外观部件、分层叠加、快照帧与主页品牌显示（第 1～6 节，EXTV2-GW-16）：Gateway 侧与 jiuwenswarm 前端均已实现，尚未合入；新帧与旧前端不兼容，两侧须随同一次 agent-gateway 固定提交升级交付（[F_16](../features/F_16_layered-appearance-and-brand.md) 第 7 节）。第 2.2 节的侧栏、悬停与对话变量（[openJiuwen-ai/agent-gateway#1510](https://github.com/openJiuwen-ai/agent-gateway/issues/1510)，修复记录 [B_20261221_1623](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261221_1623_theme-surface-slots.md)）：两侧已实现，尚未合入 |
+| 关联文档 | [F_11](../features/F_11_controlled-appearance.md)、[F_16](../features/F_16_layered-appearance-and-brand.md)、[B_20261221_1623 侧栏、悬停与对话变量](../../../../.agents/agent-docs/bugfix/extensions_v2/B_20261221_1623_theme-surface-slots.md)、[S_06 浏览器桥接](S_06_local-browser-bridge.md)、[S_07 媒体容器](S_07_media-surface.md)、[S_09 启动门控](S_09_startup-splash.md) |
 
 本文维护 `ops.appearance.apply` 的接口、外观部件、宿主派生与显示规则、下行帧、层级与生命周期及不变量。
 
@@ -68,11 +68,15 @@ await ops.appearance.apply(appearance: Mapping | None) -> dict
 
 ### 2.2 token 白名单
 
-`--color-scrollbar-thumb`、`--color-sidebar-nav-active`、`--color-sidebar-nav-active-hover`、
-`--color-conversation-active-surface`、`--color-chat-accent-subtle`、`--color-action-primary-subtle`、
-`--color-action-primary-glow`、`--color-border-accent`。
+| 用途 | 变量 |
+| --- | --- |
+| 装饰性高亮 | `--color-scrollbar-thumb`、`--color-sidebar-nav-active`、`--color-sidebar-nav-active-hover`、`--color-conversation-active-surface`、`--color-chat-accent-subtle`、`--color-action-primary-subtle`、`--color-action-primary-glow`、`--color-border-accent` |
+| 侧栏表面 | `--color-sidebar-surface`（左侧图标栏与任务列表）、`--color-settings-nav-surface`（设置页左侧导航）、`--color-surface-floating`（收起后悬停弹出的侧栏与设置导航） |
+| 导航悬停 | `--color-sidebar-action-hover`（任务行、设置导航与侧栏操作的悬停底色）、`--color-conversation-active-hover-surface`（选中任务行的悬停底色，缺省同普通悬停）、`--color-icon-btn-hover-surface`（图标按钮的悬停底色） |
+| 对话 | `--color-chat-bubble-user`（用户气泡底色）、`--color-chat-bubble-assistant`（助手回复底色，缺省无气泡）、`--color-chat-message-text`（对话时间线内的主文字）、`--color-chat-message-meta`（对话时间线内的名称、时间、耗时与操作图标） |
 
-白名单只含装饰性高亮变量；文本、表面与弹出层变量由宿主维护，插件不能直接修改。
+侧栏表面的值按原样使用，透明度以插件给出的颜色为准（第 3.2 节）。对话文字变量只作用于对话时间线，
+不改变其他页面的文字。表外的文本、表面与弹出层变量由宿主维护，插件不能直接修改。
 
 ### 2.3 颜色
 
@@ -135,7 +139,8 @@ r、g、b 为 0～255 的整数，a 为 0～1 的数，逗号两侧可有空格�
 | `--color-action-primary-subtle`、`--color-chat-accent-subtle`、`--color-action-primary-glow`、`--color-border-accent` | `accent` 不透明度 0.12、0.14、0.16、0.5 |
 | `--color-border-accent-rgb` | `accent` 的 `r, g, b` |
 
-`tokens` 在强调色派生之后应用，同名时以 `tokens` 为准。
+`tokens` 在强调色派生之后应用，同名时以 `tokens` 为准。提供 `--color-chat-bubble-assistant` 时，宿主同时给助手回复
+加上与用户气泡一致的内边距和圆角（`--chat-bubble-assistant-padding`、`--chat-bubble-assistant-radius`）。
 
 ### 3.2 半透明模式
 
@@ -161,8 +166,11 @@ r、g、b 为 0～255 的整数，a 为 0～1 的数，逗号两侧可有空格�
 | `--effect-surface-floating-backdrop`（浮起侧栏的磨砂） | `blur(24px) saturate(1.3)`，不透明模式为 `none` |
 | `--color-surface-popover`（菜单、对话框、抽屉与提示） | 卡片基色 × 0.97 |
 
+`tokens` 中的侧栏表面变量（`--color-sidebar-surface`、`--color-settings-nav-surface`、`--color-surface-floating`）
+按原值覆盖上述派生值。
+
 宿主另使页面根与应用根透明。外观样式只写这些变量，不出现任何业务组件的类名；各组件消费变量（主题文件中定义默认值），
-新增弹出层只需使用 `--color-surface-popover`。全部文本变量不变。
+新增弹出层只需使用 `--color-surface-popover`。半透明模式不改变任何文本变量。
 
 聊天输入框的 `--color-chat-composer-surface` 引用 `--color-surface-workspace`，与工作区使用相同的表面规则。
 右侧工具面板的外层使用工作区表面，内层和分节标题使用 `--color-surface-workspace-layer`，避免多层半透明底色
@@ -231,8 +239,8 @@ r、g、b 为 0～255 的整数，a 为 0～1 的数，逗号两侧可有空格�
 
 ## 6. 不变量
 
-1. 外观只能改变第 3 节列出的变量、页面根与应用根的背景，以及第 3.3 节的品牌位置；不接受任意 CSS、选择器、`url()` 或 `var()`。
-2. 文本颜色不受外观影响，弹出层在半透明模式下保持 0.97 的近不透明；派生的按钮主色与白色文字的对比度不低于 4.5:1。
+1. 外观只能改变第 2.2 节与第 3 节列出的变量、页面根与应用根的背景，以及第 3.3 节的品牌位置；不接受任意 CSS、选择器、`url()` 或 `var()`。
+2. 除第 2.2 节的对话文字变量（只作用于对话时间线）外，文本颜色不受外观影响；宿主派生的弹出层在半透明模式下保持 0.97 的近不透明；派生的按钮主色与白色文字的对比度不低于 4.5:1。
 3. 半透明只在应用背景显示时生效，背景移除即恢复不透明表面。
 4. 包身份与连接来自调用上下文；包不能为其他包或其他连接设置或撤回部件。
 5. 每个连接上，每个部件至多一个生效提供者，即层级最高且提交了该部件的活动包；生效结果只取决于各包当前的值与层级记录，

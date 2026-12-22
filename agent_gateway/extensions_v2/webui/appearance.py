@@ -48,7 +48,8 @@ IMAGE_LIMITS = {
 
 APPEARANCE_FIELDS = frozenset({"accent", "surface", "surfaceOpacity", "tokens"})
 SURFACE_MODES = frozenset({"opaque", "translucent"})
-#: Decorative variables a package may set directly; text and surfaces stay host-owned.
+#: Variables a package may set directly (S_08 section 2.2): decorative highlights, the sidebar surfaces, hover
+#: surfaces of the navigation, and the conversation's bubbles and text. Other text and surfaces stay host-owned.
 TOKEN_NAMES = frozenset({
     "--color-scrollbar-thumb",
     "--color-sidebar-nav-active",
@@ -58,6 +59,16 @@ TOKEN_NAMES = frozenset({
     "--color-action-primary-subtle",
     "--color-action-primary-glow",
     "--color-border-accent",
+    "--color-sidebar-surface",
+    "--color-settings-nav-surface",
+    "--color-surface-floating",
+    "--color-sidebar-action-hover",
+    "--color-conversation-active-hover-surface",
+    "--color-icon-btn-hover-surface",
+    "--color-chat-bubble-user",
+    "--color-chat-bubble-assistant",
+    "--color-chat-message-text",
+    "--color-chat-message-meta",
 })
 MIN_SURFACE_OPACITY = 0.3
 
