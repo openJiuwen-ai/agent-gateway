@@ -133,20 +133,20 @@ async def test_wecom_media_download_uses_message_type(monkeypatch, kind, prefix,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "kind, category, directory, local_name",
+    "kind, msgid, category, directory, local_name",
     [
-        ("image", "image", "images", "m1_123000.bin"),
-        ("mixed", "image", "images", "m1_0_123000.bin"),
-        ("file", "file", "files", "m1_123000_report_1.pdf"),
-        ("voice", "voice", "voice", "m1_123000.bin"),
-        ("video", "video", "video", "m1_123000.bin"),
+        ("image", "", "image", "images", "img_123000_123000.bin"),
+        ("image", "m1", "image", "images", "m1_123000.bin"),
+        ("mixed", "m1", "image", "images", "m1_0_123000.bin"),
+        ("file", "m1", "file", "files", "m1_123000_report_1.pdf"),
+        ("voice", "m1", "voice", "voice", "m1_123000.bin"),
+        ("video", "m1", "video", "video", "m1_123000.bin"),
     ],
 )
-async def test_wecom_media_category_and_persistence_directory(monkeypatch, kind, category, directory, local_name):
-    monkeypatch.setattr(
-        "agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service.time",
-        SimpleNamespace(time=lambda: 123.0),
-    )
+async def test_wecom_media_category_and_persistence_directory(monkeypatch, kind, msgid, category, directory, local_name):
+    clock = SimpleNamespace(time=lambda: 123.0)
+    monkeypatch.setattr(wecom_connect, "time", clock)
+    monkeypatch.setattr("agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service.time", clock)
     channel = WecomChannel(WecomConfig(), RobotMessageRouter())
     sdk = SimpleNamespace(download_file=AsyncMock(return_value={"buffer": b"data"}))
     channel._file_service = WecomFileService(sdk)
@@ -159,12 +159,13 @@ async def test_wecom_media_category_and_persistence_directory(monkeypatch, kind,
         media["filename"] = "report:1.pdf"
     elif kind == "mixed":
         media = {"msgitem": [{"msgtype": "image", "image": media}]}
-    frame = {"body": {"chatid": "chat", "msgid": "m1", kind: media}}
+    frame = {"body": {"chatid": "chat", "msgid": msgid, kind: media}}
 
     await getattr(channel, f"_handle_{kind}_message")(frame)
 
     persist.assert_awaited_once_with(b"data", directory, local_name)
     [message] = received
+    assert message.id == message.metadata["wecom_req_id"] == (msgid or "wecom_123000")
     [attachment] = message.params["files"]
     assert attachment["file_category"] == category
     assert attachment["name"] == ("report:1.pdf" if kind == "file" else local_name)

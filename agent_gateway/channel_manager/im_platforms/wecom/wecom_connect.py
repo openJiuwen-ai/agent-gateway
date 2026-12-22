@@ -62,15 +62,14 @@ except ImportError:
 
 
 class _MediaType(Enum):
-    IMAGE = ("image", "图片", "img")
-    FILE = ("file", "文件", "file")
-    VOICE = ("voice", "语音", "voice")
-    VIDEO = ("video", "视频", "video")
+    IMAGE = ("image", "图片")
+    FILE = ("file", "文件")
+    VOICE = ("voice", "语音")
+    VIDEO = ("video", "视频")
 
-    def __init__(self, body_key: str, label: str, id_prefix: str) -> None:
+    def __init__(self, body_key: str, label: str) -> None:
         self.body_key = body_key
         self.label = label
-        self.id_prefix = id_prefix
 
 
 class WecomConfig(BaseModel):
@@ -1459,11 +1458,15 @@ class WecomChannel(BaseChannel):
             logger.warning("WecomChannel %s消息缺少 url 或 aeskey", media.label)
             return
 
-        _, req_id, _ = self._extract_frame_info(frame)
+        _, message_id, _ = self._extract_frame_info(frame)
+        if not message_id:
+            # 下载 ID 会写入文件名，图片沿用历史前缀 img。
+            prefix = "img" if media is _MediaType.IMAGE else media.body_key
+            message_id = f"{prefix}_{int(time.time() * 1000)}"
         download_kwargs = {
             "url": url,
             "aes_key": aes_key,
-            "message_id": req_id or f"{media.id_prefix}_{int(time.time() * 1000)}",
+            "message_id": message_id,
             "file_category": media.body_key,
         }
         if media is _MediaType.FILE:
