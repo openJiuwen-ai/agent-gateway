@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
@@ -3514,6 +3514,45 @@ def test_validate_wechat_numeric_params_rejects_invalid(params):
 )
 def test_validate_wechat_numeric_params_accepts_valid(params):
     assert _validate_wechat_numeric_params(params) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "whatsapp", "discord", "slack", "wecom", "wechat"])
+async def test_channel_set_conf_updates_registered_platform(monkeypatch, platform):
+    cm = FakeChannelManager()
+    client = object()
+    persist = Mock()
+    clear_cache = AsyncMock()
+    schedule = Mock()
+    monkeypatch.setattr(app_web_handlers, "update_channel_in_config", persist)
+    monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", clear_cache)
+    monkeypatch.setattr(app_web_handlers, "schedule_channel_config", schedule)
+    channel = _bind(channel_manager=cm, agent_client=client)
+    params = {"enabled": True}
+
+    await channel.methods[f"channel.{platform}.set_conf"](object(), "req-1", params, "sess-1")
+
+    assert cm.configs == {platform: params}
+    persist.assert_called_once_with(platform, params)
+    clear_cache.assert_awaited_once_with(client)
+    schedule.assert_called_once_with(client, platform, params)
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"config": params}
+
+
+@pytest.mark.asyncio
+async def test_channel_slack_set_conf_still_schedules_on_persist_failure(monkeypatch, caplog):
+    monkeypatch.setattr(app_web_handlers, "update_channel_in_config", Mock(side_effect=OSError("read only")))
+    schedule = Mock()
+    monkeypatch.setattr(app_web_handlers, "schedule_channel_config", schedule)
+    channel = _bind(channel_manager=FakeChannelManager())
+    params = {"enabled": True}
+
+    await channel.methods["channel.slack.set_conf"](object(), "req-1", params, "sess-1")
+
+    assert "[channel.slack.set_conf] failed to persist config.yaml: read only" in caplog.messages
+    schedule.assert_called_once_with(None, "slack", params)
+    assert channel.responses[-1]["ok"] is True
 
 
 @pytest.mark.asyncio

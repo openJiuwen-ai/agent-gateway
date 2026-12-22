@@ -4742,8 +4742,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.exception(f"[channel.{channel_type.value}.get_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    async def _channel_telegram_set_conf(ws, req_id, params, session_id):
-        """更新 TelegramChannel 的配置，并按新配置重新实例化通道。"""
+    async def _channel_set_conf(channel_type: ChannelType, ws, req_id, params, session_id):
+        """更新通道配置，将 ChannelManager 回读的配置写回并下发。"""
         cm = _resolve(channel_manager)
         if cm is None:
             await channel.send_response(
@@ -4763,18 +4763,28 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 code="BAD_REQUEST",
             )
             return
+        if channel_type is ChannelType.WECHAT:
+            numeric_error = _validate_wechat_numeric_params(params)
+            if numeric_error is not None:
+                await channel.send_response(ws, req_id, ok=False, error=numeric_error, code="BAD_REQUEST")
+                return
+
+        channel_name = channel_type.value
         try:
-            await cm.set_conf("telegram", params)
-            conf = cm.get_conf("telegram")
+            await cm.set_conf(channel_name, params)
+            conf = cm.get_conf(channel_name)
             try:
-                update_channel_in_config("telegram", conf)
+                update_channel_in_config(channel_name, conf)
                 await _clear_agent_config_cache(_resolve(agent_client))
             except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.telegram.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "telegram", conf)
+                warning = (
+                    "failed to persist config.yaml" if channel_type is ChannelType.SLACK else "写回 config.yaml 失败"
+                )
+                logger.warning("[channel.%s.set_conf] %s: %s", channel_name, warning, e)
+            schedule_channel_config(_resolve(agent_client), channel_name, conf)
             await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
         except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.telegram.set_conf] %s", e)
+            logger.exception("[channel.%s.set_conf] %s", channel_name, e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_dingtalk_get_conf(ws, req_id, params, session_id):
@@ -4827,187 +4837,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
         except Exception as e:  # noqa: BLE001
             logger.exception("[channel.dingtalk.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_whatsapp_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("whatsapp", params)
-            conf = cm.get_conf("whatsapp")
-            try:
-                update_channel_in_config("whatsapp", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.whatsapp.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "whatsapp", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.whatsapp.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_discord_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("discord", params)
-            conf = cm.get_conf("discord")
-            try:
-                update_channel_in_config("discord", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.discord.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "discord", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.discord.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_slack_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("slack", params)
-            conf = cm.get_conf("slack")
-            try:
-                update_channel_in_config("slack", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.slack.set_conf] failed to persist config.yaml: %s", e)
-            schedule_channel_config(_resolve(agent_client), "slack", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.slack.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_wecom_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("wecom", params)
-            conf = cm.get_conf("wecom")
-            try:
-                update_channel_in_config("wecom", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.wecom.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "wecom", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.wecom.set_conf] %s", e)
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
-
-    async def _channel_wechat_set_conf(ws, req_id, params, session_id):
-        cm = _resolve(channel_manager)
-        if cm is None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="channel manager not available",
-                code="SERVICE_UNAVAILABLE",
-            )
-            return
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error="params must be object",
-                code="BAD_REQUEST",
-            )
-            return
-        # 数值参数写盘前校验：拒绝负数 / 0 / 极大值 / 浮点越界 / 非数字，早于 set_conf 中断。
-        numeric_error = _validate_wechat_numeric_params(params)
-        if numeric_error is not None:
-            await channel.send_response(
-                ws,
-                req_id,
-                ok=False,
-                error=numeric_error,
-                code="BAD_REQUEST",
-            )
-            return
-        try:
-            await cm.set_conf("wechat", params)
-            conf = cm.get_conf("wechat")
-            try:
-                update_channel_in_config("wechat", conf)
-                await _clear_agent_config_cache(_resolve(agent_client))
-            except Exception as e:  # noqa: BLE001
-                logger.warning("[channel.wechat.set_conf] 写回 config.yaml 失败: %s", e)
-            schedule_channel_config(_resolve(agent_client), "wechat", conf)
-            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-        except Exception as e:  # noqa: BLE001
-            logger.exception("[channel.wechat.set_conf] %s", e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_wechat_get_login_ui(ws, req_id, params, session_id):
@@ -6134,19 +5963,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("channel.xiaoyi.get_conf", _channel_xiaoyi_get_conf)
     channel.register_method("channel.xiaoyi.set_conf", _channel_xiaoyi_set_conf)
     channel.register_method("channel.telegram.get_conf", partial(_channel_get_conf, ChannelType.TELEGRAM))
-    channel.register_method("channel.telegram.set_conf", _channel_telegram_set_conf)
+    channel.register_method("channel.telegram.set_conf", partial(_channel_set_conf, ChannelType.TELEGRAM))
     channel.register_method("channel.dingtalk.get_conf", _channel_dingtalk_get_conf)
     channel.register_method("channel.dingtalk.set_conf", _channel_dingtalk_set_conf)
     channel.register_method("channel.whatsapp.get_conf", partial(_channel_get_conf, ChannelType.WHATSAPP))
-    channel.register_method("channel.whatsapp.set_conf", _channel_whatsapp_set_conf)
+    channel.register_method("channel.whatsapp.set_conf", partial(_channel_set_conf, ChannelType.WHATSAPP))
     channel.register_method("channel.discord.get_conf", partial(_channel_get_conf, ChannelType.DISCORD))
-    channel.register_method("channel.discord.set_conf", _channel_discord_set_conf)
+    channel.register_method("channel.discord.set_conf", partial(_channel_set_conf, ChannelType.DISCORD))
     channel.register_method("channel.slack.get_conf", partial(_channel_get_conf, ChannelType.SLACK))
-    channel.register_method("channel.slack.set_conf", _channel_slack_set_conf)
+    channel.register_method("channel.slack.set_conf", partial(_channel_set_conf, ChannelType.SLACK))
     channel.register_method("channel.wecom.get_conf", partial(_channel_get_conf, ChannelType.WECOM))
-    channel.register_method("channel.wecom.set_conf", _channel_wecom_set_conf)
+    channel.register_method("channel.wecom.set_conf", partial(_channel_set_conf, ChannelType.WECOM))
     channel.register_method("channel.wechat.get_conf", partial(_channel_get_conf, ChannelType.WECHAT))
-    channel.register_method("channel.wechat.set_conf", _channel_wechat_set_conf)
+    channel.register_method("channel.wechat.set_conf", partial(_channel_set_conf, ChannelType.WECHAT))
     channel.register_method("channel.wechat.get_login_ui", _channel_wechat_get_login_ui)
     channel.register_method("channel.wechat.unbind", _channel_wechat_unbind)
     channel.register_method("cron.job.list", _cron_job_list)
