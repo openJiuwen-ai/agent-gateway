@@ -12,9 +12,6 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
-from agent_gateway.common.config import (
-    get_config,
-)
 from agent_gateway.common.config_panel import tui_models_handlers
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
 from agent_gateway.routing.agent_request_timeout import (
@@ -22,6 +19,7 @@ from agent_gateway.routing.agent_request_timeout import (
     send_agent_request_with_timeout,
 )
 from agent_gateway.routing.route_binding import GatewayRouteBinding
+from agent_gateway.routing.route_binding import resolve_handler_ref as _resolve_agent_client
 
 logger = logging.getLogger(__name__)
 
@@ -65,12 +63,6 @@ async def _cancel_harmonyos_dev_init_tasks(ws: Any) -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     tracked.clear()
-
-
-def _resolve_agent_client(agent_client: Any) -> Any:
-    if isinstance(agent_client, dict):
-        return agent_client.get("value")
-    return agent_client
 
 
 async def _send_tui_agent_request(real_client: Any, env: Any, *, label: str) -> Any:
@@ -1817,56 +1809,9 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
     channel.register_local_handler(path, "harmonyos.project_init", _harmonyos_project_init)
     channel.register_local_handler(path, "command.model", _command_model)
 
-    # ── Hooks RPC handlers ─────────────────────────────────────────────
-    async def _hooks_list(ws, req_id, params, session_id, user_id=None):
-        """Return Gateway session hooks plus AgentServer tool hooks."""
-        from e2a.message import ReqMethod
+    from agent_gateway.hooks.handler import make_hooks_list_handler
 
-        from agent_gateway.common.hooks_config import (
-            load_hooks_config,
-            merge_hook_summaries,
-        )
-        from agent_gateway.routing.e2a_proxy import fetch_agent_unary
-
-        try:
-            gateway_hooks = load_hooks_config(get_config())
-            gateway_summary = gateway_hooks.get_event_summary()
-        except Exception as exc:  # noqa: BLE001
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
-            return
-
-        resolved_client = _resolve_agent_client(agent_client)
-        ok, agent_payload = await fetch_agent_unary(
-            agent_client=resolved_client,
-            req_method=ReqMethod.HOOKS_LIST,
-            params={},
-            session_id=session_id,
-            user_id=user_id or getattr(ws, "_gateway_user_id", None),
-            channel_id=channel.channel_id,
-            label="hooks.list",
-        )
-        if not isinstance(agent_payload, dict):
-            agent_payload = {}
-            ok = False
-        agent_summary = (
-            agent_payload.get("events")
-            if ok and isinstance(agent_payload.get("events"), list)
-            else []
-        )
-        agent_disable_all_hooks = (
-            bool(agent_payload.get("disable_all_hooks", False)) if ok else False
-        )
-        payload = merge_hook_summaries(
-            gateway_summary=gateway_summary,
-            agent_summary=agent_summary,
-            gateway_disable_all_hooks=gateway_hooks.disable_all_hooks,
-            agent_disable_all_hooks=agent_disable_all_hooks,
-            degraded=not ok,
-        )
-        payload["source"] = "merged" if ok else "gateway"
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
-
-    channel.register_local_handler(path, "hooks.list", _hooks_list)
+    channel.register_local_handler(path, "hooks.list", make_hooks_list_handler(channel, agent_client))
 
     # ── Memory RPC handlers ────────────────────────────────────────────
     # Phase 3: memory data and its workspace path belong to the target
