@@ -2365,28 +2365,6 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             ws, req_id, ok=False, error=str(error), code="SERVICE_UNAVAILABLE"
         )
 
-    async def _hb_job_scope(ws, req_id, params):
-        """heartbeat.job.* 的公共入口校验：controller 可用且 params 为对象。
-
-        两项都通过时返回 controller；任一不通过则已回错误响应并返回 ``None``。
-        """
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return None
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return None
-        return hc
-
-    async def _hb_job_target(ws, req_id, params):
-        """取出并校验 job id；缺失时回 ``BAD_REQUEST`` 并返回 ``None``。"""
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return None
-        return job_id
-
     async def _hb_job_error(ws, req_id, exc):
         """把 heartbeat.job.* RPC 抛出的异常翻译成既有的错误响应。
 
@@ -2405,11 +2383,6 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             await _heartbeat_unavailable(ws, req_id, exc)
         else:
             raise
-
-    async def _hb_job_unexpected(ws, req_id, exc, label):
-        """TUI 兜底：保留各方法原有的 warning 前缀并回 ``INTERNAL_ERROR``。"""
-        logger.warning("[%s] %s", label, exc)
-        await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     async def _hb_job_list(ws, req_id, params, session_id, user_id=None):
         hc = _get_heartbeat()
@@ -2446,11 +2419,16 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
     async def _hb_job_get(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         try:
             job = await hc.get_job(
@@ -2465,7 +2443,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except (PermissionError, KeyError, HeartbeatServiceUnavailableError) as exc:
             await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
-            await _hb_job_unexpected(ws, req_id, exc, "heartbeat.job.get")
+            logger.warning("[heartbeat.job.get] %s", exc)
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     async def _hb_job_create(ws, req_id, params, session_id, user_id=None):
         hc = _get_heartbeat()
@@ -2497,13 +2476,18 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     async def _hb_job_update(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
             return
+        job_id = str(params.get("id") or "").strip()
         patch = params.get("patch")
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+            return
         if not isinstance(patch, dict):
             await channel.send_response(ws, req_id, ok=False, error="patch must be object", code="BAD_REQUEST")
             return
@@ -2518,14 +2502,20 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
             await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
-            await _hb_job_unexpected(ws, req_id, exc, "heartbeat.job.update")
+            logger.warning("[heartbeat.job.update] %s", exc)
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     async def _hb_job_delete(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         try:
             result = await hc.delete_job(
@@ -2537,14 +2527,20 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except (KeyError, RuntimeError, PermissionError, HeartbeatServiceUnavailableError) as exc:
             await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
-            await _hb_job_unexpected(ws, req_id, exc, "heartbeat.job.delete")
+            logger.warning("[heartbeat.job.delete] %s", exc)
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     async def _hb_job_toggle(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         enabled = params.get("enabled")
         if not isinstance(enabled, bool):
@@ -2561,14 +2557,20 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
             await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
-            await _hb_job_unexpected(ws, req_id, exc, "heartbeat.job.toggle")
+            logger.warning("[heartbeat.job.toggle] %s", exc)
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     async def _hb_job_preview(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         count = 5
         raw_count = params.get("count")
@@ -2585,14 +2587,20 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
             await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
-            await _hb_job_unexpected(ws, req_id, exc, "heartbeat.job.preview")
+            logger.warning("[heartbeat.job.preview] %s", exc)
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     async def _hb_job_run_now(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         reschedule = params.get("reschedule", False)
         if not isinstance(reschedule, bool):
@@ -2609,14 +2617,20 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
             await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
-            await _hb_job_unexpected(ws, req_id, exc, "heartbeat.job.run_now")
+            logger.warning("[heartbeat.job.run_now] %s", exc)
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     async def _hb_job_cancel(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         pause_schedule = params.get("pause_schedule", False)
         if not isinstance(pause_schedule, bool):
@@ -2639,7 +2653,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         except (KeyError, PermissionError, HeartbeatServiceUnavailableError) as exc:
             await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
-            await _hb_job_unexpected(ws, req_id, exc, "heartbeat.job.cancel")
+            logger.warning("[heartbeat.job.cancel] %s", exc)
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
     channel.register_local_handler(path, "heartbeat.job.list", _hb_job_list)
     channel.register_local_handler(path, "heartbeat.job.meta", _hb_job_meta)
