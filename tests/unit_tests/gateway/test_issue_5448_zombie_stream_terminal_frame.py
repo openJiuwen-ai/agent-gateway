@@ -591,7 +591,16 @@ async def test_pause_rechecks_idle_before_queueing_final_status(gateway, has_old
     frames = await _drain_frontend(handler, 0.1)
     assert any(frame["rid"] == "new-round" and frame["event_type"] == "chat.delta" for frame in frames)
     assert not _processing_false_frames(frames)
-    assert not any(frame["event_type"] == "chat.interrupt_result" for frame in frames)
+    # The pause result is published before the local idle frame so the
+    # frontend sees the confirmed pause even when a new round supersedes the
+    # pending processing_status(false) publication.
+    pause_results = [
+        frame for frame in frames if frame["event_type"] == "chat.interrupt_result"
+    ]
+    assert len(pause_results) == 1
+    assert pause_results[0]["rid"] == "pause"
+    assert pause_results[0]["success"] is True
+    assert pause_results[0]["work_stopped"] is True
 
 
 @pytest.mark.asyncio
