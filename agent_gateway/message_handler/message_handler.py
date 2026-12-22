@@ -1228,8 +1228,12 @@ class MessageHandler(ABC):
             return
         self._session_last_user_query.pop(sid, None)
         self._session_last_originator.pop(sid, None)
-        self._session_work_seq.pop(sid, None)
-        self._pause_result_work_baseline.pop(sid, None)
+        work_seq = getattr(self, "_session_work_seq", None)
+        if work_seq is not None:
+            work_seq.pop(sid, None)
+        work_baseline = getattr(self, "_pause_result_work_baseline", None)
+        if work_baseline is not None:
+            work_baseline.pop(sid, None)
         for external in self._acp_alias_by_internal.pop(sid, None) or ():
             if self._acp_session_aliases.get(external) == sid:
                 self._acp_session_aliases.pop(external, None)
