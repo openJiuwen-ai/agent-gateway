@@ -33,7 +33,6 @@ logger = logging.getLogger(__name__)
 
 _CONFIG_MODULE_DIR = get_config_dir()
 CONFIG_YAML_PATH = get_config_file()
-SWARMFLOW_ENABLED_CONFIG_PATH = ("modes", "team", "jiuwen_team", "enable_swarmflow")
 SWARMFLOW_BUDGET_CONFIG_PATH = ("modes", "team", "jiuwen_team", "swarmflow_budget")
 EXTERNAL_CLI_AGENTS_CONFIG_PATH = ("modes", "team", "jiuwen_team", "external_cli_agents")
 EXTERNAL_CLI_PATH_HISTORIES_CONFIG_PATH = ("modes", "team", "jiuwen_team", "external_cli_path_histories")
@@ -654,45 +653,6 @@ def update_permissions_profile_in_config(profile: str) -> None:
     update_config(_mutate)
 
 
-def update_rsi_enabled_in_config(value: bool) -> None:
-    """原子更新 rsi.enabled（Web RSI 实验入口开关）。"""
-    def mutator(data: dict[str, Any]) -> dict[str, Any]:
-        section = data.get("rsi")
-        if not isinstance(section, dict):
-            section = {}
-            data["rsi"] = section
-        section["enabled"] = value
-        return data
-
-    update_config(mutator)
-
-
-def update_trajectory_diagnosis_in_config(enabled: bool) -> None:
-    """Update the trajectory diagnosis feature switch and persist config.yaml.
-
-    The standalone trajectory UI switch and chat/trajectory tabs were removed;
-    the diagnosis switch drives the diagnosis entry and the data-plane
-    ``enabled`` flag so recording stays aligned with the single user-facing
-    control.
-    """
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    if "trajectory_ui" not in data or data["trajectory_ui"] is None:
-        data["trajectory_ui"] = {}
-    flag = bool(enabled)
-    data["trajectory_ui"]["diagnosis_enabled"] = flag
-    data["trajectory_ui"]["enabled"] = flag
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
-def update_task_full_duplex_in_config(enabled: bool) -> None:
-    """Update the Task-chat Full-duplex entry switch in config.yaml."""
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    if "experimental" not in data or data["experimental"] is None:
-        data["experimental"] = {}
-    data["experimental"]["task_full_duplex_enabled"] = bool(enabled)
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
 # ---------- 数字分身相关配置 ----------
 
 
@@ -1307,18 +1267,6 @@ def _ensure_config_object(parent: dict[str, Any], key: str, path: str) -> dict[s
     return value
 
 
-def update_swarmflow_enabled_in_config(enabled: bool) -> None:
-    """Update ``modes.team.jiuwen_team.enable_swarmflow`` in config.yaml."""
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    path_so_far: list[str] = []
-    for segment in SWARMFLOW_ENABLED_CONFIG_PATH[:-1]:
-        path_so_far.append(segment)
-        current = _ensure_config_object(current, segment, ".".join(path_so_far))
-    current[SWARMFLOW_ENABLED_CONFIG_PATH[-1]] = bool(enabled)
-    dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
 def _carry_over_builtin_models(agents: list[dict[str, Any]], existing: Any) -> None:
     """Keep the configured built-in model catalog of each CLI kind.
 
@@ -1442,42 +1390,6 @@ def update_external_cli_agents_in_config(agents: list[str | dict[str, Any]], pub
         current.pop(EXTERNAL_TRANSPORT_CONFIG_PATH[-1], None)
 
     dump_yaml_round_trip(CONFIG_YAML_PATH, data)
-
-
-def update_external_cli_builtin_models_in_config(catalogs: dict[str, list[dict[str, Any]]]) -> None:
-    """Replace the built-in model catalog of the named CLI kinds.
-
-    Args:
-        catalogs: ``cli_agent`` to its corrected catalog; an empty catalog
-            removes the key, leaving that kind on the CLI's default model.
-    """
-    if not catalogs:
-        return
-    data = load_yaml_round_trip(CONFIG_YAML_PATH)
-    current = data
-    for segment in EXTERNAL_CLI_AGENTS_CONFIG_PATH[:-1]:
-        nested = current.get(segment) if isinstance(current, dict) else None
-        if not isinstance(nested, dict):
-            return
-        current = nested
-    entries = current.get(EXTERNAL_CLI_AGENTS_CONFIG_PATH[-1])
-    if not isinstance(entries, list):
-        return
-
-    changed = False
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        catalog = catalogs.get(str(entry.get("cli_agent") or "").strip())
-        if catalog is None:
-            continue
-        if catalog:
-            entry["builtin_models"] = catalog
-        else:
-            entry.pop("builtin_models", None)
-        changed = True
-    if changed:
-        dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
 def update_swarmflow_budget_in_config(budget: str) -> None:
