@@ -1492,6 +1492,16 @@ class AcpChannel(BaseChannel):
         _ACP_STDOUT.buffer.write((json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8"))
         _ACP_STDOUT.buffer.flush()
 
+    async def _write_prompt_result(self, ctx: _AcpRequestContext, stop_reason: str) -> None:
+        """Write the ACP prompt result for ``ctx`` with ``stop_reason``."""
+        await self._write_jsonrpc_result(
+            ctx.jsonrpc_id,
+            build_acp_prompt_result(
+                stop_reason=stop_reason,
+                user_message_id=ctx.user_message_id,
+            ),
+        )
+
     async def _write_jsonrpc_error(
         self,
         rpc_id: str | int | None,
@@ -1759,13 +1769,7 @@ class AcpChannel(BaseChannel):
                 self._schedule_idle_finalize(request_id, ctx)
                 continue
             _cancel_idle_finalize_task(ctx)
-            await self._write_jsonrpc_result(
-                ctx.jsonrpc_id,
-                build_acp_prompt_result(
-                    stop_reason=stop_reason,
-                    user_message_id=ctx.user_message_id,
-                ),
-            )
+            await self._write_prompt_result(ctx, stop_reason)
             await self._clear_request_context(request_id)
 
     def _schedule_idle_finalize(self, request_id: str, ctx: _AcpRequestContext) -> None:
@@ -1793,13 +1797,7 @@ class AcpChannel(BaseChannel):
                 ctx.pending_stop_reason = "end_turn"
                 ctx.idle_finalize_task = None
                 return
-            await self._write_jsonrpc_result(
-                ctx.jsonrpc_id,
-                build_acp_prompt_result(
-                    stop_reason="end_turn",
-                    user_message_id=ctx.user_message_id,
-                ),
-            )
+            await self._write_prompt_result(ctx, "end_turn")
             await self._clear_request_context(str(request_id))
         except asyncio.CancelledError:
             return
@@ -1814,13 +1812,7 @@ class AcpChannel(BaseChannel):
             ctx = self._request_ctx.get(request_id)
             if ctx is None:
                 continue
-            await self._write_jsonrpc_result(
-                ctx.jsonrpc_id,
-                build_acp_prompt_result(
-                    stop_reason=stop_reason,
-                    user_message_id=ctx.user_message_id,
-                ),
-            )
+            await self._write_prompt_result(ctx, stop_reason)
             await self._clear_request_context(request_id)
 
     async def _send_jsonrpc_message(
@@ -1876,13 +1868,7 @@ class AcpChannel(BaseChannel):
                     ctx.pending_stop_reason = "end_turn"
                     return False
                 _cancel_idle_finalize_task(ctx)
-                await self._write_jsonrpc_result(
-                    ctx.jsonrpc_id,
-                    build_acp_prompt_result(
-                        stop_reason="end_turn",
-                        user_message_id=ctx.user_message_id,
-                    ),
-                )
+                await self._write_prompt_result(ctx, "end_turn")
                 return True
             _cancel_idle_finalize_task(ctx)
             return False
@@ -1898,13 +1884,7 @@ class AcpChannel(BaseChannel):
 
         if msg.type == "event" and msg.event_type == EventType.CHAT_INTERRUPT_RESULT:
             _cancel_idle_finalize_task(ctx)
-            await self._write_jsonrpc_result(
-                ctx.jsonrpc_id,
-                build_acp_prompt_result(
-                    stop_reason="cancelled",
-                    user_message_id=ctx.user_message_id,
-                ),
-            )
+            await self._write_prompt_result(ctx, "cancelled")
             return True
 
         if msg.type == "event":
@@ -1921,13 +1901,7 @@ class AcpChannel(BaseChannel):
                         self._schedule_idle_finalize(str(msg.id), ctx)
                         return False
                     _cancel_idle_finalize_task(ctx)
-                    await self._write_jsonrpc_result(
-                        ctx.jsonrpc_id,
-                        build_acp_prompt_result(
-                            stop_reason="end_turn",
-                            user_message_id=ctx.user_message_id,
-                        ),
-                    )
+                    await self._write_prompt_result(ctx, "end_turn")
                     return True
                 if payload.get("is_processing") is True:
                     ctx.saw_processing_idle = False
@@ -1939,13 +1913,7 @@ class AcpChannel(BaseChannel):
             if payload.get("accepted") is True:
                 return False
             _cancel_idle_finalize_task(ctx)
-            await self._write_jsonrpc_result(
-                ctx.jsonrpc_id,
-                build_acp_prompt_result(
-                    stop_reason="end_turn",
-                    user_message_id=ctx.user_message_id,
-                ),
-            )
+            await self._write_prompt_result(ctx, "end_turn")
             return True
 
         await self._write_jsonrpc_error(
