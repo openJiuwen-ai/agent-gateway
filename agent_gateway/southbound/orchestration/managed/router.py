@@ -670,7 +670,7 @@ def _with_web_access_cmds(
 
 
 def resolve_agent_workspace(user_id: str, *, workspace_root: str | None = None) -> str:
-    """Resolve host workspace bind path for one agent user.
+    """Return the absolute public workspace path for the user's bind mount.
 
     Default: ``/home/agentos/users/<user_id>``. Optional ``workspace_root``
     overrides the parent directory (``{workspace_root}/<user_id>``).
@@ -682,8 +682,18 @@ def resolve_agent_workspace(user_id: str, *, workspace_root: str | None = None) 
     :class:`ValueError`, which the caller turns into a failed request.
     """
     safe_user = _WORKSPACE_NAME_RE.sub("_", str(user_id or "").strip()) or "default"
-    root = Path(workspace_root or DEFAULT_AGENT_WORKSPACE_ROOT).expanduser()
-    workspace = (root / safe_user).resolve()
+    if safe_user in {".", ".."}:
+        raise ValueError("invalid workspace name")
+    root = Path(workspace_root or DEFAULT_AGENT_WORKSPACE_ROOT).expanduser().absolute()
+    workspace = root / safe_user
+    # ADX forbids '..'. Resolve only through the last parent traversal so the
+    # public workspace links used for affinity survive in the mount path.
+    if ".." in root.parts:
+        prefix = next(parent for parent in workspace.parents if parent.name == "..")
+        try:
+            workspace = prefix.resolve(strict=True) / workspace.relative_to(prefix)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"cannot resolve workspace root: {root}") from exc
     _validate_agent_workspace(workspace)
     return str(workspace)
 

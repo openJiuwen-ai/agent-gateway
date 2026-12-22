@@ -173,3 +173,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1027_agent-image-not-found](southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
+| [B_20261221_1734_afs-workspace-affinity](southbound/B_20261221_1734_afs-workspace-affinity.md) | B | AFS 工作区软链接解析后 ADX 跳过归属查询 | linkuan | 无独立 D：按 Issue 464 恢复 ADX 已有的工作区路径约定。 |
