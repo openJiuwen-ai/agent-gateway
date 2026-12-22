@@ -5,26 +5,55 @@
 The tests register stand-in connections on a real index and run the close
 action on it: what gets closed and with which code, what is passed over,
 and that one connection's failure or refusal to finish leaves the others
-and the account's revocation untouched.
+and the account's revocation untouched. They also check that the closing
+runs in the background: the subscription's callback returns before a slow
+connection has been closed, and the account's connections are closed once
+more if the record arrives again meanwhile. One test runs the real
+subscription with the closer: another account's record that arrives behind
+a slow one is applied without waiting for the closing, and the closing is
+not cut short when it takes longer than the subscription's watchdog.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+from collections.abc import AsyncIterator, Callable
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 
+import pytest
+
+from agent_gateway.common.etcd.client import EtcdRangeResult
+from agent_gateway.extensions.agentos.auth_revocation import close as close_module
 from agent_gateway.extensions.agentos.auth_revocation.close import (
-    CLOSE_TIMEOUT_SECONDS,
     REVOKED_CLOSE_CODE,
     REVOKED_CLOSE_REASON,
+    ConnectionCloser,
     close_account_connections,
-    closes_revoked_connections,
 )
 from agent_gateway.extensions.agentos.auth_revocation.connections import ConnectionIndex
+from agent_gateway.extensions.agentos.auth_revocation.event import user_deletion_key
+from agent_gateway.extensions.agentos.auth_revocation.service import (
+    RevocationSubscription,
+)
+from agent_gateway.extensions.agentos.auth_revocation.watch import (
+    WatchCreated,
+    WatchMessage,
+    WatchProgress,
+    WatchPut,
+)
 
 ALICE = "0b9b8f6e-4c1d-4e7a-8f2b-1c3d5e7f9a0b"
 BOB = "7a6c5d4e-3f2b-4c1d-8e0f-9a8b7c6d5e4f"
+TIMINGS = {
+    # The same shortened timings as the subscription's own tests: the watchdog
+    # gives up on a message that waits for 1.5 seconds.
+    "progress_interval_seconds": 0.1,
+    "progress_timeout_seconds": 1.5,
+    "reconnect_delays": (0.01, 0.02, 0.05),
+}
 
 
 class _Subscription:
@@ -49,15 +78,24 @@ class _Subscription:
 
 
 class Connection:
-    """Records how it was closed; can be told to fail or to hang."""
+    """Records how it was closed; can be told to fail, to hang, to wait once, or to be slow."""
 
-    def __init__(self, *, fail: bool = False, hang: bool = False) -> None:
+    def __init__(
+        self, *, fail: bool = False, hang: bool = False, first_waits_for: asyncio.Event | None = None,
+        delay: float = 0.0,
+    ) -> None:
         self.fail = fail
         self.hang = hang
+        self.first_waits_for = first_waits_for
+        self.delay = delay
         self.closes: list[tuple[int, str]] = []
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.closes.append((code, reason))
+        if self.first_waits_for is not None and len(self.closes) == 1:
+            await self.first_waits_for.wait()
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if self.hang:
             await asyncio.Event().wait()
         if self.fail:
@@ -121,12 +159,17 @@ async def test_something_without_a_close_is_passed_over() -> None:
     assert socket.closes != []
 
 
-async def test_a_failing_close_does_not_stop_the_others() -> None:
+async def test_a_failing_close_does_not_stop_the_others(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     broken, healthy = Connection(fail=True), Connection()
     index, _ = _index(broken, healthy)
 
-    assert await close_account_connections(index, ALICE) == 1  # Only the healthy one counts.
+    with caplog.at_level(logging.WARNING, logger=close_module.logger.name):
+        assert await close_account_connections(index, ALICE) == 1  # Only the healthy one counts.
     assert healthy.closes != []
+    assert "revocation.close_failed" in caplog.text
+    assert "ConnectionError: peer already gone" in caplog.text  # With the reason.
 
 
 async def test_a_close_that_does_not_finish_is_abandoned() -> None:
@@ -140,31 +183,189 @@ async def test_a_close_that_does_not_finish_is_abandoned() -> None:
     assert stuck.closes != []  # It was asked to close; it just never answered.
 
 
-async def test_closing_twice_is_harmless() -> None:
-    # The account is revoked once, but a caller may run the action again.
+async def test_running_the_action_again_closes_what_is_still_registered() -> None:
+    # The account is revoked once, but a caller may run the action again: a
+    # connection whose close did not finish is still registered. The count
+    # says how many closes returned normally, not how many frames were sent;
+    # an adapter whose connection is already closed returns normally as well.
     alice = Connection()
     index, _ = _index(alice)
 
-    await close_account_connections(index, ALICE)
-    await close_account_connections(index, ALICE)
+    assert await close_account_connections(index, ALICE) == 1
+    assert await close_account_connections(index, ALICE) == 1
 
     assert len(alice.closes) == 2
 
 
-async def test_the_callback_closes_the_connections_of_the_marked_account() -> None:
+# ── In the background ────────────────────────────────────────────────────────
+
+
+def _mark(user_id: str = ALICE) -> Any:
+    return SimpleNamespace(user_id=user_id)
+
+
+async def test_the_callback_returns_before_a_slow_connection_is_closed() -> None:
+    # Closing waits on the network. The subscription must not wait with it.
+    alice = Connection(hang=True)
+    index, _ = _index(alice)
+    closer = ConnectionCloser(index)
+
+    await closer.on_revoke(_mark())  # Returns although the close never finishes.
+
+    assert alice.closes == []  # The job has not even started.
+    await closer.aclose()
+
+
+async def test_the_connections_are_closed_by_the_background_job() -> None:
     alice = Connection()
     index, _ = _index(alice)
     bob = Connection()
     index.register(BOB, bob)
-    on_revoke = closes_revoked_connections(index)
+    closer = ConnectionCloser(index)
 
-    await on_revoke(SimpleNamespace(user_id=ALICE))
+    await closer.on_revoke(_mark())
+    await closer.drain()
 
-    assert alice.closes != []
-    assert bob.closes == []
+    assert alice.closes == [(REVOKED_CLOSE_CODE, REVOKED_CLOSE_REASON)]
+    assert bob.closes == []  # Another account's connections are left alone.
 
 
-def test_the_close_timeout_is_short_enough_for_the_subscription() -> None:
-    # The subscription pauses a round whose oldest unapplied record has waited
-    # 15 seconds. One stuck connection must not reach that on its own.
-    assert CLOSE_TIMEOUT_SECONDS < 15.0
+async def test_a_record_that_arrives_again_closes_the_account_once_more() -> None:
+    # The account is still being closed when its record is applied again (a
+    # new round after a reconnect). No second job starts; the connections are
+    # closed once more when the first job has finished, so one registered in
+    # the meantime is not left out.
+    signal = asyncio.Event()
+    alice = Connection(first_waits_for=signal)
+    index, _ = _index(alice)
+    closer = ConnectionCloser(index)
+    await closer.on_revoke(_mark())
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert len(alice.closes) == 1
+
+    await closer.on_revoke(_mark())
+    signal.set()
+    await closer.drain()
+
+    assert len(alice.closes) == 2
+
+
+async def test_drain_waits_for_a_slow_connection_up_to_its_timeout(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    stuck, healthy = Connection(hang=True), Connection()
+    index, _ = _index(stuck, healthy)
+    monkeypatch.setattr(close_module, "CLOSE_TIMEOUT_SECONDS", 0.05)
+    closer = ConnectionCloser(index)
+
+    with caplog.at_level(logging.WARNING, logger=close_module.logger.name):
+        await closer.on_revoke(_mark())
+        await asyncio.wait_for(closer.drain(), timeout=5)
+
+    assert healthy.closes != [] and stuck.closes != []
+    assert "revocation.close_timed_out" in caplog.text
+
+
+async def test_closing_gives_up_on_the_job_without_waiting_for_the_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stuck = Connection(hang=True)
+    index, _ = _index(stuck)
+    monkeypatch.setattr(close_module, "CLOSE_TIMEOUT_SECONDS", 30.0)
+    closer = ConnectionCloser(index)
+    await closer.on_revoke(_mark())
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    await asyncio.wait_for(closer.aclose(), timeout=5)
+
+    await asyncio.wait_for(closer.drain(), timeout=5)  # Nothing is left to wait for.
+
+
+# ── Together with the subscription ───────────────────────────────────────────
+
+
+class _Store:
+    """etcd as the subscription sees it: an empty snapshot and one open stream."""
+
+    revision = 5
+
+    def __init__(self) -> None:
+        self.items: asyncio.Queue[WatchMessage] = asyncio.Queue()
+        self.streams = 0
+
+    async def snapshot(self, prefix: bytes) -> EtcdRangeResult:
+        return EtcdRangeResult(kvs=[], revision=self.revision)
+
+    def open_watch(self, prefix: bytes, *, start_revision: int) -> _Store:
+        self.streams += 1
+        return self  # The store doubles as its only stream.
+
+    def push(self, *messages: WatchMessage) -> None:
+        for message in messages:
+            self.items.put_nowait(message)
+
+    def request_progress(self) -> None:
+        self.push(WatchProgress(revision=self.revision))
+
+    async def messages(self) -> AsyncIterator[WatchMessage]:
+        while True:
+            yield await self.items.get()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+def _record(user_id: str, username: str, revision: int) -> WatchPut:
+    value = json.dumps(
+        {"user_id": user_id, "user_name": username, "scope": "user", "agent_type": ""}
+    ).encode("utf-8")
+    return WatchPut(key=user_deletion_key(user_id), value=value, mod_revision=revision, revision=revision)
+
+
+async def _until(condition: Callable[[], bool], timeout: float) -> None:
+    async with asyncio.timeout(timeout):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+async def test_a_record_behind_a_slow_account_is_applied_without_waiting_for_its_closing() -> None:
+    # Reported in review: A's five connections each take a while to close, and
+    # B's record arrives right behind A's. B must be revoked and closed while
+    # A's connections are still being closed, the subscription must not pause,
+    # and every one of A's connections must still be closed. With the closing
+    # done inside the callback, the watchdog paused the subscription after the
+    # third connection and B waited for a new round.
+    store = _Store()
+    alice = [Connection(delay=0.4) for _ in range(5)]  # Two seconds altogether.
+    bob = Connection()
+    index, _ = _index(*alice)
+    assert index.register(BOB, bob)
+    closer = ConnectionCloser(index)
+    subscription = RevocationSubscription(store=store, on_revoke=closer.on_revoke, **TIMINGS)
+    try:
+        await subscription.start()
+        await _until(lambda: store.streams == 1, timeout=3.0)
+        store.push(WatchCreated(watch_id=0, revision=store.revision))
+        assert await subscription.wait_until_ready(3.0)
+        epoch = subscription.epoch
+
+        store.push(_record(ALICE, "alice", 6), _record(BOB, "bob", 7))
+
+        await _until(lambda: bool(bob.closes), timeout=1.0)  # Sooner than the watchdog.
+        assert subscription.is_revoked(BOB)
+        assert sum(bool(connection.closes) for connection in alice) < 5  # A is still being closed.
+        await asyncio.wait_for(closer.drain(), timeout=10)
+
+        assert [connection.closes for connection in alice] == [
+            [(REVOKED_CLOSE_CODE, REVOKED_CLOSE_REASON)]
+        ] * 5
+        assert bob.closes == [(REVOKED_CLOSE_CODE, REVOKED_CLOSE_REASON)]
+        assert subscription.is_ready and subscription.epoch == epoch  # No pause, no new round.
+    finally:
+        await subscription.stop()
+        await closer.aclose()

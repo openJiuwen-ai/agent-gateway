@@ -5,7 +5,7 @@ type: S
 author: yechenzhen
 author_email: yechenzhen1@huawei.com
 modules: [extensions/agentos]
-files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/extensions/agentos/auth_revocation/close.py]
+files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/extensions/agentos/auth_revocation/close.py, agent_gateway/extensions/agentos/auth_revocation/jobs.py]
 ---
 
 # AgentOS 账户吊销订阅规约
@@ -17,11 +17,11 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | 类型 | spec |
 | 编号 / slug | S_02 / auth_revocation_subscription |
 | 关联模块 | `agent_gateway/extensions/agentos/auth_revocation` |
-| 最近一次修订日期 | 2026-12-21 |
+| 最近一次修订日期 | 2026-12-22 |
 | 关联 feature | [F_20261210_1341_agentos_auth_revocation_subscription](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md) |
 | 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 
-本规约定义删除记录的格式、Gateway 订阅记录时的行为，以及订阅向调用方提供的判断依据。目前完成的是订阅组件本身、它接到 Web 与 web_proxy 入口的登记、转发前复核和写出检查，以及关闭连接的执行器。把执行器交给订阅（装配）、实例停止和定时任务清理尚未完成，这些条款在第 6 章标为待实现。
+本规约定义删除记录的格式、Gateway 订阅记录时的行为，以及订阅向调用方提供的判断依据。目前完成的是订阅组件本身、它接到 Web 与 web_proxy 入口的登记、转发前复核和写出检查，以及关闭连接的执行器。停止实例的处理器和分发器已在仓库中（`instance_stop.py`）。把这些回调交给订阅（装配）和清理定时任务尚未完成，这些条款在第 6 章标为待实现。
 
 ## 1. 范围、术语与适用条件
 
@@ -165,18 +165,29 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 
 ### 4.2f 关闭执行器（PR6）
 
-`close_account_connections(index, user_id)` 按 4.2a 的索引取出该账户在本进程的全部连接，逐个关闭；`closes_revoked_connections(index)` 把它包成订阅的 `on_revoke` 回调。回调由装配方交给订阅（装配批），本组件不启动任何东西。
+关闭连接要等待网络，所以不在订阅调用回调的位置进行。`ConnectionCloser(index)` 提供订阅的 `on_revoke` 回调：它只把记录里的账户交给 `BackgroundJobs` 并立即返回，关闭在该账户自己的后台任务里执行。一个账户的连接关闭得再慢，也不会推迟其他账户的记录，也不会触发订阅的看门狗。回调由装配方交给订阅，装配方同时在进程停止时调用 `drain()` 或 `aclose()`（装配批）；本组件不启动或停止订阅。
+
+`close_account_connections(index, user_id)` 是在后台任务里执行的动作：按 4.2a 的索引取出该账户在本进程的全部连接，逐个关闭。
 
 | 项 | 定义 |
 | --- | --- |
 | 关闭方式 | 对每个连接调用 `close(code=1008, reason="account revoked")`，按登记顺序逐个进行 |
-| 返回值 | 关闭成功的连接数 |
+| 返回值 | `close` 正常返回的连接数。它不等于客户端实际收到的关闭帧数：例如 Web 入口登记的适配器，在连接已经关闭或发送关闭帧失败时也正常返回 |
 | 没有关闭方法的登记对象 | 跳过，不计入。例如被代理的 HTTP 请求：各入口已停止向它交付 |
-| 关闭抛出异常 | 记录警告（`revocation.close_failed`），继续关闭其余连接 |
+| 关闭抛出异常 | 记录警告（`revocation.close_failed`，带异常类型和消息），继续关闭其余连接 |
 | 关闭超过 5 秒未完成 | 放弃等待并记录警告（`revocation.close_timed_out`），继续关闭其余连接 |
 | 与失效标记的关系 | 失效标记在回调之前已经生效，回调的全部结果都不改变它 |
+| 耗时 | 没有总时限。最坏情况下一个账户的任务持续“连接数 × 5 秒”，在此期间只占用该账户自己的一个并发名额 |
 
-5 秒的上限远小于订阅的消息等待超时（15 秒），一个卡住的连接不会单独让订阅暂停。
+`BackgroundJobs(work)`（`jobs.py`）供各清理动作共用，每个动作用自己的一个实例，键为账户 UUID：
+
+| 项 | 定义 |
+| --- | --- |
+| 登记 | `submit(key)` 立即返回，`work(key)` 在后台任务里执行 |
+| 按键合并 | 同一个键同时只有一个任务在运行。运行期间再次登记这个键，不启动第二个任务，只在运行中的任务结束后再执行一次：重复到达的记录不会让任务堆积，运行期间到达的请求也不会丢失 |
+| 并发上限 | 同时运行的任务不超过 4 个（`DEFAULT_CONCURRENCY`），超出的按登记顺序等待 |
+| 失败隔离 | 一个任务抛出异常只记录错误日志，不影响其他任务 |
+| 生命周期 | 由装配方持有。`drain()` 等待已登记的任务全部结束；`aclose()` 取消尚未结束的任务并等待它们退出，此后 `submit` 不再接受任务。订阅暂停或重连不取消已登记的任务 |
 
 ### 4.3 etcd 访问 `EtcdRevocationStore` 与 `EtcdWatchStream`
 
@@ -227,16 +238,17 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 ## 6. 适用限制与兼容性
 
 - **当前限制：接线尚未在生产装配。** PR3 已把 Web 入口、PR5 把 web_proxy 入口接到 4.2a 的索引（构造注入，默认 None 即旁路），但 `revocation_gate` 的生产装配方（订阅启动、etcd 端点）属于装配批；`revocation_gate` 为 None 时各入口行为与未引入时一致。以下能力仍待实现：
-  - 关闭连接的执行器已经实现（4.2f），但它的回调要到装配批才交给订阅：收到记录后，存量连接与在途的被代理请求、隧道目前不会被主动关闭；
-  - 停止写出投递（PR4）；取消本地待执行请求；
-  - 取消本地待执行请求、清理该用户定时任务、停止该用户的实例：`on_revoke` 和 `on_sandbox_delete` 目前没有生产调用方（PR7、PR8）；
+  - 关闭连接的回调（4.2f）已经实现，要到装配批才交给订阅：收到记录后，存量连接与在途的被代理请求、隧道目前不会被主动关闭；
+  - 清理该用户的定时任务、停止实例：`on_revoke` 的这两部分和 `on_sandbox_delete` 目前没有生产调用方。停止实例的处理器和分发器已在仓库中（`instance_stop.py`），清理定时任务尚未实现；
+  - 取消本地待执行请求；
   - 断线发现后以 1013 关闭存量连接，新请求返回 503。
+- **不再实施：写出前检查与 TUI 接线。** 一体机不向用户提供 TUI 和 ACP 入口；WebSocket 连接在账户失效后由 4.2f 关闭，关闭之后不再有写出。
 - **进度确认的前提：** etcd 没有跟上存储时不回答进度请求，订阅会在 15 秒后暂停并重新开始一轮。
-- **停止与卡死的回调：** `stop` 同步关闸。`on_revoke` 或 `on_sandbox_delete` 长时间不返回（已到达的消息超过 15 秒未被应用）同样使这一轮失败并关闸；`on_state_change` 卡住只被记录，不阻止关闸。
+- **停止与卡死的回调：** `stop` 同步关闸。`on_revoke` 或 `on_sandbox_delete` 长时间不返回（已到达的消息超过 15 秒未被应用）同样使这一轮失败并关闸；`on_state_change` 卡住只被记录，不阻止关闸。回调因此只登记后台任务（4.2f 的 `BackgroundJobs`），不在其中等待。
 - **兼容边界：** 记录只接受 4.1 的形态。其他形态（纯 UUID、带其他字段的 JSON、urn 前缀等）被跳过并告警，对应的删除不会生效。2026-12-15 版的 `/agentos/manager/deleted-user/{username}` 前缀，以及所有删除共用一个固定键 `/agentos/manager/deletion` 的写法，都不再被读取；订阅尚未装配进生产进程，没有需要迁移的在途记录。
 - **离线超过租期的记录读不到：** 记录只保留一个租期（`user` 记录 24 小时，`sandbox` 记录 10 分钟）。进程离线或订阅暂停的时间超过租期时，这段时间里的记录已经过期，恢复后读不到它们。被删除用户的新连接仍会被 Manager 拒绝；它的定时任务和实例不会被这个进程清理。
 - **创建中的沙箱没有 ID：** 实例层的键需要沙箱 ID，而沙箱创建完成之前它还不存在，这时管理面写不出删沙箱的记录。删除用户不受影响，账户层的键不需要沙箱 ID。
-- **处理过慢时，被打断的那一条不会补做：** 一条记录的处理超过 15 秒时订阅暂停，并从新的快照开始。排在后面的记录仍在 etcd 中，新一轮会读到并应用它们。被打断的这一条不会在这个进程里重新执行：`user` 记录的失效标记已经生效，写出仍被拦住，但 `on_revoke` 没有做完的部分（例如还没关闭的连接）不再执行。调用方的回调仍应很快返回。
+- **处理过慢时，被打断的那一条不会补做：** 一条记录的处理超过 15 秒时订阅暂停，并从新的快照开始。排在后面的记录仍在 etcd 中，新一轮会读到并应用它们。被打断的这一条不会在这个进程里重新执行：`user` 记录的失效标记已经生效，写出仍被拦住，但回调没有登记的部分不再执行。回调已经登记的后台任务不受影响，仍会执行。调用方的回调仍应只登记任务并立即返回。
 - **重启后的重复执行：** 已应用过哪些记录只保存在进程内。进程重启后仍在租约内的记录会再触发一次回调（`user` 记录触发 `on_revoke`，`sandbox` 记录触发 `on_sandbox_delete`），调用方须保证重复执行无害。
 - **对 etcd 的要求：** Watch 需要在一个 HTTP 请求上同时写入和读取。请求或响应经过会缓存整个请求体的中间件时，这种用法不能工作。
 
@@ -253,6 +265,7 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 - 4.2b Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路：`tests/unit_tests/channel/test_web_revocation_gate.py`。
 - 4.2e web_proxy 入口的登记、转发前复核、HTTP 应答与流式复核、隧道转发复核与摘除：`tests/unit_tests/channel/test_web_proxy_revocation_gate.py`。
 - 4.3 etcd 访问、流上的消息和错误、非 200 泄漏与端点一致性：`tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py`。
-- 4.2f 关闭执行器（1008 关闭、跳过不可关闭的登记对象、失败与超时不影响其余连接、回调按记录里的账户关闭）：`tests/unit_tests/extensions/test_agentos_auth_revocation_close.py`。
+- 4.2f 关闭执行器（1008 关闭、跳过不可关闭的登记对象、失败与超时不影响其余连接、回调按记录里的账户关闭、回调先返回而关闭在后台进行、关闭超时后放弃等待、与真实的订阅一起运行时排在慢账户后面的记录不等它关闭完成）：`tests/unit_tests/extensions/test_agentos_auth_revocation_close.py`。
+- 4.2f 后台任务（登记后立即返回、等待全部结束、同一个键同时只运行一个任务、运行期间再次登记只再执行一次、并发上限、失败隔离、关闭后不再接受任务）：`tests/unit_tests/extensions/test_agentos_auth_revocation_jobs.py`。
 - 3 的不变量、4.2 的接口、第 5 章的状态转移，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。
