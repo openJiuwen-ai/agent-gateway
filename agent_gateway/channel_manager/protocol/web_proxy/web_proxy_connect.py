@@ -721,7 +721,7 @@ def _forward_headers(
         if low in _HOP_BY_HOP_HEADERS:
             continue
         if low == "traceparent":
-            # Forward the browser's parent without creating a proxy context.
+            # ADX also needs normalized flags for the transparent (tracing off) path.
             value = normalize_outbound_trace_flags(value)
         forwarded[key] = value
     # The upstream proxy sets X-Forwarded-Proto; OpenClaw then requires a trusted

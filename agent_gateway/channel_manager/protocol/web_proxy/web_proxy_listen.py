@@ -13,7 +13,7 @@ import os
 import socket
 import ssl
 import urllib.parse
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterable, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
@@ -21,6 +21,7 @@ from uuid import UUID
 import aiohttp
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response, StreamingResponse
+from starlette.types import Receive, Scope, Send
 
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentCreateFailed,
@@ -28,8 +29,9 @@ from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentSandboxCleanupExhausted,
     is_third_party_agent_type,
 )
-from agent_gateway.telemetry import trace_operation
-from agent_gateway.trace_context import trace_context_from_headers, trace_id_from_headers
+from agent_gateway.telemetry import TraceOperation, bind_request_trace
+from agent_gateway.trace_context import trace_id_from_headers
+
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     _HTTP_METHODS,
     _TEST_NET_1,
@@ -58,6 +60,12 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     _set_session_cookie,
     WEB_PROXY_USER_COOKIE,
     WebProxyAuthError,
+)
+from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_trace import (
+    finish_proxy_error,
+    proxy_headers,
+    record_proxy_status,
+    start_proxy_trace,
 )
 
 if TYPE_CHECKING:
@@ -96,21 +104,6 @@ def _proxy_config(channel: Any) -> WebProxyChannelConfig:
 
 def _is_wildcard_host(host: str) -> bool:
     return (host or "").strip().lower() in _WILDCARD_HOSTS
-
-
-@asynccontextmanager
-async def _bind_web_proxy_trace(headers: Any, *, protocol: str, user_id: str):
-    """Bind the upstream W3C carrier while resolving a sandbox endpoint."""
-    carrier = trace_context_from_headers(headers)
-    if not any(carrier.get(key) for key in ("traceparent", "x-trace-id", "trace_id")):
-        yield None
-        return
-    with trace_operation(
-        "gw.web_proxy.request",
-        trace_context=carrier,
-        attributes={"protocol": protocol, "user_id": user_id},
-    ) as operation:
-        yield operation
 
 
 def _resolver_trace_kwargs(resolver: Any, trace_id: str) -> dict[str, str]:
@@ -576,6 +569,36 @@ def _agent_create_failed_ws_reason(exc: AgentCreateFailed) -> str:
     return f"agent creation failed [{code}]"[:120]
 
 
+class _ProxyEventStream(StreamingResponse):
+    """Own the upstream response and span until ASGI finishes, even before the first byte."""
+
+    def __init__(
+        self, content: AsyncIterable[bytes], *, status_code: int,
+        close: Callable[[], Awaitable[None]], operation: TraceOperation | None,
+    ) -> None:
+        super().__init__(content, status_code=status_code)
+        self._close = close
+        self._operation = operation
+        self._completed = False
+
+    async def stream_response(self, send: Send) -> None:
+        await super().stream_response(send)
+        self._completed = True
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                await self._close()
+        except BaseException as exc:
+            finish_proxy_error(self._operation, exc)
+            raise
+        if self._operation is not None:
+            # Starlette can handle a disconnect by cancelling only the body task.
+            self._operation.finish("success" if self._completed else "cancelled")
+
+
 async def _proxy_http(
     app: FastAPI,
     channel: Any,
@@ -585,6 +608,34 @@ async def _proxy_http(
     user_id: str,
     session_token: str | None,
     tail: str,
+) -> Response:
+    operation = start_proxy_trace(
+        getattr(request, "headers", None), protocol="http", user_id=user_id,
+        method=getattr(request, "method", "GET"),
+    )
+    try:
+        response = await _forward_http(
+            channel, request, agent_type=agent_type, user_id=user_id, session_token=session_token,
+            tail=tail, operation=operation,
+        )
+    except BaseException as exc:
+        finish_proxy_error(operation, exc)
+        raise
+    record_proxy_status(operation, response.status_code)
+    if operation is not None and not isinstance(response, _ProxyEventStream):
+        operation.finish(operation.outcome)
+    return response
+
+
+async def _forward_http(
+    channel: Any,
+    request: Request,
+    *,
+    agent_type: str,
+    user_id: str,
+    session_token: str | None,
+    tail: str,
+    operation: TraceOperation | None,
 ) -> Response:
     resolver = getattr(channel, "web_resolver", None)
     if not callable(resolver):
@@ -597,7 +648,7 @@ async def _proxy_http(
     trace_id = trace_id_from_headers(headers)
     try:
         try:
-            async with _bind_web_proxy_trace(headers, protocol="http", user_id=user_id) as operation:
+            with bind_request_trace(operation):
                 if operation is not None and operation.trace_id:
                     trace_id = str(UUID(hex=operation.trace_id))
                 endpoint = await resolver(
@@ -645,7 +696,7 @@ async def _proxy_http(
                 request.method,
                 upstream_url,
                 headers=_forward_headers(
-                    request.headers,
+                    proxy_headers(request.headers, operation),
                     client_host=str(getattr(request.client, "host", "") or ""),
                     user_id=user_id,
                 ),
@@ -697,20 +748,19 @@ async def _proxy_http(
             if not any(name == b"cache-control" for name, _ in upstream_headers):
                 upstream_headers.append((b"cache-control", b"no-cache"))
 
-            async def _stream():
+            async def close_stream() -> None:
                 try:
-                    async for chunk in upstream_resp.content.iter_any():
-                        yield chunk
-                finally:
                     await ctx.__aexit__(None, None, None)
+                finally:
                     await _release_web_runtime(channel, user_id, agent_type, hold)
 
-            defer_release = True
-            response = StreamingResponse(_stream(), status_code=status)
-            response.raw_headers = upstream_headers
-            return _set_session_cookie(
-                response, session_token, user_id, max_age=_cookie_max_age(channel)
+            response = _ProxyEventStream(
+                upstream_resp.content.iter_any(), status_code=status, close=close_stream, operation=operation,
             )
+            response.raw_headers = upstream_headers
+            _set_session_cookie(response, session_token, user_id, max_age=_cookie_max_age(channel))
+            defer_release = True
+            return response
 
         try:
             if no_body:
@@ -796,10 +846,11 @@ async def _proxy_ws(
     held = False
     hold = None
     headers = getattr(websocket, "headers", None)
+    operation = start_proxy_trace(headers, protocol="ws", user_id=user_id, method="GET")
     trace_id = trace_id_from_headers(headers)
     try:
         try:
-            async with _bind_web_proxy_trace(headers, protocol="ws", user_id=user_id) as operation:
+            with bind_request_trace(operation):
                 if operation is not None and operation.trace_id:
                     trace_id = str(UUID(hex=operation.trace_id))
                 endpoint = await resolver(
@@ -834,7 +885,7 @@ async def _proxy_ws(
             return
         upstream_url = _merge_request_query(upstream_url, str(websocket.url.query or ""))
         ws_headers = _forward_ws_headers(
-            websocket.headers,
+            proxy_headers(websocket.headers, operation),
             client_host=str(getattr(websocket.client, "host", "") or ""),
             user_id=user_id,
         )
@@ -856,6 +907,9 @@ async def _proxy_ws(
                 ws_ctx.__aenter__(), timeout=_WS_HANDSHAKE_TIMEOUT_SECONDS
             )
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            if isinstance(exc, aiohttp.WSServerHandshakeError):
+                record_proxy_status(operation, exc.status)
+            finish_proxy_error(operation, exc)
             logger.warning(
                 "[WebProxy] WS proxy failed: agent=%s target_kind=%s "
                 "path_len=%d query_len=%d target_digest=%s",
@@ -872,12 +926,16 @@ async def _proxy_ws(
                 except Exception:
                     logger.debug("[WebProxy] close client websocket ignored", exc_info=True)
             return
-        await websocket.accept()
-        tasks = [
-            asyncio.create_task(_pump_starlette_to_upstream(websocket, ws_upstream)),
-            asyncio.create_task(_pump_upstream_to_starlette(ws_upstream, websocket)),
-        ]
         try:
+            await websocket.accept()
+            # End the handshake before either long-lived pump starts.
+            if operation is not None:
+                record_proxy_status(operation, 101)
+                operation.finish("success")
+            tasks = [
+                asyncio.create_task(_pump_starlette_to_upstream(websocket, ws_upstream)),
+                asyncio.create_task(_pump_upstream_to_starlette(ws_upstream, websocket)),
+            ]
             _done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
@@ -893,7 +951,12 @@ async def _proxy_ws(
                     await websocket.close()
                 except Exception:
                     logger.debug("[WebProxy] close client websocket ignored", exc_info=True)
+    except BaseException as exc:
+        finish_proxy_error(operation, exc)
+        raise
     finally:
+        if operation is not None and not operation.finished:
+            operation.finish("failed", reason="handshake_rejected")
         if held:
             await _release_web_runtime(channel, user_id, agent_type, hold)
 
