@@ -267,6 +267,58 @@ async def test_control_ops_pass_explicit_business_target():
     assert calls[0].context == value.context
 
 
+async def test_control_ops_keep_bound_arguments_when_params_are_omitted():
+    from agent_gateway.extensions_v2.business_models import ControlApplied, ControlInput
+
+    runtime = await _runtime()
+    value = ControlInput(BusinessContext("test", "control"), "workspace.switch", {"workspace_id": "bound"})
+    calls = []
+
+    async def native(current):
+        calls.append(current)
+        return ControlApplied(dict(current.args))
+
+    async def handler(event, ops, next_handler):
+        return await ops.gateway.control("workspace.switch")
+
+    async def wrapped(event, ops, next_handler):
+        return await run_business_handler(handler, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.southbound_control", wrapped, {})
+    result = await invoke_business("gateway.southbound_control", value, native, runtime=runtime)
+    # An omitted argument keeps the bound input value instead of clearing it.
+    assert result.state == {"workspace_id": "bound"}
+    assert len(calls) == 1
+    assert calls[0].args == {"workspace_id": "bound"}
+    assert calls[0].target is None
+
+
+async def test_file_ops_pass_explicit_business_target():
+    from agent_gateway.extensions_v2.business_models import FileInput, FileRead, TargetSpec
+
+    runtime = await _runtime()
+    target = TargetSpec(instance_id="selected-agent")
+    value = FileInput(BusinessContext("test", "file"), "read", "/workspace/a.txt")
+    calls = []
+
+    async def native(current):
+        calls.append(current)
+        return FileRead(current.content, current.options)
+
+    async def handler(event, ops, next_handler):
+        return await ops.gateway.file("read", "/workspace/a.txt", "body", None, target)
+
+    async def wrapped(event, ops, next_handler):
+        return await run_business_handler(handler, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.southbound_file", wrapped, {})
+    result = await invoke_business("gateway.southbound_file", value, native, runtime=runtime)
+    assert result == FileRead("body", {})
+    assert len(calls) == 1
+    assert calls[0].target == target
+    assert calls[0].context == value.context
+
+
 async def test_ops_actions_are_independent_of_next_and_expire_with_invocation():
     runtime = await _runtime()
     calls = []
@@ -311,3 +363,254 @@ async def test_ops_cannot_replace_trusted_context_or_cross_identity_boundary():
 
     runtime.bus.register_event_handler("gateway.admission_decide", wrapped, {})
     assert isinstance(await invoke_business("gateway.admission_decide", _input(), native, runtime=runtime), Admitted)
+
+
+async def test_method_route_ops_override_only_explicit_arguments():
+    from agent_gateway.extensions_v2.business_models import LocalRoute, MethodRouteInput
+
+    runtime = await _runtime()
+    value = MethodRouteInput(BusinessContext("test", "route"), "session.create", {"original": True})
+    calls = []
+    saved = []
+    foreign = []
+
+    async def native(current):
+        calls.append(current)
+        if current.method != value.method:
+            return Rejected("NOT_SUPPORTED", "native route does not support method changes")
+        return LocalRoute(current.method, current.params, "local")
+
+    async def outer(event, ops, next_handler):
+        saved.append(ops)
+        assert await ops.gateway.method_route("session.create", {"changed": True}) == LocalRoute(
+            "session.create", {"changed": True}, "local",
+        )
+        assert (await ops.gateway.method_route("session.create")).params == {"original": True}
+        assert await ops.gateway.method_route("session.resume") == Rejected(
+            "NOT_SUPPORTED", "native route does not support method changes",
+        )
+        assert await ops.gateway.dispatch("chat.send") == Rejected(
+            "NOT_SUPPORTED", "operation is not bound at this business boundary",
+        )
+        return await next_handler(event)
+
+    async def inner(event, ops, next_handler):
+        foreign.append(await saved[0].gateway.method_route("session.create"))
+        return await next_handler(event)
+
+    async def wrapped_outer(event, ops, next_handler):
+        return await run_business_handler(outer, object(), event, ops, next_handler)
+
+    async def wrapped_inner(event, ops, next_handler):
+        return await run_business_handler(inner, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.method_route", wrapped_outer, {})
+    runtime.bus.register_event_handler("gateway.method_route", wrapped_inner, {})
+    result = await invoke_business("gateway.method_route", value, native, runtime=runtime)
+    assert isinstance(result, LocalRoute)
+    assert [current.method for current in calls] == [
+        "session.create", "session.create", "session.resume", "session.create",
+    ]
+    assert foreign == [Rejected("FORBIDDEN", "operation belongs to another handler activation")]
+
+
+async def test_cancel_ops_override_only_explicit_arguments():
+    from agent_gateway.extensions_v2.business_models import CancelInput, Cancelled
+
+    runtime = await _runtime()
+    value = CancelInput(BusinessContext("test", "cancel"), "user", run_id="run-1", reason="original")
+    calls = []
+    saved = []
+    foreign = []
+
+    async def native(current):
+        calls.append(current)
+        if current.reason != value.reason:
+            return Rejected("NOT_SUPPORTED", "native cancel does not support reason changes")
+        return Cancelled(({"run_id": current.run_id},))
+
+    async def outer(event, ops, next_handler):
+        saved.append(ops)
+        assert await ops.gateway.cancel("run-2", "original") == Cancelled(({"run_id": "run-2"},))
+        assert (await ops.gateway.cancel()).targets == ({"run_id": "run-1"},)
+        assert await ops.gateway.cancel("run-3", "changed") == Rejected(
+            "NOT_SUPPORTED", "native cancel does not support reason changes",
+        )
+        assert await ops.gateway.method_route("session.create") == Rejected(
+            "NOT_SUPPORTED", "operation is not bound at this business boundary",
+        )
+        return await next_handler(event)
+
+    async def inner(event, ops, next_handler):
+        foreign.append(await saved[0].gateway.cancel("run-9"))
+        return await next_handler(event)
+
+    async def wrapped_outer(event, ops, next_handler):
+        return await run_business_handler(outer, object(), event, ops, next_handler)
+
+    async def wrapped_inner(event, ops, next_handler):
+        return await run_business_handler(inner, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.southbound_cancel", wrapped_outer, {})
+    runtime.bus.register_event_handler("gateway.southbound_cancel", wrapped_inner, {})
+    result = await invoke_business("gateway.southbound_cancel", value, native, runtime=runtime)
+    assert result == Cancelled(({"run_id": "run-1"},))
+    assert [current.run_id for current in calls] == ["run-2", "run-1", "run-3", "run-1"]
+    assert foreign == [Rejected("FORBIDDEN", "operation belongs to another handler activation")]
+
+
+async def test_identity_resolve_ops_keep_native_contract_and_block_other_boundaries():
+    from agent_gateway.extensions_v2.business_models import (
+        IdentityInput, MethodRouteInput, ResolvedPrincipal,
+    )
+
+    runtime = await _runtime()
+    value = IdentityInput(BusinessContext("test", "identity"), "oidc", {"mode": "strict"})
+    calls = []
+    saved = []
+    foreign = []
+
+    async def native(current):
+        calls.append(current)
+        if current.provider != value.provider or current.hint != value.hint:
+            return Rejected("NOT_SUPPORTED", "native identity does not support input changes")
+        return ResolvedPrincipal("user-1", provenance="native")
+
+    async def outer(event, ops, next_handler):
+        saved.append(ops)
+        assert await ops.gateway.identity_resolve() == ResolvedPrincipal("user-1", provenance="native")
+        assert await ops.gateway.identity_resolve({"mode": "loose"}) == Rejected(
+            "NOT_SUPPORTED", "native identity does not support input changes",
+        )
+        assert await ops.gateway.method_route("session.create") == Rejected(
+            "FORBIDDEN", "identity has not been established",
+        )
+        return await next_handler(event)
+
+    async def inner(event, ops, next_handler):
+        foreign.append(await saved[0].gateway.identity_resolve())
+        return await next_handler(event)
+
+    async def wrapped_outer(event, ops, next_handler):
+        return await run_business_handler(outer, object(), event, ops, next_handler)
+
+    async def wrapped_inner(event, ops, next_handler):
+        return await run_business_handler(inner, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.identity_resolve", wrapped_outer, {})
+    runtime.bus.register_event_handler("gateway.identity_resolve", wrapped_inner, {})
+    result = await invoke_business(
+        "gateway.identity_resolve", value, native, runtime=runtime,
+        operations={"gateway.method_route": (MethodRouteInput(value.context, "session.create", {}), native)},
+    )
+    assert result == ResolvedPrincipal("user-1", provenance="native")
+    assert len(calls) == 3
+    assert calls[1].hint == {"mode": "loose"}
+    assert foreign == [Rejected("FORBIDDEN", "operation belongs to another handler activation")]
+
+
+async def test_file_ops_override_only_explicit_arguments():
+    from agent_gateway.extensions_v2.business_models import FileInput, FileRead
+
+    runtime = await _runtime()
+    value = FileInput(BusinessContext("test", "file"), "read", "/workspace/a.txt", None, {"encoding": "utf-8"})
+    calls = []
+    saved = []
+    foreign = []
+
+    async def native(current):
+        calls.append(current)
+        if current.path != value.path:
+            return Rejected("NOT_SUPPORTED", "native file does not support path changes")
+        return FileRead(current.content, current.options)
+
+    async def outer(event, ops, next_handler):
+        saved.append(ops)
+        assert await ops.gateway.file("read", "/workspace/a.txt", "body", {"encoding": "utf-8"}) == FileRead(
+            "body", {"encoding": "utf-8"},
+        )
+        kept = await ops.gateway.file("read", "/workspace/a.txt")
+        assert kept.content is None and kept.metadata == {"encoding": "utf-8"}
+        assert await ops.gateway.file("read", "/etc/passwd") == Rejected(
+            "NOT_SUPPORTED", "native file does not support path changes",
+        )
+        assert await ops.gateway.control("workspace.switch") == Rejected(
+            "NOT_SUPPORTED", "operation is not bound at this business boundary",
+        )
+        return await next_handler(event)
+
+    async def inner(event, ops, next_handler):
+        foreign.append(await saved[0].gateway.file("read", "/workspace/a.txt"))
+        return await next_handler(event)
+
+    async def wrapped_outer(event, ops, next_handler):
+        return await run_business_handler(outer, object(), event, ops, next_handler)
+
+    async def wrapped_inner(event, ops, next_handler):
+        return await run_business_handler(inner, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.southbound_file", wrapped_outer, {})
+    runtime.bus.register_event_handler("gateway.southbound_file", wrapped_inner, {})
+    result = await invoke_business("gateway.southbound_file", value, native, runtime=runtime)
+    assert result == FileRead(None, {"encoding": "utf-8"})
+    assert [current.path for current in calls] == [
+        "/workspace/a.txt", "/workspace/a.txt", "/etc/passwd", "/workspace/a.txt",
+    ]
+    assert foreign == [Rejected("FORBIDDEN", "operation belongs to another handler activation")]
+
+
+async def test_identity_verify_ops_use_bound_service_and_reject_foreign_scope():
+    from agent_gateway.extensions_v2.business_models import (
+        IdentityInput, ResolvedPrincipal, VerifiedEvidence,
+    )
+
+    runtime = await _runtime()
+    value = IdentityInput(BusinessContext("test", "identity"), "oidc")
+    calls = []
+    saved = []
+    foreign = []
+
+    async def native(current):
+        return ResolvedPrincipal("user-1", provenance="native")
+
+    async def verify(current):
+        calls.append(current)
+        if current.provider != value.provider:
+            return Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")
+        if current.credential_ref is not None:
+            return Rejected("FORBIDDEN", "credential reference does not belong to this invocation")
+        return VerifiedEvidence(current.provider, "user-1")
+
+    async def outer(event, ops, next_handler):
+        saved.append(ops)
+        assert await ops.gateway.identity_verify("oidc") == VerifiedEvidence("oidc", "user-1")
+        assert await ops.gateway.identity_verify("other") == Rejected(
+            "NOT_SUPPORTED", "identity provider is not configured for this request",
+        )
+        assert await ops.gateway.identity_verify("oidc", "foreign") == Rejected(
+            "FORBIDDEN", "credential reference does not belong to this invocation",
+        )
+        assert await ops.gateway.identity_verify("") == Rejected("INVALID_ARGUMENT", "provider is required")
+        assert await ops.gateway.notify("notice", {}) == Rejected(
+            "FORBIDDEN", "identity has not been established",
+        )
+        return await next_handler(event)
+
+    async def inner(event, ops, next_handler):
+        foreign.append(await saved[0].gateway.identity_verify("oidc"))
+        return await next_handler(event)
+
+    async def wrapped_outer(event, ops, next_handler):
+        return await run_business_handler(outer, object(), event, ops, next_handler)
+
+    async def wrapped_inner(event, ops, next_handler):
+        return await run_business_handler(inner, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.identity_resolve", wrapped_outer, {})
+    runtime.bus.register_event_handler("gateway.identity_resolve", wrapped_inner, {})
+    result = await invoke_business(
+        "gateway.identity_resolve", value, native, runtime=runtime, services={"identity_verify": verify},
+    )
+    assert result == ResolvedPrincipal("user-1", provenance="native")
+    assert [current.provider for current in calls] == ["oidc", "other", "oidc"]
+    assert foreign == [Rejected("FORBIDDEN", "service belongs to another handler activation")]

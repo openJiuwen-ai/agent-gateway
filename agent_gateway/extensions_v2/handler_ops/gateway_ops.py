@@ -457,6 +457,7 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     async def file(
         ops_view: EventHandlerOps, operation: str, path: str,
         content: Any = None, options: Mapping[str, Any] | None = None,
+        target: Any = None,
     ) -> object:
         from agent_gateway.extensions_v2.business_runtime import execute_operation
 
@@ -465,6 +466,8 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
             changes["content"] = content
         if options is not None:
             changes["options"] = options
+        if target is not None:
+            changes["target"] = target
         return await execute_operation(ops_view, "gateway.southbound_file", changes)
 
     async def control(
@@ -473,7 +476,9 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
     ) -> object:
         from agent_gateway.extensions_v2.business_runtime import execute_operation
 
-        changes: dict[str, Any] = {"operation": operation, "args": params or {}}
+        changes: dict[str, Any] = {"operation": operation}
+        if params is not None:
+            changes["args"] = params
         if target is not None:
             changes["target"] = target
         return await execute_operation(ops_view, "gateway.southbound_control", changes)
@@ -532,6 +537,11 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
         targets: tuple[Any, ...] = (),
         options: Mapping[str, Any] | None = None,
     ) -> object:
+        """Send a host-bound notification for the current invocation.
+
+        No host boundary binds the ``notify`` service yet, so this action stays
+        ``NOT_SUPPORTED`` until a boundary declares it.
+        """
         from agent_gateway.extensions_v2.business_runtime import execute_service
 
         return await execute_service(ops_view, "notify", {
