@@ -2069,12 +2069,6 @@ class MessageHandler(ABC):
             def session_still_idle() -> bool:
                 return is_current() and not self._session_has_streams_blocking_processing_false(msg.session_id)
 
-            web_interrupt = msg.channel_id == "web" and metadata.get("method") in ("chat.interrupt", "chat.cancel")
-            if not web_interrupt and session_still_idle():
-                await self._send_processing_status(
-                    msg.id, msg.session_id, msg.channel_id, is_processing=False,
-                    app_id=msg.app_id or "", metadata=metadata, should_publish=session_still_idle,
-                )
             resumable = payload.get("resumable")
             has_active_task = payload.get("has_active_task")
             if not isinstance(has_active_task, bool):
@@ -2088,6 +2082,13 @@ class MessageHandler(ABC):
                 outcome=outcome,
                 should_publish=session_still_idle,
             )
+
+            web_interrupt = msg.channel_id == "web" and metadata.get("method") in ("chat.interrupt", "chat.cancel")
+            if not web_interrupt and session_still_idle():
+                await self._send_processing_status(
+                    msg.id, msg.session_id, msg.channel_id, is_processing=False,
+                    app_id=msg.app_id or "", metadata=metadata, should_publish=session_still_idle,
+                )
         finally:
             await self._end_pause_result_window(
                 defer_session_id, msg.id, check_busy=check_busy_on_release,
