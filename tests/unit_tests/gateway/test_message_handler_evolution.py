@@ -137,6 +137,10 @@ class _TestMessageHandler(MessageHandler):
         user_messages = getattr(self, "_user_messages")
         return user_messages.empty()
 
+    def pending_session_cancel(self, session_id: str) -> asyncio.Task | None:
+        pending = getattr(self, "_pending_session_cancels")
+        return pending.get(session_id)
+
     def should_emit_processing_status_for_stream(self, msg: Message) -> bool:
         return self._should_emit_processing_status_for_stream(msg)
 
@@ -1131,12 +1135,17 @@ async def test_fire_and_forget_cancel_forwards_cancelled_tools() -> None:
 async def test_forward_loop_cancel_intent_awaits_agent_interrupt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CHAT_CANCEL intent=cancel 必须 await AS，避免先推假成功、亲和漂走时 killed=0。"""
+    """单 Agent cancel 仍等真实 AS 结果，但等待发生在转发循环之外。"""
     handler = _TestMessageHandler.create()
     notify_modes: list[str] = []
+    started = asyncio.Event()
+    release = asyncio.Event()
 
     async def _spy_cancel(msg, old_sid, **kwargs):
         notify_modes.append(str(kwargs.get("agent_notify", "await")))
+        started.set()
+        await release.wait()
+        return True
 
     monkeypatch.setattr(handler, "_cancel_agent_work_for_session", _spy_cancel)
     await handler.start_forwarding()
@@ -1154,11 +1163,15 @@ async def test_forward_loop_cancel_intent_awaits_agent_interrupt(
             metadata={"ws_id": "ws-stop-1"},
         )
         await handler.publish_user_messages(cancel_msg)
-        deadline = asyncio.get_running_loop().time() + 2.0
-        while not notify_modes and asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
         assert notify_modes == ["await"]
+        assert handler.user_message_queue_empty()
+        release.set()
+        pending = handler.pending_session_cancel("sess-1")
+        if pending is not None:
+            await asyncio.wait_for(pending, timeout=2.0)
     finally:
+        release.set()
         await handler.stop_forwarding()
 
 

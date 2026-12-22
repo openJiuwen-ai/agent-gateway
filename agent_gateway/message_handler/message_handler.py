@@ -520,6 +520,13 @@ class MessageHandler(ABC):
         self._stream_metadata: dict[str, dict[str, Any] | None] = {}  # request_id -> request metadata
         self._stream_processing_finished: set[str] = set()
         self._pending_team_pauses: dict[str, asyncio.Task] = {}
+        # Session cancel runs off the forward loop. Later messages for the same
+        # session wait here; other sessions keep moving.
+        self._pending_session_cancels: dict[str, asyncio.Task] = {}
+        # Each deferred item keeps the inbound session id from before channel
+        # resolution. Republishing the rewritten id would allocate a new session.
+        self._session_cancel_deferred: dict[str, list[tuple["Message", str | None]]] = {}
+        self._session_cancel_waiters: dict[str, asyncio.Task] = {}
         self._pausing_consumers: set[asyncio.Task] = set()
         self._web_status = WebStatusRecovery()
         # server_push 路径已为本流下发过终态的 request_id。与上面那张表分开：
@@ -6688,12 +6695,20 @@ class MessageHandler(ABC):
 
                 # 解析外部渠道会话；受控通道按绑定决策解析会话与 mode，
                 # persist 首条消息沿用 /persist 已写入的新会话与 mode。
+                inbound_session_id = msg.session_id
                 await self._resolve_external_channel_session(msg)
                 if (
                     self._resolve_control_channel_type(msg) in self._control_channel_types
                     and not (msg.metadata or {}).get("persist_session_first_task")
                 ):
                     msg.session_id = await self._decide_channel_session(msg, "inbound")
+
+                # A single-agent cancel is waiting on AgentServer in the
+                # background. Hold only this session's later messages so the
+                # forward loop can still dispatch other sessions.
+                if self._defer_until_pending_session_cancel(msg, inbound_session_id):
+                    handed_off = True
+                    continue
 
                 # IM chat.send has no steer control. A message that arrives
                 # while this Session is processing joins that turn instead of
@@ -6884,30 +6899,12 @@ class MessageHandler(ABC):
                 supplement_attachments,
             )
         elif intent == "cancel":
-            # Await AgentServer's actual result for the command response.
-            # ACP prompts finish locally before that response; their cancelled
-            # result does not confirm AgentServer termination.
+            # The real AgentServer result still has to reach the requester.
+            # Waiting for it on the forward loop blocks every other session,
+            # so the wait runs in the background and the loop continues.
             # 先推 success=True 会让 UI 以为已停，但亲和漂走时实际
             # killed=0；等真实结果再反馈（含 ws_id 寻址）。
-            try:
-                cancel_ok = await self._cancel_agent_work_for_session(
-                    msg,
-                    msg.session_id,
-                    channel_id=(
-                        msg.channel_id
-                        if msg.channel_id == _ACP_CHANNEL_ID
-                        else None
-                    ),
-                    agent_notify="await",
-                )
-            except Exception as exc:
-                _audit_chat_interrupt(msg, success=False, message=str(exc))
-                raise
-            _audit_chat_interrupt(
-                msg,
-                success=bool(cancel_ok),
-                message="intent=cancel",
-            )
+            self._start_session_cancel_task(msg)
         elif intent in ("pause", "resume"):
             await self._handle_chat_pause_resume(msg, intent)
 
@@ -7614,6 +7611,137 @@ class MessageHandler(ABC):
         self._fire_and_forget_tasks.add(task)
         task.add_done_callback(self._fire_and_forget_tasks.discard)
         return task
+
+    def _defer_until_pending_session_cancel(
+        self,
+        msg: "Message",
+        inbound_session_id: str | None,
+    ) -> bool:
+        """Park a same-session message until its in-flight cancel finishes."""
+        session_id = str(getattr(msg, "session_id", None) or "").strip()
+        if not session_id:
+            return False
+        pending = self._pending_session_cancels.get(session_id)
+        deferred = self._session_cancel_deferred.get(session_id)
+        cancel_running = pending is not None and not pending.done()
+        # Keep later messages behind anything already deferred. Cancel completion
+        # clears the pending task before flush republishes those earlier messages.
+        if not cancel_running and not deferred:
+            return False
+        self._session_cancel_deferred.setdefault(session_id, []).append(
+            (msg, inbound_session_id)
+        )
+        self._ensure_session_cancel_flush(session_id, pending)
+        return True
+
+    def _ensure_session_cancel_flush(
+        self,
+        session_id: str,
+        pending: asyncio.Task | None,
+    ) -> None:
+        """Start one flush task for a session that still has deferred messages."""
+        waiter = self._session_cancel_waiters.get(session_id)
+        if waiter is not None and not waiter.done():
+            return
+        task = asyncio.create_task(
+            self._flush_session_cancel_deferred(session_id, pending),
+            name=f"gw-cancel-defer-{session_id[:24]}",
+        )
+        self._session_cancel_waiters[session_id] = task
+        self._fire_and_forget_tasks.add(task)
+        task.add_done_callback(self._fire_and_forget_tasks.discard)
+
+    async def _flush_session_cancel_deferred(
+        self,
+        session_id: str,
+        pending: asyncio.Task | None,
+    ) -> None:
+        """Requeue messages that arrived while this session's cancel was running."""
+        try:
+            if pending is not None:
+                await asyncio.gather(pending, return_exceptions=True)
+            while True:
+                queued = self._session_cancel_deferred.pop(session_id, [])
+                if not queued:
+                    break
+                for item, inbound_session_id in queued:
+                    # Channel resolution already rewrote session_id. Restore the
+                    # inbound id so the next loop pass looks up the same state.
+                    item.session_id = inbound_session_id
+                    await self.publish_user_messages(item)
+        finally:
+            current = self._session_cancel_waiters.get(session_id)
+            if current is asyncio.current_task():
+                self._session_cancel_waiters.pop(session_id, None)
+                if self._session_cancel_deferred.get(session_id):
+                    self._ensure_session_cancel_flush(session_id, None)
+
+    def _start_session_cancel_task(self, msg: "Message") -> asyncio.Task:
+        """Cancel one session without holding the shared forward loop."""
+        operation = current_request_trace()
+        if operation is not None and not operation.finished:
+            operation.retain_delivery()
+        else:
+            operation = None
+        try:
+            task = asyncio.create_task(
+                self._run_session_cancel(msg),
+                name=f"gw-session-cancel-{str(msg.session_id or '')[:24]}",
+            )
+        except BaseException:
+            if operation is not None:
+                operation.release_delivery(reason="task_start_failed")
+            raise
+        session_id = str(msg.session_id or "").strip()
+        if session_id:
+            self._pending_session_cancels[session_id] = task
+
+            def release_cancel(done: asyncio.Task) -> None:
+                if self._pending_session_cancels.get(session_id) is done:
+                    self._pending_session_cancels.pop(session_id, None)
+
+            task.add_done_callback(release_cancel)
+        if operation is not None:
+            task.add_done_callback(lambda done: operation.release_delivery(
+                reason="task_cancelled" if done.cancelled() else "",
+            ))
+        self._fire_and_forget_tasks.add(task)
+        task.add_done_callback(self._fire_and_forget_tasks.discard)
+        return task
+
+    async def _run_session_cancel(self, msg: "Message") -> None:
+        """Wait for the real cancel result and publish it to the requester."""
+        try:
+            cancel_ok = await self._cancel_agent_work_for_session(
+                msg,
+                msg.session_id,
+                channel_id=(
+                    msg.channel_id
+                    if msg.channel_id == _ACP_CHANNEL_ID
+                    else None
+                ),
+                agent_notify="await",
+            )
+        except Exception as exc:
+            _audit_chat_interrupt(msg, success=False, message=str(exc))
+            logger.exception(
+                "[MessageHandler] session cancel failed: id=%s session_id=%s",
+                msg.id,
+                msg.session_id,
+            )
+            try:
+                await self.publish_robot_messages(self._build_error_out_message(msg, exc))
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "[MessageHandler] failed to publish session cancel error: id=%s",
+                    msg.id,
+                )
+            return
+        _audit_chat_interrupt(
+            msg,
+            success=bool(cancel_ok),
+            message="intent=cancel",
+        )
 
     def _start_pause_task(
         self,
