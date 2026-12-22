@@ -22,6 +22,7 @@ from typing import Any
 import aiohttp
 from fastapi import Request
 from fastapi.responses import JSONResponse
+from starlette.datastructures import Headers
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
@@ -175,7 +176,7 @@ class _WebSocket:
     """The browser side of a proxied WebSocket tunnel."""
 
     def __init__(self) -> None:
-        self.headers = {"cookie": COOKIE}
+        self.headers = Headers({"cookie": COOKIE})
         self.query_params: dict[str, str] = {}
         self.url = SimpleNamespace(path="/", query="")
         self.client = ("127.0.0.1", 1)
@@ -249,7 +250,15 @@ def _app(channel: WebChannel) -> Any:
 
 
 async def _stream_body(response: Any) -> list[bytes]:
-    return [chunk async for chunk in response.body_iterator]
+    # Run the response lifecycle, including cleanup after the last ASGI write.
+    chunks = []
+
+    async def send(message):
+        if message["type"] == "http.response.body" and message["body"]:
+            chunks.append(message["body"])
+
+    await response(_request().scope, asyncio.Queue().get, send)
+    return chunks
 
 
 # ── Identity ──────────────────────────────────────────────────────────────────
