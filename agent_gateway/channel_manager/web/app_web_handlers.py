@@ -6261,6 +6261,25 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             ws, req_id, ok=False, error=str(error), code="SERVICE_UNAVAILABLE"
         )
 
+    async def _hb_job_error(ws, req_id, exc):
+        """把 heartbeat.job.* RPC 抛出的异常翻译成既有的 Web 错误响应。
+
+        各处理器捕获的异常集合保持不变（见各自的 ``except`` 元组），这里只负责
+        按异常类型回对应的 code / error；未列出的异常继续上抛。
+        """
+        if isinstance(exc, PermissionError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
+        elif isinstance(exc, KeyError):
+            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
+        elif isinstance(exc, ValueError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+        elif isinstance(exc, RuntimeError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="CONFLICT")
+        elif isinstance(exc, HeartbeatServiceUnavailableError):
+            await _heartbeat_unavailable(ws, req_id, exc)
+        else:
+            raise
+
     async def _hb_job_list(ws, req_id, params, session_id, user_id=None):
         hc = _get_heartbeat()
         if hc is None:
@@ -6313,14 +6332,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
             )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
+        except (PermissionError, KeyError, HeartbeatServiceUnavailableError) as e:
+            await _hb_job_error(ws, req_id, e)
             return
         if job is None:
             await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
@@ -6373,17 +6386,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
             )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
+        except (PermissionError, KeyError, ValueError, HeartbeatServiceUnavailableError) as e:
+            await _hb_job_error(ws, req_id, e)
             return
         await channel.send_response(ws, req_id, ok=True, payload={"job": job})
 
@@ -6405,17 +6409,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
             )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except RuntimeError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="CONFLICT")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
+        except (PermissionError, KeyError, RuntimeError, HeartbeatServiceUnavailableError) as e:
+            await _hb_job_error(ws, req_id, e)
             return
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
@@ -6442,17 +6437,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
             )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
+        except (PermissionError, KeyError, ValueError, HeartbeatServiceUnavailableError) as e:
+            await _hb_job_error(ws, req_id, e)
             return
         await channel.send_response(ws, req_id, ok=True, payload={"job": job})
 
@@ -6479,17 +6465,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
             )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
+        except (PermissionError, KeyError, ValueError, HeartbeatServiceUnavailableError) as e:
+            await _hb_job_error(ws, req_id, e)
             return
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
@@ -6516,17 +6493,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
             )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except ValueError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="BAD_REQUEST")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
+        except (PermissionError, KeyError, ValueError, HeartbeatServiceUnavailableError) as e:
+            await _hb_job_error(ws, req_id, e)
             return
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
@@ -6559,14 +6527,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 access_session_id=session_id,
                 user_id=str(user_id or ""),
             )
-        except PermissionError as e:
-            await channel.send_response(ws, req_id, ok=False, error=str(e), code="FORBIDDEN")
-            return
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-            return
-        except HeartbeatServiceUnavailableError as e:
-            await _heartbeat_unavailable(ws, req_id, e)
+        except (PermissionError, KeyError, HeartbeatServiceUnavailableError) as e:
+            await _hb_job_error(ws, req_id, e)
             return
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
