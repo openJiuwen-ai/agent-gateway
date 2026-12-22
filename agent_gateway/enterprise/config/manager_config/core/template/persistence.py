@@ -4,8 +4,8 @@
 
 各模板模块只保留自身的字段建模与校验，读写与时间戳策略统一走这里，
 避免各模块各抄一份流程：get / upsert / delete 覆盖全部 14 个模板模块，
-update 骨架目前由 9 个模块复用，expert_package / extension_config / model /
-permissions / skill_prebuilt 仍自维护各自的更新流程。
+update 骨架目前由 11 个模块复用，expert_package / extension_config /
+skill_prebuilt 仍自维护各自的更新流程。
 """
 
 from __future__ import annotations

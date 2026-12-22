@@ -232,6 +232,12 @@ UPDATE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
         "ExecutionGuardTemplateUpdateRequest",
     ),
     (mcp_template, "update_mcp_template", "McpTemplateUpdateRequest"),
+    (model_template, "update_model_template", "ModelTemplateUpdateRequest"),
+    (
+        permissions_template,
+        "update_permissions_template",
+        "PermissionsTemplateUpdateRequest",
+    ),
     (react_template, "update_react_template", "ReactTemplateUpdateRequest"),
     (
         recommendation_template,
