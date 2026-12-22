@@ -35,6 +35,7 @@ except ImportError:
     _psutil = None  # type: ignore[assignment]
     _HAS_PSUTIL = False
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
+from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.web.channel_sync import schedule_channel_config
 from agent_gateway.channel_manager.web.task_asr import (
     TaskAsrError,
@@ -4710,8 +4711,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.exception("[channel.xiaoyi.set_conf] 异常, req_id=%s: %s", req_id, e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    def _make_channel_get_conf(channel_name: str):
-        """生成 ``channel.<name>.get_conf`` 处理器：返回 ChannelManager 管理的当前配置。"""
+    def _register_channel_get_conf(channel_type: ChannelType) -> None:
+        """注册直接返回 ChannelManager 当前配置的 ``channel.<name>.get_conf`` 处理器。"""
+        channel_name = channel_type.value
+        method_name = f"channel.{channel_name}.get_conf"
 
         async def _get_conf(ws, req_id, params, session_id):
             cm = _resolve(channel_manager)
@@ -4728,12 +4731,12 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 conf = cm.get_conf(channel_name)
                 await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
             except Exception as e:  # noqa: BLE001
-                logger.exception(f"[channel.{channel_name}.get_conf] %s", e)
+                logger.exception(f"[{method_name}] %s", e)
                 await channel.send_response(
                     ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR"
                 )
 
-        return _get_conf
+        channel.register_method(method_name, _get_conf)
 
     async def _channel_telegram_set_conf(ws, req_id, params, session_id):
         """更新 TelegramChannel 的配置，并按新配置重新实例化通道。"""
@@ -6126,19 +6129,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("channel.feishu.set_conf", _channel_feishu_set_conf)
     channel.register_method("channel.xiaoyi.get_conf", _channel_xiaoyi_get_conf)
     channel.register_method("channel.xiaoyi.set_conf", _channel_xiaoyi_set_conf)
-    channel.register_method("channel.telegram.get_conf", _make_channel_get_conf("telegram"))
+    _register_channel_get_conf(ChannelType.TELEGRAM)
     channel.register_method("channel.telegram.set_conf", _channel_telegram_set_conf)
     channel.register_method("channel.dingtalk.get_conf", _channel_dingtalk_get_conf)
     channel.register_method("channel.dingtalk.set_conf", _channel_dingtalk_set_conf)
-    channel.register_method("channel.whatsapp.get_conf", _make_channel_get_conf("whatsapp"))
+    _register_channel_get_conf(ChannelType.WHATSAPP)
     channel.register_method("channel.whatsapp.set_conf", _channel_whatsapp_set_conf)
-    channel.register_method("channel.discord.get_conf", _make_channel_get_conf("discord"))
+    _register_channel_get_conf(ChannelType.DISCORD)
     channel.register_method("channel.discord.set_conf", _channel_discord_set_conf)
-    channel.register_method("channel.slack.get_conf", _make_channel_get_conf("slack"))
+    _register_channel_get_conf(ChannelType.SLACK)
     channel.register_method("channel.slack.set_conf", _channel_slack_set_conf)
-    channel.register_method("channel.wecom.get_conf", _make_channel_get_conf("wecom"))
+    _register_channel_get_conf(ChannelType.WECOM)
     channel.register_method("channel.wecom.set_conf", _channel_wecom_set_conf)
-    channel.register_method("channel.wechat.get_conf", _make_channel_get_conf("wechat"))
+    _register_channel_get_conf(ChannelType.WECHAT)
     channel.register_method("channel.wechat.set_conf", _channel_wechat_set_conf)
     channel.register_method("channel.wechat.get_login_ui", _channel_wechat_get_login_ui)
     channel.register_method("channel.wechat.unbind", _channel_wechat_unbind)
