@@ -2104,6 +2104,7 @@ async def test_hooks_list_degrades_when_agent_is_unavailable(monkeypatch) -> Non
         object(), "hooks-degraded", {}, "session-1", "user-1",
     )
 
+    assert fetch.await_args.kwargs["agent_client"] is client
     assert fetch.await_args.kwargs["user_id"] == "user-1"
     payload = channel.responses[-1]["payload"]
     assert payload["degraded"] is True

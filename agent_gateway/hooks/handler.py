@@ -16,13 +16,14 @@ from agent_gateway.common.hooks_config import (
     merge_hook_summaries,
 )
 from agent_gateway.hooks.executor import HookExecutor, HookOutcome
+from agent_gateway.routing.route_binding import resolve_handler_ref
 
 logger = logging.getLogger(__name__)
 
 
 def make_hooks_list_handler(
     channel: Any,
-    resolve_client: Callable[[], Any],
+    agent_client: Any,
 ) -> Callable[..., Awaitable[None]]:
     """Use the identity supplied by the Web/TUI dispatcher and resolve the client per request."""
     async def handle(
@@ -44,7 +45,7 @@ def make_hooks_list_handler(
             return
 
         ok, agent_payload = await fetch_agent_unary(
-            agent_client=resolve_client(),
+            agent_client=resolve_handler_ref(agent_client),
             req_method=ReqMethod.HOOKS_LIST,
             params={},
             session_id=session_id,

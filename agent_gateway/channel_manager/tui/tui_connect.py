@@ -19,6 +19,7 @@ from agent_gateway.routing.agent_request_timeout import (
     send_agent_request_with_timeout,
 )
 from agent_gateway.routing.route_binding import GatewayRouteBinding
+from agent_gateway.routing.route_binding import resolve_handler_ref as _resolve_agent_client
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +63,6 @@ async def _cancel_harmonyos_dev_init_tasks(ws: Any) -> None:
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
     tracked.clear()
-
-
-def _resolve_agent_client(agent_client: Any) -> Any:
-    if isinstance(agent_client, dict):
-        return agent_client.get("value")
-    return agent_client
 
 
 async def _send_tui_agent_request(real_client: Any, env: Any, *, label: str) -> Any:
@@ -1868,9 +1863,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
     from agent_gateway.hooks.handler import make_hooks_list_handler
 
-    channel.register_local_handler(
-        path, "hooks.list", make_hooks_list_handler(channel, lambda: _resolve_agent_client(agent_client)),
-    )
+    channel.register_local_handler(path, "hooks.list", make_hooks_list_handler(channel, agent_client))
 
     # ── Memory RPC handlers ────────────────────────────────────────────
     # Phase 3: memory data and its workspace path belong to the target

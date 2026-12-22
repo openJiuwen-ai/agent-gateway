@@ -270,6 +270,27 @@ async def test_hooks_list_uses_current_client_and_dispatched_user(connection_use
 
 
 @pytest.mark.asyncio
+async def test_hooks_list_resolves_client_on_each_request():
+    server = FakeGatewayServer()
+    client_ref = {}
+    _register(server, agent_client=client_ref)
+    handler = server.local_handlers["/tui"]["hooks.list"]
+
+    await handler(object(), "unbound", {}, "sess-hooks")
+    assert server.responses[-1]["payload"]["source"] == "gateway"
+
+    first = FakeAgentClient()
+    second = FakeAgentClient()
+    client_ref["value"] = first
+    await handler(object(), "first", {}, "sess-hooks")
+    client_ref["value"] = second
+    await handler(object(), "second", {}, "sess-hooks")
+
+    assert len(first.requests) == len(second.requests) == 1
+    assert [response["payload"]["source"] for response in server.responses] == ["gateway", "merged", "merged"]
+
+
+@pytest.mark.asyncio
 async def test_hooks_list_config_error_stops_before_agent_request(monkeypatch):
     server = FakeGatewayServer()
     client = FakeAgentClient()

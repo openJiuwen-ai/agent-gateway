@@ -88,6 +88,7 @@ from agent_gateway.common.work_mode import (
 )
 from agent_gateway.dotenv_early import load_dotenv_runtime
 from agent_gateway.lifecycle_errors import LifecycleError
+from agent_gateway.routing.route_binding import resolve_handler_ref as _resolve
 
 _OPENAI_ACCOUNT_SDK_NAMES = frozenset({
     "OpenAIAccountAuthError", "OpenAIAccountAuthManager", "OpenAIAccountDeviceCode",
@@ -2210,12 +2211,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     heartbeat_controller = bind.heartbeat_controller
 
     from e2a.message import EventType, Message
-
-    def _resolve(ref, key="value"):
-        """若为 ref 字典则取 key（无则返回 None），否则返回自身。"""
-        if isinstance(ref, dict):
-            return ref.get(key)
-        return ref
 
     from agent_gateway.application.client_policies import select_web_handler_policies
 
@@ -6085,7 +6080,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     from agent_gateway.hooks.handler import make_hooks_list_handler
 
     channel.register_method("memory.compute", _memory_compute)
-    channel.register_method("hooks.list", make_hooks_list_handler(channel, lambda: _resolve(agent_client)))
+    channel.register_method("hooks.list", make_hooks_list_handler(channel, agent_client))
     # 注意：commands.list 是本地 handler，刻意不加入 _FORWARD_REQ_METHODS（否则会被
     # 转发到 AgentServer 与本地 handler 冲突）。静态元数据本地返回最快、依赖最少。
     channel.register_method("commands.list", _commands_list)
