@@ -11,6 +11,8 @@ import re
 import secrets
 import time
 from abc import ABC
+from collections.abc import Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import Enum
 from html import escape
@@ -61,6 +63,8 @@ from agent_gateway.common.mode_matrix import (
     is_team_mode,
 )
 from agent_gateway.common.cron_events import CRON_SESSION_STREAM_KEY
+from agent_gateway.common.revision_watermark import RevisionWatermark, read_revision
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.hooks.handler import GatewayHookHandler
 from agent_gateway.im_pipeline.session_input import (
     prepare_im_session_input,
@@ -102,8 +106,8 @@ from agent_gateway.runtime.session_input import (
 
 from agent_gateway.channel_manager.persistent_events import FeishuInboundEvent, InboundDisposition
 from agent_gateway.extensions_v2.business_models import (
-    BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizedMessages,
-    NormalizeInput, Rejected,
+    BoundSession, BusinessContext, BusinessMessage, DirectResponse, Dropped, NormalizedMessages,
+    NormalizeInput, Rejected, SessionBindInput,
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 
@@ -152,6 +156,9 @@ def _audit_agent_push_handle(wire: dict[str, Any], exc: BaseException) -> None:
     except Exception:  # noqa: BLE001
         logger.debug("[MessageHandler] agent_push_handle audit skipped", exc_info=True)
 
+_DEFER_SESSION_BIND_COMMIT: ContextVar[bool] = ContextVar(
+    "defer_session_bind_commit", default=False,
+)
 _DIAGNOSIS_PUSH_EVENTS = frozenset({"trajectory.diagnosis.progress", "trajectory.diagnosis.status"})
 _ACP_CHANNEL_ID = "acp"
 _ACP_ORIGINAL_SESSION_ID_KEY = "acp_original_session_id"
@@ -282,6 +289,19 @@ _DELIVERY_IDENTITY_METADATA_KEYS = frozenset({
     "open_id",
     "im_sender_user_id",
     "im_thread_id",
+})
+
+_SESSION_BIND_PARAM_KEYS = frozenset({
+    "mode",
+    "project_id",
+    "project_dir",
+    "work_mode",
+    "model_name",
+})
+
+_SESSION_BIND_METADATA_KEYS = _DELIVERY_IDENTITY_METADATA_KEYS | frozenset({
+    "external_session_id",
+    "member_name",
 })
 
 
@@ -524,8 +544,27 @@ class MessageHandler(ABC):
         self._stream_metadata: dict[str, dict[str, Any] | None] = {}  # request_id -> request metadata
         self._stream_processing_finished: set[str] = set()
         self._pending_team_pauses: dict[str, asyncio.Task] = {}
+        # Session cancel runs off the forward loop. Later messages for the same
+        # session wait here; other sessions keep moving.
+        self._pending_session_cancels: dict[str, asyncio.Task] = {}
+        # Each deferred item keeps the inbound session id from before channel
+        # resolution. Republishing the rewritten id would allocate a new session.
+        self._session_cancel_deferred: dict[str, list[tuple["Message", str | None]]] = {}
+        self._session_cancel_waiters: dict[str, asyncio.Task] = {}
         self._pausing_consumers: set[asyncio.Task] = set()
         self._web_status = WebStatusRecovery()
+        # server_push 路径已为本流下发过终态的 request_id。与上面那张表分开：
+        # _stream_processing_finished 由 publish_stream_chunk() 对任何
+        # is_processing=False 写入（含挂在本次请求上的外部专家终态），不能直接
+        # 当作「本流自己的完成证据」，否则会吞掉本该补发的收尾 false。
+        self._push_terminal_streams: set[str] = set()
+        # 版本化状态帧出站去重：同一 (事件, session, app 作用域) 只放行更高 revision，
+        # 以及同一 (session, request) 的权威终态只放行一次。这两张表让追加型消费方
+        # （飞书等把每条状态帧渲染成一条消息的渠道）不再重复渲染上游重发的状态。
+        # AgentServer 三条生产者路径（Front / Worker / Supervisor）都会把同一个会话
+        # 投影 revision 附在帧上重发；Web 自己用 revision 单调门丢弃，网关此前是纯透传。
+        self._status_frame_watermark = RevisionWatermark()
+        self._status_terminal_requests = MessageDeduplicator()
         # AgentServer server_push frames only carry request_id. Keep the
         # authenticated owner so cron mutations and reverse E2A stay routed.
         self._stream_user_ids: dict[str, str] = {}
@@ -576,7 +615,7 @@ class MessageHandler(ABC):
             ChannelType.WECHAT.value,
         }
         # 使用 SessionMap 的 channel 族（由 config 中 gateway.session_map_scope 决定是否在 key 中含 user）
-        # feishu 普通通道同样纳入：否则 _apply_channel_state 把 msg.session_id 置 None 后，
+        # feishu 普通通道同样纳入：否则绑定决策把 msg.session_id 置 None 后，
         # _forward_loop 用 None 做 key 重新 get_or_create_channel_state，sid 写进
         # "feishu:None" 而复用查 "feishu:oc_xxx"，永远对不上，每条消息都新建 session、丢上下文。
         # 走 SessionMap 用 identity_key(provider,chat_id,bot_id[,user_id]) 查找，不依赖
@@ -586,11 +625,7 @@ class MessageHandler(ABC):
             "feishu_enterprise",
         })
         self._channel_states: Dict[str, ChannelControlState] = {}
-        # 入站 session_id 是平台侧「逻辑会话 id」的受控渠道（小艺 conversationId）：
-        # _apply_channel_state 清空 session_id 前记住其状态键，gateway 侧 session.create
-        # 分配出真实会话后写回同一状态，后续入站才能复用（见 _ensure_inbound_session）。
-        self._sticky_channel_state_types = frozenset({ChannelType.XIAOYI.value})
-        self._pending_alloc_state_key: Dict[str, str] = {}
+
         self._session_map = SessionMap()
         self._session_sharing = SessionSharingRegistry()
         # 组合：/join /exit 团队成员管理逻辑（独立文件维护，通过 self._h 访问宿主能力）
@@ -621,13 +656,6 @@ class MessageHandler(ABC):
             ws_id,
             channel_id=channel_id,
         )
-
-    def trigger_session_start_hook(self, session_id: str, source: str = "startup") -> None:
-        """供 Channel 层调用，触发 SessionStart hook."""
-        if self._gateway_hook_handler:
-            asyncio.create_task(
-                self._gateway_hook_handler.on_session_start(session_id, source=source)
-            )
 
     def set_inbound_pipeline(self, pipeline: Any) -> None:
         self._inbound_pipeline = pipeline
@@ -1062,7 +1090,7 @@ class MessageHandler(ABC):
     async def _maybe_register_godview(self, msg: "Message") -> None:
         """V2: auto-register a GodView subscriber for the channel.
 
-        Called from _forward_loop after _apply_channel_state, so msg.session_id is
+        Called from _forward_loop after _decide_channel_session, so msg.session_id is
         already the real team session_id (not the inbound chat_id like oc_xxx) and
         msg.params.mode has been injected. Registering here ensures GodView lands
         under the same session_id that team-event dispatch uses, so fan_out's
@@ -1400,7 +1428,7 @@ class MessageHandler(ABC):
         conversation instead of answering as the wrong runtime.
 
         Args:
-            msg: The inbound message, after ``_apply_channel_state`` injected mode.
+            msg: The inbound message, after session binding injected mode.
 
         Returns:
             True when the request must be refused.
@@ -1590,6 +1618,190 @@ class MessageHandler(ABC):
         self._channel_states[key] = state
         return state
 
+    def _message_business_context(self, msg: "Message", phase: str) -> BusinessContext:
+        identity = (msg.metadata or {}).get("gateway_identity")
+        if identity is None:
+            identity = {
+                "principal_id": msg.user_id,
+                "provenance": "authenticated" if msg.user_id else "anonymous",
+            }
+        return BusinessContext(
+            protocol=self._resolve_control_channel_type(msg) or "unknown", phase=phase,
+            session_id=msg.session_id, principal_id=identity.get("principal_id"),
+            tenant_id=identity.get("tenant_id"), provenance=identity.get("provenance", "anonymous"),
+            attributes=dict(identity.get("attributes") or {}),
+        )
+
+    async def _decide_channel_session(
+        self, msg: "Message", intent: str, state: ChannelControlState | None = None,
+        *, persist_session: bool = False,
+    ) -> str:
+        from dataclasses import replace
+
+        original_params = dict(msg.params or {})
+        original_metadata = dict(msg.metadata or {})
+        bind_params = {
+            key: value for key, value in original_params.items()
+            if key in _SESSION_BIND_PARAM_KEYS
+        }
+        bind_metadata = {
+            key: value for key, value in original_metadata.items()
+            if key in _SESSION_BIND_METADATA_KEYS
+        }
+        value = SessionBindInput(
+            self._message_business_context(msg, "session_bind"),
+            intent, msg.session_id if intent == "alias" else None,
+            metadata={
+                "conversation_id": msg.session_id,
+                "params": dict(bind_params),
+                "metadata": dict(bind_metadata),
+                "persist_session": persist_session,
+                "mode": state.mode.value if state else None,
+            },
+        )
+        candidate = replace(
+            msg,
+            params=dict(bind_params),
+            metadata=dict(bind_metadata),
+        )
+        binding_state = state
+        binding_key = None
+        alias_key = None
+        alias_locked = False
+        allocated = False
+        binding_input = value
+
+        def prepare_inbound(conversation_id):
+            nonlocal binding_state, binding_key
+            binding_key = self._get_channel_state_key(candidate.channel_id, conversation_id)
+            binding_state = self._channel_states.get(binding_key)
+            if binding_state is None:
+                binding_state = self._get_channel_default_state(candidate.channel_id)
+            identity_key = self._extract_identity_tuple(candidate)
+            if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
+                return self._session_map.find_session_id(*identity_key)
+            return binding_state.session_id
+
+        async def native(current: SessionBindInput):
+            nonlocal alias_key, alias_locked, allocated, binding_input
+            binding_input = current
+            candidate.session_id = current.session_id
+            raw_params = current.metadata.get("params")
+            if isinstance(raw_params, Mapping):
+                candidate.params = {
+                    key: value for key, value in raw_params.items()
+                    if key in _SESSION_BIND_PARAM_KEYS
+                }
+            else:
+                candidate.params = dict(bind_params)
+            raw_metadata = current.metadata.get("metadata")
+            if isinstance(raw_metadata, Mapping):
+                candidate.metadata = {
+                    key: value for key, value in raw_metadata.items()
+                    if key in _SESSION_BIND_METADATA_KEYS
+                }
+            else:
+                candidate.metadata = dict(bind_metadata)
+            if current.intent == "create":
+                mode = current.metadata.get("mode") or candidate.params.get("mode") or "agent"
+                create_state = ChannelControlState(mode=channel_mode_from_str(mode))
+                sid = current.session_id
+                if not sid:
+                    persist = bool(current.metadata.get("persist_session"))
+                    if persist:
+                        sid = await self._allocate_channel_session(
+                            candidate, create_state, persist_session=True,
+                        )
+                    else:
+                        sid = await self._allocate_channel_session(candidate, create_state)
+                return BoundSession(sid, created=not bool(current.session_id))
+            if current.intent == "alias":
+                external_id = str(candidate.session_id or "").strip()
+                alias_key = (str(candidate.channel_id or "").strip(), external_id)
+                await self._external_session_alias_lock.acquire()
+                alias_locked = True
+                sid = self._external_session_aliases.get(alias_key)
+                if sid is None:
+                    mode = channel_mode_from_str(str(candidate.params.get("mode") or "agent"))
+                    sid = await self._allocate_channel_session(
+                        candidate, ChannelControlState(mode=mode),
+                    )
+                candidate.metadata.setdefault("external_session_id", external_id)
+                candidate.session_id = sid
+            elif current.intent == "inbound":
+                sid = prepare_inbound(current.metadata.get("conversation_id"))
+                if current.session_id:
+                    sid = current.session_id
+                elif candidate.metadata.get("member_name"):
+                    sid = current.metadata.get("conversation_id")
+                    candidate.params["mode"] = "team"
+                else:
+                    candidate.params.setdefault("mode", binding_state.mode.value)
+                if not sid:
+                    sid = await self._allocate_channel_session(
+                        candidate, ChannelControlState(mode=binding_state.mode),
+                    )
+                    allocated = True
+                candidate.session_id = sid
+            else:
+                return Rejected("NOT_SUPPORTED", "Unknown channel binding intent")
+            return BoundSession(candidate.session_id or "")
+
+        defer_token = _DEFER_SESSION_BIND_COMMIT.set(True)
+        try:
+            result = await invoke_business("gateway.session_bind_decide", value, native)
+            if isinstance(result, Rejected):
+                raise RuntimeError(result.message or result.code)
+            if not result.session_id:
+                raise RuntimeError("session binding returned empty session_id")
+            if binding_input.intent == "inbound" and binding_key is None:
+                prepare_inbound(binding_input.metadata.get("conversation_id"))
+            if binding_input.intent == "inbound":
+                if candidate.metadata.get("member_name"):
+                    candidate.params["mode"] = "team"
+                else:
+                    candidate.params.setdefault(
+                        "mode", binding_state.mode.value if binding_state else "agent",
+                    )
+            if binding_input.intent == "alias" and alias_key is None:
+                external_id = str(binding_input.session_id or "").strip()
+                alias_key = (str(candidate.channel_id or "").strip(), external_id)
+                await self._external_session_alias_lock.acquire()
+                alias_locked = True
+                candidate.metadata.setdefault("external_session_id", external_id)
+            # Remote allocations cannot be undone here. Publish local pointers only
+            # after the complete handler chain accepts the final binding.
+            if binding_state is not None:
+                binding_state.session_id = result.session_id
+            if binding_key is not None:
+                self._channel_states[binding_key] = binding_state
+                if allocated:
+                    self._channel_states.setdefault(self._resolve_control_channel_type(candidate), binding_state)
+            if alias_key is not None:
+                bind_external = getattr(self, "_bind_external_alias", None)
+                if callable(bind_external):
+                    bind_external(alias_key, result.session_id)
+                else:
+                    self._external_session_aliases[alias_key] = result.session_id
+            identity_key = self._extract_identity_tuple(candidate)
+            if identity_key and self._channel_id_matches_session_map_types(str(candidate.channel_id or "")):
+                self._session_map.set_session_id(*identity_key, result.session_id)
+            merged_params = dict(original_params)
+            for key, item in candidate.params.items():
+                if key in _SESSION_BIND_PARAM_KEYS:
+                    merged_params[key] = item
+            msg.params = merged_params
+            merged_metadata = dict(original_metadata)
+            for key, item in candidate.metadata.items():
+                if key in _SESSION_BIND_METADATA_KEYS:
+                    merged_metadata[key] = item
+            msg.metadata = merged_metadata
+            return result.session_id
+        finally:
+            _DEFER_SESSION_BIND_COMMIT.reset(defer_token)
+            if alias_locked:
+                self._external_session_alias_lock.release()
+
     async def _allocate_channel_session(
         self,
         msg: "Message",
@@ -1629,52 +1841,21 @@ class MessageHandler(ABC):
         sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
         if not sid:
             raise RuntimeError("session.create returned empty session_id")
-        state.session_id = sid
-        identity_key = self._extract_identity_tuple(msg)
-        if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
-            self._session_map.set_session_id(*identity_key, sid)
+        if not _DEFER_SESSION_BIND_COMMIT.get():
+            state.session_id = sid
+            identity_key = self._extract_identity_tuple(msg)
+            if identity_key and self._channel_id_matches_session_map_types(str(msg.channel_id or "")):
+                self._session_map.set_session_id(*identity_key, sid)
         return sid
 
-    def _remember_alloc_state_key(self, msg: "Message", channel_id: str) -> None:
-        """受控通道无正式会话时，记录本次状态键供 session 分配写回复用。
-
-        小艺入站 session_id 是手机侧逻辑会话 id（conversationId），
-        ``_apply_channel_state`` 会把它清成 None，再由 gateway 侧 session.create
-        分配真实会话。若此时不记住原始键，_forward_loop 会以 None 重新
-        ``get_or_create_channel_state``（键退化成 channel_id），分配结果写进
-        「channel 级」状态；而下次入站仍按 ``channel:conversation`` 查状态，
-        永远命中不到 → 每条 query 都新建 session、丢上下文。
-        """
-        if str(channel_id or "") not in self._sticky_channel_state_types:
-            return
-        self._pending_alloc_state_key[msg.id] = self._get_channel_state_key(
-            str(channel_id or ""), msg.session_id
-        )
-
-    async def _ensure_inbound_session(self, msg: "Message") -> None:
-        """受控通道入站无 session 时为它分配一个，并写回入站所属的状态。"""
-        channel_type = self._resolve_control_channel_type(msg)
-        if channel_type not in self._control_channel_types:
-            return
-        if str(msg.session_id or "").strip():
-            return
-        key = self._pending_alloc_state_key.pop(msg.id, "")
-        state = self._channel_states.get(key) if key else None
-        if state is None:
-            state = self.get_or_create_channel_state(msg)
-        msg.session_id = await self._allocate_channel_session(msg, state)
-        # 兼容旧行为：同一次分配也留一份 channel 级状态（cancel/disconnect 的
-        # mode 兜底按 channel_id 键读取）。
-        self._channel_states.setdefault(channel_type, state)
-
     async def _resolve_external_channel_session(self, msg: "Message") -> None:
-        """Map A2A protocol IDs onto AgentServer-owned product Sessions.
-
-        SSH is AgentOS relay-only and must not allocate a jiuwenswarm Session.
-        """
         channel_id = str(msg.channel_id or "").strip()
         external_id = str(msg.session_id or "").strip()
         if channel_id != "a2a" or not external_id:
+            return
+        decide = getattr(self, "_decide_channel_session", None)
+        if callable(decide):
+            msg.session_id = await decide(msg, "alias")
             return
         key = (channel_id, external_id)
         resolved = self._external_session_aliases.get(key)
@@ -1683,15 +1864,15 @@ class MessageHandler(ABC):
                 resolved = self._external_session_aliases.get(key)
                 if resolved is None:
                     raw_mode = str((msg.params or {}).get("mode") or "agent")
-                    # 与 /mode 分发同源：旧 canonical 先经 deprecate_mode 映射到
-                    # 新 canonical 再构造 ChannelMode，否则 a2a 通道的旧值（如
-                    # agent.fast / team.plan）会被原样解析成 ValueError 兜底为
-                    # AGENT，丢失原有语义。
                     mode = channel_mode_from_str(raw_mode)
                     resolved = await self._allocate_channel_session(
-                        msg, ChannelControlState(mode=mode)
+                        msg, ChannelControlState(mode=mode),
                     )
-                    self._bind_external_alias(key, resolved)
+                    bind_external = getattr(self, "_bind_external_alias", None)
+                    if callable(bind_external):
+                        bind_external(key, resolved)
+                    else:
+                        self._external_session_aliases[key] = resolved
         metadata = dict(msg.metadata or {})
         metadata.setdefault("external_session_id", external_id)
         msg.metadata = metadata
@@ -1796,6 +1977,7 @@ class MessageHandler(ABC):
         self._stream_team_ids.pop(rid, None)
         self._stream_metadata.pop(rid, None)
         self._stream_processing_finished.discard(rid)
+        self._push_terminal_streams.discard(rid)
         self._stream_user_ids.pop(rid, None)
         self._stream_emits_processing_status.pop(rid, None)
         self._stream_methods.pop(rid, None)
@@ -2112,7 +2294,7 @@ class MessageHandler(ABC):
         # 即使网关侧已无活跃流式拉取任务（例如 Agent 正在执行 shell/工具），也必须通知 AgentServer，
         # 否则仅断开 CLI WebSocket 无法停止已派发的工作。
 
-        # 从 msg.params（已被 _apply_channel_state 注入 mode）或 channel_states
+        # 从 msg.params（已被会话绑定注入 mode）或 channel_states
         # 获取 mode 信息，注入到 cancel params 以确保 AgentServer 找到正确的 agent
         cancel_params = {
             "intent": "cancel",
@@ -2120,7 +2302,7 @@ class MessageHandler(ABC):
         }
         cancel_mode = None
         if isinstance(msg.params, dict) and msg.params.get("mode"):
-            # _apply_channel_state 已将 mode 写入 msg.params
+            # 会话绑定已将 mode 写入 msg.params
             cancel_mode = msg.params["mode"]
         else:
             # 回退到 channel_states（按被 cancel 的 session，而非触发消息的 session）
@@ -2727,7 +2909,7 @@ class MessageHandler(ABC):
             old_sid = state.session_id
             try:
                 state.session_id = None
-                new_sid = await self._allocate_channel_session(msg, state)
+                new_sid = await self._decide_channel_session(msg, "create", state)
             except Exception:  # noqa: BLE001
                 state.session_id = old_sid
                 logger.exception(
@@ -2758,8 +2940,9 @@ class MessageHandler(ABC):
             old_sid = state.session_id
             try:
                 state.session_id = None
-                new_sid = await self._allocate_channel_session(
+                new_sid = await self._decide_channel_session(
                     msg,
+                    "create",
                     state,
                     persist_session=True,
                 )
@@ -2784,6 +2967,9 @@ class MessageHandler(ABC):
             msg.session_id = new_sid
             msg.params = dict(msg.params or {})
             msg.params["query"] = task
+            msg.params.setdefault("mode", state.mode.value)
+            if (msg.metadata or {}).get("member_name"):
+                msg.params["mode"] = "team"
             if "content" in msg.params:
                 msg.params["content"] = task
             msg.metadata = dict(msg.metadata or {})
@@ -3321,48 +3507,6 @@ class MessageHandler(ABC):
                 {"error": f"回退失败：{exc}"},
             )
 
-    def _apply_channel_state(self, msg: "Message") -> None:
-        """将当前 Channel 的控制状态应用到消息上（session_id / mode）."""
-        channel_type = self._resolve_control_channel_type(msg)
-        if channel_type not in self._control_channel_types:
-            return
-
-        # V2: 若 resolve_member_by_user 已识别为 team 成员（metadata 含 member_name），
-        # 则 session_id 和 mode 已由 handle_message 正确设置，不覆盖。
-        if isinstance(msg.metadata, dict) and msg.metadata.get("member_name"):
-            # 确保 mode=team，否则 AgentServer 不会走 process_team_message_stream
-            if msg.params is None:
-                msg.params = {}
-            if isinstance(msg.params, dict):
-                msg.params["mode"] = "team"
-            return
-
-        state = self.get_or_create_channel_state(msg)
-
-        # 仅 _session_map_channel_types 中的通道族使用 SessionMap；其它受控通道仍按 config/state 与入站 session_id。
-        cid = str(getattr(msg, "channel_id", "") or "")
-        identity_key = self._extract_identity_tuple(msg)
-        if identity_key and self._channel_id_matches_session_map_types(cid):
-            sid = self._session_map.find_session_id(*identity_key)
-            if sid:
-                state.session_id = sid
-                msg.session_id = sid
-            else:
-                msg.session_id = None
-        elif state.session_id:
-            msg.session_id = state.session_id
-        else:
-            # 受控通道且状态里没有正式会话：先记住本次状态键（此刻 msg.session_id 仍是
-            # 入站逻辑会话 id），_ensure_inbound_session 分配后写回同一状态复用。
-            self._remember_alloc_state_key(msg, cid)
-            msg.session_id = None
-
-        # 将 mode 写入 params，后续 E2A / Agent 侧从 params["mode"] 读取
-        if msg.params is None:
-            msg.params = {}
-        if isinstance(msg.params, dict):
-            msg.params.setdefault("mode", state.mode.value)
-
     # ---------- user_messages ----------
 
     def is_user_queue_full(self) -> bool:
@@ -3494,28 +3638,6 @@ class MessageHandler(ABC):
             not ChannelMode.is_team_mode(mode)
             for mode in self._iter_active_stream_modes()
         )
-
-    def active_chat_request_ids(self) -> frozenset[str]:
-        """Request ids of the user chat tasks this gateway is still running (read-only)."""
-        return frozenset(
-            [rid for rid in self._stream_modes if self._is_chat_stream(rid)]
-            + [*self._active_chat_tasks]
-        )
-
-    def active_non_team_modes(self) -> list[tuple[str, str]]:
-        """非 team 活跃对话任务的 (request_id, mode) 明细（只读，调试/日志用）。
-
-        口径与 ``_iter_active_stream_modes`` 一致，再按 team 排除。
-        供保存锁拒绝日志定位“是哪个 rid 让运行态误判为 true”。
-        """
-        result: list[tuple[str, str]] = []
-        for rid, mode in self._stream_modes.items():
-            if self._is_chat_stream(rid) and not ChannelMode.is_team_mode(mode):
-                result.append((rid, mode))
-        for rid, mode in self._active_chat_tasks.items():
-            if not ChannelMode.is_team_mode(mode):
-                result.append((rid, mode))
-        return result
 
     async def _broadcast_task_global_running(self) -> None:
         """向所有 web ws 客户端广播当前全局运行态快照（task.global_running）。
@@ -3657,6 +3779,91 @@ class MessageHandler(ABC):
             return
         attach_message_trace(msg, owner)
 
+    #: 进入出站去重的状态帧事件类型。两者共用上游会话投影 revision，
+    #: 因此可以放在同一水位里比较；key 里带事件类型，不影响其它 revision 空间。
+    _STATUS_FRAME_EVENTS = frozenset({"chat.processing_status", "runtime.snapshot"})
+
+    def _admit_status_frame(self, msg: "Message") -> bool:
+        """判断一条出站帧是否值得发布（只对状态帧生效）。
+
+        返回 False 表示这条帧是上游重发或同一 request 的重复终态，应直接丢弃。
+        非状态帧一律放行，且不产生任何状态，保证其它事件的行为不受影响。
+
+        判定分两层：
+        - revision 单调门：同一 (事件, session, app 作用域) 只放行更高的会话投影
+          revision。缺失或非法的 revision 放行且不推进水位——team / 专家团 /
+          auto_harness / heartbeat / mailbox / cron 的帧本来就不带这个字段，伪造
+          水位会把随后到达的真实帧挡住。
+        - 权威终态去重：上游一轮内可能产生多条 (state, reason) 不同的终态帧，
+          revision 各不相同，单调门拦不住；但它们对追加型消费方完全是噪音。
+          裸 false（is_processing=False 但 is_complete 不为 True）不参与，它表示
+          「单个执行结束」，team 并行成员各自结束都会发一条。同一 request 重新
+          变忙（续跑/补问/team 常驻流新一轮）时撤销登记，新一轮终态照常放行。
+
+        只投给 Web 消费方的状态帧（channel_id=web 且无 fan_out_targets）不做
+        进程级裁决：Web 客户端自带 revision 单调门，且上游 Front 的恢复回放
+        只对 channel_id=web 触发，入队前吞掉同 revision 重放会堵死恢复通道。
+        """
+        # 出站帧构造方包含 SimpleNamespace 等桩对象，可能没有 payload 属性；
+        # 缺属性或非 dict 一律按非状态帧放行，与其它事件的行为保持一致。
+        payload = getattr(msg, "payload", None)
+        if not isinstance(payload, dict):
+            return True
+        event_type = payload.get("event_type")
+        if event_type not in self._STATUS_FRAME_EVENTS:
+            return True
+        metadata = getattr(msg, "metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        if getattr(msg, "channel_id", "") == "web" and not metadata.get("fan_out_targets"):
+            return True
+        try:
+            session_id = str(msg.session_id or payload.get("session_id") or "")
+            # 同一 session 会 fan-out 到多个渠道 / 多个飞书 app，也可能同时投给
+            # 会话主链路与 session_live 旁路订阅，分区键必须带上投递作用域，
+            # 否则先到的投递会挡掉后到投递的同一 revision 终态。
+            app_scope = msg.app_id or msg.channel_id or ""
+            delivery_scope = str(metadata.get("delivery_scope") or "")
+            if delivery_scope:
+                app_scope = f"{app_scope}\0{delivery_scope}"
+            revision = read_revision(payload, metadata)
+            if not self._status_frame_watermark.admit(
+                ("status", event_type, session_id, app_scope), revision,
+            ):
+                logger.debug(
+                    "[MessageHandler] 丢弃重复状态帧: event=%s request_id=%s session_id=%s "
+                    "app_scope=%s revision=%s",
+                    event_type, msg.id, session_id, app_scope, revision,
+                )
+                return False
+            # 只认帧里显式携带的 request_id：cron 的 team idle 补帧没有这个字段，
+            # 拿 msg.id 兜底会把「cron-status-<run_id>」纳入终态去重，改变
+            # cron 收尾帧的既有语义。
+            request_id = str(payload.get("request_id") or "")
+            terminal_key = (
+                f"{session_id}\0{request_id}\0{app_scope}"
+                if request_id and session_id
+                else ""
+            )
+            if terminal_key and payload.get("is_processing") is False and payload.get("is_complete") is True:
+                if self._status_terminal_requests.is_duplicate(terminal_key):
+                    logger.debug(
+                        "[MessageHandler] 丢弃重复权威终态: request_id=%s session_id=%s "
+                        "app_scope=%s",
+                        request_id, session_id, app_scope,
+                    )
+                    return False
+            elif terminal_key and payload.get("is_processing") is True:
+                # 同一 request 跨轮复用（Worker 持久执行 / pause→resume / team 常驻流）：
+                # 重新变忙说明上一轮已收口，撤销终态登记，让新一轮终态放行。
+                self._status_terminal_requests.forget(terminal_key)
+        except Exception:  # pylint: disable=broad-exception-caught
+            # 判定失败不能吞帧：退回纯透传语义并留下告警。
+            logger.warning(
+                "[MessageHandler] 状态帧去重判定失败，按放行处理: id=%s", msg.id, exc_info=True,
+            )
+        return True
+
     async def publish_robot_messages(
         self, msg: "Message", *, should_publish: Callable[[], bool] | None = None,
     ) -> bool:
@@ -3668,6 +3875,8 @@ class MessageHandler(ABC):
             except Exception:
                 logger.exception("Outbound pipeline error, message queued without routing")
         if should_publish is not None and not should_publish():
+            return False
+        if not self._admit_status_frame(msg):
             return False
         self._attach_derived_response_owner(msg)
         msg = queue_response_trace(msg)
@@ -3682,6 +3891,8 @@ class MessageHandler(ABC):
 
     def publish_robot_messages_nowait(self, msg: "Message") -> None:
         """将 Agent 响应放入 robot_messages 队列（同步）."""
+        if not self._admit_status_frame(msg):
+            return
         self._attach_derived_response_owner(msg)
         msg = queue_response_trace(msg)
         if getattr(self, "_trace_dispatch_stopped", False):
@@ -4462,6 +4673,7 @@ class MessageHandler(ABC):
         if isinstance(chunk.payload, dict):
             if chunk.channel_id == "web" and chunk.payload.get("event_type") == "chat.processing_status":
                 self._web_status.observe(rid, session_id, chunk.payload, wmd)
+            self._note_push_processing_terminal(rid, chunk.payload)
             self._maybe_release_team_busy_affinity(session_id, chunk.payload)
         logger.debug(
             "[MessageHandler] server_push 已写入 robot_messages: request_id=%s channel_id=%s app_id=%s",
@@ -5222,6 +5434,37 @@ class MessageHandler(ABC):
             self._stream_processing_finished.add(chunk.request_id)
         self._maybe_release_team_busy_affinity(session_id, payload)
         return True
+
+    def _note_push_processing_terminal(self, request_id: str, payload: Any) -> None:
+        """Record a terminal that the server_push path already published for a stream.
+
+        ``_process_stream_impl`` decides whether to synthesise a last
+        ``is_processing=false`` from a local flag that only covers chunks read
+        by its own ``async for`` loop. Terminals delivered over server_push
+        never pass through that loop, so without this the finally block adds a
+        second identical terminal after the round is already complete - one
+        extra "已完成" bubble per conversation for append-only channels.
+
+        Only frames that belong to a stream this handler is tracking are
+        recorded: Supervisor recovery frames carry the execution id in
+        ``request_id``, and treating that as a stream id would suppress the
+        real stream's own terminal.
+        """
+        if not isinstance(payload, dict):
+            return
+        rid = str(request_id or "")
+        if not rid or rid not in self._stream_tasks:
+            return
+        if payload.get("event_type") != "chat.processing_status":
+            return
+        if payload.get("is_processing") is not False:
+            return
+        # 与 _maybe_release_team_busy_affinity / owner_round_terminal 同口径：
+        # 只有权威终态（is_complete=True 且不是等待用户输入的暂停帧）才算本流
+        # 已下发终态；裸 false / 暂停帧登记进来会吞掉 finally 本该补发的收尾 false。
+        if payload.get("is_complete") is not True or payload.get("awaiting_user_input") is True:
+            return
+        self._push_terminal_streams.add(rid)
 
     def _maybe_release_team_busy_affinity(
         self,
@@ -6081,14 +6324,7 @@ class MessageHandler(ABC):
             await asyncio.gather(*tasks, return_exceptions=True)
 
     def _message_normalize_context(self, msg: "Message"):
-        user_id = str(getattr(msg, "user_id", "") or "").strip()
-        return BusinessContext(
-            protocol=self._resolve_control_channel_type(msg) or "unknown",
-            phase="message_normalize",
-            session_id=msg.session_id,
-            principal_id=user_id or None,
-            provenance="authenticated" if user_id else "anonymous",
-        )
+        return self._message_business_context(msg, "message_normalize")
 
     @staticmethod
     def _chat_inbound_payload(params: dict) -> Any:
@@ -6483,10 +6719,22 @@ class MessageHandler(ABC):
                     # 该消息仅用于修改 session/mode，已给 Channel 回复提示，不再转发给 Agent
                     continue
 
-                # 将当前 Channel 的控制状态应用到消息上
+                # 解析外部渠道会话；受控通道按绑定决策解析会话与 mode，
+                # persist 首条消息沿用 /persist 已写入的新会话与 mode。
+                inbound_session_id = msg.session_id
                 await self._resolve_external_channel_session(msg)
-                self._apply_channel_state(msg)
-                await self._ensure_inbound_session(msg)
+                if (
+                    self._resolve_control_channel_type(msg) in self._control_channel_types
+                    and not (msg.metadata or {}).get("persist_session_first_task")
+                ):
+                    msg.session_id = await self._decide_channel_session(msg, "inbound")
+
+                # A single-agent cancel is waiting on AgentServer in the
+                # background. Hold only this session's later messages so the
+                # forward loop can still dispatch other sessions.
+                if self._defer_until_pending_session_cancel(msg, inbound_session_id):
+                    handed_off = True
+                    continue
 
                 # IM chat.send has no steer control. A message that arrives
                 # while this Session is processing joins that turn instead of
@@ -6510,7 +6758,7 @@ class MessageHandler(ABC):
                     msg.params["input_mode"] = resolve_session_input_mode(msg.params).value
                     msg.params.pop("runtime_mode", None)
 
-                # mode is only known after _apply_channel_state, so the team/PTC
+                # mode is only known after session binding, so the team/PTC
                 # guards (unknown mode / non-streaming) refuse here —
                 # before GodView registration, which would otherwise subscribe
                 # for a round that never runs.
@@ -6527,7 +6775,7 @@ class MessageHandler(ABC):
                     await self._reject_non_stream_ptc_send(msg)
                     continue
 
-                # V2: _apply_channel_state has resolved msg.session_id to the real team
+                # V2: session binding has resolved msg.session_id to the real team
                 # session_id and injected params.mode; register GodView now so it lands
                 # under the same session team-event dispatch uses.
                 await self._maybe_register_godview(msg)
@@ -6677,30 +6925,12 @@ class MessageHandler(ABC):
                 supplement_attachments,
             )
         elif intent == "cancel":
-            # Await AgentServer's actual result for the command response.
-            # ACP prompts finish locally before that response; their cancelled
-            # result does not confirm AgentServer termination.
+            # The real AgentServer result still has to reach the requester.
+            # Waiting for it on the forward loop blocks every other session,
+            # so the wait runs in the background and the loop continues.
             # 先推 success=True 会让 UI 以为已停，但亲和漂走时实际
             # killed=0；等真实结果再反馈（含 ws_id 寻址）。
-            try:
-                cancel_ok = await self._cancel_agent_work_for_session(
-                    msg,
-                    msg.session_id,
-                    channel_id=(
-                        msg.channel_id
-                        if msg.channel_id == _ACP_CHANNEL_ID
-                        else None
-                    ),
-                    agent_notify="await",
-                )
-            except Exception as exc:
-                _audit_chat_interrupt(msg, success=False, message=str(exc))
-                raise
-            _audit_chat_interrupt(
-                msg,
-                success=bool(cancel_ok),
-                message="intent=cancel",
-            )
+            self._start_session_cancel_task(msg)
         elif intent in ("pause", "resume"):
             await self._handle_chat_pause_resume(msg, intent)
 
@@ -7205,6 +7435,11 @@ class MessageHandler(ABC):
             # 卡在最后一次广播值（通常为 True），仅靠重连自愈。
             registered_task = self._stream_tasks.get(rid)
             owns_tracking = registered_task is None or registered_task is asyncio.current_task()
+            #
+            # 补发判定必须在 pop 之前取值：_pop_stream_tracking() 会 discard 掉
+            # _push_terminal_streams，晚读恒为假，server_push 路径已下发的终态
+            # 就又会被补发一条。
+            push_terminal_published = rid in self._push_terminal_streams
             if owns_tracking:
                 await self._pop_stream_tracking_and_broadcast([rid])
             if session_id is not None and session_id not in self._stream_sessions.values():
@@ -7212,19 +7447,23 @@ class MessageHandler(ABC):
                 self._evolution_approval.clear_session_in_progress(session_id)
             # EOF, cancellation and transport errors only end this request.
             # Web chat recovers missing revisions independently of stream cleanup.
+            # 补发判定要把 server_push 路径已直接发布的终态也算上，否则追加型渠道
+            # 会为本轮再收到一条重复的「已完成」（见 _note_push_processing_terminal）。
+            already_terminal = has_processing_status_false or push_terminal_published
             _will_broadcast = (
                 owns_tracking
                 and not agent_session_status
                 and asyncio.current_task() not in self._pausing_consumers
                 and emit_processing_status
-                and not has_processing_status_false
+                and not already_terminal
                 and (bool(stream_route) or not self._session_has_streams_blocking_processing_false(session_id))
             )
             logger.debug(
                 "[task.global_running] stream 退出: rid=%s cancelled=%s emit=%s "
-                "has_status_false=%s remaining_stream=%d remaining_chat=%d "
+                "has_status_false=%s push_terminal=%s remaining_stream=%d remaining_chat=%d "
                 "will_broadcast_processing_status=%s",
                 rid, cancelled, emit_processing_status, has_processing_status_false,
+                push_terminal_published,
                 len(self._stream_modes), len(self._active_chat_tasks),
                 _will_broadcast,
             )
@@ -7234,6 +7473,8 @@ class MessageHandler(ABC):
             )
             # Legacy channels such as TUI still settle on cancellation without
             # waiting for interrupt_result, unless another owner is running.
+            # 补发依据：本循环读到的 chunk 里的 processing_status=false，或
+            # server_push 路径直接发布的终态（见 _note_push_processing_terminal）。
             if _will_broadcast:
                 def still_idle() -> bool:
                     return not self._session_has_streams_blocking_processing_false(session_id)
@@ -7396,6 +7637,137 @@ class MessageHandler(ABC):
         self._fire_and_forget_tasks.add(task)
         task.add_done_callback(self._fire_and_forget_tasks.discard)
         return task
+
+    def _defer_until_pending_session_cancel(
+        self,
+        msg: "Message",
+        inbound_session_id: str | None,
+    ) -> bool:
+        """Park a same-session message until its in-flight cancel finishes."""
+        session_id = str(getattr(msg, "session_id", None) or "").strip()
+        if not session_id:
+            return False
+        pending = self._pending_session_cancels.get(session_id)
+        deferred = self._session_cancel_deferred.get(session_id)
+        cancel_running = pending is not None and not pending.done()
+        # Keep later messages behind anything already deferred. Cancel completion
+        # clears the pending task before flush republishes those earlier messages.
+        if not cancel_running and not deferred:
+            return False
+        self._session_cancel_deferred.setdefault(session_id, []).append(
+            (msg, inbound_session_id)
+        )
+        self._ensure_session_cancel_flush(session_id, pending)
+        return True
+
+    def _ensure_session_cancel_flush(
+        self,
+        session_id: str,
+        pending: asyncio.Task | None,
+    ) -> None:
+        """Start one flush task for a session that still has deferred messages."""
+        waiter = self._session_cancel_waiters.get(session_id)
+        if waiter is not None and not waiter.done():
+            return
+        task = asyncio.create_task(
+            self._flush_session_cancel_deferred(session_id, pending),
+            name=f"gw-cancel-defer-{session_id[:24]}",
+        )
+        self._session_cancel_waiters[session_id] = task
+        self._fire_and_forget_tasks.add(task)
+        task.add_done_callback(self._fire_and_forget_tasks.discard)
+
+    async def _flush_session_cancel_deferred(
+        self,
+        session_id: str,
+        pending: asyncio.Task | None,
+    ) -> None:
+        """Requeue messages that arrived while this session's cancel was running."""
+        try:
+            if pending is not None:
+                await asyncio.gather(pending, return_exceptions=True)
+            while True:
+                queued = self._session_cancel_deferred.pop(session_id, [])
+                if not queued:
+                    break
+                for item, inbound_session_id in queued:
+                    # Channel resolution already rewrote session_id. Restore the
+                    # inbound id so the next loop pass looks up the same state.
+                    item.session_id = inbound_session_id
+                    await self.publish_user_messages(item)
+        finally:
+            current = self._session_cancel_waiters.get(session_id)
+            if current is asyncio.current_task():
+                self._session_cancel_waiters.pop(session_id, None)
+                if self._session_cancel_deferred.get(session_id):
+                    self._ensure_session_cancel_flush(session_id, None)
+
+    def _start_session_cancel_task(self, msg: "Message") -> asyncio.Task:
+        """Cancel one session without holding the shared forward loop."""
+        operation = current_request_trace()
+        if operation is not None and not operation.finished:
+            operation.retain_delivery()
+        else:
+            operation = None
+        try:
+            task = asyncio.create_task(
+                self._run_session_cancel(msg),
+                name=f"gw-session-cancel-{str(msg.session_id or '')[:24]}",
+            )
+        except BaseException:
+            if operation is not None:
+                operation.release_delivery(reason="task_start_failed")
+            raise
+        session_id = str(msg.session_id or "").strip()
+        if session_id:
+            self._pending_session_cancels[session_id] = task
+
+            def release_cancel(done: asyncio.Task) -> None:
+                if self._pending_session_cancels.get(session_id) is done:
+                    self._pending_session_cancels.pop(session_id, None)
+
+            task.add_done_callback(release_cancel)
+        if operation is not None:
+            task.add_done_callback(lambda done: operation.release_delivery(
+                reason="task_cancelled" if done.cancelled() else "",
+            ))
+        self._fire_and_forget_tasks.add(task)
+        task.add_done_callback(self._fire_and_forget_tasks.discard)
+        return task
+
+    async def _run_session_cancel(self, msg: "Message") -> None:
+        """Wait for the real cancel result and publish it to the requester."""
+        try:
+            cancel_ok = await self._cancel_agent_work_for_session(
+                msg,
+                msg.session_id,
+                channel_id=(
+                    msg.channel_id
+                    if msg.channel_id == _ACP_CHANNEL_ID
+                    else None
+                ),
+                agent_notify="await",
+            )
+        except Exception as exc:
+            _audit_chat_interrupt(msg, success=False, message=str(exc))
+            logger.exception(
+                "[MessageHandler] session cancel failed: id=%s session_id=%s",
+                msg.id,
+                msg.session_id,
+            )
+            try:
+                await self.publish_robot_messages(self._build_error_out_message(msg, exc))
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "[MessageHandler] failed to publish session cancel error: id=%s",
+                    msg.id,
+                )
+            return
+        _audit_chat_interrupt(
+            msg,
+            success=bool(cancel_ok),
+            message="intent=cancel",
+        )
 
     def _start_pause_task(
         self,
@@ -7863,6 +8235,11 @@ class MessageHandler(ABC):
         self._stream_team_ids.clear()
         self._stream_metadata.clear()
         self._stream_processing_finished.clear()
+        self._push_terminal_streams.clear()
+        # 出站状态帧去重的两张表是进程内投影，停机后必须与新进程一致地重来，
+        # 否则单例复用会把上一轮的 revision 水位带进下一轮。
+        self._status_frame_watermark.clear()
+        self._status_terminal_requests.clear()
         self._stream_user_ids.clear()
         self._stream_emits_processing_status.clear()
         self._stream_methods.clear()
@@ -7896,9 +8273,6 @@ class MessageHandler(ABC):
         # 在飞的 host 请求等不到 SESSION_REQUEST_COMPLETED_EVENT（:4078 是它唯一的
         # 弹出点），停机后这些 request_id 再也不会命中，留着只是残留。
         self._awaiting_host_completion.clear()
-        # _pending_alloc_state_key 故意不清：它在同一个处理流程内 :1380 写入、
-        # :1391 弹出成对使用，只有停机恰好打断两者之间才会留一条；而清空会让
-        # 该流程后续读到空串，反而改变行为，收益与风险不成比例。
 
         # 取消转发循环
         if self._forward_task is not None:

@@ -180,14 +180,14 @@ async def test_tui_connection_uses_gate_identity(
 
 
 @pytest.mark.asyncio
-async def test_acp_connection_keeps_its_pre_gate_identity_path():
+async def test_acp_connection_ignores_client_declared_identity():
     server = _server()
     ws = _Socket("/acp?user_id=carol", {"X-User-Id": "bob"})
 
     await server._connection_handler(ws)
 
-    # ACP does not go through the TUI gate and does not project routing scope.
-    assert ws._gateway_user_id == "bob"
+    # ACP 不经过 TUI 门禁，身份只取连接业务决策结果，不信任客户端声明的 Header/query。
+    assert ws._gateway_user_id is None
     assert not hasattr(ws, "_web_routing")
 
 

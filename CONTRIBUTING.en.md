@@ -20,7 +20,7 @@ Submit on [GitCode Issues](https://gitcode.com/openJiuwen/agent-gateway/issues) 
 | Feature Request | Use case, expected outcome, alternatives |
 | Documentation | Missing, incorrect, or improvable documentation |
 
-A bug report should include the gateway version, OS and Python version, reproduction commands, and relevant logs (`<root>/agent/.logs/`).
+A bug report should include the gateway version, OS and Python version, reproduction commands, and relevant logs (`<root>/logs/gateway/`).
 
 ## Submitting Pull Requests
 

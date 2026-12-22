@@ -46,6 +46,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261208_2134_enterprise-models-catalog](channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
@@ -91,6 +92,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
 <a id="module-cron"></a>
 
@@ -102,6 +104,7 @@ generated: true
 | [B_20261204_1517_workspace_result_push_retry](cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
 | [B_20261215_1553_parallel-swarmflow-round](cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261219_1749_cron-redis-publisher](cron/B_20261219_1749_cron-redis-publisher.md) | B | 定时任务直播的 Redis 发布任务在排空后退出 | mingo007 | 无独立 D：仅调整进程内串行发布任务的生命周期，不改变订阅接口和 Redis 协议。 |
+| [B_20261221_2130_cron-default-project-update](cron/B_20261221_2130_cron-default-project-update.md) | B | 默认项目下的定时任务编辑后无法保存 | zhuyutong | 无独立 D：修复默认项目回传时的校验错误，沿用既有接口和存储格式。 |
 
 <a id="module-enterprise-config-effective"></a>
 
@@ -134,6 +137,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261202_1401_standalone-enable-result](extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
+| [B_20261221_1623_theme-surface-slots](extensions_v2/B_20261221_1623_theme-surface-slots.md) | B | 外观包无法设置侧栏、悬停和对话气泡的颜色 | Song Haoran | 无独立 D：在 S_08 已有的 tokens 白名单上增加变量，配色部件与快照格式不变；产品取舍记录在本文。 |
 
 <a id="module-hooks"></a>
 
@@ -151,6 +155,7 @@ generated: true
 |---|---|---|---|---|
 | [B_20261203_0953_execution-completion-marker](message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
 | [B_20261207_1444_team-pause-stream-scope](message_handler/B_20261207_1444_team-pause-stream-scope.md) | B | 团队暂停被拒或回包迟到时误撤接收流 | Yoggaboomin | 无独立 D：按任务中已确认的修复方案落实，沿用现有暂停事件与协议。 |
+| [B_20261217_0823_duplicate-processing-status](message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](../designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 
 <a id="module-southbound-data"></a>
 
@@ -159,6 +164,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261209_1436_enterprise_export_download](channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
+| [B_20261221_1122_team-catalog-quota-deleted-session](southbound/B_20261221_1122_team-catalog-quota-deleted-session.md) | B | 企业版团队目录态 team.list 被网关亲和号带入会话分支 | zmingh | 无独立 D：无独立 D，跨两仓定点修复；Worker 侧分发与生命周期守卫见 jiuwenswarm B_20261221_1122_team-catalog-quota-deleted-session。 |
 
 <a id="module-southbound-orchestration"></a>
 
@@ -167,3 +173,4 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1027_agent-image-not-found](southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
+| [B_20261221_1734_afs-workspace-affinity](southbound/B_20261221_1734_afs-workspace-affinity.md) | B | AFS 工作区软链接解析后 ADX 跳过归属查询 | linkuan | 无独立 D：按 Issue 464 恢复 ADX 已有的工作区路径约定。 |

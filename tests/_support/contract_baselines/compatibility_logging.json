@@ -1,10 +1,10 @@
 {
   "log_files": [
-    "logs/agent/agent_server.log",
-    "logs/agent/channel.log",
-    "logs/agent/full.log",
-    "logs/agent/gateway.log",
-    "logs/agent/permissions.log"
+    "logs/gateway/agent_gateway/agent_server.log",
+    "logs/gateway/agent_gateway/channel.log",
+    "logs/gateway/agent_gateway/full.log",
+    "logs/gateway/agent_gateway/gateway.log",
+    "logs/gateway/agent_gateway/permissions.log"
   ],
   "logger_routes": {
     "agent_gateway.channel_manager.web": {
@@ -14,7 +14,7 @@
     "gateway": {
       "console": true,
       "files": [
-        "logs/agent/gateway.log"
+        "logs/gateway/agent_gateway/gateway.log"
       ]
     }
   },

@@ -32,6 +32,8 @@ class RecordingClient:
         self.envelopes.append(env)
         if env.method == "session.create":
             payload = {"session_id": "host-session"}
+        elif env.method == "session.delete":
+            payload = {"success": True}
         elif env.method == "history.get":
             payload = {"messages": [{"page": env.params["page_idx"]}], "total_pages": 2}
         elif env.method == "chat.interrupt":
@@ -90,12 +92,15 @@ async def test_all_ag_ui_operations_share_the_verified_identity(channel, monkeyp
     chunks = [chunk async for chunk in backend.stream(principal, sid, "execution-id", params)]
     assert chunks == [{"event_type": "keepalive"}]
     assert await backend.cancel(principal, sid, "execution-id")
+    await backend.delete(principal, sid)
 
     envelopes = channel.ag_ui_agent_client.envelopes
     assert [e.method for e in envelopes] == [
         "session.create", "history.get", "history.get", "session.get_metadata", "chat.send", "chat.interrupt",
+        "session.delete",
     ]
-    create, _, _, lookup, stream, cancel = envelopes
+    create, _, _, lookup, stream, cancel, delete = envelopes
+    assert delete.params == {"session_id": sid}
     assert create.session_id is None and create.params == {"create_token": "stable-create-token"}
     assert all(e.session_id == sid and "create_token" not in e.params for e in envelopes[1:])
     assert lookup.channel == "gateway" and lookup.params == {"session_id": sid, "enable_writeback": False}

@@ -78,13 +78,14 @@ async def test_native_flow_and_next_once(boundary, enabled):
     assert seen == (["gateway.method_route"] * 6 if enabled else [])
 
 
-async def test_rejection_without_side_effects(boundary):
+@pytest.mark.parametrize("stage", ["gateway.method_route", "gateway.authorization_decide"])
+async def test_rejection_without_side_effects(boundary, stage):
     b = boundary
 
     async def deny(event, ops, next_handler):
         return Rejected("USER_DENIED", "denied")
 
-    b.bus.register_event_handler("gateway.method_route", deny, {})
+    b.bus.register_event_handler(stage, deny, {})
     await b.request("session/prompt")
     assert b.frames == [{"jsonrpc": "2.0", "id": 17, "error": {
         "code": -32000, "message": "denied"}}]
@@ -150,13 +151,16 @@ async def test_invalid_route_shape_rejected(boundary):
 
 
 @pytest.mark.parametrize(("error", "code", "message"), [
-    (ValueError("secret invalid value"), -32602, "Invalid params"),
-    (RuntimeError("secret internal path /tmp/private"), -32603, "Internal gateway error"),
+    (ValueError("secret invalid value"), -32000, "ACP connection decision failed"),
+    (RuntimeError("secret internal path /tmp/private"), -32000, "ACP connection decision failed"),
 ])
 async def test_business_exception_does_not_leak_details(boundary, monkeypatch, error, code, message):
     b = boundary
+    calls = 0
 
     async def boom(*args, **kwargs):
+        nonlocal calls
+        calls += 1
         raise error
 
     monkeypatch.setattr(
@@ -166,3 +170,6 @@ async def test_business_exception_does_not_leak_details(boundary, monkeypatch, e
     assert b.frames[-1]["error"]["code"] == code
     assert b.frames[-1]["error"]["message"] == message
     assert "secret" not in b.frames[-1]["error"]["message"]
+    # 瞬时内部错误不应被缓存为永久拒绝，下一次请求仍需重新判定。
+    await b.request()
+    assert calls == 2

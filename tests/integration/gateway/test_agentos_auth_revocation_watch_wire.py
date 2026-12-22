@@ -24,13 +24,13 @@ import pytest
 import pytest_asyncio
 
 from agent_gateway.common.etcd.client import EtcdError, EtcdJsonClient
-from agent_gateway.extensions.agentos.auth_revocation.event import DELETED_USER_PREFIX
+from agent_gateway.extensions.agentos.auth_revocation.event import DELETION_PREFIX, user_deletion_key
 from agent_gateway.extensions.agentos.auth_revocation.service import RevocationSubscription, SubscriptionState
 from agent_gateway.extensions.agentos.auth_revocation.watch import EtcdRevocationStore
 
-PREFIX = DELETED_USER_PREFIX.decode("utf-8")
+PREFIX = DELETION_PREFIX.decode("utf-8")
 ALICE = "0b9b8f6e-4c1d-4e7a-8f2b-1c3d5e7f9a0b"
-MARK_KEY = f"{PREFIX}alice".encode("utf-8")
+MARK_KEY = user_deletion_key(ALICE)
 FAST = {
     # Short enough to exercise the liveness paths quickly, long enough that a
     # busy CI machine is not mistaken for a silent stream.
@@ -41,7 +41,10 @@ FAST = {
 
 
 def _mark_value() -> bytes:
-    return ALICE.encode("utf-8")
+    # One deletion record, as the management plane publishes it.
+    return json.dumps(
+        {"user_id": ALICE, "user_name": "alice", "scope": "user", "agent_type": ""}
+    ).encode("utf-8")
 
 
 def _b64(raw: bytes) -> str:

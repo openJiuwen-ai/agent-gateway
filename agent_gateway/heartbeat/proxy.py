@@ -85,6 +85,23 @@ class HeartbeatControllerProxy:
             "meta", {}, channel_id="web", session_id="", user_id=user_id
         )
 
+    async def _request_job(
+        self,
+        action: str,
+        job_id: str,
+        *,
+        access_session_id: str | None,
+        user_id: str,
+        **fields: Any,
+    ) -> dict[str, Any]:
+        return await self._request(
+            action,
+            {"job_id": job_id, **fields},
+            channel_id="web",
+            session_id=str(access_session_id or ""),
+            user_id=user_id,
+        )
+
     async def get_job(
         self,
         job_id: str,
@@ -92,12 +109,8 @@ class HeartbeatControllerProxy:
         access_session_id: str | None = None,
         user_id: str = "",
     ) -> dict[str, Any] | None:
-        result = await self._request(
-            "get",
-            {"job_id": job_id},
-            channel_id="web",
-            session_id=str(access_session_id or ""),
-            user_id=user_id,
+        result = await self._request_job(
+            "get", job_id, access_session_id=access_session_id, user_id=user_id
         )
         return result.get("job") if isinstance(result.get("job"), dict) else None
 
@@ -121,12 +134,8 @@ class HeartbeatControllerProxy:
         access_session_id: str | None = None,
         user_id: str = "",
     ) -> dict[str, Any]:
-        result = await self._request(
-            "update",
-            {"job_id": job_id, "patch": patch},
-            channel_id="web",
-            session_id=str(access_session_id or ""),
-            user_id=user_id,
+        result = await self._request_job(
+            "update", job_id, access_session_id=access_session_id, user_id=user_id, patch=patch
         )
         return dict(result.get("job") or {})
 
@@ -137,12 +146,8 @@ class HeartbeatControllerProxy:
         access_session_id: str | None = None,
         user_id: str = "",
     ) -> dict[str, Any]:
-        return await self._request(
-            "delete",
-            {"job_id": job_id},
-            channel_id="web",
-            session_id=str(access_session_id or ""),
-            user_id=user_id,
+        return await self._request_job(
+            "delete", job_id, access_session_id=access_session_id, user_id=user_id
         )
 
     async def toggle_job(
@@ -153,12 +158,8 @@ class HeartbeatControllerProxy:
         access_session_id: str | None = None,
         user_id: str = "",
     ) -> dict[str, Any]:
-        result = await self._request(
-            "toggle",
-            {"job_id": job_id, "enabled": enabled},
-            channel_id="web",
-            session_id=str(access_session_id or ""),
-            user_id=user_id,
+        result = await self._request_job(
+            "toggle", job_id, access_session_id=access_session_id, user_id=user_id, enabled=enabled
         )
         return dict(result.get("job") or {})
 
@@ -170,12 +171,8 @@ class HeartbeatControllerProxy:
         access_session_id: str | None = None,
         user_id: str = "",
     ) -> dict[str, Any]:
-        return await self._request(
-            "preview",
-            {"job_id": job_id, "count": count},
-            channel_id="web",
-            session_id=str(access_session_id or ""),
-            user_id=user_id,
+        return await self._request_job(
+            "preview", job_id, access_session_id=access_session_id, user_id=user_id, count=count
         )
 
     async def run_now(
@@ -186,12 +183,9 @@ class HeartbeatControllerProxy:
         access_session_id: str | None = None,
         user_id: str = "",
     ) -> dict[str, Any]:
-        return await self._request(
-            "run_now",
-            {"job_id": job_id, "reschedule": reschedule},
-            channel_id="web",
-            session_id=str(access_session_id or ""),
-            user_id=user_id,
+        return await self._request_job(
+            "run_now", job_id, access_session_id=access_session_id, user_id=user_id,
+            reschedule=reschedule,
         )
 
     async def cancel_run(
@@ -202,12 +196,9 @@ class HeartbeatControllerProxy:
         access_session_id: str | None = None,
         user_id: str = "",
     ) -> dict[str, Any]:
-        return await self._request(
-            "cancel",
-            {"job_id": job_id, "pause_schedule": pause_schedule},
-            channel_id="web",
-            session_id=str(access_session_id or ""),
-            user_id=user_id,
+        return await self._request_job(
+            "cancel", job_id, access_session_id=access_session_id, user_id=user_id,
+            pause_schedule=pause_schedule,
         )
 
 

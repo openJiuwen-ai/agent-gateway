@@ -950,34 +950,42 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
         return None, 0
 
-    async def _session_rewind(ws, req_id, params, session_id, user_id=None):
-        """session.rewind: E2A → AgentServer（权威写入者），不可达即报错."""
-        from e2a.message import ReqMethod
-
+    async def _resolve_rewind_target(ws, req_id, params, session_id):
+        """校验并解析回退目标（session + turn）；失败时已回 BAD_REQUEST 响应并返回 None。"""
         if not isinstance(params, dict):
             await channel.send_response(
                 ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST"
             )
-            return
+            return None
         target_sid = str(params.get("session_id") or session_id or "").strip()
         turn_index = params.get("turn_index")
         if not target_sid:
             await channel.send_response(
                 ws, req_id, ok=False, error="session_id is required", code="BAD_REQUEST"
             )
-            return
+            return None
         if turn_index is None:
             await channel.send_response(
                 ws, req_id, ok=False, error="turn_index is required", code="BAD_REQUEST"
             )
-            return
+            return None
         try:
             turn_index = int(turn_index)
         except (ValueError, TypeError):
             await channel.send_response(
                 ws, req_id, ok=False, error="turn_index must be an integer", code="BAD_REQUEST"
             )
+            return None
+        return target_sid, turn_index
+
+    async def _session_rewind(ws, req_id, params, session_id, user_id=None):
+        """session.rewind: E2A → AgentServer（权威写入者），不可达即报错."""
+        from e2a.message import ReqMethod
+
+        target = await _resolve_rewind_target(ws, req_id, params, session_id)
+        if target is None:
             return
+        target_sid, turn_index = target
 
         await _forward_rewind_e2a(
             ForwardRewindE2AParams(
@@ -1013,30 +1021,10 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         """session.rewind_and_restore: E2A → AgentServer（权威写入者），不可达即报错."""
         from e2a.message import ReqMethod
 
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST"
-            )
+        target = await _resolve_rewind_target(ws, req_id, params, session_id)
+        if target is None:
             return
-        target_sid = str(params.get("session_id") or session_id or "").strip()
-        turn_index = params.get("turn_index")
-        if not target_sid:
-            await channel.send_response(
-                ws, req_id, ok=False, error="session_id is required", code="BAD_REQUEST"
-            )
-            return
-        if turn_index is None:
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index is required", code="BAD_REQUEST"
-            )
-            return
-        try:
-            turn_index = int(turn_index)
-        except (ValueError, TypeError):
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index must be an integer", code="BAD_REQUEST"
-            )
-            return
+        target_sid, turn_index = target
 
         await _forward_rewind_e2a(
             ForwardRewindE2AParams(
@@ -1054,30 +1042,10 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         """session.restore_files: 仅恢复文件，不截断对话；不可达即报错."""
         from e2a.message import ReqMethod
 
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST"
-            )
+        target = await _resolve_rewind_target(ws, req_id, params, session_id)
+        if target is None:
             return
-        target_sid = str(params.get("session_id") or session_id or "").strip()
-        turn_index = params.get("turn_index")
-        if not target_sid:
-            await channel.send_response(
-                ws, req_id, ok=False, error="session_id is required", code="BAD_REQUEST"
-            )
-            return
-        if turn_index is None:
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index is required", code="BAD_REQUEST"
-            )
-            return
-        try:
-            turn_index = int(turn_index)
-        except (ValueError, TypeError):
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index must be an integer", code="BAD_REQUEST"
-            )
-            return
+        target_sid, turn_index = target
         forward_params = dict(params)
         forward_params["session_id"] = target_sid
         forward_params["turn_index"] = turn_index
@@ -1088,31 +1056,11 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
     async def _command_rewind_compact(ws, req_id, params, session_id, user_id=None):
         """command.rewind_compact: LLM 摘要(E2A→AgentServer) + 截断 + 记录写入(AgentServer E2A)。"""
-        if not isinstance(params, dict):
-            await channel.send_response(
-                ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST"
-            )
+        target = await _resolve_rewind_target(ws, req_id, params, session_id)
+        if target is None:
             return
-        target_sid = str(params.get("session_id") or session_id or "").strip()
-        turn_index = params.get("turn_index")
+        target_sid, turn_index = target
         direction = str(params.get("direction") or "from").strip()
-        if not target_sid:
-            await channel.send_response(
-                ws, req_id, ok=False, error="session_id is required", code="BAD_REQUEST"
-            )
-            return
-        if turn_index is None:
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index is required", code="BAD_REQUEST"
-            )
-            return
-        try:
-            turn_index = int(turn_index)
-        except (ValueError, TypeError):
-            await channel.send_response(
-                ws, req_id, ok=False, error="turn_index must be an integer", code="BAD_REQUEST"
-            )
-            return
         if direction not in ("from", "up_to"):
             await channel.send_response(
                 ws, req_id, ok=False, error="direction must be 'from' or 'up_to'", code="BAD_REQUEST"
@@ -2365,6 +2313,25 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             ws, req_id, ok=False, error=str(error), code="SERVICE_UNAVAILABLE"
         )
 
+    async def _hb_job_error(ws, req_id, exc):
+        """把 heartbeat.job.* RPC 抛出的异常翻译成既有的错误响应。
+
+        各处理器捕获的异常集合保持不变（见各自的 ``except`` 元组），这里只负责
+        按异常类型回对应的 code / error；未列出的异常继续上抛。
+        """
+        if isinstance(exc, PermissionError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
+        elif isinstance(exc, KeyError):
+            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
+        elif isinstance(exc, ValueError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
+        elif isinstance(exc, RuntimeError):
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="CONFLICT")
+        elif isinstance(exc, HeartbeatServiceUnavailableError):
+            await _heartbeat_unavailable(ws, req_id, exc)
+        else:
+            raise
+
     async def _hb_job_list(ws, req_id, params, session_id, user_id=None):
         hc = _get_heartbeat()
         if hc is None:
@@ -2421,12 +2388,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
                 return
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (PermissionError, KeyError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.get] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2484,14 +2447,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except ValueError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.update] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2515,14 +2472,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except RuntimeError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="CONFLICT")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, RuntimeError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.delete] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2551,14 +2502,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except ValueError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.toggle] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2587,14 +2532,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except ValueError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.preview] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2623,14 +2562,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except ValueError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="BAD_REQUEST")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.run_now] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
@@ -2665,12 +2598,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
-        except KeyError:
-            await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
-        except PermissionError as exc:
-            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="FORBIDDEN")
-        except HeartbeatServiceUnavailableError as exc:
-            await _heartbeat_unavailable(ws, req_id, exc)
+        except (KeyError, PermissionError, HeartbeatServiceUnavailableError) as exc:
+            await _hb_job_error(ws, req_id, exc)
         except Exception as exc:
             logger.warning("[heartbeat.job.cancel] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")

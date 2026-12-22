@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
@@ -1476,6 +1476,50 @@ async def test_cron_create_with_project_asks_the_agent(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("old_id", "old_mode", "binding", "new_id", "new_mode"),
+    [
+        ("default", "work", {"project_id": "default", "work_mode": "work"}, "default", "work"),
+        ("default_code", "code", {"project_id": "default_code", "work_mode": "code"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": ""}, "default_code", "code"),
+        ("proj_1", "code", {"project_dir": "", "work_mode": None}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": None}, "default", "work"),
+        ("proj_1", "code", {"project_dir": None, "work_mode": " "}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": "", "work_mode": "code"}, "default_code", "code"),
+        ("proj_1", "work", {"project_id": "default_code"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": "default"}, "default", "work"),
+        ("proj_1", "work", {"project_id": "default_code", "work_mode": "work"}, "default_code", "code"),
+        ("proj_1", "code", {"project_id": "", "_agentos_project_binding_verified": True}, "default_code", "code"),
+    ],
+)
+async def test_cron_update_default_binding_without_agent(
+    monkeypatch, old_id, old_mode, binding, new_id, new_mode,
+) -> None:
+    """工作台回传默认项目或主动取消项目绑定，都应保存规范化的项目和工作模式。"""
+    monkeypatch.setattr(
+        "agent_gateway.routing.e2a_proxy.resolve_agent_cron_project_binding",
+        _fail_if_asked_agent_binding,
+    )
+    owner = {"user_id": "u1", "group_id": "g1", "bot_id": "b1"}
+    data = dict(owner, id="job-1", project_id=old_id, work_mode=old_mode, targets="web")
+    job = SimpleNamespace(**data, to_dict=lambda: dict(data))
+    store = SimpleNamespace(get_job=AsyncMock(return_value=job), update_job=AsyncMock(return_value=job))
+    scheduler = SimpleNamespace(project_execution_allowed=AsyncMock(return_value=True), reload=AsyncMock())
+    channel = _bind(cron_controller=CronController(store=store, scheduler=scheduler))
+
+    await channel.methods["cron.job.update"](
+        SimpleNamespace(_web_routing=owner), "req-1",
+        {"id": "job-1", "patch": {"name": "new", **binding}}, None, "u1",
+    )
+
+    assert channel.responses[-1]["ok"] is True, channel.responses[-1]
+    store.update_job.assert_awaited_once_with(
+        "job-1", {"name": "new", "project_id": new_id, "work_mode": new_mode},
+    )
+    scheduler.project_execution_allowed.assert_awaited_once_with(new_id, "u1", "g1", "b1")
+
+
+@pytest.mark.asyncio
 async def test_agentos_cron_update_project_fields_with_dict_job(monkeypatch) -> None:
     class _AgentOSClient:
         server_ready = True
@@ -2159,11 +2203,6 @@ async def test_models_delete_uses_connection_auth_session(monkeypatch) -> None:
     }
 
 
-class FakeUpdaterService:
-    def get_runtime_config(self):
-        return {"release_api_type": "gitcode", "release_api_url": ""}
-
-
 @pytest.fixture
 def cleared_openai_account_login_jobs():
     with app_web_handlers._OPENAI_ACCOUNT_LOGIN_JOBS_LOCK:
@@ -2250,21 +2289,6 @@ async def test_openai_account_models_list_returns_refreshed_auth_status(
             "base_url": "https://chatgpt.com/backend-api/codex",
         },
     }
-
-
-@pytest.mark.asyncio
-async def test_updater_reset_source_registered_and_restores_defaults(monkeypatch):
-    captured: dict[str, object] = {}
-
-    def fake_update_updater_in_config(updates):
-        captured.update(updates)
-
-    monkeypatch.setattr(app_web_handlers, "update_updater_in_config", fake_update_updater_in_config)
-    channel = _bind(updater_service=FakeUpdaterService())
-    await channel.methods["updater.reset_source"](object(), "req-reset", {}, "sess-1")
-    assert channel.responses[-1]["ok"] is True
-    assert channel.responses[-1]["payload"] == {"release_api_type": "gitcode", "release_api_url": ""}
-    assert captured == app_web_handlers.DEFAULT_SOURCE_CONFIG
 
 
 @pytest.mark.asyncio
@@ -3287,6 +3311,19 @@ def test_normalize_xiaoyi_conf_apps_empty_list():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "whatsapp", "discord", "slack", "wecom", "wechat"])
+async def test_channel_get_conf_reads_registered_platform(platform):
+    cm = FakeChannelManager()
+    cm.configs[platform] = {"enabled": True}
+    channel = _bind(channel_manager=cm)
+
+    await channel.methods[f"channel.{platform}.get_conf"](object(), "req-1", {}, "sess-1")
+
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"config": {"enabled": True}}
+
+
+@pytest.mark.asyncio
 async def test_channel_feishu_get_conf_normalizes(monkeypatch):
     cm = FakeChannelManager()
     cm.configs["feishu"] = {"app_id": "old_id", "app_secret": "old_secret"}
@@ -3477,6 +3514,45 @@ def test_validate_wechat_numeric_params_rejects_invalid(params):
 )
 def test_validate_wechat_numeric_params_accepts_valid(params):
     assert _validate_wechat_numeric_params(params) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["telegram", "whatsapp", "discord", "slack", "wecom", "wechat"])
+async def test_channel_set_conf_updates_registered_platform(monkeypatch, platform):
+    cm = FakeChannelManager()
+    client = object()
+    persist = Mock()
+    clear_cache = AsyncMock()
+    schedule = Mock()
+    monkeypatch.setattr(app_web_handlers, "update_channel_in_config", persist)
+    monkeypatch.setattr(app_web_handlers, "_clear_agent_config_cache", clear_cache)
+    monkeypatch.setattr(app_web_handlers, "schedule_channel_config", schedule)
+    channel = _bind(channel_manager=cm, agent_client=client)
+    params = {"enabled": True}
+
+    await channel.methods[f"channel.{platform}.set_conf"](object(), "req-1", params, "sess-1")
+
+    assert cm.configs == {platform: params}
+    persist.assert_called_once_with(platform, params)
+    clear_cache.assert_awaited_once_with(client)
+    schedule.assert_called_once_with(client, platform, params)
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {"config": params}
+
+
+@pytest.mark.asyncio
+async def test_channel_slack_set_conf_still_schedules_on_persist_failure(monkeypatch, caplog):
+    monkeypatch.setattr(app_web_handlers, "update_channel_in_config", Mock(side_effect=OSError("read only")))
+    schedule = Mock()
+    monkeypatch.setattr(app_web_handlers, "schedule_channel_config", schedule)
+    channel = _bind(channel_manager=FakeChannelManager())
+    params = {"enabled": True}
+
+    await channel.methods["channel.slack.set_conf"](object(), "req-1", params, "sess-1")
+
+    assert "[channel.slack.set_conf] failed to persist config.yaml: read only" in caplog.messages
+    schedule.assert_called_once_with(None, "slack", params)
+    assert channel.responses[-1]["ok"] is True
 
 
 @pytest.mark.asyncio

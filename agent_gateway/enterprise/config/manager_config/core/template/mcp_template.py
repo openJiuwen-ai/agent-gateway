@@ -17,7 +17,7 @@ from ...infrastructure.utils import parse_iso_datetime
 from ...schemas.template_schemas import McpTemplateUpdateRequest, validate_mcp_entry
 from .persistence import (
     apply_template_update,
-    delete_template_row,
+    delete_template_via_service,
     get_template_row,
     upsert_template_row,
 )
@@ -114,14 +114,6 @@ class McpTemplateService:
         )
 
     async def delete(self, template_id: str) -> None:
-        if template_id is None:
-            raise ValueError("mcp_templates.delete requires template_id")
-        tid = normalize_template_id(template_id)
-        repo = require_enterprise_repository(_TABLE)
-        deleted = await delete_template_row(repo, tid)
-        if not deleted:
-            raise ValueError(f"mcp template template_id={tid!r} not found")
-        logger.info(
-            "[ManagerConfigReceiver] mcp_templates delete template_id=%s",
-            tid,
+        await delete_template_via_service(
+            _TABLE, template_id, logger=logger, not_found_label="mcp template",
         )

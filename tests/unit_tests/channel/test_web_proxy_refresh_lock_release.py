@@ -106,6 +106,6 @@ async def test_concurrent_refresh_keeps_single_flight_then_releases() -> None:
 
     # 锁仍然只让一个请求真正刷新，其余请求命中 30 秒缓存。
     assert iam.refresh_calls == ["refresh-good"]
-    assert results == [("u1", "fresh-token"), ("u1", "fresh-token")]
+    assert results == [("u1", "fresh-token", "u1"), ("u1", "fresh-token", "u1")]
     assert _lock_key("refresh-good") not in _WEB_PROXY_REFRESH_LOCKS
     _reset_refresh_tables()

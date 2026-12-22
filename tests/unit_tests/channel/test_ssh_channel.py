@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from openjiuwen.core.events import OPS_BUILD_EVENT_TYPE, Event, ExtensionEventBus
+from agent_gateway.extensions_v2 import assembly
+from agent_gateway.extensions_v2.business_models import AnonymousPrincipal, Rejected, ResolvedPrincipal
+from agent_gateway.extensions_v2.business_runtime import register_business_events, run_business_handler
 
 import pytest
 from e2a.message import Message
@@ -362,3 +367,167 @@ async def test_submit_relay_uses_metadata_user_id():
     )
     assert len(seen) == 1
     assert seen[0].user_id == "auth-user"
+
+
+
+
+@pytest.fixture
+def ssh_entry(monkeypatch):
+    pytest.importorskip("asyncssh")
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: None)
+    server = ProxySSHServer(proxy_config_from_dict({}))
+    server.client_username = "claimed-user"
+    hooks = SimpleNamespace(
+        register_session=AsyncMock(), unregister_session=AsyncMock(),
+        submit_relay=AsyncMock(), wait_relay_done=AsyncMock(return_value=0),
+    )
+    conn = SimpleNamespace(get_extra_info=lambda name: server if name == "proxy_auth" else None)
+    process = SimpleNamespace(
+        channel=SimpleNamespace(get_connection=lambda: conn),
+        get_extra_info=lambda name: {"username": "wire-user", "peername": ("127.0.0.1", 123)}.get(name),
+        subsystem=None, command="agent shell", stdout=SimpleNamespace(write=Mock()), exit=Mock(),
+    )
+    return SSHProxy(proxy_config_from_dict({}), agent_hooks=hooks), server, process, hooks
+
+
+async def _install_ssh_handlers(monkeypatch, handlers):
+    bus = ExtensionEventBus()
+    register_business_events(bus)
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    for name, handler in handlers.items():
+        def wrap(callback):
+            async def guarded(event, ops, next_handler):
+                return await run_business_handler(callback, SimpleNamespace(_released=False), event, ops, next_handler)
+            return guarded
+        bus.register_event_handler(name, wrap(handler), {})
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("authenticated", [False, True])
+async def test_ssh_boundaries_next_preserves_identity_before_registration(monkeypatch, ssh_entry, authenticated):
+    proxy, server, process, hooks = ssh_entry
+    if authenticated:
+        server.authenticated_entry = KeyRegistryEntry(
+            fingerprint="SHA256:verified", user_id="native-id", username="native-name",
+            source="tui_switch", session_id=None, expires_at=None, created_at=time.time(),
+        )
+    order = []
+
+    async def identity(event, ops, next_handler):
+        order.append("identity")
+        hooks.register_session.assert_not_awaited()
+        assert event.event_input.context.protocol == "ssh"
+        assert "process" not in event.event_input.hint
+        return await next_handler(event)
+
+    async def admission(event, ops, next_handler):
+        order.append("admission")
+        hooks.register_session.assert_not_awaited()
+        assert event.event_input.context.principal_id == ("native-id" if authenticated else "wire-user")
+        assert event.event_input.context.provenance == ("authenticated" if authenticated else "claimed")
+        return await next_handler(event)
+
+    await _install_ssh_handlers(monkeypatch, {
+        "gateway.identity_resolve": identity, "gateway.admission_decide": admission,
+    })
+    await proxy._handle_ssh_client(process)
+    assert order == ["identity", "admission"]
+    metadata = hooks.submit_relay.await_args.args[1]
+    assert metadata["user_id"] == ("native-id" if authenticated else "wire-user")
+    assert metadata["username"] == ("native-name" if authenticated else "wire-user")
+    assert metadata["auth_source"] == ("tui_switch" if authenticated else "none")
+    assert metadata["command"] == "agent shell"
+    hooks.register_session.assert_awaited_once()
+    hooks.unregister_session.assert_awaited_once_with(metadata["ssh_session_id"])
+    process.exit.assert_called_once_with(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("anonymous", [False, True])
+async def test_ssh_identity_takeover_consumes_final_principal(monkeypatch, ssh_entry, anonymous):
+    proxy, server, process, hooks = ssh_entry
+    server.authenticated_entry = KeyRegistryEntry(
+        fingerprint="SHA256:verified", user_id="old-id", username="old-name",
+        source="tui_switch", session_id=None, expires_at=None, created_at=time.time(),
+    )
+
+    async def identity(event, ops, next_handler):
+        return AnonymousPrincipal() if anonymous else ResolvedPrincipal(
+            "mapped-id", attributes={"username": "mapped-name", "auth_source": "tui_switch"},
+        )
+
+    async def admission(event, ops, next_handler):
+        context = event.event_input.context
+        assert context.principal_id == (None if anonymous else "mapped-id")
+        assert context.provenance == ("anonymous" if anonymous else "extension")
+        return await next_handler(event)
+
+    await _install_ssh_handlers(monkeypatch, {
+        "gateway.identity_resolve": identity, "gateway.admission_decide": admission,
+    })
+    await proxy._handle_ssh_client(process)
+    metadata = hooks.submit_relay.await_args.args[1]
+    assert metadata["user_id"] == ("unknown" if anonymous else "mapped-id")
+    assert metadata["username"] == ("unknown" if anonymous else "mapped-name")
+    assert metadata["auth_source"] == ("none" if anonymous else "extension")
+    assert hooks.register_session.await_args.kwargs["username"] == metadata["username"]
+    assert server.authenticated_entry.user_id == "old-id"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["gateway.identity_resolve", "gateway.admission_decide"])
+@pytest.mark.parametrize("raises", [False, True])
+async def test_ssh_rejection_or_handler_error_has_no_resource_side_effects(monkeypatch, ssh_entry, boundary, raises):
+    proxy, server, process, hooks = ssh_entry
+
+    async def deny(event, ops, next_handler):
+        if raises:
+            raise RuntimeError("handler failed")
+        return Rejected("FORBIDDEN", "denied")
+
+    await _install_ssh_handlers(monkeypatch, {boundary: deny})
+    await proxy._handle_ssh_client(process)
+    hooks.register_session.assert_not_awaited()
+    hooks.submit_relay.assert_not_awaited()
+    hooks.wait_relay_done.assert_not_awaited()
+    hooks.unregister_session.assert_not_awaited()
+    process.exit.assert_called_once_with(1)
+
+
+@pytest.mark.asyncio
+async def test_ssh_boundary_exception_does_not_unregister_unregistered_session(monkeypatch, ssh_entry):
+    proxy, server, process, hooks = ssh_entry
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.protocol.ssh.server.invoke_business",
+        AsyncMock(side_effect=RuntimeError("boundary failed")),
+    )
+    await proxy._handle_ssh_client(process)
+    hooks.register_session.assert_not_awaited()
+    hooks.submit_relay.assert_not_awaited()
+    hooks.unregister_session.assert_not_awaited()
+    process.exit.assert_called_once_with(1)
+
+
+@pytest.mark.asyncio
+async def test_ssh_failed_registration_does_not_unregister(monkeypatch, ssh_entry):
+    proxy, server, process, hooks = ssh_entry
+    hooks.register_session.side_effect = RuntimeError("registration failed")
+    await proxy._handle_ssh_client(process)
+    hooks.submit_relay.assert_not_awaited()
+    hooks.unregister_session.assert_not_awaited()
+    process.exit.assert_called_once_with(1)
+
+
+@pytest.mark.asyncio
+async def test_ssh_relay_failure_unregisters_registered_session(ssh_entry):
+    proxy, server, process, hooks = ssh_entry
+    hooks.submit_relay.side_effect = RuntimeError("relay failed")
+    await proxy._handle_ssh_client(process)
+    session_id = hooks.register_session.await_args.kwargs["session_id"]
+    hooks.unregister_session.assert_awaited_once_with(session_id)
+    hooks.wait_relay_done.assert_not_awaited()
+    process.exit.assert_called_once_with(1)
+
+

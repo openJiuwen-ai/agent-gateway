@@ -8,7 +8,7 @@ import logging
 from collections.abc import Awaitable
 from contextlib import aclosing
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -28,8 +28,12 @@ from agent_gateway.common.security.ws_origin import (
 )
 from agent_gateway.enterprise.user_plane_auth.enabled import AG_UI_RUN_PATH, user_plane_enabled
 from agent_gateway.extensions_v2.business_models import (
-    BusinessContext, ProjectInput, ProjectedFrames, ProtocolFrame, RecipientSpec,
+    AdmissionInput, Admitted, AnonymousPrincipal, BoundSession, BusinessContext,
+    DirectResponse, Dropped, IdentityInput, NormalizeInput, NormalizeResult, ProjectInput,
+    ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected, ResolvedPrincipal,
+    SessionBindInput,
 )
+from agent_gateway.extensions_v2.business_runtime import invoke_business
 from .adapter import assemble_input, input_message, normalize_input, validate_run
 from .backend import DispatchRejected, E2ABackend, cancelled_before_dispatch
 from .events import EXECUTION_STATUS, EventMapper, execution_state
@@ -97,6 +101,13 @@ def _cors_headers(request: Request) -> dict[str, str]:
     return headers
 
 
+def _checked(result: Any) -> Any:
+    if isinstance(result, Rejected):
+        status = 401 if result.code == "UNAUTHORIZED" else 500 if result.code == "INTERNAL_ERROR" else 403
+        raise AGUIError(result.message or result.code, result.code, status)
+    return result
+
+
 async def _handshake_user(channel: Any, request: Request) -> str | None:
     result = await channel.authenticate_handshake(
         path=RUN_PATH, headers=request.headers,
@@ -110,23 +121,22 @@ async def _handshake_user(channel: Any, request: Request) -> str | None:
     return identity
 
 
-async def _prepare_run(channel: Any, request: Request) -> tuple[str | AgUIIdentity, RunAgentInput]:
-    # An existing handshake hook may still deny a request. A successful hook
-    # alone cannot grant enterprise access or select an Agent.
-    bound_user = await _handshake_user(channel, request)
-    enterprise = user_plane_enabled()
-    if enterprise and request.headers.get("cookie") and not request.headers.get("authorization"):
-        # A cookie must not turn a cross-site simple form POST into an execution.
-        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
-            raise AGUIError("Expected application/json", "INVALID_CONTENT_TYPE", 415)
+async def _read_body(request: Request) -> bytearray:
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)
         if len(body) > MAX_BODY_BYTES:
             raise AGUIError("request body is too large", "BODY_TOO_LARGE", 413)
+    return body
+
+
+async def _enterprise_run(request: Request, bound_user: str | None) -> tuple[AgUIIdentity, RunAgentInput]:
+    if request.headers.get("cookie") and not request.headers.get("authorization"):
+        # A cookie must not turn a cross-site simple form POST into an execution.
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            raise AGUIError("Expected application/json", "INVALID_CONTENT_TYPE", 415)
+    body = await _read_body(request)
     try:
-        if not enterprise:
-            return bound_user or ANONYMOUS_PRINCIPAL, RunAgentInput.model_validate_json(body)
         # The file-route guard inspects only small bodies with a Content-Length.
         # Retain every top-level declaration, including on a chunked POST.
         raw = json.loads(body)
@@ -146,16 +156,80 @@ async def _prepare_run(channel: Any, request: Request) -> tuple[str | AgUIIdenti
         raise AGUIError("invalid RunAgentInput", "INVALID_INPUT", 422) from exc
 
 
-def _business_context(principal: str | AgUIIdentity, phase: str) -> BusinessContext:
-    if isinstance(principal, AgUIIdentity):
-        return BusinessContext(
-            "ag-ui", phase, principal_id=principal.user_id,
-            tenant_id=principal.group_id, provenance="authenticated", attributes={"bot_id": principal.bot_id},
+async def _admit(verified: str | AgUIIdentity | None) -> tuple[str | AgUIIdentity, BusinessContext]:
+    """Extensions can deny a platform identity, but cannot change its routing scope."""
+    context = BusinessContext("ag-ui", "http")
+    if isinstance(verified, AgUIIdentity):
+        context = replace(
+            context, principal_id=verified.user_id, tenant_id=verified.group_id,
+            provenance="authenticated", attributes={"bot_id": verified.bot_id},
         )
-    return BusinessContext(
-        "ag-ui", phase, principal_id=principal,
-        provenance="authenticated" if principal != ANONYMOUS_PRINCIPAL else "anonymous",
+        authenticated = ResolvedPrincipal(verified.user_id, verified.group_id, "authenticated", context.attributes)
+    elif verified is not None:
+        authenticated = ResolvedPrincipal(verified, provenance="authenticated")
+    else:
+        authenticated = AnonymousPrincipal()
+    hint = {}
+    if isinstance(authenticated, ResolvedPrincipal):
+        hint["authenticated"] = {"principal_id": authenticated.principal_id, "provenance": "authenticated"}
+    identity_input = IdentityInput(context, "ag-ui", hint=hint)
+
+    async def native(value):
+        if value.provider != identity_input.provider or value.hint != identity_input.hint:
+            return Rejected("NOT_SUPPORTED", "native AG-UI identity does not support input changes")
+        return authenticated
+
+    identity = _checked(await invoke_business("gateway.identity_resolve", identity_input, native))
+    if isinstance(verified, AgUIIdentity):
+        if (not isinstance(identity, ResolvedPrincipal) or identity.principal_id != verified.user_id
+                or identity.tenant_id != verified.group_id
+                or identity.attributes.get("bot_id", verified.bot_id) != verified.bot_id):
+            raise AGUIError("enterprise identity cannot be replaced", "FORBIDDEN", 403)
+        principal = verified
+        context = replace(context, phase="run", attributes={**identity.attributes, "bot_id": verified.bot_id})
+    else:
+        resolved = isinstance(identity, ResolvedPrincipal)
+        principal = identity.principal_id if resolved else ANONYMOUS_PRINCIPAL
+        context = BusinessContext(
+            "ag-ui", "run", principal_id=principal, tenant_id=identity.tenant_id if resolved else None,
+            provenance=identity.provenance if resolved else "anonymous", attributes=identity.attributes,
+        )
+
+    async def admit(value):
+        return Admitted()
+
+    admission = _checked(await invoke_business(
+        "gateway.admission_decide", AdmissionInput(context, "run"), admit,
+    ))
+    if (isinstance(verified, AgUIIdentity)
+            and admission.attributes.get("bot_id", verified.bot_id) != verified.bot_id):
+        raise AGUIError("enterprise agent cannot be replaced", "FORBIDDEN", 403)
+    return principal, replace(context, attributes={**context.attributes, **admission.attributes})
+
+
+async def _normalize_run(
+    run: RunAgentInput, claim: Claim, context: BusinessContext,
+) -> tuple[NormalizeResult, dict[str, Any] | None, list[dict[str, str]]]:
+    thread = claim.snapshot
+
+    async def native(value):
+        return normalize_input(value.message, thread)
+
+    normalized = await invoke_business(
+        "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
     )
+    terminal = isinstance(normalized, (DirectResponse, Dropped, Rejected))
+    # A local response cannot settle an outstanding host interrupt.
+    if terminal and thread["pending"]:
+        raise AGUIError(
+            "short-circuited runs cannot consume pending tool results", "TOOL_RESULTS_MISMATCH", 409,
+        )
+    # Takeovers can skip native(), so always check the original history and tool batch.
+    normalize_input(input_message(run), thread)
+    if terminal:
+        return normalized, None, []
+    params, added = assemble_input(run, {**thread, "request_id": claim.request_id}, normalized)
+    return normalized, params, added
 
 
 def _verify_history(thread: dict, records: list[dict]) -> None:
@@ -257,58 +331,100 @@ def attach_ag_ui_routes(
 
         try:
             headers.update(_cors_headers(request))
-            principal, run = await _prepare_run(channel, request)
-            validate_run(run)
-            storage = await _store_io(get_store(), config.store_timeout)
-            scope = principal.storage_principal() if isinstance(principal, AgUIIdentity) else principal
-            key = ThreadKey(scope, run.thread_id)
+            bound_user = await _handshake_user(channel, request)
+            if user_plane_enabled():
+                # Authorize the complete platform scope before exposing it to extensions.
+                verified, run = await _enterprise_run(request, bound_user)
+                validate_run(run)
+                key = ThreadKey(verified.storage_principal(), run.thread_id)
+                storage = await _store_io(get_store(), config.store_timeout)
+                if run.messages and run.messages[-1].role == "tool":
+                    # Reject unknown scopes before extensions. Only the later
+                    # atomic claim can establish ownership and the pending batch.
+                    try:
+                        await _store_io(storage.load(key), config.store_timeout)
+                    except AGUIError as exc:
+                        if exc.code != "THREAD_NOT_FOUND":
+                            raise
+                        raise AGUIError("no matching pending tools", "TOOL_RESULTS_MISMATCH", 409) from exc
+                principal, context = await _admit(verified)
+            else:
+                principal, context = await _admit(bound_user)
+                try:
+                    run = RunAgentInput.model_validate_json(await _read_body(request))
+                except ValidationError as exc:
+                    raise AGUIError("invalid RunAgentInput", "INVALID_INPUT", 422) from exc
+                validate_run(run)
+                key = ThreadKey(principal, run.thread_id)
+                storage = await _store_io(get_store(), config.store_timeout)
+
+            created_session_id = None
+            normalized = None
+            params = None
+            added = []
 
             async def reserve() -> None:
                 nonlocal claim
                 claim = await storage.claim(key, run.run_id)
 
-            await _store_write(reserve(), config.store_timeout)
-            thread = claim.snapshot
-            if (isinstance(principal, AgUIIdentity) and not thread["pending"] and run.messages
-                    and run.messages[-1].role == "tool"):
-                raise AGUIError("no matching pending tools", "TOOL_RESULTS_MISMATCH", 409)
-            from agent_gateway.extensions_v2.business_models import (
-                DirectResponse, Dropped, NormalizeInput, Rejected,
-            )
-            from agent_gateway.extensions_v2.business_runtime import invoke_business
+            async def prepare(session_id: str | None) -> None:
+                nonlocal normalized, params, added
+                if claim is None:
+                    await _store_write(reserve(), config.store_timeout)
+                if isinstance(principal, AgUIIdentity):
+                    if not claim.snapshot["pending"] and run.messages and run.messages[-1].role == "tool":
+                        raise AGUIError("no matching pending tools", "TOOL_RESULTS_MISMATCH", 409)
+                    if session_id is not None and session_id != claim.snapshot["session_id"]:
+                        raise AGUIError("enterprise session cannot be replaced", "FORBIDDEN", 403)
+                normalized, params, added = await _normalize_run(
+                    run, claim, replace(context, phase="message_normalize"),
+                )
 
-            context = _business_context(principal, "message_normalize")
+            async def bind(value: SessionBindInput) -> BoundSession:
+                nonlocal created_session_id
+                await prepare(value.session_id)
+                current = claim.snapshot["session_id"]
+                candidate = current if value.session_id is None else value.session_id
+                if params is None:
+                    return BoundSession(current or "")
+                if candidate is None:
+                    created_session_id = await backend.create(principal, claim.snapshot["create_token"])
+                    return BoundSession(created_session_id, created=True)
+                return BoundSession(candidate)
 
-            async def native(value):
-                return normalize_input(value.message, thread)
-
-            normalized = await invoke_business(
-                "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
-            )
-            terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
-            if terminal_input:
-                # 短路不执行宿主工具；宿主侧仍挂起的工具中断无法通过本次响应收尾，
-                # 消费这批结果会让线程与宿主状态永久分叉，因此有待办批时直接拒绝。
-                if thread["pending"]:
-                    raise AGUIError(
-                        "short-circuited runs cannot consume pending tool results",
-                        "TOOL_RESULTS_MISMATCH", 409,
-                    )
-                # 短路同样要执行原生入参校验，避免畸形或过期输入被当作已消费写入 thread。
-                normalize_input(input_message(run), thread)
-            else:
-                # 扩展直接返回 NormalizedMessages 时不会经过 native，必须在这里对原始
-                # 请求再校验一次，避免过期、缺条或错序的历史被直接交给宿主。
-                normalize_input(input_message(run), thread)
-            params = None
-            added = []
-            if not terminal_input:
-                params, added = assemble_input(run, {**thread, "request_id": claim.request_id}, normalized)
-                if thread["session_id"] is None:
-                    thread["session_id"] = await backend.create(principal, thread["create_token"])
-                    await save()
-                elif thread["messages"]:
-                    _verify_history(thread, await backend.history(principal, thread["session_id"]))
+            # Keep the candidate out of the snapshot until the entire binding
+            # chain returns. A handler may reject or replace the result of next().
+            selected = None
+            try:
+                bound = _checked(await invoke_business(
+                    "gateway.session_bind_decide",
+                    SessionBindInput(context, "thread", metadata={"thread_id": run.thread_id, "run_id": run.run_id}),
+                    bind,
+                ))
+                if normalized is None:
+                    # A takeover can skip native binding but still needs a local claim.
+                    await prepare(bound.session_id)
+                thread = claim.snapshot
+                terminal_input = params is None
+                if not terminal_input:
+                    if not isinstance(bound.session_id, str) or not bound.session_id.strip():
+                        raise AGUIError("invalid session binding", "INVALID_BINDING", 502)
+                    if (isinstance(principal, AgUIIdentity)
+                            and bound.session_id != (created_session_id or thread["session_id"])):
+                        raise AGUIError("enterprise session cannot be replaced", "FORBIDDEN", 403)
+                    if thread["messages"] and bound.session_id != created_session_id:
+                        _verify_history(thread, await backend.history(principal, bound.session_id))
+                    selected = bound.session_id
+            finally:
+                if created_session_id is not None and created_session_id != selected:
+                    with anyio.move_on_after(config.cancel_timeout, shield=True):
+                        try:
+                            await backend.delete(principal, created_session_id)
+                        except Exception as exc:
+                            logger.warning("AG-UI unused session cleanup failed error=%s", type(exc).__name__)
+            if selected is not None and selected != thread["session_id"]:
+                thread["session_id"] = selected
+                await save()
         except BaseException as exc:
             if claim is not None:
                 await cleanup()
@@ -322,7 +438,7 @@ def attach_ag_ui_routes(
         encoder = EventEncoder(accept=request.headers.get("accept"))
         entered = False
         recipient = RecipientSpec("ag-ui", run.run_id, run.thread_id)
-        projection_context = _business_context(principal, "event_project")
+        projection_context = replace(context, phase="event_project")
 
         async def project(mapper, payload):
             async def native(value):

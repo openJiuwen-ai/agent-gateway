@@ -5,26 +5,20 @@
 from __future__ import annotations
 
 import json
-import logging
-import sqlite3
-import threading
 import time
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 
-from agent_gateway.common.match_expr import coerce_match_expr
-from agent_gateway.common.paths import get_profile_data_dir
-from agent_gateway.config.enterprise.expressions import matches, validate_match_expr
-from agent_gateway.enterprise.policy_selection import (
-    expr_mentions_bot,
-    is_org_policy,
-    is_unconditional_match,
-    policy_rank,
+from agent_gateway.config.enterprise.expressions import validate_match_expr
+from agent_gateway.enterprise.team import TeamPolicyStoreBase
+from agent_gateway.enterprise.team_quota_selection import (
+    DEFAULT_MAX_TEAMMATES_PER_TEAM,
+    DEFAULT_MAX_TEAMS_PER_USER,
+    QuotaLimits,
+    select_limits as _select_limits,
+    select_org_limit as _select_org_limit,
 )
-
-logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class OwnerIdentity:
@@ -84,21 +78,6 @@ STATUS_RESERVED = "reserved"
 
 STATUS_COMMITTED = "committed"
 
-DEFAULT_MAX_TEAMS_PER_USER = 5
-
-DEFAULT_MAX_TEAMMATES_PER_TEAM = 5
-
-@dataclass
-class QuotaLimits:
-    max_teams_per_user: int
-    max_teammates_per_team: int
-    default_teams: int = DEFAULT_MAX_TEAMS_PER_USER
-    default_teammates: int = DEFAULT_MAX_TEAMMATES_PER_TEAM
-    policy_id: str = ""
-    # 0 means the organization has no team cap.
-    max_teams_per_org: int = 0
-    default_org_teams: int = 0
-
 def _now() -> float:
     return time.time()
 
@@ -124,110 +103,6 @@ def leader_spawn_names(leader_member_name: str = "") -> tuple[str, ...]:
     """Member names that must not occupy a Y (teammate_spawn) slot."""
     names = {_clean(leader_member_name), DEFAULT_LEADER_MEMBER_NAME}
     return tuple(n for n in names if n)
-
-def _select_limits(policies: list[dict[str, Any]], identity: OwnerIdentity) -> QuotaLimits:
-    ident = {
-        "user_id": identity.user_id,
-        "group_id": identity.group_id,
-        "bot_id": identity.bot_id,
-    }
-    hits: list[dict[str, Any]] = []
-    for row in policies:
-        if not bool(row.get("enabled", True)):
-            continue
-        expr = coerce_match_expr(row.get("match_expr"))
-        try:
-            if matches(expr, ident):
-                hits.append(row)
-        except Exception:  # noqa: BLE001
-            logger.warning("[TeamQuota] skip invalid match_expr policy=%s", row.get("policy_id"))
-    default_teams = DEFAULT_MAX_TEAMS_PER_USER
-    default_teammates = DEFAULT_MAX_TEAMMATES_PER_TEAM
-    for row in policies:
-        if bool(row.get("enabled", True)) and is_unconditional_match(
-            row.get("match_expr")
-        ):
-            default_teams = max(1, int(row.get("max_teams_per_user") or default_teams))
-            default_teammates = max(1, int(row.get("max_teammates_per_team") or default_teammates))
-            break
-    if not hits:
-        return QuotaLimits(
-            max_teams_per_user=default_teams,
-            max_teammates_per_team=default_teammates,
-            default_teams=default_teams,
-            default_teammates=default_teammates,
-        )
-    hits.sort(key=policy_rank, reverse=True)
-    top = hits[0]
-    limits = QuotaLimits(
-        max_teams_per_user=max(1, int(top.get("max_teams_per_user") or default_teams)),
-        max_teammates_per_team=max(1, int(top.get("max_teammates_per_team") or default_teammates)),
-        default_teams=default_teams,
-        default_teammates=default_teammates,
-        policy_id=_clean(top.get("policy_id")),
-    )
-    # Surface the matched policy's Z so callers can fall back to it when no
-    # org-scoped policy exists. A policy that names a bot (agent-scoped) is
-    # not a user/workspace policy, so its Z must not be widened into an org
-    # cap; only policies without bot_id participate in the fallback.
-    if not expr_mentions_bot(top.get("match_expr")):
-        limits.max_teams_per_org = _org_limit_value(top)
-    return limits
-
-def _org_limit_value(row: dict[str, Any]) -> int:
-    raw = row.get("max_teams_per_org")
-    if raw is None or raw == "":
-        return 0
-    try:
-        value = int(raw)
-    except (TypeError, ValueError):
-        return 0
-    if value < 0:
-        return 0
-    return min(value, 1000)
-
-def _select_org_limit(
-    policies: list[dict[str, Any]], group_id: str
-) -> tuple[int, int, bool]:
-    """Return ``(limit, default, found)``. 0 means unlimited.
-
-    ``found`` is False only when no enabled org-scoped policy matched this
-    group; callers use it to decide whether to fall back to a user-policy Z.
-    A policy that explicitly sets Z=0 is ``found`` with ``limit == 0``, so an
-    explicit "no org cap" is honored instead of being tightened by the
-    fallback.
-
-    Only unconditional policies and policies that do not mention ``user_id`` or
-    ``bot_id`` participate. Highest priority among those that match this org wins.
-    """
-    default_org = 0
-    for row in policies:
-        match_expr = row.get("match_expr")
-        if not bool(row.get("enabled", True)):
-            continue
-        if not is_unconditional_match(match_expr):
-            continue
-        if not is_org_policy(match_expr):
-            continue
-        default_org = _org_limit_value(row)
-        break
-    ident = {"user_id": "", "group_id": group_id, "bot_id": ""}
-    hits: list[dict[str, Any]] = []
-    for row in policies:
-        if not bool(row.get("enabled", True)) or not is_org_policy(
-            row.get("match_expr")
-        ):
-            continue
-        expr = coerce_match_expr(row.get("match_expr"))
-        try:
-            if matches(expr, ident):
-                hits.append(row)
-        except Exception:  # noqa: BLE001
-            logger.warning("[TeamQuota] skip invalid org match_expr policy=%s", row.get("policy_id"))
-    if not hits:
-        return default_org, default_org, False
-    hits.sort(key=policy_rank, reverse=True)
-    return _org_limit_value(hits[0]), default_org, True
 
 def _coerce_org_limit(body: dict[str, Any]) -> int:
     if "max_teams_per_org" not in body or body.get("max_teams_per_org") is None:
@@ -298,12 +173,11 @@ CREATE TABLE IF NOT EXISTS team_entity (
 );
 """
 
-class TeamQuotaPolicyStore:
+class TeamQuotaPolicyStore(TeamPolicyStoreBase):
     """Manage policies and read usage without loading the team executor."""
 
-    @staticmethod
-    def _default_sqlite_path() -> Path:
-        return get_profile_data_dir() / "agent" / "teams" / "team_control.db"
+    policy_table = "team_quota_policy"
+    sqlite_schema = _SQLITE_SCHEMA
 
     @staticmethod
     def _quota_config() -> dict[str, Any]:
@@ -311,43 +185,8 @@ class TeamQuotaPolicyStore:
 
         return get_config()
 
-    def __init__(self, sqlite_path: Path | None = None) -> None:
-        self._sqlite_path = sqlite_path
-        self._lock = threading.RLock()
-        self._conn: sqlite3.Connection | None = None
-
-    def _use_mysql(self) -> bool:
-        if self._sqlite_path is not None:
-            return False
-        from agent_gateway.enterprise.db.team_store_actor import use_shared_team_store
-
-        return use_shared_team_store()
-
     def use_mysql(self) -> bool:
         return self._use_mysql()
-
-    def _sqlite(self) -> sqlite3.Connection:
-        if self._conn is None:
-            path = self._sqlite_path
-            if path is None:
-                path = self._default_sqlite_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
-            conn.row_factory = sqlite3.Row
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-            except sqlite3.DatabaseError:
-                pass
-            conn.execute("PRAGMA busy_timeout=5000")
-            conn.executescript(_SQLITE_SCHEMA)
-            self._conn = conn
-        return self._conn
-
-    @staticmethod
-    def _mysql():
-        from agent_gateway.enterprise.db.team_store_actor import get_team_store_actor
-
-        return get_team_store_actor()
 
     def resolve_limits(self, identity: OwnerIdentity) -> QuotaLimits:
         return self._limits_for_rows(self.list_policies(), identity)
@@ -381,18 +220,6 @@ class TeamQuotaPolicyStore:
         limits.max_teams_per_org = org_limit
         limits.default_org_teams = org_default
         return limits
-
-    def list_policies(self) -> list[dict[str, Any]]:
-        if self._use_mysql():
-            from agent_gateway.enterprise.db.team_store_actor import list_record_dicts
-
-            actor = self._mysql()
-            return actor.call(
-                lambda: list_record_dicts(actor.handler, "team_quota_policy")
-            )
-        with self._lock:
-            rows = self._sqlite().execute("SELECT * FROM team_quota_policy").fetchall()
-        return [dict(r) for r in rows]
 
     def upsert_policy(self, body: dict[str, Any]) -> dict[str, Any]:
         pid = _clean(body.get("policy_id")) or uuid.uuid4().hex

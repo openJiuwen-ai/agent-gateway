@@ -8,7 +8,7 @@
 
 ## 目录与覆盖范围
 
-**本文档覆盖**：Web 前端（浏览器 ⇄ `/ws`、`/ws/git` 与同端口 HTTP）可触达的主要接口——495 个 WS 方法（其中 7 个企业版专用）、13 组 HTTP 路由、50 个推送事件类型；含参数校验、错误码、权限与流式契约。
+**本文档覆盖**：Web 前端（浏览器 ⇄ `/ws`、`/ws/git` 与同端口 HTTP）可触达的主要接口——496 个 WS 方法（其中 7 个企业版专用）、14 组 HTTP 路由、50 个推送事件类型；含参数校验、错误码、权限与流式契约。
 
 **明确不在范围内**（避免误判为遗漏）：
 
@@ -26,7 +26,7 @@
 6. Session 会话接口（含生命周期与事件）
 7. Project 项目接口（含 project.git.\* 与 /ws/git）
 8. 定时任务接口（cron.job.\* / heartbeat.job.\* / schedule.\*）
-9. HTTP 接口（auth / file-api / trajectory）
+9. HTTP 接口（auth / file-api / trajectory / commands）
 10. 其它 WS 方法族（配置 / 媒体 / 渠道 / 更新 / 权限 / Designer / **纯转发域逐方法契约**）
 - 附录 A 方法分发总表 · 附录 B 事件总表 · 附录 C 错误码总表 · 附录 D 限制常量 · **附录 E 端到端样例（新手从这里入手）** · 附录 F 方法级网关处理标注总表（透传 vs 网关处理 + 自动化透传验证）
 
@@ -612,10 +612,10 @@ COMPLETED ──resume──► invalid_state（终态不可恢复）；ACTIVE �
 
 **attach_goal 补充**（chat.send 参数，见 §4.1）：`attach_goal:true` 的 chat.send 是**纯输出流订阅**——不发送任何内容（query 不入模型、不写 user 历史），仅 peek goal：非 active 直接 `runtime.accepted` 结束，active 则附着流持续读 goal 事件（`interface_deep.py:18468-18504`）。用途是宿主失去 set 流后重新附着（TUI/SDK 形态）；**Web 前端不使用**（set 流长连接直到终态）。
 
-### 4.7 command.btw / command.compact / command.mcp / command.workflows
+### 4.7 command.btw / command.compact / command.compact.status / command.mcp / command.workflows
 
 > **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
-均为白名单转发、非流式 res（除非显式 `is_stream`）。以下契约依据 AgentServer 仓 develop@475e3a3b64 核对。
+均为白名单转发、非流式 res（除非显式 `is_stream`）。以下契约依据 AgentServer 仓 develop@475e3a3b64 核对；`command.compact` 企业版 web 异步分支与 `command.compact.status` 为批次一新增，依据批次一分支核对（见各小节标注）。
 
 #### command.btw
 
@@ -629,8 +629,23 @@ COMPLETED ──resume──► invalid_state（终态不可恢复）；ACTIVE �
 
 #### command.compact
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
-- **参数**：`mode`（缺省 "agent"）。**响应**：`{result:"compressed"|"noop"|…, stats, summary?, compact_summary?}`；成功压缩时推 `context.compression_state` 与 `context.usage` 事件并写历史；异常 `ok:false {error}` 无 code。
+> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）；企业版在转发前过斜杠命令门禁（见下）。
+- **参数**：`mode`（缺省 "agent"）。
+- **企业版门禁（批次一）**：按 Agent 模板 `data.slash_commands` 勾选放行——未勾选 `compact` 返回 `ok:false code:"FORBIDDEN"`（HTTP 403）；身份只取进站已采信的 metadata 投影（`agent_identity.agent_template_id` 优先，`routing.bot_id` 回退实例行 `ref_template_id`），不读客户端 params；配置缺失或读取失败按未勾选处理（失败关闭）。个人版不拦截。
+- **响应（同步契约：个人版 / TUI / ACP / 非 web 通道）**：`{result:"compressed"|"noop"|…, stats, summary?, compact_summary?}`；成功压缩时推 `context.compression_state` 与 `context.usage` 事件并写历史；异常 `ok:false {error}` 无 code。
+- **响应（企业版 web 异步分支，批次一）**：立即返回 `{operation_id:"cmp_<uuid>", status:"accepted"}`，后台执行压缩；进行中重复提交幂等（返回同一任务）；终态写 `context.compact_task` 历史记录，状态经 `command.compact.status` 轮询。异步契约依据 jiuwenswarm 批次一分支 `feat/web-mcp-compact@64ce4e3ca`（跨仓 PR #12644，须同版本发布）核对，非 develop 基线。
+
+#### command.compact.status
+
+> **网关处理**：**透传**——白名单转发（无本地 handler），南向 `GET /sessions/{session_id}/commands/compact/{operation_id}`；企业版门禁与 `command.compact` 同一份判定。TUI/ACP 转发集合不含本方法（不参与轮询）。批次一新增（跨仓 PR jiuwenswarm#12644，须同版本发布）。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `session_id` | string | 是 | 目标会话（HTTP 取自路径） |
+| `operation_id` | string | 是 | 提交时返回的任务 id（HTTP 取自路径） |
+
+- **响应**：进行中 `{operation_id, status:"accepted"|"running"}`；成功 `{operation_id, status:"succeeded", result, stats}`；失败 `{operation_id, status:"failed", error:{code:"INTERNAL_ERROR", message}}`；未知 id 或 AgentServer 重启后登记丢失 `{operation_id, status:"failed", reason:"lost", error:{code:"INTERNAL_ERROR"}}`（任务登记在 AgentServer 内存，不落库）。
+- **错误**：门禁 `FORBIDDEN`（HTTP 403）；`AGENT_SERVER_TIMEOUT`（HTTP 504）；`SERVICE_UNAVAILABLE`（503）。
 
 #### command.mcp
 
@@ -704,6 +719,7 @@ chat.processing_status {is_processing:false, is_complete:true}
 
 - 内容流事件（delta/reasoning/final）为裁剪档投影：`{session_id, content}` + 白名单键（`role`、`member_name`、`team_name`、`request_id`、`source` 等，§3.3）。
 - 控制事件（tool_call/tool_result/processing_status/error/ask_user_question 等）全量透传。
+- 例外：`chat.processing_status` 与 `runtime.snapshot` 在网关出站口按会话投影 revision 去重（见 §4.9.8），但**只投给 Web 消费方**（`channel_id=web` 且无 `fan_out_targets`）的帧不参与，Web 客户端自身已按 revision 单调更新。其它投递按 `(事件, session, 投递作用域)` 只放行更高 revision 的帧；同一 `(session, request, 投递作用域)` 的权威终态（`is_processing=false` 且 `is_complete=true`）只放行一次，同一 request 重新变忙（`is_processing=true`）时撤销；缺 revision 的帧与裸 false 帧一律放行。追加型消费方（飞书等把每条状态帧渲染成一条消息的渠道）因此不再重复渲染。
 - `chat.tool_call` 带 `tool_call.arguments` 与 `reasoning_content`；`chat.tool_result` 的 `rendered_result` 即模型实际看到的工具返回文本。
 - `context.usage` 事件持久化前端用量到 `context_usage.jsonl`（10MB 轮转 ×3，`web_connect.py:150-153,1808-1860`）。
 
@@ -732,6 +748,26 @@ chat.processing_status {is_processing:false, is_complete:true}
 #### 4.9.7 会话忙碌状态（busy）
 
 `chat.processing_status`（`is_processing`）与 `chat.interrupt_result`（pause/supplement/resume 视为忙碌、cancel 视为空闲）共同维护网关 busy 映射（`web_connect.py:1286-1326`）；供 `/ws/git` 写操作与 `project.remove` 预检查询。同 session 多流时仅最后一个流结束才发 processing_status false（`message_handler.py:5031-5039`）。
+
+#### 4.9.8 状态帧出站去重
+
+AgentServer 的三条生产者路径（Front / Worker / Supervisor）都会把同一个**会话投影 revision**（`runtime_state_revision`，简写别名 `revision`）附在状态帧上，同一轮内可能重复下发。Web 前端自带 revision 单调门，重复帧不产生可见变化；但把每条状态帧渲染成一条消息的追加型渠道（飞书等）会因此出现重复气泡。
+
+网关在唯一汇合点 `publish_robot_messages()` / `publish_robot_messages_nowait()` 入队前判定一次（`message_handler.py::_admit_status_frame`）：
+
+| 规则 | 说明 |
+|------|------|
+| 适用范围 | 仅 `chat.processing_status` 与 `runtime.snapshot`；其它事件类型零开销直通。只投给 Web 消费方（`channel_id=web` 且无 `fan_out_targets`）的状态帧整体绕过，保留 Front 恢复回放与 Web 状态恢复通道 |
+| 水位主键 | `(事件类型, session_id, 投递作用域)`；投递作用域取 `app_id`，缺省回退 `channel_id`，`metadata.delivery_scope` 非空时再追加一段，保证同一 session fan-out 到多渠道 / 多 app / 会话主链路与 `session_live` 旁路时不互相遮挡 |
+| 放行条件 | revision **严格高于**该主键已发布的水位；缺失 / 非法（bool、负数、非整值、字符串）时放行且不推进水位 |
+| 终态去重 | `is_processing=false` 且 `is_complete=true` 的权威终态，按 `(session_id, request_id, 投递作用域)` 只放行一次；同一 request 的 `is_processing=true` 帧放行时撤销该登记（续跑 / 补问 / team 常驻流跨轮复用）；帧内无 `request_id`（如 cron 收尾补帧）不参与 |
+| 不参与去重 | 裸 false（`is_processing=false` 但 `is_complete` 不为 true）——它表示「单个执行结束」，team 并行成员各发一条 |
+| 推进时机 | 只由**已实际发布**的帧推进，不按 `session.get_metadata` 的快照 revision 推进 |
+| 失败处理 | 判定内部异常按放行处理并告警，绝不静默吞帧 |
+
+水位与终态登记都是进程内投影，容量有界、`stop_forwarding()` 清空，不作为上游 `projection.revision` 的权威来源。`goal_revision` 是 Goal 的代际令牌，不参与该水位。
+
+飞书渠道另有终态回落抑制（`feishu_connect.py::_handle_cardkit_streaming_event`）：同一 `(request, 投递目标[, 轮次 rid])` 只在卡片成功 finalize 后登记终态已渲染，重复终态直接返回、不再回落为 `"[状态] 已完成"` 文本；同一轮重新变忙并成功打开新卡片会话时撤销该登记。
 
 ### 4.10 断线恢复
 
@@ -1512,7 +1548,8 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 - **`delete_after_run`**：一次性提醒语义——下一次执行完成后自动删除 job；无下次触发点时 job 标记 `expired:true` 并停用。
 - **`model_name`**：解析链 = config.yaml 自配模型 → Zen 免费缓存 → 登录免费模型；别名会解析为 canonical 名；未知模型报错并附前 20 个可用模型名。登录模型需要连接的登录会话有效，否则 `BAD_REQUEST "该模型需要登录华为账号后使用"`。
 - **`mcp`**：本轮执行启用的 MCP 服务器名单；只做格式清洗**不校验存在性**（服务器断连时降级运行，不阻断任务）。
-- **`project_id` / `project_dir` / `work_mode`**：三者决定任务归属项目与执行目录——显式 `project_id`（校验存在且未隐藏）优先；否则按 `(work_mode, project_dir)` 解析；都缺省归默认项目。匹配不到归默认项目，非绝对路径的 `project_dir` 报错；`work_mode` 传 `design` 拒绝。
+- 显式传入 `project_id` 时以项目编号为准。`default` 对应 `work`，`default_code` 对应 `code`，即使同时传入另一种有效的 `work_mode` 也按编号确定模式。具体项目必须存在且未隐藏。
+- 未传项目编号时按 `(work_mode, project_dir)` 解析，未指定目录或未匹配到项目时归入对应模式的默认项目。非绝对路径的 `project_dir` 或 `work_mode="design"` 会被拒绝。
 - **`timeout_seconds`**：单次执行上限，超时中断；到达上限前 AgentServer 会先收到取消。
 - **`session_id`**：仅作 IM 渠道回发身份解析的线索（从绑定的会话找 chat_id）；web 创建时被 handler 无条件覆盖为当前会话，cron 执行**不**复用该会话（每次触发预建独立执行会话，§8.1.10）。
 
@@ -1533,7 +1570,10 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
 | `id` | string | 是 | `str()` 强转；不存在/非本人 → `NOT_FOUND` | 任务 id |
-| `patch` | dict | 是 | 可改字段：name/cron_expr/timezone/description/enabled/wake_offset_seconds/targets/mode/model_name/model_selection/mcp/session_id/project 字段（身份字段不可改——sticky 剥离）；work_mode 单独 patch / 无 marker 的项目字段 patch 被拒 | 补丁 |
+| `patch` | dict | 是 | 可修改 name、cron_expr、timezone、description、enabled、wake_offset_seconds、targets、mode、model_name、model_selection、mcp、session_id 及项目字段。身份字段不可修改，不能单独修改 `work_mode` | 更新的字段 |
+
+- 省略 `project_id` 和 `project_dir` 时保留原绑定。明确传入 `default` 或 `default_code` 时，工作模式分别为 `work` 或 `code`。
+- 传空串或 `null` 清空项目且未指定其他项目或目录时，Gateway 根据本次提交的工作模式选择默认项目。未指定模式时沿用任务原模式。具体项目编号或非空目录仍由目标 AgentServer 解析。
 - **响应**：`{job}`。cron 变更时重新试算；model 变更时重算凭据绑定。**错误**：企业版三元缺一 → `BAD_REQUEST`；`NOT_FOUND`/`BAD_REQUEST`/`SERVICE_UNAVAILABLE`。
 
 #### 8.1.6 cron.job.delete
@@ -1762,7 +1802,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 ## 9. HTTP 接口
 
-除 §9.1-§9.3 三组外，同端口还挂载：MCP OAuth 回调（`GET /mcp/oauth/callback`）、诊断代理（`/api/trajectory/sessions/{sid}/diagnoses/*`）、MCP App 沙箱（`/api/v1/mcp-app/sandbox`）、个人分享（`/share-api/jobs*`，仅个人版）；企业版另挂管理面与 `/api/v1` REST+SSE 面（`/chat/completions`、`/sessions` CRUD、settings/workspace/team mapped 表，`web_channel_app.py:113-167`、`enterprise/plane.py`）——这些面与 WS 方法共用 `invoke.py` 统一入站管道（§1.3）。
+除 §9.1-§9.4 四组外，同端口还挂载：MCP OAuth 回调（`GET /mcp/oauth/callback`）、诊断代理（`/api/trajectory/sessions/{sid}/diagnoses/*`）、MCP App 沙箱（`/api/v1/mcp-app/sandbox`）、个人分享（`/share-api/jobs*`，仅个人版）；企业版另挂管理面与 `/api/v1` REST+SSE 面（`/chat/completions`、`/sessions` CRUD、settings/workspace/team mapped 表，`web_channel_app.py:113-167`、`enterprise/plane.py`）——这些面与 WS 方法共用 `invoke.py` 统一入站管道（§1.3）。
 
 ### 9.1 /api/v1/auth/*（华为账号登录）
 
@@ -1809,6 +1849,18 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | `.../checkpoints` / `.../usage` | 无 | checkpoint 快照 / 按主体分区用量 |
 | `.../subjects/{subject_id}/records` | `since_revision`、`limit`（默认 1000，1–1000） | 记录引用 + 去重 sequences/blobs；404 subject not found |
 | `.../traces/{trace_id}/spans/{span_id}/raw` | 路径参数（trace 32 hex、span 16 hex） | 原始 OTLP JSON；404 span not found |
+
+### 9.4 /api/v1/commands*（斜杠命令，批次一）
+
+随企业版 `/api/v1` mapped 面挂载（`enterprise/plane.py` → `register_web_http_api_routes`；路由表 `http_routes/mapped.py:_COMMAND_ROUTES` 双版本均含命令行，个人版无该 HTTP 挂载面，WS 方法仍可用）。与 WS 方法共用 `invoke.py` 统一入站管道（§1.3），响应为统一 res 外壳的 JSON 投影；错误码 → HTTP 状态：`FORBIDDEN`→403、`METHOD_NOT_FOUND`→404、`SERVICE_UNAVAILABLE`→503、`AGENT_SERVER_TIMEOUT`→504。
+
+| 路由 | 方法 | 请求 | 成功响应 | 说明 |
+|------|------|------|---------|------|
+| `/api/v1/commands` | GET | query 仅 `work_mode`（可选）；**不绑定会话**（不占会话名额） | `{commands:[…]}`（§10.4 commands.list 契约） | 企业版按模板勾选过滤并附 `allowed_args`；身份只取受信 metadata 投影（受信头 `X-Agent-Template-Id`/`X-Bot-Id` 等），客户端 query/body 的身份键不参与；配置缺失/读取失败 → `{commands:[]}`（失败关闭）；个人版不过滤 |
+| `/api/v1/sessions/{session_id}/commands/compact` | POST | 路径 `session_id`；body 为 RPC params（可选 JSON 对象，如 `mode`） | 企业版 web：`{operation_id, status:"accepted"}`（异步，§4.7） | 企业版门禁：模板未勾选 `compact` → 403 `FORBIDDEN`；配置缺失/读取失败同样拒绝（失败关闭） |
+| `/api/v1/sessions/{session_id}/commands/compact/{operation_id}` | GET | 路径 `session_id`、`operation_id` | `{operation_id, status, …}`（§4.7 command.compact.status） | 同一份门禁；未知/重启丢失 → `status:"failed", reason:"lost"`；AgentServer 超时 → 504 |
+
+> 英文参考：[Web Slash Command API](../../en/reference/web-slash-commands.md)。
 
 ---
 
@@ -2146,7 +2198,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 **公共**：`path.set` 与 `updater.download/upgrade/reset_source/set_conf` 命中企业版写保护（invoke 统一 guard，WS/HTTP 双入口 → `FORBIDDEN "企业版配置由管理面统一下发"`）。
 
-**UpdateStatus 字段**（`common/updater.py:97-135`，四个状态方法共用）：`current_version`、`current_build_date`、`latest_version`、`state`、`has_update`、`install_mode`、`release_notes`、`published_at`、`source_type`、`asset_name`、`matched_asset`、`download_url`、`downloaded_path`、`downloaded_bytes/total_bytes`、`error`、`checked_at`、`installing`、`restart_command`；`get_status` 附加 `platform`/`platform_supported`。**state 十值枚举**：`idle / checking / downloading / upgrading / error / disabled / up_to_date / update_available / downloaded / restarting`。
+**UpdateStatus 字段**（`jiuwenswarm/common/updater.py`，由 jiuwenswarm updater 扩展注册，四个状态方法共用）：`current_version`、`current_build_date`、`latest_version`、`state`、`has_update`、`install_mode`、`release_notes`、`published_at`、`source_type`、`asset_name`、`matched_asset`、`download_url`、`downloaded_path`、`downloaded_bytes/total_bytes`、`error`、`checked_at`、`installing`、`restart_command`；`get_status` 附加 `platform`/`platform_supported`。**state 十值枚举**：`idle / checking / downloading / upgrading / error / disabled / up_to_date / update_available / downloaded / restarting`。
 
 #### updater.get_status / check / download / upgrade
 
@@ -2233,7 +2285,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 | `memory.forbidden.get/set` **E2A 代理** | get 无参；set 透传 params（非对象 `BAD_REQUEST`） | 分流：AgentOS → E2A；legacy/无 client → 本地读写 config `memory.forbidden_memory_definition` 段 |
 | `hooks.list` **纯本地** | 无（E2A 分支固定发 `{}`） | 分流：legacy/无 client → 本地读 config.yaml；其余 → E2A。本地响应 `{events:[{name, total_hooks, matchers:[...]}], disable_all_hooks, source:"config.yaml"}`（覆盖全部 17 个 HookEvent） |
-| `commands.list` **纯本地** | `work_mode`（string 可选——按命令 `available_modes` 过滤） | 纯本地静态元数据（刻意不转发）：`{commands:[{name, usage, example, kind:"built-in", takesArgs, scope, execution, requires_session, available_modes, description(中文), description_i18n:{zh,en}}]}` |
+| `commands.list` **纯本地** | `work_mode`（string 可选——按命令 `available_modes` 过滤） | 纯本地静态元数据（刻意不转发）：`{commands:[{name, usage, example, kind:"built-in", takesArgs, scope, execution, requires_session, available_modes, description(中文), description_i18n:{zh,en}}]}`。**企业版（批次一）**：按 Agent 模板 `slash_commands` 勾选过滤——只保留已勾选且有 Web 执行入口的命令（批次一仅 `compact`），每项附 `allowed_args`（模板勾选参数 ∩ Web 入口参数；compact 入口参数批次一为空 → 恒 `[]`）；身份只取受信 metadata 投影（与执行门禁同一份判定，客户端 params 的 `agent_template_id`/`bot_id` 不参与）；配置缺失/读取失败返回 `{commands:[]}`（失败关闭）。个人版不过滤、无 `allowed_args`。HTTP 面见 §9.4 |
 
 #### path.get / set / select_directory / select_files / select_file
 
@@ -4345,13 +4397,13 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 |---------|------|
 | 本地（纯本地逻辑） | `memory.compute`、`hooks.list`、`commands.list`、`path.*`、`updater.*`、`health_check.*`（+heartbeat 别名）、`channel.*` 配置族、`task.asr.transcribe`、`external_cli.*`、`openai_account.*`、`cron.job.*`（9 个）、`project.remove`（Gateway 编排）、`chat.send/interrupt/resume/user_answer/swarmflow_reply`（空 ack shell）、`history.get`（ack shell）、`connection.status`、`topic_starters.*`、`prompt_suggestion.*` |
 | E2A 代理（本地 handler + 转发） | `session.list/create/get_metadata/rename/pin/plan_status/message.continue_queued`、`session.selection.set`、`project.list/info/get_sessions/get_cron_sessions/create/rename/pin/restore/pinned_sessions`、`project.git.*`（11 个）、`media.persist/discard`、`document.persist/formats`、`heartbeat.job.*`（10 个，经 HeartbeatControllerProxy）、`permissions.*`（tools/rules/approval_overrides/owner_scopes）、`a4p.*`（6 个，含 authorization.pending）、`harness.*`、`rsi.*`、`designer.*`（13 个，§10.7）、`workspace.tree/preview/usage/entries.delete`、`file.import_url`、`file.upload_chunk`、`config.get/set/save_all`、`models.*`、`model_groups.*`、`multimodal.*`（6 个，§10.1）、`vendors.*`、`channel.get`、`memory.forbidden.get/set`（分流） |
-| 白名单转发（无本地 handler） | `initialize`、`session.switch/fork`、`mode.set/get`、`session.assets.list/register/rename`、`team.*`（templates.list/bindings.list/binding.create/binding.generate/session.bind/delete/snapshot/history.get/mq.publish/list）、`group.*`、`org.snapshot`、`swarmflow.pause/resume/stop`、`command.goal/btw/compact/mcp/workflows`、`chat.*`（上述空 ack 之外的转发主体）、`history.get`（数据主体）、`schedule.*`、`issue.*`、`skills.*`（40+）、`assets.publish.*`、`mcp.*`、`agents.*`、`agent_groups.*`、`agent_templates.*`、`plugins.*`、`plugin_packages.*`、`extensions.*`、`personal_context.*`、`proactive.feedback` |
+| 白名单转发（无本地 handler） | `initialize`、`session.switch/fork`、`mode.set/get`、`session.assets.list/register/rename`、`team.*`（templates.list/bindings.list/binding.create/binding.generate/session.bind/delete/snapshot/history.get/mq.publish/list）、`group.*`、`org.snapshot`、`swarmflow.pause/resume/stop`、`command.goal/btw/compact/compact.status/mcp/workflows`、`chat.*`（上述空 ack 之外的转发主体）、`history.get`（数据主体）、`schedule.*`、`issue.*`、`skills.*`（40+）、`assets.publish.*`、`mcp.*`、`agents.*`、`agent_groups.*`、`agent_templates.*`、`plugins.*`、`plugin_packages.*`、`extensions.*`、`personal_context.*`、`proactive.feedback` |
 
 `/ws/git` 封闭方法集（6 个）：`project.git.diff_watch/diff_files_watch/diff_detail_watch/diff_unwatch/discard_turn_changes/redo_turn_changes`（§7.3）。
 
 > 方法级「透传 / 网关处理 / 不可达」标注与自动化透传验证见**附录 F**。
 
-当前全集 495 个 WS 方法（个人版 488；企业版另注册 team 控制面 7 个，见 §5.2）。相对旧基线的新增域：`multimodal.*`（6 个，E2A 代理 + preserve_error_payload，§10.1）、`jiuwenmate.*`（46 个转发 + 1 个本地）、`client.*`、`mcp_app.*`、`group.execution.*` / `group.file.*` / `group.history.clear`、`skills.source.*` / `skills.update` / `skills.updates.check`、`channel.feishu|dingtalk.bind_agent/unbind_agent`、`channel.feishu.get_bindings/revoke`、`channel.welink.*`（7 个，均 local_only 不经转发）。应用插件（extensions registry）还可动态注册额外方法，插件禁用时统一回 `APPLICATION_PLUGIN_DISABLED`。
+当前全集 496 个 WS 方法（个人版 489；企业版另注册 team 控制面 7 个，见 §5.2）。相对旧基线的新增域：`multimodal.*`（6 个，E2A 代理 + preserve_error_payload，§10.1）、`jiuwenmate.*`（46 个转发 + 1 个本地）、`client.*`、`mcp_app.*`、`group.execution.*` / `group.file.*` / `group.history.clear`、`skills.source.*` / `skills.update` / `skills.updates.check`、`channel.feishu|dingtalk.bind_agent/unbind_agent`、`channel.feishu.get_bindings/revoke`、`channel.welink.*`（7 个，均 local_only 不经转发）。应用插件（extensions registry）还可动态注册额外方法，插件禁用时统一回 `APPLICATION_PLUGIN_DISABLED`。
 
 ## 附录 B. 事件类型总表（EventType，协议包 `e2a/message.py` + 网关 shim `common/protocol_compat.py`，共 50 个）
 
@@ -4866,13 +4918,13 @@ ws.addEventListener('open', async () => {
 ## 附录 F. 方法级网关处理标注总表（透传 vs 网关处理）
 
 > 依据网关 `upstream/develop@0d50e02b0` 的转发注册表、帧级校验与归一化实现汇总。**全量透传结论由 `st_test/testcases_gateway/test_gateway_forward_passthrough.py`（267 个用例，真实网关进程 + Stub AgentServer）逐方法验证**：纯透传方法按本文档参数约束调用后，E2A 信封 `params` 逐键原样到达 AgentServer。
-> 形态说明：个人版 WS 方法全集 **488**（企业版另注册 team 控制面 7 个 = 495）；`/ws/git` 封闭协议 6 个另计（§7.3）。
+> 形态说明：个人版 WS 方法全集 **489**（企业版另注册 team 控制面 7 个 = 496）；`/ws/git` 封闭协议 6 个另计（§7.3）。
 
 ### F.1 分发类别与网关处理一览（个人版）
 
 | 类别 | 数量 | 方法 | 网关处理 |
 |---|---|---|---|
-| **纯透传** | 233（含下行 5 个下游未实现方法；其中 jiuwenmate.\* 46 个的服务端实现在 AgentServer `releases/0.2.9.beta2` 发布线——develop 线不含 server/jiuwenmate，契约按该发布线核对） | `_FORWARD_NO_LOCAL_HANDLER_METHODS` 全集：skills.\*、mcp.\*、agents.\*、装备包三族、plugins/extensions、personal_context.\*、a4p.\*、rsi.\*、team.\*、group.\*、org.snapshot、swarmflow.\*、command.\*、initialize、session.switch/fork、mode.set/get、session.assets.\*、assets.publish.\*、jiuwenmate.\*、client.\*、mcp_app.\* 等 | **无**：params 逐键原样转发（仅 F.2 通用归一化）；`is_stream` 透传客户端顶层值 |
+| **纯透传** | 234（含下行 5 个下游未实现方法；其中 jiuwenmate.\* 46 个的服务端实现在 AgentServer `releases/0.2.9.beta2` 发布线——develop 线不含 server/jiuwenmate，契约按该发布线核对） | `_FORWARD_NO_LOCAL_HANDLER_METHODS` 全集：skills.\*、mcp.\*、agents.\*、装备包三族、plugins/extensions、personal_context.\*、a4p.\*、rsi.\*、team.\*、group.\*、org.snapshot、swarmflow.\*、command.\*、initialize、session.switch/fork、mode.set/get、session.assets.\*、assets.publish.\*、jiuwenmate.\*、client.\*、mcp_app.\* 等 | **无**：params 逐键原样转发（仅 F.2 通用归一化）；`is_stream` 透传客户端顶层值 |
 | 网关注册、AgentServer 未实现 | 7 | group.execution.list/get、group.file.rename/delete、group.history.clear（含于纯透传 233）；client.conversations（含于纯透传）；models.refresh_status（E2A 代理） | 网关经 `protocol_compat` 注入枚举，帧级可解析、正常转发（网关侧透传已由 ST 验证）；**AgentServer 当前版本无对应成员与 handler**，南向落通用 fall-through——业务契约未定义 |
 | 派发等同纯透传 | 13 | issue.\*（4）+ schedule.\*（9）——白名单在册但未列入 no-local 名单、无本地 handler | 无（ST 已验证 params 相等） |
 | 白名单 + 网关处理 | 6 | chat.send / chat.interrupt / chat.resume / chat.user_answer / chat.swarmflow_reply / history.get | 见 F.3 逐方法改写 |
@@ -4880,7 +4932,7 @@ ws.addEventListener('open', async () => {
 | 纯本地 | 68 | cron.job.\*（9）、updater.\*（7）、channel.get + 九渠道 get_conf/set_conf（19）+ wechat 登录/解绑（2）、path.\*（5）、external_cli.\*（8）、task.asr.transcribe、memory.compute、memory.forbidden.get/set、hooks.list、commands.list、locale.\*、openai_account.\*（6）、health_check/heartbeat.get_conf/set_conf（4）、connection.status、vendors.\*（2） | 网关内执行不触达 AgentServer；path.select_\*/path.get/set、hooks.list、memory.forbidden、locale 带 legacy 本地 / AgentOS→E2A 分流 |
 | 网关薄包装转发 | 10 | topic_starters.\*（8）、prompt_suggestion.\*（2） | RPC 名改写为 `action` 字段经 `recommendation.job` 转发（注入 auth_session）；与纯本地/纯透传均不同 |
 
-> **逐方法标注**：全量 495 个方法的分类与处理要点见 **F.6 逐方法标注总表**（程序化生成，与注册表同口径）。
+> **逐方法标注**：全量 496 个方法的分类与处理要点见 **F.6 逐方法标注总表**（程序化生成，与注册表同口径）。
 | **不可达** | 6 | session.assets.remove、skills.source.{providers,search,install}、skills.update、skills.updates.check | 白名单在册但钉定协议包 `ReqMethod` 无对应成员 → 帧级即 `METHOD_NOT_FOUND`；ST 用例锁定该集合，协议包补枚举后用例失败以提醒同步文档 |
 | 企业版专用 | 7 | team.create / team.get / team.stop / team.member.join / leave / team.members.list / team.quota.get | 个人版从白名单与注册表双双剔除 → `METHOD_NOT_FOUND`；HTTP 路由同步过滤。名单在 `agent_gateway/common/enterprise_methods.py` 定义一次，TUI 转发名单、Web 转发名单与 HTTP 路由表共用 |
 | /ws/git 封闭协议 | 6 | project.git.diff_watch / diff_files_watch / diff_detail_watch / diff_unwatch / discard_turn_changes / redo_turn_changes | 独立分发：网关 busy 预检 + 转发 + `preserve_error_payload` |
@@ -4924,7 +4976,7 @@ ws.addEventListener('open', async () => {
 
 运行：`python -m pytest st_test/testcases_gateway --no-cov`。
 
-### F.6 逐方法标注总表（全量 495 个，程序化生成）
+### F.6 逐方法标注总表（全量 496 个，程序化生成）
 
 > 由网关转发注册表 + 协议枚举 + 注册方法清单程序化生成（与 ST 同口径）；分类口径与 F.1 一致，要点列为该方法**特有**的处理（通用归一化见 F.2）。`模型 M 属多类时按最高优先级归类：不可达 > 企业专用 > AgentServer 未实现 > 网关处理 > 透传 > local_only > 薄包装 > 纯本地 > E2A 代理`。
 
@@ -5203,11 +5255,12 @@ ws.addEventListener('open', async () => {
 | `client.list` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `client.renew` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `command.btw` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
-| `command.compact` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
+| `command.compact` | **透传**（企业版前置门禁） | params 逐键原样（仅 F.2 通用归一化）；企业版未勾选模板 `compact` → FORBIDDEN；企业版 web 响应为异步任务（§4.7） |
+| `command.compact.status` | **透传**（企业版前置门禁） | 白名单转发无本地 handler；南向 GET 状态查询；TUI 转发集合不含（§4.7） |
 | `command.goal` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `command.mcp` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
 | `command.workflows` | **透传** | params 逐键原样（仅 F.2 通用归一化） |
-| `commands.list` | 纯本地 | 网关内执行，不触达 AgentServer |
+| `commands.list` | 纯本地 | 网关内执行，不触达 AgentServer；企业版按模板勾选过滤 + `allowed_args`，失败关闭空目录（§10.4/§9.4） |
 | `config.get` | E2A 代理（本地 handler 构造请求） | A4g：个人版恒 E2A；登录会话 id 随请求注入 |
 | `config.moa_status` | E2A 代理（本地 handler 构造请求） | A4g：个人版恒 E2A；登录会话 id 随请求注入 |
 | `config.save_all` | E2A 代理（本地 handler 构造请求） | A4g：个人版恒 E2A；登录会话 id 随请求注入 |
@@ -5303,7 +5356,7 @@ ws.addEventListener('open', async () => {
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"job": {"id": "<job_id>", "enabled": false}}}
 ```
 
-| `cron.job.update` | 纯本地 | 网关内执行，不触达 AgentServer |
+| `cron.job.update` | 本地更新 | 默认项目在网关解析，具体项目编号或非空目录由目标 AgentServer 解析 |
 
 
 **请求/返回帧**：

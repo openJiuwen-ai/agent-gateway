@@ -40,7 +40,7 @@ from agent_gateway.channel_manager.web import trusted_header_authenticator as _t
 from agent_gateway.channel_manager.web.outbound import HttpJsonOutbound, HttpSseOutbound
 from agent_gateway.channel_manager.web.trusted_header_authenticator import TrustedHeaderAuthenticator
 from agent_gateway.common.mode_matrix import is_team_mode
-from agent_gateway.common.paths import get_logs_dir
+from agent_gateway.common.paths import get_gateway_logs_dir
 from agent_gateway.common.protocol_compat import ensure_req_method
 from agent_gateway.common.protocol_ids import (
     InvalidProtocolId,
@@ -291,6 +291,8 @@ class _MethodHandlerInvocation:
     params: dict[str, Any]
     session_id: str
     handler: MethodHandler
+    #: 进站已采信的 metadata 投影；声明了 metadata 参数的 handler 按签名注入。
+    metadata: Mapping[str, Any] | None = None
 
 
 @dataclass
@@ -1452,6 +1454,13 @@ class WebChannel(BaseWsChannel):
         用户面的身份在握手被接受之前已经由平台会话认证得出，随连接带入；这里
         直接使用，并把连接身份记在连接上，供后续每条消息读取。
         """
+        if getattr(ws, "business_identity_override", False) is True:
+            from agent_gateway.extensions_v2.business_models import ResolvedPrincipal
+
+            principal = ws.business_principal
+            user_id = principal.principal_id if isinstance(principal, ResolvedPrincipal) else None
+            setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, user_id)
+            return user_id, cls._routing_key_user_id(user_id, remote)
         bound = getattr(ws, "user_plane_identity", None)
         if bound is not None:
             setattr(ws, _WEB_CONNECTION_USER_ID_ATTR, bound.user_id)
@@ -1463,8 +1472,11 @@ class WebChannel(BaseWsChannel):
             invocation: _MethodHandlerInvocation,
     ) -> bool:
         kwargs: dict[str, Any] = {}
-        if "user_id" in inspect.signature(invocation.handler).parameters:
+        sig_params = inspect.signature(invocation.handler).parameters
+        if "user_id" in sig_params:
             kwargs["user_id"] = self._connection_user_id(invocation.ws)
+        if "metadata" in sig_params:
+            kwargs["metadata"] = invocation.metadata
         try:
             await invocation.handler(
                 invocation.ws,
@@ -3076,7 +3088,16 @@ class WebChannel(BaseWsChannel):
 
         from agent_gateway.enterprise import is_enterprise
 
-        if _user_plane is not None:
+        if getattr(ws, "business_identity_override", False) is True:
+            from agent_gateway.extensions.auth.identity import IdentityContract, IdentitySource
+
+            identity = IdentityContract(
+                user_id=connection_user_id,
+                scope={key: _flat_query[key] for key in ("group_id", "bot_id", "gateway_id") if _flat_query.get(key)},
+                identity_source=IdentitySource.EXTENSION if connection_user_id else None,
+                extensions={"display_trusted": False, "agent_identity": {}},
+            )
+        elif _user_plane is not None:
             identity = _user_plane
         else:
             identity = (
@@ -3092,12 +3113,13 @@ class WebChannel(BaseWsChannel):
                     )
                 )
             ).identity
+        setattr(ws, "connection_identity", identity)
         _routing = dict(identity.scope)
         setattr(ws, "_web_routing", _routing)
-        # 模板引用（Manager 下发的 runtime_template_id/agent_template_id）随连接
-        # 保存，每条消息再写入 metadata.agent_identity 供 AgentServer 消费。
+        # 展示身份（Manager 计算的 agent_name/agent_id/模板 id）随连接保存，
+        # 每条消息再写入 metadata.agent_identity 供 AgentServer 落盘。
         # 与 HTTP 入口共用同一个信任开关，且仅企业版采信：个人版（含回环与
-        # 显式开启信任开关）不接收模板引用，metadata 与 REST 透传均不携带。
+        # 显式开启信任开关）不接收展示身份，metadata 与 REST 透传均不携带。
         if identity.extensions["display_trusted"]:
             setattr(ws, "_web_agent_identity", dict(identity.extensions["agent_identity"]))
         if is_enterprise() and not _routing.get("bot_id"):
@@ -3867,7 +3889,7 @@ class WebChannel(BaseWsChannel):
     @staticmethod
     def _write_frontend_context_usage(serialized: str) -> None:
         """Append one serialized frontend usage frame from a worker thread."""
-        output_path = get_logs_dir() / "agent" / _CONTEXT_USAGE_JSONL_FILENAME
+        output_path = get_gateway_logs_dir() / _CONTEXT_USAGE_JSONL_FILENAME
         output_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         serialized_line = f"{serialized}\n"
         serialized_size = len(serialized_line.encode("utf-8"))

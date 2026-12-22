@@ -40,6 +40,7 @@ from agent_gateway.channel_manager.im_platforms.inbound_pipeline import (
     InboundAdmission,
     build_inbound_message,
 )
+from agent_gateway.channel_manager.im_platforms.message_dedup import MessageDeduplicator
 from agent_gateway.channel_manager.im_platforms.feishu.feishu_file_service import (
     FeishuFileService,
     is_audio_file,
@@ -473,6 +474,11 @@ class FeishuChannel(BaseChannel):
         self._cardkit_buffers: dict[str, str] = {}
         self._cardkit_lock = asyncio.Lock()
         self._cardkit_client: FeishuCardKitClient | None = None
+        # 已为该 (request, 投递目标, 轮次) 成功渲染过终态。同一轮的上游会重复下发
+        # is_processing=False；第一条把卡片 finalize 掉，之后每条都找不到会话，
+        # 回落到 "[状态] 已完成" 文本并真的发一条消息——用户看到的就是重复气泡。
+        # 这里只拦「回落占位文案」这条路径：缓冲区里还有正文时照常冲刷，不丢内容。
+        self._status_terminals = MessageDeduplicator()
         # 文件服务（延迟初始化）
         self._file_service: FeishuFileService | None = None
         # IM 附件落盘钩子（Phase 3）：由 Gateway 注入，经 E2A 落盘到目标 AgentServer。
@@ -912,6 +918,7 @@ class FeishuChannel(BaseChannel):
         self._cardkit_buffers.clear()
         self._card_contexts.clear()
         self._sent_file_paths_by_req.clear()
+        self._status_terminals.clear()
 
         if self._websocket_client and self._ws_thread_loop and self._ws_thread_loop.is_running():
             try:
@@ -2654,14 +2661,35 @@ class FeishuChannel(BaseChannel):
 
         if event_name == "chat.processing_status":
             if payload.get("is_processing") is False:
-                return await self._finalize_cardkit_session(key, session, "")
+                # 同一轮可能收到多条终态帧。第一条把卡片 finalize 掉并弹掉会话，
+                # 之后每条都拿不到 session，回落到通用的 "[状态] 已完成" 文本并
+                # 真的再发一条消息 —— 用户看到的就是重复气泡。这里按
+                # (request, 投递目标, 轮次) 只认第一条成功 finalize 的终态：
+                # - 标记只在 finalize 成功后写入；session 缺失或 CardKitError
+                #   返回 False 时不消耗标记，后续重试/回落不受影响。
+                # - 轮次 id（team 帧的 rid）进入标记键：上一轮迟到的 true 只会
+                #   撤销上一轮自己的标记，不会放行本轮重复终态。
+                terminal_key = self._status_terminal_key(msg, receive_id, id_type, payload)
+                if self._status_terminals.contains(terminal_key):
+                    return True
+                finalized = await self._finalize_cardkit_session(key, session, "")
+                if finalized:
+                    self._status_terminals.remember(terminal_key)
+                return finalized
             # team 模式信使流只产 processing_status 没 delta：lazy 不创建 session，
             # 等首个 chat.delta 抵达时再 lazy 创建。否则空卡片永不被 finalize → 白框。
             # mode 由 message_handler._send_processing_status 从 _stream_modes 透传，
             # 随消息在网关进程内流动，分进程/分布式部署同样可靠（不依赖会话磁盘）。
             if is_team_mode(metadata.get("mode")):
                 return True
-            return await self._start_cardkit_session(key, receive_id, id_type)
+            started = await self._start_cardkit_session(key, receive_id, id_type)
+            if started:
+                # 同一 request 重新变忙（续跑、补问）并成功打开新卡片会话后，
+                # 才撤销该轮终态标记，让新的终态照常渲染。
+                self._status_terminals.forget(
+                    self._status_terminal_key(msg, receive_id, id_type, payload)
+                )
+            return started
 
         if event_name == "chat.delta":
             if not await self._start_cardkit_session(key, receive_id, id_type):
@@ -2770,6 +2798,15 @@ class FeishuChannel(BaseChannel):
             metadata,
         )
         await self._finalize_cardkit_session(key, session, buffered)
+
+    @staticmethod
+    def _status_terminal_key(
+        msg: Message, receive_id: str, id_type: str, payload: dict[str, Any],
+    ) -> str:
+        """终态标记键：request × 投递目标，帧带轮次 rid 时再分轮。"""
+        base = f"{msg.id}\0{receive_id}\0{id_type}"
+        round_id = str(payload.get("rid") or "")
+        return f"{base}\0{round_id}" if round_id else base
 
     async def _finalize_cardkit_session(
         self,

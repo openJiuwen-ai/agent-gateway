@@ -97,6 +97,19 @@ _GATEWAY_ONLY: dict[str, str] = {
         "统一资产导入：AgentServer 已提供 POST /assets/import；"
         "协议包尚未登记，Gateway 先行对齐南向 path"
     ),
+    "command.compact.status": (
+        "企业版 Web /compact 异步状态查询：AgentServer 已登记 "
+        "GET /sessions/{session_id}/commands/compact/{operation_id}；"
+        "协议包 RUNTIME_HTTP_ROUTES 尚未登记，待 agent-protocol 补声明后移出本白名单"
+    ),
+}
+
+#: 协议包仍声明、Gateway 已下线的方法。新增项必须写明为什么、以及何时移除。
+_DEPRECATED_PROTOCOL_ROUTES: dict[str, str] = {
+    "hub.expert_packages.catalog": (
+        "package-allowlists 管理目录已日落，Gateway 不再转发；钉住的协议包仍声明该路由，"
+        "升级到已删除该声明的 openjiuwen-e2a 时移除本项"
+    ),
 }
 
 
@@ -129,8 +142,13 @@ def test_every_protocol_route_is_resolvable_by_gateway(enterprise_edition):
     mismatched: list[tuple[str, object, object]] = []
 
     for method, expected in sorted(declared.items()):
+        if method in _DEPRECATED_PROTOCOL_ROUTES:
+            continue
+        # team.list 额外有目录态 GET /teams（params 无 session_id 时），协议表只
+        # 登记会话态；对拍会话态时显式给业务 session_id。
+        params = {"session_id": "contract-probe"} if method == "team.list" else None
         try:
-            actual = _lookup_route(method, is_stream=False)
+            actual = _lookup_route(method, is_stream=False, params=params)
         except HttpMethodNotHandled:
             missing.append(method)
             continue
@@ -186,6 +204,21 @@ def test_gateway_only_allowlist_has_no_stale_entries(enterprise_edition):
     assert not stale, (
         f"协议包已声明这些方法，应从 _GATEWAY_ONLY 移除：{stale}"
     )
+
+
+def test_deprecated_protocol_routes_have_no_stale_entries():
+    """协议包删掉声明后，豁免必须同步删掉。"""
+    declared = _protocol_routes()
+    stale = sorted(method for method in _DEPRECATED_PROTOCOL_ROUTES if method not in declared)
+    assert not stale, (
+        f"协议包已不再声明这些方法，应从 _DEPRECATED_PROTOCOL_ROUTES 移除：{stale}"
+    )
+
+
+@pytest.mark.parametrize("method", sorted(_DEPRECATED_PROTOCOL_ROUTES))
+def test_deprecated_protocol_routes_are_retired_in_gateway(enterprise_edition, method):
+    with pytest.raises(HttpMethodNotHandled):
+        _lookup_route(method, is_stream=False)
 
 
 @pytest.mark.parametrize("method", sorted(_GATEWAY_ONLY))

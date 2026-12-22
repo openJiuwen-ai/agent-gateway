@@ -347,32 +347,6 @@ def resolve_env_ns(
     return sid, aid
 
 
-def make_env_ns_key(service_id: str, agent_id: str, name: str) -> str:
-    sid = normalize_env_ns_id(service_id, default=_DEFAULT_SERVICE_ID)
-    aid = normalize_env_ns_id(agent_id, default=_DEFAULT_AGENT_ID)
-    logical = str(name)
-    if "__" in logical:
-        raise EnvNsIdError(f"logical env key must not contain '__': {logical!r}")
-    return f"{sid}__{aid}__{logical}"
-
-
-def parse_env_ns_key(full_key: str) -> tuple[str, str, str] | None:
-    parts = str(full_key).split("__", 2)
-    if len(parts) != 3:
-        return None
-    sid, aid, logical = parts
-    if not sid or not aid or not logical:
-        return None
-    if "__" in sid or "__" in aid:
-        return None
-    try:
-        normalize_env_ns_id(sid)
-        normalize_env_ns_id(aid)
-    except EnvNsIdError:
-        return None
-    return sid, aid, logical
-
-
 def _bag(store: dict[EnvNsKey, dict[str, Any]], key: EnvNsKey) -> dict[str, Any]:
     bag = store.get(key)
     if bag is None:
@@ -514,86 +488,6 @@ def _plaintext_tip_value(name: str, value: Any) -> str:
     return str(decrypt(name, text))
 
 
-class _DecryptFailed:
-    """``crypto.decrypt`` raised; the stored value must not be treated as plaintext."""
-
-
-_DECRYPT_FAILED = _DecryptFailed()
-
-
-def _decrypt_for_seal(name: str, cipher: str):
-    """Decrypt for seal decisions.
-
-    Public :func:`decrypt` returns the original cipher when ``crypto.decrypt``
-    raises. That collides with "unchanged means plaintext" and would make
-    :func:`_ensure_ciphertext` encrypt ciphertext again. Failure is a sentinel.
-    """
-    reg_mod = sys.modules.get(
-        "agent_gateway.extensions.registry"
-    ) or sys.modules.get("jiuwenswarm.extensions.registry")
-    if reg_mod is not None and hasattr(reg_mod, "ExtensionRegistry"):
-        try:
-            crypto = reg_mod.ExtensionRegistry.get_instance().get_crypto_provider()
-            if is_sensitive_env_name(name) and crypto:
-                return crypto.decrypt(cipher)
-        except Exception as exc:
-            logger.warning("Decryption failed exception: %s", exc)
-            return _DECRYPT_FAILED
-    return cipher
-
-
-def _ensure_ciphertext(name: str, value: Any) -> str:
-    """Store sensitive tip/baseline values as ciphertext; others unchanged.
-
-    If decrypt changes the value, it is already ciphertext and kept as-is.
-    If decrypt raises, the original value is kept and not encrypted again.
-    Otherwise the value is treated as plaintext and encrypted. Without a
-    crypto provider this is a no-op.
-    """
-    text = _stringify_env_value(value)
-    if not text:
-        return text
-    if not is_sensitive_env_name(name):
-        return text
-    plain = _decrypt_for_seal(name, text)
-    if plain is _DECRYPT_FAILED:
-        logger.error("拒绝在解密失败时重新加密 %s，保留原值", name)
-        return text
-    if plain != text:
-        return text
-    return encrypt(name, text)
-
-
-def seal_env_mapping(mapping: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Copy a mapping with sensitive values sealed as ciphertext for long-lived stores."""
-    if not isinstance(mapping, Mapping):
-        return {}
-    out: dict[str, Any] = {}
-    for key, value in mapping.items():
-        name = str(key)
-        if value is None:
-            out[name] = None
-        else:
-            out[name] = _ensure_ciphertext(name, value)
-    return out
-
-
-def materialize_env_mapping(mapping: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Copy a mapping with sensitive values decrypted for short-lived use."""
-    if not isinstance(mapping, Mapping):
-        return {}
-    out: dict[str, Any] = {}
-    for key, value in mapping.items():
-        name = str(key)
-        if value is None:
-            out[name] = None
-        elif isinstance(value, str):
-            out[name] = decrypt(name, value) if value else value
-        else:
-            out[name] = value
-    return out
-
-
 def _pop_bare_if_default_default(service_id: str, agent_id: str, name: str) -> None:
     """Pop residual bare Track B key only for the default/default bag."""
     if service_id == _DEFAULT_SERVICE_ID and agent_id == _DEFAULT_AGENT_ID:
@@ -616,140 +510,6 @@ def pop_track_b_bare_from_environ() -> list[str]:
             if name not in removed:
                 removed.append(name)
     return removed
-
-
-def apply_env_overrides_to_active(
-    env_overrides: dict[str, Any] | None,
-    *,
-    service_id: str | None = None,
-    agent_id: str | None = None,
-) -> None:
-    """Write env overrides directly to active tip (cold start / incremental)."""
-    if not isinstance(env_overrides, dict):
-        return
-    key = resolve_env_ns(service_id, agent_id)
-    active = _bag(_active_bags, key)
-    sid, aid = key
-    for env_key, env_value in normalize_product_env_aliases(env_overrides).items():
-        name = str(env_key)
-        if name in SPAWN_ENV_KEYS:
-            logger.warning(
-                "拒绝将轨道 A 键写入 active tip: %s (sid=%s aid=%s)", name, sid, aid
-            )
-            continue
-        if env_value is None:
-            active.pop(name, None)
-            _pop_bare_if_default_default(sid, aid, name)
-        else:
-            value = _stringify_env_value(env_value)
-            if name in _EMPTY_OMIT_ENV_KEYS and not value.strip():
-                continue
-            active[name] = _plaintext_tip_value(name, value)
-    _invalidate_resolved_config_cache(service_id=sid, agent_id=aid)
-
-
-def replace_active_env(
-    env_overrides: dict[str, Any] | None,
-    *,
-    service_id: str | None = None,
-    agent_id: str | None = None,
-    clear_staged: bool = True,
-) -> None:
-    """Full-replace active tip for one ``(sid, aid)`` (sync path)."""
-    key = resolve_env_ns(service_id, agent_id)
-    sid, aid = key
-    previous = dict(_bag(_active_bags, key))
-    new_map: dict[str, Any] = {}
-    if isinstance(env_overrides, dict):
-        for env_key, env_value in normalize_product_env_aliases(env_overrides).items():
-            name = str(env_key)
-            if name in SPAWN_ENV_KEYS:
-                continue
-            if env_value is None:
-                continue
-            text = _stringify_env_value(env_value)
-            if name in _EMPTY_OMIT_ENV_KEYS and not text.strip():
-                continue
-            new_map[name] = _plaintext_tip_value(name, text)
-    _active_bags[key] = new_map
-    for name in previous:
-        if name not in new_map:
-            _pop_bare_if_default_default(sid, aid, name)
-    if clear_staged:
-        _staged_bags.pop(key, None)
-    _invalidate_resolved_config_cache(service_id=sid, agent_id=aid)
-
-
-def clear_agent_env_ns(service_id: str, agent_id: str) -> None:
-    """Wipe staged + active tip for one ``(service_id, agent_id)`` pair."""
-    clear_staged_env(service_id=service_id, agent_id=agent_id)
-    replace_active_env(
-        {},
-        service_id=service_id,
-        agent_id=agent_id,
-        clear_staged=True,
-    )
-    if (
-        normalize_env_ns_id(service_id, default=_DEFAULT_SERVICE_ID)
-        == _DEFAULT_SERVICE_ID
-        and normalize_env_ns_id(agent_id, default=_DEFAULT_AGENT_ID)
-        == _DEFAULT_AGENT_ID
-    ):
-        pop_track_b_bare_from_environ()
-
-
-def apply_env_removals(
-    removals: dict[str, None] | None,
-    *,
-    service_id: str | None = None,
-    agent_id: str | None = None,
-) -> None:
-    """Remove env keys from active and staged tip for one pair."""
-    if not isinstance(removals, dict) or not removals:
-        return
-    key = resolve_env_ns(service_id, agent_id)
-    sid, aid = key
-    active = _bag(_active_bags, key)
-    staged = _bag(_staged_bags, key)
-    for env_key in normalize_product_env_aliases(removals):
-        name = str(env_key)
-        if name in SPAWN_ENV_KEYS:
-            logger.warning("拒绝 apply_env_removals 轨道 A 键: %s", name)
-            continue
-        active.pop(name, None)
-        staged.pop(name, None)
-        _pop_bare_if_default_default(sid, aid, name)
-        legacy = legacy_product_env_key(name)
-        if legacy is not None:
-            active.pop(legacy, None)
-            staged.pop(legacy, None)
-            _pop_bare_if_default_default(sid, aid, legacy)
-    _invalidate_resolved_config_cache(service_id=sid, agent_id=aid)
-
-
-def build_effective_env_overlay(
-    *extra: dict[str, Any] | None,
-    service_id: str | None = None,
-    agent_id: str | None = None,
-) -> dict[str, Any]:
-    """Formula B tip, then merge optional extras (extras win; ``None`` pops)."""
-    merged = effective_tip(service_id, agent_id)
-    for part in extra:
-        if isinstance(part, dict):
-            for key, value in normalize_product_env_aliases(part).items():
-                k = str(key)
-                if value is None:
-                    merged.pop(k, None)
-                else:
-                    text = _stringify_env_value(value)
-                    if k in _EMPTY_OMIT_ENV_KEYS and not text.strip():
-                        continue
-                    merged[k] = text
-    # Drop empty credential keys already present in tip so seal does not pin "".
-    for k in _EMPTY_OMIT_ENV_KEYS:
-        if k in merged and not str(merged.get(k) or "").strip():
-            merged.pop(k, None)
-    return merged
 
 
 def bind_agent_env_ns(service_id: str, agent_id: str) -> Token:
@@ -975,24 +735,6 @@ def export_agent_environ(
     for k in PROCESS_UNIQUE_ENV_KEYS:
         if k in os.environ:
             out[k] = os.environ[k]
-    _ensure_windows_platform_env(out)
-    return out
-
-
-def export_spawn_environ() -> dict[str, str]:
-    """Return only process-shared keys that are safe for a child process.
-
-    Values come directly from the real process environment. Tenant Track-B
-    tips are intentionally excluded; callers that need those credentials must
-    use an explicit, narrower export boundary.
-    """
-    out: dict[str, str] = {}
-    for key in SPAWN_ENV_KEYS | PROCESS_UNIQUE_ENV_KEYS:
-        if key in LINK_SERVICE_ENV_KEYS:
-            continue
-        value = os.environ.get(key)
-        if value is not None:
-            out[key] = value
     _ensure_windows_platform_env(out)
     return out
 
@@ -1250,39 +992,6 @@ def read_env(name: str, default: str = "") -> str:
         return default
     text = _stringify_env_value(value)
     return text if text else default
-
-
-def read_env_if_set(name: str) -> str | None:
-    """Return env value when *name* is explicitly set.
-
-    Bound overlay (incl. ``{}``): only overlay; miss → ``None`` (seal).
-    Unbound: formula B tip only.
-    ``JIUWENCLAW_*`` / ``JIUWENSWARM_*`` aliases resolve interchangeably.
-    """
-    overlay = _task_env_overlay.get()
-    if overlay is not _UNBOUND:
-        for lookup in product_env_lookup_names(name):
-            if lookup not in overlay:
-                continue
-            value = overlay[lookup]
-            if value is None:
-                return ""
-            if isinstance(value, str):
-                return decrypt(lookup, value)
-            return _stringify_env_value(value)
-        return None
-
-    tip = effective_tip()
-    for lookup in product_env_lookup_names(name):
-        if lookup not in tip:
-            continue
-        value = tip[lookup]
-        if value is None:
-            return ""
-        if isinstance(value, str):
-            return decrypt(lookup, value)
-        return _stringify_env_value(value)
-    return None
 
 
 def read_default_headers_raw() -> str:

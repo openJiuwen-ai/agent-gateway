@@ -49,10 +49,10 @@ async def workspace_download_response(request: Request, channel: Any) -> Respons
     from agent_gateway.channel_manager.web.web_http_routes import (
         _coerce_query_value,
         _envelope_from_res,
+        _error_response,
         _merge_header_params,
         _request_client_host,
         _response_headers,
-        _web_http_metadata,
     )
 
     req_id = request.headers.get("x-request-id") or uuid.uuid4().hex
@@ -71,19 +71,12 @@ async def workspace_download_response(request: Request, channel: Any) -> Respons
             params[key] = _coerce_query_value(request.query_params[key])
     params = _merge_header_params(request, params)
     if not str(params.get("relative_path") or "").strip():
-        return JSONResponse(
-            {
-                "request_id": req_id,
-                "ok": False,
-                "error": {
-                    "code": "BAD_REQUEST",
-                    "message": "relative_path required",
-                    "details": {},
-                },
-                "metadata": _web_http_metadata(method),
-            },
+        return _error_response(
+            req_id,
+            method,
+            code="BAD_REQUEST",
+            message="relative_path required",
             status_code=400,
-            headers=_response_headers(req_id, method),
         )
 
     outbound = None
@@ -129,37 +122,23 @@ async def workspace_download_response(request: Request, channel: Any) -> Respons
                 "[WebHTTP] workspace.download ok but missing content_b64 (data_type=%s)",
                 type(data).__name__,
             )
-            return JSONResponse(
-                {
-                    "request_id": req_id,
-                    "ok": False,
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": "invalid download payload: content_b64 or download_url required",
-                        "details": {},
-                    },
-                    "metadata": _web_http_metadata(method),
-                },
+            return _error_response(
+                req_id,
+                method,
+                code="INTERNAL_ERROR",
+                message="invalid download payload: content_b64 or download_url required",
                 status_code=500,
-                headers=_response_headers(req_id, method),
             )
         try:
             content = base64.b64decode(raw_b64, validate=True)
         except Exception:  # noqa: BLE001
             logger.error("[WebHTTP] workspace.download invalid content_b64", exc_info=True)
-            return JSONResponse(
-                {
-                    "request_id": req_id,
-                    "ok": False,
-                    "error": {
-                        "code": "INTERNAL_ERROR",
-                        "message": "invalid download payload",
-                        "details": {},
-                    },
-                    "metadata": _web_http_metadata(method),
-                },
+            return _error_response(
+                req_id,
+                method,
+                code="INTERNAL_ERROR",
+                message="invalid download payload",
                 status_code=500,
-                headers=_response_headers(req_id, method),
             )
         filename = str(data.get("filename") or "download.bin")
         content_type = str(data.get("content_type") or "application/octet-stream")
@@ -175,19 +154,12 @@ async def workspace_download_response(request: Request, channel: Any) -> Respons
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("[WebHTTP] workspace.download failed: %s", exc)
-        return JSONResponse(
-            {
-                "request_id": req_id,
-                "ok": False,
-                "error": {
-                    "code": "INTERNAL_ERROR",
-                    "message": str(exc),
-                    "details": {},
-                },
-                "metadata": _web_http_metadata(method),
-            },
+        return _error_response(
+            req_id,
+            method,
+            code="INTERNAL_ERROR",
+            message=str(exc),
             status_code=500,
-            headers=_response_headers(req_id, method),
         )
     finally:
         if outbound is not None:

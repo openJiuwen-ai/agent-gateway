@@ -32,7 +32,6 @@ from urllib.parse import urlencode
 
 if TYPE_CHECKING:
     from agent_gateway.common.verified_download_assets import (
-        VerifiedDownloadAsset,
         VerifiedDownloadAssetOwner,
     )
 
@@ -47,7 +46,6 @@ _LEGACY_TOKEN_KEYS = frozenset({"path", "sid"})
 _ROUTED_DOWNLOAD_TOKEN_KEYS = frozenset(
     {"path", "sid", "download_http_base"}
 )
-PURPOSE_SKILL_CONTENT_IMAGE = "skill_content_image"
 
 
 def _get_secret_file_path() -> Path:
@@ -116,27 +114,6 @@ class WebFileDownloadManager:
         signature = hmac.new(self._secret.encode("utf-8"), payload_b64.encode("ascii"), hashlib.sha256).hexdigest()
         return f"{payload_b64}.{signature}"
 
-    def generate_verified_asset_token(
-        self,
-        asset: VerifiedDownloadAsset,
-        *,
-        file_name: str,
-        session_id: str = "",
-    ) -> str:
-        """Generate a token bound to one durable verified asset registration."""
-
-        payload = {
-            "kind": _VERIFIED_ASSET_TOKEN_KIND,
-            "asset_id": asset.asset_id,
-            "path": asset.sealed_path.as_posix(),
-            "exp": asset.expires_at,
-            "size": asset.size_bytes,
-            "digest": asset.content_digest,
-            "name": Path(file_name).name,
-            "sid": session_id,
-        }
-        return self._sign_payload(payload)
-
     def generate_token(
         self,
         file_path: str,
@@ -160,21 +137,6 @@ class WebFileDownloadManager:
         if base and agent_http_base_key:
             payload[agent_http_base_key] = base.rstrip("/")
         return self._sign_payload(payload)
-
-    def generate_skill_content_image_token(
-        self, *, name: str, version: str | None, relative_path: str,
-        session_id: str, expires_in: int = _DEFAULT_EXPIRES_SECONDS,
-    ) -> str:
-        sid = str(session_id or "").strip()
-        skill_name = str(name or "").strip()
-        rel = str(relative_path or "").strip().replace("\\", "/")
-        if not sid or not skill_name or not rel:
-            raise ValueError("skill_content_image token requires session_id, name and relative_path")
-        return self._sign_payload({
-            "purpose": PURPOSE_SKILL_CONTENT_IMAGE, "name": skill_name,
-            "version": version if version is None else str(version).strip() or None,
-            "relative_path": rel, "exp": int(time.time()) + expires_in, "sid": sid,
-        })
 
     def validate_token(self, token: str, *, session_id: str | None = None,
                        check_expiry: bool = True) -> dict[str, Any] | None:

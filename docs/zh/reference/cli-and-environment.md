@@ -106,7 +106,7 @@ health_check:
 | --- | --- |
 | `<root>/config/config.yaml` | Gateway / 频道配置 |
 | `<root>/profile/agent/sessions/` | 会话数据（由 AgentServer 写入） |
-| `<root>/logs/agent/` | Gateway、AgentServer 与汇总日志 |
+| `<root>/logs/gateway/` | 网关进程的日志（`gateway.log`、`context_usage.jsonl` 等）；网关包自带的日志 handler 写在 `logs/gateway/agent_gateway/` |
 | `<root>/.gateway.lock` | 工作区单例锁 |
 | `<root>/profile/gateway/cron/cron_jobs.json` | 定时任务存储（Gateway 维护） |
 
@@ -115,10 +115,10 @@ health_check:
 企业版只将 `<root>/profile/` 挂到共享 PVC/NFS；`config/`、`logs/`、`auth/`、`runtime/`
 等系统路径仍位于平铺数据根，并由各 Pod 私有持有，不挂载整个数据根。个人版使用相同
 路径。运行日志即使包含业务事件也属于系统运行态；例如 `context_usage.jsonl` 写入
-`logs/agent/`，企业版通过 stdout 采集留存。
+`logs/gateway/`，企业版通过 stdout 采集留存。
 
 从早期平铺版本升级时，已知的持久业务目录会迁入 `profile/`；在平台支持时，旧路径会
-保留为软链接。系统目录留在原位。未发布的 `domain/infra` 中间布局不属于支持的升级路径。
+保留为软链接。系统目录和旧日志留在原位，不迁移也不建链接。未发布的 `domain/infra` 中间布局不属于支持的升级路径。
 
 ## 退出行为
 

@@ -1893,7 +1893,7 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
         message_handler=object(), im_inbound=object(), im_outbound=object(),
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
         heartbeat_service=object(), config_updater=None, channel_manager=object(),
-        updater_service=object(), initial_channels_conf={}, full_cfg={},
+        initial_channels_conf={}, full_cfg={},
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )
@@ -1981,7 +1981,7 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
         extension_registry=object(), message_handler=object(), im_inbound=object(), im_outbound=object(),
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
         heartbeat_service=object(), config_updater=None, channel_manager=manager,
-        updater_service=object(), initial_channels_conf={}, full_cfg={},
+        initial_channels_conf={}, full_cfg={},
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )

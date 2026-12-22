@@ -10,6 +10,7 @@ import pytest
 from fastapi import FastAPI
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
+from agent_gateway.channel_manager.protocol.ag_ui import http as agui_http
 from agent_gateway.channel_manager.protocol.ag_ui.http import RUN_PATH, attach_ag_ui_routes
 from agent_gateway.channel_manager.protocol.ag_ui.store import SqliteThreadStore, ThreadKey
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
@@ -19,8 +20,8 @@ from agent_gateway.enterprise.user_plane_auth.identity_center import (
     IdentityCenterUnavailable,
     IdentityCenterUser,
 )
-from agent_gateway.extensions_v2 import business_runtime
-from tests.unit_tests.gateway.test_ag_ui import Host, body, client, decode, user
+from agent_gateway.extensions_v2.business_models import BoundSession
+from tests.unit_tests.gateway.test_ag_ui import Host, body, business_bus, client, decode, user
 from tests.unit_tests.gateway.test_ag_ui_identity import sources
 
 pytestmark = pytest.mark.asyncio
@@ -58,6 +59,34 @@ async def _pending_run(gateways):
                for i in (1, 2)]
     gateways.host.behavior = "text"
     return body(history + results, "r2", state={"value": 2})
+
+
+async def test_binding_takeover_cannot_move_pending_tools_to_another_session(gateways, business_bus):
+    payload = await _pending_run(gateways)
+    principal, sid, _, _ = gateways.host.inputs[0]
+    key = ThreadKey(principal.storage_principal(), "thread")
+    before = await gateways.stores[0].load(key)
+    normalized = []
+
+    async def bind(event, ops, next_handler):
+        if event.event_input.metadata["run_id"] == "r2":
+            return BoundSession("foreign")
+        return await next_handler(event)
+
+    async def normalize(event, ops, next_handler):
+        normalized.append(event.event_input)
+        return await next_handler(event)
+
+    business_bus.register_event_handler("gateway.session_bind_decide", bind, {})
+    business_bus.register_event_handler("gateway.message_normalize", normalize, {})
+    denied = await _post(gateways.second, payload)
+    assert (denied.status_code, denied.json()["code"]) == (403, "FORBIDDEN")
+    assert await gateways.stores[1].load(key) == before
+    assert not normalized and not gateways.host.deletes and len(gateways.host.inputs) == 1
+    resumed = await _post(gateways.first, {**payload, "runId": "r3"})
+    assert decode(resumed)[-1]["type"] == "RUN_FINISHED"
+    assert len(normalized) == 1
+    assert gateways.host.inputs[-1][1] == sid
 
 
 async def test_refreshed_session_resumes_tools_on_another_gateway_with_current_groups(gateways, sources):
@@ -108,13 +137,13 @@ async def test_denied_tool_resume_preserves_pending_batch_and_run_id(
         patch.setattr(getattr(sources, dependency), "side_effect", [result])
         patch.setattr(second, "claim", AsyncMock(wraps=second.claim))
         patch.setattr(gateways.host, "history", AsyncMock(wraps=gateways.host.history))
-        patch.setattr(business_runtime, "invoke_business", AsyncMock(wraps=business_runtime.invoke_business))
+        patch.setattr(agui_http, "invoke_business", AsyncMock(wraps=agui_http.invoke_business))
         denied = await _post(gateways.second, payload)
         assert (denied.status_code, denied.json()["code"]) == (status, code)
         assert "private details" not in denied.text
         second.claim.assert_not_awaited()
         gateways.host.history.assert_not_awaited()
-        business_runtime.invoke_business.assert_not_awaited()
+        agui_http.invoke_business.assert_not_awaited()
     assert len(gateways.host.creates) == len(gateways.host.inputs) == 1
     assert await first.load(key) == pending
     reply = decode(await _post(gateways.second, payload))
@@ -136,10 +165,10 @@ async def test_authorized_other_scope_cannot_resume_tools_even_with_full_history
         patch.setattr(sources.user_session, "return_value", IdentityCenterUser(uid, {group: "Team"}))
         patch.setattr(sources.active_grants, "return_value", [GrantRow("user", uid, "allow", True, None)])
         patch.setattr(sources.get, "return_value", {"enabled": True})
-        patch.setattr(business_runtime, "invoke_business", AsyncMock(wraps=business_runtime.invoke_business))
+        patch.setattr(agui_http, "invoke_business", AsyncMock(wraps=agui_http.invoke_business))
         response = await _post(gateways.second, payload, group=group, bot=bot)
         assert (response.status_code, response.json()["code"]) == (409, "TOOL_RESULTS_MISMATCH")
-        business_runtime.invoke_business.assert_not_awaited()
+        agui_http.invoke_business.assert_not_awaited()
     assert len(gateways.host.creates) == len(gateways.host.inputs) == 1
     assert await gateways.stores[1].load(key) == pending
     assert decode(await _post(gateways.second, payload))[-1]["outcome"]["type"] == "success"

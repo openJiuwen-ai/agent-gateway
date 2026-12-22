@@ -2,6 +2,7 @@
 """Gateway business routing over public ADX Environment lifecycle APIs."""
 import asyncio
 import base64
+import inspect
 import json
 import tempfile
 from types import SimpleNamespace
@@ -23,9 +24,9 @@ from agent_gateway.extensions.agentos.agentos_router.registry_client import Inst
 from agent_gateway.extensions.agentos.agentos_router.backend import AGENT_GENERATION_ENV
 
 
-def _config(monkeypatch, *, sandbox=None, prepared_users=('alice', 'bob'), **overrides):
+def _config(monkeypatch, *, sandbox=None, prepared_users=('alice', 'bob'), workspace_root=None, **overrides):
     monkeypatch.setenv('TEST_ADX_KEY', 'platform-secret')
-    root = Path(tempfile.mkdtemp(prefix='adx-env-gateway-'))
+    root = workspace_root or Path(tempfile.mkdtemp(prefix='adx-env-gateway-'))
     for user in ('alice', 'bob'):
         (root / user).mkdir()
         # AgentOS deployment initializes workspaces before Gateway accepts requests.
@@ -143,9 +144,9 @@ def _router(config, *, auth_client=None):
 async def test_adx_ws_retry_keeps_jitter_with_strict_headers(monkeypatch):
     router, _ = _router(_config(monkeypatch))
     connect = AsyncMock(return_value=object())
-    monkeypatch.setattr(router._router._ws_pool, 'connect_until_ready', connect)
+    monkeypatch.setattr(router._ws_pool, 'connect_until_ready', connect)
     try:
-        result = await router._router._connect_ws_until_ready(
+        result = await router._connect_ws_until_ready(
             instance_id='test-alice+jiuwenswarm', agent_port=18092,
             user_id='alice', session_id='session', agent_type='jiuwenswarm',
         )
@@ -226,7 +227,7 @@ async def test_startup_cleanup_retires_untracked_environments_for_all_runtimes(
         unregister_instance=AsyncMock(return_value={'deleted': True}),
         close=AsyncMock(),
     )
-    router._router._registry = registry
+    router._registry = registry
     try:
         await router.connect('')
         if router._stale_cleanup_task is not None:
@@ -253,7 +254,7 @@ async def test_connect_warmup_survives_a_timed_out_foreground_waiter(monkeypatch
         await finish.wait()
         return await original_create(info)
 
-    router._router._create_agent = delayed_create
+    router._create_agent = delayed_create
     await router.connect('')
     try:
         router._schedule_connect_warmup('alice')
@@ -283,6 +284,56 @@ async def test_connect_warmup_can_be_disabled_by_router_settings(monkeypatch):
         assert not router._warmup_tasks
         assert not router.test_api.creates
         assert not clients
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.parametrize('relative_root', [False, True])
+async def test_adx_create_preserves_workspace_symlink_for_affinity(monkeypatch, tmp_path, relative_root):
+    root = tmp_path / 'users'
+    public = root / 'alice'
+    target = tmp_path / 'imports' / 'node-a' / 'users' / 'alice'
+    target.parent.mkdir(parents=True)
+    if relative_root:
+        monkeypatch.chdir(tmp_path)
+        root.symlink_to(target.parent, target_is_directory=True)
+        config = _config(monkeypatch, workspace_root=Path('users'))
+    else:
+        root.mkdir()
+        config = _config(monkeypatch, workspace_root=root)
+        public.rename(target)
+        public.symlink_to(target, target_is_directory=True)
+    router, _ = _router(config)
+    await router.connect('')
+    try:
+        assert (await router.send_request(_request('alice'))).ok
+        body = router.test_api.creates[0]
+        mount = body['mounts'][0]
+        assert mount['host_path'] == str(public)
+        assert mount['target'] == config.workspace_target
+        assert body['env']['JIUWENSWARM_USER_DIRECTORY'] == str(public)
+    finally:
+        await router.shutdown()
+
+
+async def test_adx_create_rejects_symlink_through_missing_directory(monkeypatch, tmp_path):
+    root = tmp_path / 'users'
+    root.mkdir()
+    config = _config(monkeypatch, workspace_root=root)
+    public = root / 'alice'
+    target = tmp_path / 'imports' / 'alice'
+    target.parent.mkdir()
+    public.rename(target)
+    public.symlink_to('../absent/../imports/alice', target_is_directory=True)
+    assert not public.exists()
+
+    router, _ = _router(config)
+    await router.connect('')
+    try:
+        failed = await router.send_request(_request('alice'))
+        assert not failed.ok
+        assert 'agent workspace does not exist' in failed.payload['error']
+        assert not router.test_api.creates
     finally:
         await router.shutdown()
 
@@ -317,7 +368,7 @@ async def test_users_and_first_creates_are_isolated_and_coalesced(monkeypatch):
 @pytest.mark.parametrize('remote_deleted', [False, True])
 async def test_unknown_delete_retains_operation_until_lookup_confirms_result(monkeypatch, remote_deleted):
     router, clients = _router(_config(monkeypatch))
-    router._router._probe_settings = replace(router._probe_settings,
+    router._probe_settings = replace(router._probe_settings,
         wait_running_timeout_seconds=0.2, wait_running_interval_seconds=0.01)
     await router.connect('')
     try:
@@ -570,7 +621,7 @@ async def test_sandbox_probe_reclaims_terminal_environment(monkeypatch, status):
 
         scheduled = []
         monkeypatch.setattr(
-            router._router, "_schedule_connect_warmup",
+            router, "_schedule_connect_warmup",
             lambda user_id, *, require_online=False: scheduled.append(
                 (user_id, require_online)
             ),
@@ -578,7 +629,7 @@ async def test_sandbox_probe_reclaims_terminal_environment(monkeypatch, status):
 
         # The probe uses the same 1s idle grace as disconnect cleanup.
         await asyncio.sleep(1.1)
-        assert await router._router._probe_ready_sandboxes_once() == 1
+        assert await router._probe_ready_sandboxes_once() == 1
         assert await router._agent_manager.get_agent("alice", "jiuwenswarm") is None
         assert scheduled == [("alice", True)]
 
@@ -591,6 +642,8 @@ async def test_sandbox_probe_reclaims_terminal_environment(monkeypatch, status):
 async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch):
     from agent_gateway.extensions.agentos.agentos_router import extension
     from agent_gateway.extensions.loader import ExtensionLoader
+    from agent_gateway.southbound.client import SouthboundAgentClient
+    from agent_gateway.southbound.orchestration.managed.router import ManagedRouter
 
     monkeypatch.setenv('ROUTER_BACKEND_TEST_TOKEN', 'test-only-token')
     settings = {'gateway': {'agent_client': {'type': 'agentos_router'}, 'adx': {
@@ -609,6 +662,15 @@ async def test_loader_registers_one_canonical_router_for_adx_backend(monkeypatch
     try:
         assert len(loaded) == 1 and loaded == clients == third
         assert loaded[0].metadata.id == 'agentos_router'
-        assert isinstance(loaded[0].get_client(), AdxRouterClient)
+        client = loaded[0].get_client()
+        assert isinstance(client, AdxRouterClient)
+        assert isinstance(client, ManagedRouter)
+        assert SouthboundAgentClient in ManagedRouter.__bases__
+        assert ManagedRouter in AdxRouterClient.__bases__
+        assert SouthboundAgentClient not in AdxRouterClient.__bases__
+        missing = object()
+        assert inspect.getattr_static(client, '_router', missing) is missing
+        assert '__getattr__' not in vars(AdxRouterClient)
     finally:
         await loaded[0].shutdown()
+    assert client._control.http.is_closed

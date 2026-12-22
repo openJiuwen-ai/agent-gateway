@@ -361,6 +361,14 @@ def main() -> None:
             # Error was already printed by parse_dotenv_early()
             raise SystemExit(1)
 
+    # Everything below that uses the execution SDK (the registries, the extensions)
+    # logs through it. Its logging has to be configured before the first of them
+    # does, or the first lines go where the SDK's own defaults point: into a logs
+    # directory next to the working directory.
+    from agent_gateway.common.openjiuwen_logging import ensure_openjiuwen_core_logging
+
+    ensure_openjiuwen_core_logging()
+
     # gateway 进程注入点装配（bridge 已退役）：session_metadata 与
     # mcp_registry 两域注册 WS 远端实现——gateway 仓不再加载任何
     # server 侧模块；a2ui/team/mcp_state/mcp_credential 域在本进程

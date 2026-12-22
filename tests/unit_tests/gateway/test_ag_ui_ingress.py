@@ -8,12 +8,13 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 
+from agent_gateway.channel_manager.protocol.ag_ui import http as agui_http
 from agent_gateway.channel_manager.protocol.ag_ui.http import RUN_PATH, attach_ag_ui_routes
 from agent_gateway.channel_manager.protocol.ag_ui.identity import AgUIIdentity
 from agent_gateway.channel_manager.protocol.ag_ui.store import SqliteThreadStore, ThreadKey
 from agent_gateway.extensions.runtime_management_extension.agent_authorization import authorize_agent
-from agent_gateway.extensions_v2 import business_runtime
-from tests.unit_tests.gateway.test_ag_ui import Host, body, client, decode
+from agent_gateway.extensions_v2.business_models import Admitted, AnonymousPrincipal, BoundSession, ResolvedPrincipal
+from tests.unit_tests.gateway.test_ag_ui import Host, body, business_bus, client, decode
 from tests.unit_tests.gateway.test_ag_ui_identity import sources
 
 SCOPE = {"X-Group-Id": "org", "X-Bot-Id": "bot"}
@@ -70,13 +71,16 @@ async def test_chunked_post_checks_top_level_declarations_before_claim(entry, so
 
 async def test_session_cookie_and_verified_business_context(entry, sources, monkeypatch):
     contexts = []
-    invoke = business_runtime.invoke_business
+    calls = []
+    invoke = agui_http.invoke_business
 
     async def observe(name, value, native):
+        assert "platform-cookie" not in repr(value)
+        calls.append(name)
         contexts.append(value.context)
         return await invoke(name, value, native)
 
-    monkeypatch.setattr(business_runtime, "invoke_business", observe)
+    monkeypatch.setattr(agui_http, "invoke_business", observe)
     async with client(entry.app) as http:
         del http.headers["authorization"]
         unauthorized = await http.post(RUN_PATH, headers={**SCOPE, "X-User-Id": "user"}, json=body())
@@ -90,11 +94,56 @@ async def test_session_cookie_and_verified_business_context(entry, sources, monk
         ))
         assert decode(reply)[-1]["type"] == "RUN_FINISHED"
     sources.user_session.assert_awaited_once_with("Bearer platform-cookie")
-    assert {ctx.phase for ctx in contexts} == {"message_normalize", "event_project"}
+    assert calls[:4] == [
+        "gateway.identity_resolve", "gateway.admission_decide",
+        "gateway.session_bind_decide", "gateway.message_normalize",
+    ]
+    assert {ctx.phase for ctx in contexts} == {"http", "run", "message_normalize", "event_project"}
     for ctx in contexts:
         assert (ctx.principal_id, ctx.tenant_id, ctx.provenance) == ("user", "org", "authenticated")
         assert ctx.attributes == {"bot_id": "bot"}
     assert "platform-cookie" not in repr(await entry.store.load(KEY))
+
+
+@pytest.mark.parametrize("boundary, replacement", [
+    ("identity_resolve", AnonymousPrincipal()),
+    ("identity_resolve", ResolvedPrincipal("other", "org")),
+    ("identity_resolve", ResolvedPrincipal("user", "other")),
+    ("identity_resolve", ResolvedPrincipal("user", "org", attributes={"bot_id": "other"})),
+    ("admission_decide", Admitted({"bot_id": "other"})),
+])
+async def test_business_extension_cannot_replace_enterprise_scope(
+    entry, sources, business_bus, monkeypatch, boundary, replacement,
+):
+    async def replace_scope(event, ops, next_handler):
+        return replacement
+
+    business_bus.register_event_handler("gateway." + boundary, replace_scope, {})
+    claim = AsyncMock(wraps=entry.store.claim)
+    monkeypatch.setattr(entry.store, "claim", claim)
+    async with client(entry.app) as http:
+        response = await http.post(RUN_PATH, headers=SCOPE, json=body())
+    assert (response.status_code, response.json()["code"]) == (403, "FORBIDDEN")
+    sources.get.assert_awaited_once_with(resource_id="bot")
+    claim.assert_not_awaited()
+    assert not entry.host.creates and not entry.host.inputs
+
+
+async def test_enterprise_binding_rewrite_discards_only_new_candidate(entry, sources, business_bus):
+    async def rewrite(event, ops, next_handler):
+        await next_handler(event)
+        return BoundSession("foreign")
+
+    business_bus.register_event_handler("gateway.session_bind_decide", rewrite, {})
+    async with client(entry.app) as http:
+        response = await http.post(RUN_PATH, headers=SCOPE, json=body())
+    assert (response.status_code, response.json()["code"]) == (403, "FORBIDDEN")
+    principal, token = entry.host.creates[0]
+    assert principal.storage_principal() == KEY.principal
+    assert entry.host.deletes == [(principal, "internal-1")]
+    snapshot, active = await entry.store.load(KEY)
+    assert active is None and snapshot["session_id"] is None and snapshot["create_token"] == token
+    assert not entry.host.inputs
 
 
 @pytest.mark.parametrize("hook_user, success, status", [("user", False, 401), ("other", True, 403)])
