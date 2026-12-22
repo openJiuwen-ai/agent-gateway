@@ -16,6 +16,7 @@ import io
 import zipfile
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlparse
@@ -59,6 +60,24 @@ def _manifest_path(root: Path) -> Path | None:
     return p if p.exists() else None
 
 
+@dataclass(frozen=True)
+class DownloadPolicy:
+    """Platform download limits plus optional source-private knobs.
+
+    Host allow-listing (``allowed_hosts``) is enforced by the **platform
+    install path** (fail-closed when empty after merging Provider defaults).
+    The SPI default ``download_artifact`` does not re-check hosts: it pulls the
+    already-approved ``download_url`` under ``max_bytes`` / ``timeout_seconds``.
+    ``metadata`` is ignored by the default implementation; Providers that
+    override download may read source-private keys from it.
+    """
+
+    allowed_hosts: tuple[str, ...] = ()
+    max_bytes: int = 64 * 1024 * 1024
+    timeout_seconds: float = 60.0
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
 class _ArtifactSourceProviderBase(ABC):
     """Shared lifecycle and default artifact download/verification for Source SPIs."""
 
@@ -67,8 +86,15 @@ class _ArtifactSourceProviderBase(ABC):
     display_name: str
     capabilities: frozenset[str]
 
+    # Provider-declared default download host allow-list. Consumed by the
+    # platform SourceRegistry merge into the SPI's ``*SourceConfig.download_policy``
+    # (management allowed_hosts win); SPI default download_artifact does not
+    # re-check hosts. When both are empty the install path fail-closes.
     download_allowed_hosts: tuple[str, ...] = ()
     verify_ssl: bool = True
+    # Opt-in plaintext HTTP for default download_artifact. Cleartext downloads
+    # are MITM-replaceable; catalogue checksums from the same channel do not
+    # restore integrity. Keep False unless the source truly cannot serve HTTPS.
     allow_insecure_http: bool = False
 
     _source_kind: str

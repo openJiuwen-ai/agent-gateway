@@ -18,6 +18,7 @@ import httpx  # noqa: F401 - re-exported module binding for downstream test monk
 
 from agent_gateway.extensions.sdk.base import (
     BaseExtension,
+    DownloadPolicy,
     _ArtifactSourceProviderBase,
     _verification_result_to_dict,
 )
@@ -25,24 +26,6 @@ from agent_gateway.extensions.sdk.base import (
 CONNECTOR_CAPABILITIES = frozenset(
     {"search", "get_artifact", "check_updates", "get_detail"}
 )
-
-
-@dataclass(frozen=True)
-class DownloadPolicy:
-    """Platform download limits plus optional source-private knobs.
-
-    Host allow-listing (``allowed_hosts``) is enforced by the **platform
-    install path** (fail-closed when empty after merging Provider defaults).
-    The SPI default ``download_artifact`` does not re-check hosts: it pulls the
-    already-approved ``download_url`` under ``max_bytes`` / ``timeout_seconds``.
-    ``metadata`` is ignored by the default implementation; Providers that
-    override download may read source-private keys from it.
-    """
-
-    allowed_hosts: tuple[str, ...] = ()
-    max_bytes: int = 64 * 1024 * 1024
-    timeout_seconds: float = 60.0
-    metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -342,22 +325,6 @@ class ConnectorArtifactDescriptor:
 
 class ConnectorSourceProvider(_ArtifactSourceProviderBase):
     """Remote connector catalogue adapter. Connect / credential mutation is absent."""
-
-    source_id: str
-    provider_type: str
-    display_name: str
-    capabilities: frozenset[str]
-
-    # Provider-declared default download host allow-list. Consumed by the
-    # platform SourceRegistry merge into ConnectorSourceConfig.download_policy
-    # (management allowed_hosts win); SPI default download_artifact does not
-    # re-check hosts. When both are empty the install path fail-closes.
-    download_allowed_hosts: tuple[str, ...] = ()
-    verify_ssl: bool = True
-    # Opt-in plaintext HTTP for default download_artifact. Cleartext downloads
-    # are MITM-replaceable; catalogue checksums from the same channel do not
-    # restore integrity. Keep False unless the source truly cannot serve HTTPS.
-    allow_insecure_http: bool = False
 
     _source_kind = "connector"
     _download_policy_cls = DownloadPolicy
