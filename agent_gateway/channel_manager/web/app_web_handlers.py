@@ -6249,28 +6249,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             ws, req_id, ok=False, error=str(error), code="SERVICE_UNAVAILABLE"
         )
 
-    async def _hb_job_scope(ws, req_id, params):
-        """heartbeat.job.* 的公共入口校验：controller 可用且 params 为对象。
-
-        两项都通过时返回 controller；任一不通过则已回错误响应并返回 ``None``。
-        """
-        hc = _get_heartbeat()
-        if hc is None:
-            await _heartbeat_unavailable(ws, req_id)
-            return None
-        if not isinstance(params, dict):
-            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
-            return None
-        return hc
-
-    async def _hb_job_target(ws, req_id, params):
-        """取出并校验 job id；缺失时回 ``BAD_REQUEST`` 并返回 ``None``。"""
-        job_id = str(params.get("id") or "").strip()
-        if not job_id:
-            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
-            return None
-        return job_id
-
     async def _hb_job_error(ws, req_id, exc):
         """把 heartbeat.job.* RPC 抛出的异常翻译成既有的 Web 错误响应。
 
@@ -6325,11 +6303,16 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
     async def _hb_job_get(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         try:
             job = await hc.get_job(
@@ -6369,13 +6352,18 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"job": job})
 
     async def _hb_job_update(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
             return
+        job_id = str(params.get("id") or "").strip()
         patch = params.get("patch")
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
+            return
         if not isinstance(patch, dict):
             await channel.send_response(ws, req_id, ok=False, error="patch must be object", code="BAD_REQUEST")
             return
@@ -6392,11 +6380,16 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"job": job})
 
     async def _hb_job_delete(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         try:
             result = await hc.delete_job(
@@ -6410,15 +6403,20 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
     async def _hb_job_toggle(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
         enabled = params.get("enabled")
         if not isinstance(enabled, bool):
             await channel.send_response(ws, req_id, ok=False, error="enabled must be boolean", code="BAD_REQUEST")
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         try:
             job = await hc.toggle_job(
@@ -6433,11 +6431,16 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload={"job": job})
 
     async def _hb_job_preview(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         count = 5
         raw_count = params.get("count")
@@ -6456,11 +6459,16 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
     async def _hb_job_run_now(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         reschedule = params.get("reschedule", False)
         if not isinstance(reschedule, bool):
@@ -6479,11 +6487,16 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         await channel.send_response(ws, req_id, ok=True, payload=result)
 
     async def _hb_job_cancel(ws, req_id, params, session_id, user_id=None):
-        hc = await _hb_job_scope(ws, req_id, params)
+        hc = _get_heartbeat()
         if hc is None:
+            await _heartbeat_unavailable(ws, req_id)
             return
-        job_id = await _hb_job_target(ws, req_id, params)
-        if job_id is None:
+        if not isinstance(params, dict):
+            await channel.send_response(ws, req_id, ok=False, error="params must be object", code="BAD_REQUEST")
+            return
+        job_id = str(params.get("id") or "").strip()
+        if not job_id:
+            await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         pause_schedule = params.get("pause_schedule", False)
         if not isinstance(pause_schedule, bool):
