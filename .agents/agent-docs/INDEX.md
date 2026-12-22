@@ -23,6 +23,7 @@ generated: true
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
+| [channel_manager/tui](#module-channel_manager-tui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
 | [config](#module-config) |
@@ -142,6 +143,14 @@ generated: true
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [B_20261207_2050_keepalive_before_acceptance](bugfix/ag_ui/B_20261207_2050_keepalive_before_acceptance.md) | B | AG-UI 受理确认前心跳被误判为业务事件 | Yukuan Jia | 无独立 D：单模块协议流过滤缺陷修复，不改变 AG-UI 公共请求或事件契约。 |
 | [S_01_http_ingress](specs/ag_ui/S_01_http_ingress.md) | S | AG-UI HTTP 入口规约 | Yukuan Jia | — |
+
+<a id="module-channel_manager-tui"></a>
+
+## channel_manager/tui
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2316_tui-target-socket-resolution](features/F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-channel_manager-web"></a>
 
@@ -358,6 +367,7 @@ generated: true
 | [F_20261218_1510_session-subscription-index](features/F_20261218_1510_session-subscription-index.md) | F | 共享会话按订阅编号和连接定位注销目标 | mingo007 | 无独立 D：仅调整进程内订阅表的查找与清理方式，沿用现有注册、退出和投递契约。 |
 | [F_20261219_1952_ws-routing-membership](features/F_20261219_1952_ws-routing-membership.md) | F | 按 WebSocket 连接索引逻辑路由 | mingo007 | 无独立 D：只调整共享通道的逻辑路由索引，不改物理寻址、出站队列或协议。 |
 | [F_20261219_2024_interaction-single-scan](features/F_20261219_2024_interaction-single-scan.md) | F | 用一次目录扫描完成待回复追问查找和过期清理 | mingo007 | 无独立 D：优化 PendingInteraction 的内部读取路径，保留生产调用接口，不修改追问文件格式或渠道投递协议。 |
+| [F_20261222_2316_tui-target-socket-resolution](features/F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-runtime-cron"></a>
 
