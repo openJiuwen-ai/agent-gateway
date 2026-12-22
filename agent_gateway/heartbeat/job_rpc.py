@@ -2,13 +2,10 @@
 
 """``heartbeat.job.*`` RPC 适配：TUI 与 Web 渠道共用同一套校验与错误映射。
 
-两侧处理器的参数校验、错误码映射和成功 payload 形状一致，只在以下几点按渠道不同。
-调用方用工厂参数显式声明这些差异，共享实现不悄悄改变任何一侧的既有行为：
+两侧的调度器都通过 ``user_id`` 参数注入连接身份，处理器不再读取 WebSocket 属性。
+调用方用工厂参数显式声明以下渠道差异：
 
 - ``create`` 写入的 ``channel_id`` / ``source``；
-- 任务级写操作（``create`` / ``update`` / ``delete`` / ``toggle`` / ``preview`` /
-  ``run_now`` / ``cancel``）的 ``user_id``：``actor_user_id`` 决定请求未带 user_id
-  时是否回退到连接身份；``list`` / ``meta`` / ``get`` 始终只用请求携带的 user_id；
 - 未预期异常：``internal_error_actions`` 中的动作在处理器内转成 ``INTERNAL_ERROR``
   响应（``log_internal_error`` 决定是否记 warning），其余继续上抛给渠道调度器；
 - ``toggle`` 的校验顺序：``toggle_checks_enabled_first`` 为真时先校验 ``enabled``
@@ -35,7 +32,6 @@ def make_heartbeat_job_handlers(
     *,
     channel_id: str,
     source: str,
-    actor_user_id: Callable[[Any, Any], str] | None = None,
     internal_error_actions: frozenset[str] = frozenset(),
     log_internal_error: bool = False,
     toggle_checks_enabled_first: bool = False,
@@ -99,11 +95,6 @@ def make_heartbeat_job_handlers(
             await _bad_request(ws, req_id, "id is required")
             return None
         return job_id
-
-    def _actor(ws: Any, user_id: Any) -> str:
-        if actor_user_id is None:
-            return str(user_id or "")
-        return actor_user_id(ws, user_id)
 
     async def _hb_job_list(ws, req_id, params, session_id, user_id=None):
         hc = await _require_controller(ws, req_id)
@@ -173,7 +164,7 @@ def make_heartbeat_job_handlers(
             "source": source,
         }
         try:
-            job = await hc.create_job(create_params, user_id=_actor(ws, user_id))
+            job = await hc.create_job(create_params, user_id=str(user_id or ""))
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
         except ValueError as exc:
             await _bad_request(ws, req_id, str(exc))
@@ -198,7 +189,7 @@ def make_heartbeat_job_handlers(
                 job_id,
                 patch,
                 access_session_id=session_id,
-                user_id=_actor(ws, user_id),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -217,7 +208,7 @@ def make_heartbeat_job_handlers(
             result = await hc.delete_job(
                 job_id,
                 access_session_id=session_id,
-                user_id=_actor(ws, user_id),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
         except (KeyError, RuntimeError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -253,7 +244,7 @@ def make_heartbeat_job_handlers(
                 job_id,
                 enabled,
                 access_session_id=session_id,
-                user_id=_actor(ws, user_id),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -277,7 +268,7 @@ def make_heartbeat_job_handlers(
                 job_id,
                 count=count,
                 access_session_id=session_id,
-                user_id=_actor(ws, user_id),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -301,7 +292,7 @@ def make_heartbeat_job_handlers(
                 job_id,
                 reschedule=reschedule,
                 access_session_id=session_id,
-                user_id=_actor(ws, user_id),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -325,7 +316,7 @@ def make_heartbeat_job_handlers(
                 job_id,
                 pause_schedule=pause_schedule,
                 access_session_id=session_id,
-                user_id=_actor(ws, user_id),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
         except (KeyError, PermissionError, HeartbeatServiceUnavailableError) as exc:

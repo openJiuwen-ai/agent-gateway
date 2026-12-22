@@ -2247,16 +2247,12 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
     # ── Heartbeat RPC handlers(线程续跑,与 cron 独立) ────────────────
     from agent_gateway.heartbeat.job_rpc import make_heartbeat_job_handlers
 
-    # TUI：任务级写操作在请求未带 user_id 时回退到连接身份；未预期异常在处理器内
-    # 转成 INTERNAL_ERROR（meta 除外，继续上抛给 GatewayServer）。
+    # TUI：未预期异常转成 INTERNAL_ERROR（meta 除外，继续上抛给 GatewayServer）。
     for method, handler in make_heartbeat_job_handlers(
         channel,
         heartbeat_controller_ref,
         channel_id="tui",
         source="tui_rpc",
-        actor_user_id=lambda ws, user_id: str(
-            user_id or getattr(ws, "_gateway_user_id", None) or ""
-        ),
         internal_error_actions=frozenset({
             "list", "get", "create", "update", "delete",
             "toggle", "preview", "run_now", "cancel",

@@ -23,18 +23,17 @@ design_note: 两侧同构处理器去重，不改公开契约、错误码、payl
 `#1149` 只合并了 TUI 侧内部的前置检查与错误映射，跨渠道仍是两份实现。
 
 现在 `agent_gateway/heartbeat/job_rpc.py` 的 `make_heartbeat_job_handlers` 提供唯一实现，
-两侧注册点各约 15 行；两个渠道文件共 -603/+30 行，新增共享模块 350 行。
+两个渠道文件共 -603/+25 行，新增共享模块 341 行。
 
 ## 渠道差异（显式参数化，未统一）
 
 | 差异 | TUI | Web |
 | --- | --- | --- |
 | create 写入 | `channel_id=tui`、`source=tui_rpc` | `channel_id=web`、`source=web_rpc` |
-| 任务级写操作 user_id | 请求未带时回退 `ws._gateway_user_id` | 只用请求携带值 |
 | 未预期异常 | 除 meta 外在处理器内记 warning 并回 `INTERNAL_ERROR`（`error=str(exc)`） | 仅 create 回 `INTERNAL_ERROR`，其余上抛给 WebChannel（`handler error: ...`） |
 | toggle 校验顺序 | 先 id 后 enabled | 先 enabled 后 id |
 
-`list` / `meta` / `get` 两侧都只用请求携带的 user_id；各动作捕获的异常集合保持原样
+两侧全部 10 个处理器都向控制器传入 `str(user_id or "")`；各动作捕获的异常集合保持原样
 （`get` 不捕获 ValueError；`delete` 额外捕获 RuntimeError；`cancel` 不捕获 ValueError / RuntimeError）。
 
 ## 决策
@@ -45,7 +44,21 @@ design_note: 两侧同构处理器去重，不改公开契约、错误码、payl
   “注册后填充引用字典”与直接实例两种装配方式。
 - **成功响应位置**：仍在 try 内（TUI 既有行为）；Web 无兜底捕获时与原先一样上抛。
 
-## 验证
+## !1208 检视修订：复用调度器注入的身份
+
+初版为 TUI 的 7 个操作保留了 `actor_user_id` 回退。实际入口 `ProtocolRuntime._handle_raw_message`
+已用 `_connection_user_id` 读取并去除连接身份首尾空白，空值归为 `None`；`_invoke_local_handler`
+按签名向全部 10 个处理器注入该值。Web 也由 `WebChannel._invoke_method_handler` 注入连接身份。
+因此删除回调和 `_actor`，避免 TUI 再读 `ws._gateway_user_id` 恢复已被判空的原始值。
+本次只调整处理器传给控制器的 `user_id` 参数，未改 `HeartbeatControllerProxy.create_job` 的参数回退逻辑。
+
+- 新用例经 `/tui` 路由注册和原始帧分发，对比 `get` 与 `update` 的控制器调用。初版 `8ff68956f`
+  在纯空格场景下读操作传空串、更新操作传原始空格；修订后两者一致。带首尾空格的有效身份与无身份场景也通过。
+- Windows、Python 3.14、仓库 `.venv` 及下述 agent-core 源码，`pytest --no-cov` 串行：下述三个
+  处理器及契约测试文件 452 项通过；`test_web_channel_user_id.py` 与 `test_protocol_runtime_business_boundaries.py`
+  49 项通过。本次未重跑全量单测与初版差分矩阵。
+
+## 初版验证（8ff68956f）
 
 - **差分对照**：基线 `99c032250` 的两个模块从 git blob 加载，与候选在同一进程跑同一输入矩阵
   （2 渠道 × 3 种控制器引用 × 10 动作 × 参数变体 × 3 种 user_id × 3 种连接身份 × 2 种 session
