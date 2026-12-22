@@ -146,7 +146,7 @@ class Outbound(Protocol):
     closed: bool
     outbound_id: str
 
-    def accept_frame(self, frame: dict[str, Any]) -> None:
+    def accept_frame(self, frame: dict[str, Any]) -> bool:
         ...
 
     async def close(self) -> None:
@@ -336,13 +336,69 @@ class HttpJsonOutbound(_HttpOutboundBase):
                         "payload": payload,
                     }
 
+# 出站队列满时写入错误帧，前端按这个码重拉历史，避免把残缺流当成成功结束。
+SSE_OUTBOUND_OVERFLOW = "SSE_OUTBOUND_OVERFLOW"
+
+
 class HttpSseOutbound(_HttpOutboundBase):
     """Queue outbound frames for SSE / history aggregation consumers."""
 
     def __init__(self, *, maxsize: int = 256, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.session_live = False
-        self._frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=maxsize)
+        self._maxsize = max(1, int(maxsize))
+        # 多留一格给过载错误帧，避免队列已满时连结束信号都塞不进去。
+        self._frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=self._maxsize + 1)
+        self._overloaded = False
+        self._overflow_queued = False
+
+    def _overflow_error_frame(self) -> dict[str, Any]:
+        return {
+            "type": "event",
+            "event": "chat.error",
+            "payload": {
+                "error": "SSE outbound queue overflow",
+                "code": SSE_OUTBOUND_OVERFLOW,
+                "session_id": self.session_id,
+            },
+        }
+
+    def _overflow_processing_frame(self, req_id: str) -> dict[str, Any]:
+        return {
+            "type": "event",
+            "event": "chat.processing_status",
+            "payload": {
+                "is_processing": False,
+                "session_id": self.session_id,
+                "request_id": req_id,
+                "source": "sse_outbound_overflow",
+            },
+        }
+
+    @staticmethod
+    def _is_overflow_error(frame: dict[str, Any]) -> bool:
+        payload = frame.get("payload") if isinstance(frame.get("payload"), dict) else {}
+        return frame.get("event") == "chat.error" and payload.get("code") == SSE_OUTBOUND_OVERFLOW
+
+    def _queue_overflow_error(self) -> None:
+        if self._overflow_queued or self.closed:
+            return
+        try:
+            self._frames.put_nowait(self._overflow_error_frame())
+        except asyncio.QueueFull:
+            return
+        self._overflow_queued = True
+
+    def _mark_overloaded(self) -> None:
+        if self._overloaded:
+            return
+        self._overloaded = True
+        logger.warning(
+            "[WebHTTP] HttpSseOutbound overflow outbound_id=%s session_id=%s; ending stream",
+            self.outbound_id,
+            self.session_id,
+        )
+        self._queue_overflow_error()
 
     async def iter_open_frames(
         self,
@@ -351,6 +407,8 @@ class HttpSseOutbound(_HttpOutboundBase):
     ) -> AsyncIterator[dict[str, Any]]:
         """把帧一直送出去。灭灯、chat.final、错误都不结束这条订阅。"""
         while True:
+            if self._overloaded and not self._overflow_queued:
+                self._queue_overflow_error()
             try:
                 frame = await asyncio.wait_for(self._frames.get(), timeout=keepalive)
             except asyncio.TimeoutError:
@@ -361,17 +419,19 @@ class HttpSseOutbound(_HttpOutboundBase):
             if frame is None:
                 return
             yield frame
+            if self._overloaded and self._is_overflow_error(frame):
+                return
 
     def accept_frame(self, frame: dict[str, Any]) -> bool:
-        if self.closed:
+        if self.closed or self._overloaded:
+            return False
+        if self._frames.qsize() >= self._maxsize:
+            self._mark_overloaded()
             return False
         try:
             self._frames.put_nowait(frame)
         except asyncio.QueueFull:
-            logger.warning(
-                "[WebHTTP] HttpSseOutbound queue full outbound_id=%s; dropping frame",
-                self.outbound_id,
-            )
+            self._mark_overloaded()
             return False
         return True
 
@@ -397,6 +457,8 @@ class HttpSseOutbound(_HttpOutboundBase):
         last_frame_at = loop.time()
         ping = max(float(keepalive), 0.5)
         while True:
+            if self._overloaded and not self._overflow_queued:
+                self._queue_overflow_error()
             if self.closed and self._frames.empty():
                 return
             now = loop.time()
@@ -442,5 +504,9 @@ class HttpSseOutbound(_HttpOutboundBase):
                 continue
             if ftype == "event":
                 yield frame
+                if self._overloaded and self._is_overflow_error(frame):
+                    # 企业版 SSE 要等到 processing_status(false) 才结束泵流。
+                    yield self._overflow_processing_frame(req_id)
+                    return
                 if _is_sse_end_frame(frame, req_id):
                     return

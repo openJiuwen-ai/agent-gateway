@@ -702,8 +702,11 @@ class WebChannel(BaseWsChannel):
             if frame is None:
                 return
             accept = getattr(ws, "accept_frame", None)
-            if callable(accept):
-                accept(frame)
+            if callable(accept) and accept(frame) is False:
+                logger.debug(
+                    "[WebChannel] HTTP outbound rejected frame outbound_id=%s",
+                    getattr(ws, "outbound_id", ""),
+                )
             return
         ws_id = getattr(ws, "_jiuwen_ws_id", "")
         queue = self._send_queues.get(ws_id) if ws_id else None
