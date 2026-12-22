@@ -100,6 +100,41 @@ async def test_gateway_proxy_uses_one_unary_heartbeat_rpc() -> None:
 
 
 @pytest.mark.parametrize(
+    ("method", "action", "kwargs", "fields"),
+    [
+        ("get_job", "get", {}, {}),
+        ("update_job", "update", {"patch": {"name": "new"}}, {"patch": {"name": "new"}}),
+        ("delete_job", "delete", {}, {}),
+        ("toggle_job", "toggle", {"enabled": False}, {"enabled": False}),
+        ("preview_job", "preview", {}, {"count": 5}),
+        ("run_now", "run_now", {"reschedule": True}, {"reschedule": True}),
+        ("cancel_run", "cancel", {}, {"pause_schedule": False}),
+    ],
+)
+async def test_gateway_proxy_scopes_job_requests(method, action, kwargs, fields) -> None:
+    captured = []
+    result = {"job": {"id": "hb_1"}, "other": "preserved"}
+
+    class Client:
+        async def send_request(self, envelope):  # noqa: ANN001
+            captured.append(envelope)
+            return SimpleNamespace(ok=True, payload={"result": result})
+
+    proxy = HeartbeatControllerProxy(Client())
+    response = await getattr(proxy, method)(
+        "hb_1", access_session_id="session-1", user_id="user-1", **kwargs
+    )
+
+    envelope, = captured
+    assert envelope.method == ReqMethod.HEARTBEAT_JOB.value
+    assert envelope.channel == "web"
+    assert envelope.session_id == "session-1"
+    assert envelope.user_id == "user-1"
+    assert envelope.params == {"action": action, "data": {"job_id": "hb_1", **fields}}
+    assert response == (result["job"] if action in {"get", "update", "toggle"} else result)
+
+
+@pytest.mark.parametrize(
     ("code", "error_type"),
     [
         ("BAD_REQUEST", ValueError),
