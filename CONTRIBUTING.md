@@ -20,7 +20,7 @@ English: [CONTRIBUTING.en.md](CONTRIBUTING.en.md)
 | Feature Request | 使用场景、期望效果、替代方案 |
 | Documentation | 文档缺失、错误或改进建议 |
 
-Bug 报告建议包含：Gateway 版本、操作系统与 Python 版本、复现命令、相关日志（`<root>/agent/.logs/`）。
+Bug 报告建议包含：Gateway 版本、操作系统与 Python 版本、复现命令、相关日志（`<root>/logs/gateway/`）。
 
 ## 提交 Pull Request
 

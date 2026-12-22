@@ -4,20 +4,35 @@ This page describes the Gateway's log level configuration and the hot-path loggi
 
 ## Log files and configuration
 
-Gateway component logs are written to `gateway.log` (rotating file); components are split by logger name and also produce `channel.log`, `agent_server.log`, `full.log`, and `permissions.log`.
+Gateway component logs are written to `logs/gateway/agent_gateway/gateway.log` (rotating file); components are split by logger name and also produce `channel.log`, `agent_server.log`, `full.log`, and `permissions.log`.
 
-Log levels are configured in the `logging` section of `config.yaml`:
+When Gateway is installed together with JiuWenSwarm, the lines Gateway writes while it handles a message are written by JiuWenSwarm into its own `logs/gateway/gateway.log`. The correlation column of these lines carries the session id and the request id of the message being handled, taken from its `session_id` and `id`.
+
+Log levels are configured in the `logging` section. Gateway first looks in its own `config-gateway.yaml`, then in the `config.yaml` it shares with JiuwenSwarm for what that file does not set; when both files hold a setting, `config-gateway.yaml` wins:
 
 | Key | Purpose | Default |
 | --- | --- | --- |
 | `level` | Base level for every component | `INFO` |
 | `console_level` | Console (stderr) output level | Same as `level` |
-| `gateway` | Gateway component log file level | Same as `level` |
-| `channel` | Channel component log file level | Same as `level` |
-| `agent_server` | AgentServer component log file level | Same as `level` |
+| `gateway` | Level of `logs/gateway/agent_gateway/gateway.log` | Same as `level` |
+| `channel` | Level of `logs/gateway/agent_gateway/channel.log` | Same as `level` |
+| `agent_server` | Level of `logs/gateway/agent_gateway/agent_server.log` | Same as `level` |
+| `permissions` | Level of `logs/gateway/agent_gateway/permissions.log` | Same as `agent_server` |
 | `full` | Level for the aggregate `full.log` (excludes the gateway component) | Same as `level` |
 
 The `LOG_LEVEL` environment variable only overrides the **console** level; it does not change component log file levels.
+
+`agent_server` and `permissions` can also be written inside the `server` section. When `gateway` or `channel` is written as the section of its directory, the level goes inside that section.
+
+In Enterprise Edition, set the independent `permissions` level in YAML. The configured level still applies when the management plane updates other log levels.
+
+You can save `harness` alongside the log levels. In Enterprise Edition, AgentServer reads the `harness` level from the database at startup. Gateway uses the fields in the table above for its own logs.
+
+The two configuration templates shipped with Gateway no longer carry levels, so in a new installation changing `config.yaml` alone also governs the gateway's own logs. When an existing `config-gateway.yaml` holds these levels, they take precedence and the levels in `config.yaml` do not apply to the gateway's own logs; delete them from the `logging` section of `config-gateway.yaml` to make the logs follow `config.yaml`.
+
+The location of the logs is also set in the `logging` section: `unified_dir` is the directory of all logs, and `gateway` and `runtime` can each be a section whose `dir` is the location of that directory. The location is also read from `config-gateway.yaml` first, then from the `config.yaml` shared with JiuwenSwarm for what that file does not set. See the JiuwenSwarm log documentation for the form and the rules.
+
+The process reads log directory settings on first use. Restart the service after changing a log directory to apply the new location.
 
 ## Hot-path logging contract
 

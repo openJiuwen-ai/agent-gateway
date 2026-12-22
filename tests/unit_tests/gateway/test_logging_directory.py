@@ -77,7 +77,7 @@ def isolated_global_logger_state(monkeypatch, caplog):
 
 
 def _patch_default_paths(monkeypatch, logs_root: Path, gateway_dir: Path | None) -> None:
-    monkeypatch.setattr(logging_setup, "get_logs_dir", lambda: logs_root)
+    monkeypatch.setattr(logging_setup, "get_agent_gateway_logs_dir", lambda: logs_root)
     monkeypatch.setattr(logging_setup, "get_gateway_log_dir", lambda: gateway_dir)
 
 
@@ -97,7 +97,7 @@ def _clear_capture_handlers() -> None:
 
 def test_default_reuses_mother_handlers_and_remains_idempotent(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path / "gateway" / "agent_gateway"
     gateway_dir = tmp_path / "gateway-override"
     mother_dir = tmp_path / "mother"
     _patch_default_paths(monkeypatch, tmp_path, gateway_dir)
@@ -119,9 +119,9 @@ def test_default_reuses_mother_handlers_and_remains_idempotent(tmp_path, monkeyp
 
 def test_default_without_mother_handlers_uses_default_and_gateway_paths(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path / "gateway" / "agent_gateway"
     gateway_dir = tmp_path / "gateway-override"
-    _patch_default_paths(monkeypatch, tmp_path, gateway_dir)
+    _patch_default_paths(monkeypatch, logs_root, gateway_dir)
 
     root = logging_setup.setup_gateway_logger()
     paths = _file_paths(root)
@@ -135,10 +135,10 @@ def test_default_without_mother_handlers_uses_default_and_gateway_paths(tmp_path
 
 def test_default_gateway_override_falls_back_when_not_writable(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path / "gateway" / "agent_gateway"
     blocked_dir = tmp_path / "blocked"
     blocked_dir.write_text("not a directory", encoding="utf-8")
-    _patch_default_paths(monkeypatch, tmp_path, blocked_dir)
+    _patch_default_paths(monkeypatch, logs_root, blocked_dir)
 
     root = logging_setup.setup_gateway_logger()
     paths = _file_paths(root)
@@ -149,7 +149,7 @@ def test_default_gateway_override_falls_back_when_not_writable(tmp_path, monkeyp
 
 def test_explicit_directory_isolates_files_and_keeps_mother_handlers_untouched(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path / "gateway" / "agent_gateway"
     gateway_dir = tmp_path / "gateway-override"
     explicit_dir = tmp_path / "explicit-agent"
     mother_dir = tmp_path / "mother"
@@ -185,7 +185,7 @@ def test_explicit_directory_isolates_files_and_keeps_mother_handlers_untouched(t
 
 def test_explicit_directory_write_failure_does_not_fall_back(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path / "gateway" / "agent_gateway"
     blocked_path = tmp_path / "blocked"
     blocked_path.write_text("not a directory", encoding="utf-8")
     _patch_default_paths(monkeypatch, logs_root, None)
@@ -198,7 +198,7 @@ def test_explicit_directory_write_failure_does_not_fall_back(tmp_path, monkeypat
 
 def test_default_configuration_rejects_later_explicit_directory(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path / "gateway" / "agent_gateway"
     explicit_dir = tmp_path / "explicit-agent"
     _patch_default_paths(monkeypatch, logs_root, None)
     logging_setup.setup_gateway_logger()
@@ -213,7 +213,7 @@ def test_default_configuration_rejects_later_explicit_directory(tmp_path, monkey
 
 def test_explicit_directory_same_reuse_and_different_directory_rejected(tmp_path, monkeypatch):
     _clear_capture_handlers()
-    logs_root = tmp_path / "agent"
+    logs_root = tmp_path / "gateway" / "agent_gateway"
     first_dir = tmp_path / "first-agent"
     second_dir = tmp_path / "second-agent"
     _patch_default_paths(monkeypatch, logs_root, None)

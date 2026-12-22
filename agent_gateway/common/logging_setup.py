@@ -2,12 +2,10 @@
 
 """Gateway 日志初始化（``gateway.common.paths.setup_logger`` 的 Gateway 版本）。
 
-输出目录与旧版平铺目录兼容：``~/.jiuwenswarm/logs/agent/``；``gateway.log`` 可通过
-``AGENTOS_GATEWAY_LOG_DIR`` 独立存放。级别取自共享 ``config.yaml`` 的
-``logging`` 段。handler / 级别 / 过滤器的定义与母仓逐行一致，仅根 logger
-从 ``jiuwenswarm`` 换成 ``gateway``。已知偏差：根级别聚合把 ``console``
-一并纳入（母仓不含）——否则 ``console_level`` 单独下调时记录会在根
-logger 的 ``isEnabledFor`` 阶段被拦，控制台阈值字段对用户失效。
+默认输出目录为 ``~/.jiuwenswarm/logs/gateway/agent_gateway/``。
+``AGENTOS_GATEWAY_LOG_DIR`` 可为 ``gateway.log`` 指定目录。
+级别优先取自 ``config-gateway.yaml`` 的 ``logging`` 段，缺失项由共享配置补齐。
+根 logger 取所有 handler 的最低阈值，各 handler 分别过滤日志。
 """
 
 from __future__ import annotations
@@ -28,8 +26,6 @@ from e2a.logging_config import (
     LOG_CONFIG_OP_FIELD,
     LOGGING_LEVEL_FIELDS,
 )
-from ruamel.yaml import YAML
-
 from agent_gateway.common.log_sanitize import (
     JsonOnlyFormatter,
     SensitiveDataFilter,
@@ -37,8 +33,10 @@ from agent_gateway.common.log_sanitize import (
 )
 from agent_gateway.common.paths import (
     get_config_file,
+    get_agent_gateway_logs_dir,
     get_gateway_log_dir,
-    get_logs_dir,
+    get_user_workspace_dir,
+    parse_logging_section,
 )
 from agent_gateway.common.runtime_log_filter import install_runtime_log_filter
 
@@ -70,12 +68,19 @@ def _restrict_log_permissions(path: Path | str) -> None:
 @dataclass
 class LoggingLevels:
     """Container for logging level configuration."""
-    logger: int
     console: int
     gateway: int
     channel: int
     agent_server: int
     full: int
+    # permissions.log has a level of its own when config.yaml writes one; otherwise it follows agent_server.
+    permissions: int
+    permissions_own: bool = False
+
+    @property
+    def logger(self) -> int:
+        """Allow records at the lowest threshold of any installed handler."""
+        return min(self.console, self.gateway, self.channel, self.agent_server, self.full, self.permissions)
 
 
 class SafeRotatingFileHandler(BaseRotatingHandler):
@@ -256,35 +261,48 @@ class _CompositeFilter(logging.Filter):
 
 
 def _load_logging_config_from_yaml() -> dict[str, Any]:
-    """读取 config/config.yaml 中的 logging 段（无则空）。"""
-    try:
-        cf = get_config_file()
-        if not cf.exists():
-            return {}
-        # Logging reads values only. Round-trip comment preservation makes
-        # importing this module parse the entire config on the Front startup path.
-        rt = YAML(typ="safe")
-        content = cf.read_text(encoding="utf-8")
-        section = re.search(r'(?m)^(?:logging|[\"\']logging[\"\'])\s*:', content)
-        if section is None:
-            # A valid flow mapping need not have a standalone logging section.
-            data = rt.load(content) or {}
-        else:
-            boundary = re.search(r"(?m)^[^\s#]", content[section.end():])
-            end = section.end() + boundary.start() if boundary else len(content)
-            try:
-                data = rt.load(content[section.start():end]) or {}
-            except Exception:
-                # A logging alias may reference an anchor from another section.
-                data = YAML(typ="safe").load(content) or {}
-        if not isinstance(data, dict):
-            return {}
-        raw = data.get("logging")
-        if isinstance(raw, dict):
-            return raw
-    except Exception as e:
-        logger.warning("load logging config failed, caused by=%s", e)
-    return {}
+    """读取配置中的 logging 段（无则空）。
+
+    级别可以在两个文件里：网关自己的 config-gateway.yaml，和与母仓共用的 config.yaml。
+    前面的文件里写了的，不再看后面的文件。写成一段的键，段里面的各项分别比较。
+    """
+    files: list[Path] = []
+    for config in (get_config_file(), get_user_workspace_dir() / "config" / "config.yaml"):
+        if config not in files:
+            files.append(config)
+    merged: dict[str, Any] = {}
+    for config in reversed(files):
+        try:
+            content = config.read_text(encoding="utf-8") if config.is_file() else ""
+            # Logging reads values only. Round-trip comment preservation makes
+            # importing this module parse the entire config on the Front startup path.
+            settings = parse_logging_section(content)
+        except Exception as e:  # noqa: BLE001 - the other file still names the levels it holds
+            logger.warning("load logging config failed, file=%s, caused by=%s", config, e)
+            continue
+        # Resolve the aliases in each file before applying file priority.
+        # A gateway-level setting must override a shared setting in the server section too.
+        server = settings.get("server")
+        if isinstance(server, dict):
+            for key in ("agent_server", "permissions"):
+                if server.get(key) is not None:
+                    settings[key] = server[key]
+        for key, value in settings.items():
+            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key] = {**merged[key], **value}
+            else:
+                merged[key] = value
+    return merged
+
+
+def configured_log_level(directory: str, name: str) -> int:
+    """logging 段里一个日志的级别：写在 directory 那一段里的用它，没写用 level。"""
+    section = _load_logging_config_from_yaml()
+    default = _parse_log_level(str(section.get("level", "INFO")))
+    entry = section.get(directory)
+    if isinstance(entry, dict) and entry.get(name) is not None:
+        return _parse_log_level(str(entry.get(name)), default)
+    return default
 
 
 def _resolve_logging_levels(
@@ -294,9 +312,19 @@ def _resolve_logging_levels(
     cfg = _load_logging_config_from_yaml()
     base = _parse_log_level(str(cfg.get("level", "INFO")))
 
+    def _written(key: str) -> Any:
+        """Read a level, including the same-named key in a directory section."""
+        value = cfg.get(key)
+        if isinstance(value, dict):
+            # gateway、channel 既是目录那一段的名字，又是级别的键名。写成目录那一段时，
+            # 这个日志的级别写在段里面，键名不变。
+            return value.get(key)
+        return value
+
     def _coerce(key: str) -> int:
-        if key in cfg and cfg[key] is not None:
-            return _parse_log_level(str(cfg[key]), base)
+        value = _written(key)
+        if value is not None:
+            return _parse_log_level(str(value), base)
         return base
 
     console = _coerce("console_level")
@@ -307,19 +335,18 @@ def _resolve_logging_levels(
     gateway = _coerce("gateway")
     channel = _coerce("channel")
     agent_server = _coerce("agent_server")
+    permissions_own = _written("permissions") is not None
+    permissions = _coerce("permissions") if permissions_own else agent_server
     full = _coerce("full")
 
     if log_level_override is not None:
         v = _parse_log_level(log_level_override)
         console = gateway = channel = agent_server = full = v
-        logger_level = v
-    else:
-        # console 纳入根闸：console_level 单独下调必须可见（用户可见字段语义），
-        # 各文件 handler 仍按自身级别过滤，文件日志不会因此变详细。
-        # 与母仓实现的偏差点，见模块头注释。
-        logger_level = min(gateway, channel, agent_server, full, console)
+        # The management payload can set the base level while permissions stays in YAML.
+        if not permissions_own:
+            permissions = v
 
-    return LoggingLevels(logger_level, console, gateway, channel, agent_server, full)
+    return LoggingLevels(console, gateway, channel, agent_server, full, permissions, permissions_own)
 
 
 def _reconfigure_stdio_utf8() -> None:
@@ -399,7 +426,7 @@ def setup_gateway_logger(
 
     install_runtime_log_filter()
     _reconfigure_stdio_utf8()
-    logs_root = log_directory if log_directory is not None else get_logs_dir() / "agent"
+    logs_root = log_directory if log_directory is not None else get_agent_gateway_logs_dir()
     logs_root.mkdir(parents=True, exist_ok=True)
 
     levels = _resolve_logging_levels(log_level)
@@ -462,7 +489,7 @@ def setup_gateway_logger(
     )
     _add_rotating("full.log", levels.full, _ExcludeComponentFilter("gateway"))
     _add_rotating(
-        "permissions.log", levels.agent_server,
+        "permissions.log", levels.permissions,
         _ComponentNameFilter("permissions"), JsonOnlyFormatter(),
     )
 
@@ -487,7 +514,7 @@ _FILE_LEVEL_ATTR_BY_NAME: dict[str, str] = {
     "agent_server.json": "agent_server",
     "full.log": "full",
     "full.json": "full",
-    "permissions.log": "agent_server",
+    "permissions.log": "permissions",
 }
 
 
@@ -499,6 +526,7 @@ def update_gateway_log_levels(
     channel: Optional[str] = None,
     agent_server: Optional[str] = None,
     full: Optional[str] = None,
+    permissions: Optional[str] = None,
 ) -> logging.Logger:
     """运行时动态更新 gateway 根日志及各 handler 的级别，无需重建 handler。
 
@@ -513,23 +541,14 @@ def update_gateway_log_levels(
         "channel": channel,
         "agent_server": agent_server,
         "full": full,
+        "permissions": permissions,
     }
     for attr, value in overrides.items():
         if value is not None:
             levels = replace(levels, **{attr: _parse_log_level(value, getattr(levels, attr))})
-    # console 一并纳入根闸：console_level 单独下调必须可见，各文件 handler
-    # 仍按自身级别过滤（与 _resolve_logging_levels 内聚合口径一致）。
-    levels = replace(
-        levels,
-        logger=min(
-            levels.gateway,
-            levels.channel,
-            levels.agent_server,
-            levels.full,
-            levels.console,
-        ),
-    )
-
+    if permissions is None and not levels.permissions_own:
+        # permissions.log has no level of its own: it follows agent_server, also when that is changed here.
+        levels = replace(levels, permissions=levels.agent_server)
     root = logging.getLogger("gateway")
     if not root.handlers and logging.getLogger("jiuwenswarm").handlers:
         # 共同安装形态：setup_gateway_logger 复用母仓装配，handlers 在母仓树上。
@@ -579,7 +598,7 @@ def apply_logging_config_payload(payload: dict[str, Any] | None) -> None:
     kwargs: dict[str, Any] = {}
     if payload.get("level") is not None:
         kwargs["log_level"] = str(payload["level"])
-    for key in LOGGING_LEVEL_FIELDS:
+    for key in (*LOGGING_LEVEL_FIELDS, "permissions"):
         if key == "level":
             continue
         if payload.get(key) is not None:

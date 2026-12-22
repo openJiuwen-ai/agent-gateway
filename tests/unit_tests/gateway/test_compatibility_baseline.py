@@ -46,11 +46,11 @@ _LEGACY_AGENT_ID = "mate_legacy"
 _LOG_SENTINEL = "nch00-fixed-token-4f9c2a"
 _LOG_ROUTE_NAMES = ("gateway", "agent_gateway.channel_manager.web")
 _EXPECTED_LOG_FILES = {
-    "logs/agent/agent_server.log",
-    "logs/agent/channel.log",
-    "logs/agent/full.log",
-    "logs/agent/gateway.log",
-    "logs/agent/permissions.log",
+    "logs/gateway/agent_gateway/agent_server.log",
+    "logs/gateway/agent_gateway/channel.log",
+    "logs/gateway/agent_gateway/full.log",
+    "logs/gateway/agent_gateway/gateway.log",
+    "logs/gateway/agent_gateway/permissions.log",
 }
 
 _LOG_PROBE_SCRIPT = """
@@ -395,7 +395,7 @@ def test_logging_paths_logger_landing_and_sensitive_sentinel(tmp_path: Path) -> 
     assert result.returncode == 0, result.stdout + result.stderr
 
     data_dir = home / ".jiuwenswarm"
-    log_root = data_dir / "logs" / "agent"
+    log_root = data_dir / "logs" / "gateway" / "agent_gateway"
     log_paths = sorted(path for path in log_root.iterdir() if path.is_file())
     relative_paths = [path.relative_to(data_dir).as_posix() for path in log_paths]
     assert set(relative_paths) == _EXPECTED_LOG_FILES
@@ -416,7 +416,7 @@ def test_logging_paths_logger_landing_and_sensitive_sentinel(tmp_path: Path) -> 
         for name in _LOG_ROUTE_NAMES
     }
     assert logger_routes == {
-        "gateway": {"files": ["logs/agent/gateway.log"], "console": True},
+        "gateway": {"files": ["logs/gateway/agent_gateway/gateway.log"], "console": True},
         "agent_gateway.channel_manager.web": {"files": [], "console": True},
     }
 
