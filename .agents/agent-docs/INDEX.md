@@ -49,6 +49,7 @@ generated: true
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
+| [startup](#module-startup) |
 | [storage](#module-storage) |
 | [storage/backends](#module-storage-backends) |
 | [telemetry.py](#module-telemetry-py) |
@@ -73,6 +74,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261218_1600_login-models-block-model-list](bugfix/auth/B_20261218_1600_login-models-block-model-list.md) | B | 登录服务卡住时 models.list 整体超时 | zhangfuzhi | 无独立 D：无独立 D，方案由用户确认后直接实施；消费方改动见 jiuwenswarm 仓 B_20261218_1600_login-models-block-model-list。 |
+| [B_20261222_1718_harmonyos-startup](bugfix/startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
 
 <a id="module-channel_manager"></a>
 
@@ -174,6 +176,8 @@ generated: true
 | [F_20261221_2102_gateway-logging-rework](features/F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
+| [B_20261222_1718_harmonyos-startup](bugfix/startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
+| [S_01_harmonyos-compatibility](specs/common/S_01_harmonyos-compatibility.md) | S | Gateway 鸿蒙沙箱启动兼容性规约 | zhuyutong | — |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 
 <a id="module-config"></a>
@@ -406,6 +410,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
+
+<a id="module-startup"></a>
+
+## startup
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [B_20261222_1718_harmonyos-startup](bugfix/startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
+| [S_01_harmonyos-compatibility](specs/common/S_01_harmonyos-compatibility.md) | S | Gateway 鸿蒙沙箱启动兼容性规约 | zhuyutong | — |
 
 <a id="module-storage"></a>
 

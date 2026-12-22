@@ -21,6 +21,8 @@ from typing import Any, Dict, Optional
 
 import portalocker
 
+from agent_gateway.common.runtime_platform import is_harmony_managed
+
 logger = logging.getLogger(__name__)
 
 # Lock filename for per-workspace Gateway singleton (held for entire lifetime)
@@ -101,7 +103,9 @@ class GatewayLock:
     ``cron_jobs.json``, which is the root cause of duplicate cron executions
     (course: two instances, two schedulers, one shared store).
 
-    Mutual exclusion is enforced by a persistent **OS-level file lock**
+    The HarmonyOS launcher enforces single-instance execution itself. In
+    that sandbox the holder file is diagnostic only. Other deployments
+    enforce mutual exclusion with a persistent **OS-level file lock**
     (portalocker: fcntl.flock on POSIX, LockFileEx on Windows) held for the
     entire Gateway lifetime, so a crashed holder releases the lock
     automatically and a stale lock never needs to be unlinked:
@@ -139,9 +143,15 @@ class GatewayLock:
         self.lock_path = workspace / GATEWAY_LOCK_FILENAME
         self._os_lock_path = workspace / (GATEWAY_LOCK_FILENAME + ".lock")
         self._lock: Optional[portalocker.Lock] = None
+        self._harmony_holder: dict[str, Any] | None = None
+
+    def _write_holder(self, pid: int, started_at: float) -> dict[str, Any]:
+        holder = {"pid": pid, "started_at": started_at, "workspace": str(self.lock_path.parent)}
+        self.lock_path.write_text(json.dumps(holder, indent=2), encoding="utf-8")
+        return holder
 
     def acquire(self, timeout: float = GATEWAY_LOCK_ACQUIRE_TIMEOUT) -> bool:
-        """Acquire exclusive lock for this workspace.
+        """Acquire the workspace lock or register a launcher-managed instance.
 
         Args:
             timeout: Max seconds to wait for a currently-live Gateway to exit
@@ -153,6 +163,15 @@ class GatewayLock:
             True if acquired, False otherwise.
         """
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        if is_harmony_managed():
+            self._harmony_holder = self._write_holder(os.getpid(), time.time())
+            logger.info(
+                "HarmonyOS launcher manages Gateway singleton, pid=%d, marker=%s",
+                os.getpid(),
+                self.lock_path,
+            )
+            return True
+
         deadline = time.monotonic() + max(0.0, timeout)
 
         while True:
@@ -204,17 +223,7 @@ class GatewayLock:
             # object alive for the entire Gateway lifetime. The metadata file
             # (.gateway.lock) is never OS-locked, so it stays readable.
             try:
-                self.lock_path.write_text(
-                    json.dumps(
-                        {
-                            "pid": os.getpid(),
-                            "started_at": time.time(),
-                            "workspace": str(self.lock_path.parent),
-                        },
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
+                self._write_holder(os.getpid(), time.time())
             except OSError:
                 lock.release()
                 if time.monotonic() >= deadline:
@@ -232,24 +241,18 @@ class GatewayLock:
 
     def release(self) -> None:
         """Release the lock if we own it."""
-        if self._lock is None:
+        if self._lock is None and self._harmony_holder is None:
             return
         # Clear the holder marker so preflight checks see a free lock,
         # then drop the OS lock (files are kept, never unlinked).
         try:
-            self.lock_path.write_text(
-                json.dumps(
-                    {
-                        "pid": 0,
-                        "started_at": 0,
-                        "workspace": str(self.lock_path.parent),
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
+            if self._harmony_holder is None or self._read_holder() == self._harmony_holder:
+                self._write_holder(0, 0)
         except Exception as exc:  # noqa: BLE001 - cleanup must not raise
             logger.debug("Gateway lock marker clear error (ignored): %s", exc)
+        self._harmony_holder = None
+        if self._lock is None:
+            return
         try:
             self._lock.release()
         except Exception as exc:  # noqa: BLE001
@@ -258,17 +261,11 @@ class GatewayLock:
 
     @staticmethod
     def find_holder(workspace: Path) -> Optional[Dict[str, Any]]:
-        """Return lock metadata if a live Gateway owns this workspace, else None.
+        """Return best-effort holder metadata for preflight checks.
 
-        Used by (non-authoritative) preflight checks such as the desktop
-        launcher: a result here means another Gateway holds the workspace.
-
-        The metadata file (.gateway.lock) persists after a crash. A stale PID
-        that happens to be reused by an unrelated process would cause a false
-        positive ("Gateway still running"). To guard against this, after
-        confirming the metadata PID is alive we also probe the companion OS
-        lock (.gateway.lock.lock): if we can acquire it, the Gateway has
-        crashed and released the OS lock, so we return None.
+        Desktop probes the companion OS lock to rule out stale markers
+        after PID reuse. HarmonyOS has no companion lock, so a live PID
+        provides diagnostic information only.
         """
         lock_path = workspace / GATEWAY_LOCK_FILENAME
         if not lock_path.exists():
@@ -278,10 +275,7 @@ class GatewayLock:
             pid = _holder_pid(data)
             if pid <= 0 or not _is_process_alive(pid):
                 return None
-            # PID is alive, but the OS lock may have been released after a
-            # crash. Probe the companion OS lock: if we can acquire it, no
-            # Gateway actually holds the workspace despite the stale metadata.
-            if not GatewayLock._is_os_lock_held(workspace):
+            if not is_harmony_managed() and not GatewayLock._is_os_lock_held(workspace):
                 return None
             return data if isinstance(data, dict) else None
         except (json.JSONDecodeError, IOError):
