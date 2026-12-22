@@ -1869,13 +1869,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
     from agent_gateway.hooks.handler import make_hooks_list_handler
 
     channel.register_local_handler(
-        path,
-        "hooks.list",
-        make_hooks_list_handler(
-            channel,
-            lambda: _resolve_agent_client(agent_client),
-            fallback_user_id=lambda ws: getattr(ws, "_gateway_user_id", None),
-        ),
+        path, "hooks.list", make_hooks_list_handler(channel, lambda: _resolve_agent_client(agent_client)),
     )
 
     # ── Memory RPC handlers ────────────────────────────────────────────

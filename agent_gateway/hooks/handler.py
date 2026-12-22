@@ -23,10 +23,8 @@ logger = logging.getLogger(__name__)
 def make_hooks_list_handler(
     channel: Any,
     resolve_client: Callable[[], Any],
-    *,
-    fallback_user_id: Callable[[Any], str | None] | None = None,
 ) -> Callable[..., Awaitable[None]]:
-    """Build the Web/TUI hooks.list handler, resolving the client on each request."""
+    """Use the identity supplied by the Web/TUI dispatcher and resolve the client per request."""
     async def handle(
         ws: Any,
         req_id: str,
@@ -45,8 +43,6 @@ def make_hooks_list_handler(
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
             return
 
-        if not user_id and fallback_user_id is not None:
-            user_id = fallback_user_id(ws)
         ok, agent_payload = await fetch_agent_unary(
             agent_client=resolve_client(),
             req_method=ReqMethod.HOOKS_LIST,

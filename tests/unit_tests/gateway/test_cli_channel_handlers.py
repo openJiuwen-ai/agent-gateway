@@ -1,12 +1,15 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
 import asyncio
+import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from e2a.agent_models import AgentResponse
 from e2a.message import ReqMethod
 
+from agent_gateway.application.tui_acp import _build_route_config_map
 from agent_gateway.channel_manager.tui import tui_connect as tui_connect_module
 from agent_gateway.channel_manager.tui.tui_connect import (
     CliHandlersBindParams,
@@ -17,6 +20,7 @@ from agent_gateway.channel_manager.tui.tui_connect import (
 from agent_gateway.common.config_panel import tui_models_handlers
 from agent_gateway.heartbeat import HeartbeatServiceUnavailableError
 from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.routing.protocol_runtime import ProtocolRuntime, ProtocolRuntimeConfig
 
 
 class FakeGatewayServer:
@@ -233,24 +237,33 @@ async def test_register_cli_handlers_registers_local_methods():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("user_id", [None, "request-user"])
-async def test_hooks_list_uses_current_client_and_prefers_request_user(user_id):
-    server = FakeGatewayServer()
+@pytest.mark.parametrize(
+    ("connection_user", "expected_user"),
+    [(" connection-user ", "connection-user"), ("   ", None), (None, None)],
+)
+async def test_hooks_list_uses_current_client_and_dispatched_user(connection_user, expected_user):
     client_ref = {}
-    _register(server, agent_client=client_ref)
+    binding = build_cli_route_binding(CliRouteBindParams(agent_client=client_ref))
+    routes = _build_route_config_map([binding])
+    server = ProtocolRuntime(ProtocolRuntimeConfig(routes=routes), object())
+    binding.install(server)
     client = FakeAgentClient({"events": [{"name": "PreToolUse", "total_hooks": 2}]})
     client_ref["value"] = client
-    ws = SimpleNamespace(_gateway_user_id="connection-user")
+    ws = SimpleNamespace(_gateway_user_id=connection_user, send=AsyncMock())
+    frame = {
+        "type": "req", "id": "req-hooks", "method": "hooks.list",
+        "params": {"session_id": "sess-hooks", "user_id": "param-user"},
+    }
 
-    await server.local_handlers["/tui"]["hooks.list"](
-        ws, "req-hooks", {}, "sess-hooks", user_id=user_id,
-    )
+    await server._handle_raw_message(ws, json.dumps(frame), binding.path, routes[binding.path])
 
     (request,) = client.requests
     assert request.method == ReqMethod.HOOKS_LIST.value
-    assert request.user_id == (user_id or "connection-user")
+    assert request.user_id == expected_user
+    assert request.params == {}
     assert request.session_id == "sess-hooks"
-    payload = server.responses[-1]["payload"]
+    ws.send.assert_awaited_once()
+    payload = json.loads(ws.send.await_args.args[0])["payload"]
     assert payload["source"] == "merged"
     assert payload["degraded"] is False
     assert {"name": "PreToolUse", "total_hooks": 2, "owner": "agent"} in payload["events"]
