@@ -468,6 +468,33 @@ class FeishuFileService(AttachmentFileService):
     # 文件上传
     # ──────────────────────────────────────────────────────────────────────────
 
+    async def _create_file(self, file_path: str, file_type: str) -> Any:
+        """调用 file.create 上传文件（同步 SDK 调用放到线程池），返回原始响应。"""
+        from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
+
+        file_name = os.path.basename(file_path)
+        loop = asyncio.get_running_loop()
+
+        def _do_upload():
+            file_obj = open(file_path, "rb")
+            try:
+                request = (
+                    CreateFileRequest.builder()
+                    .request_body(
+                        CreateFileRequestBody.builder()
+                        .file_name(file_name)
+                        .file_type(file_type)
+                        .file(file_obj)
+                        .build()
+                    )
+                    .build()
+                )
+                return self._api_client.im.v1.file.create(request)
+            finally:
+                file_obj.close()
+
+        return await loop.run_in_executor(None, _do_upload)
+
     async def _upload_image_internal(self, file_path: str) -> dict | None:
         """
         上传图片到飞书（图片 API，失败时回退到文件 API）。
@@ -525,30 +552,7 @@ class FeishuFileService(AttachmentFileService):
     async def _upload_image_as_file(self, file_path: str) -> dict | None:
         """使用文件 API 上传图片（图片 API 失败时的回退方案）。"""
         try:
-            from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
-
-            file_name = os.path.basename(file_path)
-            loop = asyncio.get_running_loop()
-
-            def _do_upload():
-                file_obj = open(file_path, "rb")
-                try:
-                    request = (
-                        CreateFileRequest.builder()
-                        .request_body(
-                            CreateFileRequestBody.builder()
-                            .file_name(file_name)
-                            .file_type("stream")
-                            .file(file_obj)
-                            .build()
-                        )
-                        .build()
-                    )
-                    return self._api_client.im.v1.file.create(request)
-                finally:
-                    file_obj.close()
-
-            response = await loop.run_in_executor(None, _do_upload)
+            response = await self._create_file(file_path, "stream")
 
             if not response.success():
                 logger.error(
@@ -561,7 +565,7 @@ class FeishuFileService(AttachmentFileService):
             logger.info("飞书文件 API 上传图片成功: %s → %s", file_path, file_key)
             return {
                 "file_key": file_key,
-                "file_name": file_name,
+                "file_name": os.path.basename(file_path),
                 "file_size": file_size,
                 "file_type": "file",
             }
@@ -582,36 +586,13 @@ class FeishuFileService(AttachmentFileService):
         根据文件扩展名自动选择合适的 file_type（如 opus/mp4/pdf/doc/xls/ppt/stream）。
         """
         try:
-            from lark_oapi.api.im.v1 import CreateFileRequest, CreateFileRequestBody
-
             file_size = os.path.getsize(file_path)
             if file_size > 30 * 1024 * 1024:
                 logger.error("文件超过飞书限制 30MB: %s (%d)", file_path, file_size)
                 return None
 
-            file_name = os.path.basename(file_path)
             feishu_file_type = get_feishu_file_type(file_path)
-            loop = asyncio.get_running_loop()
-
-            def _do_upload():
-                file_obj = open(file_path, "rb")
-                try:
-                    request = (
-                        CreateFileRequest.builder()
-                        .request_body(
-                            CreateFileRequestBody.builder()
-                            .file_name(file_name)
-                            .file_type(feishu_file_type)
-                            .file(file_obj)
-                            .build()
-                        )
-                        .build()
-                    )
-                    return self._api_client.im.v1.file.create(request)
-                finally:
-                    file_obj.close()
-
-            response = await loop.run_in_executor(None, _do_upload)
+            response = await self._create_file(file_path, feishu_file_type)
 
             if not response.success():
                 logger.error("上传文件失败: code=%s msg=%s", response.code, response.msg)
@@ -623,7 +604,7 @@ class FeishuFileService(AttachmentFileService):
             )
             return {
                 "file_key": file_key,
-                "file_name": file_name,
+                "file_name": os.path.basename(file_path),
                 "file_size": file_size,
                 "file_type": feishu_file_type,
                 "file_category": "audio" if is_audio_file(file_path) else (
