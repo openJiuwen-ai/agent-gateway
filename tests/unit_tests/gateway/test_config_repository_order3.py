@@ -320,8 +320,19 @@ def test_enterprise_schema_catalogue_covers_audit_and_tenant_cron() -> None:
     definitions = {table.table_name: table for table in ALL_TABLE_DEFINITIONS}
     assert "audit_log_config" in definitions
     assert "audit_log_config" in ENTERPRISE_RECORD_STORE_NAMES
+    assert "a4p_cron_intent_token" in definitions
+    assert "a4p_cron_intent_token" in ENTERPRISE_RECORD_STORE_NAMES
     cron_columns = {column.name for column in definitions["cron_job"].columns}
     assert {"job_id", "user_id", "group_id", "bot_id"}.issubset(cron_columns)
+    token_columns = {
+        column.name: column.data_type
+        for column in definitions["a4p_cron_intent_token"].columns
+    }
+    assert token_columns["job_id"] == "string"
+    assert token_columns["token_json"] == "json"
+    assert token_columns["expire_at"] == "datetime"
+    assert token_columns["created_at"] == "datetime"
+    assert token_columns["updated_at"] == "datetime"
 
 
 @pytest.mark.asyncio
