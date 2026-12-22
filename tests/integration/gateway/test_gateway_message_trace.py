@@ -29,11 +29,13 @@ from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+from agent_gateway.channel_manager.web.webui_handlers import register_webui_handlers
 from agent_gateway.common.log_sanitize import mask_sensitive
 from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.routing.e2a_proxy import proxy_unary_request
 from agent_gateway.routing.keys import AgentRef, RoutingKey
+from agent_gateway.routing.ws_outbound_buffer import OutboundBudget, WsOutboundBuffer
 from tests._support.null_session_login_bindings import NullSessionLoginBindings
 
 
@@ -225,8 +227,12 @@ async def wait_finished(operation):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response_ok", [True, False])
-@pytest.mark.parametrize("req_method", [
-    ReqMethod.MODELS_LIST, ReqMethod.SESSION_LIST, ReqMethod.CONFIG_GET, ReqMethod.MODELS_GET,
+@pytest.mark.parametrize("req_method,action,sampled", [
+    (ReqMethod.MODELS_LIST, None, False), (ReqMethod.SESSION_LIST, None, False),
+    (ReqMethod.CONFIG_GET, None, False), (ReqMethod.MODELS_GET, None, True),
+    (ReqMethod.WEBUI_DISPATCH, "ui.ready", False), (ReqMethod.WEBUI_DISPATCH, "ui.click", True),
+    (ReqMethod.PLUGIN_PACKAGES_LIST, None, False),
+    (ReqMethod.COMMAND_MCP, "show", False), (ReqMethod.COMMAND_MCP, "connect", True),
 ])
 @pytest.mark.parametrize("incoming", [
     {"traceparent": "00-11111111111111111111111111111111-2222222222222222-01"},
@@ -234,7 +240,7 @@ async def wait_finished(operation):
     None,
 ])
 async def test_registered_unary_exports_after_actual_client_write(
-    collector, agent_tracer, monkeypatch, response_ok, req_method, incoming,
+    collector, agent_tracer, monkeypatch, response_ok, req_method, action, sampled, incoming,
 ):
     endpoint, requests = collector
     monkeypatch.delenv("OTEL_ENABLED", raising=False)
@@ -265,10 +271,21 @@ async def test_registered_unary_exports_after_actual_client_write(
             req_method=req_method,
         )
 
-    channel.register_method(req_method.value, proxy_request)
+    params = {}
+    if req_method == ReqMethod.WEBUI_DISPATCH:
+        register_webui_handlers(channel, lambda: client)
+        params = {
+            "session_id": "session", "event": action,
+            "target": {"slot_id": "message.assistant.meta", "instance_key": "turn"},
+            "payload": {} if action == "ui.ready" else {"value": "private input"},
+        }
+    else:
+        if req_method == ReqMethod.COMMAND_MCP:
+            params = {"action": action}
+        channel.register_method(req_method.value, proxy_request)
     await channel.ensure_extensions()
     task = asyncio.create_task(channel._handle_raw_message(socket, json.dumps({
-        "type": "req", "id": "rpc-example", "method": req_method.value, "params": {},
+        "type": "req", "id": "rpc-example", "method": req_method.value, "params": params,
         "trace_context": incoming,
     }), {}))
     try:
@@ -284,14 +301,18 @@ async def test_registered_unary_exports_after_actual_client_write(
         assert operation.delivery_pending and not operation.finished
         runtime.provider.force_flush(timeout_millis=5000)
         assert not any(span.name == "gw.session.message" for span in spans(requests))
-        assert sum(s.name == "gw.e2a.request" for s in spans(requests)) == int(req_method == ReqMethod.MODELS_GET)
+        assert sum(s.name == "gw.e2a.request" for s in spans(requests)) == int(sampled)
 
         socket.release.set()
         await asyncio.wait_for(wait_finished(operation), 5)
         runtime.provider.force_flush(timeout_millis=5000)
         found = spans(requests)
-        # Control RPCs finish locally too, but only the business request is exported.
-        sampled = req_method == ReqMethod.MODELS_GET
+        if req_method == ReqMethod.COMMAND_MCP:
+            assert agent.requests[0].params["action"] == action
+        if req_method == ReqMethod.WEBUI_DISPATCH:
+            assert agent.requests[0].params["event"] == action
+            assert agent.requests[0].params["payload"] == params["payload"]
+            assert "private input" not in str(found)
         assert_delivery_chain(
             found, operation, agent.requests[0].traceparent, sampled=sampled,
             stream=False, outcome="success" if response_ok else "failed",
@@ -533,6 +554,7 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
     manager.register_channel_with_inbound(channel, forward)
     await handler.start_forwarding()
     await manager.start_dispatch()
+    await channel.ensure_extensions(socket)
     request = {
         'type': 'req', 'id': 'failed-stream', 'method': method,
         'params': {'session_id': 'session'},
@@ -553,7 +575,13 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
         elif failure == 'queue_full':
             socket.block = True
             queue = channel._send_queues[socket._jiuwen_ws_id]
-            queue._maxsize = 1
+            if isinstance(queue, WsOutboundBuffer):
+                # The budget includes the blocked write as well as the next queued frame.
+                queue.budget = OutboundBudget(normal_events=2, reserve_events=0)
+                drop_reason = 'outbound_normal_budget_exhausted'
+            else:
+                queue._maxsize = 1
+                drop_reason = 'queue_full'
             agent.release.set()
             agent.chunk({'event_type': 'chat.delta', 'content': 'first'})
             await asyncio.wait_for(socket.entered.wait(), 5)
@@ -596,7 +624,7 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
         if failure == 'writer':
             assert attributes['gateway.reason'] in {'send_failed', 'writer_stopped'}
         elif failure == 'queue_full':
-            assert attributes['gateway.reason'] == 'queue_full'
+            assert attributes['gateway.reason'] == drop_reason
         assert not client._message_queues
         assert telemetry.current_request_trace() is None
     finally:

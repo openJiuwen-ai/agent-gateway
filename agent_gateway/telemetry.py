@@ -93,6 +93,11 @@ CONTROL_PLANE_TRACE_METHODS = frozenset({
     "history.get",
     "project.list",
     "project.get_sessions",
+    "project.pinned_sessions",
+    "extensions.v2.catalog",
+    "plugin_packages.list",
+    "agent_templates.list",
+    "agent_groups.list",
 })
 
 
@@ -173,14 +178,22 @@ def _create_request_sampler() -> object:
             result = self._delegate.should_sample(
                 parent_context, trace_id, name, kind, attributes, links, trace_state,
             )
-            if not self._must_stay_unsampled(name, attributes):
+            if not self._must_stay_unsampled(name, attributes, parent_context):
                 return result
             if result.decision == Decision.RECORD_AND_SAMPLE:
                 return SamplingResult(Decision.RECORD_ONLY, result.attributes, result.trace_state)
             return result
 
         @staticmethod
-        def _must_stay_unsampled(name: str, attributes: dict | None) -> bool:
+        def _must_stay_unsampled(name: str, attributes: dict | None, parent_context: object) -> bool:
+            if name == "gw.web_proxy.request":
+                # Unlike chat, a transparent proxy must not upgrade a caller's unsampled trace.
+                from opentelemetry import trace
+
+                parent = trace.get_current_span(parent_context).get_span_context()
+                if parent.is_valid:
+                    return not parent.trace_flags.sampled
+                return bool((attributes or {}).get("web_proxy.asset"))
             if name == "adx.environment.wait":
                 # ParentBased already covers ordinary children. An explicit ID
                 # can make this wait a root even inside an unsampled request.
@@ -193,7 +206,7 @@ def _create_request_sampler() -> object:
             method = str(attrs.get("method") or "")
             if method == "command.goal":
                 return attrs.get("goal.action") not in _GOAL_EXECUTION_ACTIONS
-            return method in CONTROL_PLANE_TRACE_METHODS
+            return method in CONTROL_PLANE_TRACE_METHODS or attrs.get("gateway.control_plane") is True
 
         def get_description(self) -> str:
             return "PlaneSampler{%s}" % getattr(self._delegate, "get_description", lambda: "")()
@@ -691,10 +704,23 @@ def configure_gateway_telemetry(
     return runtime
 
 
+def is_control_plane_action(method: str, params: object) -> bool:
+    """Classify mixed RPCs before head sampling without recording their payloads."""
+    if not isinstance(params, dict):
+        return False
+    if method == "command.mcp":
+        return params.get("action") == "show"
+    # Slot mount/replay is automatic. Explicit previews are user actions.
+    if method != "webui.dispatch" or params.get("event") != "ui.ready":
+        return False
+    payload = params.get("payload", {})
+    return isinstance(payload, dict) and payload.get("preview", False) is False
+
+
 def start_request_trace(
     request_id: str, method: str, *, channel: str, connection_id: str,
     user_id: str = "", session_id: str = "", trace_context: dict | None = None,
-    goal_action: object = None,
+    goal_action: object = None, control_plane: bool = False,
 ) -> TraceOperation | None:
     """Continue this request's trace or start a root, unless disabled."""
     if not _runtime or not _runtime.tracer:
@@ -715,6 +741,8 @@ def start_request_trace(
             action = goal_action.strip().lower()
             if action in _GOAL_ACTIONS:
                 attrs["goal.action"] = action
+        if control_plane:
+            attrs["gateway.control_plane"] = True
         if session_id:
             attrs["session_id"] = session_id
         safe_user_id = ""
@@ -1132,10 +1160,13 @@ def queue_request_trace(message: object) -> TraceOperation | None:
             if not method:
                 return None
             metadata = getattr(message, "metadata", None) or {}
-            params = getattr(message, "params", None) if method == "command.goal" else None
+            params = None
+            if method in ("command.goal", "command.mcp", "webui.dispatch"):
+                params = getattr(message, "params", None)
             return start_request_trace(
                 str(getattr(message, "id", "") or ""), method,
-                goal_action=params.get("action") if isinstance(params, dict) else None,
+                goal_action=params.get("action") if method == "command.goal" and isinstance(params, dict) else None,
+                control_plane=is_control_plane_action(method, params),
                 channel=str(getattr(message, "channel_id", "") or ""),
                 connection_id=str(metadata.get("ws_id", "") or ""),
                 session_id=str(getattr(message, "session_id", "") or ""),
@@ -1197,6 +1228,13 @@ def queue_response_trace(message: object) -> object:
     if (
         getattr(message, "ok", True) is False
         or (isinstance(payload, dict) and payload.get("event_type") in {"chat.error", "runtime.error"})
+        # A successfully delivered interruption result can report a failed stop.
+        or (
+            operation.method in ("chat.interrupt", "chat.cancel")
+            and isinstance(payload, dict)
+            and payload.get("event_type") == "chat.interrupt_result"
+            and payload.get("success") is False
+        )
     ):
         operation.record_outcome("failed", reason="response_failed")
     queued = copy(message)
@@ -1278,7 +1316,7 @@ def release_queued_message_traces(queue: object, *, requests: bool = False) -> N
 
 
 def _start_agent_request(
-    owner: TraceOperation, request_id: str, method: str, *, derived: bool,
+    owner: TraceOperation, request_id: str, method: str, *, derived: bool, channel: str | None = None,
 ) -> TraceOperation | None:
     """Create a child of the explicit Gateway owner, never an independent E2A root."""
     if not _runtime or not _runtime.tracer:
@@ -1291,9 +1329,10 @@ def _start_agent_request(
         # requests still need their own id and scope, including RECORD_ONLY ones.
         if not parent.is_valid or (not derived and not parent.trace_flags.sampled):
             return None
+        channel = channel or owner.channel
         attrs = {
             "request_id": request_id, "method": method,
-            "channel": owner.channel, "channel_id": owner.channel,
+            "channel": channel, "channel_id": channel,
             "rpc.system": "e2a", "rpc.method": method,
         }
         if derived:
@@ -1306,7 +1345,7 @@ def _start_agent_request(
             span.end()
             return None
         return TraceOperation(
-            request_id, method, owner.channel, owner.connection_id, span,
+            request_id, method, channel, owner.connection_id, span,
             trace.set_span_in_context(span, context.Context()), time.monotonic(),
             safe_user_id=owner.safe_user_id, parent_operation=owner,
             is_agent_request=True, log_summaries=derived,
@@ -1374,10 +1413,18 @@ def bind_agent_request_trace(envelope: object):
     if _matches_attached_parent(attached, current, request_id, channel, method):
         owner = current
     child = None
-    if owner is not None and (owner.finished or channel != owner.channel):
+    if owner is not None and owner.finished:
         owner = None
+    if owner is not None and channel != owner.channel:
+        # Verified HTTP downloads read their chunks over the Web E2A channel.
+        # Only the active file request may bridge this specific boundary.
+        if not (
+            owner is current and owner.channel == "file-api" and owner.method in ("get", "head")
+            and channel == "web" and method == "file.download_verified_chunk"
+        ):
+            owner = None
     if owner is not None and (request_id != owner.request_id or method != owner.method):
-        child = _start_agent_request(owner, request_id, method, derived=True)
+        child = _start_agent_request(owner, request_id, method, derived=True, channel=channel)
         owner = child
     if owner is None:
         # Keep unrelated third-party SDK contexts intact, but never inject the

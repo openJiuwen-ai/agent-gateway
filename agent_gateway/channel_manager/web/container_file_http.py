@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -17,9 +18,11 @@ from typing import TYPE_CHECKING, Annotated, Any, Mapping
 from urllib.parse import quote
 
 import anyio
+import httpx
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from agent_gateway.telemetry import (
@@ -49,6 +52,14 @@ _VERIFIED_ASSET_TOKEN_KIND = "verified_asset_v1"
 _VERIFIED_DOWNLOAD_CHUNK_MAX_BYTES = 512 * 1024
 
 
+def _file_exception_outcome(exc: BaseException) -> str:
+    if isinstance(exc, (asyncio.CancelledError, ClientDisconnect)):
+        return "cancelled"
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return "timeout"
+    return "failed"
+
+
 async def _close_file_transfer(transfer):
     try:
         with anyio.CancelScope(shield=True):
@@ -58,16 +69,32 @@ async def _close_file_transfer(transfer):
 
 
 class _FileStreamingResponse(StreamingResponse):
-    """Close the upstream and release runtime activity even on client abort."""
-    def __init__(self, content, *, transfer, status_code=200, media_type=None, headers=None):
+    """Observe stream interruptions. Only native downloads own a transfer to close."""
+
+    def __init__(self, content, *, transfer=None, status_code=200, media_type=None, headers=None):
         super().__init__(content, status_code=status_code, media_type=media_type, headers=headers)
         self._transfer = transfer
+        # Starlette may consume the stream in a different task.
+        self._transfer_trace = current_request_trace()
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        except BaseException as exc:
+            operation = self._transfer_trace
+            if operation is not None and operation.channel == "file-api":
+                outcome = _file_exception_outcome(exc)
+                # Older ASGI versions can consume a cancellation on disconnect.
+                operation.record_outcome(outcome, reason="file_stream_interrupted")
+                operation.event("file.stream.interrupted", {"outcome": outcome})
+            raise
 
     async def __call__(self, scope, receive, send):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await _close_file_transfer(self._transfer)
+            if self._transfer is not None:
+                await _close_file_transfer(self._transfer)
 
 
 async def _native_file_response(client, *, request, user_id, path, session_id, agent_type=None,
@@ -325,6 +352,9 @@ def _bind_file_api_session(request: Request, session_id: str) -> None:
     sid = str(session_id or "").strip()
     if sid:
         request.state.agentos_session_id = sid
+        operation = current_request_trace()
+        if operation is not None and operation.channel == "file-api":
+            operation.set_attribute("session_id", sid)
 
 
 def _file_api_ids(request: Request) -> tuple[str, str]:
@@ -344,9 +374,19 @@ def _incoming_trace_context(request: Request) -> dict[str, str]:
     return trace_context_from_headers(request.headers)
 
 
+def _is_directory_setup(request: Request) -> bool:
+    """Match unscoped workspace initialization, preserving normal mkdir."""
+    path = request.scope["path"]
+    if request.method == "GET" and path == f"{FILE_API_PREFIX}/list-files":
+        return not request.query_params.get("session_id") and "recursive" not in request.query_params
+    if request.method == "POST" and path == f"{FILE_API_PREFIX}/mkdir":
+        return not request.query_params.get("session_id") and request.query_params.get("recursive") == "true"
+    return False
+
+
 @asynccontextmanager
 async def _bind_file_api_request_trace(request: Request):
-    """Continue a caller trace for file-api HTTP requests.
+    """Bind one entry for all transfers belonging to a file request.
 
     The file upload path creates the user sandbox, so the request trace must be
     bound before the route handler runs.  ``start_request_trace`` gives
@@ -357,9 +397,6 @@ async def _bind_file_api_request_trace(request: Request):
         yield existing
         return
     carrier = _incoming_trace_context(request)
-    if not carrier:
-        yield None
-        return
     operation = start_request_trace(
         str(request.headers.get("x-request-id") or "").strip()
         or f"file-api-{uuid.uuid4().hex}",
@@ -368,18 +405,17 @@ async def _bind_file_api_request_trace(request: Request):
         connection_id=_request_remote(request),
         user_id=_header_user_id(request),
         trace_context=carrier,
+        control_plane=not carrier and _is_directory_setup(request),
     )
     if operation is None:
         yield None
         return
+    operation.set_attribute("http.request.method", request.method)
     with bind_request_trace(operation):
         try:
             yield operation
         except BaseException as exc:
-            operation.record_outcome(
-                "timeout" if isinstance(exc, TimeoutError) else "failed",
-                reason="file_api_exception",
-            )
+            operation.record_outcome(_file_exception_outcome(exc), reason="file_api_exception")
             raise
         finally:
             operation.complete()
@@ -404,8 +440,24 @@ class _FileApiTraceMiddleware:
             await self.app(scope, receive, send)
             return
         request = Request(scope, receive)
-        async with _bind_file_api_request_trace(request):
-            await self.app(scope, receive, send)
+        async with _bind_file_api_request_trace(request) as operation:
+            if operation is None or operation.channel != "file-api":
+                await self.app(scope, receive, send)
+                return
+
+            async def send_traced(message):
+                if message["type"] == "http.response.start":
+                    status = message["status"]
+                    operation.set_attribute("http.response.status_code", status)
+                    route = getattr(scope.get("route"), "path", None)
+                    if route:
+                        operation.set_attribute("http.route", route)
+                    if status >= 400:
+                        outcome = "timeout" if status in (408, 504) else "failed"
+                        operation.record_outcome(outcome, reason="file_api_http_error")
+                await send(message)
+
+            await self.app(scope, receive, send_traced)
 
 
 _FILE_API_DONE_KEYS = (
@@ -631,6 +683,7 @@ async def serve_verified_download(
             code="BAD_REQUEST",
             status_code=400,
         )
+    _bind_file_api_session(request, session_id_value)
     agent_client = getattr(channel, "agent_client", None)
 
     async def _verified_chunk(
@@ -775,7 +828,7 @@ async def serve_file_chunks(
             yield data
             offset += len(data)
 
-    return StreamingResponse(
+    return _FileStreamingResponse(
         _stream_verified_download(),
         status_code=status_code,
         media_type=mime_type,
@@ -1024,6 +1077,7 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
             return _error_json(error="invalid_download_token", code="BAD_REQUEST", status_code=400)
 
         file_path, session_id = location
+        _bind_file_api_session(request, session_id)
         try:
             if getattr(client, 'native_file_streaming', False) is True:
                 return await _native_file_response(
@@ -1216,6 +1270,13 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
                 logger.exception("[file-api/upload] failed for %s: %s", filename, exc)
                 errors.append({"filename": filename, "error": str(exc)})
 
+        # The multipart protocol reports per-file errors inside a 200 response.
+        operation = current_request_trace()
+        if operation is not None and operation.channel == "file-api":
+            operation.set_attribute("file.upload.succeeded", len(ok_files))
+            operation.set_attribute("file.upload.failed", len(errors))
+            if errors:
+                operation.record_outcome("incomplete" if ok_files else "failed", reason="file_upload_errors")
         return JSONResponse({"ok": True, "files": ok_files, "errors": errors})
 
     @app.post(f"{prefix}/file-content")

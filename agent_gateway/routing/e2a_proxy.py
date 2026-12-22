@@ -33,7 +33,9 @@ from typing import Any
 from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import ReqMethod
 from agent_gateway.common.request_identity import apply_routing_metadata
-from agent_gateway.telemetry import bind_request_trace, current_request_trace, ensure_request_trace, start_request_trace
+from agent_gateway.telemetry import (
+    bind_request_trace, current_request_trace, ensure_request_trace, is_control_plane_action, start_request_trace,
+)
 from agent_gateway.trace_context import trace_context_from_headers
 from agent_gateway.routing.agent_client import DuplicateRequestIdError
 from agent_gateway.routing.agent_request_timeout import (
@@ -96,7 +98,7 @@ def is_legacy_shared_directory_client(agent_client: Any) -> bool:
 @contextmanager
 def _bind_proxy_request_trace(
     channel: Any, ws: Any, request_id: str, method: str,
-    session_id: str | None, user_id: str | None,
+    session_id: str | None, user_id: str | None, *, params: dict | None = None,
 ):
     """Reuse the incoming user operation, or own a standalone proxy operation."""
     owned = False
@@ -108,7 +110,7 @@ def _bind_proxy_request_trace(
         operation = start_request_trace(
             request_id, method, channel=channel.channel_id, connection_id=str(id(ws)),
             session_id=session_id or "", user_id=user_id or "",
-            trace_context=carrier or None,
+            trace_context=carrier or None, control_plane=is_control_plane_action(method, params),
         )
         if operation is not None:
             track = getattr(channel, "_track_request_trace", None)
@@ -186,7 +188,7 @@ async def proxy_unary_request(
         True 表示已向通道回写响应（调用方无需再 send_response）。
     """
     with _bind_proxy_request_trace(
-        channel, ws, req_id, req_method.value, session_id, user_id,
+        channel, ws, req_id, req_method.value, session_id, user_id, params=params,
     ) as operation:
         if _agent_unavailable(agent_client):
             if operation is not None:
