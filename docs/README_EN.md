@@ -32,6 +32,7 @@ This documentation covers installation, usage, reference, and design for Agent G
 | [cli-and-environment](en/reference/cli-and-environment.md) | CLI options, environment variables, config file, runtime directories, and exit behavior |
 | [logging](en/reference/logging.md) | Log files, level configuration, and the hot-path logging contract |
 | [e2a-protocol](en/reference/e2a-protocol.md) | E2A request/response protocol between the gateway and AgentServer |
+| [web-slash-commands](en/reference/web-slash-commands.md) | Slash-command HTTP API: enterprise catalog filtering, execution gate, and async compact contract |
 
 ## Explanation
 
@@ -51,6 +52,7 @@ This documentation covers installation, usage, reference, and design for Agent G
 - [命令行与环境变量](zh/reference/cli-and-environment.md)
 - [日志参考](zh/reference/logging.md)
 - [E2A 协议](zh/reference/e2a-protocol.md)
+- [Gateway Web API（中文权威）](zh/reference/gateway-web-api.md)
 - [架构说明](zh/explanation/architecture.md)
 - [认证与鉴权说明](zh/explanation/authentication.md)
 
