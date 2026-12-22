@@ -171,11 +171,19 @@ async def test_supplement_still_synthesizes_true() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("work_stopped", "success", "expected_busy"),
-    [(True, True, False), (False, False, True), (False, True, True)],
+    [
+        (True, True, False),
+        # Work confirmed stopped clears busy even when the pause request failed.
+        (True, False, False),
+        (False, False, True),
+        (False, True, True),
+    ],
 )
 async def test_team_structured_pause_result_updates_web_busy_state(
     work_stopped, success, expected_busy,
 ) -> None:
+    """``work_stopped`` decides busy before ``success``: it always clears busy
+    when True; when False, a failed pause keeps busy and anything else sets it."""
     channel = _make_channel()
     channel._session_busy[SESSION_ID] = True
     calls = await _capture_broadcast(channel)
