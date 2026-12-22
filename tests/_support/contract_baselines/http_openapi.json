@@ -1016,6 +1016,26 @@
         ]
       }
     },
+    "/api/v1/commands": {
+      "get": {
+        "description": "命令候选清单（企业版按 Agent 模板配置过滤）",
+        "operationId": "webhttp_commands_list_GET__commands_api_v1_commands_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "命令候选清单（企业版按 Agent 模板配置过滤）",
+        "tags": [
+          "commands"
+        ]
+      }
+    },
     "/api/v1/config": {
       "get": {
         "description": "读配置（企业只读；写权威在 Claw Manager）",
@@ -4464,6 +4484,74 @@
         "summary": "重命名会话素材",
         "tags": [
           "files"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/commands/compact": {
+      "post": {
+        "description": "提交上下文压缩任务",
+        "operationId": "webhttp_command_compact_POST__sessions__session_id__commands_compact_api_v1_sessions__session_id__commands_compact_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "提交上下文压缩任务",
+        "tags": [
+          "commands"
+        ]
+      }
+    },
+    "/api/v1/sessions/{session_id}/commands/compact/{operation_id}": {
+      "get": {
+        "description": "查询压缩任务状态",
+        "operationId": "webhttp_command_compact_status_GET__sessions__session_id__commands_compact__operation_id__api_v1_sessions__session_id__commands_compact__operation_id__get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "查询压缩任务状态",
+        "tags": [
+          "commands"
         ]
       }
     },

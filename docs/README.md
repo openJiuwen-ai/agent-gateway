@@ -52,6 +52,7 @@
 - [CLI and environment (EN)](en/reference/cli-and-environment.md)
 - [Logging (EN)](en/reference/logging.md)
 - [E2A protocol (EN)](en/reference/e2a-protocol.md)
+- [Web Slash Command API (EN)](en/reference/web-slash-commands.md)
 - [Architecture (EN)](en/explanation/architecture.md)
 - [Authentication (EN)](en/explanation/authentication.md)
 
