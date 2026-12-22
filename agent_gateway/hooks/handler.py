@@ -1,17 +1,73 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 
-"""GatewayHookHandler —— 在 Gateway 层执行 session / 生命周期类 hooks."""
+"""Gateway 层的 hooks 查询与会话生命周期处理。"""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from agent_gateway.common.hooks_config import HookEvent, HooksConfig
+from agent_gateway.common.hooks_config import (
+    HookEvent,
+    HooksConfig,
+    load_hooks_config,
+    merge_hook_summaries,
+)
 from agent_gateway.hooks.executor import HookExecutor, HookOutcome
+from agent_gateway.routing.route_binding import resolve_handler_ref
 
 logger = logging.getLogger(__name__)
+
+
+def make_hooks_list_handler(
+    channel: Any,
+    agent_client: Any,
+) -> Callable[..., Awaitable[None]]:
+    """Use the identity supplied by the Web/TUI dispatcher and resolve the client per request."""
+    async def handle(
+        ws: Any,
+        req_id: str,
+        params: dict[str, Any],
+        session_id: str | None,
+        user_id: str | None = None,
+    ) -> None:
+        from e2a.message import ReqMethod
+
+        from agent_gateway.routing.e2a_proxy import fetch_agent_unary
+
+        try:
+            gateway_hooks = load_hooks_config()
+            gateway_summary = gateway_hooks.get_event_summary()
+        except Exception as exc:  # noqa: BLE001
+            await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
+            return
+
+        ok, agent_payload = await fetch_agent_unary(
+            agent_client=resolve_handler_ref(agent_client),
+            req_method=ReqMethod.HOOKS_LIST,
+            params={},
+            session_id=session_id,
+            user_id=user_id,
+            channel_id=channel.channel_id,
+            label="hooks.list",
+        )
+        if not ok or not isinstance(agent_payload, dict):
+            agent_payload = {}
+            ok = False
+        events = agent_payload.get("events")
+        payload = merge_hook_summaries(
+            gateway_summary=gateway_summary,
+            agent_summary=events if isinstance(events, list) else [],
+            gateway_disable_all_hooks=gateway_hooks.disable_all_hooks,
+            agent_disable_all_hooks=bool(agent_payload.get("disable_all_hooks", False)),
+            degraded=not ok,
+        )
+        payload["source"] = "merged" if ok else "gateway"
+        await channel.send_response(ws, req_id, ok=True, payload=payload)
+
+    return handle
 
 
 class GatewayHookHandler:
