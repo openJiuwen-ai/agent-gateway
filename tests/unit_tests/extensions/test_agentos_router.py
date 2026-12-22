@@ -284,6 +284,7 @@ class FakeRegistryClient:
     def __init__(self) -> None:
         self.registered: list[AgentInfo] = []
         self.unregistered: list[dict[str, str]] = []
+        self.unregistered_expected: list[str] = []
         self.updated_instances: list[dict] = []
         self.image_lookups = 0
         self.list_user_images_calls: list[str] = []
@@ -341,7 +342,9 @@ class FakeRegistryClient:
         *,
         user_id: str | None = None,
         agent_type: str | None = None,
+        expected_instance_id: str = "",
     ) -> None:
+        self.unregistered_expected.append(str(expected_instance_id or ""))
         self.unregistered.append(
             {
                 "agent_id": str(agent_id or ""),
