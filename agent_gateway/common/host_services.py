@@ -9,22 +9,15 @@ discover a Server/Gateway singleton.
 
 from __future__ import annotations
 
-import inspect
 import threading
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-RuntimePushHandler = Callable[
-    [dict[str, Any]],
-    Awaitable[bool | None] | bool | None,
-]
 RuntimeWakeHandler = Callable[[Any], Awaitable[None]]
 RuntimeXiaoyiChannelProvider = Callable[[str], Any]
 
-_runtime_push_handler: RuntimePushHandler | None = None
 _runtime_wake_handler: RuntimeWakeHandler | None = None
 _runtime_xiaoyi_channel_provider: RuntimeXiaoyiChannelProvider | None = None
-_runtime_push_handlers: list[RuntimePushHandler] = []
 _runtime_wake_handlers: list[RuntimeWakeHandler] = []
 _runtime_xiaoyi_channel_providers: list[RuntimeXiaoyiChannelProvider] = []
 _runtime_host_handlers_lock = threading.RLock()
@@ -47,48 +40,6 @@ def _remove_handler_owner(handlers: list[Any], handler: Any) -> None:
         if matches:
             handlers.pop(index)
             return
-
-
-def install_runtime_push_handler(
-    handler: RuntimePushHandler,
-) -> RuntimePushHandler | None:
-    """Install a host-owned push handler and return the previous handler."""
-    global _runtime_push_handler
-
-    with _runtime_host_handlers_lock:
-        previous = _runtime_push_handler
-        if not _runtime_push_handlers and previous is not None:
-            _runtime_push_handlers.append(previous)
-        _runtime_push_handlers.append(handler)
-        _runtime_push_handler = handler
-        return previous
-
-
-def restore_runtime_push_handler(
-    handler: RuntimePushHandler,
-    previous: RuntimePushHandler | None,
-) -> None:
-    """Remove one push owner and activate the newest remaining owner."""
-    global _runtime_push_handler
-
-    _ = previous  # retained for source/API compatibility
-    with _runtime_host_handlers_lock:
-        _remove_handler_owner(_runtime_push_handlers, handler)
-        _runtime_push_handler = (
-            _runtime_push_handlers[-1] if _runtime_push_handlers else None
-        )
-
-
-async def send_runtime_push(message: dict[str, Any]) -> bool:
-    """Send through the optional host adapter; return False when unavailable."""
-    with _runtime_host_handlers_lock:
-        handler = _runtime_push_handler
-    if handler is None:
-        return False
-    result = handler(message)
-    if inspect.isawaitable(result):
-        result = await result
-    return result if isinstance(result, bool) else True
 
 
 def install_runtime_wake_handler(
@@ -161,15 +112,11 @@ def get_runtime_xiaoyi_channel(channel_id: str = "xiaoyi") -> Any:
 
 
 __all__ = [
-    "RuntimePushHandler",
     "RuntimeWakeHandler",
     "RuntimeXiaoyiChannelProvider",
     "get_runtime_xiaoyi_channel",
     "install_runtime_wake_handler",
-    "install_runtime_push_handler",
     "install_runtime_xiaoyi_channel_provider",
     "restore_runtime_wake_handler",
-    "restore_runtime_push_handler",
     "restore_runtime_xiaoyi_channel_provider",
-    "send_runtime_push",
 ]
