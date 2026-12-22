@@ -27,6 +27,7 @@ generated: true
 | [message_handler](#module-message_handler) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
+| [startup](#module-startup) |
 
 <a id="module-channel_manager"></a>
 
@@ -58,6 +59,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [S_01_harmonyos-compatibility](common/S_01_harmonyos-compatibility.md) | S | Gateway 鸿蒙沙箱启动兼容性规约 | zhuyutong | — |
 | [S_01_processing-status-dedup](message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
 
 <a id="module-cron"></a>
@@ -132,3 +134,11 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [S_02_adx-managed-client](southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
+
+<a id="module-startup"></a>
+
+## startup
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [S_01_harmonyos-compatibility](common/S_01_harmonyos-compatibility.md) | S | Gateway 鸿蒙沙箱启动兼容性规约 | zhuyutong | — |
