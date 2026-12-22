@@ -128,10 +128,12 @@ def test_a_malformed_directory_does_not_interrupt_startup(data_dir, capsys, inva
 
 def test_the_settings_are_read_once_until_the_caches_are_forgotten(data_dir) -> None:
     config = paths.get_config_file()
-    _write(config, "  level: INFO\n")
+    _write(config, '  unified_dir: "bad\\0path"\n')
     assert paths.get_logs_dir() == data_dir / "logs"
 
-    _write(config, '  level: INFO\n  unified_dir: "elsewhere"\n')
+    config.write_text('logging:\n  unified_dir: "elsewhere"\n', encoding="utf-8")
+    assert paths.get_logs_dir() == data_dir / "logs"
+
     paths._forget_log_dirs()
     assert paths.get_logs_dir() == data_dir / "elsewhere"
 
@@ -176,7 +178,7 @@ def test_saving_a_level_keeps_the_directory_written_in_the_section_of_the_same_n
 
 
 @pytest.mark.parametrize("use_repository", [False, True], ids=["direct-yaml", "yaml-repository"])
-async def test_saving_server_levels_keeps_their_location_and_reloads_them(data_dir, monkeypatch, use_repository) -> None:
+async def test_saving_yaml_levels_keeps_their_location_and_reloads_them(data_dir, monkeypatch, use_repository) -> None:
     from agent_gateway.common import config as gateway_config
     from agent_gateway.config.logging import LoggingConfigRepository, YamlSectionCodec, access
     from agent_gateway.storage import FileLayout, FilePersistentBackend, StoreLayout, StoreRegistry
@@ -184,10 +186,12 @@ async def test_saving_server_levels_keeps_their_location_and_reloads_them(data_d
     config = paths.get_config_file()
     _write(config, (
         "  level: INFO\n"
+        "  harness: WARNING\n"
         "  server:\n    dir: server-logs\n    agent_server: WARNING\n    permissions: ERROR\n"
         "  gateway:\n    dir: gateway-logs\n    gateway: WARNING\n"
     ))
     monkeypatch.setattr(gateway_config, "CONFIG_YAML_PATH", config)
+    monkeypatch.setattr(gateway_config, "get_config_file", lambda: config)
     monkeypatch.setattr(logging_setup, "get_config_file", lambda: config)
     monkeypatch.setattr(access, "_repo", None)
     if use_repository:
@@ -209,6 +213,8 @@ async def test_saving_server_levels_keeps_their_location_and_reloads_them(data_d
                 "agent_server": "ERROR", "permissions": "DEBUG", "gateway": "INFO",
             })
             assert permissions_log.level == logging.DEBUG
+            assert (await access.get_logging_body_in_config())["harness"] == "WARNING"
+            await access.merge_logging_levels_in_config({"harness": "DEBUG"})
         finally:
             root.removeHandler(permissions_log)
             root.setLevel(old_level)
@@ -216,8 +222,10 @@ async def test_saving_server_levels_keeps_their_location_and_reloads_them(data_d
     saved = paths.parse_logging_section(config.read_text(encoding="utf-8"))
     assert saved == {
         "level": "INFO",
+        "harness": "DEBUG",
         "server": {"dir": "server-logs", "agent_server": "ERROR", "permissions": "DEBUG"},
         "gateway": {"dir": "gateway-logs", "gateway": "INFO"},
     }
+    assert await access.get_logging_body_in_config() == saved
     levels = logging_setup._resolve_logging_levels(None)
     assert (levels.agent_server, levels.permissions, levels.gateway) == (logging.ERROR, logging.DEBUG, logging.INFO)

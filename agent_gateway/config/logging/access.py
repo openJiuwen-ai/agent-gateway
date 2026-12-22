@@ -12,6 +12,7 @@ from e2a.logging_config import (
 
 from agent_gateway.config.logging.repository import (
     YAML_LOGGING_LEVEL_FIELDS,
+    YAML_LOGGING_STORED_FIELDS,
     LoggingConfigRepository,
     merge_yaml_logging_levels,
 )
@@ -49,7 +50,7 @@ def _legacy_persist_logging_levels(updates: dict[str, Any]) -> bool:
     cleaned = {
         key: value
         for key, value in updates.items()
-        if key in YAML_LOGGING_LEVEL_FIELDS and value is not None
+        if key in YAML_LOGGING_STORED_FIELDS and value is not None
     }
     if not cleaned:
         return False

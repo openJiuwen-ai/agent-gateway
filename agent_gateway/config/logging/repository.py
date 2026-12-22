@@ -16,11 +16,11 @@ from agent_gateway.config.section import (
 )
 from agent_gateway.storage.protocols.persistent import PersistentStore
 
-# 只入库。不进入 update_gateway_log_levels，避免被根 logger 的 min() 纳入。
+# The enterprise AgentServer reads the stored harness level at startup.
 HARNESS_LOG_LEVEL_FIELD = "harness"
 LOGGING_STORED_FIELDS = LOGGING_LEVEL_FIELDS + (HARNESS_LOG_LEVEL_FIELD,)
-# The enterprise logging_config row follows the E2A field list. YAML also accepts permissions.
 YAML_LOGGING_LEVEL_FIELDS = LOGGING_LEVEL_FIELDS + ("permissions",)
+YAML_LOGGING_STORED_FIELDS = YAML_LOGGING_LEVEL_FIELDS + (HARNESS_LOG_LEVEL_FIELD,)
 LOGGING_CONFIG_STORE_NAME = "logging_config"
 
 
@@ -60,10 +60,7 @@ class LoggingConfigRepository(SectionDocumentRepository):
         )
 
     async def merge_levels(self, updates: dict[str, Any]) -> SectionDocument:
-        fields = (
-            YAML_LOGGING_LEVEL_FIELDS + (HARNESS_LOG_LEVEL_FIELD,)
-            if self.stores_yaml else LOGGING_STORED_FIELDS
-        )
+        fields = YAML_LOGGING_STORED_FIELDS if self.stores_yaml else LOGGING_STORED_FIELDS
         cleaned = {
             key: value
             for key, value in updates.items()

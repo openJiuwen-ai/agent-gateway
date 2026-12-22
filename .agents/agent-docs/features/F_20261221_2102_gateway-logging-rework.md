@@ -84,5 +84,7 @@ design_note: 网关与 JiuwenSwarm 使用相同的服务日志目录和消息关
 
 验证覆盖网关启动、文件输出和日志关联。完整的 AgentServer 联调、Linux 文件权限、macOS 和 AgentOS 部署尚待验证。
 
+2026-12-22 复查 PR #1135 时，复现了直接写 YAML 的路径会忽略显式传入的 `harness` 更新。两条 YAML 写入路径现在使用同一份保存字段表，回归验证都能将 `harness` 从 `WARNING` 更新为 `DEBUG` 并回读。无效日志目录回退后，修正配置需在进程重新加载时生效。Windows 上的配置和日志定向回归共 47 项通过，5 项 Linux 权限测试跳过。
+
 - [中文日志参考](../../../docs/zh/reference/logging.md)
 - [English logging reference](../../../docs/en/reference/logging.md)
