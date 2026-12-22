@@ -530,6 +530,12 @@ class MessageHandler(ABC):
         # reading at ps{false} before it sees chat.interrupt_result (issue 8378).
         self._pause_result_pending: dict[str, set[str]] = {}
         self._deferred_pause_pushes: dict[str, list[dict[str, Any]]] = {}
+        # session_id -> monotonically increasing sequence of session-owning
+        # work registrations. A pause result window snapshots this sequence so
+        # pre-existing unary chats or other consumers that pause does not cancel
+        # are not mistaken for a newer round superseding the pause terminal.
+        self._session_work_seq: dict[str, int] = {}
+        self._pause_result_work_baseline: dict[str, int] = {}
         self._evolution_approval = EvolutionApprovalCoordinator()
         self._session_last_user_query: dict[str, str] = {}
         # session_id -> 最近一次人类发起请求的 (channel_id, member_name)。
@@ -1183,6 +1189,8 @@ class MessageHandler(ABC):
             return
         self._session_last_user_query.pop(sid, None)
         self._session_last_originator.pop(sid, None)
+        self._session_work_seq.pop(sid, None)
+        self._pause_result_work_baseline.pop(sid, None)
 
     def _attach_original_request_to_ask_user_answer(self, msg: "Message") -> "Message":
         if not isinstance(msg.params, dict):
@@ -1877,6 +1885,16 @@ class MessageHandler(ABC):
                     await channel.finish_chat_sse(outbound_id, session_id)
         return had_active_work
 
+    def _note_session_work_registered(self, session_id: str | None) -> None:
+        """Advance the session work sequence after registering owning work."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        seq = getattr(self, "_session_work_seq", None)
+        if seq is None:
+            seq = self._session_work_seq = {}
+        seq[sid] = seq.get(sid, 0) + 1
+
     def _begin_pause_result_window(
         self, session_id: str | None, request_id: str,
     ) -> str:
@@ -1887,17 +1905,26 @@ class MessageHandler(ABC):
         pending = getattr(self, "_pause_result_pending", None)
         if pending is None:
             pending = self._pause_result_pending = {}
+        if sid not in pending:
+            baseline = getattr(self, "_pause_result_work_baseline", None)
+            if baseline is None:
+                baseline = self._pause_result_work_baseline = {}
+            seq = getattr(self, "_session_work_seq", None) or {}
+            baseline.setdefault(sid, seq.get(sid, 0))
         pending.setdefault(sid, set()).add(request_id)
         return sid
 
     def _pause_result_window_superseded(
         self, session_id: str, *, check_busy: bool = True,
+        work_baseline: int | None = None,
     ) -> bool:
         """Whether a newer pause or active round owns the session now.
 
         ``check_busy`` is disabled for directed or refused pauses: those
         requests intentionally leave existing stream consumers alive, so an
         active stream is not evidence that the deferred completion is stale.
+        ``work_baseline`` narrows the active-round check to session-owning work
+        registered after the pause result window opened.
         """
         pending_pauses = getattr(self, "_pending_team_pauses", None) or {}
         current_pause = pending_pauses.get(session_id)
@@ -1905,6 +1932,9 @@ class MessageHandler(ABC):
             return True
         if not check_busy:
             return False
+        if work_baseline is not None:
+            seq = getattr(self, "_session_work_seq", None) or {}
+            return seq.get(session_id, 0) > work_baseline
         return self._session_has_streams_blocking_processing_false(session_id)
 
     async def _end_pause_result_window(
@@ -1918,12 +1948,16 @@ class MessageHandler(ABC):
             lock = self._server_push_lock = asyncio.Lock()
         async with lock:
             pending = getattr(self, "_pause_result_pending", None)
+            work_baseline = None
             if pending:
                 request_ids = pending.get(session_id)
                 if request_ids is not None:
                     request_ids.discard(request_id)
                     if not request_ids:
                         pending.pop(session_id, None)
+                        baseline = getattr(self, "_pause_result_work_baseline", None)
+                        if baseline is not None:
+                            work_baseline = baseline.pop(session_id, None)
             if pending and session_id in pending:
                 return
             deferred = getattr(self, "_deferred_pause_pushes", None)
@@ -1932,14 +1966,18 @@ class MessageHandler(ABC):
             wires = deferred.pop(session_id, [])
             if not wires:
                 return
-            if self._pause_result_window_superseded(session_id, check_busy=check_busy):
+            if self._pause_result_window_superseded(
+                session_id, check_busy=check_busy, work_baseline=work_baseline,
+            ):
                 logger.info(
                     "[MessageHandler] dropped stale deferred pause completion pushes: "
                     "session_id=%s count=%d", session_id, len(wires),
                 )
                 return
             for index, wire in enumerate(wires):
-                if self._pause_result_window_superseded(session_id, check_busy=check_busy):
+                if self._pause_result_window_superseded(
+                    session_id, check_busy=check_busy, work_baseline=work_baseline,
+                ):
                     logger.info(
                         "[MessageHandler] dropped remaining stale deferred pause pushes: "
                         "session_id=%s dropped=%d", session_id, len(wires) - index,
@@ -6113,6 +6151,7 @@ class MessageHandler(ABC):
         self._non_stream_chat_messages[rid] = msg
         if msg.session_id and not self._expert_stream_route(msg.params):
             self._pending_team_pauses.pop(msg.session_id, None)
+            self._note_session_work_registered(msg.session_id)
         operation = get_message_trace(msg)
         if operation is not None:
             operation.accepted = True
@@ -7289,6 +7328,7 @@ class MessageHandler(ABC):
         self._stream_methods[rid] = str(getattr(env.method, "value", env.method))
         if session_id and self._stream_owns_session_work(rid):
             self._pending_team_pauses.pop(session_id, None)
+            self._note_session_work_registered(session_id)
         self._stream_modes[rid] = (env.params or {}).get("mode", "plan")
         self._stream_tasks[rid] = task
         self._stream_channels[rid] = env.channel
@@ -7922,6 +7962,8 @@ class MessageHandler(ABC):
         # 该流程后续读到空串，反而改变行为，收益与风险不成比例。
         self._pause_result_pending.clear()
         self._deferred_pause_pushes.clear()
+        self._session_work_seq.clear()
+        self._pause_result_work_baseline.clear()
 
         # 取消转发循环
         if self._forward_task is not None:

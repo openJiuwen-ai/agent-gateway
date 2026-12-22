@@ -1159,14 +1159,51 @@ async def test_stale_deferred_pause_completion_is_dropped_when_new_pause_takes_o
 
 
 @pytest.mark.asyncio
-async def test_stale_deferred_pause_completion_is_dropped_when_new_round_is_active(gateway):
+async def test_deferred_pause_completion_flushes_with_preexisting_unary_chat(gateway):
+    """A pause-neighbor unary chat existing before the window is not a new round."""
     handler, _client = gateway
-    handler._session_has_streams_blocking_processing_false = (
-        lambda session_id, **kwargs: True
+    old_unary = Message(
+        id="unary-old", type="req", channel_id="web", session_id=SESSION_ID,
+        req_method=ReqMethod.CHAT_SEND, is_stream=False, timestamp=0, ok=True,
+        params={"query": "old", "mode": TEAM_MODE},
+        metadata={"ws_id": "ws-5448"},
     )
+    handler._non_stream_chat_messages["unary-old"] = old_unary
+    assert handler._session_has_streams_blocking_processing_false(SESSION_ID) is True
+
+    handler._begin_pause_result_window(SESSION_ID, "pause-req-unary")
+    await handler._handle_agent_server_push(_pause_completion_wire())
+    assert len(handler._deferred_pause_pushes[SESSION_ID]) == 1
+
+    await handler._end_pause_result_window(SESSION_ID, "pause-req-unary")
+
+    frame = await handler.consume_robot_messages(timeout=0.2)
+    assert frame is not None
+    assert frame.payload["event_type"] == "chat.processing_status"
+    assert frame.payload["is_processing"] is False
+    assert not handler._deferred_pause_pushes
+
+
+@pytest.mark.asyncio
+async def test_stale_deferred_pause_completion_is_dropped_when_new_round_registers(gateway):
+    handler, _client = gateway
     handler._begin_pause_result_window(SESSION_ID, "pause-req-active")
     await handler._handle_agent_server_push(_pause_completion_wire())
     assert len(handler._deferred_pause_pushes[SESSION_ID]) == 1
+
+    env = handler.message_to_e2a(team_chat_send("new-round"))
+    registered_rid = env.request_id or "new-round"
+    dummy_task = asyncio.create_task(asyncio.sleep(10))
+    try:
+        handler._register_stream_consumer(
+            env, SESSION_ID, dummy_task,
+            metadata={"ws_id": "ws-5448"}, app_id="", emit_processing_status=True,
+        )
+        assert handler._session_has_streams_blocking_processing_false(SESSION_ID) is True
+    finally:
+        handler._pop_stream_tracking(registered_rid)
+        dummy_task.cancel()
+        await asyncio.gather(dummy_task, return_exceptions=True)
 
     await handler._end_pause_result_window(SESSION_ID, "pause-req-active")
 
