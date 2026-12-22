@@ -506,9 +506,13 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     store = object()
     monkeypatch.setattr(cron, 'create_gateway_cron_store', AsyncMock(return_value=store))
     monkeypatch.setattr(model_migration, 'migrate_legacy_cron_selections', AsyncMock())
-    scheduler = SimpleNamespace(set_credential_access=Mock(), start=AsyncMock())
+    scheduler = SimpleNamespace(set_credential_access=Mock(), attach_archive=Mock(), start=AsyncMock())
     scheduler_factory = Mock(return_value=scheduler)
     monkeypatch.setattr(cron, 'CronSchedulerService', scheduler_factory)
+    # 运行记录的归档组件在装配时创建一次，并接到调度器上。
+    from agent_gateway import archive as archive_package
+    archive = object()
+    monkeypatch.setattr(archive_package, 'create_archive_service', Mock(return_value=archive))
     controller = SimpleNamespace(set_credential_access=Mock(), set_on_channels_changed=Mock(), bind_agent_client=Mock(), bind_startup_waiter=Mock())
     monkeypatch.setattr(cron.CronController, 'get_instance', Mock(return_value=controller))
     monkeypatch.setattr(external_providers, 'register', Mock())
@@ -553,6 +557,8 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         assert events.index('credentials.bound') < events.index('forwarding')
         assert value.session_login_bindings._auth_service_provider is value.auth_service_provider
         scheduler.set_credential_access.assert_called_once_with(value.credential_access)
+        archive_package.create_archive_service.assert_called_once_with()
+        scheduler.attach_archive.assert_called_once_with(archive)
         controller.set_credential_access.assert_called_once_with(value.credential_access)
         handler.set_credential_access.assert_called_once_with(value.credential_access)
         assert value.credential_update_sink._message_handler is handler
