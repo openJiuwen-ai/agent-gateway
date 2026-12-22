@@ -951,6 +951,19 @@ async def test_ws_entry_runs_upload_gate(monkeypatch: pytest.MonkeyPatch) -> Non
     assert send_response.await_args.kwargs["code"] == "SKILL_UPLOAD_NOT_APPROVED"
 
 
+@pytest.mark.parametrize(
+    ("path", "method"),
+    [
+        ("/skills/actions/upload-stage", "skills.upload.stage"),
+        ("/skills/actions/upload-finalize", "skills.upload.finalize"),
+    ],
+)
+def test_upload_http_routes_map_to_protocol_methods(path: str, method: str) -> None:
+    from agent_gateway.channel_manager.web.http_routes.mapped import MAPPED_ROUTES
+
+    assert [(r.http_method, r.rpc_method) for r in MAPPED_ROUTES if r.path == path] == [("POST", method)]
+
+
 def test_upload_methods_are_forwarded_to_agentserver() -> None:
     from agent_gateway.channel_manager.web.app_web_handlers import (
         _FORWARD_NO_LOCAL_HANDLER_METHODS,
