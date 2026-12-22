@@ -15,7 +15,6 @@ import os
 import re
 import ssl
 import time
-import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional
 from urllib.parse import urlparse
@@ -2087,30 +2086,6 @@ class XiaoyiChannel(BaseChannel):
         async with lock:
             await ws.send(data)
 
-    async def send_agent_response_to_all(
-            self, session_id: str, task_id: str, response: dict[str, Any]
-    ) -> None:
-        """向所有活跃 WebSocket 连接发送预构建的 agent_response 消息.
-
-        Args:
-            session_id: 会话 ID
-            task_id: 任务 ID
-            response: 已包含 msgType、agentId 等字段的完整消息体
-        """
-        sent = False
-        for url_key in list(self._ws_connections.keys()):
-            try:
-                await self._safe_ws_send(url_key, response)
-                sent = True
-            except Exception as e:
-                logger.warning(
-                    "XiaoyiChannel send_agent_response_to_all 失败 (%s): %s",
-                    url_key,
-                    e,
-                )
-        if not sent:
-            raise RuntimeError("发送文件消息失败，WebSocket 未连接")
-
     def _clear_task_timeout(self, session_id: str) -> None:
         """清除任务超时任务."""
         if session_id in self._task_timeout_tasks:
@@ -2151,65 +2126,6 @@ class XiaoyiChannel(BaseChannel):
         except Exception as e:
             logger.error(f"[PUSH] Error sending push: {e}")
             return False
-
-    async def send_xiaoyi_phone_tools_command(
-            self,
-            session_id: str,
-            task_id: str,
-            message_id: str,
-            command: dict[str, Any],
-    ) -> bool:
-        """发送 Command 指令到手机端（A2A artifact-update 格式）.
-
-        Args:
-            session_id: 会话 ID
-            task_id: 任务 ID
-            message_id: 消息 ID（用于 JSON-RPC id）
-            command: Command 数据结构，包含 header 和 payload
-
-        Returns:
-            是否发送成功
-        """
-        response = {
-            "jsonrpc": "2.0",
-            "id": message_id,
-            "result": {
-                "taskId": task_id,
-                "kind": "artifact-update",
-                "append": False,
-                "lastChunk": True,
-                "final": False,
-                "artifact": {
-                    "artifactId": str(uuid.uuid4()),
-                    "parts": [{"kind": "data", "data": {"commands": [command]}}],
-                },
-            },
-        }
-
-        # OutboundWebSocketMessage：msgType/agentId/sessionId/taskId/msgDetail（msgDetail 为 JSON 字符串）
-        wrapper = {
-            "msgType": "agent_response",
-            "agentId": self.config.agent_id,
-            "sessionId": session_id,
-            "taskId": task_id,
-            "msgDetail": json.dumps(response, ensure_ascii=False),
-        }
-
-        # 发送到所有活跃连接
-        sent = False
-        for url_key, ws in self._ws_connections.items():
-            if ws:
-                try:
-                    await self._safe_ws_send(url_key, wrapper)
-                    intent_name = command.get("payload", {}).get("executeParam", {}).get("intentName") or command.get(
-                        "header", {}
-                    ).get("name", "unknown")
-                    logger.info(f"XiaoyiChannel 发送 command 成功 ({url_key}):intent={intent_name}")
-                    sent = True
-                except Exception as e:
-                    logger.warning(f"XiaoyiChannel 发送 command 失败 ({url_key}): {e}")
-
-        return sent
 
     def _get_a2a_parts(self, message: dict[str, Any]) -> list[dict[str, Any]]:
         """从直连或 Wrapped A2A 消息中取出 message.parts."""
