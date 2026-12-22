@@ -1189,8 +1189,12 @@ class MessageHandler(ABC):
             return
         self._session_last_user_query.pop(sid, None)
         self._session_last_originator.pop(sid, None)
-        self._session_work_seq.pop(sid, None)
-        self._pause_result_work_baseline.pop(sid, None)
+        work_seq = getattr(self, "_session_work_seq", None)
+        if work_seq is not None:
+            work_seq.pop(sid, None)
+        work_baseline = getattr(self, "_pause_result_work_baseline", None)
+        if work_baseline is not None:
+            work_baseline.pop(sid, None)
 
     def _attach_original_request_to_ask_user_answer(self, msg: "Message") -> "Message":
         if not isinstance(msg.params, dict):
