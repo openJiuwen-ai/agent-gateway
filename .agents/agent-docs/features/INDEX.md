@@ -33,6 +33,7 @@ generated: true
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions_v2](#module-extensions_v2) |
+| [heartbeat](#module-heartbeat) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
 | [runtime/cron](#module-runtime-cron) |
@@ -211,6 +212,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
+
+<a id="module-heartbeat"></a>
+
+## heartbeat
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_1312_heartbeat-job-request](F_20261222_1312_heartbeat-job-request.md) | F | Heartbeat 代理统一按任务 ID 组装请求 | mingo007 | 无独立 D：单模块内部去重，保留现有代理接口、请求字段和异常语义。 |
 
 <a id="module-message_handler"></a>
 
