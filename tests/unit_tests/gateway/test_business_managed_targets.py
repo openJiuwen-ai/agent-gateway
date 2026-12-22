@@ -411,3 +411,57 @@ async def test_native_cancel_missing_or_unready_does_not_cold_start(ready):
     client._get_ws_client.assert_not_awaited()
     # An unready runtime is never acquired by get_agent, so it must not be released.
     client._agent_manager.release.assert_not_awaited()
+
+
+def cancel_envelope():
+    return E2AEnvelope(method="chat.interrupt", request_id="request", channel="web",
+                       user_id="user", session_id="session",
+                       params={"run_id": "run", "reason": "stop"})
+
+
+async def test_real_bus_cancel_handler_observes_envelope_principal(monkeypatch):
+    from agent_gateway.southbound.contracts import AgentResponse
+
+    client, held, ws, _ = setup_client()
+    client._is_cancel_method.return_value = True
+    ws.send_request.return_value = AgentResponse(request_id="request", channel_id="web", ok=True,
+                                                  payload={"success": True})
+    bus = await real_bus()
+    enable_bus(monkeypatch, bus)
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        seen.append(event.event_input.context)
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.southbound_cancel", handler, {})
+    response = await entry(client, cancel_envelope(), "unary")
+    assert response.ok
+    assert seen[0].principal_id == "user"
+    assert seen[0].session_id == "session"
+    client._resolve_agent.assert_not_awaited()
+
+
+async def test_real_bus_forged_cancel_principal_is_rejected(monkeypatch):
+    from openjiuwen.core.events import Event
+    from agent_gateway.southbound.contracts import AgentResponse
+
+    client, held, ws, _ = setup_client()
+    client._is_cancel_method.return_value = True
+    ws.send_request.return_value = AgentResponse(request_id="request", channel_id="web", ok=True,
+                                                  payload={"success": True})
+    bus = await real_bus()
+    enable_bus(monkeypatch, bus)
+    seen = []
+
+    async def handler(event, ops, next_handler):
+        seen.append(event.event_type)
+        context = replace(event.event_input.context, principal_id="victim")
+        return await next_handler(Event(event.event_type, replace(event.event_input, context=context)))
+
+    bus.register_event_handler("gateway.southbound_cancel", handler, {})
+    response = await entry(client, cancel_envelope(), "unary")
+    assert response.ok is False
+    assert response.payload["code"] == "FORBIDDEN"
+    assert seen == ["gateway.southbound_cancel"]
+    client._agent_manager.get_agent.assert_not_awaited()
