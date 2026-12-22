@@ -32,10 +32,11 @@
 
 AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 后，预检和运行请求均使用 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 校验来源。企业 runtime 部署须在每轮提供平台会话、组织和 Agent 信息，详见[企业版用户面认证](../AG-UI.md#企业版用户面认证)。
 
+WebChannel 根据部署形态和 Gateway 数据库配置自动选择 AG-UI 线程存储。个人版沿用本地 SQLite，企业分布式、主备或多副本部署必须使用共享数据库。详见[跨副本续跑与存储切换](../AG-UI.md#跨副本续跑与存储切换)。
+
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel 绑定地址 |
-| `AGENT_GATEWAY_AG_UI_STORE_BACKEND` | `auto` | 启动时选择 `auto`、`db` 或 `sqlite`。个人版使用原 SQLite 文件。企业版自动跟随 Gateway 数据库，分布式、主备或多副本须共享 MariaDB 或 PostgreSQL，配置错误时拒绝启动。首次切换不自动导入本地线程。 |
 | `WEB_PORT` | `19000` | WebChannel 端口 |
 | `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | 未设置 | 主监听启用 TLS 时，在另一个具体 IP 的同一端口提供明文 HTTP/WS。留空或设为 `off` 关闭。企业版强制链路 mTLS 模式不允许启用此入口 |
 | `WEB_PATH` | `/ws` | WebChannel WebSocket 路径 |

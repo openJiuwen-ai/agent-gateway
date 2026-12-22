@@ -51,13 +51,15 @@ Origin 校验关闭且未配置认证时，任何能访问 Gateway 的网页都�
 
 ### 跨副本续跑与存储切换
 
-WebChannel 启动时读取 `AGENT_GATEWAY_AG_UI_STORE_BACKEND`，可选 `auto`（默认）、`db`、`sqlite`。
+WebChannel 启动时根据版本、部署形态和 Gateway 数据库配置自动选择 AG-UI 线程存储，无需单独配置。
 
-| 部署 | 默认行为 | 显式配置 |
-| --- | --- | --- |
-| 个人版 | 继续使用工作区的 `agent/.checkpoint/ag_ui.sqlite3` | 允许 `sqlite`，拒绝 `db` |
-| 企业单机 | 使用 Gateway 配置的共享库，配置为 SQLite 时沿用原文件 | `db` 要求共享库，`sqlite` 仅适用于单机 |
-| 企业分布式、主备或多副本 | 配置文件 `gateway.deployment_mode` 或环境变量 `DEPLOYMENT_MODE` 声明 `distributed`、`active-standby`，或 `GATEWAY_REPLICAS>1` 时必须共享存储。缩容到单个 Pod 或 Redis 降级不改变已声明的部署模式 | 允许 `db`，拒绝 `sqlite` |
+| 部署形态 | 线程存储 |
+| --- | --- |
+| 个人版 | 继续使用工作区的 `agent/.checkpoint/ag_ui.sqlite3` |
+| 企业单机 | Gateway 使用 SQLite 时沿用原文件，使用 MariaDB 或 PostgreSQL 时复用该数据库 |
+| 企业分布式、主备或多副本 | 所有副本复用 Gateway 的共享数据库。配置为 SQLite 时 WebChannel 拒绝启动 |
+
+企业版在以下任一条件成立时要求共享数据库：配置文件 `gateway.deployment_mode` 或环境变量 `DEPLOYMENT_MODE` 声明 `distributed`、`active-standby`，或 `GATEWAY_REPLICAS` 大于 1。分布式或主备部署缩容到单个 Pod、Redis 降级时仍须使用共享库。
 
 用 `uv sync --locked --extra enterprise` 安装企业版依赖。所有副本须指向同一个逻辑 Gateway 的同一可写主库和 schema。沿用 Gateway DB 配置，MariaDB 使用 `GATEWAY_DB_TYPE=mysql`，PostgreSQL 使用 `GATEWAY_DB_TYPE=postgresql`。启动时检查实际方言及 `ag_ui_threads`、`ag_ui_runs` 两张表的可读性、列和主键。共享库不可用时禁止回退到本地文件。
 

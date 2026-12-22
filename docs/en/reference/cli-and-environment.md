@@ -37,7 +37,6 @@ With origin checks off and no authentication configured, any webpage that can re
 | Variable | Default | Description |
 | --- | --- | --- |
 | `WEB_HOST` | `127.0.0.1` | WebChannel bind host |
-| `AGENT_GATEWAY_AG_UI_STORE_BACKEND` | `auto` | Choose `auto`, `db` or `sqlite` at startup. Personal keeps the original SQLite file. Enterprise follows the Gateway DB. Distributed, active-standby and multi-replica Enterprise deployments require a shared MariaDB or PostgreSQL database. Invalid configurations prevent startup. Local threads are not imported automatically. |
 | `WEB_PORT` | `19000` | WebChannel port |
 | `AGENT_GATEWAY_WEB_PLAINTEXT_HOST` | unset | With TLS on the primary listener, also serve plaintext HTTP/WS on another specific IP at the same port. Leave empty or set to `off` to disable. Incompatible with enforced enterprise link mTLS. |
 | `WEB_PATH` | `/ws` | WebChannel WebSocket path |
@@ -56,6 +55,8 @@ With origin checks off and no authentication configured, any webpage that can re
 | `A2A_SERVER_REQUEST_TIMEOUT_SEC` | `600` | Idle timeout in seconds while waiting for messages of one A2A request; every non-terminal message restarts the countdown and the task ends as failed on timeout. Invalid or non-positive values fall back to the default |
 
 #### AG-UI shared threads
+
+WebChannel selects thread storage automatically at startup. Personal keeps the original `agent/.checkpoint/ag_ui.sqlite3` file. Standalone Enterprise uses that file when Gateway uses SQLite and reuses the Gateway database when configured for MariaDB or PostgreSQL. If the deployment requires shared storage, WebChannel rejects SQLite before listening.
 
 Install the Enterprise dependencies with `uv sync --locked --extra enterprise`. Point every replica of the same Gateway at the same writable database and schema. Use `GATEWAY_DB_TYPE=mysql` for MariaDB or `GATEWAY_DB_TYPE=postgresql` for PostgreSQL. Shared storage is mandatory if `gateway.deployment_mode` or `DEPLOYMENT_MODE` declares `distributed` or `active-standby`, or if `GATEWAY_REPLICAS` exceeds one. These modes still require the shared database with one Pod or a degraded Redis connection. WebChannel checks both AG-UI tables and primary keys before listening. Database failures never trigger a fallback to local storage.
 

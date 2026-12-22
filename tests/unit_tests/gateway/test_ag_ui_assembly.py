@@ -14,18 +14,17 @@ from agent_gateway.storage.errors import StorageUnavailableError
 from agent_gateway.storage_assembly import ag_ui
 from tests.unit_tests.gateway.test_ag_ui import body, client
 
-BACKEND = "AGENT_GATEWAY_AG_UI_STORE_BACKEND"
-
 
 @pytest.fixture(autouse=True)
 def isolated_edition(monkeypatch):
     monkeypatch.setenv("JIUWENSWARM_CONFIG_URL", "off")
-    for name in (BACKEND, "JIUWENSWARM_EDITION", "DEPLOYMENT_MODE", "GATEWAY_REPLICAS"):
+    for name in ("JIUWENSWARM_EDITION", "DEPLOYMENT_MODE", "GATEWAY_REPLICAS"):
         monkeypatch.delenv(name, raising=False)
 
 
 async def test_personal_reopens_legacy_file_without_enterprise_dependencies(monkeypatch, tmp_path):
     monkeypatch.setattr(ag_ui, "get_user_workspace_dir", lambda: tmp_path)
+    monkeypatch.setenv("GATEWAY_DB_TYPE", "postgresql")
     monkeypatch.setenv("DEPLOYMENT_MODE", "active-standby")
     monkeypatch.setenv("GATEWAY_REPLICAS", "2")
     for name in ("agent_gateway.enterprise.db.database", "openjiuwen_runtime.foundation.db.utils",
@@ -41,13 +40,6 @@ async def test_personal_reopens_legacy_file_without_enterprise_dependencies(monk
     snapshot, owner = await store.load(ThreadKey("alice", "thread"))
     assert owner is None and snapshot["session_id"] == "bound"
     assert snapshot["create_token"] == data["create_token"]
-
-
-@pytest.mark.parametrize("value", ["db", "redis", "typo"])
-async def test_personal_rejects_unavailable_backend(monkeypatch, value):
-    monkeypatch.setenv(BACKEND, value)
-    with pytest.raises(StorageUnavailableError):
-        await ag_ui.build_ag_ui_store()
 
 
 @pytest.fixture
@@ -68,36 +60,44 @@ def enterprise(monkeypatch):
     return database, factory
 
 
-@pytest.mark.parametrize("backend", ["auto", "sqlite"])
-async def test_enterprise_single_node_sqlite(enterprise, monkeypatch, backend, tmp_path):
-    monkeypatch.setenv(BACKEND, backend)
-    path = tmp_path / "override.sqlite3"
-    store = await ag_ui.build_ag_ui_store(path)
+@pytest.mark.parametrize("filename", [None, "override.sqlite3"])
+async def test_enterprise_single_node_sqlite(enterprise, monkeypatch, filename, tmp_path):
+    monkeypatch.setattr(ag_ui, "get_user_workspace_dir", lambda: tmp_path)
+    store = await ag_ui.build_ag_ui_store(tmp_path / filename if filename else None)
     assert isinstance(store, SqliteThreadStore)
     await store.claim(ThreadKey("alice", "thread"), "run")
-    assert path.exists()
+    assert (tmp_path / (filename or "agent/.checkpoint/ag_ui.sqlite3")).is_file()
     enterprise[0].ensure_ready.assert_not_awaited()
 
 
-@pytest.mark.parametrize("backend, mode, replicas", [
-    ("auto", "distributed", None), ("sqlite", "distributed", "1"),
-    ("auto", "active-standby", None), ("sqlite", "active-standby", "1"),
-    ("auto", "", "2"), ("sqlite", "", "2"), ("db", "", "1"), ("auto", "", "0"),
+@pytest.mark.parametrize("mode, replicas", [
+    ("distributed", None), ("distributed", "1"),
+    ("active-standby", None), ("active-standby", "1"),
+    ("standalone", "2"),
 ])
-async def test_shared_mode_never_falls_back_to_sqlite(enterprise, monkeypatch, backend, mode, replicas):
-    monkeypatch.setenv(BACKEND, backend)
+async def test_shared_mode_never_falls_back_to_sqlite(enterprise, monkeypatch, mode, replicas, tmp_path):
     monkeypatch.setenv("DEPLOYMENT_MODE", mode)
     if replicas:
         monkeypatch.setenv("GATEWAY_REPLICAS", replicas)
-    with pytest.raises(StorageUnavailableError):
+    path = tmp_path / "override.sqlite3"
+    with pytest.raises(StorageUnavailableError, match="shared GATEWAY_DB_TYPE"):
+        await ag_ui.build_ag_ui_store(path)
+    assert not path.exists()
+    enterprise[0].ensure_ready.assert_not_awaited()
+
+
+@pytest.mark.parametrize("replicas", ["0", "invalid"])
+async def test_invalid_replica_count_prevents_startup(enterprise, monkeypatch, replicas):
+    monkeypatch.setenv("GATEWAY_REPLICAS", replicas)
+    with pytest.raises(StorageUnavailableError, match="invalid GATEWAY_REPLICAS"):
         await ag_ui.build_ag_ui_store()
     enterprise[0].ensure_ready.assert_not_awaited()
 
 
 @pytest.mark.parametrize("mode", ["distributed", "active-standby"])
-@pytest.mark.parametrize("backend, replicas", [("auto", None), ("sqlite", "1")])
+@pytest.mark.parametrize("replicas", [None, "1"])
 async def test_configured_shared_mode_rejects_local_storage_before_listening(
-    enterprise, monkeypatch, mode, backend, replicas,
+    enterprise, monkeypatch, mode, replicas,
 ):
     from agent_gateway.extensions.redis import redis_runtime
 
@@ -106,7 +106,6 @@ async def test_configured_shared_mode_rejects_local_storage_before_listening(
     monkeypatch.setattr(redis_runtime, "get_declared_deployment_mode", lambda: mode)
     monkeypatch.setattr(redis_runtime, "_redis_degraded", True)
     assert not redis_runtime.get_effective_distributed_redis_active()
-    monkeypatch.setenv(BACKEND, backend)
     if replicas:
         monkeypatch.setenv("GATEWAY_REPLICAS", replicas)
     listener = Mock(return_value=AsyncMock())
@@ -118,17 +117,23 @@ async def test_configured_shared_mode_rejects_local_storage_before_listening(
     enterprise[0].ensure_ready.assert_not_awaited()
 
 
-@pytest.mark.parametrize("backend, configured, dialect", [
-    ("auto", "mariadb", "mysql"), ("db", "pg", "postgresql"),
+@pytest.mark.parametrize("configured, dialect", [("mariadb", "mysql"), ("pg", "postgresql")])
+@pytest.mark.parametrize("mode, replicas", [
+    ("standalone", "1"), ("distributed", "1"), ("active-standby", "1"), ("standalone", "2"),
 ])
-async def test_shared_backend_reuses_gateway_handler(enterprise, monkeypatch, backend, configured, dialect):
+async def test_enterprise_reuses_gateway_handler(
+    enterprise, monkeypatch, configured, dialect, mode, replicas, tmp_path,
+):
     database, factory = enterprise
-    monkeypatch.setenv(BACKEND, backend)
-    monkeypatch.setenv("DEPLOYMENT_MODE", "distributed")
+    monkeypatch.setenv("DEPLOYMENT_MODE", mode)
+    monkeypatch.setenv("GATEWAY_REPLICAS", replicas)
     database.settings.gateway_db_type = configured
     handler = database.ensure_ready.return_value
     handler.get_engine.return_value.dialect.name = dialect
-    assert await ag_ui.build_ag_ui_store() is factory.return_value
+    path = tmp_path / "override.sqlite3"
+    assert await ag_ui.build_ag_ui_store(path) is factory.return_value
+    assert not path.exists()
+    database.ensure_ready.assert_awaited_once_with(log_prefix="ag_ui")
     factory.assert_called_once_with(handler)
     factory.return_value.check_ready.assert_awaited_once()
 

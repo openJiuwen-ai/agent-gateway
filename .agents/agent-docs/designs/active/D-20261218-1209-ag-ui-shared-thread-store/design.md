@@ -10,7 +10,7 @@ author: "Yukuan Jia"
 author_email: "jiayukuan@huawei.com"
 reviewers: []
 created: 2026-12-18
-updated: 2026-12-18
+updated: 2026-12-22
 domain: storage
 modules: [channel_manager/protocol/ag_ui, channel_manager/web, storage_assembly, config/enterprise/tables, enterprise/user_plane_auth, message_handler, routing]
 files: []
@@ -104,15 +104,15 @@ class ThreadStoreProtocol(Protocol):
 
 ### 3.2 后端选择
 
-建议新增 `AGENT_GATEWAY_AG_UI_STORE_BACKEND=auto|db|sqlite`，默认 `auto`，只在启动时解析。测试和嵌入式调用可直接传入存储实例。官方镜像在开始接流量前完成配置和表结构检查。
+WebChannel 根据版本、部署形态和现有 Gateway 数据库配置自动选库，不增加 AG-UI 专用配置项。测试和嵌入式调用仍可直接传入存储实例。
 
-| 运行环境 | auto 的选择 | 配置错误的处理 |
+| 运行环境 | 自动选择 | 启动约束 |
 | --- | --- | --- |
-| 个人版 | 原路径 SQLite，保留 `store_path` | 首版显式指定企业 db 时提示不支持 |
-| 企业分布式，或已知多副本 | 共享 Gateway DB，包含当前仅 1 个 Pod 的分布式部署 | 显式 SQLite、缺少共享库、实际 handler 为 SQLite、表不可用均拒绝就绪 |
-| 企业单机 | 已配置共享库时用 db，明确使用本地 SQLite 的单机形态沿用 SQLite | 显式 db 缺配时启动失败。单机 SQLite 不承诺 Pod 漂移恢复 |
+| 个人版 | 原路径 SQLite，保留 `store_path` | 无需企业数据库依赖 |
+| 企业单机 | Gateway 配置为 SQLite 时沿用原文件，否则复用 Gateway 数据库 | 共享库不可用时拒绝启动，单机 SQLite 不承诺 Pod 漂移恢复 |
+| 企业分布式、主备或多副本 | 共享 Gateway 数据库，分布式或主备缩容到 1 个 Pod 后也保持不变 | 配置为 SQLite、方言不匹配或表不可用时拒绝启动 |
 
-[企业 ConfigMap](https://gitcode.com/openJiuwen/agent-runtime/blob/f38bd81822926a324131939c196ac1451613a157/deploy/jiuwenswarm-ee/templates/gateway-env.configmap.template.yaml#L10) 已注入 `DEPLOYMENT_MODE=distributed`、`GATEWAY_DB_*` 和 `GATEWAY_PG_SCHEMA`。建议标准模板显式设为 `db`。当前 `GATEWAY_REPLICAS` 用于渲染 Deployment，模板没有把它注入进程。不能只依据它或 Redis 是否存在选库。启动时核实最终方言、库名和 schema，所有副本从同一可读写主库读写。运行中断库不降级到本地文件。
+[企业 ConfigMap](https://gitcode.com/openJiuwen/agent-runtime/blob/f38bd81822926a324131939c196ac1451613a157/deploy/jiuwenswarm-ee/templates/gateway-env.configmap.template.yaml#L10) 已注入 `DEPLOYMENT_MODE=distributed`、`GATEWAY_DB_*` 和 `GATEWAY_PG_SCHEMA`。模板使用 `GATEWAY_REPLICAS` 渲染 Deployment，进程可能拿不到副本数。选库时同时检查 Gateway 已解析的部署声明、环境中的部署模式和副本数，Redis 降级不改变部署声明。所有副本必须连接同一可写主库和 schema，运行中断库不降级到本地文件。
 
 ### 3.3 企业身份和路由（2026-12-18 追加确认）
 

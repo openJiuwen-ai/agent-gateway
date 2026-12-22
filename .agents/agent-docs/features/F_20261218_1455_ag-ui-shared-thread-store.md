@@ -41,7 +41,7 @@ designs: [D-20261218-1209-ag-ui-shared-thread-store]
 
 ## 实施决策
 
-- WebChannel 在监听前完成选库和企业表就绪检查。分布式部署可能只运行一个 Pod，因此同时识别分布式模式和副本数。个人版不导入企业数据库驱动，原同步接口由工作线程适配。
+- WebChannel 在监听前根据部署声明、副本数和 Gateway 数据库配置自动选库并检查企业表。AG-UI 不提供单独的存储开关，避免同一部署的副本因配置不同而分散写入。个人版不导入企业数据库驱动，原同步接口由工作线程适配。
 - 复用 Runtime Foundation `a359e1ea` 的表定义、连接池和 SQLAlchemy 事务。通用逐条 CRUD 无法将运行登记与线程占用一起回滚。两表使用版本化 JSON 键的固定长度摘要，精确复核原值，规避数据库索引长度和排序规则差异。先创建可加锁的线程行，避免空行并发。只重试明确回滚的事务冲突。
 - 终态快照与释放在同一条条件更新内完成，详见[终帧竞态复盘](../bugfix/ag_ui/B_20261218_1455_ag-ui-terminal-release.md)。claim 的 COMMIT 回执丢失时，联查两表核对本次令牌、原始键及快照。终态保存异常时，回读已释放且含本次请求的完整快照。证据不足时不派发或不发成功帧。
 - Runtime 的 PostgreSQL handler 需要 asyncpg。企业版和测试 extra 补充该驱动。重建锁文件时一并补齐基线与项目依赖声明间的差异，包括 security-mask 和上游 openjiuwen-security 的依赖，保持 Runtime 和 E2A 的原 Git 固定版本。
@@ -102,6 +102,10 @@ uv sync --locked --offline --extra enterprise --extra test
 - 每库三轮实验包含一次中间版本验证和两次最终版本验证。只读复核 60 个线程、60 个独立会话、243 条运行登记，所有实验线程都无未释放占用、未完成待办或 blocked 状态。
 - 全量范围为 pytest 默认的 `tests/`，关闭覆盖率。Python 3.12.12 默认事件循环下，`test_a_watch_that_is_never_answered_fails_to_open` 单独运行 20 秒仍未退出，develop 与本分支一致。将其单独用 uvloop 运行，两边均通过。其余用例 9973 项通过、17 项跳过、7 项失败。合计 9974 项通过、17 项跳过、7 项失败。定向回归与全量有重叠。
 - 在 `git archive 05e61212e` 导出的基线使用相同虚拟环境复测，7 项失败均能复现。除前述 3 项单测外，集成测试 `test_gateway_message_trace.py:563` 的三项 queue_full 场景等待 dropped_frames 超时，`test_gateway_perf.py:46` 的 AgentOS 单流探测返回 remote_error。
+
+### 自动选库验证
+
+2026-12-22 在未设置 AG-UI 专用存储参数的环境中，相关回归 2267 项通过，真实 PostgreSQL 契约 13 项通过。两个 WebChannel 进程共享 PostgreSQL，分别声明主备和分布式部署，均以单副本配置模拟 Redis 不可用。两种模式均拒绝 SQLite，分别完成 20 个线程的跨进程续跑，包含审批期间重启。身份中心、远端 Manager 和 AgentServer 使用替身。个人版独立环境保留旧配置值时 328 项通过，26 项因缺少企业依赖跳过。
 
 ## 范围偏差和遗留
 
