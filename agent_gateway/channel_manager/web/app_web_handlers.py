@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -4711,32 +4712,23 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.exception("[channel.xiaoyi.set_conf] 异常, req_id=%s: %s", req_id, e)
             await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
-    def _register_channel_get_conf(channel_type: ChannelType) -> None:
-        """注册直接返回 ChannelManager 当前配置的 ``channel.<name>.get_conf`` 处理器。"""
-        channel_name = channel_type.value
-        method_name = f"channel.{channel_name}.get_conf"
-
-        async def _get_conf(ws, req_id, params, session_id):
-            cm = _resolve(channel_manager)
-            if cm is None:
-                await channel.send_response(
-                    ws,
-                    req_id,
-                    ok=False,
-                    error="channel manager not available",
-                    code="SERVICE_UNAVAILABLE",
-                )
-                return
-            try:
-                conf = cm.get_conf(channel_name)
-                await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
-            except Exception as e:  # noqa: BLE001
-                logger.exception(f"[{method_name}] %s", e)
-                await channel.send_response(
-                    ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR"
-                )
-
-        channel.register_method(method_name, _get_conf)
+    async def _channel_get_conf(channel_type: ChannelType, ws, req_id, params, session_id) -> None:
+        cm = _resolve(channel_manager)
+        if cm is None:
+            await channel.send_response(
+                ws,
+                req_id,
+                ok=False,
+                error="channel manager not available",
+                code="SERVICE_UNAVAILABLE",
+            )
+            return
+        try:
+            conf = cm.get_conf(channel_type.value)
+            await channel.send_response(ws, req_id, ok=True, payload={"config": conf})
+        except Exception as e:  # noqa: BLE001
+            logger.exception(f"[channel.{channel_type.value}.get_conf] %s", e)
+            await channel.send_response(ws, req_id, ok=False, error=str(e), code="INTERNAL_ERROR")
 
     async def _channel_telegram_set_conf(ws, req_id, params, session_id):
         """更新 TelegramChannel 的配置，并按新配置重新实例化通道。"""
@@ -6129,19 +6121,19 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("channel.feishu.set_conf", _channel_feishu_set_conf)
     channel.register_method("channel.xiaoyi.get_conf", _channel_xiaoyi_get_conf)
     channel.register_method("channel.xiaoyi.set_conf", _channel_xiaoyi_set_conf)
-    _register_channel_get_conf(ChannelType.TELEGRAM)
+    channel.register_method("channel.telegram.get_conf", partial(_channel_get_conf, ChannelType.TELEGRAM))
     channel.register_method("channel.telegram.set_conf", _channel_telegram_set_conf)
     channel.register_method("channel.dingtalk.get_conf", _channel_dingtalk_get_conf)
     channel.register_method("channel.dingtalk.set_conf", _channel_dingtalk_set_conf)
-    _register_channel_get_conf(ChannelType.WHATSAPP)
+    channel.register_method("channel.whatsapp.get_conf", partial(_channel_get_conf, ChannelType.WHATSAPP))
     channel.register_method("channel.whatsapp.set_conf", _channel_whatsapp_set_conf)
-    _register_channel_get_conf(ChannelType.DISCORD)
+    channel.register_method("channel.discord.get_conf", partial(_channel_get_conf, ChannelType.DISCORD))
     channel.register_method("channel.discord.set_conf", _channel_discord_set_conf)
-    _register_channel_get_conf(ChannelType.SLACK)
+    channel.register_method("channel.slack.get_conf", partial(_channel_get_conf, ChannelType.SLACK))
     channel.register_method("channel.slack.set_conf", _channel_slack_set_conf)
-    _register_channel_get_conf(ChannelType.WECOM)
+    channel.register_method("channel.wecom.get_conf", partial(_channel_get_conf, ChannelType.WECOM))
     channel.register_method("channel.wecom.set_conf", _channel_wecom_set_conf)
-    _register_channel_get_conf(ChannelType.WECHAT)
+    channel.register_method("channel.wechat.get_conf", partial(_channel_get_conf, ChannelType.WECHAT))
     channel.register_method("channel.wechat.set_conf", _channel_wechat_set_conf)
     channel.register_method("channel.wechat.get_login_ui", _channel_wechat_get_login_ui)
     channel.register_method("channel.wechat.unbind", _channel_wechat_unbind)
