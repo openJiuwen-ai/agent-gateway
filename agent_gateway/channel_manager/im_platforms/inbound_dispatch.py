@@ -13,10 +13,11 @@ from e2a.message import Message
 
 from agent_gateway.channel_manager.base import RobotMessageRouter
 from agent_gateway.extensions_v2.business_models import (
-    Admitted, AdmissionInput, AnonymousPrincipal, BusinessContext,
+    AdmissionInput, AnonymousPrincipal, BusinessContext,
     IdentityInput, Rejected, ResolvedPrincipal,
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
+from agent_gateway.extensions_v2.native_hooks import make_native_admission
 
 logger = logging.getLogger(__name__)
 
@@ -81,10 +82,9 @@ async def dispatch_inbound_message(
             intent="message",
         )
 
-        async def native_admission(value: AdmissionInput):
-            if value.intent != admission_input.intent or value.attributes != admission_input.attributes:
-                return Rejected("NOT_SUPPORTED", "native IM admission does not support input changes")
-            return Admitted()
+        native_admission = make_native_admission(
+            intent=admission_input.intent, attributes=admission_input.attributes, label="IM",
+        )
 
         admission = await invoke_business("gateway.admission_decide", admission_input, native_admission)
         if isinstance(admission, Rejected):

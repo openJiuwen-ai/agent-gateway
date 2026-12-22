@@ -36,19 +36,20 @@ from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled,
 from agent_gateway.extensions.auth.gate import GateEntry, GateRequest, UnifiedGate
 from agent_gateway.extensions.auth.identity import AuthMethod, IdentityContract
 from agent_gateway.extensions_v2.business_models import (
-    Admitted,
     AdmissionInput,
     AnonymousPrincipal,
     BoundSession,
     BusinessContext,
     IdentityInput,
-    IdentityVerifyInput,
-    VerifiedEvidence,
     Rejected,
     ResolvedPrincipal,
     SessionBindInput,
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
+from agent_gateway.extensions_v2.native_hooks import (
+    make_identity_verify,
+    make_native_admission,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -340,22 +341,15 @@ async def dispatch_http_request(
 
     verified_identity = None
 
-    async def identity_verify(value: IdentityVerifyInput):
-        if value.provider != identity_input.provider:
-            return Rejected("NOT_SUPPORTED", "identity provider is not configured for this request")
-        if value.credential_ref is not None:
-            return Rejected("FORBIDDEN", "credential reference does not belong to this invocation")
+    async def _verified_principal():
         nonlocal verified_identity
         if verified_identity is None:
             verified_identity = await native_identity(identity_input)
-        if isinstance(verified_identity, Rejected):
-            return verified_identity
-        if not isinstance(verified_identity, ResolvedPrincipal):
-            return Rejected("UNAUTHENTICATED", "current request has no verified identity")
-        return VerifiedEvidence(
-            provider=value.provider, subject=verified_identity.principal_id,
-            claims=verified_identity.attributes, provenance=verified_identity.provenance,
-        )
+        return verified_identity
+
+    identity_verify = make_identity_verify(
+        provider=identity_input.provider, resolve=_verified_principal,
+    )
 
     async def resolve_identity(value):
         nonlocal verified_identity
@@ -385,11 +379,10 @@ async def dispatch_http_request(
     admission_input = AdmissionInput(context, intent=method)
     admission_attributes = dict(admission_input.attributes)
 
-    async def native_admission(value: AdmissionInput) -> Admitted | Rejected:
-        if value.intent != admission_input.intent or value.attributes != admission_attributes:
-            return Rejected("NOT_SUPPORTED", "native HTTP admission does not support input changes")
-        # Native user-plane authentication and admission are one gate, run above once.
-        return Admitted()
+    # Native user-plane authentication and admission are one gate, run above once.
+    native_admission = make_native_admission(
+        intent=admission_input.intent, attributes=admission_attributes, label="HTTP",
+    )
 
     admission = await invoke_business(
         "gateway.admission_decide", admission_input, native_admission,
