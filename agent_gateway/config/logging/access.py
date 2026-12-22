@@ -5,13 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from e2a.logging_config import (
-    LOG_CONFIG_OP_DELETE,
-    LOG_CONFIG_OP_FIELD,
-)
-
 from agent_gateway.config.logging.repository import (
-    YAML_LOGGING_LEVEL_FIELDS,
     YAML_LOGGING_STORED_FIELDS,
     LoggingConfigRepository,
     merge_yaml_logging_levels,
@@ -98,63 +92,12 @@ async def merge_logging_levels_in_config(updates: dict[str, Any]) -> None:
     _apply_runtime_levels(None if repo.stores_yaml else document.body)
 
 
-async def replace_logging_in_config(body: dict[str, Any]) -> None:
-    """整段替换 ``logging``（EE Manager upsert 语义）。"""
-    if not isinstance(body, dict):
-        raise ValueError("logging body must be an object")
-    cleaned = {
-        key: value
-        for key, value in body.items()
-        if key not in YAML_LOGGING_LEVEL_FIELDS or value is not None
-    }
-
-    repo = get_logging_config_repository()
-    if repo is None:
-        from agent_gateway.common.config import update_config
-
-        def _mutate(data: dict[str, Any]) -> dict[str, Any]:
-            data["logging"] = dict(cleaned)
-            return data
-
-        update_config(_mutate)
-        _apply_runtime_levels(None)
-        return
-
-    document = await repo.replace(cleaned)
-    _apply_runtime_levels(None if repo.stores_yaml else document.body)
-
-
-async def delete_logging_in_config() -> bool:
-    """删除 ``logging`` 段 / 企业行，并恢复代码默认级别。"""
-    repo = get_logging_config_repository()
-    if repo is None:
-        from agent_gateway.common.config import update_config
-
-        found = {"value": False}
-
-        def _mutate(data: dict[str, Any]) -> dict[str, Any]:
-            if "logging" in data:
-                del data["logging"]
-                found["value"] = True
-            return data
-
-        update_config(_mutate)
-        _apply_runtime_levels({LOG_CONFIG_OP_FIELD: LOG_CONFIG_OP_DELETE})
-        return bool(found["value"])
-
-    deleted = await repo.delete()
-    _apply_runtime_levels({LOG_CONFIG_OP_FIELD: LOG_CONFIG_OP_DELETE})
-    return deleted
-
-
 __all__ = [
     "clear_logging_config_repository",
-    "delete_logging_in_config",
     "get_logging_body_in_config",
     "get_logging_config_repository",
     "get_logging_config_section_sync",
     "merge_logging_levels_in_config",
-    "replace_logging_in_config",
     "schedule_logging_config",
     "set_logging_config_repository",
 ]
