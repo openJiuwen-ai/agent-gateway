@@ -83,6 +83,12 @@ _NORTHBOUND: dict[str, dict] = {
         "path_to_param": {},
         "accept_body": True,
     },
+    "agent_groups.update": {
+        "summary": "编辑专家团",
+        "query_keys": (),
+        "path_to_param": {"id": "id"},
+        "accept_body": True,
+    },
     "agent_groups.show": {
         "summary": "专家团详情",
         "query_keys": ("ui_language", "organization_id", "department_id") + _TENANT_QUERY,

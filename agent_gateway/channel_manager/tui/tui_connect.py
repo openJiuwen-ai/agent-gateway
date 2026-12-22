@@ -177,6 +177,7 @@ CLI_FORWARD_NO_LOCAL_HANDLER_METHODS = frozenset(
         "agent_groups.file.list",
         "agent_groups.file.read",
         "agent_groups.create",
+        "agent_groups.update",
         "agent_groups.import_local",
         "agent_groups.install",
         "agent_groups.uninstall",
