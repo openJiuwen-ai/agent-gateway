@@ -1065,6 +1065,35 @@ async def test_pause_completion_push_waits_for_interrupt_result(gateway):
 
 
 @pytest.mark.asyncio
+async def test_local_pause_completion_waits_for_interrupt_result_without_web_method(gateway):
+    """A pause message without metadata.method must still publish the result first."""
+    handler, _client = gateway
+    handler._cancel_streams_for_paused_session = AsyncMock()
+    handler._send_interrupt_to_agent = AsyncMock(return_value=_pause_response(
+        work_stopped=True, resumable=True, outcome="parked", has_active_task=True,
+    ))
+    pause_msg = _team_pause_message()
+    assert "method" not in (pause_msg.metadata or {})
+    handler._pending_team_pauses[SESSION_ID] = asyncio.current_task()
+    await handler._send_pause_and_govern_streams(
+        handler.message_to_e2a(pause_msg), pause_msg, TEAM_MODE, {},
+    )
+
+    messages = await _drain_frontend_messages(handler, 0.3)
+    event_types = [
+        msg.payload.get("event_type")
+        for msg in messages
+        if isinstance(msg.payload, dict)
+    ]
+    assert "chat.interrupt_result" in event_types
+    assert "chat.processing_status" in event_types
+    assert event_types.index("chat.interrupt_result") < event_types.index(
+        "chat.processing_status"
+    )
+    assert not handler._pause_result_pending
+
+
+@pytest.mark.asyncio
 async def test_deferred_pause_completion_flushes_when_interrupt_fails(gateway):
     """A failed pause still releases the deferred terminal frame."""
     handler, _client = gateway
