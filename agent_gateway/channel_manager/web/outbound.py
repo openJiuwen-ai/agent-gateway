@@ -343,7 +343,7 @@ SSE_OUTBOUND_OVERFLOW = "SSE_OUTBOUND_OVERFLOW"
 class HttpSseOutbound(_HttpOutboundBase):
     """Queue outbound frames for SSE / history aggregation consumers."""
 
-    def __init__(self, *, maxsize: int = 256, **kwargs: Any) -> None:
+    def __init__(self, *, maxsize: int = 512, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         self.session_live = False
         self._maxsize = max(1, int(maxsize))
