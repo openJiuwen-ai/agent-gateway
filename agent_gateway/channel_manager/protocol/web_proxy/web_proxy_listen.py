@@ -752,6 +752,14 @@ async def _proxy_http(
         no_body = method == "HEAD" or status in (204, 304) or 100 <= status < 200
 
         if not no_body and "text/event-stream" in content_type:
+            # 写出前复核，与非流式应答一致：等上游应答期间账户被删除时，流不再
+            # 交给客户端，改回 403；否则客户端会先收到 200 的应答头。
+            if _proxied_account_revoked(channel, iam_user_id):
+                logger.warning(
+                    "[WebProxy] stream to revoked account dropped agent=%s", agent_type,
+                )
+                await ctx.__aexit__(None, None, None)
+                return _revoked_account_response()
             upstream_headers = [
                 (name, value)
                 for name, value in _filter_response_headers(upstream_resp.raw_headers)

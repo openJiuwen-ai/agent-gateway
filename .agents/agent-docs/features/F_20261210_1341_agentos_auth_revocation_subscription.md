@@ -77,6 +77,8 @@ design_note: null
 33. **web_proxy 用自己的鉴权结果拿到 IAM UUID。** 每个被代理的请求都单独经过 IAM 鉴权，`_authenticate_web_proxy` 因此多返回一项 token 对应的 IAM UUID；路由与沙箱仍按 username，不改变工作区布局（12-21，PR5）。
 34. **登记保持到这次代理结束。** HTTP 请求登记的是 `Request`，隧道登记的是浏览器的 `WebSocket`。流式响应在处理函数返回后才开始写数据，所以它的摘除放在流的收尾里，与沙箱持有的释放同一处；转发前的任何提前返回都会摘除（12-21，PR5）。
 35. **流式写出和隧道转发逐块复核。** 账户在流或隧道存续期间被删除时，不再把之后的内容交给客户端，流或隧道随之结束；不另发拒绝应答，因为 HTTP 应答头已经发出（12-21，PR5）。
+36. **流式应答在开始之前也复核一次。** 等上游应答期间账户被删除时，流式应答与非流式应答一致：不把 200 的应答头和流交给客户端，改回 403。此前只在流里逐块复核，客户端会先收到 200，再得到一个中途停止的流（12-22，PR5，机器检视意见）。
+37. **认证成功却没有 UUID 的请求，在装配了吊销时被拒绝。** 吊销只能按 IAM UUID 判断，这样的请求无法判断账户是否已删除，此前会被放行且没有日志。现在与 Web 入口一致回 401 并记录警告；没有装配吊销（gate 为 None）时保持原来的行为（12-22，PR5，机器检视意见）。
 
 ## 与设计的偏差
 
@@ -93,6 +95,7 @@ design_note: null
 | 2026-12-21 / 记录改为两层键 | 分支 `feature/user-revocation-mark-contract`，基于 develop `40f23a8a8`；etcd 为替身 | 对吊销相关的六个测试文件逐个运行 `.venv/bin/python -m pytest <文件> --no-cov -q -p no:cacheprovider` | 通过 168 项：记录解析 61 项，订阅 49 项，连接索引 10 项，Watch 流 33 项，回环 HTTP 6 项，Web 入口 9 项。覆盖键的两种形态、键与值在账户和 scope 上一致、多条记录的快照、`sandbox` 记录按键去重与遗忘、同一个键再次写入时重新应用，以及快照记录很多时订阅不再误判停滞（去掉修正后该用例失败） | 真实 etcd 未执行 |
 | 2026-12-21 / 记录改为两层键的全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 10009 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`，用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`。该文件和被测代码与 develop 一致（在不含本批改动的另一个工作区里单独运行同样失败），与本批改动无关 |
 | 2026-12-21 / 记录改为两层键的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
+| 2026-12-22 / PR5 检视修复 | 分支 `feature/user-revocation-web-proxy`，基于 develop `4bb8e7053`；IAM 客户端、上游、gate 为替身 | `.venv/bin/python -m pytest tests/unit_tests/channel/test_web_proxy_revocation_gate.py --no-cov -q -p no:cacheprovider` | 通过 15 项，其中新增 3 项：流式应答开始前账户被删除时回 403 并关闭上游连接；认证成功但没有 UUID 的请求在装配吊销后被拒绝；没有装配吊销时照常放行。前两项在修复前失败 | 无 |
 | 2026-12-21 / PR5 web_proxy 接线 | 分支 `feature/user-revocation-web-proxy`，基于 develop `40f23a8a8`（PR3 合入后）；IAM 客户端、上游、gate 与 WebSocket 均为替身，不监听端口 | `.venv/bin/python -m pytest tests/unit_tests/channel/test_web_proxy_revocation_gate.py tests/unit_tests/channel/test_web_proxy_refresh_lock_release.py --no-cov -q -p no:cacheprovider` | 新增 12 项全部通过：IAM 开启时认证返回 UUID、关闭时为空；已删除账户的 HTTP 请求回 403 且不解析沙箱，隧道以 1008 关闭且不建立；未失效请求与隧道在结束后释放登记；等待上游应答期间失效时不交付应答；流与隧道在失效后停止；流式响应在流结束时才释放登记。刷新锁用例 3 项通过 | 真实 IAM、真实上游未执行；真实 etcd 未执行 |
 | 2026-12-21 / PR5 全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 9987 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`：用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`（`Errno 49`）。其中认证函数完整返回值的 3 处断言已随返回值的变化更新 |
 | 2026-12-21 / PR5 的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |

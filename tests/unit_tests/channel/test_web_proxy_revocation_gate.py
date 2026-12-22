@@ -104,22 +104,40 @@ class _Context:
     def __init__(self, entered: Any) -> None:
         self.entered = entered
         self.exited = False
+        self.closed = 0
 
     async def __aenter__(self) -> Any:
         return self.entered
 
     async def __aexit__(self, *_exc: object) -> None:
         self.exited = True
+        self.closed += 1
 
 
 class _HttpSession:
-    def __init__(self, response: _UpstreamResponse) -> None:
+    def __init__(self, response: _UpstreamResponse, on_request: Any = None) -> None:
         self.response = response
+        self.on_request = on_request
+        self.context: _Context | None = None
         self.requests: list[tuple[str, str]] = []
 
     def request(self, method: str, url: str, **_kwargs: Any) -> _Context:
         self.requests.append((method, url))
-        return _Context(self.response)
+        if self.on_request is not None:
+            # "What happens while the upstream answers": in the revocation test
+            # it is the account's deletion.
+            self.on_request()
+        self.context = _Context(self.response)
+        return self.context
+
+
+class _IamWithoutUuid:
+    """Authenticates the token, but names the account by username only."""
+
+    auth_enabled = True
+
+    async def authenticate_http(self, **_kwargs: Any) -> AuthResult:
+        return AuthResult(success=True, user_id="", extensions={"username": "alice"})
 
 
 class _UpstreamMessage:
@@ -317,6 +335,22 @@ async def test_a_stream_stops_when_the_account_is_deleted_mid_stream() -> None:
     assert gate.unregistered == [(ALICE, gate.registered[0][1])]  # Released when the stream ends.
 
 
+async def test_a_stream_is_refused_when_the_account_is_deleted_before_the_stream_starts() -> None:
+    gate = RecordingGate()
+    session = _HttpSession(
+        _UpstreamResponse(chunks=["one", "two"]), on_request=lambda: gate.revoked.add(ALICE),
+    )
+    channel, _ = _channel(gate, http=session)
+
+    response = await _handle_http_proxy(_app(channel), _request(), tail="")
+
+    assert isinstance(response, JSONResponse)  # Not a 200 whose body then stops.
+    assert response.status_code == 403
+    assert json.loads(response.body) == {"error": "account revoked", "code": "FORBIDDEN"}
+    assert session.context is not None and session.context.exited  # The upstream is closed.
+    assert gate.unregistered == [(ALICE, gate.registered[0][1])]
+
+
 async def test_a_stream_of_a_live_account_runs_to_its_end() -> None:
     gate = RecordingGate()
     channel, _ = _channel(gate, http=_HttpSession(_UpstreamResponse(chunks=["one", "two"])))
@@ -324,6 +358,30 @@ async def test_a_stream_of_a_live_account_runs_to_its_end() -> None:
     response = await _handle_http_proxy(_app(channel), _request(), tail="")
 
     assert [chunk.decode() for chunk in await _stream_body(response)] == ["one", "two"]
+
+
+async def test_an_authenticated_request_without_a_uuid_is_refused_once_revocation_is_assembled() -> None:
+    # Revocation is checked against the IAM UUID. A token that carries none
+    # cannot be told apart from a deleted account, so the request is refused
+    # rather than let one through.
+    channel, forwarded = _channel(RecordingGate(), http=_HttpSession(_UpstreamResponse()))
+    channel.agent_client = _IamWithoutUuid()  # type: ignore[assignment]
+
+    response = await _prepare_http(channel, _request(), agent_type="openclaw", tail="")
+
+    assert response.status_code == 401
+    assert json.loads(response.body) == {"error": "authenticated user identity is missing", "code": "UNAUTHORIZED"}
+    assert forwarded == []
+
+
+async def test_without_revocation_an_authenticated_request_without_a_uuid_still_flows() -> None:
+    channel, _ = _channel(None, http=_HttpSession(_UpstreamResponse(body=b"hello")))
+    channel.agent_client = _IamWithoutUuid()  # type: ignore[assignment]
+
+    response = await _handle_http_proxy(_app(channel), _request(), tail="")
+
+    assert response.status_code == 200
+    assert response.body == b"hello"
 
 
 async def test_without_a_gate_nothing_is_registered_and_everything_flows() -> None:

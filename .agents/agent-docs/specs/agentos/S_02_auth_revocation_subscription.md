@@ -150,11 +150,13 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 
 - **gate 的来源：** 与 4.2b 相同，取 `WebChannel` 的 `revocation_gate`；为 `None` 时本节全部旁路。
 - **身份来源：** `_authenticate_web_proxy` 在 IAM 开启时额外返回 token 对应的 IAM UUID。IAM 关闭时没有 UUID，请求不登记、不受拦。路由与沙箱仍按 username 定位，不变。
+- **认证成功却没有 UUID：** 吊销只能按 UUID 判断，这样的请求无法判断账户是否已删除。装配了吊销时拒绝，回 401 `{"error": "authenticated user identity is missing", "code": "UNAUTHORIZED"}`，隧道以 1008 `unauthorized` 关闭，与 Web 入口的处理一致；没有装配吊销时保持原来的行为。
 
 | 检查点 | 调用条件 | 结果 | 副作用与异常 |
 | --- | --- | --- | --- |
 | 转发前登记与复核 | HTTP 在 `_prepare_http` 鉴权之后、解析沙箱之前；WebSocket 隧道在 `_proxy_ws` 鉴权之后 | `register(uuid, 请求或隧道)` 返回 `False`（账户已失效）时，HTTP 回 403 `{"error": "account revoked", "code": "FORBIDDEN"}`，隧道以 1008 `account revoked` 关闭 | 不解析沙箱，不向上游发出请求 |
 | HTTP 应答复核 | `_proxy_http` 读完上游应答、交给客户端之前 | 复核失效时不把上游内容交给客户端，改回 403 | 沙箱持有与登记照常释放 |
+| 流式应答的写出前复核 | `_proxy_http` 收到上游应答、确定是流式应答之后、交给客户端之前 | 复核失效时不开始流，改回 403，与非流式应答一致 | 关闭上游连接；沙箱持有与登记照常释放 |
 | HTTP 流式复核 | 流式应答每写出一块之前 | 复核失效后停止写出，应答结束 | 流结束时释放沙箱持有与登记 |
 | 隧道转发复核 | 上游到浏览器方向，每条消息转发之前 | 复核失效后不再转发，隧道结束 | 两个方向的转发任务随之结束 |
 | 摘除 | HTTP 在 `_proxy_http` 收尾（流式响应在流结束时）；隧道在 `_proxy_ws` 收尾 | `unregister(uuid, 请求或隧道)` | 转发前的任何提前返回也会摘除 |

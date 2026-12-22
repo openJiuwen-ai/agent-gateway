@@ -475,7 +475,10 @@ async def _authenticate_web_proxy(
     When IAM is off, ``user_id`` is the query/Referer value (may be empty) and
     ``iam_user_id`` is empty. When IAM is on, the token identity wins; a claimed
     ``user_id`` must match, and ``iam_user_id`` is the token's IAM UUID, which
-    is what account revocation is checked against.
+    is what account revocation is checked against. With revocation assembled,
+    an authenticated token that carries no IAM UUID is refused: whether its
+    account was deleted cannot be told. Without it, such a request goes on as
+    before.
     """
     if not getattr(channel, "web_proxy_auth_enabled", True):
         return query_user_id, None, ""
@@ -525,6 +528,16 @@ async def _authenticate_web_proxy(
         )
 
     iam_uid = str(result.user_id or "").strip()
+    if not iam_uid and getattr(channel, "_revocation_gate", None) is not None:
+        # IAM 认证成功却没有带出账户 UUID：吊销只能按 UUID 判断，这样的请求
+        # 无法判断账户是否已删除。装配了吊销时与 Web 入口一样拒绝，不让已删除
+        # 账户的请求悄悄通过；没有装配吊销时保持原来的行为。
+        logger.warning(
+            "[WebProxy] authenticated request carries no IAM UUID; request refused"
+        )
+        raise WebProxyAuthError(
+            401, "authenticated user identity is missing", "UNAUTHORIZED"
+        )
     username = ""
     if isinstance(result.extensions, dict):
         username = str(result.extensions.get("username") or "").strip()
