@@ -5146,13 +5146,11 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     def _get_cron():
         return _resolve(cron_controller)
 
-    _default_cron_project_ids = {"default", "default_code"}
-
     def _cron_requests_real_project(params) -> bool:
         """选了具体项目才需要问 Agent。空编号和默认项目不用问。"""
         raw = params if isinstance(params, dict) else {}
         project_id = str(raw.get("project_id") or "").strip()
-        if project_id and project_id not in _default_cron_project_ids:
+        if not is_default_project_id(project_id):
             return True
         project_dir = raw.get("project_dir")
         return isinstance(project_dir, str) and bool(project_dir.strip())
@@ -5507,6 +5505,8 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
                 return
             patch = dict(patch)
+            # 验证标记只能由下方的 AgentServer 解析结果设置，不能由客户端提供。
+            patch.pop("_agentos_project_binding_verified", None)
             # 仅当 patch 涉及 project 字段且选了具体项目时才解析绑定（避免
             # 只改时间、名称时被整体拒绝）。A3g：经 _bind_cron_project_on_agent
             # 走目标 AgentServer，并带上企业路由 metadata。
