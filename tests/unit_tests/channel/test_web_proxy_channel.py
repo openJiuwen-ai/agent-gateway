@@ -845,44 +845,6 @@ async def test_proxy_sse_keeps_trace_and_lease_until_stream_ends(proxy_spans, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("proxy_spans", [False, True], indirect=True, ids=["transparent", "traced"])
-@pytest.mark.parametrize("cookies", [("app=ok", "user_id=u1"), ("app=ok; user_id=u1",)], ids=["split", "combined"])
-async def test_http_proxy_preserves_application_cookie(proxy_spans, cookies) -> None:
-    async def upstream(request: web.Request) -> web.Response:
-        return web.json_response({
-            "cookies": request.headers.getall("Cookie", []),
-            "parents": request.headers.getall("traceparent", []),
-        })
-
-    async with _proxied_upstream(upstream) as ctx:
-        response = await ctx.client.get("/?user_id=u1", headers=[("Cookie", value) for value in cookies])
-    assert response.status_code == 200
-    assert response.json()["cookies"] == ["app=ok"]
-    if proxy_spans is None:
-        assert response.json()["parents"] == []
-    else:
-        span, = proxy_spans.get_finished_spans()
-        assert response.json()["parents"] == [f"00-{span.context.trace_id:032x}-{span.context.span_id:016x}-01"]
-
-
-@pytest.mark.asyncio
-async def test_traced_proxy_keeps_legacy_correlation_and_tracestate(proxy_spans) -> None:
-    async def upstream(request: web.Request) -> web.Response:
-        return web.json_response({
-            k: request.headers.get(k) for k in ("traceparent", "tracestate", "X-Trace-Id", "trace_id")
-        })
-
-    headers = {
-        "traceparent": f"00-{'e' * 32}-{'f' * 16}-01", "tracestate": "vendor=k",
-        "X-Trace-Id": "legacy-id", "trace_id": "app-id",
-    }
-    async with _proxied_upstream(upstream) as ctx:
-        response = await ctx.client.get("/?user_id=u1", headers=headers)
-    span, = proxy_spans.get_finished_spans()
-    assert response.json() == {**headers, "traceparent": f"00-{'e' * 32}-{span.context.span_id:016x}-01"}
-
-
-@pytest.mark.asyncio
 async def test_port_http_traces_each_concurrent_request_until_upstream_response(proxy_spans) -> None:
     # Inbound headers, upstream status, expected trace ID (None = generated), parent ID.
     cases = {
@@ -924,17 +886,25 @@ async def test_port_http_traces_each_concurrent_request_until_upstream_response(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("flags", ["00", "02"])
-async def test_port_http_does_not_upgrade_unsampled_parent(proxy_spans, flags) -> None:
+@pytest.mark.parametrize("flags,expected", [("01", "01"), ("00", "00"), ("02", "00")])
+async def test_traced_proxy_preserves_correlation_and_sampling(proxy_spans, flags, expected) -> None:
+    headers = {"tracestate": "vendor=k", "X-Trace-Id": "legacy-id", "trace_id": "app-id"}
+
     async def upstream(request: web.Request) -> web.Response:
-        return web.Response(text=request.headers.get("traceparent", ""))
+        return web.json_response({key: request.headers.get(key) for key in (*headers, "traceparent")})
 
     async with _proxied_upstream(upstream) as ctx:
         parent = f"00-{'a' * 32}-{'b' * 16}-{flags}"
-        response = await ctx.client.get("/?user_id=u1", headers={"traceparent": parent})
-    version, trace_id, _, sampled = response.text.split("-")
-    assert (version, trace_id, sampled) == ("00", "a" * 32, "00")
-    assert not proxy_spans.get_finished_spans()
+        response = await ctx.client.get("/?user_id=u1", headers={**headers, "traceparent": parent})
+    forwarded = response.json()
+    version, trace_id, span_id, sampled = forwarded.pop("traceparent").split("-")
+    assert forwarded == headers
+    assert (version, trace_id, sampled) == ("00", "a" * 32, expected)
+    if sampled == "01":
+        span, = proxy_spans.get_finished_spans()
+        assert span_id == f"{span.context.span_id:016x}"
+    else:
+        assert not proxy_spans.get_finished_spans()
 
 
 @pytest.mark.asyncio
@@ -1168,32 +1138,38 @@ async def test_port_http_preserves_multipart_content_type_boundary() -> None:
 
 
 @pytest.mark.asyncio
-async def test_port_keeps_access_token_and_passes_upstream_set_cookie() -> None:
+@pytest.mark.parametrize("proxy_spans", [False, True], indirect=True, ids=["transparent", "traced"])
+@pytest.mark.parametrize("cookies", [
+    ("access_token=iam; dsh_session=abc", "user_id=u1"),
+    ("access_token=iam; dsh_session=abc; user_id=u1",),
+], ids=["split", "combined"])
+async def test_port_keeps_access_token_and_passes_upstream_set_cookie(proxy_spans, cookies) -> None:
     captured: dict[str, Any] = {}
 
     async def upstream_handler(request: web.Request) -> web.Response:
         captured["host"] = request.headers.get("Host", "")
-        captured["cookie"] = request.headers.get("Cookie", "")
+        captured["cookies"] = request.headers.getall("Cookie", [])
+        captured["parents"] = request.headers.getall("traceparent", [])
         resp = web.Response(text="ok", content_type="text/html")
         resp.headers["Set-Cookie"] = "dsh_session=abc; Path=/; HttpOnly"
         return resp
 
     async with _proxied_upstream(upstream_handler) as ctx:
-        resp = await ctx.client.get(
-            "/?user_id=u1",
-            headers={
-                "Host": "203.0.113.9:19101",
-                "Cookie": "access_token=iam; dsh_session=abc",
-            },
-        )
+        headers = [("Host", "203.0.113.9:19101")]
+        headers.extend(("Cookie", value) for value in cookies)
+        resp = await ctx.client.get("/?user_id=u1", headers=headers)
         assert resp.status_code == 200
+        if proxy_spans is None:
+            assert not captured["parents"]
+        else:
+            span, = proxy_spans.get_finished_spans()
+            assert captured["parents"] == [f"00-{span.context.trace_id:032x}-{span.context.span_id:016x}-01"]
         # Browser Host is passed through (not rewritten to the upstream addr),
         # so an agent's Host/Origin check (e.g. DSH) sees the public authority.
         assert captured["host"] == "203.0.113.9:19101"
         # access_token is forwarded for the DSH kb-service proxy; the agent's
         # own cookie is kept too.
-        assert "access_token=iam" in captured["cookie"]
-        assert "dsh_session=abc" in captured["cookie"]
+        assert captured["cookies"] == ["access_token=iam; dsh_session=abc"]
         # Agent's own Set-Cookie is passed through to the browser.
         set_cookies = resp.headers.get_list("set-cookie")
         assert any("dsh_session=abc" in value for value in set_cookies)
