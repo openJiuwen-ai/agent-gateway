@@ -16,9 +16,9 @@ from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import utc_now
 from ...schemas.template_schemas import ExpertPackageTemplateUpdateRequest
 from .persistence import (
+    create_template_via_service,
     delete_template_via_service,
     get_template_row,
-    upsert_template_row,
 )
 from .template_id import normalize_template_id
 
@@ -157,17 +157,13 @@ class ExpertPackageTemplateService:
         if not isinstance(template, dict):
             raise ValueError("expert_package_templates.create requires template object")
         repo = require_enterprise_repository(_TABLE)
-        await upsert_template_row(
+        return await create_template_via_service(
             repo,
-            template.get("template_id"),
-            lambda now: _build_row(template, now=now),
+            template,
+            kind="expert_package_templates",
+            build_row=_build_row,
+            logger=logger,
         )
-        result = {"template_id": normalize_template_id(template.get("template_id"))}
-        logger.info(
-            "[ManagerConfigReceiver] expert_package_templates create template_id=%s",
-            result["template_id"],
-        )
-        return result
 
     async def update(self, template_id: str, updates: dict[str, Any]) -> None:
         if not template_id:

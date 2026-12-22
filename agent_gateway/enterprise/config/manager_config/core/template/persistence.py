@@ -4,8 +4,9 @@
 
 各模板模块只保留自身的字段建模与校验，读写与时间戳策略统一走这里，
 避免各模块各抄一份流程：get / upsert / delete 覆盖全部 14 个模板模块，
-update 骨架目前由 11 个模块复用，expert_package / extension_config /
-skill_prebuilt 仍自维护各自的更新流程。
+服务层 create / delete 外壳同样覆盖这 14 个模块（a2a_access_policy /
+a2a_outbound 自维护 upsert 流程），update 骨架目前由 11 个模块复用，
+expert_package / extension_config / skill_prebuilt 仍自维护各自的更新流程。
 """
 
 from __future__ import annotations
@@ -112,10 +113,36 @@ async def delete_template_via_service(
     logger.info("[ManagerConfigReceiver] %s delete template_id=%s", table, tid)
 
 
+async def create_template_via_service(
+    repo: EnterpriseRecordRepository,
+    template: dict[str, Any],
+    *,
+    kind: str,
+    build_row: Callable[[dict[str, Any], Any], dict[str, Any]],
+    logger: logging.Logger,
+) -> dict[str, Any]:
+    """服务层 ``create`` 的共享外壳：upsert 行、组装返回并记日志。
+
+    ``repo`` 由各模块用自己的 ``_TABLE`` 取到后传入（与 ``upsert_template_row`` /
+    ``apply_template_update`` 一致）；``kind`` 是日志文案里的模板集合名（如
+    ``embedding_templates``）；``build_row`` 是模块自身的行建模函数，签名
+    ``(template, *, now)``。模块专属的入参校验留在各自的 ``create`` 里。
+    """
+    await upsert_template_row(
+        repo,
+        template.get("template_id"),
+        lambda now: build_row(template, now=now),
+    )
+    result = {"template_id": normalize_template_id(template.get("template_id"))}
+    logger.info("[ManagerConfigReceiver] %s create template_id=%s", kind, result["template_id"])
+    return result
+
+
 __all__ = (
     "RowBuilder",
     "UpdatesNormalizer",
     "apply_template_update",
+    "create_template_via_service",
     "get_template_row",
     "upsert_template_row",
     "delete_template_row",
