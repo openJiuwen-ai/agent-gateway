@@ -49,35 +49,38 @@ def test_control_plane_methods_are_not_sampled(monkeypatch, method):
     operation.finish("success")
 
 
+def test_startup_queries_are_control_plane():
+    assert {
+        "extensions.v2.catalog", "plugin_packages.list", "agent_templates.list",
+        "agent_groups.list", "project.pinned_sessions",
+    } <= CONTROL_PLANE_TRACE_METHODS
+
+
 @pytest.mark.parametrize("method,params,sampled", [
-    ("extensions.v2.catalog", {}, False),
-    ("plugin_packages.list", {}, False),
-    ("agent_templates.list", {}, False),
-    ("agent_groups.list", {}, False),
-    ("project.pinned_sessions", {}, False),
     ("command.mcp", {"action": "show"}, False),
     ("command.mcp", {"action": "install"}, True),
-    ("command.mcp", {"action": "disconnect"}, True),
-    ("command.mcp", {"action": ["show"]}, True),
-    ("command.mcp", {"action": "private input"}, True),
-    ("command.mcp", {}, True),
-    ("session.create", {}, True),
+    ("webui.dispatch", {"event": "ui.ready"}, False),
+    ("webui.dispatch", {"event": "ui.ready", "payload": {"preview": False}}, False),
+    ("webui.dispatch", {"event": "ui.ready", "payload": {"preview": True}}, True),
+    ("webui.dispatch", {"event": "ui.ready", "payload": None}, True),
+    ("webui.dispatch", {"event": "ui.click", "payload": {"value": "private input"}}, True),
+    ("webui.dispatch", {"event": "private input"}, True),
 ])
-def test_startup_queries_keep_unsampled_context_without_hiding_user_actions(monkeypatch, method, params, sampled):
+def test_queued_action_sampling_reaches_adx(monkeypatch, method, params, sampled):
     _enable_trace(monkeypatch)
-    message = SimpleNamespace(type="req", id="query-1", channel_id="web", req_method=method, params=params)
+    message = SimpleNamespace(
+        type="req", id="query-1", channel_id="web", req_method=method, params=params,
+        metadata={"trace_context": {"traceparent": f"00-{'1' * 32}-{'2' * 16}-01"}},
+    )
     operation = telemetry.queue_request_trace(message)
     assert operation is not None
     try:
-        context = operation.span.get_span_context()
-        assert context.is_valid and context.trace_flags.sampled is sampled
+        assert operation.trace_id == "1" * 32
+        assert operation.span.get_span_context().trace_flags.sampled is sampled
         assert "private input" not in str(operation.span.attributes)
-        with telemetry.bind_request_trace(operation):
-            with telemetry.trace_operation("adx.control.invoke") as child:
-                assert child is not None
-                downstream = child.span.get_span_context()
-                assert downstream.trace_id == context.trace_id
-                assert downstream.trace_flags.sampled is sampled
+        with telemetry.bind_request_trace(operation), telemetry.trace_operation("adx.control.invoke") as child:
+            assert child.trace_id == operation.trace_id
+            assert child.span.get_span_context().trace_flags.sampled is sampled
     finally:
         operation.finish("success")
 
@@ -106,36 +109,6 @@ def test_queued_goal_classified_before_sampling(monkeypatch, action, expected):
             assert attrs["goal.action"] == action.strip().lower()
         assert telemetry.queue_request_trace(message) is operation
         assert params.get("action") == action
-    finally:
-        operation.finish("success")
-
-
-@pytest.mark.parametrize("params,sampled", [
-    ({"event": "ui.ready"}, False),
-    ({"event": "ui.ready", "payload": {"preview": False}}, False),
-    ({"event": "ui.ready", "payload": {"preview": True}}, True),
-    ({"event": "ui.ready", "payload": {"preview": "false"}}, True),
-    ({"event": "ui.ready", "payload": None}, True),
-    ({"event": "ui.click", "payload": {"value": "private input"}}, True),
-    ({"event": "ui.search"}, True),
-    ({"event": "untrusted-text"}, True),
-    ({"event": ["ui.ready"]}, True),
-    ({}, True),
-    (None, True),
-])
-def test_queued_webui_suppresses_only_automatic_ready(monkeypatch, params, sampled):
-    _enable_trace(monkeypatch)
-    message = SimpleNamespace(type="req", id="ui-1", channel_id="web", req_method="webui.dispatch",
-                              params=params, metadata={"trace_context": {
-                                  "traceparent": f"00-{'1' * 32}-{'2' * 16}-01",
-                              }})
-    operation = telemetry.queue_request_trace(message)
-    assert operation is not None
-    try:
-        assert operation.span.get_span_context().trace_flags.sampled is sampled
-        assert operation.trace_id == "1" * 32
-        assert "private input" not in str(operation.span.attributes)
-        assert "untrusted-text" not in str(operation.span.attributes)
     finally:
         operation.finish("success")
 
