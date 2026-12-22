@@ -28,9 +28,9 @@ from agent_gateway.extensions.adx.control_client import AdxControlError
 from agent_gateway.extensions.agentos.agentos_router.registry_client import ImageInfo
 
 
-def _config(monkeypatch, *, sandbox=None, prepared_users=('alice', 'bob'), **overrides):
+def _config(monkeypatch, *, sandbox=None, prepared_users=('alice', 'bob'), workspace_root=None, **overrides):
     monkeypatch.setenv('TEST_ADX_KEY', 'platform-secret')
-    root = Path(tempfile.mkdtemp(prefix='adx-env-gateway-'))
+    root = workspace_root or Path(tempfile.mkdtemp(prefix='adx-env-gateway-'))
     for user in ('alice', 'bob'):
         (root / user).mkdir()
         # AgentOS deployment initializes workspaces before Gateway accepts requests.
@@ -143,6 +143,58 @@ def _router(config, *, auth_client=None):
     router.set_or_update_server_config(config={})
     router.test_api = api
     return router, clients
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('relative_root', [False, True])
+async def test_adx_create_preserves_workspace_symlink_for_affinity(monkeypatch, tmp_path, relative_root):
+    root = tmp_path / 'users'
+    public = root / 'alice'
+    target = tmp_path / 'imports' / 'node-a' / 'users' / 'alice'
+    target.parent.mkdir(parents=True)
+    if relative_root:
+        monkeypatch.chdir(tmp_path)
+        root.symlink_to(target.parent, target_is_directory=True)
+        config = _config(monkeypatch, workspace_root=Path('users'))
+    else:
+        root.mkdir()
+        config = _config(monkeypatch, workspace_root=root)
+        public.rename(target)
+        public.symlink_to(target, target_is_directory=True)
+    router, _ = _router(config)
+    await router.connect('')
+    try:
+        assert (await router.send_request(_request('alice'))).ok
+        body = router.test_api.creates[0]
+        mount = body['mounts'][0]
+        assert mount['host_path'] == str(public)
+        assert mount['target'] == config.workspace_target
+        assert body['env']['JIUWENSWARM_USER_DIRECTORY'] == str(public)
+    finally:
+        await router.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_adx_create_rejects_symlink_through_missing_directory(monkeypatch, tmp_path):
+    root = tmp_path / 'users'
+    root.mkdir()
+    config = _config(monkeypatch, workspace_root=root)
+    public = root / 'alice'
+    target = tmp_path / 'imports' / 'alice'
+    target.parent.mkdir()
+    public.rename(target)
+    public.symlink_to('../absent/../imports/alice', target_is_directory=True)
+    assert not public.exists()
+
+    router, _ = _router(config)
+    await router.connect('')
+    try:
+        failed = await router.send_request(_request('alice'))
+        assert not failed.ok
+        assert 'agent workspace does not exist' in failed.payload['error']
+        assert not router.test_api.creates
+    finally:
+        await router.shutdown()
 
 
 @pytest.mark.asyncio
