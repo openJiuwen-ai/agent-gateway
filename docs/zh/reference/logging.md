@@ -4,20 +4,35 @@
 
 ## 日志文件与配置
 
-网关组件日志写入 `gateway.log`（滚动文件）；组件按 logger 名划分，另产出 `channel.log`、`agent_server.log`、`full.log`、`permissions.log`。
+网关组件日志写入 `logs/gateway/agent_gateway/gateway.log`（滚动文件）；组件按 logger 名划分，另产出 `channel.log`、`agent_server.log`、`full.log`、`permissions.log`。
 
-日志级别在 `config.yaml` 的 `logging` 段配置：
+与 JiuWenSwarm 一起安装时，Gateway 处理消息期间写出的日志由 JiuWenSwarm 写进它的 `logs/gateway/gateway.log`。这些行的关联键一栏带有当前消息的会话 id 和请求 id，取自消息的 `session_id` 和 `id`。
+
+日志级别在 `logging` 段配置。网关先看自己的 `config-gateway.yaml`，那里没写的再看和 JiuWenSwarm 共用的 `config.yaml`；两处都写了时以 `config-gateway.yaml` 为准：
 
 | 键 | 作用 | 默认 |
 | --- | --- | --- |
 | `level` | 所有组件的基础级别 | `INFO` |
 | `console_level` | 控制台（stderr）输出级别 | 同 `level` |
-| `gateway` | 网关组件日志文件级别 | 同 `level` |
-| `channel` | 渠道组件日志文件级别 | 同 `level` |
-| `agent_server` | AgentServer 组件日志文件级别 | 同 `level` |
+| `gateway` | `logs/gateway/agent_gateway/gateway.log` 的级别 | 同 `level` |
+| `channel` | `logs/gateway/agent_gateway/channel.log` 的级别 | 同 `level` |
+| `agent_server` | `logs/gateway/agent_gateway/agent_server.log` 的级别 | 同 `level` |
+| `permissions` | `logs/gateway/agent_gateway/permissions.log` 的级别 | 同 `agent_server` |
 | `full` | 汇总日志 `full.log` 的级别（不含网关组件） | 同 `level` |
 
 环境变量 `LOG_LEVEL` 只覆盖**控制台**级别，不改变组件日志文件的级别。
+
+`agent_server`、`permissions` 也可以写在 `server` 一段里；`gateway`、`channel` 写成目录那一段时，级别写在段里面。
+
+企业版的 `permissions` 独立级别在 YAML 中配置。管理面更新其他日志级别时，已配置的 `permissions` 级别继续生效。
+
+`harness` 可以随日志级别一起保存。企业版 AgentServer 启动时读取数据库中的 `harness` 级别。Gateway 使用上表中的字段控制自身日志级别。
+
+网关自带的两份配置模板里不再带级别，新安装时只改 `config.yaml` 就能管到网关自己的日志。已有的 `config-gateway.yaml` 里如果写着这些级别，以它为准，`config.yaml` 里的级别对网关自己的日志不起作用；把 `config-gateway.yaml` 里 `logging` 段的这些级别删掉以后，才会跟着 `config.yaml` 走。
+
+日志的位置也在 `logging` 段改：`unified_dir` 是所有日志的目录；`gateway`、`runtime` 可以各写一段，段里的 `dir` 是这个目录的位置。位置同样先看 `config-gateway.yaml`，那里没有写时，看和 JiuWenSwarm 共用的 `config.yaml`。写法和规则见 JiuwenSwarm 的日志文档。
+
+进程在首次使用时读取日志目录配置。修改目录后重启服务，新的位置才会生效。
 
 ## 热路径日志契约
 

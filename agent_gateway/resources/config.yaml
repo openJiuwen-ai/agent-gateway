@@ -2,13 +2,15 @@
 # 启动时自动同步；保留 WHL 完整版本后缀，旧包或源码无日期时仅写版本号。
 config_version: ""
 
+# 日志级别不写在这里：网关自己的日志和母仓共用 config.yaml 里 logging 段的级别。
+# 只在运行时修改过级别时，修改的结果才会写进本文件；写在本文件里的级别比 config.yaml 里的优先。
 logging:
-  level: INFO
-  console_level: INFO
-  gateway: INFO
-  channel: INFO
-  agent_server: INFO
-  full: INFO
+  # 日志的存放位置，改了要重启才生效。unified_dir：所有日志放在哪，空 = 数据目录下的 logs\。
+  # runtime 一段的 dir 只改这个目录的位置，空 = 跟着 unified_dir。
+  # gateway、channel 既是目录的名字，也是级别的名字；要改 gateway 目录的位置，把 gateway 写成一段，级别写进段里。
+  unified_dir: ""
+  runtime:
+    dir: ""
 
 endpoint_profile_overrides:
 

@@ -22,7 +22,7 @@ from tests.unit_tests.channel._web_channel_factory import make_web_channel
 async def test_web_channel_persists_frontend_context_usage_off_loop(tmp_path, monkeypatch, edition):
     monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
     monkeypatch.setattr(paths, "get_user_workspace_dir", lambda: tmp_path)
-    logs = tmp_path / "logs" / "agent"
+    logs = tmp_path / "logs" / "gateway"
     channel = make_web_channel()
     frame = {
         "event": "context.usage",
@@ -39,7 +39,7 @@ async def test_web_channel_persists_frontend_context_usage_off_loop(tmp_path, mo
 def test_web_channel_rotates_frontend_context_usage_log(tmp_path, monkeypatch, edition):
     monkeypatch.setenv("JIUWENSWARM_EDITION", edition)
     monkeypatch.setattr(paths, "get_user_workspace_dir", lambda: tmp_path)
-    logs = tmp_path / "logs" / "agent"
+    logs = tmp_path / "logs" / "gateway"
     monkeypatch.setattr(
         "agent_gateway.channel_manager.web.web_connect._CONTEXT_USAGE_MAX_BYTES",
         12,
