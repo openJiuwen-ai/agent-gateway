@@ -397,6 +397,16 @@ class GatewayDbCronJobStore:
             deleted = await store.delete(_TABLE, identity)
             if deleted:
                 self._bump_revision()
+                # 任务删除时清理其运行历史（含失效的产物下载令牌），best-effort：
+                # 清理失败只记日志，任务删除不回滚。
+                try:
+                    from agent_gateway.cron import run_store
+
+                    await run_store.delete_runs_for_job(job_id)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "[CronRun] delete runs for job failed job=%s", job_id, exc_info=True,
+                    )
             return bool(deleted)
 
     async def watch(self, callback: Any) -> None:

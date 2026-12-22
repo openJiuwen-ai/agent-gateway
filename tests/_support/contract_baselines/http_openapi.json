@@ -1369,6 +1369,26 @@
         ]
       }
     },
+    "/api/v1/cron/jobs/{id}/runs": {
+      "get": {
+        "description": "列任务运行历史（含产物快照）",
+        "operationId": "webhttp_cron_job_runs_GET__cron_jobs__id__runs_api_v1_cron_jobs__id__runs_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "列任务运行历史（含产物快照）",
+        "tags": [
+          "cron"
+        ]
+      }
+    },
     "/api/v1/cron/runs/live": {
       "get": {
         "operationId": "cron_runs_live_api_v1_cron_runs_live_get",
