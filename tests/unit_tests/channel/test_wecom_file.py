@@ -103,15 +103,15 @@ async def test_wecom_channel_file_service_initialization():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "kind, prefix, category, content",
+    "kind, prefix, content",
     [
-        ("image", "img", "images", "[图片]"),
-        ("file", "file", "files", "[文件: report.pdf]"),
-        ("voice", "voice", "voice", "[语音]"),
-        ("video", "video", "video", "[视频]"),
+        ("image", "img", "[图片]"),
+        ("file", "file", "[文件: report.pdf]"),
+        ("voice", "voice", "[语音]"),
+        ("video", "video", "[视频]"),
     ],
 )
-async def test_wecom_media_download_uses_message_type(monkeypatch, kind, prefix, category, content):
+async def test_wecom_media_download_uses_message_type(monkeypatch, kind, prefix, content):
     monkeypatch.setattr(wecom_connect, "time", SimpleNamespace(time=lambda: 123.0))
     channel = WecomChannel(WecomConfig(), RobotMessageRouter())
     channel._file_service = MagicMock(spec=WecomFileService)
@@ -126,9 +126,48 @@ async def test_wecom_media_download_uses_message_type(monkeypatch, kind, prefix,
 
     extra = {"filename": "report.pdf"} if kind == "file" else {}
     channel._file_service.download_file.assert_awaited_once_with(
-        url="url", aes_key="key", message_id=f"{prefix}_123000", file_category=category, **extra
+        url="url", aes_key="key", message_id=f"{prefix}_123000", file_category=kind, **extra
     )
     assert [msg.params for msg in received] == [{"content": content, "query": content, "files": [attachment]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind, category, directory, local_name",
+    [
+        ("image", "image", "images", "m1_123000.bin"),
+        ("mixed", "image", "images", "m1_0_123000.bin"),
+        ("file", "file", "files", "m1_123000_report_1.pdf"),
+        ("voice", "voice", "voice", "m1_123000.bin"),
+        ("video", "video", "video", "m1_123000.bin"),
+    ],
+)
+async def test_wecom_media_category_and_persistence_directory(monkeypatch, kind, category, directory, local_name):
+    monkeypatch.setattr(
+        "agent_gateway.channel_manager.im_platforms.wecom.wecom_file_service.time",
+        SimpleNamespace(time=lambda: 123.0),
+    )
+    channel = WecomChannel(WecomConfig(), RobotMessageRouter())
+    sdk = SimpleNamespace(download_file=AsyncMock(return_value={"buffer": b"data"}))
+    channel._file_service = WecomFileService(sdk)
+    persist = AsyncMock(return_value={"path": "/ws/saved", "file_category": directory})
+    channel.set_file_persist_hook(persist)
+    received = []
+    channel.on_message(received.append)
+    media = {"url": "url", "aeskey": "key"}
+    if kind == "file":
+        media["filename"] = "report:1.pdf"
+    elif kind == "mixed":
+        media = {"msgitem": [{"msgtype": "image", "image": media}]}
+    frame = {"body": {"chatid": "chat", "msgid": "m1", kind: media}}
+
+    await getattr(channel, f"_handle_{kind}_message")(frame)
+
+    persist.assert_awaited_once_with(b"data", directory, local_name)
+    [message] = received
+    [attachment] = message.params["files"]
+    assert attachment["file_category"] == category
+    assert attachment["name"] == ("report:1.pdf" if kind == "file" else local_name)
 
 
 @pytest.mark.asyncio
@@ -147,7 +186,7 @@ async def test_wecom_file_download_failure_preserves_filename(fields, expected_n
     await channel._handle_file_message(frame)
 
     channel._file_service.download_file.assert_awaited_once_with(
-        url="url", aes_key="key", message_id="m1", file_category="files", filename=expected_name
+        url="url", aes_key="key", message_id="m1", file_category="file", filename=expected_name
     )
     content = f"[文件: {expected_name} 下载失败]"
     assert [msg.params for msg in received] == [{"content": content, "query": content}]

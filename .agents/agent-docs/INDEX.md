@@ -118,7 +118,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_20261222_1635_wecom-media-download](features/F_20261222_1635_wecom-media-download.md) | F | 企业微信按媒体类型处理附件下载 | mingo007 | 无独立 D：仅合并企微内部的媒体下载流程，保持消息和附件契约不变。 |
+| [F_20261222_1635_wecom-media-download](features/F_20261222_1635_wecom-media-download.md) | F | 企业微信按媒体类型处理附件下载 | mingo007 | 无独立 D：仅调整企微内部的媒体下载流程，按文件服务约定传递媒体类型，保留现有落盘目录。 |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 

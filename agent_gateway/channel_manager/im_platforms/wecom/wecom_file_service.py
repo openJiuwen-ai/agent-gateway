@@ -25,6 +25,9 @@ from agent_gateway.channel_manager.im_platforms.file_types import (
     safe_local_filename,
 )
 
+# 只有图片和普通文件的落盘目录与消息中的媒体类型不同。
+_PERSIST_DIRECTORIES = {"image": "images", "file": "files"}
+
 
 class WecomFileService(AttachmentFileService):
     """企业微信文件服务，处理文件下载和上传。"""
@@ -123,8 +126,9 @@ class WecomFileService(AttachmentFileService):
                 # 图片/语音/视频使用时间戳命名
                 local_filename = f"{message_id}_{timestamp}{extension}"
 
+            persist_category = _PERSIST_DIRECTORIES.get(file_category, file_category)
             persisted = await persist_downloaded_attachment(
-                self._persist_hook, file_data, file_category, local_filename,
+                self._persist_hook, file_data, persist_category, local_filename,
             )
             file_info = {
                 "path": persisted["path"],
@@ -135,7 +139,7 @@ class WecomFileService(AttachmentFileService):
             }
 
             logger.info(
-                f"[WecomFileService] 文件下载成功: {file_category}/{local_filename} "
+                f"[WecomFileService] 文件下载成功: {persist_category}/{local_filename} "
                 f"size={len(file_data)}"
             )
             return file_info

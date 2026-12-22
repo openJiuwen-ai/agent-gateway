@@ -62,16 +62,15 @@ except ImportError:
 
 
 class _MediaType(Enum):
-    IMAGE = ("image", "图片", "img", "images")
-    FILE = ("file", "文件", "file", "files")
-    VOICE = ("voice", "语音", "voice", "voice")
-    VIDEO = ("video", "视频", "video", "video")
+    IMAGE = ("image", "图片", "img")
+    FILE = ("file", "文件", "file")
+    VOICE = ("voice", "语音", "voice")
+    VIDEO = ("video", "视频", "video")
 
-    def __init__(self, body_key: str, label: str, id_prefix: str, file_category: str) -> None:
+    def __init__(self, body_key: str, label: str, id_prefix: str) -> None:
         self.body_key = body_key
         self.label = label
         self.id_prefix = id_prefix
-        self.file_category = file_category
 
 
 class WecomConfig(BaseModel):
@@ -1465,7 +1464,7 @@ class WecomChannel(BaseChannel):
             "url": url,
             "aes_key": aes_key,
             "message_id": req_id or f"{media.id_prefix}_{int(time.time() * 1000)}",
-            "file_category": media.file_category,
+            "file_category": media.body_key,
         }
         if media is _MediaType.FILE:
             filename = media_data.get("filename", "unknown_file")
@@ -1555,7 +1554,7 @@ class WecomChannel(BaseChannel):
                             url=url,
                             aes_key=aes_key,
                             message_id=f"{message_id}_{idx}",
-                            file_category="images",
+                            file_category=item_type,
                         )
                     except AttachmentPersistError:
                         logger.warning(
