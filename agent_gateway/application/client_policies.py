@@ -9,6 +9,12 @@ from typing import TYPE_CHECKING, Any, Callable
 if TYPE_CHECKING:
     from agent_gateway.startup.deployment_profile import DeploymentProfile
 
+from agent_gateway.channel_manager.im_attachment_policy import (
+    allow_im_attachment,
+    require_authenticated_im_route,
+    select_im_attachment_guard_from_client as select_im_attachment_guard_from_client,
+)
+
 
 def _managed_routing(profile: DeploymentProfile) -> bool:
     return profile.managed_routing is True
@@ -37,16 +43,8 @@ def select_attachment_overwrite(profile: DeploymentProfile) -> bool:
 
 def select_im_attachment_guard(profile: DeploymentProfile) -> Callable[[], None]:
     if _managed_routing(profile):
-        return _require_authenticated_im_route
-    return _allow_im_attachment
-
-
-def _require_authenticated_im_route() -> None:
-    raise RuntimeError("IM attachment routing requires an authenticated AgentOS user_id")
-
-
-def _allow_im_attachment() -> None:
-    pass
+        return require_authenticated_im_route
+    return allow_im_attachment
 
 
 def select_gateway_config_location(profile: DeploymentProfile) -> bool:
@@ -120,12 +118,6 @@ def select_web_frame_projector_from_client(client: Any) -> Callable[[Any], Any]:
 
 def select_attachment_overwrite_from_client(client: Any) -> bool:
     return not _legacy_managed_routing(client)
-
-
-def select_im_attachment_guard_from_client(client: Any) -> Callable[[], None]:
-    if _legacy_managed_routing(client):
-        return _require_authenticated_im_route
-    return _allow_im_attachment
 
 
 def select_container_file_backend_from_client(client: Any) -> Any:
