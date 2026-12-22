@@ -622,36 +622,6 @@ def update_browser_decision_in_config(updates: dict[str, Any]) -> None:
     dump_yaml_round_trip(CONFIG_YAML_PATH, data)
 
 
-
-def update_permissions_enabled_in_config(value: bool) -> None:
-    """Persist the legacy permission switch as a canonical manual profile."""
-    update_permissions_profile_in_config("default" if value else "full_access")
-
-
-def update_permissions_profile_in_config(profile: str) -> None:
-    """Atomically persist the Web permission profile to runtime fields."""
-    runtime_values = {
-        "default": (True, "manual"),
-        "automatic": (True, "auto"),
-        "full_access": (False, "manual"),
-    }
-    try:
-        enabled, mode = runtime_values[profile]
-    except KeyError as exc:
-        raise ValueError(f"invalid permissions_profile: {profile}") from exc
-
-    def _mutate(data: dict[str, Any]) -> dict[str, Any]:
-        permissions = data.get("permissions")
-        if not isinstance(permissions, dict):
-            permissions = {}
-            data["permissions"] = permissions
-        permissions["enabled"] = enabled
-        permissions["mode"] = mode
-        return data
-
-    update_config(_mutate)
-
-
 # ---------- 数字分身相关配置 ----------
 
 
