@@ -60,27 +60,6 @@ def validate_security(config: Any) -> None:
         raise ValueError("Card authentication requires an authentication method")
 
 
-def agent_card_security(config: Any) -> dict[str, Any]:
-    if config.auth_type == "none":
-        return {}
-    from a2a.types import SecurityScheme
-
-    scheme = (
-        SecurityScheme(http_auth_security_scheme={"scheme": "bearer"})
-        if config.auth_type == "bearer"
-        else SecurityScheme(
-            api_key_security_scheme={
-                "location": "header",
-                "name": config.api_key_header,
-            }
-        )
-    )
-    return {
-        "security_schemes": {"ingress": scheme},
-        "security_requirements": [{"schemes": {"ingress": {"list": []}}}],
-    }
-
-
 class A2AAuthenticationMiddleware:
     """Check headers before routing or reading request bodies, including streams."""
 
