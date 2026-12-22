@@ -5,7 +5,7 @@ type: F
 author: yechenzhen
 author_email: yechenzhen1@huawei.com
 modules: [extensions/agentos]
-files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/channel_manager/web/web_connect.py, agent_gateway/channel_manager/web/invoke.py, tests/unit_tests/extensions/test_agentos_auth_revocation_event.py, tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py, tests/unit_tests/extensions/test_agentos_auth_revocation_service.py, tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py, tests/unit_tests/channel/test_web_revocation_gate.py, tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py]
+files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/channel_manager/web/web_connect.py, agent_gateway/channel_manager/web/invoke.py, tests/unit_tests/extensions/test_agentos_auth_revocation_event.py, tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py, tests/unit_tests/extensions/test_agentos_auth_revocation_service.py, tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py, tests/unit_tests/channel/test_web_revocation_gate.py, tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py, agent_gateway/channel_manager/protocol/web_proxy/web_proxy_connect.py, agent_gateway/channel_manager/protocol/web_proxy/web_proxy_listen.py, tests/unit_tests/channel/test_web_proxy_revocation_gate.py]
 designs: [D-20261210-1341-agentos-auth-revocation]
 design_note: null
 ---
@@ -16,8 +16,8 @@ design_note: null
 
 - 设计：[D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md)。
 - spec：[S_02_auth_revocation_subscription](../specs/agentos/S_02_auth_revocation_subscription.md)，适用于订阅组件被创建并启动之后的行为。
-- 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写；2026-12-21 记录契约定稿后再次修订，同日把键方案改为每次删除一个键。
-- 实际实施范围：十个 MR 中的前四个。PR1（订阅基础，已合入 develop，squash `10e21cd86`）、PR2（连接索引，已合入）、PR3（Web 入口接线，已合入，squash `43493115f`）与记录契约修订（本批）。PR3 把 `ConnectionIndex` 接到 Web 入口：`WebChannel` 构造新增 `revocation_gate` 参数（None 即未启用），握手拿到 IAM UUID 后登记（失效账户 1008 拒绝），`dispatch_web_request` 入口复核失效即 FORBIDDEN 拒答，断开时摘除。记录契约修订把已合入的解析和订阅改为定稿契约：四字段记录，删用户的写在 `/agentos/manager/delete/{user_id}`，删实例的写在 `/agentos/manager/delete/{user_id}/{inst_id}`，按 `scope` 分派到 `on_revoke` 与新增的 `on_sandbox_delete`，不合法的记录跳过并告警，`sandbox` 记录按键去重。后六个 MR（PR4 写出屏障与 TUI、PR5 web_proxy、PR6 关闭动作、PR7 定时任务清理、PR8 实例停止、PR9 应用装配）尚未实施。
+- 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写；2026-12-21 记录契约定稿后再次修订，同日把键方案改为每次删除一个键；同日增加 PR5。
+- 实际实施范围：十个 MR 中的前五个。PR1（订阅基础，已合入 develop，squash `10e21cd86`）、PR2（连接索引，已合入）、PR3（Web 入口接线，已合入，squash `43493115f`）、记录契约修订（已合入 develop）与 PR5（web_proxy 接线，本批）。PR4（写出屏障与 TUI）另行提交。PR3 把 `ConnectionIndex` 接到 Web 入口：`WebChannel` 构造新增 `revocation_gate` 参数（None 即未启用），握手拿到 IAM UUID 后登记（失效账户 1008 拒绝），`dispatch_web_request` 入口复核失效即 FORBIDDEN 拒答，断开时摘除。记录契约修订把已合入的解析和订阅改为定稿契约：四字段记录，删用户的写在 `/agentos/manager/delete/{user_id}`，删实例的写在 `/agentos/manager/delete/{user_id}/{inst_id}`，按 `scope` 分派到 `on_revoke` 与新增的 `on_sandbox_delete`，不合法的记录跳过并告警，`sandbox` 记录按键去重。PR5 把 web_proxy 入口接到同一个 gate：被代理的请求和隧道在鉴权后登记，已删除账户的请求不转发（HTTP 403、隧道 1008）；等上游应答、流式写出、隧道转发期间账户被删除时，内容不再交给客户端。后四个 MR（关闭动作、定时任务清理、实例停止、应用装配）尚未实施。
 - 契约来源：`2026-12-09 方案文档《用户删除后的登录态吊销与连接注销设计》`（第 5.3 节定义标记结构）。12-15 修订：初版按 `/mindagent/{认证域}/auth/revocations/{事件 ID}` JSON 通知实现；新版方案把标记改为 `/agentos/manager/deleted-user/{username}`，值为纯 UUID，lease 86400 秒，按 username 键、按 UUID 匹配。12-21 定稿：管理面把删用户的记录写在 `/agentos/manager/delete/{user_id}`，删实例的记录写在 `/agentos/manager/delete/{user_id}/{inst_id}`，值为四字段 JSON（`user_id`、`user_name`、`scope`、`agent_type`），`user` 记录租约 86400 秒、`sandbox` 记录租约 600 秒，删除之间互不覆盖；不合法的记录跳过并告警；停止实例不核对归属。同日的第一稿是所有删除共用一个固定键 `/agentos/manager/deletion`，评估并发后果后排除，改为用键的层数区分两种删除（见决策 30）。本文件描述定稿后的现状。
 
 ## 决策归属与关系
@@ -74,6 +74,11 @@ design_note: null
 30. **删用户和删实例的记录分在两层的键上（12-21，用户提出）。** 第一稿让所有删除共用一个固定键，后写覆盖前写：进程离线或订阅暂停期间的旧记录会被新删除替换，读不到就丢失；键上只有一个租约，`user` 记录会被随后写入的 `sandbox` 记录提前带走过期；处理过慢时排队中的记录也不再补读。改为删用户的记录写 `/agentos/manager/delete/{user_id}`、删实例的记录写 `/agentos/manager/delete/{user_id}/{inst_id}`。这样不同的删除各有自己的键，两类记录也不可能互相替换；管理面不需要为每次删除生成标识，重试自然落在同一个键上。只按用户分键（只有一层 `/delete/{user_id}`）不够：同一用户先后删除两种沙箱仍然互相覆盖。中间一稿给每次删除生成 `record_id`，因为多出“重试时复用”的要求、键上也看不出删的是哪一类而被取代。`inst_id` 是被删除沙箱的 ID，也就是注册表实例行里的 `instance_id`（12-21 用户决定）。每个沙箱的 ID 各不相同，沙箱重建后也会变，Gateway 因此可以核对要停止的是不是被删除的那个沙箱（见 PR8），重建出来的新实例不会被误停。曾考虑用注册表的 `service_id`（由用户名和类型算出，随时可得），但它区分不了重建前后的沙箱；!951 也是按沙箱 ID 实现的。代价是沙箱创建完成之前没有 ID，这时管理面写不出删沙箱的记录。同一个键被再次写入只会发生在管理面重试时，订阅按键和修订号去重，重复停止同一个沙箱无害。
 31. **键与值必须一致。** 键里的账户与值里的 `user_id` 不是同一个账户，或者键的层数（是否带 `inst_id`）与值里的 `scope` 不一致时，记录被跳过并告警：无法判断该信任键还是值，不能据此关闭任何一个账户的连接，也不能判断删的是哪一类（12-21）。
 32. **快照里的记录处理完一条就销掉一条到达时间戳。** 此前快照阶段应用的记录不销时间戳。单键时快照最多一条，问题没有暴露；改为多条记录后，残留的时间戳被看门狗当作“已到达却未被应用的消息”，快照里的记录达到四条时，订阅在就绪约 15 秒后误判为处理过慢，暂停后重开一轮，如此反复。用 20 条记录的快照复现了这个问题（间隔 0.1 秒、超时 1.5 秒时 3 秒内重开一轮）；修正后同一场景保持就绪（12-21）。
+33. **web_proxy 用自己的鉴权结果拿到 IAM UUID。** 每个被代理的请求都单独经过 IAM 鉴权，`_authenticate_web_proxy` 因此多返回一项 token 对应的 IAM UUID；路由与沙箱仍按 username，不改变工作区布局（12-21，PR5）。
+34. **登记保持到这次代理结束。** HTTP 请求登记的是 `Request`，隧道登记的是浏览器的 `WebSocket`。流式响应在处理函数返回后才开始写数据，所以它的摘除放在流的收尾里，与沙箱持有的释放同一处；转发前的任何提前返回都会摘除（12-21，PR5）。
+35. **流式写出和隧道转发逐块复核。** 账户在流或隧道存续期间被删除时，不再把之后的内容交给客户端，流或隧道随之结束；不另发拒绝应答，因为 HTTP 应答头已经发出（12-21，PR5）。
+36. **流式应答在开始之前也复核一次。** 等上游应答期间账户被删除时，流式应答与非流式应答一致：不把 200 的应答头和流交给客户端，改回 403。此前只在流里逐块复核，客户端会先收到 200，再得到一个中途停止的流（12-22，PR5，机器检视意见）。
+37. **认证成功却没有 UUID 的请求，在装配了吊销时被拒绝。** 吊销只能按 IAM UUID 判断，这样的请求无法判断账户是否已删除，此前会被放行且没有日志。现在与 Web 入口一致回 401 并记录警告；没有装配吊销（gate 为 None）时保持原来的行为（12-22，PR5，机器检视意见）。
 
 ## 与设计的偏差
 
@@ -90,6 +95,10 @@ design_note: null
 | 2026-12-21 / 记录改为两层键 | 分支 `feature/user-revocation-mark-contract`，基于 develop `40f23a8a8`；etcd 为替身 | 对吊销相关的六个测试文件逐个运行 `.venv/bin/python -m pytest <文件> --no-cov -q -p no:cacheprovider` | 通过 168 项：记录解析 61 项，订阅 49 项，连接索引 10 项，Watch 流 33 项，回环 HTTP 6 项，Web 入口 9 项。覆盖键的两种形态、键与值在账户和 scope 上一致、多条记录的快照、`sandbox` 记录按键去重与遗忘、同一个键再次写入时重新应用，以及快照记录很多时订阅不再误判停滞（去掉修正后该用例失败） | 真实 etcd 未执行 |
 | 2026-12-21 / 记录改为两层键的全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 10009 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`，用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`。该文件和被测代码与 develop 一致（在不含本批改动的另一个工作区里单独运行同样失败），与本批改动无关 |
 | 2026-12-21 / 记录改为两层键的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
+| 2026-12-22 / PR5 检视修复 | 分支 `feature/user-revocation-web-proxy`，基于 develop `4bb8e7053`；IAM 客户端、上游、gate 为替身 | `.venv/bin/python -m pytest tests/unit_tests/channel/test_web_proxy_revocation_gate.py --no-cov -q -p no:cacheprovider` | 通过 15 项，其中新增 3 项：流式应答开始前账户被删除时回 403 并关闭上游连接；认证成功但没有 UUID 的请求在装配吊销后被拒绝；没有装配吊销时照常放行。前两项在修复前失败 | 无 |
+| 2026-12-21 / PR5 web_proxy 接线 | 分支 `feature/user-revocation-web-proxy`，基于 develop `40f23a8a8`（PR3 合入后）；IAM 客户端、上游、gate 与 WebSocket 均为替身，不监听端口 | `.venv/bin/python -m pytest tests/unit_tests/channel/test_web_proxy_revocation_gate.py tests/unit_tests/channel/test_web_proxy_refresh_lock_release.py --no-cov -q -p no:cacheprovider` | 新增 12 项全部通过：IAM 开启时认证返回 UUID、关闭时为空；已删除账户的 HTTP 请求回 403 且不解析沙箱，隧道以 1008 关闭且不建立；未失效请求与隧道在结束后释放登记；等待上游应答期间失效时不交付应答；流与隧道在失效后停止；流式响应在流结束时才释放登记。刷新锁用例 3 项通过 | 真实 IAM、真实上游未执行；真实 etcd 未执行 |
+| 2026-12-21 / PR5 全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 9987 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`：用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`（`Errno 49`）。其中认证函数完整返回值的 3 处断言已随返回值的变化更新 |
+| 2026-12-21 / PR5 的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
 | 2026-12-21 / 记录契约修订的第一稿（所有删除共用一个键，已被下一行取代） | 分支 `feature/user-revocation-mark-contract`，基于 develop `40f23a8a8`（PR3 合入后）；etcd 为替身 | 对吊销相关的六个测试文件逐个运行 `.venv/bin/python -m pytest <文件> --no-cov -q -p no:cacheprovider` | 通过 146 项：记录解析 44 项，订阅 44 项，连接索引 10 项，Watch 流 33 项，回环 HTTP 6 项，Web 入口 9 项。覆盖固定键与四个字段的校验、不合法的记录跳过后订阅保持就绪、`sandbox` 记录不吊销账户、同一修订号只应用一次、更新的记录再次应用。ruff 在同一范围内由 166 项降到 154 项，没有新增 | 真实 etcd 未执行 |
 | 2026-12-21 / 记录契约修订的全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth tests/unit -q --no-cov -p no:cacheprovider` | 通过 9987 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`：用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`（`Errno 49`）。该文件和被测代码与 develop 一致，与本批改动无关 |
 | 2026-12-21 / 记录契约修订的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行（无法绑定 `127.0.0.2`） |
@@ -108,7 +117,7 @@ design_note: null
 
 ### 可见行为、副作用与证据有效范围
 
-前四批没有改变 Gateway 的任何对外行为（订阅组件与连接索引没有被装配）。PR3 引入了 Web 入口的接线点，但 `revocation_gate` 默认 None：未装配（PR9 之前）时握手与派发路径逐分支旁路，对外行为不变。可以被观察到的是接线本身：构造传入 gate 后，握手登记、失效拒绝 1008、派发 FORBIDDEN 拒答、断开摘除都可通过替身验证。
+前五批没有改变 Gateway 的任何对外行为（订阅组件与连接索引没有被装配）。PR3 与 PR5 引入 Web、web_proxy 入口的接线点，但 `revocation_gate` 默认 None：未装配（PR9 之前）时各路径逐分支旁路，对外行为不变。可以被观察到的是接线本身：构造传入 gate 后，握手登记、失效拒绝、派发拒答、断开摘除都可通过替身验证。
 
 - 模型和用户可见结果：无（默认关闭）。
 - 真实入口：WebChannel 构造参数；测试直接构造并驱动 `handle_connection`。
@@ -118,17 +127,17 @@ design_note: null
 
 ## 验证结论
 
-- 已证明范围：删除记录（键的两种形态、键与值在账户和 scope 上一致、四个字段、UUID 与 scope 取值）的校验，不合法记录的跳过，`user` 与 `sandbox` 两种记录的分派、多条记录的快照和 `sandbox` 记录的按键去重；Watch 流对订阅确认、变更、进度、取消和压缩的识别，以及无法解析的内容被拒绝；订阅的状态转移、代次、活性检测、暂停和恢复；失效标记的保留和引用；在真实的 HTTP 栈上进度请求与订阅请求位于同一个请求；非 200 应答读错误体失败时不泄漏连接并换端点重试；`kv_client` 与 `endpoints` 不一致时立即报错；Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路。
-- 未覆盖或未通过的承诺：没有在真实 etcd 上运行。写出屏障、web_proxy、连接关闭、实例停止和定时任务移除（PR4–PR9）没有实现，也没有验证；`on_revoke` 与 `on_sandbox_delete` 的生产调用方尚未接入。
-- 可支持的交付判断：前四批的范围（I-01、Web 入口接线与定稿的记录契约）已经实现并经过替身验证，可以作为写出屏障与清理接线的基础。默认关闭下不改变现有行为。
+- 已证明范围：删除记录（键的两种形态、键与值在账户和 scope 上一致、四个字段、UUID 与 scope 取值）的校验，不合法记录的跳过，`user` 与 `sandbox` 两种记录的分派、多条记录的快照和 `sandbox` 记录的按键去重；Watch 流对订阅确认、变更、进度、取消和压缩的识别，以及无法解析的内容被拒绝；订阅的状态转移、代次、活性检测、暂停和恢复；失效标记的保留和引用；在真实的 HTTP 栈上进度请求与订阅请求位于同一个请求；非 200 应答读错误体失败时不泄漏连接并换端点重试；`kv_client` 与 `endpoints` 不一致时立即报错；Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路；web_proxy 入口的鉴权后登记、转发前拒绝、HTTP 应答与流式复核、隧道转发复核与摘除。
+- 未覆盖或未通过的承诺：没有在真实 etcd 上运行。写出屏障与 TUI 入口的检查（PR4，另行提交）、连接关闭、实例停止和定时任务移除（PR6–PR9）没有实现，也没有验证；已删除账户在删除前建立的流和隧道被结束时没有明确的关闭码（PR6）；`on_revoke` 与 `on_sandbox_delete` 的生产调用方尚未接入。
+- 可支持的交付判断：前五批的范围（I-01、Web 入口与 web_proxy 入口接线）已经实现并经过替身验证，可以作为写出屏障与清理接线的基础。默认关闭下不改变现有行为。
 
 ### 覆盖与资料同步
 
 - 已盘点：与通知订阅相关的现有代码，包括 `common/etcd/client.py`、registry watcher、config updater、Web 和 TUI 的握手入口。
 - 已理解：etcd JSON 网关的 Watch 用法和进度请求的规则，依据是两版源码。
 - 已检视：本批新增的四个源文件和四个测试文件；12-15 复核了检视意见两条（session 泄漏与端点一致性）并修复。
-- 已更新：spec `S_02_auth_revocation_subscription` 随 12-15 与 12-21 两次契约修订同步；设计文档 5.2、6.1 与验证表同步到定稿契约和两层键方案。
-- 明确排除：请求写出与 web_proxy 的检查（PR4、PR5）、按记录停止实例（PR8）、移除定时任务（PR7）。
+- 已更新：spec `S_02_auth_revocation_subscription` 随 12-15 与 12-21 两次契约修订同步；设计文档 5.2、6.1 与验证表同步到定稿契约和两层键方案；PR5 增加 4.2e（web_proxy 入口接线）。
+- 明确排除：写出屏障与 TUI 入口的检查（PR4）、关闭连接（PR6）、移除定时任务（PR7）、按记录停止实例（PR8）。
 
 ## 已知遗留
 
@@ -137,7 +146,8 @@ design_note: null
 | 没有在真实 etcd 上运行 | 开发环境没有 etcd | 与真实 etcd 的差异只能由实际运行发现 | 在有 etcd 的环境验证进度请求与修订号顺序 |
 | PR2 连接索引 | 已实现并合入：`ConnectionIndex`（register/unregister/connections/user_ids），登记时 retain、摘除时 release，失效账户拒绝登记且不留引用 | 已由 PR3 接入 Web 入口 | 已闭合 |
 | PR3 Web 入口接线 | 已实现：`WebChannel` 构造注入 `revocation_gate`（None 旁路），握手登记/1008 拒绝，`dispatch_web_request` 复核 FORBIDDEN，断开摘除；UUID 存连接属性，路由身份不变 | `revocation_gate` 尚无生产装配方（PR9 前默认 None，行为与未引入一致）；失效连接不会被主动关闭（PR6） | PR4 起接入写出屏障；PR6 关闭动作 |
-| PR4 写出屏障与 TUI / PR5 web_proxy | 尚未实现 | 记录到达后存量连接不被关闭，在途写出不被丢弃 | 设计 6.1。按原 UUID 失效连接、停止派发与投递 |
+| PR4 写出屏障与 TUI | 另行提交 | Web 与 TUI 入口尚无写出检查 | 设计 6.1 |
+| PR5 web_proxy | 已实现：鉴权后登记、转发前复核、HTTP 应答与流式复核、隧道转发复核与摘除；`revocation_gate` 默认 None 即旁路 | 已删除账户在删除前建立的流和隧道会被结束，但不会收到明确的关闭码 | PR6 关闭动作 |
 | PR6 关闭动作 | 尚未实现 | `on_revoke` 仍为空操作 | 设计 6.1。1008 关闭、幂等合并 |
 | PR7 定时任务清理 | 尚未实现 | 定时任务不被清理 | 设计 6.1。按归属删除 + 取消在途 |
 | PR8 实例停止 | 尚未实现：`on_sandbox_delete` 与 `on_revoke` 没有生产调用方 | 托管实例不被停止 | 设计 6.1。`sandbox` 记录停止对应类型，`user` 记录停止全部类型；不核对归属；失败 3 次重试后告警；重复停止同一沙箱须无害 |

@@ -469,17 +469,22 @@ async def _authenticate_web_proxy(
     remote: str,
     query_user_id: str,
     referer: str,
-) -> tuple[str, str | None]:
-    """Return ``(user_id, session_token)``.
+) -> tuple[str, str | None, str]:
+    """Return ``(user_id, session_token, iam_user_id)``.
 
-    When IAM is off, ``user_id`` is the query/Referer value (may be empty).
-    When IAM is on, the token identity wins; a claimed ``user_id`` must match.
+    When IAM is off, ``user_id`` is the query/Referer value (may be empty) and
+    ``iam_user_id`` is empty. When IAM is on, the token identity wins; a claimed
+    ``user_id`` must match, and ``iam_user_id`` is the token's IAM UUID, which
+    is what account revocation is checked against. With revocation assembled,
+    an authenticated token that carries no IAM UUID is refused: whether its
+    account was deleted cannot be told. Without it, such a request goes on as
+    before.
     """
     if not getattr(channel, "web_proxy_auth_enabled", True):
-        return query_user_id, None
+        return query_user_id, None, ""
     client = _auth_client_from_channel(channel)
     if client is None or not getattr(client, "auth_enabled", False):
-        return query_user_id, None
+        return query_user_id, None, ""
 
     token = _extract_web_proxy_token(path, headers, referer)
     result = await client.authenticate_http(
@@ -523,6 +528,16 @@ async def _authenticate_web_proxy(
         )
 
     iam_uid = str(result.user_id or "").strip()
+    if not iam_uid and getattr(channel, "_revocation_gate", None) is not None:
+        # IAM 认证成功却没有带出账户 UUID：吊销只能按 UUID 判断，这样的请求
+        # 无法判断账户是否已删除。装配了吊销时与 Web 入口一样拒绝，不让已删除
+        # 账户的请求悄悄通过；没有装配吊销时保持原来的行为。
+        logger.warning(
+            "[WebProxy] authenticated request carries no IAM UUID; request refused"
+        )
+        raise WebProxyAuthError(
+            401, "authenticated user identity is missing", "UNAUTHORIZED"
+        )
     username = ""
     if isinstance(result.extensions, dict):
         username = str(result.extensions.get("username") or "").strip()
@@ -536,7 +551,37 @@ async def _authenticate_web_proxy(
     uid = claimed or username or iam_uid
     if not uid:
         raise WebProxyAuthError(400, "user_id is required", "BAD_REQUEST")
-    return uid, token or None
+    return uid, token or None, iam_uid
+
+
+def _register_proxied(channel: Any, iam_user_id: str, target: Any) -> bool:
+    """Register an in-flight proxied request or tunnel with the revocation gate.
+
+    ``False`` means the account is deleted: nothing was registered, and the
+    caller refuses the request. Without a gate (revocation not assembled) or
+    without an IAM identity (IAM off), every request is admitted.
+    """
+    gate = getattr(channel, "_revocation_gate", None)
+    if gate is None or not iam_user_id:
+        return True
+    return gate.register(iam_user_id, target)
+
+
+def _unregister_proxied(channel: Any, iam_user_id: str, target: Any) -> None:
+    """Give up the registration ``_register_proxied`` took; pairs with it."""
+    gate = getattr(channel, "_revocation_gate", None)
+    if gate is not None and iam_user_id:
+        gate.unregister(iam_user_id, target)
+
+
+def _proxied_account_revoked(channel: Any, iam_user_id: str) -> bool:
+    """Whether the account behind a proxied request was deleted meanwhile."""
+    gate = getattr(channel, "_revocation_gate", None)
+    return bool(gate is not None and iam_user_id and gate.is_revoked(iam_user_id))
+
+
+def _revoked_account_response() -> JSONResponse:
+    return JSONResponse(status_code=403, content={"error": "account revoked", "code": "FORBIDDEN"})
 
 
 async def _resolve_web_proxy_identity(
@@ -549,15 +594,23 @@ async def _resolve_web_proxy_identity(
     referer: str,
     agent_type: str,
     protocol: str,
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, str]:
+    """Return ``(user_id, session_token, iam_user_id)``.
+
+    ``iam_user_id`` is the IAM UUID of the authenticated token, empty when
+    IAM is off or no token was authenticated. It is what account revocation
+    is checked against, so it is the native authentication's answer even when
+    an extension resolves the principal differently.
+    """
     session_token = None
     native_error = None
+    iam_user_id = ""
     attributes = {"agent_type": agent_type, "transport": protocol}
 
     async def native_identity(_value: IdentityInput):
-        nonlocal session_token, native_error
+        nonlocal session_token, native_error, iam_user_id
         try:
-            user_id, session_token = await _authenticate_web_proxy(
+            user_id, session_token, iam_user_id = await _authenticate_web_proxy(
                 channel, path=path, headers=headers, remote=remote,
                 query_user_id=query_user_id, referer=referer,
             )
@@ -612,7 +665,7 @@ async def _resolve_web_proxy_identity(
     )
     if isinstance(admission, Rejected):
         raise WebProxyAuthError(403, admission.message or "admission rejected", admission.code)
-    return principal.principal_id, session_token
+    return principal.principal_id, session_token, iam_user_id
 
 
 def _same_peer(target: urllib.parse.SplitResult, current: Any) -> bool:

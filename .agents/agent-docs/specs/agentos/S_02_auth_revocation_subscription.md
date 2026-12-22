@@ -21,13 +21,13 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 | 关联 feature | [F_20261210_1341_agentos_auth_revocation_subscription](../../features/F_20261210_1341_agentos_auth_revocation_subscription.md) |
 | 设计依据 | [D-20261210-1341-agentos-auth-revocation](../../designs/active/D-20261210-1341-agentos-auth-revocation/design.md) |
 
-本规约定义删除记录的格式、Gateway 订阅记录时的行为，以及订阅向调用方提供的判断依据。目前完成的只有订阅组件本身。把订阅接到连接失效、实例停止和定时任务清理上的工作尚未完成，这些条款在第 6 章标为待实现。
+本规约定义删除记录的格式、Gateway 订阅记录时的行为，以及订阅向调用方提供的判断依据。目前完成的是订阅组件本身，以及它接到 web_proxy 入口的登记、转发前复核和写出检查。Web 与 TUI 入口的接线见 PR4。把订阅接到连接失效、实例停止和定时任务清理上的工作尚未完成，这些条款在第 6 章标为待实现。
 
 ## 1. 范围、术语与适用条件
 
 ### 1.1 责任范围
 
-- **本规约管：** 记录的键和值的格式与校验；订阅的状态、代次、活性检测、暂停和恢复；失效标记的保留；订阅组件和 etcd 访问组件对调用方的接口。
+- **本规约管：** 记录的键和值的格式与校验；订阅的状态、代次、活性检测、暂停和恢复；失效标记的保留；订阅组件和 etcd 访问组件对调用方的接口；web_proxy 入口按失效标记进行的登记、转发前复核和写出检查。
 - **本规约不管：** 管理面如何删除用户或沙箱、写入记录；用户工作区、实例和定时任务的清理（待实现，见第 6 章）；客户端收到关闭码后的行为。
 
 ### 1.2 术语与适用条件
@@ -36,7 +36,7 @@ files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gate
 - **失效标记**：订阅在进程内为某个账户留下的记录。有失效标记的账户被报告为已失效。只有 `user` 记录会产生失效标记。
 - **代次**（`epoch`）：订阅开始一轮的累计次数。每开始一轮加一。
 - **进度确认**：etcd 对进度请求的回答，表示到某个修订号为止的变更都已经发送给本进程。
-- **适用条件**：订阅由调用方启动和停止。订阅目前没有被装配进 Gateway 进程，以下条款描述的是组件被创建并启动之后的行为。
+- **适用条件**：订阅由调用方启动和停止。订阅目前没有被装配进 Gateway 进程，以下条款描述的是组件被创建并启动之后的行为。 4.2e 的入口接线通过构造参数注入，未注入时全部旁路。
 
 ### 1.3 复用与适配边界
 
@@ -144,6 +144,25 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 | 派发复核 | 两处：WS 在 `_handle_request_message` 的扩展拦截之前（`gateway.request` 扩展不得先于吊销给出应答）；HTTP 在 `dispatch_web_request` 入口 | 复核失效即回 `ok=False, error="account revoked", code="FORBIDDEN"`，不执行方法 | 复核用连接属性里的 UUID，经 4.2a 的 `is_revoked`；无属性（未登记）不拦 |
 | 断开摘除 | 连接收尾 | `unregister(uuid, ws)` | 在 `unregister_ws` 之前执行；未登记的摘除不做任何事 |
 
+### 4.2e web_proxy 入口接线（PR5）
+
+第三方 Agent 网页经 web_proxy 转发（每个 `agent_type` 一个端口）。每个被代理的请求都单独经过 IAM 鉴权，所以入口自己就能拿到账户的 IAM UUID，不依赖握手登记。
+
+- **gate 的来源：** 与 4.2b 相同，取 `WebChannel` 的 `revocation_gate`；为 `None` 时本节全部旁路。
+- **身份来源：** `_authenticate_web_proxy` 在 IAM 开启时额外返回 token 对应的 IAM UUID。IAM 关闭时没有 UUID，请求不登记、不受拦。路由与沙箱仍按 username 定位，不变。
+- **认证成功却没有 UUID：** 吊销只能按 UUID 判断，这样的请求无法判断账户是否已删除。装配了吊销时拒绝，回 401 `{"error": "authenticated user identity is missing", "code": "UNAUTHORIZED"}`，隧道以 1008 `unauthorized` 关闭，与 Web 入口的处理一致；没有装配吊销时保持原来的行为。
+
+| 检查点 | 调用条件 | 结果 | 副作用与异常 |
+| --- | --- | --- | --- |
+| 转发前登记与复核 | HTTP 在 `_prepare_http` 鉴权之后、解析沙箱之前；WebSocket 隧道在 `_proxy_ws` 鉴权之后 | `register(uuid, 请求或隧道)` 返回 `False`（账户已失效）时，HTTP 回 403 `{"error": "account revoked", "code": "FORBIDDEN"}`，隧道以 1008 `account revoked` 关闭 | 不解析沙箱，不向上游发出请求 |
+| HTTP 应答复核 | `_proxy_http` 读完上游应答、交给客户端之前 | 复核失效时不把上游内容交给客户端，改回 403 | 沙箱持有与登记照常释放 |
+| 流式应答的写出前复核 | `_proxy_http` 收到上游应答、确定是流式应答之后、交给客户端之前 | 复核失效时不开始流，改回 403，与非流式应答一致 | 关闭上游连接；沙箱持有与登记照常释放 |
+| HTTP 流式复核 | 流式应答每写出一块之前 | 复核失效后停止写出，应答结束 | 流结束时释放沙箱持有与登记 |
+| 隧道转发复核 | 上游到浏览器方向，每条消息转发之前 | 复核失效后不再转发，隧道结束 | 两个方向的转发任务随之结束 |
+| 摘除 | HTTP 在 `_proxy_http` 收尾（流式响应在流结束时）；隧道在 `_proxy_ws` 收尾 | `unregister(uuid, 请求或隧道)` | 转发前的任何提前返回也会摘除 |
+
+登记的对象是请求或隧道本身（HTTP 为 `Request`，WebSocket 为浏览器的 `WebSocket`），保持到这次代理结束，供后续的关闭动作按账户找到它们。
+
 ### 4.3 etcd 访问 `EtcdRevocationStore` 与 `EtcdWatchStream`
 
 - **`await snapshot(prefix)`**：线性一致地读取前缀下的全部键值，返回 `EtcdRangeResult`。返回值里的修订号是快照的修订号。没有配置端点或请求失败时抛出 `EtcdError`。
@@ -192,9 +211,9 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 
 ## 6. 适用限制与兼容性
 
-- **当前限制：接线尚未在生产装配。** PR3 已把 Web 入口接到 4.2a 的索引（构造注入，默认 None 即旁路），但 `revocation_gate` 的生产装配方（订阅启动、etcd 端点）属于装配批；`revocation_gate` 为 None 时 Web 入口行为与未引入时一致。以下能力仍待实现：
-  - 收到记录后按原 UUID 关闭存量连接（PR6）、停止写出投递（PR4）；
-  - 取消本地待执行请求、清理该用户定时任务、停止实例：`on_revoke` 和 `on_sandbox_delete` 目前没有生产调用方（PR7、PR8）；
+- **当前限制：接线尚未在生产装配。** PR3 已把 Web 入口、PR5 把 web_proxy 入口接到 4.2a 的索引（构造注入，默认 None 即旁路），但 `revocation_gate` 的生产装配方（订阅启动、etcd 端点）属于装配批；`revocation_gate` 为 None 时各入口行为与未引入时一致。以下能力仍待实现：
+  - 收到记录后按原 UUID 关闭存量连接与在途的被代理请求、隧道（PR6）；停止写出投递（PR4）；
+  - 取消本地待执行请求、清理该用户定时任务、停止该用户的实例：`on_revoke` 和 `on_sandbox_delete` 目前没有生产调用方（PR7、PR8）；
   - 断线发现后以 1013 关闭存量连接，新请求返回 503。
 - **进度确认的前提：** etcd 没有跟上存储时不回答进度请求，订阅会在 15 秒后暂停并重新开始一轮。
 - **停止与卡死的回调：** `stop` 同步关闸。`on_revoke` 或 `on_sandbox_delete` 长时间不返回（已到达的消息超过 15 秒未被应用）同样使这一轮失败并关闸；`on_state_change` 卡住只被记录，不阻止关闸。
@@ -216,6 +235,7 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 - 4.1 记录的格式与校验（键的两种形态、键与值在账户和 scope 上一致、四个字段、各种不合法的形态）：`tests/unit_tests/extensions/test_agentos_auth_revocation_event.py`。
 - 4.2a 连接索引的接口与引用语义：`tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py`。
 - 4.2b Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路：`tests/unit_tests/channel/test_web_revocation_gate.py`。
+- 4.2e web_proxy 入口的登记、转发前复核、HTTP 应答与流式复核、隧道转发复核与摘除：`tests/unit_tests/channel/test_web_proxy_revocation_gate.py`。
 - 4.3 etcd 访问、流上的消息和错误、非 200 泄漏与端点一致性：`tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py`。
 - 3 的不变量、4.2 的接口、第 5 章的状态转移，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。
