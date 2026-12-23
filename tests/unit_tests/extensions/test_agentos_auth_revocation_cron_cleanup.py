@@ -5,11 +5,14 @@
 A stand-in controller records how each job is deleted; the tests check which
 jobs are picked and that one job's failure leaves the account's other jobs
 untouched. They also check what happens to what a pass leaves behind (an
-identity whose jobs cannot be read, a job that cannot be deleted): it is
-tried again a few times, and then given up with a warning. And they check
-that the deletion runs in the background: the subscription's callback
-returns before a slow delete has finished, and the jobs are deleted once
-more if the record arrives again meanwhile.
+identity whose jobs cannot be read, a job that cannot be deleted): the
+account is tried again for as long as the process runs. And they check that
+the account is looked at once more after it has been cleaned, because a
+request that was already on its way may still write a job.
+
+The deletion runs in the background: the subscription's callback returns
+before a slow delete has finished, and the jobs are deleted once more if the
+record arrives again meanwhile.
 
 The real ``CronController`` is used where its own behaviour is the point: the
 delete it offers to the system stops runs and deletes sessions in the
@@ -21,6 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -65,6 +70,7 @@ class Controller:
     def __init__(self, *jobs: SimpleNamespace) -> None:
         self._jobs = list(jobs)
         self.calls: list[str] = []
+        self.reads = 0  # How often the jobs of an identity were listed.
         self.hangs: set[str] = set()
         self.fails: set[str] = set()
         self.fails_first: set[str] = set()  # Fails once, succeeds afterwards.
@@ -72,7 +78,11 @@ class Controller:
         self.unreadable_once: set[str] = set()  # Cannot be read once.
         self.waits: dict[str, asyncio.Event] = {}
 
+    def add(self, job: SimpleNamespace) -> None:
+        self._jobs.append(job)
+
     async def jobs_of_user(self, user_id: str) -> list[SimpleNamespace]:
+        self.reads += 1
         if user_id in self.unreadable_once:
             self.unreadable_once.discard(user_id)
             raise RuntimeError("etcd is unreachable")
@@ -99,10 +109,25 @@ class Controller:
 
 
 @pytest.fixture
-def quick_retries(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Three passes over an account, without waiting: the pauses between the
-    # passes are not what the tests that ask for this are about.
+def quick_checks(monkeypatch: pytest.MonkeyPatch) -> None:
+    # No waiting between the passes over an account: the pauses themselves
+    # are not what the tests that ask for this are about.
     monkeypatch.setattr(cron_cleanup, "RETRY_DELAYS_SECONDS", (0.0, 0.0))
+    monkeypatch.setattr(cron_cleanup, "CONFIRM_DELAY_SECONDS", 0.0)
+
+
+async def _until(what: Callable[[], bool]) -> None:
+    """Wait until *what*() holds; give up after a while so a test cannot hang."""
+    async def wait() -> None:
+        while not what():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(wait(), timeout=5)
+
+
+async def _settled(cleaner: CronCleaner) -> None:
+    """Wait until the cleaner watches no account any more."""
+    await _until(lambda: cleaner.pending == ())
 
 
 # ── One pass over the account ────────────────────────────────────────────────
@@ -183,6 +208,23 @@ async def test_a_job_whose_delete_fails_is_reported_with_its_reason(
     assert "RuntimeError: store is locked" in caplog.text
 
 
+async def test_a_pass_can_be_run_without_reporting(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The cleaner reports an account that keeps failing itself, once in a
+    # while, so that the passes in between do not flood the log.
+    controller = Controller(_job("j1", "alice"))
+    controller.fails.add("j1")
+
+    with caplog.at_level(logging.WARNING, logger=cron_cleanup.logger.name), pytest.raises(
+        CronCleanupIncomplete
+    ):
+        await delete_account_jobs(controller, _mark(), report=False)
+
+    assert "revocation.cron_job_delete_failed" not in caplog.text
+    assert "revocation.cron_jobs_deleted" not in caplog.text
+
+
 async def test_a_job_the_store_no_longer_knows_counts_as_left_behind() -> None:
     # The controller does not delete it, but cannot tell "gone" from "cannot
     # be read" (the etcd store answers both with "no such job"). The account
@@ -255,19 +297,19 @@ async def test_the_jobs_are_deleted_by_the_background_job() -> None:
     await cleaner.drain()
 
     assert controller.calls == ["j1"]
+    await cleaner.aclose()
 
 
 async def test_a_record_that_arrives_again_deletes_the_account_once_more(
-    quick_retries: None,
+    quick_checks: None,
 ) -> None:
     # The account's record is applied again (a new round after a reconnect)
     # while its first deletion is still running. No second job starts beside
-    # the first; the jobs are deleted once more when it has finished, so a
-    # delete that did not succeed is tried again.
+    # the first; the jobs are deleted once more when it has finished, going
+    # by the record that arrived last.
     gate = asyncio.Event()
-    controller = Controller(_job("j1", "alice"))
+    controller = Controller(_job("j1", "alice"), _job("j2", "alicia"))
     controller.waits["j1"] = gate
-    controller.fails_first.add("j1")
     cleaner = CronCleaner(controller)
 
     await cleaner.on_revoke(_mark())
@@ -275,11 +317,11 @@ async def test_a_record_that_arrives_again_deletes_the_account_once_more(
         await asyncio.sleep(0)
     assert controller.calls == ["j1"]  # Asked for once; the delete is waiting.
 
-    await cleaner.on_revoke(_mark())
+    await cleaner.on_revoke(_mark(username="alicia"))
     gate.set()
-    await cleaner.drain()
+    await _settled(cleaner)
 
-    assert controller.calls == ["j1", "j1"]
+    assert controller.calls == ["j1", "j2"]
 
 
 async def test_drain_waits_for_a_slow_delete() -> None:
@@ -297,6 +339,7 @@ async def test_drain_waits_for_a_slow_delete() -> None:
     await asyncio.wait_for(drained, timeout=5)
 
     assert controller.calls == ["j1"]
+    await cleaner.aclose()
 
 
 async def test_closing_gives_up_on_the_delete_still_running() -> None:
@@ -313,12 +356,13 @@ async def test_closing_gives_up_on_the_delete_still_running() -> None:
     await cleaner.on_revoke(_mark())  # Closed: takes no more work.
     await cleaner.drain()
     assert controller.calls == ["j1"]
+    assert cleaner.pending == ()
 
 
 # ── What a pass leaves behind ────────────────────────────────────────────────
 
 
-async def test_a_job_that_could_not_be_deleted_is_tried_again(quick_retries: None) -> None:
+async def test_a_job_that_could_not_be_deleted_is_tried_again(quick_checks: None) -> None:
     # Nobody will hand the account to the cleaner again: the subscription
     # applies its record once. So the cleaner has to try again itself.
     controller = Controller(_job("j1", "alice"), _job("j2", "alice"))
@@ -326,78 +370,190 @@ async def test_a_job_that_could_not_be_deleted_is_tried_again(quick_retries: Non
     cleaner = CronCleaner(controller)
 
     await cleaner.on_revoke(_mark())
-    await cleaner.drain()
+    await _settled(cleaner)
 
     assert controller.calls == ["j1", "j2", "j1"]
 
 
-async def test_jobs_that_could_not_be_read_are_read_again(quick_retries: None) -> None:
+async def test_jobs_that_could_not_be_read_are_read_again(quick_checks: None) -> None:
     controller = Controller(_job("j1", "alice"))
     controller.unreadable_once.update({"alice", ALICE})
     cleaner = CronCleaner(controller)
 
     await cleaner.on_revoke(_mark())
-    await cleaner.drain()
+    await _settled(cleaner)
 
     assert controller.calls == ["j1"]
 
 
-async def test_the_cleaner_gives_up_after_the_last_pause_and_says_so(
-    quick_retries: None, caplog: pytest.LogCaptureFixture,
+def test_the_pause_before_the_next_pass_grows_and_then_stays() -> None:
+    pauses = [cron_cleanup.retry_delay(passes_failed) for passes_failed in range(1, 8)]
+
+    assert pauses == [1.0, 5.0, 30.0, 120.0, 300.0, 300.0, 300.0]
+
+
+async def test_an_account_is_never_given_up_on(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    controller = Controller(_job("j1", "alice"), _job("j2", "alice"))
+    # A store that is down for an hour must not leave the account's jobs
+    # running for good. The passes go on for as long as the process runs;
+    # once the pause has grown to its longest, every third one is reported.
+    monkeypatch.setattr(cron_cleanup, "RETRY_DELAYS_SECONDS", (60.0, 60.0))
+    monkeypatch.setattr(cron_cleanup, "REPORT_EVERY_ATTEMPTS", 3)
+    controller = Controller(_job("j1", "alice"))
     controller.fails.add("j1")
     cleaner = CronCleaner(controller)
 
     with caplog.at_level(logging.WARNING, logger=cron_cleanup.logger.name):
         await cleaner.on_revoke(_mark())
-        await cleaner.drain()
-        for _ in range(5):
-            await asyncio.sleep(0)
+        await _until(lambda: controller.calls == ["j1"])  # The next pass is a minute away.
+        for passes in range(2, 7):
+            cleaner.retry_now()
+            await _until(lambda passes=passes: len(controller.calls) == passes)
+        await cleaner.aclose()
+        cleaner.retry_now()  # Closed: no more passes.
+        await asyncio.sleep(0.01)
 
-    # Three passes; then no more. The later passes find only the job that
-    # is still there.
-    assert controller.calls == ["j1", "j2", "j1", "j1"]
-    assert "revocation.cron_cleanup_given_up" in caplog.text
-    assert "attempts=3" in caplog.text
-    assert "left=1" in caplog.text
+    assert cleaner.pending == ()
+    assert len(controller.calls) == 6
+    reported = [re.search(r"attempts=(\d+)", record.getMessage()) for record in caplog.records]
+    assert [found.group(1) for found in reported if found] == ["1", "2", "3", "6"]
+
+
+async def test_a_pass_that_fails_for_another_reason_is_tried_again_too(
+    quick_checks: None, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Not a leftover this time but a defect: the pass must not stop either.
+    controller = Controller(_job("j1", "alice"))
+
+    async def jobs_of_user(user_id: str) -> None:
+        return None  # A controller that does not answer as agreed.
+
+    controller.jobs_of_user = jobs_of_user  # type: ignore[method-assign]
+    cleaner = CronCleaner(controller)
+
+    with caplog.at_level(logging.WARNING, logger=cron_cleanup.logger.name):
+        await cleaner.on_revoke(_mark())
+        await _until(lambda: "revocation.cron_cleanup_pending" in caplog.text)
+        await cleaner.aclose()
+
+    assert "TypeError" in caplog.text
+
+
+async def test_retry_now_goes_over_a_waiting_account_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # For when the subscription starts over: whatever it missed may be
+    # picked up by a pass right now rather than a minute from now.
+    monkeypatch.setattr(cron_cleanup, "RETRY_DELAYS_SECONDS", (60.0,))
+    monkeypatch.setattr(cron_cleanup, "CONFIRM_DELAY_SECONDS", 0.0)
+    controller = Controller(_job("j1", "alice"))
+    controller.fails_first.add("j1")
+    cleaner = CronCleaner(controller)
+    await cleaner.on_revoke(_mark())
+    await _until(lambda: controller.calls == ["j1"])  # Failed once; the next pass is a minute away.
+
+    cleaner.retry_now()
+    await _settled(cleaner)
+
+    assert controller.calls == ["j1", "j1"]
+
+
+async def test_drain_does_not_wait_for_an_account_in_a_pause(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Stopping the process must not wait for a store that is down.
+    monkeypatch.setattr(cron_cleanup, "RETRY_DELAYS_SECONDS", (60.0,))
+    controller = Controller(_job("j1", "alice"))
+    controller.fails.add("j1")
+    cleaner = CronCleaner(controller)
+    await cleaner.on_revoke(_mark())
+
+    await asyncio.wait_for(cleaner.drain(), timeout=5)  # The pass has run and failed.
+
+    assert controller.calls == ["j1"]
+    assert cleaner.pending == (ALICE,)
+    await cleaner.aclose()
+
+
+async def test_closing_cancels_the_passes_that_were_only_scheduled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cron_cleanup, "RETRY_DELAYS_SECONDS", (0.0,))
+    controller = Controller(_job("j1", "alice"))
+    controller.fails.add("j1")
+    cleaner = CronCleaner(controller)
+    await cleaner.on_revoke(_mark())
+    await _until(lambda: len(controller.calls) >= 3)
+
+    await asyncio.wait_for(cleaner.aclose(), timeout=5)
+    stopped = len(controller.calls)
+    await asyncio.sleep(0.05)
+
+    assert len(controller.calls) == stopped
+    assert cleaner.pending == ()
 
 
 async def test_a_record_arriving_while_the_cleaner_waits_to_try_again_is_picked_up(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The account's job is still running during the pause, so a record that
-    # arrives then does not start a second one; it is picked up by the pass
-    # that follows, as if it had arrived during the delete itself.
-    monkeypatch.setattr(cron_cleanup, "RETRY_DELAYS_SECONDS", (0.2,))
+    # The pause is a timer, not a running job. A record that arrives during
+    # it starts the next pass at once, in place of the one that was scheduled.
+    monkeypatch.setattr(cron_cleanup, "RETRY_DELAYS_SECONDS", (60.0,))
+    monkeypatch.setattr(cron_cleanup, "CONFIRM_DELAY_SECONDS", 0.0)
     controller = Controller(_job("j1", "alice"))
     controller.fails_first.add("j1")
     cleaner = CronCleaner(controller)
     await cleaner.on_revoke(_mark())
-    for _ in range(50):
-        if controller.calls == ["j1"]:  # The first pass has failed; the pause has begun.
-            break
-        await asyncio.sleep(0.01)
+    await _until(lambda: controller.calls == ["j1"])  # Failed once; the next pass is a minute away.
 
     await cleaner.on_revoke(_mark())
-    await cleaner.drain()
+    await _settled(cleaner)
 
-    # Pass 1 fails, pass 2 (the retry) deletes the job, pass 3 (asked for by
-    # the second record) finds nothing left.
     assert controller.calls == ["j1", "j1"]
 
 
-async def test_nothing_is_left_behind_after_a_pass_that_deleted_everything(
-    quick_retries: None,
+# ── The check after a pass got through ───────────────────────────────────────
+
+
+async def test_an_account_found_empty_is_looked_at_once_more(quick_checks: None) -> None:
+    # The first pass may have listed the account just before a job was
+    # written by a request that had passed the entry checks already.
+    controller = Controller(_job("j1", "bob"))
+    cleaner = CronCleaner(controller)
+
+    await cleaner.on_revoke(_mark())
+    await _settled(cleaner)
+
+    assert controller.reads == 4  # Two passes; the username and the UUID each.
+    assert controller.calls == []
+
+
+async def test_a_job_written_after_the_account_was_cleaned_is_deleted_by_the_pass_that_follows(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A complete pass is not repeated.
+    monkeypatch.setattr(cron_cleanup, "CONFIRM_DELAY_SECONDS", 0.2)
+    controller = Controller()
+    cleaner = CronCleaner(controller)
+    await cleaner.on_revoke(_mark())
+    await _until(lambda: controller.reads == 2)  # The first pass found the account empty.
+
+    controller.add(_job("late", "alice"))  # A request that was already on its way writes its job.
+    await _settled(cleaner)
+
+    assert controller.calls == ["late"]
+    assert cleaner.pending == ()
+
+
+async def test_a_cleaned_account_is_checked_again_and_then_let_go(quick_checks: None) -> None:
     controller = Controller(_job("j1", "alice"))
     cleaner = CronCleaner(controller)
 
     await cleaner.on_revoke(_mark())
-    await cleaner.drain()
+    await _settled(cleaner)
 
     assert controller.calls == ["j1"]
+    assert cleaner.pending == ()
 
 
 # ── The controller's own delete and listing ─────────────────────────────────

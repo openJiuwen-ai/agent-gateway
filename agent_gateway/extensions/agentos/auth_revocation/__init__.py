@@ -29,10 +29,13 @@ from agent_gateway.extensions.agentos.auth_revocation.close import (
     close_account_connections,
 )
 from agent_gateway.extensions.agentos.auth_revocation.cron_cleanup import (
+    CONFIRM_DELAY_SECONDS,
+    REPORT_EVERY_ATTEMPTS,
     RETRY_DELAYS_SECONDS,
     CronCleaner,
     CronCleanupIncomplete,
     delete_account_jobs,
+    retry_delay,
 )
 from agent_gateway.extensions.agentos.auth_revocation.event import (
     DELETION_PREFIX,
@@ -66,6 +69,8 @@ __all__ = [
     "ConnectionCloser",
     "CronCleaner",
     "CronCleanupIncomplete",
+    "CONFIRM_DELAY_SECONDS",
+    "REPORT_EVERY_ATTEMPTS",
     "DEFAULT_CONCURRENCY",
     "DELETION_PREFIX",
     "DeletionMark",
@@ -85,5 +90,6 @@ __all__ = [
     "instance_deletion_key",
     "is_deletion_key",
     "parse_deletion_mark",
+    "retry_delay",
     "user_deletion_key",
 ]
