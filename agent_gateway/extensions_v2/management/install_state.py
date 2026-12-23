@@ -497,43 +497,6 @@ class ExtensionInstallState:
                 return member
         return None
 
-    def upsert_bundle_member(
-        self, bundle_id: str, bundle_version: str, member: BundleMemberRecord,
-    ) -> None:
-        """Insert or replace one member instance of a bundle version."""
-
-        def change(packages, bundles):
-            key = _key(bundle_id, bundle_version)
-            record = bundles.get(key)
-            if record is None:
-                return None, False
-            kept = tuple(item for item in record.member_records if item.package_id != member.package_id)
-            bundles[key] = replace(record, member_records=(*kept, member))
-            return None, True
-
-        self._transaction(change)
-
-    def upsert_bundle_members(
-        self, bundle_id: str, bundle_version: str, records: Sequence[BundleMemberRecord],
-    ) -> None:
-        """Insert or replace several member instances in one transaction."""
-
-        if not records:
-            return
-
-        def change(packages, bundles):
-            key = _key(bundle_id, bundle_version)
-            record = bundles.get(key)
-            if record is None:
-                return None, False
-            by_id = {item.package_id: item for item in record.member_records}
-            for item in records:
-                by_id[item.package_id] = item
-            bundles[key] = replace(record, member_records=tuple(by_id.values()))
-            return None, True
-
-        self._transaction(change)
-
     def mark_bundle_member(
         self,
         bundle_id: str,
@@ -574,22 +537,6 @@ class ExtensionInstallState:
             if not changed:
                 return None, False
             bundles[key] = replace(record, member_records=tuple(updated))
-            return None, True
-
-        self._transaction(change)
-
-    def remove_bundle_member(
-        self, bundle_id: str, bundle_version: str, package_id: str,
-    ) -> None:
-        def change(packages, bundles):
-            key = _key(bundle_id, bundle_version)
-            record = bundles.get(key)
-            if record is None:
-                return None, False
-            kept = tuple(item for item in record.member_records if item.package_id != package_id)
-            if len(kept) == len(record.member_records):
-                return None, False
-            bundles[key] = replace(record, member_records=kept)
             return None, True
 
         self._transaction(change)
@@ -789,39 +736,6 @@ class ExtensionInstallState:
             return None, True
 
         self._transaction(change)
-
-    def active_bundle(self, bundle_id: str) -> ExtensionBundleRecord | None:
-        """Return the active version, falling back to the newest installed one."""
-
-        newest: ExtensionBundleRecord | None = None
-        for record in self.bundles():
-            if record.bundle_id != bundle_id:
-                continue
-            if record.active:
-                return record
-            if newest is None:
-                newest = record
-        return newest
-
-    def activate_bundle(self, bundle_id: str, version: str) -> ExtensionBundleRecord | None:
-        """Mark one version active and every other version of the same bundle inactive."""
-
-        def change(packages, bundles):
-            key = _key(bundle_id, version)
-            if key not in bundles:
-                return None, False
-            changed = False
-            for other_key, other in list(bundles.items()):
-                if other.bundle_id != bundle_id:
-                    continue
-                active = other_key == key
-                if other.active != active:
-                    bundles[other_key] = replace(other, active=active)
-                    changed = True
-            return None, changed
-
-        self._transaction(change)
-        return self.get_bundle(bundle_id, version)
 
     def deactivate_bundle(self, bundle_id: str, version: str = "") -> None:
         """Clear the active flag for one version, or every version of the bundle."""

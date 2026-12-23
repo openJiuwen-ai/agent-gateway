@@ -12,16 +12,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
+from .columns import id_column
+
 INSTANCE_AGENT_RESOURCE_TABLE_DEF = TableDefinition(
     table_name="instance_agent_resource",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("resource_id", "string", length=100, nullable=False),
         ColumnDefinition("resource_name", "string", length=128, nullable=False),
         ColumnDefinition("resource_desc", "string", length=512, nullable=True),
