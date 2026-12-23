@@ -58,3 +58,25 @@ async def test_tui_disconnect_uses_dispatched_user_for_cleanup(cleanup):
     await _dispatch_tui("tui.disconnect", " owner ", message_handler=SimpleNamespace(**{cleanup: cancel}))
     cancel.assert_awaited_once()
     assert cancel.await_args.kwargs["user_id"] == "owner"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup", ["schedule_cancel_agent_sessions_on_disconnect", "cancel_agent_sessions_on_disconnect"])
+@pytest.mark.parametrize(("connection_user", "expected"), [(" owner ", "owner"), ("   ", None)])
+async def test_tui_transport_close_normalizes_cleanup_user(cleanup, connection_user, expected):
+    class Socket:
+        _gateway_user_id = connection_user
+
+    cancel = AsyncMock(return_value=True)
+    handler = SimpleNamespace(**{cleanup: cancel})
+    binding = build_cli_route_binding(CliRouteBindParams(message_handler=handler))
+    routes = _build_route_config_map([binding])
+    server = ProtocolRuntime(ProtocolRuntimeConfig(routes=routes), object())
+    binding.install(server)
+    route = routes[binding.path]
+    ws = Socket()
+    await server._bind_request_session(route, "session", ws)
+
+    await server._teardown_connection(route, ws, binding.path, normal_close=False)
+
+    cancel.assert_awaited_once_with([("tui", "session")], stale_request_keys=[], user_id=expected)

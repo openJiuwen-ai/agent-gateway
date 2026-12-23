@@ -2581,6 +2581,9 @@ def build_cli_route_binding(bind: CliRouteBindParams) -> GatewayRouteBinding:
         stale_session_keys: list[tuple[str, ...]],
         stale_request_keys: list[tuple[str, ...]] | None = None,
     ) -> None:
+        from agent_gateway.routing.protocol_runtime import ProtocolRuntime
+
+        user_id = ProtocolRuntime._connection_user_id(_ws)
         await _cancel_harmonyos_dev_init_tasks(_ws)
         mh = bind.message_handler
         cleanup = getattr(mh, "unregister_ws_subscriptions", None)
@@ -2602,18 +2605,17 @@ def build_cli_route_binding(bind: CliRouteBindParams) -> GatewayRouteBinding:
             stale_session_keys, request_keys = unclaimed(_ws, stale_session_keys, request_keys)
         if not stale_session_keys and not request_keys:
             return
-        _ws_user_id = getattr(_ws, "_gateway_user_id", None)
         if hasattr(mh, "schedule_cancel_agent_sessions_on_disconnect"):
             await mh.schedule_cancel_agent_sessions_on_disconnect(
                 stale_session_keys,
                 stale_request_keys=request_keys,
-                user_id=_ws_user_id,
+                user_id=user_id,
             )
             return
         await mh.cancel_agent_sessions_on_disconnect(
             stale_session_keys,
             stale_request_keys=request_keys,
-            user_id=_ws_user_id,
+            user_id=user_id,
         )
 
     def _tui_session_bound(channel_id: str, session_id: str) -> Any:
