@@ -403,6 +403,10 @@ def identity_headers(envelope: E2AEnvelope, *, accept: str) -> dict[str, str]:
     企业版另附 ``X-Jiuwenswarm-Expert-Packages``。值来自发送前按模板展开并绑定的专家包，
     不采用 ``channel_context`` 里客户端自带的名单。
 
+    企业版 ``assets.import`` 另附 ``X-Jiuwenswarm-Allow-Local-Skill-Upload``（``1`` / ``0``），
+    值取自 Gateway 查询管理面后写入的 ``channel_context.allow_local_skill_upload``；
+    非 ``True`` 一律发 ``0``。其他方法不发。
+
     ``gateway_id`` 仅透传保留；Agent 业务（如企业配置 ``RoutingContext``）当前不消费。
 
     模板引用 ``channel_context.agent_identity`` 中只透传 ``runtime_template_id`` /
@@ -483,11 +487,30 @@ def identity_headers(envelope: E2AEnvelope, *, accept: str) -> dict[str, str]:
             value = template_identity.get(field)
             if value:
                 headers[header_name] = value
+        _attach_skill_upload_flag_header(headers, envelope, channel_context)
     encoded_ext = encode_internal_header(channel_context.get(METADATA_KEY))
     if encoded_ext:
         headers[INTERNAL_HEADER_NAME] = encoded_ext
     _attach_package_allowlist_header(headers)
     return headers
+
+
+def _attach_skill_upload_flag_header(
+    headers: dict[str, str],
+    envelope: E2AEnvelope,
+    channel_context: Mapping[str, Any],
+) -> None:
+    """企业版 ``assets.import`` 写入本地技能上传开关；未开启或缺失时发 ``0``。"""
+    from agent_gateway.enterprise.capabilities.experts.upload_guard import (
+        ALLOW_LOCAL_SKILL_UPLOAD_HEADER,
+        IMPORT_METHOD,
+        SKILL_FLAG_METADATA_KEY,
+    )
+
+    if str(envelope.method or "").strip() != IMPORT_METHOD:
+        return
+    allowed = channel_context.get(SKILL_FLAG_METADATA_KEY) is True
+    headers[ALLOW_LOCAL_SKILL_UPLOAD_HEADER] = "1" if allowed else "0"
 
 
 def _attach_package_allowlist_header(headers: dict[str, str]) -> None:

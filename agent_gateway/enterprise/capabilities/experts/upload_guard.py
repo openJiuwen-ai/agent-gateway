@@ -17,6 +17,10 @@ STAGE_URL_METHOD = "assets.stage_url"
 IMPORT_METHOD = "assets.import"
 GUARDED_METHODS = frozenset({STAGE_URL_METHOD, IMPORT_METHOD})
 
+SKILL_FLAG_METADATA_KEY = "allow_local_skill_upload"
+# REST southbound carries the flag in this header; AgentServer defines the same literal.
+ALLOW_LOCAL_SKILL_UPLOAD_HEADER = "X-Jiuwenswarm-Allow-Local-Skill-Upload"
+
 UPLOAD_DISABLED = "ASSET_UPLOAD_DISABLED"
 UPLOAD_UNAUTHORIZED = "ASSET_UPLOAD_UNAUTHORIZED"
 UPLOAD_FORBIDDEN = "ASSET_UPLOAD_FORBIDDEN"

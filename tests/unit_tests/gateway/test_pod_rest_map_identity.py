@@ -65,6 +65,66 @@ def test_identity_headers_absent_without_template_references(
         assert name not in headers
 
 
+_SKILL_FLAG_HEADER = "X-Jiuwenswarm-Allow-Local-Skill-Upload"
+
+
+def _import_envelope(channel_context: dict) -> E2AEnvelope:
+    return E2AEnvelope(
+        request_id="req-1",
+        channel="web",
+        method="assets.import",
+        user_id="u",
+        params={"path": "/tmp/x.zip", "kind": "agent_group"},
+        channel_context=channel_context,
+    )
+
+
+@pytest.mark.parametrize(
+    ("channel_context", "expected"),
+    [
+        ({"allow_local_skill_upload": True}, "1"),
+        ({"allow_local_skill_upload": False}, "0"),
+        ({"allow_local_skill_upload": "true"}, "0"),
+        ({}, "0"),
+    ],
+)
+def test_import_carries_skill_upload_flag_header(
+    monkeypatch: pytest.MonkeyPatch,
+    channel_context: dict,
+    expected: str,
+) -> None:
+    monkeypatch.setattr(pod_rest_map, "is_enterprise", lambda: True)
+    request = assemble_rest_request(
+        _import_envelope(channel_context), base_url="http://gateway.test:8766",
+    )
+    assert request.headers[_SKILL_FLAG_HEADER] == expected
+    assert "allow_local_skill_upload" not in (request.json_body or {})
+
+
+def test_skill_upload_flag_header_only_for_import(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pod_rest_map, "is_enterprise", lambda: True)
+    envelope = _envelope(
+        "chat.send",
+        user_id="u",
+        channel_context={"allow_local_skill_upload": True},
+    )
+    headers = assemble_rest_request(envelope, base_url="http://gateway.test:8766").headers
+    assert _SKILL_FLAG_HEADER not in headers
+
+
+def test_personal_import_skips_skill_upload_flag_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pod_rest_map, "is_enterprise", lambda: False)
+    request = assemble_rest_request(
+        _import_envelope({"allow_local_skill_upload": True}),
+        base_url="http://gateway.test:8766",
+    )
+    assert _SKILL_FLAG_HEADER not in request.headers
+
+
 def test_identity_headers_personal_skips_template_references(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
