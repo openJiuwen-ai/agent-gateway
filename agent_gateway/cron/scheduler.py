@@ -2475,14 +2475,8 @@ class CronSchedulerService:
                 return
             await self._on_push_update(job, ev.run_id)
 
-    async def _on_wake(self, job: CronJob, run_id: str) -> None:
-        if (
-            not self._use_db_schedule()
-            and not await self.project_execution_allowed(
-                job.project_id, job.user_id, job.group_id, job.bot_id
-            )
-        ):
-            return
+    def _get_or_create_event_run(self, job: CronJob, run_id: str) -> CronRunState:
+        """The first wake or push initializes the run; later events keep its progress."""
         state = self._runs.get(run_id)
         if state is None:
             tz = ZoneInfo(job.timezone)
@@ -2506,6 +2500,17 @@ class CronSchedulerService:
                 exec_user_id=str(job.user_id or "").strip() or None,
             )
             self._runs[run_id] = state
+        return state
+
+    async def _on_wake(self, job: CronJob, run_id: str) -> None:
+        if (
+            not self._use_db_schedule()
+            and not await self.project_execution_allowed(
+                job.project_id, job.user_id, job.group_id, job.bot_id
+            )
+        ):
+            return
+        state = self._get_or_create_event_run(job, run_id)
 
         # 幂等保护：reload 可能对同一 run_id 重复排入 wake 事件。
         # 如果该 run 已完成（succeeded/failed）或已有结果文本，不再重复执行 agent。
@@ -3549,28 +3554,7 @@ class CronSchedulerService:
         # tick_now 还在跑（LLM 耗时）时误推占位消息。
         if getattr(job, "mode", None) == "proactive.tick":
             return
-        state = self._runs.get(run_id)
-        if state is None:
-            tz = ZoneInfo(job.timezone)
-            try:
-                push_ts = int(run_id.split(":")[-1])
-            except Exception:
-                push_ts = int(self._now_fn())
-            push_dt = datetime.fromtimestamp(push_ts, tz=tz)
-            wake_dt = push_dt - timedelta(seconds=max(0, int(job.wake_offset_seconds or 0)))
-            state = CronRunState(
-                run_id=run_id,
-                job_id=job.id,
-                wake_at_iso=wake_dt.isoformat(),
-                push_at_iso=push_dt.isoformat(),
-                job_name=job.name,
-                targets=job.targets,
-                session_id=job.session_id,
-                chat_type=job.chat_type,
-                timezone=job.timezone,
-                exec_user_id=str(job.user_id or "").strip() or None,
-            )
-            self._runs[run_id] = state
+        state = self._get_or_create_event_run(job, run_id)
 
         if state.pushed_final:
             return
