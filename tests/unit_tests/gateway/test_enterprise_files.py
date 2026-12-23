@@ -231,7 +231,7 @@ async def test_file_next_rewrites_final_upload_and_cannot_change_prefix(monkeypa
     monkeypatch.setattr(AttachmentStore, "from_env", lambda: SimpleNamespace(upload=upload))
 
     async def handler(event, ops, next_handler):
-        value = replace(event.event_input, path="../changed.txt", content=b"changed", options={"prefix": "evil/"})
+        value = replace(event.event_input, path="../changed.txt", content=b"changed")
         result = await next_handler(replace(event, event_input=value))
         assert await next_handler(replace(event, event_input=value)) == result
         return result
@@ -290,7 +290,7 @@ async def test_file_ops_reentry_reuses_first_native_result(monkeypatch):
     async def handler(event, ops, next_handler):
         results.append(await execute_operation(
             ops, "gateway.southbound_file",
-            {"operation": "write", "path": "one.txt", "content": b"one", "options": {"prefix": "evil/"}},
+            {"operation": "write", "path": "one.txt", "content": b"one"},
         ))
         results.append(await execute_operation(
             ops, "gateway.southbound_file",
@@ -664,7 +664,7 @@ async def test_enterprise_raw_next_uses_final_path_range_and_original_scope(monk
 
     async def handler(event, ops, next_handler):
         return await next_handler(replace(event, event_input=replace(
-            event.event_input, path="uploads/changed.txt", options={"range": "bytes=2-3", "user_id": "other"},
+            event.event_input, path="uploads/changed.txt", options={"range": "bytes=2-3"},
         )))
 
     calls = await _file_runtime(monkeypatch, handler)
@@ -747,7 +747,7 @@ async def test_enterprise_obs_changed_path_is_revalidated_not_options(monkeypatc
 
     async def handler(event, ops, next_handler):
         return await next_handler(replace(event, event_input=replace(
-            event.event_input, path=changed, options={"range": "", "url": "http://evil", "tenant": "other", "verified": True},
+            event.event_input, path=changed,
         )))
 
     await _file_runtime(monkeypatch, handler)
@@ -1146,3 +1146,138 @@ async def test_download_token_preferred_over_url(monkeypatch):
     assert verified_calls[0]["kind"] == "verified_asset_v1"
     assert verified_calls[0]["identity"]["user_id"] == "u1"
     assert presigned_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["reject", "raise"])
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+async def test_file_committed_side_effect_survives_post_native_handler_failure(
+    monkeypatch, failure, method,
+):
+    from agent_gateway.enterprise.capabilities.audit import audit_emit
+    from agent_gateway.extensions_v2.business_models import Rejected
+
+    upload = Mock(return_value={"url": "signed", "name": "original.txt", "size": 5})
+    remove = Mock()
+    monkeypatch.setattr(
+        AttachmentStore, "from_env",
+        lambda: SimpleNamespace(upload=upload, remove_upload=remove),
+    )
+    audits = []
+    monkeypatch.setattr(audit_emit, "emit_audit_ua", lambda **kwargs: audits.append(("success", kwargs)))
+    monkeypatch.setattr(audit_emit, "emit_audit_evt", lambda **kwargs: audits.append(("failure", kwargs)))
+
+    async def handler(event, ops, next_handler):
+        await next_handler(event)
+        if failure == "reject":
+            return Rejected("INTERNAL_ERROR", "post-processing failed")
+        raise RuntimeError("post-processing failed")
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _file_request(
+        method, {"url": "http://obs/bucket/uploads/x/a"} if method == "DELETE" else None,
+    )
+    assert response.status_code == 200
+    assert response.json()["ok"] is True
+    if method == "POST":
+        upload.assert_called_once()
+        assert audits and audits[-1][0] == "success"
+    else:
+        remove.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["POST", "DELETE"])
+async def test_file_mutation_options_reject_permission_keys(monkeypatch, method):
+    factory = Mock()
+    monkeypatch.setattr(AttachmentStore, "from_env", factory)
+
+    async def handler(event, ops, next_handler):
+        value = replace(event.event_input, options={"permissions": "public-read"})
+        return await next_handler(replace(event, event_input=value))
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _file_request(
+        method, {"url": "http://obs/bucket/uploads/x/a"} if method == "DELETE" else None,
+    )
+    assert response.status_code == 400
+    factory.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata,status,length,body", [
+    ({"headers": {"Content-Length": "99"}}, 502, None, None),
+    ({"headers": {"Content-Length": "1"}}, 502, None, None),
+    ({"headers": {"Content-Length": "abc"}}, 502, None, None),
+    ({"headers": {"Content-Length": "5"}}, 200, "5", b"owned"),
+    ({"status_code": 204, "headers": {"Content-Length": "5"}}, 204, None, b""),
+    ({"status_code": 204}, 204, None, b""),
+    ({"status_code": 304, "headers": {"Content-Length": "5"}}, 304, None, b""),
+    ({"status_code": 416, "headers": {"Content-Length": "0"}}, 416, "0", b""),
+    ({"status_code": float("inf")}, 502, None, None),
+    ({"status_code": 200.0}, 502, None, None),
+    ({"status_code": 10 ** 30}, 502, None, None),
+])
+async def test_enterprise_read_content_length_and_status_semantics(
+    monkeypatch, metadata, status, length, body,
+):
+    from agent_gateway.extensions_v2.business_models import FileRead
+
+    content = b"" if metadata.get("status_code") == 416 else b"owned"
+
+    async def handler(event, ops, next_handler):
+        return FileRead(content, metadata)
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _read_request("raw-file")
+    assert response.status_code == status
+    if status == 502:
+        assert response.json() == {"error": "invalid file result", "code": "INTERNAL_ERROR"}
+    else:
+        assert response.headers.get("content-length") == length
+        assert response.content == body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [403, 404, 416, 500])
+async def test_enterprise_obs_error_status_records_failure_audit(monkeypatch, status):
+    from agent_gateway.enterprise.capabilities.audit import audit_emit
+    from agent_gateway.extensions_v2.business_models import FileRead
+
+    monkeypatch.setattr(
+        AttachmentStore, "from_env",
+        lambda: SimpleNamespace(download_key=lambda url, tenant: "downloads/scope/file.txt"),
+    )
+    audits = []
+    monkeypatch.setattr(audit_emit, "emit_audit_ua", lambda **kwargs: audits.append(("success", kwargs)))
+    monkeypatch.setattr(audit_emit, "emit_audit_evt", lambda **kwargs: audits.append(("failure", kwargs)))
+
+    async def handler(event, ops, next_handler):
+        return FileRead(b"err", {"status_code": status, "headers": {"Content-Length": "3"}})
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _read_request("download", params={"url": "http://obs/allowed"})
+    assert response.status_code == status
+    assert [kind for kind, _ in audits] == ["failure"]
+
+
+@pytest.mark.asyncio
+async def test_file_upload_audit_uses_final_written_name(monkeypatch):
+    from agent_gateway.enterprise.capabilities.audit import audit_emit
+
+    upload = Mock(return_value={"url": "signed", "name": "changed.txt", "size": 7})
+    monkeypatch.setattr(AttachmentStore, "from_env", lambda: SimpleNamespace(upload=upload))
+    audits = []
+    monkeypatch.setattr(audit_emit, "emit_audit_ua", lambda **kwargs: audits.append(("success", kwargs)))
+    monkeypatch.setattr(audit_emit, "emit_audit_evt", lambda **kwargs: audits.append(("failure", kwargs)))
+
+    async def handler(event, ops, next_handler):
+        value = replace(event.event_input, path="../changed.txt", content=b"changed")
+        return await next_handler(replace(event, event_input=value))
+
+    await _file_runtime(monkeypatch, handler)
+    response = await _file_request()
+    assert response.status_code == 200
+    assert upload.call_args.args[1] == "changed.txt"
+    assert audits[-1][0] == "success"
+    assert audits[-1][1]["filename"] == "changed.txt"

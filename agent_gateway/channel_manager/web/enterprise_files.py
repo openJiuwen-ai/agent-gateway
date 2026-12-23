@@ -42,6 +42,24 @@ from agent_gateway.extensions_v2.business_models import (
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 from agent_gateway.extensions_v2.business_streams import ManagedStream, wrap_stream
 
+_READ_OPTION_KEYS = frozenset({"range"})
+_MUTATION_OPTION_KEYS: frozenset[str] = frozenset()
+
+
+def _file_options_error(options: Any, allowed: frozenset[str]) -> str | None:
+    if not isinstance(options, Mapping):
+        return "options must be a mapping"
+    if any(not isinstance(key, str) or key not in allowed for key in options):
+        return "unsupported file option"
+    return None
+
+
+def _content_length_header(external_length: str | None, content: bytes) -> str:
+    expected = str(len(content))
+    if external_length is not None and external_length != expected:
+        raise ValueError("content length mismatch")
+    return expected
+
 
 def _audit_file_upload(
     *, success: bool, user_id: str = "", filename: str = "", message: str = "",
@@ -156,9 +174,8 @@ async def _enterprise_read_content(request: Request, result) -> Response:
             if not isinstance(raw_headers, Mapping):
                 raise ValueError("invalid headers")
             status = metadata.get("status_code", 200)
-            if isinstance(status, bool):
+            if isinstance(status, bool) or not isinstance(status, int):
                 raise ValueError("invalid status")
-            status = int(status)
             # The result becomes the final HTTP response: a 1xx status would let
             # the ASGI server emit an incomplete or protocol-invalid response.
             if status < 200 or status > 599:
@@ -179,16 +196,37 @@ async def _enterprise_read_content(request: Request, result) -> Response:
             # other value falls back to the strict sandbox policy.
             if headers.get("content-security-policy") not in ("sandbox", _DOCUMENT_INLINE_CSP):
                 headers["content-security-policy"] = "sandbox"
-            if request.method == "HEAD" or status in (204, 304, 416):
-                if isinstance(content, bytes):
-                    headers.setdefault("content-length", str(len(content)))
+            if status in (204, 304):
+                headers.pop("content-length", None)
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            external_length = headers.pop("content-length", None)
+            if external_length is not None and (
+                not external_length.isascii() or not external_length.isdigit()
+            ):
+                raise ValueError("invalid content length")
+            if request.method == "HEAD":
+                if isinstance(content, bytes) and content:
+                    headers["content-length"] = _content_length_header(external_length, content)
+                elif external_length is not None:
+                    headers["content-length"] = external_length
+                elif isinstance(content, bytes):
+                    headers["content-length"] = "0"
+                return Response(status_code=status, headers=headers, media_type=media_type)
+            if status == 416:
+                headers["content-length"] = (
+                    _content_length_header(external_length, content)
+                    if isinstance(content, bytes) else "0"
+                )
                 return Response(status_code=status, headers=headers, media_type=media_type)
             if isinstance(content, bytes):
+                headers["content-length"] = _content_length_header(external_length, content)
                 return Response(content, status_code=status, headers=headers, media_type=media_type)
+            if external_length is not None:
+                headers["content-length"] = external_length
             response = _EnterpriseFileResponse(content, status_code=status, headers=headers, media_type=media_type)
             streaming = True
             return response
-        except (TypeError, ValueError, AttributeError):
+        except (TypeError, ValueError, AttributeError, OverflowError):
             return JSONResponse({"error": "invalid file result", "code": "INTERNAL_ERROR"}, status_code=502)
     finally:
         if isinstance(content, ManagedStream) and not streaming:
@@ -232,7 +270,9 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
     async def execute_native(value):
         if value.operation not in {"read", "download"} or value.target is not None or value.content is not None:
             return Rejected("INVALID_ARGUMENT")
-        if not isinstance(value.options, Mapping) or not isinstance(value.path, str):
+        if _file_options_error(value.options, _READ_OPTION_KEYS) is not None:
+            return Rejected("INVALID_ARGUMENT")
+        if not isinstance(value.path, str):
             return Rejected("INVALID_ARGUMENT")
         current_url, current_key = url, key
         if value.path != key:
@@ -382,6 +422,10 @@ async def serve_presigned_download(request: Request, url: str, identity: dict) -
     if isinstance(response, JSONResponse):
         _audit_file_download(request, success=False, message="invalid_file_result")
         return response
+    status_code = int(getattr(response, "status_code", 0) or 0)
+    if status_code not in (200, 206):
+        _audit_file_download(request, success=False, message=f"download_failed_{status_code}")
+        return response
     disposition = response.headers.get("content-disposition", "")
     display_name = ""
     if "filename*=UTF-8''" in disposition:
@@ -426,7 +470,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 return Rejected("INVALID_ARGUMENT")
             if not isinstance(value.path, str) or not value.path or "\x00" in value.path:
                 return Rejected("INVALID_ARGUMENT")
-            if not isinstance(value.options, Mapping):
+            if _file_options_error(value.options, _READ_OPTION_KEYS) is not None:
                 return Rejected("INVALID_ARGUMENT")
             range_header = value.options.get("range", "")
             if not isinstance(range_header, str):
@@ -544,6 +588,8 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 return Rejected("INVALID_ARGUMENT", "invalid upload")
             if not value.content or len(value.content) > MAX_FILE_BYTES or value.target is not None:
                 return Rejected("INVALID_ARGUMENT", "invalid upload")
+            if _file_options_error(value.options, _MUTATION_OPTION_KEYS) is not None:
+                return Rejected("INVALID_ARGUMENT", "invalid upload options")
             final_name = safe_upload_filename(value.path, fallback="upload")
             try:
                 store = AttachmentStore.from_env()
@@ -571,6 +617,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             native_error = None
             return native_result
 
+        result: Any = None
         try:
             result = await invoke_business(
                 "gateway.southbound_file",
@@ -584,14 +631,19 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 native,
             )
         except Exception:
-            # Never return object-store credentials, signed URLs or upstream error details.
-            _audit_file_upload(
-                success=False, user_id=user_id, filename=filename,
-                message="object_store_unavailable",
-            )
-            return JSONResponse(
-                {"ok": False, "error": "object_store_unavailable"}, status_code=503
-            )
+            if not isinstance(native_result, FileWritten):
+                # Never return object-store credentials, signed URLs or upstream error details.
+                _audit_file_upload(
+                    success=False, user_id=user_id, filename=filename,
+                    message="object_store_unavailable",
+                )
+                return JSONResponse(
+                    {"ok": False, "error": "object_store_unavailable"}, status_code=503
+                )
+        if isinstance(native_result, FileWritten):
+            # The upload already committed in the object store; a later handler
+            # failure is post-processing and must not be reported as a failed upload.
+            result = native_result
         if isinstance(result, Rejected):
             if result.code == "SERVICE_UNAVAILABLE":
                 message, error, status = "object_store_unavailable", "object_store_unavailable", 503
@@ -607,7 +659,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 success=False, user_id=user_id, filename=filename, message=message,
             )
             return JSONResponse({"ok": False, "error": error}, status_code=status)
-        if not isinstance(result, FileWritten):
+        if not isinstance(result, FileWritten) or not isinstance(result.path, str) or not result.path:
             _audit_file_upload(success=False, user_id=user_id, filename=filename, message="invalid_upload_result")
             return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
         if not isinstance(result.metadata, Mapping):
@@ -619,8 +671,9 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
         except (TypeError, ValueError):
             _audit_file_upload(success=False, user_id=user_id, filename=filename, message="invalid_upload_result")
             return JSONResponse({"ok": False, "error": "invalid_upload_result"}, status_code=502)
+        final_filename = safe_upload_filename(result.path, fallback=filename)
         _audit_file_upload(
-            success=True, user_id=user_id, filename=filename, message="uploaded",
+            success=True, user_id=user_id, filename=final_filename, message="uploaded",
         )
         return JSONResponse(payload)
 
@@ -660,6 +713,8 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 return Rejected("INVALID_ARGUMENT", "invalid upload URL")
             if value.content is not None or value.target is not None:
                 return Rejected("INVALID_ARGUMENT", "invalid delete input")
+            if _file_options_error(value.options, _MUTATION_OPTION_KEYS) is not None:
+                return Rejected("INVALID_ARGUMENT", "invalid delete options")
             try:
                 store = AttachmentStore.from_env()
                 await asyncio.to_thread(store.remove_upload, value.path, prefix)
@@ -688,6 +743,7 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
             native_error = None
             return native_result
 
+        result: Any = None
         try:
             result = await invoke_business(
                 "gateway.southbound_file",
@@ -701,9 +757,13 @@ def register_enterprise_file_routes(app: FastAPI, channel) -> None:
                 native,
             )
         except Exception:
-            return JSONResponse(
-                {"ok": False, "error": "object_store_unavailable"}, status_code=503
-            )
+            if not isinstance(native_result, FileMutation) or native_result.operation != "delete":
+                return JSONResponse(
+                    {"ok": False, "error": "object_store_unavailable"}, status_code=503
+                )
+        if isinstance(native_result, FileMutation) and native_result.operation == "delete":
+            # Removal already committed; a later handler failure cannot undo it.
+            result = native_result
         if isinstance(result, Rejected):
             if result.code == "SERVICE_UNAVAILABLE":
                 return JSONResponse({"ok": False, "error": "object_store_unavailable"}, status_code=503)
