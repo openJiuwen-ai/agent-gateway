@@ -199,10 +199,10 @@ def _web_tls_contexts(ctx: StartupContext) -> tuple[str, Any, Any]:
 
 
 async def _sync_proactive_tick_job(cron_controller: Any) -> None:
-    from agent_gateway.common.config import get_config
-    from agent_gateway.cron.proactive_cron_sync import sync_proactive_tick_job
-
     try:
+        from agent_gateway.common.config import get_config
+        from agent_gateway.cron.proactive_cron_sync import sync_proactive_tick_job
+
         await sync_proactive_tick_job(cron_controller, get_config())
     except Exception as e:  # noqa: BLE001 - 启动兜底，不阻断 Gateway 启动
         logger.warning("[App] proactive.tick auto-register failed (non-fatal): %s", e)
@@ -341,4 +341,4 @@ async def run_single(ctx: StartupContext) -> None:
         logger.info("[App] Gateway stopped")
 
     if restart_requested:
-        restart_gateway()
+        ctx.restart_gateway()

@@ -21,6 +21,7 @@ from agent_gateway.application.channel_runtime import (
     ChannelSpec,
     LifecycleState,
     adapter_for_inbound,
+    constant_factory,
 )
 from agent_gateway.application.web_proxy_mount import WebProxyMount
 from agent_gateway.channel_manager.base import ChannelType
@@ -461,6 +462,7 @@ class OptionalChannels:
         self._background_stop_tasks: set[asyncio.Task[None]] = set()
         self._channels_stopped = False
         self._a2a_start_task: asyncio.Task[None] | None = None
+        self._a2a_channel = None
         # 所有配置驱动族都按 ChannelKey 记录运行实例；专属引擎只保留真实共享资源。
         self._runtimes: dict[ChannelKey, ChannelRuntime] = {}
         # WeLink 共享 reader 的族级 owner；Channel 实例真源仍是 _runtimes。
@@ -514,7 +516,7 @@ class OptionalChannels:
     def start_a2a(self) -> None:
         """Start the optional A2A listener at its original startup stage."""
         key = ChannelKey(ChannelType.A2A.value, _DEFAULT_INSTANCE)
-        if key in self._runtimes:
+        if self._a2a_start_task is not None or key in self._runtimes:
             return
         a2a_server_enabled = str(os.getenv("A2A_SERVER_ENABLED", "")).strip().lower() in {
             "1",
@@ -555,24 +557,23 @@ class OptionalChannels:
             not in {"0", "false", "no", "off"},
             request_timeout_sec=_a2a_request_timeout(),
         )
-
         channel = A2AChannel(config, _DummyBus())
-
-        async def _create_a2a():
-            return channel
-
-        spec = ChannelSpec(key=key, config={}, factory=_create_a2a)
-        self._runtimes[key] = ChannelRuntime(
-            key=key, descriptor=describe(key.channel_id), desired={},
-            channel=channel, state=LifecycleState.STARTING,
-        )
+        self._a2a_channel = channel
+        spec = ChannelSpec(key=key, config={}, factory=constant_factory(channel))
 
         async def _start_a2a() -> None:
+            # 运行记录只由 _start_runtime 单一入口创建；channel.start() 异步失败由 _on_start_done 钩子处理。
             try:
                 await self._start_runtime(key, spec)
             except Exception as exc:  # noqa: BLE001 - optional channel isolation
                 self._runtimes.pop(key, None)
+                self._a2a_channel = None
+                self._a2a_start_task = None
                 self._on_start_failed_a2a(exc)
+            else:
+                if key not in self._runtimes:
+                    # 注册冲突被跳过时已回滚并停止实例，清空引用避免停机重复停止。
+                    self._a2a_channel = None
 
         # Keep gateway startup non-blocking; failures are surfaced by the reserved start task.
         self._a2a_start_task = asyncio.create_task(_start_a2a(), name="a2a-channel-start")
@@ -732,14 +733,11 @@ class OptionalChannels:
     async def _start_runtime(self, key: ChannelKey, spec: ChannelSpec) -> None:
         # 挂载声明先解析：非法声明在写入运行记录和构造通道前直接失败，无资源残留。
         adapter = adapter_for_inbound(spec.mount.inbound_mode, spec.on_message)
-        rt = self._runtimes.get(key)
-        if rt is None:
-            rt = ChannelRuntime(key=key, descriptor=describe(key.channel_id), desired=spec.config)
-            self._runtimes[key] = rt
-        else:
-            rt.desired = spec.config
+        rt = ChannelRuntime(key=key, descriptor=describe(key.channel_id), desired=spec.config)
+        self._runtimes[key] = rt
         rt.state = LifecycleState.STARTING
         rt.on_stop = spec.on_stop
+        rt.adapter = adapter
         try:
             channel = await spec.factory()
         except Exception as exc:
@@ -756,7 +754,7 @@ class OptionalChannels:
                 # 注册失败统一回滚：仅注销本实例实际写入的键，避免误删占用同键的其它实例。
                 find = getattr(self._channel_manager, "get_by_key", None)
                 if callable(find) and find(key) is channel:
-                    self._channel_manager.unregister_channel(key)
+                    adapter.unregister(self._channel_manager, key)
                 await self._stop_channel(channel, None, key.channel_id, unregister=False)
                 if self._runtimes.get(key) is rt:
                     self._runtimes.pop(key, None)
@@ -772,8 +770,15 @@ class OptionalChannels:
             try:
                 await spec.on_start(rt)
             except Exception as exc:
+                # on_start 钩子内部已回收半成品监听（如 start_web_core），此处只回收注册与运行记录。
+                rt.state = LifecycleState.FAILED
                 rt.last_error = str(exc)
-                await self._stop_runtime(key, background_wait=False)
+                find = getattr(self._channel_manager, "get_by_key", None)
+                if adapter is not None and callable(find) and find(key) is channel:
+                    adapter.unregister(self._channel_manager, key)
+                if self._runtimes.get(key) is rt:
+                    self._runtimes.pop(key, None)
+                self._cleanup_runtime(rt)
                 raise
             rt.state = LifecycleState.RUNNING
         elif spec.mount.listen_ownership is ListenOwnership.SELF:
@@ -832,7 +837,10 @@ class OptionalChannels:
             # 仅注销仍由该实例占用的精确键：启动任务被取消或冲突跳过时，不得误删同键其它实例。
             find = getattr(self._channel_manager, "get_by_key", None)
             if not callable(find) or find(key) is rt.channel:
-                self._channel_manager.unregister_channel(key)
+                if rt.adapter is not None:
+                    rt.adapter.unregister(self._channel_manager, key)
+                else:
+                    self._channel_manager.unregister_channel(key)
         self._cleanup_runtime(rt)
         rt.state = LifecycleState.STOPPED
 
@@ -1238,25 +1246,34 @@ class OptionalChannels:
     async def _apply_web_proxy_section(self, *, force: bool = False) -> None:
         async with self._family_locks[ChannelType.WEB_PROXY.value]:
             section = self._channel_manager.get_conf_section(ChannelType.WEB_PROXY.value)
-            await self._web_proxy_mount.reconcile(section, force=force)
+            await self._web_proxy_mount.reconcile(section)
 
     async def _apply_family_section(self, family: str, *, force: bool = False) -> None:
         applier = self._family_appliers.get(family)
         if applier is not None:
             await applier(force=force)
 
-    async def _reset_failed_channel(self, family: str) -> int:
-        """失败族回滚为空配置并同步变更检测器，返回回滚后的配置 revision。"""
-        revisions = self._channel_manager.commit_conf_snapshot({family: {}})
-        self._last_channels_conf[family] = {}
+    async def _apply_family_conf(self, family: str, section: Any, *, force: bool = False) -> None:
+        """统一提交单族配置快照、同步变更检测快照并触发该族 reconcile。"""
+        payload = {family: section}
+        _normalize_channel_conf_in_place(payload)
+        self._channel_manager.commit_conf_snapshot(payload)
+        self._last_channels_conf[family] = payload[family]
+        await self._apply_family_section(family, force=force)
+
+    async def _reset_failed_channel(self, family: str, expected_revision: int) -> int | None:
+        """仅当失败 apply 提交的 revision 仍为最新时回滚为空配置；被新写入覆盖则放弃回滚。"""
+        if self._channel_manager.get_conf_revision(family) != expected_revision:
+            return None
         try:
-            await self._apply_family_section(family)
+            await self._apply_family_conf(family, {})
         except Exception:  # noqa: BLE001 - disabled cleanup is best-effort
             logger.warning(
                 "[App] failed to reset optional channel after startup error: %s",
                 family, exc_info=True,
             )
-        return revisions[family]
+        # 空配置提交固定产生 expected_revision + 1；清理期间若有新写入会继续递增并使重试失效。
+        return expected_revision + 1
 
     def _schedule_channel_config_retry(
         self,
@@ -1286,17 +1303,23 @@ class OptionalChannels:
                     )
                     return
                 attempt += 1
-                self._channel_manager.commit_conf_snapshot({channel_name: retry_conf})
-                self._last_channels_conf[channel_name] = retry_conf
+                applied_revision = expected_revision + 1
                 try:
-                    await self._apply_family_section(channel_name, force=True)
+                    await self._apply_family_conf(channel_name, retry_conf, force=True)
                 except Exception as exc:  # noqa: BLE001 - optional channel isolation
                     logger.warning(
                         "[App] automatic channel retry failed; will retry again: "
                         "channel=%s attempt=%d delay=%.1fs error=%s",
                         channel_name, attempt, delay_seconds, exc,
                     )
-                    expected_revision = await self._reset_failed_channel(channel_name)
+                    reset_revision = await self._reset_failed_channel(channel_name, applied_revision)
+                    if reset_revision is None:
+                        logger.info(
+                            "[App] cancelled automatic channel retry after configuration changed: %s",
+                            channel_name,
+                        )
+                        return
+                    expected_revision = reset_revision
                     delay_seconds = min(delay_seconds * 2, 60.0)
                     continue
                 logger.info(
@@ -1332,25 +1355,26 @@ class OptionalChannels:
                 logger.warning("[App] skipped invalid initial channel config key: %r", channel_name)
         _normalize_channel_conf_in_place(snapshot)
 
-        # 初始期望态作为一次配置快照输入统一 reconcile，不再逐键 set_conf 触发全量回调。
-        # 已被运行时配置写入触碰过的族以用户最新写入为准，不用启动快照覆盖。
+        # 初始期望态按声明顺序作为一次 reconcile 输入统一执行，不再逐键 set_conf 触发全量回调。
+        # 已被运行时写入（set_conf/set_config）触碰过的族由该次写入回调负责，跳过旧启动快照。
         channel_config_t0 = time.monotonic()
-        fresh_snapshot = {
-            family: section for family, section in snapshot.items()
-            if self._channel_manager.get_conf_revision(family) == 0
-        }
-        revisions = self._channel_manager.commit_conf_snapshot(fresh_snapshot)
         failed_channels: list[str] = []
+        base_revisions = {
+            family: self._channel_manager.get_conf_revision(family) for family in snapshot
+        }
         for family in self._family_appliers:
-            if family not in fresh_snapshot:
+            if family not in snapshot:
                 continue
-            if self._channel_manager.get_conf_revision(family) != revisions[family]:
+            if base_revisions[family] > 0 or (
+                self._channel_manager.get_conf_revision(family) != base_revisions[family]
+            ):
                 logger.info("[App] skipped stale initial config for changed family: %s", family)
                 continue
-            section = fresh_snapshot[family]
-            self._last_channels_conf[family] = section
+            section = snapshot[family]
+            # 上方已校验当前 revision 等于 base_revisions[family]，commit 同步完成故新 revision 必为 +1。
+            applied_revision = base_revisions[family] + 1
             try:
-                await self._apply_family_section(family)
+                await self._apply_family_conf(family, section)
             except Exception as exc:  # noqa: BLE001 - optional channel isolation
                 failed_channels.append(family)
                 logger.exception(
@@ -1358,7 +1382,13 @@ class OptionalChannels:
                     "Gateway/Web/Cron will remain available: channel=%s error=%s",
                     family, exc,
                 )
-                expected_revision = await self._reset_failed_channel(family)
+                expected_revision = await self._reset_failed_channel(family, applied_revision)
+                if expected_revision is None:
+                    logger.info(
+                        "[App] skipped failed initial reset after configuration changed: %s",
+                        family,
+                    )
+                    continue
                 self._schedule_channel_config_retry(
                     family,
                     section if isinstance(section, dict) else {},
@@ -1410,7 +1440,15 @@ class OptionalChannels:
                 await start_task
             except asyncio.CancelledError:
                 pass
-        await self._stop_runtime(ChannelKey(ChannelType.A2A.value, _DEFAULT_INSTANCE))
+        key = ChannelKey(ChannelType.A2A.value, _DEFAULT_INSTANCE)
+        channel = self._a2a_channel
+        self._a2a_channel = None
+        if key not in self._runtimes:
+            # 启动任务尚未接管实例即被取消：直接停止未登记实例，避免泄漏。
+            if channel is not None:
+                await self._stop_channel(channel, None, key.channel_id, unregister=False)
+            return
+        await self._stop_runtime(key)
 
     async def _stop_welink_reader(self) -> None:
         if self._welink_runtime_instance is not None:
@@ -1420,13 +1458,14 @@ class OptionalChannels:
         """统一由运行记录前台停止配置驱动族；族级共享资源按声明先停。"""
         if self._channels_stopped:
             return
+        # 先执行全部族级前置停止钩子（如 WeLink reader 早于 dingtalk 与实例停止）。
+        for descriptor in iter_descriptors():
+            if descriptor.mount.stop_family_first and descriptor.family in self._family_stop_hooks:
+                await self._family_stop_hooks[descriptor.family]()
         for descriptor in iter_descriptors():
             family = descriptor.family
-            if family not in self._spec_builders:
-                continue
-            if descriptor.mount.stop_family_first and family in self._family_stop_hooks:
-                await self._family_stop_hooks[family]()
-            await self._stop_family_runtimes(family, background_wait=False)
+            if family in self._spec_builders:
+                await self._stop_family_runtimes(family, background_wait=False)
 
         waiters = tuple(self._background_stop_tasks)
         if waiters:

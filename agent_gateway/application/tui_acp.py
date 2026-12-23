@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import os
 from typing import Any, TYPE_CHECKING
 
-from agent_gateway.application.channel_runtime import ChannelSpec
+from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
 from agent_gateway.application.inbound import InboundQueue, MessagePreprocessor
 from agent_gateway.routing.keys import ChannelKey
 
@@ -65,6 +65,7 @@ class TuiAcpAssembly:
     inbound_queue: InboundQueue
     protocol_runtime: ProtocolRuntime
     specs: tuple[ChannelSpec, ...] = ()
+    install_routes: Callable[[], None] | None = None
     unmount_instances: Callable[[], Awaitable[None]] | None = None
 
     async def stop(self) -> None:
@@ -72,8 +73,6 @@ class TuiAcpAssembly:
         await self.inbound_queue.stop()
         if self.unmount_instances is not None:
             await self.unmount_instances()
-        else:
-            await self.tui_channel.stop()
 
 
 async def assemble_tui_acp(
@@ -87,7 +86,6 @@ async def assemble_tui_acp(
         _FORWARD_REQ_METHODS, _FORWARD_NO_LOCAL_HANDLER_METHODS, _DummyBus,
     )
     preprocessor = ctx.preprocessor
-    log_stage = ctx.log_stage
     client = services.client
     message_handler = services.message_handler
     channel_manager = services.channel_manager
@@ -150,29 +148,27 @@ async def assemble_tui_acp(
     )
     protocol_runtime = ProtocolRuntime(protocol_runtime_config, _DummyBus())
     protocol_runtime.message_handler_ref = message_handler
-    for binding in route_bindings:
-        if binding.install is not None:
-            binding.install(protocol_runtime)
     protocol_runtime.on_message(acp_inbound_server.handle_message)
-    log_stage("gateway_routes_registered")
 
-    async def _existing_tui_channel() -> Any:
-        return tui_channel
-
-    async def _existing_protocol_runtime() -> Any:
-        return protocol_runtime
+    def _install_routes() -> None:
+        for binding in route_bindings:
+            if binding.install is not None:
+                binding.install(protocol_runtime)
 
     specs = (
         ChannelSpec(
             key=ChannelKey("tui", "default"),
             config={},
-            factory=_existing_tui_channel,
+            factory=constant_factory(tui_channel),
             on_message=tui_inbound,
         ),
         ChannelSpec(
             key=ChannelKey("acp", "default"),
             config={},
-            factory=_existing_protocol_runtime,
+            factory=constant_factory(protocol_runtime),
         ),
     )
-    return TuiAcpAssembly(tui_channel, acp_inbound_server, protocol_runtime, specs=specs)
+    return TuiAcpAssembly(
+        tui_channel, acp_inbound_server, protocol_runtime,
+        specs=specs, install_routes=_install_routes,
+    )

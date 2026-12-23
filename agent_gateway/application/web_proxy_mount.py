@@ -16,13 +16,6 @@ from agent_gateway.routing.keys import ChannelKey
 logger = logging.getLogger("gateway")
 
 
-def _is_section_enabled(conf: dict[str, Any]) -> tuple[bool, str]:
-    enabled_raw = conf.get("enabled")
-    if enabled_raw is None:
-        return True, ""
-    return bool(enabled_raw), "enabled = false" if not enabled_raw else ""
-
-
 def _held_web_resolver(resolve: Callable[..., Any]) -> Callable[..., Any]:
     """无 acquire_web_endpoint 时回退到 resolve_web_endpoint，并持有 sandbox 租约。"""
 
@@ -34,13 +27,13 @@ def _held_web_resolver(resolve: Callable[..., Any]) -> Callable[..., Any]:
         trace_id: str | None = None,
     ) -> str | None:
         from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
-            _resolver_trace_kwargs,
+            resolver_trace_kwargs,
         )
 
         return await resolve(
             user_id, agent_type, protocol,
             acquire=True,
-            **_resolver_trace_kwargs(resolve, trace_id or ""),
+            **resolver_trace_kwargs(resolve, trace_id or ""),
         )
 
     return _resolve_held
@@ -63,7 +56,7 @@ class WebProxyMount:
             desired={},
         )
 
-    async def reconcile(self, section: Any, *, force: bool = False) -> None:
+    async def reconcile(self, section: Any) -> None:
         """按调用方族锁内读取的最新配置段重建代理运行时，并更新自持运行记录。"""
         self.runtime.desired = dict(section) if isinstance(section, dict) else {}
         self.runtime.state = LifecycleState.STARTING
@@ -87,12 +80,11 @@ class WebProxyMount:
         if not isinstance(section, dict):
             logger.info("[App] channels.web_proxy missing or invalid, web proxy disabled")
             return False
-        enabled, reason = _is_section_enabled(section)
         full_cfg = get_config()
         client_type = self._deployment_profile.agent_client_type
         wp_config = WebProxyChannelConfig.from_dict(section)
-        if not enabled:
-            logger.info("[App] channels.web_proxy.%s, web proxy disabled", reason or "enabled=false")
+        if not wp_config.enabled:
+            logger.info("[App] channels.web_proxy.enabled = false, web proxy disabled")
             return False
         if client_type != "agentos_router":
             logger.warning(
@@ -111,13 +103,16 @@ class WebProxyMount:
         await self._start(wp_config, full_cfg, web_resolver)
         return True
 
-    async def _release(self) -> None:
-        """先复位 Web Proxy 状态，再拆旧 watcher/manager，避免拆除窗口内继续接流量。"""
+    def _reset_web_proxy_state(self) -> None:
         self._web_channel.web_proxy_enabled = False
         self._web_channel.web_proxy_auth_enabled = True
         self._web_channel.web_resolver = None
         self._web_channel.web_runtime_release = None
         self._web_channel.web_proxy_ssl_context = None
+
+    async def _release(self) -> None:
+        """先复位 Web Proxy 状态，再拆旧 watcher/manager，避免拆除窗口内继续接流量。"""
+        self._reset_web_proxy_state()
         previous_watcher = getattr(self._web_channel, "web_registry_watcher", None)
         if previous_watcher is not None:
             await previous_watcher.stop()
@@ -147,22 +142,27 @@ class WebProxyMount:
         )
         manager = WebPortManager(self._web_channel, wp_config)
         self._web_channel.web_port_manager = manager
-        manager.start()
-        # 保持原有失败顺序：watcher/cron 依赖缺失时 manager 已启动，不得前移这两处导入。
-        from agent_gateway.runtime.cron.factory import (
-            load_cron_store_settings,
-        )
-        from agent_gateway.extensions.agentos.registry_watcher.service import (
-            RegistryWatcherService,
-        )
+        watcher = None
+        try:
+            manager.start()
+            # 保持原有失败顺序：watcher/cron 依赖缺失时 manager 已启动，不得前移这两处导入。
+            from agent_gateway.runtime.cron.factory import (
+                load_cron_store_settings,
+            )
+            from agent_gateway.extensions.agentos.registry_watcher.service import (
+                RegistryWatcherService,
+            )
 
-        endpoints = list(load_cron_store_settings(full_cfg).endpoints)
-        watcher = RegistryWatcherService(
-            etcd_endpoints=endpoints,
-            on_desired=manager.reconcile,
-        )
-        self._web_channel.web_registry_watcher = watcher
-        await watcher.start()
+            endpoints = list(load_cron_store_settings(full_cfg).endpoints)
+            watcher = RegistryWatcherService(
+                etcd_endpoints=endpoints,
+                on_desired=manager.reconcile,
+            )
+            self._web_channel.web_registry_watcher = watcher
+            await watcher.start()
+        except Exception:
+            await self._cleanup_failed_start(manager, watcher)
+            raise
         logger.info(
             "[App] 3rd-agent web proxy: listeners driven by registry_watcher "
             "(listen %s, auth=%s, etcd=%s)",
@@ -170,3 +170,18 @@ class WebProxyMount:
             "on" if wp_config.auth_enabled else "off",
             "on" if watcher.enabled else "off",
         )
+
+    async def _cleanup_failed_start(self, manager: Any, watcher: Any) -> None:
+        """尽力回收本次半启动的新资源并复位开关，不掩盖原始启动异常。"""
+        if watcher is not None:
+            try:
+                await watcher.stop()
+            except Exception:  # noqa: BLE001 - cleanup must not mask start failure
+                logger.warning("[App] failed to stop partially started web proxy watcher", exc_info=True)
+            if getattr(self._web_channel, "web_registry_watcher", None) is watcher:
+                self._web_channel.web_registry_watcher = None
+        try:
+            await manager.close_all()
+        except Exception:  # noqa: BLE001 - cleanup must not mask start failure
+            logger.warning("[App] failed to close partially started web proxy manager", exc_info=True)
+        self._reset_web_proxy_state()

@@ -111,12 +111,13 @@ class MountPrecondition(str, Enum):
 class ChannelMountDeclaration:
     """通道启动期挂载声明：只描述配置来源、监听、入站、阶段与停止语义。
 
-    inbound_mode 与 on_message 决定注册适配器，startup_stage 与 preconditions
-    决定挂载批次与前置门控，listen_ownership 决定是否自建通道 start 任务，
-    stop_mode 决定配置变更时的后台等待策略（进程停机统一前台等待），
-    stop_timeout_sec 为通道 stop() 等待上限（None 表示不设上限等待优雅退出），
-    stop_family_first、isolate_instance、retry_on_failure 供族级资源与失败策略消费。
-    config_source 当前为预留纯数据声明，生产运行时尚未消费。
+    inbound_mode 决定注册适配器，startup_stage 与 preconditions 决定挂载批次
+    与前置门控，listen_ownership 决定是否自建通道 start 任务，stop_mode 决定
+    配置变更时的后台等待策略（进程停机统一前台等待），stop_timeout_sec 为
+    通道 stop() 等待上限（None 表示不设上限等待优雅退出），stop_family_first
+    控制族级共享资源先于实例停止。config_source、isolate_instance、
+    retry_on_failure 当前仅为预留纯数据声明，生产运行时尚未消费，不代表已生效
+    的行为配置。
     """
 
     config_source: ConfigSource

@@ -47,6 +47,22 @@ design_note: "方案二（统一启动期通道挂载模型）实施记录；前
 3. **A2A 停止超时与异常隔离（PR1 既有变更）**：A2A 任务取消等待 5s；通道 `stop()` 通过挂载声明 `stop_timeout_sec=None` 保留基线无超时优雅退出等待，避免统一 10s 超时截断 uvicorn 退出等待而跳过 `_pending` 唤醒与清理导致在途请求回复丢失。超时或异常记录日志并继续清理注销而非抛给调用方。影响仅限 `single.py` 内部停机流程，无对外 HTTP/RPC 契约变化；`stop_a2a` 调用方不再因 A2A 异常跳过其余停机与重启步骤。注销前校验精确键仍由本实例占用，启动任务取消或注册冲突跳过不会误删同键其它实例。
 4. **代码结构收敛**：`run_single` 的预热逻辑收敛为 `AgentPrewarmSync`、TLS 上下文与 proactive 同步拆为辅助函数，`run_single` 由约 243 行降至 134 行，`assemble_web` 由约 162 行降至 121 行，均低于 150 行上限；冷启动护栏覆盖新增 `channel_mount` 与 `web_proxy_mount` 模块。
 
+## 第二轮评审意见收敛
+
+- **部分挂载失败清理**：`ChannelMountPlan.mount_protocol_channels` 在循环前即把 `assembly.unmount_instances` 绑定为捕获可变 `mounted` 列表的闭包，任意中途失败（TUI 已挂载、ACP 或路由 install 抛错）都能由 `TuiAcpAssembly.stop()` 按逆序 unmount；同时删除 `TuiAcpAssembly.stop()` 的 fallback 分支，只保留统一 unmount 路径。
+- **Web 启动失败双重 stop 修复**：`_start_runtime` 的 `on_start` 失败分支不再调用 `on_stop`（`start_web_core` 内部已通过 `_stop_web_runtime` 停机），仅注销本实例已写入的键、移除运行记录并执行清理钩子；`_stop_web_listener` 额外在无 `start_task` 时直接返回，双保险避免重复 `web.stop()`。
+- **路由 install 顺序**：`binding.install` 移出 `assemble_tui_acp` 主流程，改为 `TuiAcpAssembly.install_routes` 由挂载循环在 TUI 注册、`client.set_channel_manager` 与 ACP 外部注册完成后调用，恢复旧实现的相对顺序（`tui.register` → `client.subscribe` → `acp.register` → `route.install`），`gateway_routes_registered` 日志同步在 install 后记录。
+- **WeLink reader 停机顺序**：`stop_channels` 先统一执行所有 `stop_family_first` 钩子再停止各族运行记录，恢复 reader 早于 dingtalk 与实例停止的顺序。
+- **代码简化与口径统一**：`WebProxyMount.reconcile` 去掉未使用的 `force` 参数；抽出 `_apply_family_conf` 统一 commit、同步 `_last_channels_conf` 与按族 apply（initial、retry、reset 共用）；`start_a2a` 去掉预塞运行记录，仅由 `_start_runtime` 单一入口建记录，未接管前被取消的实例由 `stop_a2a` 兜底停止，`_on_start_failed_a2a` 挂载期与运行期两条触发路径互不重叠；注销统一走 `rt.adapter.unregister`（记录 `adapter` 引用）；三个重复 async 工厂闭包收敛为 `constant_factory`；更新 `adapter_for_inbound` / `channel_runtime` 过时注释、补齐 `channel_runtime.py` 末尾换行，并在目录 docstring 明确 `config_source`、`isolate_instance`、`retry_on_failure` 为尚未被运行时消费的预留声明。测试不再直接访问 `plan._gates`，改走公开 `mount_web_core` 入口。
+- **确认保留的行为语义（已补测试与说明）**：
+  1. *A2A 同键冲突策略*：A2A 经 `SharedInboundAdapter` 注册后，若 `ChannelKey('a2a', 'default')` 已被其它实例占用，不再沿用旧 `register_channel` 的静默覆盖（静默覆盖会让另一实例在仍在运行时失去注册表条目），而是抛 `ValueError`、记录 warning 并停止新建实例。仅在并发/重复装配同键时触发；与按 `ChannelKey` 精确注销同属防误删防误覆盖保护，在此明确记录为 A2A 兼容边界行为变化。
+  2. *初始快照用户写入优先*：`set_conf` 或 `set_config` 在初始延迟窗口写入过的键会因 `_conf_revisions` 递增被跳过（跳过日志 `skipped stale initial config for changed family`），因为这些键已由该次写入自身的配置回调完成 reconcile；`set_config` 仅递增其 `previous | replacement` 集合中的键，初始快照中未被写入的其它族仍会正常挂载。新增 `test_set_config_during_initial_window_skips_only_written_families` 锁定该语义。
+
+## 第三轮评审意见收敛
+
+- **失败清理 revision 守卫**：`_reset_failed_channel` 新增 `expected_revision` 参数，仅当当前 `get_conf_revision` 等于本次失败 apply 提交产生的 revision（apply 前已确认的旧值 +1，commit 与检查之间无 await）时才提交空配置回滚；否则返回 `None`。初始 apply 与自动重试两处失败分支在拿到 `None` 时均跳过空配置回滚并放弃本次启动/重试任务（用户写入自身的回调已负责 reconcile），避免在 apply 等待期间用户保存的配置被空快照覆盖或被旧快照重试复活。回滚提交后的 revision 固定取 `expected_revision + 1`，清理 apply 期间的并发写入会使后续重试 revision 校验失效。
+- **Web Proxy 半启动资源回收**：`WebProxyMount._start` 将 `manager.start()` 至 `watcher.start()` 的启动段纳入 try/except，异常时调用 `_cleanup_failed_start`：尽力 `watcher.stop()`（清除仍指向该 watcher 的引用）、`manager.close_all()` 并通过 `_reset_web_proxy_state()`（与 `_release` 共用）复位 `web_proxy_enabled` 等开关，全部清理异常只记日志不掩盖原始启动异常；`reconcile` 仍标记 `FAILED` 并上抛。避免 `set_conf` 快照回滚或初始配置回滚为空后残留 keeper task、监听端口及继续接入流量的半启动代理。
+
 ## 验证证据
 
 - 单测（251 项通过，13.15s 内）：`test_application_assembly_contract.py`、`test_optional_channels_lifecycle.py`、`test_channel_runtime.py`、`test_channel_catalog.py`、`test_channel_catalog_coverage.py`、`test_web_proxy_router_startup.py`、`test_channel_manager_config.py`、`test_deployment_profile.py`、`test_runtime_client_assembly.py`、`test_channel_dispatch_contracts.py`、`test_persistent_web_bindings.py`；后续结构收敛后相关 6 个文件复跑 161 passed，`test_channel_manager_config.py` 4 passed。

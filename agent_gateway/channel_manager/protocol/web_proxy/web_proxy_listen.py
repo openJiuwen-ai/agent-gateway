@@ -115,7 +115,7 @@ def _is_wildcard_host(host: str) -> bool:
     return (host or "").strip().lower() in _WILDCARD_HOSTS
 
 
-def _resolver_trace_kwargs(resolver: Any, trace_id: str) -> dict[str, str]:
+def resolver_trace_kwargs(resolver: Any, trace_id: str) -> dict[str, str]:
     """Pass trace_id only to resolvers that can accept it."""
     if not trace_id:
         return {}
@@ -468,7 +468,7 @@ async def _resolve_upstream_endpoint(
             user_id,
             agent_type,
             protocol,
-            **_resolver_trace_kwargs(resolver, trace_id),
+            **resolver_trace_kwargs(resolver, trace_id),
         )
     if isinstance(resolved, tuple):
         endpoint, hold = resolved

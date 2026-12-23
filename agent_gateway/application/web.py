@@ -25,7 +25,7 @@ from e2a.message import (
 )
 from agent_gateway.channel_manager.web.media import normalize_chat_media_attachments
 from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
-from agent_gateway.application.channel_runtime import ChannelSpec
+from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
 from agent_gateway.application.inbound import MessagePreprocessor
 from agent_gateway.routing.keys import ChannelKey
 
@@ -221,13 +221,10 @@ def assemble_web(
             )
         return result
 
-    async def _existing_web_channel() -> Any:
-        return web_channel
-
     web_channel.mount_spec = ChannelSpec(
         key=ChannelKey(web_channel.channel_id, "default"),
         config={},
-        factory=_existing_web_channel,
+        factory=constant_factory(web_channel),
         on_message=_web_inbound,
     )
     return web_channel, homepage_request_dispatched

@@ -5,9 +5,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import replace
-from functools import partial
 from typing import Any
 
 from agent_gateway.application.channel_runtime import ChannelRuntime, ChannelSpec
@@ -62,9 +61,16 @@ class ChannelMountPlan:
             await self._owner.unmount_runtime(key)
 
     async def mount_protocol_channels(self, assembly: Any) -> None:
-        """按目录顺序装配 AFTER_WEB_READY 阶段的 TUI / ACP 挂载项及前置条件。"""
-        specs_by_family = {spec.key.channel_id: spec for spec in assembly.specs}
+        """按目录顺序装配 AFTER_WEB_READY 阶段挂载项，再安装路由并回收部分失败。"""
         mounted: list[ChannelKey] = []
+
+        async def _unmount_mounted() -> None:
+            for key in reversed(mounted):
+                await self._owner.unmount_runtime(key)
+
+        # 先绑定闭包再执行挂载：任意中途失败都能由 assembly.stop() 回收已挂载实例。
+        assembly.unmount_instances = _unmount_mounted
+        specs_by_family = {spec.key.channel_id: spec for spec in assembly.specs}
         for descriptor in iter_descriptors():
             if descriptor.mount.startup_stage is not StartupStage.AFTER_WEB_READY:
                 continue
@@ -78,11 +84,10 @@ class ChannelMountPlan:
                 mounted.append(spec.key)
             if descriptor.family == "tui":
                 self._gates[MountPrecondition.TUI_REGISTERED].set()
-        assembly.unmount_instances = partial(self._stop_keys, tuple(mounted))
-
-    async def _stop_keys(self, keys: tuple[ChannelKey, ...]) -> None:
-        for key in reversed(keys):
-            await self._owner.unmount_runtime(key)
+        install_routes = getattr(assembly, "install_routes", None)
+        if install_routes is not None:
+            install_routes()
+        self._log_stage("gateway_routes_registered")
 
     def _with_listener_stop_policy(self, spec: ChannelSpec) -> ChannelSpec:
         # 外部入站共享协议运行时（如 ACP）：只注销精确键，不停止共享运行时。
@@ -114,4 +119,6 @@ class ChannelMountPlan:
 
     @staticmethod
     async def _stop_web_listener(rt: ChannelRuntime) -> None:
+        if rt.start_task is None:
+            return
         await _stop_web_runtime(rt.channel, rt.start_task)

@@ -312,20 +312,18 @@ def test_entrypoint_installs_filelock_task_affinity_patch(
     assert installed == [True]
 
 
-async def test_tui_assembly_registers_channels_before_client_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+async def _protocol_mount_testbed(monkeypatch: pytest.MonkeyPatch, events: list):
     from agent_gateway.application import tui_acp
-    from agent_gateway.application.channel_mount import ChannelMountPlan
     from agent_gateway.application.inbound import MessagePreprocessor
     from agent_gateway.application.optional_channels import OptionalChannels
     from agent_gateway.channel_manager.channel_manager import ChannelManager
     from agent_gateway.routing.keys import ChannelKey
 
-    events = []
     manager = ChannelManager(SimpleNamespace())
     original_register = manager.register_channel_with_inbound
 
     def record_register(channel, callback, *, key=None):
-        events.append('tui.register')
+        events.append(f'{key.channel_id}.register' if key else 'register')
         original_register(channel, callback, key=key)
 
     def record_external(key, channel):
@@ -342,15 +340,20 @@ async def test_tui_assembly_registers_channels_before_client_subscription(monkey
 
     client = SimpleNamespace(set_channel_manager=subscribe)
     from agent_gateway.channel_manager.tui import tui_connect
-    monkeypatch.setattr(tui_connect, 'build_cli_route_binding', lambda params: tui_acp.GatewayRouteBinding(path='/tui', channel_id='tui', ws_channel=params.ws_channel))
-    processor = MessagePreprocessor()
+    monkeypatch.setattr(
+        tui_connect, 'build_cli_route_binding',
+        lambda params: tui_acp.GatewayRouteBinding(
+            path='/tui', channel_id='tui', ws_channel=params.ws_channel,
+            install=lambda rt: events.append('route.install'),
+        ),
+    )
     from agent_gateway.startup.deployment_profile import DeploymentProfile
     from agent_gateway.startup.startup_context import StartupContext
     profile = DeploymentProfile("personal", "", "", "websocket", requires_initial_connection=True)
     ctx = StartupContext(
         agent_server_url="ws://example/ws", web_host="127.0.0.1", web_port=0, web_path="/ws",
         shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
-        process_start_t0=0.0, startup_import_phases=[], preprocessor=processor,
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=MessagePreprocessor(),
         connect_with_retry=AsyncMock(), log_stage=events.append,
     )
     services = SimpleNamespace(
@@ -367,16 +370,47 @@ async def test_tui_assembly_registers_channels_before_client_subscription(monkey
     assembly = await tui_acp.assemble_tui_acp(
         profile=profile, services=services, ctx=ctx, on_config_saved=AsyncMock(),
     )
+    return owner, manager, assembly, services
+
+
+async def _mount_stub_web_core(monkeypatch: pytest.MonkeyPatch, plan, events: list) -> None:
+    from agent_gateway.application import single
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+    from agent_gateway.routing.keys import ChannelKey
+
+    web = SimpleNamespace(channel_id='web', stop=AsyncMock(), on_message=Mock())
+    web.mount_spec = ChannelSpec(
+        key=ChannelKey('web', 'default'), config={}, factory=constant_factory(web),
+        on_message=AsyncMock(),
+    )
+
+    async def fake_web_core(w, services, log):
+        events.append('web.ready')
+        return asyncio.create_task(asyncio.Event().wait())
+
+    monkeypatch.setattr(single, 'start_web_core', fake_web_core)
+    await plan.mount_web_core(web)
+
+
+async def test_tui_assembly_registers_channels_before_client_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_gateway.application.channel_mount import ChannelMountPlan
+    from agent_gateway.routing.keys import ChannelKey
+
+    events: list = []
+    owner, manager, assembly, services = await _protocol_mount_testbed(monkeypatch, events)
+    plan = ChannelMountPlan(owner=owner, services=services, log_stage=events.append)
     assert manager.get_by_key(ChannelKey('tui', 'default')) is None
-    plan = ChannelMountPlan(owner=owner, services=services, log_stage=ctx.log_stage)
-    from agent_gateway.channel_manager.catalog import MountPrecondition
-    with pytest.raises(RuntimeError, match='web_registered'):
-        await plan.mount_protocol_channels(assembly)
-    # 完整宿主中 Web 阶段先于协议路由阶段完成；此处模拟 Web 挂载已完成。
-    plan._gates[MountPrecondition.WEB_REGISTERED].set()
     try:
+        # 未走公开 Web 挂载入口时前置条件不满足；先由公开入口完成 Web 挂载。
+        with pytest.raises(RuntimeError, match='web_registered'):
+            await plan.mount_protocol_channels(assembly)
+        await _mount_stub_web_core(monkeypatch, plan, events)
         await plan.mount_protocol_channels(assembly)
-        assert events[-3:] == ['tui.register', 'client.subscribe', 'acp.register']
+        ordered = [
+            e for e in events
+            if e in {'web.register', 'tui.register', 'client.subscribe', 'acp.register', 'route.install'}
+        ]
+        assert ordered == ['web.register', 'tui.register', 'client.subscribe', 'acp.register', 'route.install']
         assert manager.get_by_key(ChannelKey('tui', 'default')) is assembly.tui_channel
         assert manager.get_by_key(ChannelKey('acp', 'default')) is assembly.protocol_runtime
         assert assembly.protocol_runtime.message_handler_ref is not None
@@ -384,8 +418,71 @@ async def test_tui_assembly_registers_channels_before_client_subscription(monkey
         assert assembly.protocol_runtime.config.routes['/tui'].ws_channel is assembly.tui_channel
     finally:
         await assembly.stop()
+        await plan.stop_web()
     assert manager.get_by_key(ChannelKey('tui', 'default')) is None
     assert manager.get_by_key(ChannelKey('acp', 'default')) is None
+
+
+async def test_partial_protocol_mount_failure_cleans_already_mounted_tui(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_gateway.application.channel_mount import ChannelMountPlan
+    from agent_gateway.routing.keys import ChannelKey
+
+    events: list = []
+    owner, manager, assembly, services = await _protocol_mount_testbed(monkeypatch, events)
+    plan = ChannelMountPlan(owner=owner, services=services, log_stage=events.append)
+    await _mount_stub_web_core(monkeypatch, plan, events)
+    real_mount = owner.mount_runtime
+
+    async def fail_acp(spec):
+        if spec.key.channel_id == 'acp':
+            raise RuntimeError('acp mount failed')
+        return await real_mount(spec)
+
+    monkeypatch.setattr(owner, 'mount_runtime', fail_acp)
+    with pytest.raises(RuntimeError, match='acp mount failed'):
+        await plan.mount_protocol_channels(assembly)
+    # 模拟宿主 finally：TuiAcpAssembly.stop 经统一 unmount 回收已挂载的 TUI。
+    await assembly.stop()
+    await plan.stop_web()
+    tui_key = ChannelKey('tui', 'default')
+    assert tui_key not in owner._runtimes
+    assert manager.get_by_key(tui_key) is None
+    assert ChannelKey('acp', 'default') not in owner._runtimes
+
+
+async def test_web_start_failure_stops_channel_only_once_and_unregisters() -> None:
+    from agent_gateway.application.channel_mount import ChannelMountPlan
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+    from agent_gateway.application.optional_channels import OptionalChannels
+    from agent_gateway.channel_manager.channel_manager import ChannelManager
+    from agent_gateway.routing.keys import ChannelKey
+
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+
+    manager = ChannelManager(SimpleNamespace())
+    profile = DeploymentProfile('personal', '', '', 'websocket')
+    owner = OptionalChannels(
+        channel_manager=manager, message_handler=SimpleNamespace(),
+        im_inbound=None, im_outbound=None, agent_server_ext=SimpleNamespace(),
+        web_channel=SimpleNamespace(), initial_channels_conf={},
+        homepage_request_dispatched=asyncio.Event(), schedule_agent_prewarm_sync=Mock(),
+        log_stage=Mock(), deployment_profile=profile,
+    )
+    web = SimpleNamespace(
+        channel_id='web', on_message=Mock(), stop=AsyncMock(),
+        start=AsyncMock(side_effect=OSError('bind failed')),
+        wait_ready=AsyncMock(),
+    )
+    web.mount_spec = ChannelSpec(
+        key=ChannelKey('web', 'default'), config={}, factory=constant_factory(web),
+        on_message=AsyncMock(),
+    )
+    plan = ChannelMountPlan(owner=owner, services=SimpleNamespace(), log_stage=Mock())
+    with pytest.raises(OSError, match='bind failed'):
+        await plan.mount_web_core(web)
+    assert web.stop.await_count == 1
+    assert ChannelKey('web', 'default') not in owner._runtimes
+    assert manager.get_by_key(ChannelKey('web', 'default')) is None
 
 
 async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch_order(
