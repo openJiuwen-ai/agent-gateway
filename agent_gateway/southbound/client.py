@@ -165,7 +165,12 @@ class SouthboundAgentClient(AgentServerClient):
     ) -> UnaryResult | EventStreamResult | Rejected:
         if value.mode not in ("unary", "stream") or value.headers:
             return Rejected("NOT_SUPPORTED", "native dispatch cannot apply mode or header overrides")
-        if value.target is not None:
+        from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
+        from agent_gateway.southbound.orchestration.static.router import StaticRouter
+
+        if value.target is not None and not (
+            isinstance(self, StaticAgentClient) and isinstance(getattr(self, "_router", None), StaticRouter)
+        ):
             return Rejected("NOT_SUPPORTED", "target overrides require static routing")
         if "relay_session" in value.params:
             return Rejected("FORBIDDEN", "transport resources cannot be supplied by business handlers")
@@ -190,6 +195,14 @@ class SouthboundAgentClient(AgentServerClient):
             current.params = params
             if hasattr(current, "is_stream"):
                 current.is_stream = value.mode == "stream"
+        if value.target is not None:
+            if relay_session is not None or value.method == "browser.runtime_restart":
+                return Rejected("NOT_SUPPORTED", "target override cannot apply to live relay or runtime control")
+            if value.mode == "stream":
+                return EventStreamResult(wrap_stream(
+                    self._send_request_stream_native(current, target_spec=value.target), sources=(),
+                ))
+            return UnaryResult(await self._send_request_native(current, timeout=value.timeout, target_spec=value.target))
         if value.mode == "stream":
             return EventStreamResult(wrap_stream(self._send_request_stream_native(current), sources=()))
         return UnaryResult(await self._execute_unary_business(current, timeout=value.timeout))
