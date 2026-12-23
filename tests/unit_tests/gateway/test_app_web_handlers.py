@@ -1231,6 +1231,82 @@ async def test_enterprise_session_management_preserves_e2a_failures(monkeypatch,
     assert response["error"] == ("session not found" if failure == "server-error" else "disconnected")
 
 
+class _CommitOnlyCronController:
+    """Cron facade stub: project removal only drives the serialized ``commit``."""
+
+    def __init__(self) -> None:
+        self.hidden: list[str] = []
+
+    async def hide_project_jobs(self, project_id, commit=None):
+        self.hidden.append(project_id)
+        if commit is not None:
+            await commit()
+        return {"stopped_cron_jobs": 2}
+
+
+def _bind_project_remove(monkeypatch: pytest.MonkeyPatch):
+    """Bind ``project.remove`` on a ready client that records the forwarded envelope."""
+    # A deployment may switch prewarming on; the sync task it starts is not under test.
+    monkeypatch.setattr("agent_gateway.runtime.agent_prewarm.prewarm_enabled_by_env", lambda: False)
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send_request = AsyncMock(return_value=SimpleNamespace(
+        ok=True, payload={"project_id": "proj-1", "hidden": True}
+    ))
+    monkeypatch.setattr(client, "send_request", send_request)
+    cron = _CommitOnlyCronController()
+    return send_request, cron, _bind(agent_client=client, cron_controller=cron)
+
+
+@pytest.mark.asyncio
+async def test_project_remove_carries_trusted_routing_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#8381: enterprise ``project.remove`` failed with "Agent routing identity is required".
+
+    The handler forwards through ``fetch_agent_unary`` inside the cron-safe
+    commit instead of ``proxy_unary_request``, so the trusted identity of the
+    Web connection has to be attached explicitly; business ``params`` are no
+    identity source.
+    """
+    from agent_gateway.southbound.orchestration.delegated.router import identity_from_envelope
+
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    send_request, cron, channel = _bind_project_remove(monkeypatch)
+    ws = SimpleNamespace(_web_routing={"user_id": "alice", "group_id": "group-1", "bot_id": "bot-1"})
+
+    await channel.methods["project.remove"](ws, "req-remove", {"project_id": "proj-1"}, "session-1", "alice")
+
+    assert cron.hidden == ["proj-1"]
+    send_request.assert_awaited_once()
+    envelope = send_request.call_args.args[0]
+    assert envelope.method == "project.remove"
+    assert envelope.params == {"project_id": "proj-1"}
+    assert identity_from_envelope(envelope) == (
+        "session-1", "group-1", "bot-1", envelope.request_id, "alice",
+    )
+    assert channel.responses[-1]["ok"] is True
+    assert channel.responses[-1]["payload"] == {
+        "project_id": "proj-1", "hidden": True, "stopped_cron_jobs": 2,
+    }
+
+
+@pytest.mark.asyncio
+async def test_project_remove_without_web_routing_invents_no_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Personal edition has no ``_web_routing``: the envelope keeps only the top-level user."""
+    from agent_gateway.extensions.runtime_management_extension.invoke_ids import routing_triple_from_envelope
+
+    monkeypatch.delenv("JIUWENSWARM_EDITION", raising=False)
+    send_request, cron, channel = _bind_project_remove(monkeypatch)
+
+    await channel.methods["project.remove"](object(), "req-remove", {"project_id": "proj-1"}, "session-1", "alice")
+
+    assert cron.hidden == ["proj-1"]
+    send_request.assert_awaited_once()
+    envelope = send_request.call_args.args[0]
+    assert envelope.params == {"project_id": "proj-1"}
+    assert routing_triple_from_envelope(envelope) == ("", "", "alice")
+    assert channel.responses[-1]["ok"] is True
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("edition", "user_id", "params", "routing", "browser", "expected"),
