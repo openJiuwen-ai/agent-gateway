@@ -764,6 +764,43 @@ async def test_supplement_forward_early_continue_does_not_complete_original_prod
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "code", "notice"), [
+    (" TEAM.invalid ", "UNKNOWN_TEAM_MODE", "Team"),
+    (" PTC.invalid ", "UNKNOWN_PTC_MODE", "PTC"),
+    ("team", None, "集群模式"),
+    ("ptc", None, "PTC 模式"),
+])
+async def test_mode_rejection_preserves_routing_and_trace(monkeypatch, mode, code, notice):
+    op = operation(monkeypatch)
+    monkeypatch.setattr(MessageHandler, "_instance", None)
+    handler = MessageHandler(SimpleNamespace(), session_login_bindings=NullSessionLoginBindings())
+    handler._maybe_register_godview = AsyncMock()
+    msg = message(kind="req")
+    msg.req_method = ReqMethod.CHAT_SEND
+    msg.params = {"mode": mode, "content": "hello"}
+    msg.enable_streaming = False
+    msg.metadata = {"ws_id": "connection"}
+    telemetry.attach_message_trace(msg, op)
+    await handler.start_forwarding()
+    try:
+        await handler.publish_user_messages(msg)
+        reply = await handler.consume_robot_messages(timeout=2)
+        assert reply is not None
+        assert (reply.id, reply.channel_id, reply.session_id) == (msg.id, "web", "session")
+        assert reply.metadata == {"ws_id": "connection"}
+        assert reply.enable_streaming is False and reply.payload["is_complete"] is True
+        assert reply.event_type.value == reply.payload["event_type"] == ("chat.error" if code else "chat.final")
+        assert reply.ok is (code is None)
+        assert reply.payload.get("code") == code
+        assert notice in reply.payload["error" if code else "content"]
+        assert telemetry.get_message_trace(reply) is op
+        handler._maybe_register_godview.assert_not_awaited()
+        telemetry.release_response_trace(reply)
+    finally:
+        await handler.stop_forwarding()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["unknown_team", "non_stream_team", "hook_update"])
 async def test_supplement_early_response_retains_explicit_parent(monkeypatch, path):
     op = operation(monkeypatch)
