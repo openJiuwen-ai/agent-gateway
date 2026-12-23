@@ -6,6 +6,7 @@ import json
 
 import pytest
 
+from agent_gateway.runtime.cron.cron_job_mutations import build_cron_job
 from agent_gateway.runtime.cron.store import CronStoreDataError, FileCronJobStore
 
 
@@ -13,6 +14,23 @@ def _write_corrupt_store(path) -> str:
     broken = '{"version": 1, "jobs": ['
     path.write_text(broken, encoding="utf-8")
     return broken
+
+
+def test_build_cron_job_validates_without_touching_the_store(tmp_path):
+    path = tmp_path / "cron_jobs.json"
+    # 构造存储本身不落盘；后续构建任务也不应创建存储文件。
+    FileCronJobStore(path)
+    fields = dict(
+        job_id="daily", name=" daily ", cron_expr="0 0 9 * * ? *",
+        timezone="Asia/Shanghai", description="提醒", targets="web",
+    )
+    job = build_cron_job(**fields, group_id="group", bot_id="bot", wake_offset_seconds=30)
+    assert (job.id, job.name, job.group_id, job.bot_id) == ("daily", "daily", "group", "bot")
+    assert job.wake_offset_seconds == 30
+    assert job.enabled is True
+    with pytest.raises(ValueError, match="single model"):
+        build_cron_job(**fields, model_selection={"type": "model_group"})
+    assert not path.exists()
 
 
 async def test_create_job_refuses_to_overwrite_corrupt_store(tmp_path):

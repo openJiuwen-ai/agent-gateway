@@ -3518,9 +3518,9 @@ class _MemoryCronStore:
 class TestCrashRecoverySkip:
     @pytest.mark.asyncio
     async def test_skips_wake_when_offset_already_passed(self):
-        from agent_gateway.runtime.cron.cron_job_mutations import build_new_cron_job
+        from agent_gateway.runtime.cron.cron_job_mutations import build_cron_job
 
-        job = build_new_cron_job(
+        job = build_cron_job(
             name="past-wake",
             cron_expr="* * * * *",
             timezone="UTC",
@@ -3544,9 +3544,9 @@ class TestCrashRecoverySkip:
 
     @pytest.mark.asyncio
     async def test_future_wake_is_scheduled(self):
-        from agent_gateway.runtime.cron.cron_job_mutations import build_new_cron_job
+        from agent_gateway.runtime.cron.cron_job_mutations import build_cron_job
 
-        job = build_new_cron_job(
+        job = build_cron_job(
             name="future-wake",
             cron_expr="0 0 9 * * ? *",
             timezone="UTC",
@@ -4440,8 +4440,8 @@ def test_cron_store_rejects_groups_on_create_and_update(package):
     }
     group = {"type": "model_group", "id": "group"}
     with pytest.raises(ValueError, match="only support a single model"):
-        mutations.build_new_cron_job(**params, model_selection=group)
-    job = mutations.build_new_cron_job(**params, model_name="configured-model")
+        mutations.build_cron_job(**params, model_selection=group)
+    job = mutations.build_cron_job(**params, model_name="configured-model")
     assert job.model_name == "configured-model"
     with pytest.raises(ValueError, match="only support a single model"):
         mutations.apply_cron_job_patch(job, {"model_selection": group})
