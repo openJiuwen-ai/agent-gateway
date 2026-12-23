@@ -27,6 +27,7 @@ generated: true
 | [common](#module-common) |
 | [config](#module-config) |
 | [config/channel](#module-config-channel) |
+| [config/permissions](#module-config-permissions) |
 | [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
@@ -196,6 +197,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261218_1131_channel-config-retries](features/F_20261218_1131_channel-config-retries.md) | F | 渠道配置写入共用版本冲突重试流程 | mingo007 | 无独立 D：单模块重构，保持渠道配置接口、存储格式和版本冲突规则。 |
+
+<a id="module-config-permissions"></a>
+
+## config/permissions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_0202_permissions-typed-writes](features/F_20261223_0202_permissions-typed-writes.md) | F | 删除 permissions_config 仓库无调用方的类型化写方法 | mingo007 | 无独立 D：纯删除零调用方的类型化写方法与其私有校验助手，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-config-user_preference"></a>
 
