@@ -10,16 +10,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
+from .columns import id_column
+
 WORKSPACE_QUOTA_POLICY_TABLE_DEF = TableDefinition(
     table_name="workspace_quota_policy",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("policy_id", "string", length=64, nullable=False),
         ColumnDefinition("policy_name", "string", length=128, nullable=False, default=""),
         ColumnDefinition("policy_desc", "string", length=512, nullable=True),
@@ -44,13 +40,7 @@ WORKSPACE_QUOTA_POLICY_TABLE_DEF = TableDefinition(
 WORKSPACE_QUOTA_USAGE_TABLE_DEF = TableDefinition(
     table_name="workspace_quota_usage",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("user_id", "string", length=64, nullable=False),
         ColumnDefinition("group_id", "string", length=64, nullable=False, default=""),
         ColumnDefinition("bot_id", "string", length=64, nullable=False),

@@ -12,16 +12,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
+from .columns import id_column
+
 A4P_CRON_INTENT_TOKEN_TABLE_DEF = TableDefinition(
     table_name="a4p_cron_intent_token",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("job_id", "string", length=64, nullable=False),
         ColumnDefinition("token_json", "json", nullable=False),
         ColumnDefinition("expire_at", "datetime", nullable=False),
