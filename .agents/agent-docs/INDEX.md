@@ -78,7 +78,7 @@ generated: true
 | [F_20261208_1020_remove_message_forward_wrapper](features/F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
 | [F_20261210_1525_unify_inbound_model_auth_preprocessing](features/F_20261210_1525_unify_inbound_model_auth_preprocessing.md) | F | 收敛入站消息 E2A_MODEL_AUTH_PARAM_KEY 剥离与预处理器成员结构 | mingo007 | 无独立 D：局部重构入站归一化与 MessagePreprocessor 成员结构，保持外部协议与 CredentialAccess 注入契约不变。 |
 | [F_20261218_2012_web_plaintext_compat](features/F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
-| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
+| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 统一启动期通道挂载模型 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）实施记录；前置方案一（部署 profile 与 StartupContext）已随 MR !1191 合入 upstream/develop。无独立设计文档入库。 |
 | [F_20261223_1715_channel-config-dispatch](features/F_20261223_1715_channel-config-dispatch.md) | F | 可选渠道按构建器登记顺序应用配置 | mingo007 | 无独立 D：复用现有私有登记表，不改变配置、生命周期或渠道接口。 |
 
 <a id="module-auth"></a>
@@ -101,7 +101,7 @@ generated: true
 | [D-20261210-1341-agentos-auth-revocation](designs/active/D-20261210-1341-agentos-auth-revocation/design.md) | D | AgentOS 账户吊销订阅设计方案 | yechenzhen | — |
 | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) | D | 版本化下行帧的单调去重 | liangfuqi | — |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
-| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
+| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 统一启动期通道挂载模型 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）实施记录；前置方案一（部署 profile 与 StartupContext）已随 MR !1191 合入 upstream/develop。无独立设计文档入库。 |
 | [F_20261222_2034_im-group-progress-share](features/F_20261222_2034_im-group-progress-share.md) | F | 飞书与企微共用群内进度提示状态机 | mingo007 | 无独立 D：两侧同构状态机去重，不改提示文案、发送方式、日志与状态语义；渠道差异按参数显式保留。 |
 | [F_20261222_2200_dingtalk-media-message-share](features/F_20261222_2200_dingtalk-media-message-share.md) | F | 钉钉图片/音频/视频消息下载处理共用实现 | mingo007 | 无独立 D：单模块内部同构实现去重，公开方法签名与返回语义不变，按 jw-coding-flow 评估无需独立设计。 |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
@@ -580,7 +580,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
-| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
+| [F_20261221_1052_channel-mount-declarations](features/F_20261221_1052_channel-mount-declarations.md) | F | 统一启动期通道挂载模型 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）实施记录；前置方案一（部署 profile 与 StartupContext）已随 MR !1191 合入 upstream/develop。无独立设计文档入库。 |
 
 <a id="module-transport"></a>
 

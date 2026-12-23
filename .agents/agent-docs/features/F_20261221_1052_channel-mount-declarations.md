@@ -1,6 +1,6 @@
 ---
 id: F_20261221_1052_channel-mount-declarations
-title: 通道挂载声明与回调装配收敛
+title: 统一启动期通道挂载模型
 type: F
 author: d-0771
 author_email: dingyichen1@huawei.com
@@ -12,24 +12,49 @@ files:
   - agent_gateway/channel_manager/catalog.py
   - agent_gateway/channel_manager/channel_manager.py
   - agent_gateway/application/channel_runtime.py
+  - agent_gateway/application/channel_mount.py
+  - agent_gateway/application/web_proxy_mount.py
   - agent_gateway/application/optional_channels.py
+  - agent_gateway/application/single.py
+  - agent_gateway/application/web.py
+  - agent_gateway/application/tui_acp.py
   - tests/unit_tests/gateway/test_channel_catalog.py
   - tests/unit_tests/gateway/test_channel_runtime.py
   - tests/unit_tests/gateway/test_optional_channels_lifecycle.py
+  - tests/unit_tests/gateway/test_application_assembly_contract.py
+  - tests/unit_tests/gateway/test_channel_manager_config.py
 designs: []
-design_note: "方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。"
+design_note: "方案二（统一启动期通道挂载模型）实施记录；前置方案一（部署 profile 与 StartupContext）已随 MR !1191 合入 upstream/develop。无独立设计文档入库。"
 ---
 
-# 通道挂载声明与回调装配收敛
+# 统一启动期通道挂载模型
 
-在通道目录中补充启动期挂载声明，并让运行记录与注册适配器消费这些声明，为后续统一挂载循环提供纯数据基线，不改变对外启动顺序、监听端口与配置键，也不改变除 A2A 外各通道的停止顺序与停止语义。
+基于已合入的部署 profile 与 `StartupContext`，将北向通道收敛为统一挂载模型：`ChannelSpec` + `ChannelRuntime` + 注册适配器 + 目录 `mount` 声明，覆盖 Web、TUI、ACP、A2A、IM、SSH 与 Web Proxy。实现拆为四个顺序提交（PR1 声明与 A2A 迁移、PR2 Web/TUI/ACP 挂载项、PR3 声明式配置回调与初始 reconcile、PR4 代理挂载项与统一停止），均保持对外端口、配置键、环境变量、默认入口集合与启停顺序不变。
 
-目录声明覆盖配置来源、监听归属、入站方式、启动阶段、停止等待方式、族级资源前置停止、失败隔离与重试标记；`ChannelSpec` 默认继承对应族的声明，显式传入可覆盖单实例语义。`adapter_for_inbound` 按声明选择共享入站、自带入站、外部入站适配器，`NONE` 表示不注册为独立消息通道。`ChannelManager` 将默认入站与自定义入站两条注册路径的入站回调、群扇出、事件上报和附件落盘回调装配收敛到同一入口。
+## 实施内容
 
-A2A 从私有 `_a2a_channel` / `_a2a_task` 字段迁入 `_runtimes` 运行记录，启动仍保持同步构造与非阻塞后台启动，停止改走统一停止路径并按 `ChannelKey` 精确注销，不再误删同 `channel_id` 的其它实例键。`stop_channels` 的后台等待族集合改为从目录停止声明派生，消除硬编码。
+- **目录声明**：`ChannelMountDeclaration` 承载 `config_source`、`listen_ownership`、`inbound_mode`、`startup_stage`、`stop_mode`、`stop_timeout_sec`、`stop_family_first` 与 `preconditions`。TUI 声明前置条件 `WEB_REGISTERED`，ACP 声明 `TUI_REGISTERED` 与 `CLIENT_SUBSCRIBED`，表达「Web 注册先于 TUI、Web/TUI 注册先于 `client.set_channel_manager`、订阅完成后再外部注册 ACP」的顺序约束。
+- **运行记录与适配器**：`ChannelSpec` 增加 `on_message`、`on_start`、`on_stop`，`ChannelRuntime` 记录 `on_stop`。`adapter_for_inbound` 在写入运行记录与构造通道前解析，非法挂载声明零副作用失败；`adapter.register` 异常统一回滚（仅注销本实例实际写入的精确键、停止已构造通道、移除运行记录并执行清理钩子，`ValueError` 键冲突保持跳过语义）。非 `SELF` 监听归属（如 TUI）注册即就绪，不自建通道 `start` 任务。
+- **Web / TUI / ACP**：`assemble_web` 构建含首页事件回调的 `ChannelSpec`（保持先派发原回调再置首页事件的时机），注册移入 `ChannelMountPlan.mount_web_core` 经 `CustomInboundAdapter` 装配，再执行原 `start_web_core` 监听就绪与派发顺序；停机走原 `_stop_web_runtime`。`assemble_tui_acp` 只构建路由、`InboundQueue`、`ProtocolRuntime` 与 TUI/ACP spec；`ChannelMountPlan` 按目录顺序与前置门控挂载，`client.set_channel_manager` 由 `CLIENT_SUBSCRIBED` 前置条件一次性触发。TUI/ACP 运行记录卸载在 `TuiAcpAssembly.stop()` 内协议运行时与入站队列停止之后执行，ACP 只按精确键注销不重复 stop 共享运行时。
+- **声明式配置回调与初始 reconcile**：`_apply_channel_config` 通过 `_family_appliers` 显式分派登记表驱动（WeLink 专属锁内 reader 流程、`web_proxy` 走代理挂载项、其余走 `_reconcile`），变更检测顺序 `_CONFIG_DETECT_ORDER` 与执行顺序 `_CONFIG_APPLY_ORDER` 保持原契约。初始配置在首页事件（5s 超时）+ 0.75s 后作为单次配置快照通过 `ChannelManager.commit_conf_snapshot` 原子提交并逐族 reconcile，不再逐键 `set_conf` 触发全量回调；失败族回滚空配置并调度退避重试，revision 变化（含提交前后用户写入）即放弃或跳过旧快照，用户写入优先。
+- **Web Proxy 代理挂载项**：独立 `WebProxyMount` 持有 `ChannelRuntime` 记录（`registered=False`，不注册进 `ChannelManager`，不调用消息通道接口），承接原配置回调内联的 watcher/`WebPortManager`/resolver/ssl 重建逻辑与南向类型门禁，更新 `desired`/`effective`/`state`/`last_error`。
+- **统一停止路径**：`stop_channels` 遍历目录声明，按 `stop_family_first` 先停族级共享资源（WeLink reader），再对本族全部运行记录前台停止（`background_wait=False`，DingTalk 保留先等启动任务退出再 `stop()`）。移除 feishu/xiaoyi 的 `pop_channels_by_id` 第二套停止实现与 `_await_channel_task_stopped`、DingTalk 显式停机特例；`stop_mode=BACKGROUND` 仅作用于配置变更替换。进程停机顺序仍保持 config_updater → `stop_configuration` → 预热任务取消 → `stop_a2a` → 协议任务取消 → `tui_assembly.stop` → Web 停止 → `stop_channels` → `services.stop`。
 
-A2A 停止行为变化（兼容性影响）：改走统一停止路径后，运行任务取消等待使用 5s 超时；通道 `stop()` 通过挂载声明 `stop_timeout_sec=None` 保留基线的无超时优雅退出等待，避免统一 10s 超时截断 uvicorn 退出等待而跳过 `_pending` 唤醒与清理，导致在途请求回复丢失。超时或异常改为记录 warning 日志并继续注销与清理，不再向调用方抛出（原 `stop_a2a` 直接 `await channel.stop()` 且异常向上传播）；兼容性影响仅限于进程内部停机/重启流程（`single.py` 调用点，无对外 HTTP/RPC 契约变化）：`stop_a2a()` 调用方不再因 A2A `stop()` 异常中断后续 protocol/TUI/Web/`services.stop()` 及重启步骤。停止时先取消未完成的启动任务再清理运行记录，避免启动与停止竞态重新写入 `_runtimes`；注销前校验精确键仍由本实例占用，启动任务被取消或注册冲突跳过时不会误删同键其它实例。停止阶段仍保持先停 A2A 再停其余组件的顺序不变。`inbound_mode`、`stop_mode` 与 `stop_timeout_sec` 已有生产消费方，其余挂载声明字段为后续统一挂载循环预留。
+## 设计偏差与取舍
 
-验证：`.venv/bin/python -m pytest tests/unit_tests/gateway/test_channel_runtime.py tests/unit_tests/gateway/test_channel_catalog.py tests/unit_tests/gateway/test_channel_catalog_coverage.py --no-cov -q`（37 passed）；`test_optional_channels_lifecycle.py`（81 passed）；通道管理相关四个用例文件（30 passed）。未运行全量单测与集成/黑盒测试。
+1. **`stop_a2a` 阶段入口保留**：若把 A2A 停止并入最后的 `stop_channels`，会把 A2A 停止移到协议运行时与 Web 之后，违反停机顺序不变约束与 ST `test_entrypoint_retains_optional_channel_stage_order` 断言。因此保留 `stop_a2a` 阶段调用位置（内部已走 `_runtimes` 与 `_stop_runtime` 统一停止路径），不独立实现第二套停止逻辑。
+2. **Web Proxy 停机归属**：`WebChannel.stop()` 仍会兜底关闭 `web_registry_watcher` 并 `close_all()` `web_port_manager`，故 `stop_channels` 不重复关闭 Web Proxy 实例资源（避免重复 close 与测试计数翻倍），其生命周期状态通过 `WebProxyMount.runtime` 表达。
+3. **A2A 停止超时与异常隔离（PR1 既有变更）**：A2A 任务取消等待 5s；通道 `stop()` 通过挂载声明 `stop_timeout_sec=None` 保留基线无超时优雅退出等待，避免统一 10s 超时截断 uvicorn 退出等待而跳过 `_pending` 唤醒与清理导致在途请求回复丢失。超时或异常记录日志并继续清理注销而非抛给调用方。影响仅限 `single.py` 内部停机流程，无对外 HTTP/RPC 契约变化；`stop_a2a` 调用方不再因 A2A 异常跳过其余停机与重启步骤。注销前校验精确键仍由本实例占用，启动任务取消或注册冲突跳过不会误删同键其它实例。
+4. **代码结构收敛**：`run_single` 的预热逻辑收敛为 `AgentPrewarmSync`、TLS 上下文与 proactive 同步拆为辅助函数，`run_single` 由约 243 行降至 134 行，`assemble_web` 由约 162 行降至 121 行，均低于 150 行上限；冷启动护栏覆盖新增 `channel_mount` 与 `web_proxy_mount` 模块。
 
-遗留：Web/TUI/ACP 的 spec 挂载接入与统一启动/停止循环、Web Proxy 代理挂载项、初始配置并入 reconcile 依赖启动装配 profile 改造合入后再接入；本次仅完成声明、适配器与 A2A 运行记录迁移。
+## 验证证据
+
+- 单测（251 项通过，13.15s 内）：`test_application_assembly_contract.py`、`test_optional_channels_lifecycle.py`、`test_channel_runtime.py`、`test_channel_catalog.py`、`test_channel_catalog_coverage.py`、`test_web_proxy_router_startup.py`、`test_channel_manager_config.py`、`test_deployment_profile.py`、`test_runtime_client_assembly.py`、`test_channel_dispatch_contracts.py`、`test_persistent_web_bindings.py`；后续结构收敛后相关 6 个文件复跑 161 passed，`test_channel_manager_config.py` 4 passed。
+- 集成测试：`tests/integration/gateway/test_listener_tls.py` 与 `test_link_tls_clients.py` 共 25 passed。
+- 静态检查：`import_order_tool.py check --changed --base upstream/develop` 0 违规；代码与注释无新增章节号引用或通配符导入；新增/收敛方法均不超过 150 行。
+- 进程级启停顺序验证：当前环境的 `openjiuwen` 包缺少上游源码引用的 `openjiuwen.core.extension.conflicts` / `openjiuwen.core.extension.install_state`，导致原样 ST 在 `_register_web_handlers` 阶段失败（在不含 PR2–PR4 改动的基线上同样复现，非本次引入）。改用仅跳过 `_register_web_handlers` 函数的真实子进程跑完整 `app_gateway.main()`、真实 Web/ProtocolRuntime 监听与停机，记录到的 10 个事件序列与 ST 期望完全一致：`['web.ready', 'start_a2a', 'install', 'protocol.ready', 'schedule_initial_configuration', 'stop_configuration', 'stop_a2a', 'protocol.stop', 'web.stop', 'stop_channels']`，进程退出码 0。完整原版 ST 仍待升级 `openjiuwen` 依赖后在 CI 或对齐环境复跑确认。
+
+## 遗留
+
+- 方案二之外的运行时配置 reconcile 业务语义、消息入站/出站管道与 A2A 数据面保持不动。
+- 当前环境 `openjiuwen` 版本需同步到上游源码对应版本后复跑原版 ST（`st_test/testcases_gateway/test_gateway_optional_channels_lifecycle.py`）与全量启动黑盒测试。
