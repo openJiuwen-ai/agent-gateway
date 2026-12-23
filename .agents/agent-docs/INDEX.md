@@ -36,6 +36,7 @@ generated: true
 | [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/capabilities/experts](#module-enterprise-capabilities-experts) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
 | [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
@@ -297,6 +298,14 @@ generated: true
 | [F_20261222_2216_quota-policy-tx-share](features/F_20261222_2216_quota-policy-tx-share.md) | F | 团队配额与 swarmflow 策略语句共用执行骨架 | mingo007 | 无独立 D：同包内两个服务的同构事务骨架去重，方法签名、SQL 与异常语义不变，按 jw-coding-flow 评估无需独立设计。 |
 | [S_01_user_plane_auth](specs/enterprise/S_01_user_plane_auth.md) | S | 企业版用户面认证与准入规约 | yechenzhen | — |
 
+<a id="module-enterprise-capabilities-experts"></a>
+
+## enterprise/capabilities/experts
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+
 <a id="module-enterprise-config-effective"></a>
 
 ## enterprise/config/effective
@@ -337,6 +346,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261221_1037_adx-managed-client](features/F_20261221_1037_adx-managed-client.md) | F | 一体机 ADX 南向客户端合并 | zhuyutong | 无独立 D：沿用 GitCode issue 452 已确认的局部重构方案，未另建仓内设计。 |
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 
 <a id="module-extensions-agentos"></a>
@@ -436,6 +446,7 @@ generated: true
 | [F_20261222_2134_tui-dispatched-user-id](features/F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
 | [F_20261222_2316_tui-target-socket-resolution](features/F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261223_1316_tui-disconnect-holder-checks](features/F_20261223_1316_tui-disconnect-holder-checks.md) | F | TUI 断连取消检查按会话复用持有状态 | mingo007 | 无独立 D：仅在一次同步过滤中复用查询结果，不改变协议、会话归属或延迟取消策略。 |
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 
 <a id="module-runtime"></a>
 
@@ -475,6 +486,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [B_20261209_1436_enterprise_export_download](bugfix/channel_manager/B_20261209_1436_enterprise_export_download.md) | B | 企业版资产导出下载 400/502，且 HTTP 北向仅企业版挂载 | whds5279 | 无独立 D：企业平面 download 按 token/url 分流，缺路由三元组改为 400，资产 HTTP 北向只在企业版挂载。 |
 | [B_20261221_1122_team-catalog-quota-deleted-session](bugfix/southbound/B_20261221_1122_team-catalog-quota-deleted-session.md) | B | 企业版团队目录态 team.list 被网关亲和号带入会话分支 | zmingh | 无独立 D：无独立 D，跨两仓定点修复；Worker 侧分发与生命周期守卫见 jiuwenswarm B_20261221_1122_team-catalog-quota-deleted-session。 |
 
@@ -486,6 +498,7 @@ generated: true
 |---|---|---|---|---|
 | [D-20261204-1625-agentos-instance-admission](designs/active/D-20261204-1625-agentos-instance-admission/design.md) | D | AgentOS 单节点实例上限生命周期准入设计方案 | ruiqiang2 | — |
 | [F_20261204_1705_agentos-instance-admission](features/F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [B_20261218_1027_agent-image-not-found](bugfix/southbound/B_20261218_1027_agent-image-not-found.md) | B | 第三方 Agent 镜像缺失被标记为可重试 | zhuyutong | 无独立 D：修正创建前的错误分类，沿用现有运行时清理机制。 |
 | [B_20261221_1734_afs-workspace-affinity](bugfix/southbound/B_20261221_1734_afs-workspace-affinity.md) | B | AFS 工作区软链接解析后 ADX 跳过归属查询 | linkuan | 无独立 D：按 Issue 464 恢复 ADX 已有的工作区路径约定。 |
 | [S_01_agentos-instance-admission](specs/southbound/S_01_agentos-instance-admission.md) | S | AgentOS 实例创建准入规约 | ruiqiang2 | — |
@@ -496,6 +509,7 @@ generated: true
 
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](features/F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [S_02_adx-managed-client](specs/southbound/S_02_adx-managed-client.md) | S | 一体机 ADX 托管客户端规约 | zhuyutong | — |
 
 <a id="module-startup"></a>

@@ -33,6 +33,7 @@ generated: true
 | [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
+| [enterprise/capabilities/experts](#module-enterprise-capabilities-experts) |
 | [enterprise/config/effective](#module-enterprise-config-effective) |
 | [enterprise/config/manager_config/core/quota](#module-enterprise-config-manager_config-core-quota) |
 | [extensions/adx](#module-extensions-adx) |
@@ -46,7 +47,9 @@ generated: true
 | [runtime](#module-runtime) |
 | [runtime/cron](#module-runtime-cron) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
+| [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
+| [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [storage](#module-storage) |
 | [storage/backends](#module-storage-backends) |
 | [telemetry.py](#module-telemetry-py) |
@@ -229,6 +232,14 @@ generated: true
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 | [F_20261222_2216_quota-policy-tx-share](F_20261222_2216_quota-policy-tx-share.md) | F | 团队配额与 swarmflow 策略语句共用执行骨架 | mingo007 | 无独立 D：同包内两个服务的同构事务骨架去重，方法签名、SQL 与异常语义不变，按 jw-coding-flow 评估无需独立设计。 |
 
+<a id="module-enterprise-capabilities-experts"></a>
+
+## enterprise/capabilities/experts
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+
 <a id="module-enterprise-config-effective"></a>
 
 ## enterprise/config/effective
@@ -252,6 +263,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261221_1037_adx-managed-client](F_20261221_1037_adx-managed-client.md) | F | 一体机 ADX 南向客户端合并 | zhuyutong | 无独立 D：沿用 GitCode issue 452 已确认的局部重构方案，未另建仓内设计。 |
+| [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 
 <a id="module-extensions-agentos"></a>
 
@@ -318,6 +330,7 @@ generated: true
 | [F_20261222_2134_tui-dispatched-user-id](F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
 | [F_20261222_2316_tui-target-socket-resolution](F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261223_1316_tui-disconnect-holder-checks](F_20261223_1316_tui-disconnect-holder-checks.md) | F | TUI 断连取消检查按会话复用持有状态 | mingo007 | 无独立 D：仅在一次同步过滤中复用查询结果，不改变协议、会话归属或延迟取消策略。 |
+| [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 
 <a id="module-runtime"></a>
 
@@ -343,6 +356,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261210_1117_gateway_forwarding_perf](F_20261210_1117_gateway_forwarding_perf.md) | F | Gateway 转发压测工具实施记录 | Yoggaboomin | [D-20261210-0927-gateway-forwarding-perf](../designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) |
 
+<a id="module-southbound-data"></a>
+
+## southbound/data
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+
 <a id="module-southbound-orchestration"></a>
 
 ## southbound/orchestration
@@ -350,6 +371,15 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261204_1705_agentos-instance-admission](F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](../designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
+| [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+
+<a id="module-southbound-orchestration-managed"></a>
+
+## southbound/orchestration/managed
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 
 <a id="module-storage"></a>
 
