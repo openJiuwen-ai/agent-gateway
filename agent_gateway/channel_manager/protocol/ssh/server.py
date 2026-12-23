@@ -170,6 +170,9 @@ class SSHProxy:
             self.config.listen_host,
             self.config.listen_port,
             server_host_keys=[host_key],
+            # Subtract SHA-1 variants while preserving AsyncSSH's default preference order.
+            kex_algs="-*sha1*",
+            mac_algs="-*sha1*",
             process_factory=self._handle_client,
             encoding=None,
         )
