@@ -35,6 +35,7 @@ generated: true
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
+| [extensions/sdk](#module-extensions-sdk) |
 | [extensions_v2](#module-extensions_v2) |
 | [heartbeat](#module-heartbeat) |
 | [message_handler](#module-message_handler) |
@@ -233,6 +234,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+
+<a id="module-extensions-sdk"></a>
+
+## extensions/sdk
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2259_sdk-catalogue-dict-prune](F_20261222_2259_sdk-catalogue-dict-prune.md) | F | SDK 目录卡片与详情共用空字段裁剪规则 | mingo007 | 无独立 D：两个公开 SPI 模块里 4 处逐字相同的裁剪循环收敛为 base 的一个私有助手，输出与键序不变，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-extensions_v2"></a>
 
