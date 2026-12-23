@@ -30,13 +30,13 @@ def _chat_send(*, mode: str) -> Message:
 
 @pytest.mark.parametrize("mode", ["team.foo", "team.work.fast", "TEAM.FOO", "team."])
 def test_unknown_team_mode_send_is_rejected(mode: str):
-    assert MessageHandler._is_unknown_team_mode_send(_chat_send(mode=mode)) is True
+    assert MessageHandler._unknown_mode_family(_chat_send(mode=mode)) == "team"
 
 
 @pytest.mark.parametrize("mode", _KNOWN_TEAM_MODE_INPUTS)
 def test_every_known_team_mode_input_is_allowed(mode: str):
     """Every known team mode passes."""
-    assert MessageHandler._is_unknown_team_mode_send(_chat_send(mode=mode)) is False
+    assert MessageHandler._unknown_mode_family(_chat_send(mode=mode)) is None
 
 
 @pytest.mark.parametrize(
@@ -55,21 +55,21 @@ def test_every_known_team_mode_input_is_allowed(mode: str):
     ],
 )
 def test_non_team_and_internal_modes_are_untouched(mode: str):
-    assert MessageHandler._is_unknown_team_mode_send(_chat_send(mode=mode)) is False
+    assert MessageHandler._unknown_mode_family(_chat_send(mode=mode)) is None
 
 
 def test_missing_mode_is_untouched():
     msg = _chat_send(mode="agent")
     msg.params = {"content": "hi"}
 
-    assert MessageHandler._is_unknown_team_mode_send(msg) is False
+    assert MessageHandler._unknown_mode_family(msg) is None
 
 
 def test_non_chat_request_is_untouched():
     msg = _chat_send(mode="team.foo")
     msg.req_method = ReqMethod.CHAT_CANCEL
 
-    assert MessageHandler._is_unknown_team_mode_send(msg) is False
+    assert MessageHandler._unknown_mode_family(msg) is None
 
 
 @pytest.mark.asyncio
@@ -78,14 +78,13 @@ async def test_rejection_replies_with_error_listing_valid_modes():
     handler = object.__new__(MessageHandler)
     handler.publish_robot_messages = lambda out: published.append(out) or _noop()
 
-    await MessageHandler._reject_unknown_team_mode_send(
-        handler, _chat_send(mode="team.foo")
-    )
+    assert await handler._reject_unsupported_chat_mode(_chat_send(mode="team.foo")) is True
 
     assert len(published) == 1
     reply = published[0]
     assert reply.event_type == EventType.CHAT_ERROR
     assert reply.ok is False
+    assert reply.payload["code"] == "UNKNOWN_TEAM_MODE"
     assert reply.payload["is_complete"] is True
     assert reply.enable_streaming is False
     assert reply.session_id == "sess-team"

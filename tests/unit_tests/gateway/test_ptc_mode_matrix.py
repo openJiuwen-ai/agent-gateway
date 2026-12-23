@@ -176,27 +176,25 @@ def test_slash_mode_subcommand_accepts_ptc_modes():
 
 @pytest.mark.parametrize("mode", ["ptc.foo", "ptc.work.fast", "PTC.BAR", "ptc."])
 def test_unknown_ptc_mode_send_is_rejected(mode: str):
-    assert MessageHandler._is_unknown_ptc_mode_send(_chat_send(mode=mode)) is True
+    assert MessageHandler._unknown_mode_family(_chat_send(mode=mode)) == "ptc"
 
 
 @pytest.mark.parametrize("mode", _KNOWN_PTC_MODE_INPUTS)
 def test_known_ptc_mode_inputs_are_allowed(mode: str):
-    assert MessageHandler._is_unknown_ptc_mode_send(_chat_send(mode=mode)) is False
+    assert MessageHandler._unknown_mode_family(_chat_send(mode=mode)) is None
     assert canonicalize_mode_text(mode) in PTC_CANONICAL_MODES
 
 
 @pytest.mark.parametrize("mode", _KNOWN_PTC_MODE_INPUTS)
 def test_non_stream_ptc_send_is_rejected(mode: str):
-    assert MessageHandler._is_unsupported_non_stream_ptc_send(
-        _chat_send(mode=mode, enable_streaming=False)
-    ) is True
-    assert MessageHandler._is_unsupported_non_stream_ptc_send(
-        _chat_send(mode=mode, enable_streaming=True)
-    ) is False
+    msg = _chat_send(mode=mode, enable_streaming=False)
+    assert MessageHandler._unsupported_non_stream_family(msg) == "ptc"
+    assert MessageHandler._unsupported_non_stream_family(_chat_send(mode=mode)) is None
 
 
 @pytest.mark.asyncio
-async def test_unknown_ptc_mode_rejection_payload():
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_unknown_ptc_mode_rejection_payload(streaming: bool):
     published: list[Message] = []
     handler = object.__new__(MessageHandler)
 
@@ -204,14 +202,16 @@ async def test_unknown_ptc_mode_rejection_payload():
         published.append(out)
 
     handler.publish_robot_messages = _publish
-    await MessageHandler._reject_unknown_ptc_mode_send(handler, _chat_send(mode="ptc.foo"))
+    msg = _chat_send(mode="  PTC.Foo  ", enable_streaming=streaming)
+    assert await handler._reject_unsupported_chat_mode(msg) is True
 
     assert len(published) == 1
     reply = published[0]
     assert reply.event_type == EventType.CHAT_ERROR
     assert reply.ok is False
     assert reply.payload["code"] == "UNKNOWN_PTC_MODE"
-    assert "ptc.foo" in str(reply.payload["error"])
+    assert "'PTC.Foo'" in reply.payload["error"]
+    assert "ptc.work.normal" in reply.payload["error"]
 
 
 @pytest.mark.asyncio
@@ -223,9 +223,8 @@ async def test_non_stream_ptc_rejection_payload():
         published.append(out)
 
     handler.publish_robot_messages = _publish
-    await MessageHandler._reject_non_stream_ptc_send(
-        handler, _chat_send(mode="ptc", enable_streaming=False)
-    )
+    msg = _chat_send(mode="ptc", enable_streaming=False)
+    assert await handler._reject_unsupported_chat_mode(msg) is True
 
     assert len(published) == 1
     reply = published[0]

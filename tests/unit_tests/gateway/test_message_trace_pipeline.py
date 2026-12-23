@@ -775,12 +775,12 @@ async def test_supplement_early_response_retains_explicit_parent(monkeypatch, pa
     telemetry.retain_request_continuation(continuation, op)
     assert continuation.id != op.request_id
     with telemetry.bind_request_trace(op):
-        if path == "unknown_team":
-            await handler._reject_unknown_team_mode_send(continuation)
-        elif path == "non_stream_team":
-            await handler._reject_non_stream_team_send(continuation)
-        else:
+        if path == "hook_update":
             await handler._publish_hook_params_update_if_changed(continuation, {"query": "previous"})
+        else:
+            continuation.params["mode"] = "team.foo" if path == "unknown_team" else "team"
+            continuation.enable_streaming = path != "non_stream_team"
+            assert await handler._reject_unsupported_chat_mode(continuation) is True
     queued = await handler.consume_robot_messages(timeout=None)
     assert queued.id == continuation.id
     assert telemetry.get_message_trace(queued) is op
