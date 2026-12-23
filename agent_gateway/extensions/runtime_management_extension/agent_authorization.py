@@ -28,6 +28,7 @@ from agent_gateway.extensions.runtime_management_extension.invoke_ids import (
     routing_triple_from_envelope,
 )
 from agent_gateway.southbound.control.runtime import (
+    AgentAdmissionError,
     FatalRouteError,
 )
 
@@ -259,7 +260,16 @@ def legacy_result(decision: AuthorizationDecision) -> tuple[str, str, str] | Non
 
 async def authorize_agent(envelope: E2AEnvelope) -> tuple[str, str, str] | None:
     """既有调用点的适配器：委托路由器的两处 ``_authorize(envelope)`` 仍然只拿三元组或异常。"""
-    return legacy_result(await evaluate_agent_admission(envelope))
+    try:
+        return legacy_result(await evaluate_agent_admission(envelope))
+    except Exception as exc:
+        # Only AG-UI needs proof that no dispatch occurred to release a pending run.
+        if getattr(envelope, "channel", None) != "ag-ui":
+            raise
+        if isinstance(exc, FatalRouteError):
+            raise AgentAdmissionError(str(exc), code=exc.code) from None
+        logger.warning("Agent admission unavailable error=%s", type(exc).__name__)
+        raise AgentAdmissionError("Agent admission unavailable", code="SERVICE_UNAVAILABLE") from None
 
 
 __all__ = [
