@@ -922,6 +922,48 @@ async def test_dropping_a_section_stops_instead_of_starting_defaults(monkeypatch
         await _close(owner)
 
 
+async def test_config_callback_preserves_detection_and_apply_order(monkeypatch):
+    owner, manager = _owner()
+    detected = []
+    applied = []
+    should_restart = owner._should_restart_channel
+
+    def detect(family, old, new):
+        detected.append(family)
+        return should_restart(family, old, new)
+
+    async def reconcile(family, *, force):
+        applied.append((family, force))
+
+    async def welink(*, force):
+        applied.append(('welink-reader', force))
+
+    async def proxy(conf):
+        applied.append(('proxy', conf['web_proxy']['enabled']))
+
+    monkeypatch.setattr(owner, '_should_restart_channel', detect)
+    monkeypatch.setattr(owner, '_reconcile', reconcile)
+    monkeypatch.setattr(owner, '_apply_welink_channel_config', welink)
+    monkeypatch.setattr(owner, '_apply_web_proxy_channel_config', proxy)
+    families = [
+        'feishu', 'feishu_enterprise', 'xiaoyi', 'dingtalk', 'welink', 'telegram',
+        'whatsapp', 'discord', 'slack', 'wecom', 'wechat', 'ssh', 'web_proxy',
+    ]
+    manager.mark_channel_restart_pending('welink')
+    manager.mark_channel_restart_pending('ssh')
+    await manager.set_config({name: {'enabled': True} for name in reversed(families) if name not in ('welink', 'ssh')})
+
+    assert detected == families
+    assert applied == [
+        ('feishu', False), ('feishu_enterprise', False), ('xiaoyi', False), ('welink-reader', True),
+        ('dingtalk', False), ('telegram', False), ('discord', False), ('slack', False),
+        ('whatsapp', False), ('wecom', False), ('wechat', False), ('ssh', True), ('proxy', True),
+    ]
+    owner._schedule_agent_prewarm_sync.assert_called_once_with(
+        'agent-prewarm-sync-after-channel-change', delay_seconds=1.0,
+    )
+
+
 async def test_force_restart_pending_rebuilds_unchanged_config(monkeypatch):
     instances = _telegram(monkeypatch)
     owner, manager = _owner()
