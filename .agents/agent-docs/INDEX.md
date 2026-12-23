@@ -230,6 +230,7 @@ generated: true
 | [F_20261221_2102_gateway-logging-rework](features/F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
 | [F_20261222_2134_tui-dispatched-user-id](features/F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
 | [F_20261223_0133_local-env-staged-tip](features/F_20261223_0133_local-env-staged-tip.md) | F | 删除 local_env_config 里无写入方的 staged tip 机制 | mingo007 | 无独立 D：纯删除无调用方的两阶段 tip 机制，不改在用读写路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1658_model-default-inference](features/F_20261223_1658_model-default-inference.md) | F | 在已隔离的模型条目上推断默认项 | mingo007 | 无独立 D：仅调整私有推断函数的副本所有权，不改变模型配置契约。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [B_20261222_1718_harmonyos-startup](bugfix/startup/B_20261222_1718_harmonyos-startup.md) | B | 鸿蒙沙箱中 Gateway 配置初始化失败和单实例锁超时 | zhuyutong | 无独立 D：修复 #471 的启动故障，沿用原有配置和锁标记格式。 |
