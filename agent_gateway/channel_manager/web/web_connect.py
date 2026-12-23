@@ -106,6 +106,11 @@ _WEB_REGISTERED_AT_ATTR = "_web_registered_at"
 # 仍不继承。与 TUI 共用同一取值。
 _WEB_REATTACH_GRACE_SECONDS = REATTACH_GRACE_SECONDS
 _WEB_DETACHED_ORIGINS_KEPT = 64
+# deferred 后台轮次登记簿的窗口与容量：终态帧不清理登记（检视意见 3——终态帧
+# 同样要能回退给重连订阅者），生命周期只由 TTL 兜底异常中断；容量上限防泄漏，
+# 淘汰顺序为先清过期，再按登记顺序 FIFO。
+_DEFERRED_SESSION_TTL_SEC = 21600
+_DEFERRED_SESSIONS_KEPT = 256
 
 
 @dataclass
@@ -347,6 +352,9 @@ class WebChannel(BaseWsChannel):
     ):
         super().__init__(config, router)
         self.config: WebChannelConfig = config
+        # deferred 后台轮次的会话登记簿（B_20261221_2120 缺陷 A）：帧出站绑定
+        # 失效时，仅 TTL 窗口内的会话允许回退会话桶；值为登记时刻，供过期判定。
+        self._deferred_round_sessions: dict[str, float] = {}
         # 用户删除吊销的连接登记（auth_revocation.ConnectionIndex）；None 表示
         # 部署未启用，握手与派发的吊销检查全部旁路，行为与未引入时一致。
         # 装配（后续 MR）负责把已启动的订阅接到这里。
@@ -704,8 +712,11 @@ class WebChannel(BaseWsChannel):
             if frame is None:
                 return
             accept = getattr(ws, "accept_frame", None)
-            if callable(accept):
-                accept(frame)
+            if callable(accept) and accept(frame) is False:
+                logger.debug(
+                    "[WebChannel] HTTP outbound rejected frame outbound_id=%s",
+                    getattr(ws, "outbound_id", ""),
+                )
             return
         ws_id = getattr(ws, "_jiuwen_ws_id", "")
         queue = self._send_queues.get(ws_id) if ws_id else None
@@ -1138,6 +1149,86 @@ class WebChannel(BaseWsChannel):
                     if not getattr(w, "closed", False):
                         peers.add(w)
         peers.update(self.delivery.peers_for_session(sid))
+        return peers
+
+    def _is_heartbeat_event(self, msg: Message, metadata: dict[str, Any]) -> bool:
+        """与 _unique_heartbeat_recipient 的适用判定保持一致。"""
+        automation = metadata.get("automation")
+        return (
+            msg.type == "event"
+            and isinstance(automation, dict)
+            and automation.get("kind") == "heartbeat"
+        )
+
+    def _mark_deferred_round_session(self, session_id: str) -> None:
+        """登记 deferred 后台轮次会话：先清过期，再按 FIFO 容量淘汰。
+
+        登记簿生命周期是 TTL 制而非轮次终态制：终态帧本身也要能回退给重连
+        订阅者（检视意见 3），不设终态清理；登记入口顺带清扫，TTL 兜底异常
+        中断的会话，容量淘汰兜底泄漏。
+        """
+        now = time.monotonic()
+        registry = self._deferred_round_sessions
+        for stale in [
+            sid for sid, marked_at in registry.items()
+            if now - marked_at >= _DEFERRED_SESSION_TTL_SEC
+        ]:
+            registry.pop(stale, None)
+        registry.pop(session_id, None)
+        registry[session_id] = now
+        while len(registry) > _DEFERRED_SESSIONS_KEPT:
+            registry.pop(next(iter(registry)))
+
+    def _deferred_round_active(self, session_id: Any) -> bool:
+        """会话是否仍在 deferred 轮次 TTL 窗口内；过期的顺带摘除。"""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+        marked_at = self._deferred_round_sessions.get(sid)
+        if marked_at is None:
+            return False
+        if time.monotonic() - marked_at >= _DEFERRED_SESSION_TTL_SEC:
+            self._deferred_round_sessions.pop(sid, None)
+            return False
+        return True
+
+    def _fallback_session_peers(self, msg: Message) -> set[Any]:
+        """deferred 轮次回退的会话订阅者：候选按帧身份过滤（检视意见 1/2）。
+
+        团队会话可能登记多个用户的连接（WS 路由桶同 session 不同 user、HTTP
+        出站同 session 并发），无过滤会把轮次帧投给身份不匹配的订阅者；候选
+        覆盖 WS 路由桶与 delivery 登记的存活 HTTP 出站，两侧同一套过滤。帧未
+        携带 user_id 时个人版不过滤（单用户语义不变），企业版身份契约不完整、
+        宁丢不串，返回空集。
+        """
+        from agent_gateway.enterprise import is_enterprise
+
+        metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
+        msg_user = str(metadata.get("user_id") or "").strip() or None
+        sid = str(msg.session_id or "").strip()
+        if not sid or (msg_user is None and is_enterprise()):
+            return set()
+        peers: set[Any] = set()
+        for key, ws_list in self._clients_by_key.items():
+            if key.session_id != sid:
+                continue
+            if msg_user:
+                matched = [
+                    w for w in ws_list
+                    if not getattr(w, "closed", False)
+                    and self.connection_user_id(w) == msg_user
+                ]
+                if not matched:
+                    continue
+                peers.update(matched)
+            else:
+                peers.update(w for w in ws_list if not getattr(w, "closed", False))
+        for outbound in self.delivery.peers_for_session(sid):
+            if getattr(outbound, "closed", False):
+                continue
+            if msg_user and self.connection_user_id(outbound) != msg_user:
+                continue
+            peers.add(outbound)
         return peers
 
     def _matches_cron_recipient(self, peer: Any, msg: Message) -> bool:
@@ -2314,6 +2405,14 @@ class WebChannel(BaseWsChannel):
         if msg is None:
             return
         self._remember_a4p_route(msg)
+        # deferred 后台轮次登记：轮次的后续帧生命周期长于发起连接，出站绑定
+        # 失效时允许这些会话的帧回退会话桶（B_20261221_2120 缺陷 A）。
+        _def_pl = msg.payload if isinstance(msg.payload, dict) else {}
+        if (
+            _def_pl.get("event_type") == "chat.processing_status_deferred"
+            and str(msg.session_id or "").strip()
+        ):
+            self._mark_deferred_round_session(str(msg.session_id))
         _pl = getattr(msg, "payload", None) or {}
         _et = _pl.get("event_type", "") if isinstance(_pl, dict) else ""
         _has_fanout = bool((getattr(msg, "metadata", None) or {}).get("fan_out_targets"))
@@ -2502,13 +2601,21 @@ class WebChannel(BaseWsChannel):
 
             if not ws_set and request_ws_id and routing_target is None:
                 peer = self._inherit_request_target(msg, request_ws_id)
-                if peer is None:
+                if peer is None and self._deferred_round_active(msg.session_id):
+                    # deferred 后台轮次：绑定失效视为会话级投递，按帧身份过滤后由
+                    # 当前订阅者接收（swarmflow 审批挂起期用户重连后原 ws_id 已死，
+                    # B_20261221_2120 缺陷 A）。
+                    ws_set |= self._fallback_session_peers(msg)
+                    if ws_set:
+                        level = TargetLevel.SESSION
+                if peer is not None:
+                    ws_set.add(peer)
+                if peer is None and not ws_set:
                     # 请求级目标失效且没有同主体重连谱系：明确丢弃，不再落到会话桶。
                     self._log_outbound_resolution(msg, OutboundResolution(
                         OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
                     ))
                     return
-                ws_set.add(peer)
 
             if not ws_set and msg.session_id and (not request_ws_id or routing_target is not None):
                 # 无请求级目标时按会话投；team fan_out（routing_target）是显式多目标
@@ -2584,12 +2691,21 @@ class WebChannel(BaseWsChannel):
                     peer = self._unique_heartbeat_recipient(msg, metadata)
                     if peer is not None:
                         level = TargetLevel.CONNECTION
-                if peer is None:
+                if peer is None and self._deferred_round_active(msg.session_id) \
+                        and not self._is_heartbeat_event(msg, metadata):
+                    # deferred 后台轮次：绑定失效落到会话桶，按帧身份过滤后由当前
+                    # 订阅者接收（swarmflow 审批挂起期用户重连后原 ws_id 已死，
+                    # B_20261221_2120 缺陷 A）。
+                    ws_set |= self._fallback_session_peers(msg)
+                    if ws_set:
+                        level = TargetLevel.SESSION
+                if peer is not None:
+                    ws_set.add(peer)
+                if peer is None and not ws_set:
                     self._log_outbound_resolution(msg, OutboundResolution(
                         OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
                     ))
                     return
-                ws_set.add(peer)
 
         if not ws_set and not msg.session_id:
             logger.warning(
@@ -3984,6 +4100,12 @@ class WebChannel(BaseWsChannel):
             payload = {"session_id": getattr(msg, "session_id", None), "content": ""}
 
         payload = self._attach_automation_metadata(payload, msg)
+
+        # Session-live delivery uses this serializer instead of _build_event_payload.
+        # Status frames need the chat request_id; the live SSE id is the subscription.
+        missing_request_id = "request_id" not in payload and getattr(msg, "id", None)
+        if event_name == "chat.processing_status" and missing_request_id:
+            payload["request_id"] = msg.id
 
         agent_ref = getattr(msg, "agent_ref", None)
         if agent_ref:

@@ -35,6 +35,7 @@ def _make_channel() -> WebChannel:
     channel._send_queues = {}
     channel._a4p_rebound_ws = {}
     channel._detached_origins = {}
+    channel._deferred_round_sessions = {}
     return channel
 
 
