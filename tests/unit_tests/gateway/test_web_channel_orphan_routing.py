@@ -731,6 +731,40 @@ async def test_event_without_ws_id_keeps_session_fallback() -> None:
     assert clients == {new_ws}
 
 
+@pytest.mark.parametrize(("kind", "origin", "delivery", "expected"), [
+    ("res", "request", "http", "request"),
+    ("event", "request", "http", "http"),
+    ("res", "gone", "http", "http"),
+    ("res", "gone", "closed", "member"),
+    ("event", "request", "closed", "member"),
+])
+async def test_team_target_precedence(kind, origin, delivery, expected):
+    from agent_gateway.routing.keys import WebDeliveryTarget
+    from agent_gateway.routing.session_sharing import RoutingTarget
+
+    channel = _make_channel()
+    channel._ws_by_id["request"] = _FakeWs("request")
+    closed = _FakeWs("closed", closed=True)
+    channel._ws_by_id["closed"] = closed
+    channel.register_request_outbound(_FakeWs("http"))
+    key = RoutingKey(
+        user_id="u1", channel_id="web", app_id="default",
+        agent_ref=AgentRef(mode="team", id="default"), session_id="sess-1",
+    )
+    channel._clients_by_key[key] = [closed, _FakeWs("member")]
+    target = RoutingTarget(intent="godview", routing_keys=[key, key], delivery=WebDeliveryTarget(ws_id=delivery))
+    sent = []
+    channel._enqueue_send = lambda peer, frame: sent.append((peer._jiuwen_ws_id, frame["type"]))
+    msg = Message(
+        id="req", type=kind, channel_id="web", session_id="sess-1", params={}, timestamp=1.0,
+        ok=True, payload={"content": "hello"}, metadata={"ws_id": origin},
+    )
+
+    await channel.send(msg, routing_target=target)
+
+    assert sent == [(expected, kind)]
+
+
 async def test_team_routing_target_fallthrough_keeps_session_fallback() -> None:
     """team fan_out（routing_target）V2 未命中后的回退保留原语义，不受孤儿丢弃影响。"""
     from agent_gateway.routing.keys import WebDeliveryTarget
