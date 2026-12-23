@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -200,6 +201,22 @@ def test_proxy_auth_enabled_rejects_registered_key_for_different_username():
 
     assert server.validate_public_key("user-b", key) is False
     assert server.authenticated_entry is None
+
+
+@pytest.mark.asyncio
+async def test_ssh_proxy_excludes_sha1_from_key_exchange_and_macs(monkeypatch, tmp_path):
+    asyncssh = pytest.importorskip("asyncssh")
+    create_server = AsyncMock()
+    monkeypatch.setattr(asyncssh, "create_server", create_server)
+    proxy = SSHProxy(proxy_config_from_dict({"host_key_path": str(tmp_path / "host_key")}))
+    await proxy.start()
+
+    # Expand the actual server options against the installed AsyncSSH defaults.
+    options = asyncssh.SSHServerConnectionOptions(**create_server.await_args.kwargs)
+    assert b"curve25519-sha256" in options.kex_algs
+    assert b"hmac-sha2-256" in options.mac_algs
+    assert not any(b"sha1" in alg for alg in options.kex_algs)
+    assert not any(b"sha1" in alg for alg in options.mac_algs)
 
 
 @pytest.mark.asyncio
