@@ -40,6 +40,7 @@ generated: true
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions/sdk](#module-extensions-sdk) |
 | [extensions_v2](#module-extensions_v2) |
+| [extensions_v2/management](#module-extensions_v2-management) |
 | [heartbeat](#module-heartbeat) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
@@ -293,6 +294,14 @@ generated: true
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261223_0150_orphaned-hub-client](F_20261223_0150_orphaned-hub-client.md) | F | 删除已无调用方的 Gateway SkillHub 客户端模块 | mingo007 | 无独立 D：纯删除无调用方的模块与其单测，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
+
+<a id="module-extensions_v2-management"></a>
+
+## extensions_v2/management
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1804_extension-record-updates](F_20261223_1804_extension-record-updates.md) | F | 扩展安装状态更新只声明变化字段 | mingo007 | 无独立 D：仅在扩展管理内部复用冻结记录，不改变共享文件格式、持锁范围或激活规则。 |
 
 <a id="module-heartbeat"></a>
 
