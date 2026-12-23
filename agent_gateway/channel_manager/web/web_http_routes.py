@@ -319,13 +319,11 @@ def _envelope_from_res(
         "ASSET_ALREADY_EXISTS": 409,
         "ASSET_BUILTIN_READ_ONLY": 403,
         "ASSET_UPLOAD_DISABLED": 403,
-        "ASSET_UPLOAD_SKILL_DISABLED": 403,
         "ASSET_UPLOAD_UNAUTHORIZED": 401,
         "ASSET_UPLOAD_FORBIDDEN": 403,
         "ASSET_UPLOAD_POLICY_UNAVAILABLE": 503,
         "ASSET_KIND_REQUIRED": 400,
         "ASSET_KIND_NOT_ALLOWED": 403,
-        "ASSET_CODE_ENTRY_FORBIDDEN": 403,
     }.get(err_code, 500)
     return body, status
 

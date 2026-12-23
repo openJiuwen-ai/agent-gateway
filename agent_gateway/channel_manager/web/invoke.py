@@ -201,7 +201,6 @@ from agent_gateway.enterprise.capabilities.skill_upload.guard import (  # noqa: 
 )
 from agent_gateway.enterprise.capabilities.experts.upload_guard import (  # noqa: E402
     enterprise_expert_upload_denial,
-    inject_expert_upload_skill_flag,
 )
 
 
@@ -296,18 +295,6 @@ async def dispatch_web_request(
             outbound, request_id, ok=False, error=error, code=code,
         )
         return
-    if method == "assets.import":
-        metadata = await inject_expert_upload_skill_flag(
-            metadata if isinstance(metadata, dict) else {},
-            method=method,
-            authorization=authorization,
-            cluster_id=cluster_id,
-            agent_template_id=agent_template_id,
-        )
-        if isinstance(user_message.metadata, dict):
-            user_message.metadata.update(metadata)
-        else:
-            user_message.metadata = metadata
 
     denial = await enterprise_slash_command_denial(
         method=method,

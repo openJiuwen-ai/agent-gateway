@@ -17,10 +17,6 @@ STAGE_URL_METHOD = "assets.stage_url"
 IMPORT_METHOD = "assets.import"
 GUARDED_METHODS = frozenset({STAGE_URL_METHOD, IMPORT_METHOD})
 
-SKILL_FLAG_METADATA_KEY = "allow_local_skill_upload"
-# REST southbound carries the flag in this header; AgentServer defines the same literal.
-ALLOW_LOCAL_SKILL_UPLOAD_HEADER = "X-Jiuwenswarm-Allow-Local-Skill-Upload"
-
 UPLOAD_DISABLED = "ASSET_UPLOAD_DISABLED"
 UPLOAD_UNAUTHORIZED = "ASSET_UPLOAD_UNAUTHORIZED"
 UPLOAD_FORBIDDEN = "ASSET_UPLOAD_FORBIDDEN"
@@ -107,42 +103,3 @@ async def enterprise_expert_upload_denial(
             UPLOAD_DISABLED,
         )
     return None
-
-
-async def inject_expert_upload_skill_flag(
-    metadata: dict[str, Any] | None,
-    *,
-    method: str,
-    authorization: str | None,
-    cluster_id: str | None,
-    agent_template_id: str | None,
-) -> dict[str, Any] | None:
-    """导入前把受信的本地技能上传开关写入 metadata，覆盖客户端同名键。"""
-    from agent_gateway.enterprise import is_enterprise
-
-    if not is_enterprise() or method != IMPORT_METHOD:
-        return metadata
-    target = metadata if isinstance(metadata, dict) else {}
-    target["allow_local_skill_upload"] = False
-    from agent_gateway.enterprise.capabilities.skill_upload.policy import (
-        SkillUploadPolicyError,
-        query_agent_context_flag,
-    )
-
-    token = str(authorization or "").strip()
-    cluster = str(cluster_id or "").strip()
-    template = str(agent_template_id or "").strip()
-    if not token.lower().startswith("bearer ") or not cluster or not template:
-        return target
-    try:
-        allowed = await query_agent_context_flag(
-            authorization=token,
-            cluster_id=cluster,
-            agent_template_id=template,
-            field="allow_local_skill_upload",
-        )
-    except (SkillUploadPolicyError, Exception):  # noqa: BLE001 失败关闭为未开启
-        logger.warning("[ExpertUpload] skill flag query failed", exc_info=True)
-        return target
-    target["allow_local_skill_upload"] = allowed is True
-    return target
