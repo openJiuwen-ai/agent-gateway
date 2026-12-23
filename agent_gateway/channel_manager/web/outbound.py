@@ -347,7 +347,8 @@ class HttpSseOutbound(_HttpOutboundBase):
         super().__init__(**kwargs)
         self.session_live = False
         self._maxsize = max(1, int(maxsize))
-        # 多留一格给过载错误帧，避免队列已满时连结束信号都塞不进去。
+        # 多留一格，让同一事件循环回合内的突发写入先入队，等消费者下一拍取走。
+        # 过载只在 put_nowait 真正 QueueFull 时判定；错误帧等消费者腾出空位后再入队。
         self._frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=self._maxsize + 1)
         self._overloaded = False
         self._overflow_queued = False
@@ -424,9 +425,6 @@ class HttpSseOutbound(_HttpOutboundBase):
 
     def accept_frame(self, frame: dict[str, Any]) -> bool:
         if self.closed or self._overloaded:
-            return False
-        if self._frames.qsize() >= self._maxsize:
-            self._mark_overloaded()
             return False
         try:
             self._frames.put_nowait(frame)
