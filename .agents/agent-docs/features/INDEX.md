@@ -50,6 +50,7 @@ generated: true
 | [storage](#module-storage) |
 | [storage/backends](#module-storage-backends) |
 | [telemetry.py](#module-telemetry-py) |
+| [tests/unit_tests/gateway](#module-tests-unit_tests-gateway) |
 | [transport](#module-transport) |
 
 <a id="module-application"></a>
@@ -61,6 +62,7 @@ generated: true
 | [F_20261208_1020_remove_message_forward_wrapper](F_20261208_1020_remove_message_forward_wrapper.md) | F | 移除冗余消息转发包装器 | Yoggaboomin | 无独立 D：本次仅移除生产路径未使用的私有包装器，无行为或契约变化。 |
 | [F_20261210_1525_unify_inbound_model_auth_preprocessing](F_20261210_1525_unify_inbound_model_auth_preprocessing.md) | F | 收敛入站消息 E2A_MODEL_AUTH_PARAM_KEY 剥离与预处理器成员结构 | mingo007 | 无独立 D：局部重构入站归一化与 MessagePreprocessor 成员结构，保持外部协议与 CredentialAccess 注入契约不变。 |
 | [F_20261218_2012_web_plaintext_compat](F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
+| [F_20261221_1052_channel-mount-declarations](F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
 
 <a id="module-channel_manager"></a>
 
@@ -69,6 +71,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261217_1211_gateway_web_outbound_flow_control](F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261221_1052_channel-mount-declarations](F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
 | [F_20261222_2034_im-group-progress-share](F_20261222_2034_im-group-progress-share.md) | F | 飞书与企微共用群内进度提示状态机 | mingo007 | 无独立 D：两侧同构状态机去重，不改提示文案、发送方式、日志与状态语义；渠道差异按参数显式保留。 |
 | [F_20261222_2200_dingtalk-media-message-share](F_20261222_2200_dingtalk-media-message-share.md) | F | 钉钉图片/音频/视频消息下载处理共用实现 | mingo007 | 无独立 D：单模块内部同构实现去重，公开方法签名与返回语义不变，按 jw-coding-flow 评估无需独立设计。 |
 
@@ -374,6 +377,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261221_2102_gateway-logging-rework](F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
+
+<a id="module-tests-unit_tests-gateway"></a>
+
+## tests/unit_tests/gateway
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261221_1052_channel-mount-declarations](F_20261221_1052_channel-mount-declarations.md) | F | 通道挂载声明与回调装配收敛 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）中与启动装配 profile 改动无冲突的通道声明、回调装配与 A2A 运行记录部分；设计依据为本地临时文档，未入库。 |
 
 <a id="module-transport"></a>
 

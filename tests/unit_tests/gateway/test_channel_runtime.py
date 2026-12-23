@@ -13,6 +13,14 @@ from agent_gateway.application.channel_runtime import (
     LifecycleState,
     ProxyAdapter,
     SharedInboundAdapter,
+    adapter_for_inbound,
+)
+from agent_gateway.channel_manager.catalog import (
+    ConfigSource,
+    InboundMode,
+    ListenOwnership,
+    StartupStage,
+    StopMode,
 )
 from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.routing.keys import ChannelKey
@@ -49,6 +57,50 @@ def test_spec_holds_key_config_factory():
     spec = ChannelSpec(key=key, config={"app_id": "cli_x"}, factory=factory)
     assert spec.key is key
     assert spec.factory is factory
+
+
+def test_spec_inherits_descriptor_mount_declaration():
+    feishu = ChannelSpec(key=ChannelKey("feishu", "cli_x"), config={}, factory=Mock())
+    assert feishu.mount.config_source is ConfigSource.CHANNELS_CONFIG
+    assert feishu.mount.listen_ownership is ListenOwnership.SELF
+    assert feishu.mount.inbound_mode is InboundMode.SHARED
+    assert feishu.mount.startup_stage is StartupStage.DEFERRED_CONFIG
+
+    web = ChannelSpec(key=ChannelKey("web", "default"), config={}, factory=Mock())
+    assert web.mount.config_source is ConfigSource.FIXED
+    assert web.mount.inbound_mode is InboundMode.CUSTOM
+    assert web.mount.startup_stage is StartupStage.WEB_CORE
+
+    a2a = ChannelSpec(key=ChannelKey("a2a", "default"), config={}, factory=Mock())
+    assert a2a.mount.config_source is ConfigSource.ENV
+    assert a2a.mount.startup_stage is StartupStage.STARTUP
+
+    dingtalk = ChannelSpec(key=ChannelKey("dingtalk", "default"), config={}, factory=Mock())
+    assert dingtalk.mount.stop_mode is StopMode.BACKGROUND
+
+    welink = ChannelSpec(key=ChannelKey("welink", "default"), config={}, factory=Mock())
+    assert welink.mount.stop_family_first is True
+
+
+def test_spec_unknown_family_uses_default_mount():
+    spec = ChannelSpec(key=ChannelKey("unknown", "default"), config={}, factory=Mock())
+    assert spec.mount.config_source is ConfigSource.CHANNELS_CONFIG
+    assert spec.mount.inbound_mode is InboundMode.SHARED
+    assert spec.mount.startup_stage is StartupStage.DEFERRED_CONFIG
+
+
+def test_adapter_for_inbound_maps_declared_modes():
+    callback = Mock()
+    assert isinstance(adapter_for_inbound(InboundMode.SHARED), SharedInboundAdapter)
+    custom = adapter_for_inbound(InboundMode.CUSTOM, callback)
+    assert isinstance(custom, CustomInboundAdapter)
+    custom_channel = StubChannel("tui")
+    custom.register(_manager(), ChannelKey("tui", "default"), custom_channel)
+    custom_channel.on_message.assert_called_once_with(callback)
+    assert isinstance(adapter_for_inbound(InboundMode.EXTERNAL), ProxyAdapter)
+    assert adapter_for_inbound(InboundMode.NONE) is None
+    with pytest.raises(ValueError, match="on_message"):
+        adapter_for_inbound(InboundMode.CUSTOM)
 
 
 def test_shared_inbound_adapter_wires_default_callback():
