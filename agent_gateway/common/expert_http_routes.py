@@ -37,9 +37,17 @@ EXPERT_TEMPLATE_HTTP_ROUTES: tuple[ExpertHttpRoute, ...] = (
         "POST",
         "/agent-templates/{id}/actions/uninstall",
     ),
-    ExpertHttpRoute("agent_templates.create", "POST", "/agent-templates"),
+    ExpertHttpRoute(
+        "agent_templates.create",
+        "POST",
+        "/agent-templates/actions/create",
+    ),
     ExpertHttpRoute("agent_templates.update", "PUT", "/agent-templates/{id}"),
-    ExpertHttpRoute("agent_templates.delete", "DELETE", "/agent-templates/{id}"),
+    ExpertHttpRoute(
+        "agent_templates.delete",
+        "POST",
+        "/agent-templates/{id}/actions/delete",
+    ),
 )
 
 EXPERT_GROUP_HTTP_ROUTES: tuple[ExpertHttpRoute, ...] = (

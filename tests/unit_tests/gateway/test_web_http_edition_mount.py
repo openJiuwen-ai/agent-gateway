@@ -48,6 +48,22 @@ def test_mapped_routes_for_edition_strips_a2a_ingress(mapped_mod: ModuleType) ->
     assert not any("/a2a/outbound" in r.path for r in enterprise)
     assert not any(r.path.startswith("/agent-templates") for r in personal)
     assert any(r.path == "/agent-templates" for r in enterprise)
+    assert any(
+        r.http_method == "POST" and r.path == "/agent-templates/actions/create"
+        for r in enterprise
+    )
+    assert any(
+        r.http_method == "POST" and r.path == "/agent-templates/{id}/actions/delete"
+        for r in enterprise
+    )
+    assert not any(
+        r.rpc_method == "agent_templates.create" and r.path == "/agent-templates"
+        for r in enterprise
+    )
+    assert not any(
+        r.rpc_method == "agent_templates.delete" and r.http_method == "DELETE"
+        for r in enterprise
+    )
 
 
 def test_personal_edition_hides_asset_transfer_http(mapped_mod: ModuleType) -> None:

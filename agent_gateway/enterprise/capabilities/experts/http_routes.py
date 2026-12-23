@@ -66,7 +66,7 @@ _NORTHBOUND: dict[str, dict] = {
         "summary": "删除专家包",
         "query_keys": (),
         "path_to_param": {"id": "id"},
-        "accept_body": False,
+        "accept_body": True,
     },
     "agent_groups.list": {
         "summary": "列出可见的专家团",

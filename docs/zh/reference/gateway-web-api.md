@@ -3389,7 +3389,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 #### agent_templates.create
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
+> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。企业版用户面 HTTP 映射为 `POST /api/v1/agent-templates/actions/create`，与管理面同步接口 `POST /api/v1/agent-templates` 分离。
 | 参数 | 类型 | 必填 | 默认/校验 | 说明 |
 |------|------|------|----------|------|
 | `id` | string | 是 | 包名校验（违规为普通 ValueError，**非 AGENT_GROUP_\* 码**） | 模板 ID |
@@ -3403,7 +3403,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 #### agent_templates.update / delete
 
-> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。
+> **网关处理**：**透传**——params 原样转发（仅附录 F.2 通用归一化）。企业版用户面 HTTP 映射：`update` 为 `PUT /api/v1/agent-templates/{id}`，`delete` 为 `POST /api/v1/agent-templates/{id}/actions/delete`。管理面同步仍使用 `PATCH` / `DELETE /api/v1/agent-templates/{template_id}`。
 | 方法 | 参数 | 说明 |
 |------|------|------|
 | `update` | `id`（只认 id）+ 同 create 的全部可选字段（全量覆写 persona/skills/manifest） | **仅 local 包可改**（marketplace source≠local 拒绝"only local packages can be edited"）；分发层先卸载运行会话中的模板实例使更新立即生效。响应 `{}` |

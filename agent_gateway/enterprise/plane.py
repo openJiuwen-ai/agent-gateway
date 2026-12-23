@@ -128,6 +128,12 @@ class GatewayEnterprisePlane:
         )
 
         register_enterprise_file_routes(app, channel)
+        from agent_gateway.enterprise.http_route_guard import assert_unique_http_routes
+
+        try:
+            assert_unique_http_routes(app)
+        except ValueError as exc:
+            raise EnterprisePlaneError(str(exc)) from exc
         logger.info(
             "WebChannel enterprise HTTP/SSE mounted on same port "
             "(/api/v1 health·sessions·chat/completions + mapped, no A2A)",
