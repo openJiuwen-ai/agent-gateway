@@ -60,6 +60,7 @@ generated: true
 | [startup](#module-startup) |
 | [storage](#module-storage) |
 | [storage/backends](#module-storage-backends) |
+| [storage/backends/db](#module-storage-backends-db) |
 | [telemetry.py](#module-telemetry-py) |
 | [tests/unit_tests/gateway](#module-tests-unit_tests-gateway) |
 | [transport](#module-transport) |
@@ -527,6 +528,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1726_yaml-write-snapshot](features/F_20261219_1726_yaml-write-snapshot.md) | F | 文件后端在单次写锁内复用 YAML 文档 | mingo007 | 无独立 D：仅调整文件后端持锁读写的内部数据传递，不改存储协议和文件格式。 |
+
+<a id="module-storage-backends-db"></a>
+
+## storage/backends/db
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1819_db-list-column-readers](features/F_20261223_1819_db-list-column-readers.md) | F | 数据库列表读取按查询复用列信息和方言 | mingo007 | 无独立 D：仅优化 DB 后端一次列表查询内的行转换，保持存储契约、字段类型和写入逻辑。 |
 
 <a id="module-telemetry-py"></a>
 

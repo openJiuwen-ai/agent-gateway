@@ -61,6 +61,26 @@ def normalize_columns_for_write(
     return out
 
 
+class QueryColumns:
+    """Lazy metadata for decoding the rows of one list query."""
+
+    def __init__(self, handler: Any) -> None:
+        self._handler = handler
+        self._names: dict[tuple[str, type[Any]], set[str]] = {}
+        self._postgres: bool | None = None
+
+    def names(self, table_name: str, column_type: type[Any]) -> set[str]:
+        key = table_name, column_type
+        if key not in self._names:
+            self._names[key] = column_names(self._handler, table_name, column_type)
+        return self._names[key]
+
+    def is_postgres(self) -> bool:
+        if self._postgres is None:
+            self._postgres = is_postgres_dialect(dialect_name(self._handler))
+        return self._postgres
+
+
 def normalize_columns_for_read(
     handler: Any,
     table_name: str,
@@ -72,14 +92,12 @@ def normalize_columns_for_read(
 ) -> Any:
     if record is None:
         return None
-    names = column_names(handler, table_name, column_type)
+    batch = isinstance(handler, QueryColumns)
+    names = handler.names(table_name, column_type) if batch else column_names(handler, table_name, column_type)
     if not names:
         return record
-    convert = (
-        pg_convert
-        if is_postgres_dialect(dialect_name(handler))
-        else mysql_convert
-    )
+    postgres = handler.is_postgres() if batch else is_postgres_dialect(dialect_name(handler))
+    convert = pg_convert if postgres else mysql_convert
     if isinstance(record, dict):
         out = dict(record)
         for name in names:
