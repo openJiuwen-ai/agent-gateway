@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, KeysView, Mapping
+from collections.abc import Awaitable, Callable, Iterator, KeysView, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
@@ -1123,17 +1123,35 @@ class WebChannel(BaseWsChannel):
             return ws
         return self.delivery.lookup(oid)
 
+    def _peers_for_routing_target(self, target: RoutingTarget) -> set[Any]:
+        """Prefer the physical WS or HTTP peer, then try the logical WS routes."""
+        ws_id = getattr(target.delivery, "ws_id", "")
+        if ws_id:
+            peer = self._lookup_peer(str(ws_id))
+            if peer is not None:
+                return {peer}
+        return {
+            peer
+            for key in target.routing_keys
+            for peer in self._clients_by_key.get(key) or ()
+            if not getattr(peer, "closed", False)
+        }
+
+    def _iter_open_session_clients(self, session_id: str) -> Iterator[Any]:
+        """Yield open WS registrations; callers filter before deduplicating across keys."""
+        for rk, ws_list in self._clients_by_key.items():
+            if rk.session_id != session_id:
+                continue
+            for ws in ws_list:
+                if not getattr(ws, "closed", False):
+                    yield ws
+
     def _peers_for_session(self, session_id: str) -> set[Any]:
         """WS clients + HTTP outbounds bound to ``session_id``."""
-        peers: set[Any] = set()
         sid = str(session_id or "").strip()
         if not sid:
-            return peers
-        for rk, ws_list in self._clients_by_key.items():
-            if rk.session_id == sid:
-                for w in ws_list:
-                    if not getattr(w, "closed", False):
-                        peers.add(w)
+            return set()
+        peers = self._clients_for_session(sid)
         peers.update(self.delivery.peers_for_session(sid))
         return peers
 
@@ -1194,21 +1212,10 @@ class WebChannel(BaseWsChannel):
         sid = str(msg.session_id or "").strip()
         if not sid or (msg_user is None and is_enterprise()):
             return set()
-        peers: set[Any] = set()
-        for key, ws_list in self._clients_by_key.items():
-            if key.session_id != sid:
-                continue
-            if msg_user:
-                matched = [
-                    w for w in ws_list
-                    if not getattr(w, "closed", False)
-                    and self.connection_user_id(w) == msg_user
-                ]
-                if not matched:
-                    continue
-                peers.update(matched)
-            else:
-                peers.update(w for w in ws_list if not getattr(w, "closed", False))
+        peers = {
+            ws for ws in self._iter_open_session_clients(sid)
+            if not msg_user or self.connection_user_id(ws) == msg_user
+        }
         for outbound in self.delivery.peers_for_session(sid):
             if getattr(outbound, "closed", False):
                 continue
@@ -1911,9 +1918,12 @@ class WebChannel(BaseWsChannel):
     async def _start_uvicorn_server(self) -> None:
         """同一端口承载 WebChannel 的 WebSocket 与 HTTP 路由（uvicorn/FastAPI）。"""
         from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
+        from agent_gateway.storage_assembly.ag_ui import build_ag_ui_store
         from agent_gateway.transport.uvicorn_listener import UvicornListener
 
+        ag_ui_store = await build_ag_ui_store()
         app = build_web_channel_app(self)
+        app.state.ag_ui_store = ag_ui_store
         ssl_context = getattr(app.state, "web_listener_ssl_context", self.config.ssl_context)
         ws_enabled = getattr(app.state, "web_listener_ws_enabled", True)
         if self.config.plaintext_host and not ws_enabled:
@@ -2112,14 +2122,7 @@ class WebChannel(BaseWsChannel):
 
     def _clients_for_session(self, session_id: str) -> set[Any]:
         """Return open connections registered for ``session_id``."""
-        clients: set[Any] = set()
-        for routing_key, ws_list in self._clients_by_key.items():
-            if routing_key.session_id != session_id:
-                continue
-            for ws in ws_list:
-                if not getattr(ws, "closed", False):
-                    clients.add(ws)
-        return clients
+        return set(self._iter_open_session_clients(session_id))
 
     async def send_session_event(
         self,
@@ -2581,19 +2584,7 @@ class WebChannel(BaseWsChannel):
                     ws_set.add(ws)
 
             if not ws_set and routing_target is not None:
-                delivery = routing_target.delivery
-                if delivery is not None:
-                    ws_id = getattr(delivery, "ws_id", "")
-                    if ws_id:
-                        ws = self._lookup_peer(str(ws_id))
-                        if ws is not None:
-                            ws_set.add(ws)
-                if not ws_set:
-                    for rk in routing_target.routing_keys:
-                        ws_list = self._clients_by_key.get(rk) or []
-                        for w in ws_list:
-                            if not getattr(w, "closed", False):
-                                ws_set.add(w)
+                ws_set = self._peers_for_routing_target(routing_target)
                 if ws_set:
                     level = TargetLevel.CONNECTION
 
@@ -2641,26 +2632,8 @@ class WebChannel(BaseWsChannel):
 
         # ── V2 精确路由 ──
         if routing_target is not None:
-            routing_keys = routing_target.routing_keys
             member_names = list(routing_target.member_names)
-
-            # ── 优先：按 delivery.ws_id 物理寻址 ──
-            ws_set: set[Any] = set()
-            delivery = routing_target.delivery
-            if delivery is not None:
-                ws_id = getattr(delivery, "ws_id", "")
-                if ws_id:
-                    ws = self._lookup_peer(str(ws_id))
-                    if ws is not None:
-                        ws_set.add(ws)
-
-            # ── 兜底：按 routing_keys 5 维逻辑查 _clients_by_key ──
-            if not ws_set and routing_keys:
-                for rk in routing_keys:
-                    ws_list = self._clients_by_key.get(rk) or []
-                    for w in ws_list:
-                        if not getattr(w, "closed", False):
-                            ws_set.add(w)
+            ws_set = self._peers_for_routing_target(routing_target)
             if ws_set:
                 frame_data = self._serialize_frame(msg, routing_target, member_names=member_names)
                 projected_frames = await self._project_web_frames(msg, (frame_data,))
@@ -2677,10 +2650,11 @@ class WebChannel(BaseWsChannel):
                 ))
                 return
             # V2 精确路由未命中 —— 回退到 session_id 路由
+            delivery = routing_target.delivery
             logger.debug(
                 "[WebChannel] V2 routing miss: looked up %d routing_keys + ws_id=%s,"
                 " ws_set empty — falling back to session_id=%s",
-                len(routing_keys), getattr(delivery, "ws_id", "") if delivery else "",
+                len(routing_target.routing_keys), getattr(delivery, "ws_id", "") if delivery else "",
                 getattr(msg, "session_id", ""),
             )
 
@@ -2829,21 +2803,11 @@ class WebChannel(BaseWsChannel):
         anonymous_owner 为真时无主连接（user_id 为 None）可见，
         否则仅 user_id 等于 owner_scope_id 的连接可见。
         """
-        clients: set[Any] = set()
-        for rk, ws_list in self._clients_by_key.items():
-            if rk.session_id != session_id:
-                continue
-            for ws in ws_list:
-                if getattr(ws, "closed", False):
-                    continue
-                ws_user_id = self.connection_user_id(ws)
-                owner_matched = (
-                    ws_user_id is None if anonymous_owner
-                    else ws_user_id == owner_scope_id
-                )
-                if owner_matched:
-                    clients.add(ws)
-        return clients
+        owner = None if anonymous_owner else owner_scope_id
+        return {
+            ws for ws in self._iter_open_session_clients(session_id)
+            if self.connection_user_id(ws) == owner
+        }
 
     def _remember_a4p_route(self, msg: Message) -> None:
         """Remember only Host-provided request identity, never client parameters."""

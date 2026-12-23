@@ -654,53 +654,20 @@ def _parse_custom_headers(value: str | dict | None) -> dict[str, Any] | None:
         return None
 
 
-def _infer_is_default(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """为模型条目列表推断 is_default 字段。
-
-    规则：
-    - 同 model_name 组内仅一个条目 → is_default = True
-    - 同 model_name 组内多个条目 → 第一个为 True，其余为 False
-    - 已有 is_default 字段且为 True 的条目保留，同组内其余置 False
-    """
-    import copy
-    from collections import OrderedDict
-
-    result = copy.deepcopy(entries)
-
-    groups: OrderedDict[str, list[int]] = OrderedDict()
-    for i, entry in enumerate(result):
+def _infer_is_default_in_place(entries: list[dict[str, Any]]) -> None:
+    """在模型副本中按名称选取首个显式默认项，未指定时取组内首项。"""
+    groups: dict[str, list[int]] = {}
+    for i, entry in enumerate(entries):
         if not isinstance(entry, dict):
             # 非 dict 的脏条目不参与分组，但保留原位置以维持下标稳定
             continue
         name = (entry.get("model_client_config") or {}).get("model_name", "")
-        if name not in groups:
-            groups[name] = []
-        groups[name].append(i)
+        groups.setdefault(name, []).append(i)
 
-    for name, indices in groups.items():
-        if len(indices) == 1:
-            result[indices[0]]["is_default"] = True
-            continue
-
-        has_explicit = False
+    for indices in groups.values():
+        default_index = next((i for i in indices if entries[i].get("is_default") is True), indices[0])
         for idx in indices:
-            if result[idx].get("is_default") is True:
-                has_explicit = True
-                break
-
-        if has_explicit:
-            first_true = True
-            for idx in indices:
-                if result[idx].get("is_default") is True and first_true:
-                    result[idx]["is_default"] = True
-                    first_true = False
-                else:
-                    result[idx]["is_default"] = False
-        else:
-            for j, idx in enumerate(indices):
-                result[idx]["is_default"] = j == 0
-
-    return result
+            entries[idx]["is_default"] = idx == default_index
 
 
 def _normalize_legacy_model_nulls(models: dict[str, Any]) -> bool:
@@ -791,9 +758,7 @@ def _recover_existing_model_fields(models: dict[str, Any]) -> bool:
 
 def _decrypt_model_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """解密模型条目中的 api_key 字段，返回深拷贝不改变原始数据。同时推断 is_default。"""
-    import copy
-
-    result = copy.deepcopy(entries)
+    result = deepcopy(entries)
 
     crypto = None
     try:
@@ -825,7 +790,7 @@ def _decrypt_model_entries(entries: list[dict[str, Any]]) -> list[dict[str, Any]
             if "custom_headers" in mcc:
                 mcc["custom_headers"] = _parse_custom_headers(mcc["custom_headers"])
 
-    result = _infer_is_default(result)
+    _infer_is_default_in_place(result)
     return result
 
 
