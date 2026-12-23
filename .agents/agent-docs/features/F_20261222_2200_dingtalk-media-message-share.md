@@ -20,15 +20,15 @@ design_note: 单模块内部同构实现去重，公开方法签名与返回语�
 下载器方法名，以及音频/视频在文本里回显 `duration`。三份同时维护时，改守卫或改文案需要改三处。
 
 现在四档守卫与下载流程只保留一份 `_handle_media_message`；三个公开方法保留名字、签名与文档字符串，
-改为传 `label` / `download_method` / `with_duration` 的薄封装。生产代码 +29/−49，测试 +158（38 个新用例）。
+改为只传 `label` 和 `media_type` 的薄封装。检视修订后，生产代码 +28/−50，测试 +161（47 个新用例）。
 
 ## 保留的差异（显式参数化，未统一）
 
 | 差异 | 图片 | 音频 | 视频 |
 | --- | --- | --- | --- |
 | 文案前缀 `label` | 图片 | 音频 | 视频 |
-| 下载器 `download_method` | `download_image` | `download_audio` | `download_video` |
-| 时长回显 `with_duration` | False（不读 `duration`） | True | True |
+| `media_type` 对应的下载器 | `download_image` | `download_audio` | `download_video` |
+| 时长回显 | 不读 `duration` | 有时长时显示秒数 | 有时长时显示秒数 |
 
 `handle_file_message` 有大小上限校验、空文件校验并在文案里回显 `file_name`，与媒体三族语义不同，本轮未触碰。
 
@@ -37,8 +37,9 @@ design_note: 单模块内部同构实现去重，公开方法签名与返回语�
 - **保留三个同名薄封装**：真实调用方 `DingTalkHandler.process` 按 `msgtype` 逐个调用，
   `test_dingtalk_file.py` 已有两个 picture 用例直接调用 `ch.handle_picture_message(...)`；
   保留名字与签名后现有调用与测试零改动。
-- **时长按 `with_duration` 开关读取，而不是统一读取**：基线图片分支从不读 `content["duration"]`，
-  统一读取会让图片路径多一次 `content.get`，对非 dict 或自定义 `content` 对象的可观察行为发生变化。
+- **时长由媒体类型决定**：首版的 `with_duration` 与媒体类型重复，!1219 检视后移除该开关。
+  音视频用 `content.get("duration")`，缺失时返回 `None`，与零值、空字符串和 `False` 一样不拼后缀。
+  图片仍不读取时长，否则带 `duration=1500` 的图片会从 `[图片]` 变成 `[图片 1.5s]`。
 - **下载器用方法名延迟解析**：守卫要先判 `self._file_service` 是否为空，薄封装若直接传
   `self._file_service.download_image`，会在守卫之前取属性，文件服务为 `None` 时抛 `AttributeError`，
   改变基线的 `[<label>: 文件服务未初始化]` 分支。
@@ -52,7 +53,7 @@ design_note: 单模块内部同构实现去重，公开方法签名与返回语�
 - **在共享实现里用 `try/except` 兜住下载异常**：基线不吞异常，`AttachmentPersistError` 必须继续向上抛给
   `process` 触发可重试回发，吞掉会改变失败语义。
 
-## 验证
+## 首版验证
 
 - **差分对照**：基线 `bf6309cd7` 的 `dingtalk_connect` 从 git blob 载入，与候选同进程跑同一矩阵
   （3 个 handler × 21 种 `raw_data` × 10 种文件服务 × 2 种下载开关 × 2 种 `sender_id` = 2520 组；
@@ -74,6 +75,17 @@ design_note: 单模块内部同构实现去重，公开方法签名与返回语�
   （`web_method_register/workspace.py`），本轮未新增。
 - **环境**：Windows、Python 3.14、仓库 `.venv`；`PYTHONPATH` 指向钉住的 agent-core 源码。
   未运行 integration 与 `st_test`；渠道装配与真实钉钉 Stream 未验证（本轮不涉及装配与生命周期）。
+
+## 2026-12-23 检视修订验证
+
+- Windows、Python 3.14、仓库 `.venv`，使用钉住的 agent-core 和 agent-protocol 源码。
+  `pytest --no-cov tests/unit_tests/channel/test_dingtalk_file.py` 57 项通过，含新增的 9 个空值用例。
+- 与修订前 `d7d32c910` 对照：3 个媒体入口 × 11 种时长 × 2 种下载码 × 3 种 `msgId` × 5 种下载状态，
+  990 组的返回值、异常、`content` 读取顺序和下载调用一致。图片路径额外断言不读取 `duration`。
+- 钉钉相关单测（`*dingtalk*.py`、IM 入站去重、流式空白、遥测和可选渠道生命周期，`-k dingtalk`）
+  修订前 186 项通过，修订后 195 项通过。两侧均因 Windows 限制跳过 2 项，均在
+  `test_dingtalk_sdk_start_failure_marks_runtime_failed` 断言失败（实际 `RUNNING`，预期 `FAILED`）。
+  本轮未重跑全量单测、集成测试或 ST，未连接真实钉钉服务。
 
 ## 遗留
 

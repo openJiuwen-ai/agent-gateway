@@ -367,9 +367,9 @@ async def test_handle_picture_message_disabled():
 # ---------------------------------------------------------------------------
 
 _MEDIA_HANDLERS = (
-    ("handle_picture_message", "图片", "download_image", False),
-    ("handle_audio_message", "音频", "download_audio", True),
-    ("handle_video_message", "视频", "download_video", True),
+    ("handle_picture_message", "图片", "download_image"),
+    ("handle_audio_message", "音频", "download_audio"),
+    ("handle_video_message", "视频", "download_video"),
 )
 
 
@@ -381,7 +381,7 @@ def _media_downloader(ch: DingTalkChannel, downloader_name: str, **kwargs) -> As
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("handler_name", "label", "downloader_name", "with_duration"), _MEDIA_HANDLERS)
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
 @pytest.mark.parametrize(("case", "reason"), [
     ("disabled", "文件下载功能已禁用"),
     ("no_service", "文件服务未初始化"),
@@ -389,7 +389,7 @@ def _media_downloader(ch: DingTalkChannel, downloader_name: str, **kwargs) -> As
     ("download_failed", "下载失败"),
 ])
 async def test_media_message_stops_before_downloading(
-        handler_name, label, downloader_name, with_duration, case, reason,
+        handler_name, label, downloader_name, case, reason,
 ):
     ch = _make_channel()
     downloader = _media_downloader(ch, downloader_name, return_value={"name": "media"})
@@ -413,15 +413,18 @@ async def test_media_message_stops_before_downloading(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("handler_name", "label", "downloader_name", "with_duration"), _MEDIA_HANDLERS)
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
 @pytest.mark.parametrize(("content_extra", "duration_suffix"), [
     ({}, ""),
     ({"duration": 0}, ""),
+    ({"duration": None}, ""),
+    ({"duration": False}, ""),
+    ({"duration": ""}, ""),
     ({"duration": 1200}, " 1.2s"),
     ({"duration": 1500}, " 1.5s"),
 ])
 async def test_media_message_returns_the_downloaded_file(
-        handler_name, label, downloader_name, with_duration, content_extra, duration_suffix,
+        handler_name, label, downloader_name, content_extra, duration_suffix,
 ):
     ch = _make_channel()
     file_info = {"path": "/tmp/media", "name": "media", "size": 3, "mime_type": "image/png"}
@@ -430,16 +433,16 @@ async def test_media_message_returns_the_downloaded_file(
 
     content, files = await getattr(ch, handler_name)(raw_data, "test_user", "test_conv", "1")
 
-    # 图片消息不读取时长，只有音频/视频在消息文本里回显时长。
-    assert content == f"[{label}{duration_suffix if with_duration else ''}]"
+    expected = "[图片]" if label == "图片" else f"[{label}{duration_suffix}]"
+    assert content == expected
     assert files == [file_info]
     downloader.assert_awaited_once_with("code", "msg")
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("handler_name", "label", "downloader_name", "with_duration"), _MEDIA_HANDLERS)
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
 async def test_media_message_falls_back_to_the_sender_id(
-        handler_name, label, downloader_name, with_duration,
+        handler_name, label, downloader_name,
 ):
     ch = _make_channel()
     downloader = _media_downloader(ch, downloader_name, return_value={"name": "media"})
@@ -450,9 +453,9 @@ async def test_media_message_falls_back_to_the_sender_id(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("handler_name", "label", "downloader_name", "with_duration"), _MEDIA_HANDLERS)
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
 async def test_media_message_uses_only_its_own_downloader(
-        handler_name, label, downloader_name, with_duration,
+        handler_name, label, downloader_name,
 ):
     ch = _make_channel()
     downloaders = {
@@ -470,9 +473,9 @@ async def test_media_message_uses_only_its_own_downloader(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("handler_name", "label", "downloader_name", "with_duration"), _MEDIA_HANDLERS)
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
 async def test_media_message_propagates_persist_failure(
-        handler_name, label, downloader_name, with_duration,
+        handler_name, label, downloader_name,
 ):
     ch = _make_channel()
     _media_downloader(ch, downloader_name, side_effect=AttachmentPersistError("unreachable"))

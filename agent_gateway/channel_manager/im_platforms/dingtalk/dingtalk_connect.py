@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import httpx
 from e2a.message import EventType, Message, ReqMethod
@@ -994,7 +994,7 @@ class DingTalkChannel(BaseChannel):
 
     async def _handle_media_message(
             self, raw_data: dict, sender_id: str, *,
-            label: str, download_method: str, with_duration: bool = False,
+            label: str, media_type: Literal["image", "audio", "video"],
     ) -> tuple[str, list[dict] | None]:
         """图片/音频/视频消息共用的下载流程。"""
         if not self.config.enable_file_download:
@@ -1005,13 +1005,13 @@ class DingTalkChannel(BaseChannel):
 
         content = raw_data.get("content", {})
         download_code = content.get("downloadCode", "")
-        duration = content.get("duration", 0) if with_duration else 0
+        duration = None if media_type == "image" else content.get("duration")
         message_id = raw_data.get("msgId", sender_id)
 
         if not download_code:
             return f"[{label}: 缺少下载码]", None
 
-        downloader = getattr(self._file_service, download_method)
+        downloader = getattr(self._file_service, f"download_{media_type}")
         file_info = await downloader(download_code, message_id)
         if not file_info:
             return f"[{label}: 下载失败]", None
@@ -1024,7 +1024,7 @@ class DingTalkChannel(BaseChannel):
     ) -> tuple[str, list[dict] | None]:
         """处理图片消息"""
         return await self._handle_media_message(
-            raw_data, sender_id, label="图片", download_method="download_image",
+            raw_data, sender_id, label="图片", media_type="image",
         )
 
     async def handle_file_message(
@@ -1067,8 +1067,7 @@ class DingTalkChannel(BaseChannel):
     ) -> tuple[str, list[dict] | None]:
         """处理音频消息"""
         return await self._handle_media_message(
-            raw_data, sender_id, label="音频", download_method="download_audio",
-            with_duration=True,
+            raw_data, sender_id, label="音频", media_type="audio",
         )
 
     async def handle_video_message(
@@ -1076,8 +1075,7 @@ class DingTalkChannel(BaseChannel):
     ) -> tuple[str, list[dict] | None]:
         """处理视频消息"""
         return await self._handle_media_message(
-            raw_data, sender_id, label="视频", download_method="download_video",
-            with_duration=True,
+            raw_data, sender_id, label="视频", media_type="video",
         )
 
     async def handle_incoming_message(self, message: DingTalkInboundMessage) -> None:
