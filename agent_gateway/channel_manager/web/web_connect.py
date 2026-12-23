@@ -1112,6 +1112,20 @@ class WebChannel(BaseWsChannel):
             return ws
         return self.delivery.lookup(oid)
 
+    def _peers_for_routing_target(self, target: RoutingTarget) -> set[Any]:
+        """Prefer the physical WS or HTTP peer, then try the logical WS routes."""
+        ws_id = getattr(target.delivery, "ws_id", "")
+        if ws_id:
+            peer = self._lookup_peer(str(ws_id))
+            if peer is not None:
+                return {peer}
+        return {
+            peer
+            for key in target.routing_keys
+            for peer in self._clients_by_key.get(key) or ()
+            if not getattr(peer, "closed", False)
+        }
+
     def _peers_for_session(self, session_id: str) -> set[Any]:
         """WS clients + HTTP outbounds bound to ``session_id``."""
         peers: set[Any] = set()
@@ -2482,19 +2496,7 @@ class WebChannel(BaseWsChannel):
                     ws_set.add(ws)
 
             if not ws_set and routing_target is not None:
-                delivery = routing_target.delivery
-                if delivery is not None:
-                    ws_id = getattr(delivery, "ws_id", "")
-                    if ws_id:
-                        ws = self._lookup_peer(str(ws_id))
-                        if ws is not None:
-                            ws_set.add(ws)
-                if not ws_set:
-                    for rk in routing_target.routing_keys:
-                        ws_list = self._clients_by_key.get(rk) or []
-                        for w in ws_list:
-                            if not getattr(w, "closed", False):
-                                ws_set.add(w)
+                ws_set = self._peers_for_routing_target(routing_target)
                 if ws_set:
                     level = TargetLevel.CONNECTION
 
@@ -2534,26 +2536,8 @@ class WebChannel(BaseWsChannel):
 
         # ── V2 精确路由 ──
         if routing_target is not None:
-            routing_keys = routing_target.routing_keys
             member_names = list(routing_target.member_names)
-
-            # ── 优先：按 delivery.ws_id 物理寻址 ──
-            ws_set: set[Any] = set()
-            delivery = routing_target.delivery
-            if delivery is not None:
-                ws_id = getattr(delivery, "ws_id", "")
-                if ws_id:
-                    ws = self._lookup_peer(str(ws_id))
-                    if ws is not None:
-                        ws_set.add(ws)
-
-            # ── 兜底：按 routing_keys 5 维逻辑查 _clients_by_key ──
-            if not ws_set and routing_keys:
-                for rk in routing_keys:
-                    ws_list = self._clients_by_key.get(rk) or []
-                    for w in ws_list:
-                        if not getattr(w, "closed", False):
-                            ws_set.add(w)
+            ws_set = self._peers_for_routing_target(routing_target)
             if ws_set:
                 frame_data = self._serialize_frame(msg, routing_target, member_names=member_names)
                 projected_frames = await self._project_web_frames(msg, (frame_data,))
@@ -2570,10 +2554,11 @@ class WebChannel(BaseWsChannel):
                 ))
                 return
             # V2 精确路由未命中 —— 回退到 session_id 路由
+            delivery = routing_target.delivery
             logger.debug(
                 "[WebChannel] V2 routing miss: looked up %d routing_keys + ws_id=%s,"
                 " ws_set empty — falling back to session_id=%s",
-                len(routing_keys), getattr(delivery, "ws_id", "") if delivery else "",
+                len(routing_target.routing_keys), getattr(delivery, "ws_id", "") if delivery else "",
                 getattr(msg, "session_id", ""),
             )
 
