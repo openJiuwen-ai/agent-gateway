@@ -199,8 +199,8 @@ async def test_initial_configuration_waits_for_homepage_and_preserves_delay(monk
     from agent_gateway.application import optional_channels as module
 
     gate = asyncio.Event()
-    manager = SimpleNamespace(set_config_callback=Mock(), set_conf=AsyncMock())
-    owner, _ = _owner(manager, gate, {'telegram': {'enabled': False}})
+    owner, manager = _owner(None, gate, {'telegram': {'enabled': False}})
+    manager.set_conf = AsyncMock(wraps=manager.set_conf)
     original_sleep = asyncio.sleep
     delays = []
 
@@ -215,13 +215,13 @@ async def test_initial_configuration_waits_for_homepage_and_preserves_delay(monk
     task = owner.schedule_initial_configuration()
     assert owner.schedule_initial_configuration() is task
     await original_sleep(0)
-    manager.set_conf.assert_not_awaited()
+    assert manager.get_conf('telegram') == {}
     gate.set()
     await task
-    manager.set_conf.assert_awaited_once_with('telegram', {'enabled': False})
+    assert manager.get_conf('telegram') == {'enabled': False}
+    manager.set_conf.assert_not_awaited()
     assert delays == [0.75]
     owner._log_stage.assert_any_call('channel_configuration_applied')
-    # Only the lightweight fake was patched; restore the real module for cleanup.
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
 
@@ -229,8 +229,7 @@ async def test_initial_configuration_waits_for_homepage_and_preserves_delay(monk
 async def test_initial_configuration_headless_timeout_still_applies(monkeypatch):
     from agent_gateway.application import optional_channels as module
 
-    manager = SimpleNamespace(set_config_callback=Mock(), set_conf=AsyncMock())
-    owner, _ = _owner(manager, initial={'telegram': {'enabled': False}})
+    owner, manager = _owner(None, initial={'telegram': {'enabled': False}})
     timeouts = []
 
     async def timeout(awaitable, timeout):
@@ -244,7 +243,7 @@ async def test_initial_configuration_headless_timeout_still_applies(monkeypatch)
     ))
     await owner.schedule_initial_configuration()
     assert timeouts == [5.0]
-    manager.set_conf.assert_awaited_once()
+    assert manager.get_conf('telegram') == {'enabled': False}
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
 
@@ -252,32 +251,38 @@ async def test_initial_configuration_headless_timeout_still_applies(monkeypatch)
 async def test_initial_failure_resets_snapshot_and_does_not_skip_other_channels(monkeypatch):
     from agent_gateway.application import optional_channels as module
 
-    calls = []
+    owner, manager = _owner(None, initial={
+        'telegram': {'enabled': True, 'bot_token': 'tok'},
+        'discord': {'enabled': False},
+    })
+    owner._homepage_request_dispatched.set()
 
-    async def set_conf(name, conf):
-        calls.append((name, conf))
-        if name == 'broken' and conf:
+    def fail_telegram(section):
+        if section:
             raise RuntimeError('SDK unavailable')
+        return {}
 
-    manager = SimpleNamespace(set_config_callback=Mock(), set_conf=set_conf, get_conf_revision=lambda name: 2)
-    gate = asyncio.Event()
-    gate.set()
-    owner, _ = _owner(manager, gate, {'broken': {'enabled': True}, 'healthy': {'enabled': False}})
+    owner._spec_builders['telegram'] = Mock(side_effect=fail_telegram)
     retries = Mock()
     monkeypatch.setattr(owner, '_schedule_channel_config_retry', retries)
-    real_sleep = asyncio.sleep
-
-    async def sleep(delay):
-        await real_sleep(0)
-
-    monkeypatch.setattr(module, 'asyncio', SimpleNamespace(
-        create_task=asyncio.create_task, wait_for=asyncio.wait_for,
-        sleep=sleep, TimeoutError=asyncio.TimeoutError,
-    ))
     await owner.schedule_initial_configuration()
-    assert calls == [('broken', {'enabled': True}), ('broken', {}), ('healthy', {'enabled': False})]
-    retries.assert_called_once_with('broken', {'enabled': True}, expected_revision=2)
-    monkeypatch.setattr(module, 'asyncio', asyncio)
+
+    assert manager.get_conf('telegram') == {}
+    assert owner._last_channels_conf['telegram'] == {}
+    assert manager.get_conf('discord') == {'enabled': False}
+    assert manager.get_conf_revision('telegram') == 2
+    retries.assert_called_once_with(
+        'telegram', {'enabled': True, 'bot_token': 'tok'}, expected_revision=2,
+    )
+    await _close(owner)
+
+
+async def test_initial_snapshot_does_not_overwrite_user_write_before_mount():
+    owner, manager = _owner(None, initial={'telegram': {'enabled': True, 'bot_token': 'old'}})
+    owner._homepage_request_dispatched.set()
+    await manager.set_conf('telegram', {'enabled': False})
+    await owner.schedule_initial_configuration()
+    assert manager.get_conf('telegram') == {'enabled': False}
     await _close(owner)
 
 
@@ -309,16 +314,23 @@ async def test_old_retry_cannot_resurrect_a_disabled_channel(monkeypatch):
 async def test_retry_failure_resets_then_backs_off_until_success(monkeypatch):
     from agent_gateway.application import optional_channels as module
 
-    manager = SimpleNamespace(set_config_callback=Mock(), get_conf_revision=lambda name: 2)
-    calls = []
+    owner, manager = _owner()
+    committed = []
+    real_commit = manager.commit_conf_snapshot
 
-    async def set_conf(name, conf):
-        calls.append((name, conf))
-        if len(calls) == 1:
+    def commit(sections):
+        committed.append(sections)
+        return real_commit(sections)
+
+    monkeypatch.setattr(manager, 'commit_conf_snapshot', commit)
+    applies = []
+
+    async def apply_once_failing(*, force=False):
+        applies.append(force)
+        if len(applies) == 1:
             raise RuntimeError('transient SDK error')
 
-    manager.set_conf = set_conf
-    owner, _ = _owner(manager)
+    owner._family_appliers['telegram'] = apply_once_failing
     delays = []
     real_sleep = asyncio.sleep
 
@@ -327,10 +339,12 @@ async def test_retry_failure_resets_then_backs_off_until_success(monkeypatch):
         await real_sleep(0)
 
     monkeypatch.setattr(module, 'asyncio', SimpleNamespace(create_task=asyncio.create_task, sleep=sleep))
-    owner._schedule_channel_config_retry('example', {'enabled': True}, expected_revision=2)
+    owner._schedule_channel_config_retry('telegram', {'enabled': False}, expected_revision=0)
     await asyncio.gather(*tuple(owner._channel_retry_tasks))
-    assert calls == [('example', {'enabled': True}), ('example', {}), ('example', {'enabled': True})]
+    assert committed == [{'telegram': {'enabled': False}}, {'telegram': {}}, {'telegram': {'enabled': False}}]
+    assert applies == [True, False, True]
     assert delays == [2.0, 4.0]
+    assert manager.get_conf('telegram') == {'enabled': False}
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
 
@@ -938,13 +952,21 @@ async def test_config_callback_preserves_detection_and_apply_order(monkeypatch):
     async def welink(*, force):
         applied.append(('welink-reader', force))
 
-    async def proxy(conf):
-        applied.append(('proxy', conf['web_proxy']['enabled']))
+    async def proxy(*, force):
+        applied.append(('proxy', force))
 
+    appliers = {}
+    for family in owner._family_appliers:
+        if family == 'welink':
+            appliers[family] = welink
+        elif family == 'web_proxy':
+            appliers[family] = proxy
+        else:
+            async def record(*, force, family=family):
+                await reconcile(family, force=force)
+            appliers[family] = record
     monkeypatch.setattr(owner, '_should_restart_channel', detect)
-    monkeypatch.setattr(owner, '_reconcile', reconcile)
-    monkeypatch.setattr(owner, '_apply_welink_channel_config', welink)
-    monkeypatch.setattr(owner, '_apply_web_proxy_channel_config', proxy)
+    monkeypatch.setattr(owner, '_family_appliers', appliers)
     families = [
         'feishu', 'feishu_enterprise', 'xiaoyi', 'dingtalk', 'welink', 'telegram',
         'whatsapp', 'discord', 'slack', 'wecom', 'wechat', 'ssh', 'web_proxy',
@@ -957,7 +979,7 @@ async def test_config_callback_preserves_detection_and_apply_order(monkeypatch):
     assert applied == [
         ('feishu', False), ('feishu_enterprise', False), ('xiaoyi', False), ('welink-reader', True),
         ('dingtalk', False), ('telegram', False), ('discord', False), ('slack', False),
-        ('whatsapp', False), ('wecom', False), ('wechat', False), ('ssh', True), ('proxy', True),
+        ('whatsapp', False), ('wecom', False), ('wechat', False), ('ssh', True), ('proxy', False),
     ]
     owner._schedule_agent_prewarm_sync.assert_called_once_with(
         'agent-prewarm-sync-after-channel-change', delay_seconds=1.0,

@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from importlib import import_module
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import logging
 import math
 import os
@@ -49,8 +50,14 @@ _DEFAULT_CHANNEL_STOP_TIMEOUT_SECONDS = 10.0
 _BACKGROUND_STOP_FAMILIES = frozenset(
     d.family for d in iter_descriptors() if d.mount.stop_mode is StopMode.BACKGROUND
 )
-
-
+# 配置变更检测顺序与 reconcile 执行顺序均为既有契约，不能合并为同一顺序。
+_CONFIG_DETECT_ORDER: tuple[str, ...] = (
+    ChannelType.FEISHU.value, ChannelType.FEISHU_ENTERPRISE.value, ChannelType.XIAOYI.value,
+    ChannelType.DINGTALK.value, ChannelType.WELINK.value, ChannelType.TELEGRAM.value,
+    ChannelType.WHATSAPP.value, ChannelType.DISCORD.value, ChannelType.SLACK.value,
+    ChannelType.WECOM.value, ChannelType.WECHAT.value, ChannelType.SSH.value,
+    ChannelType.WEB_PROXY.value,
+)
 def _a2a_request_timeout(default: float = 600.0) -> float:
     raw = str(os.getenv("A2A_SERVER_REQUEST_TIMEOUT_SEC", "") or "").strip()
     if not raw:
@@ -467,8 +474,13 @@ class OptionalChannels:
             ChannelType.WECHAT.value: self._specs_wechat,
             ChannelType.SSH.value: self._specs_ssh,
         }
+        self._family_appliers: dict[str, Callable[..., Awaitable[None]]] = {
+            family: partial(self._reconcile, family) for family in self._spec_builders
+        }
+        self._family_appliers[ChannelType.WELINK.value] = self._apply_welink_channel_config
+        self._family_appliers[ChannelType.WEB_PROXY.value] = self._apply_web_proxy_section
         # 在配置回调前为每个登记族预建锁。
-        self._family_locks = {family: asyncio.Lock() for family in self._spec_builders}
+        self._family_locks = {family: asyncio.Lock() for family in self._family_appliers}
         self._post_reconcile_hooks: dict[str, Callable[[Any], None]] = {
             ChannelType.FEISHU.value: self._post_reconcile_feishu,
             ChannelType.XIAOYI.value: self._post_reconcile_xiaoyi,
@@ -1166,23 +1178,12 @@ class OptionalChannels:
 
     async def _apply_channel_config(self, conf: dict) -> None:
         _normalize_channel_conf_in_place(conf)
-
         restart_pending = self._channel_manager.pop_channel_restart_pending()
         changed_channels = self._collect_changed_channels(conf, restart_pending)
         self._last_channels_conf = dict(conf or {})
-
-        for family in self._spec_builders:
-            if family not in changed_channels:
-                continue
-            force = family in restart_pending
-            if family == ChannelType.WELINK.value:
-                await self._apply_welink_channel_config(force=force)
-            else:
-                await self._reconcile(family, force=force)
-
-        if ChannelType.WEB_PROXY.value in changed_channels:
-            await self._apply_web_proxy_channel_config(conf)
-
+        for family, applier in self._family_appliers.items():
+            if family in changed_channels:
+                await applier(force=family in restart_pending)
         self._schedule_agent_prewarm_sync(
             "agent-prewarm-sync-after-channel-change",
             delay_seconds=1.0,
@@ -1191,21 +1192,7 @@ class OptionalChannels:
     def _collect_changed_channels(self, conf: Any, restart_pending: set[str]) -> list[str]:
         """返回本次需要重建的族；检测顺序与 reconcile 执行顺序不同，两者都是契约。"""
         changed_channels: list[str] = []
-        for channel_name in [
-            ChannelType.FEISHU.value,
-            ChannelType.FEISHU_ENTERPRISE.value,
-            ChannelType.XIAOYI.value,
-            ChannelType.DINGTALK.value,
-            ChannelType.WELINK.value,
-            ChannelType.TELEGRAM.value,
-            ChannelType.WHATSAPP.value,
-            ChannelType.DISCORD.value,
-            ChannelType.SLACK.value,
-            ChannelType.WECOM.value,
-            ChannelType.WECHAT.value,
-            ChannelType.SSH.value,
-            ChannelType.WEB_PROXY.value,
-        ]:
+        for channel_name in _CONFIG_DETECT_ORDER:
             should_restart = self._should_restart_channel(
                 channel_name, self._last_channels_conf, conf
             )
@@ -1239,38 +1226,39 @@ class OptionalChannels:
                 # 部分实例启动失败时仍按最新视图恢复 reader，避免入站停摆。
                 await runtime.reconcile_reader(settings)
 
-    async def _apply_web_proxy_channel_config(self, conf: Any) -> None:
-        """按本次回调的 conf 重建 Web Proxy：先释放旧运行时，再按条件启动新运行时。"""
+    async def _apply_web_proxy_section(self, *, force: bool = False) -> None:
+        """按锁内读取的最新 Web Proxy 配置段重建，锁覆盖整个释放与重建过程。"""
         from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import WebProxyChannelConfig
         from agent_gateway.common.config import get_config
 
-        web_proxy_conf = conf.get("web_proxy") if isinstance(conf, dict) else None
-        await self._release_web_proxy_runtime()
-        if not isinstance(web_proxy_conf, dict):
-            logger.info("[App] channels.web_proxy missing or invalid, web proxy disabled")
-            return
-        enabled, reason = _is_channel_enabled(web_proxy_conf, [])
-        full_cfg = get_config()
-        client_type = self._deployment_profile.agent_client_type
-        wp_config = WebProxyChannelConfig.from_dict(web_proxy_conf)
-        if not enabled:
-            logger.info("[App] channels.web_proxy.%s, web proxy disabled", reason or "enabled=false")
-            return
-        if client_type != "agentos_router":
-            logger.warning(
-                "[App] channels.web_proxy.enabled=true but gateway.agent_client.type=%s "
-                "(require agentos_router); web proxy will not start",
-                client_type,
-            )
-            return
-        web_resolver = getattr(self._agent_server_ext, "resolve_web_endpoint", None)
-        if not callable(web_resolver):
-            logger.warning(
-                "[App] channels.web_proxy.enabled=true but agent_server_ext has no "
-                "resolve_web_endpoint; web proxy will not start"
-            )
-            return
-        await self._start_web_proxy_runtime(wp_config, full_cfg, web_resolver)
+        async with self._family_locks[ChannelType.WEB_PROXY.value]:
+            web_proxy_conf = self._channel_manager.get_conf_section(ChannelType.WEB_PROXY.value)
+            await self._release_web_proxy_runtime()
+            if not isinstance(web_proxy_conf, dict):
+                logger.info("[App] channels.web_proxy missing or invalid, web proxy disabled")
+                return
+            enabled, reason = _is_channel_enabled(web_proxy_conf, [])
+            full_cfg = get_config()
+            client_type = self._deployment_profile.agent_client_type
+            wp_config = WebProxyChannelConfig.from_dict(web_proxy_conf)
+            if not enabled:
+                logger.info("[App] channels.web_proxy.%s, web proxy disabled", reason or "enabled=false")
+                return
+            if client_type != "agentos_router":
+                logger.warning(
+                    "[App] channels.web_proxy.enabled=true but gateway.agent_client.type=%s "
+                    "(require agentos_router); web proxy will not start",
+                    client_type,
+                )
+                return
+            web_resolver = getattr(self._agent_server_ext, "resolve_web_endpoint", None)
+            if not callable(web_resolver):
+                logger.warning(
+                    "[App] channels.web_proxy.enabled=true but agent_server_ext has no "
+                    "resolve_web_endpoint; web proxy will not start"
+                )
+                return
+            await self._start_web_proxy_runtime(wp_config, full_cfg, web_resolver)
 
     async def _release_web_proxy_runtime(self) -> None:
         """先复位 Web Proxy 状态，再拆旧 watcher/manager，避免拆除窗口内继续接流量。"""
@@ -1354,7 +1342,26 @@ class OptionalChannels:
 
         return _held_web_resolver
 
-    def _schedule_channel_config_retry(self, 
+    async def _apply_family_section(self, family: str, *, force: bool = False) -> None:
+        applier = self._family_appliers.get(family)
+        if applier is not None:
+            await applier(force=force)
+
+    async def _reset_failed_channel(self, family: str) -> int:
+        """失败族回滚为空配置并同步变更检测器，返回回滚后的配置 revision。"""
+        revisions = self._channel_manager.commit_conf_snapshot({family: {}})
+        self._last_channels_conf[family] = {}
+        try:
+            await self._apply_family_section(family)
+        except Exception:  # noqa: BLE001 - disabled cleanup is best-effort
+            logger.warning(
+                "[App] failed to reset optional channel after startup error: %s",
+                family, exc_info=True,
+            )
+        return revisions[family]
+
+    def _schedule_channel_config_retry(
+        self,
         channel_name: str,
         failed_conf: dict[str, Any],
         *,
@@ -1381,35 +1388,25 @@ class OptionalChannels:
                     )
                     return
                 attempt += 1
+                self._channel_manager.commit_conf_snapshot({channel_name: retry_conf})
+                self._last_channels_conf[channel_name] = retry_conf
                 try:
-                    await self._channel_manager.set_conf(channel_name, retry_conf)
+                    await self._apply_family_section(channel_name, force=True)
                 except Exception as exc:  # noqa: BLE001 - optional channel isolation
                     logger.warning(
                         "[App] automatic channel retry failed; will retry again: "
                         "channel=%s attempt=%d delay=%.1fs error=%s",
-                        channel_name,
-                        attempt,
-                        delay_seconds,
-                        exc,
+                        channel_name, attempt, delay_seconds, exc,
                     )
-                    # ``set_conf`` rolls its visible snapshot back after the
-                    # callback error.  Apply an empty config so the callback's
-                    # change detector also rolls back before the next retry.
-                    try:
-                        await self._channel_manager.set_conf(channel_name, {})
-                    except Exception:  # noqa: BLE001 - next retry can still recover
-                        logger.warning(
-                            "[App] failed to reset channel after automatic retry error: %s",
-                            channel_name,
-                            exc_info=True,
-                        )
-                    expected_revision = self._channel_manager.get_conf_revision(channel_name)
+                    expected_revision = await self._reset_failed_channel(channel_name)
                     delay_seconds = min(delay_seconds * 2, 60.0)
                     continue
                 logger.info(
                     "[App] automatic channel retry succeeded: channel=%s attempt=%d",
-                    channel_name,
-                    attempt,
+                    channel_name, attempt,
+                )
+                self._schedule_agent_prewarm_sync(
+                    "agent-prewarm-sync-after-channel-change", delay_seconds=1.0,
                 )
                 return
 
@@ -1419,12 +1416,8 @@ class OptionalChannels:
         self._channel_retry_tasks.add(task)
         task.add_done_callback(self._channel_retry_tasks.discard)
 
-    async def _apply_initial_channel_config(self, ) -> None:
-        # Optional IM/SSH setup contains synchronous construction work.  Do
-        # not merely wait for the WebSocket handshake: wait until the first
-        # homepage request has entered MessageHandler, then leave a short
-        # window for its batch of project/session RPCs.  Cron is already
-        # running; the timeout covers headless/TUI-only deployments.
+    async def _apply_initial_channel_config(self) -> None:
+        # 等首页首批请求进入后再延迟 0.75s 执行初始 reconcile；5s 超时兼容无首页场景。
         try:
             await asyncio.wait_for(self._homepage_request_dispatched.wait(), timeout=5.0)
             self._log_stage("homepage_request_dispatched")
@@ -1433,42 +1426,45 @@ class OptionalChannels:
             logger.info(
                 "[App] no Web homepage request within 5s; applying optional channel configuration"
             )
-        channel_config_t0 = time.monotonic()
-        failed_channels: list[str] = []
+        snapshot: dict[str, Any] = {}
         for channel_name, channel_conf in self._initial_channels_conf.items():
-            if not isinstance(channel_name, str):
-                logger.warning(
-                    "[App] skipped invalid initial channel config key: %r",
-                    channel_name,
-                )
+            if isinstance(channel_name, str):
+                snapshot[channel_name] = channel_conf
+            else:
+                logger.warning("[App] skipped invalid initial channel config key: %r", channel_name)
+        _normalize_channel_conf_in_place(snapshot)
+
+        # 初始期望态作为一次配置快照输入统一 reconcile，不再逐键 set_conf 触发全量回调。
+        # 已被运行时配置写入触碰过的族以用户最新写入为准，不用启动快照覆盖。
+        channel_config_t0 = time.monotonic()
+        fresh_snapshot = {
+            family: section for family, section in snapshot.items()
+            if self._channel_manager.get_conf_revision(family) == 0
+        }
+        revisions = self._channel_manager.commit_conf_snapshot(fresh_snapshot)
+        failed_channels: list[str] = []
+        for family in self._family_appliers:
+            if family not in fresh_snapshot:
                 continue
+            if self._channel_manager.get_conf_revision(family) != revisions[family]:
+                logger.info("[App] skipped stale initial config for changed family: %s", family)
+                continue
+            section = fresh_snapshot[family]
+            self._last_channels_conf[family] = section
             try:
-                await self._channel_manager.set_conf(channel_name, channel_conf)
+                await self._apply_family_section(family)
             except Exception as exc:  # noqa: BLE001 - optional channel isolation
-                failed_channels.append(channel_name)
+                failed_channels.append(family)
                 logger.exception(
                     "[App] optional channel configuration failed; "
                     "Gateway/Web/Cron will remain available: channel=%s error=%s",
-                    channel_name,
-                    exc,
+                    family, exc,
                 )
-                # ``set_conf`` restores ChannelManager's config snapshot on
-                # callback failure, while the callback's own change detector
-                # has already seen the bad value.  Apply an empty config once
-                # to align that detector with the rolled-back state, ensuring
-                # a later settings save can retry this channel.
-                try:
-                    await self._channel_manager.set_conf(channel_name, {})
-                except Exception:  # noqa: BLE001 - disabled cleanup is best-effort
-                    logger.warning(
-                        "[App] failed to reset optional channel after startup error: %s",
-                        channel_name,
-                        exc_info=True,
-                    )
+                expected_revision = await self._reset_failed_channel(family)
                 self._schedule_channel_config_retry(
-                    channel_name,
-                    channel_conf if isinstance(channel_conf, dict) else {},
-                    expected_revision=self._channel_manager.get_conf_revision(channel_name),
+                    family,
+                    section if isinstance(section, dict) else {},
+                    expected_revision=expected_revision,
                 )
         logger.info(
             "[App] initial channel configuration applied in background "

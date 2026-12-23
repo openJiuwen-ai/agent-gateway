@@ -985,6 +985,21 @@ class ChannelManager(ABC):
                 self._config = previous
                 raise
 
+    def commit_conf_snapshot(self, sections: dict[str, Any]) -> dict[str, int]:
+        """提交局部配置快照与单调 revision，不触发 on_config_updated 回调。
+
+        供统一挂载循环在自行驱动按族 reconcile 的启动/重试路径中同步可见配置；
+        返回各键提交后的新 revision，供后续并发写或重试失效判断使用。
+        """
+        merged = dict(self._config)
+        revisions: dict[str, int] = {}
+        for key, section in sections.items():
+            merged[key] = dict(section) if isinstance(section, dict) else {}
+            self._conf_revisions[key] = self.get_conf_revision(key) + 1
+            revisions[key] = self._conf_revisions[key]
+        self._config = merged
+        return revisions
+
     def set_config_callback(
         self,
         callback: Callable[[dict[str, Any]], Awaitable[None]] | None,
