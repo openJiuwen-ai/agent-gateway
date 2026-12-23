@@ -13,10 +13,10 @@ import stat
 import time
 import uuid
 import urllib.parse
-from collections.abc import AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, nullcontext
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import aclosing, asynccontextmanager, nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Coroutine, Mapping
+from typing import TYPE_CHECKING, Any, Coroutine
 from uuid import UUID
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
@@ -211,6 +211,13 @@ class _PreparationTrace:
 
 
 @dataclass
+class _RunningObservation:
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    info: dict[str, Any] | None = None
+    consumers: set[str] = field(default_factory=set)
+
+
+@dataclass
 class _SandboxAttempt:
     generation: str
     deterministic_id: str
@@ -257,6 +264,12 @@ _WORKSPACE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 USER_DIRECTORY_ENV_KEY = "JIUWENSWARM_USER_DIRECTORY"
 
 _TEAM_MODES = frozenset({"team", "code.team", "team.plan"})
+# An instance that is not ready holds no request to send: the native cancel
+# result stays an explicit unavailable rejection instead of a terminal claim.
+_CANCEL_UNAVAILABLE_CODE = "CANCEL_UNAVAILABLE"
+# Operation params a cancel handler needs to tell requests apart and locate
+# targets; ``CancelInput`` cannot carry them, so the trusted context keeps them.
+_CANCEL_OPERATION_PARAMS = ("intent", "mode", "target_request_id", "target_team_id", "wait_for_stop")
 # Web/TUI 握手成功后预热内置沙箱；SSH/IM 等不走 agentserver WS，不预热。
 _CONNECT_WARMUP_CHANNELS = frozenset(
     {ChannelType.WEB.value, ChannelType.CLI.value}
@@ -458,6 +471,15 @@ def _extract_placement_ips(instance_info: Mapping[str, Any] | None) -> tuple[str
 
 class UnsupportedAgentType(ValueError):
     pass
+
+
+class BusinessRejected(ValueError):
+    """Business-boundary rejection that keeps its machine-readable code."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
 
 
 class EphemeralKeyIssueError(RuntimeError):
@@ -816,6 +838,7 @@ class ManagedRouter(SouthboundAgentClient):
         # instance_id(sandbox_id) → 已连接的 WebSocketAgentServerClient
         self._ws_pool = ManagedWebSocketPool(ws_client_factory or WebSocketAgentServerClient)
         self._preparation_traces: dict[str, _PreparationTrace] = {}
+        self._running_observations: dict[tuple[str, str], _RunningObservation] = {}
         # sandbox_id 集合：已确认 web 南向 running。所有访问同一沙箱的请求
         # 共享就绪结果，热了直接跳过（避免每请求一次 GET）；沙箱删除时移除。
         self._web_ready_sandboxes: set[tuple[str, str]] = set()
@@ -1380,6 +1403,101 @@ class ManagedRouter(SouthboundAgentClient):
 
 
 
+    async def _managed_file_native(
+        self, value, *, user_id: str, agent_type: str | None = None,
+        session_id: str = "", instance_id: str | None = None,
+        auth_headers: Mapping[str, str] | None = None,
+    ):
+        from agent_gateway.extensions_v2.business_models import FileEntries, FileRead, FileWritten, Rejected
+
+        if value.target is not None:
+            return Rejected("NOT_SUPPORTED", "managed file target selection is private")
+        if value.operation not in {"upload", "download", "list"}:
+            return Rejected("NOT_SUPPORTED", "unsupported managed file operation")
+        current = value.options
+        if not isinstance(current, Mapping):
+            return Rejected("INVALID_ARGUMENT", "file options must be a mapping")
+        if value.operation == "upload" and not isinstance(value.content, bytes):
+            return Rejected("INVALID_ARGUMENT", "upload content must be bytes")
+        if value.operation == "upload":
+            normalized = normalize_agent_file_upload_path(
+                value.path, dir_prefix=current.get("dir_prefix", ""), user_id=user_id,
+            )
+        else:
+            normalized = normalize_agent_file_download_path(value.path)
+        if value.operation == "download":
+            offset = current.get("offset", 0)
+            limit = current.get("limit", 65536)
+            if not isinstance(offset, int) or not isinstance(limit, int):
+                return Rejected("INVALID_ARGUMENT", "offset and limit must be integers")
+            offset = max(offset, 0)
+            limit = max(limit, 1)
+        if value.operation == "list":
+            depth = current.get("max_depth", 0)
+            if not isinstance(depth, int):
+                return Rejected("INVALID_ARGUMENT", "max_depth must be an integer")
+            if depth < 0:
+                raise AgentOSFileTransferError("max_depth must be >= 0", code="BAD_REQUEST")
+        resolved, held = await self._resolve_file_runtime(
+            user_id=user_id, agent_type=agent_type, session_id=session_id,
+            instance_id=instance_id, acquire=True,
+        )
+        try:
+            headers = build_auth_headers_from_mapping(auth_headers)
+            if value.operation == "upload":
+                payload = await self._backend.upload_agent_file(
+                    resolved, normalized, value.content, auth_headers=headers,
+                )
+                return FileWritten(payload.get("path", normalized), payload)
+            if value.operation == "download":
+                chunk = await self._backend.download_agent_file(
+                    resolved, normalized, offset=offset, limit=limit, auth_headers=headers,
+                )
+                return FileRead(chunk.data, {
+                    "path": chunk.path, "offset": chunk.offset, "chunk_size": chunk.chunk_size,
+                    "size": chunk.size, "content_type": chunk.content_type, "eof": chunk.eof,
+                })
+            entries = await self._backend.list_agent_files(
+                resolved, normalized, recursive=bool(current.get("recursive", False)),
+                max_depth=depth, auth_headers=headers,
+            )
+            return FileEntries(tuple(entries))
+        except AgentFileError as exc:
+            raise AgentOSFileTransferError(str(exc), code=exc.error_code) from exc
+        finally:
+            if held is not None:
+                await self._agent_manager.release(held.key, expected_agent_id=held.info.agent_id)
+
+    async def _managed_file_business(
+        self, *, user_id: str, operation: str, path: str, content: bytes | None = None,
+        options: Mapping[str, Any] | None = None, agent_type: str | None = None,
+        session_id: str = "", instance_id: str | None = None,
+        auth_headers: Mapping[str, str] | None = None,
+    ) -> Any:
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, FileEntries, FileInput, FileRead, FileWritten, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        async def native(value):
+            return await self._managed_file_native(
+                value, user_id=user_id, agent_type=agent_type, session_id=session_id,
+                instance_id=instance_id, auth_headers=auth_headers,
+            )
+
+        result = await invoke_business(
+            "gateway.southbound_file",
+            FileInput(
+                BusinessContext(protocol="e2a", phase="southbound_file", principal_id=user_id,
+                                session_id=session_id or None),
+                operation, path, content, dict(options or {}),
+            ),
+            native,
+        )
+        if isinstance(result, Rejected):
+            raise AgentOSFileTransferError(result.message, code=result.code)
+        return result
+
     async def upload_container_file(
         self,
         *,
@@ -1398,28 +1516,27 @@ class ManagedRouter(SouthboundAgentClient):
         apply business upload admission; backend HTTP 413 is preserved as
         ``file_too_large``.
         """
-        normalized_path = normalize_agent_file_upload_path(
-            path, dir_prefix=dir_prefix, user_id=user_id
+        from agent_gateway.extensions_v2.business_models import FileWritten
+
+        result = await self._managed_file_business(
+            user_id=user_id, operation="upload", path=path, content=content,
+            options={"dir_prefix": dir_prefix}, agent_type=agent_type, session_id=session_id,
+            instance_id=instance_id, auth_headers=auth_headers,
         )
-        resolved_instance_id, held_runtime = await self._resolve_file_runtime(
-            user_id=user_id,
-            agent_type=agent_type,
-            session_id=session_id,
-            instance_id=instance_id,
-            acquire=True,
-        )
+        if not isinstance(result, FileWritten):
+            raise AgentOSFileTransferError("invalid upload result", code="INTERNAL_ERROR")
+        if not isinstance(result.path, str) or not result.path:
+            raise AgentOSFileTransferError("invalid upload result", code="INTERNAL_ERROR")
+        metadata = result.metadata
+        if not isinstance(metadata, Mapping) or not all(isinstance(key, str) for key in metadata):
+            raise AgentOSFileTransferError("invalid upload metadata", code="INTERNAL_ERROR")
         try:
-            return await self._backend.upload_agent_file(
-                resolved_instance_id,
-                normalized_path,
-                content,
-                auth_headers=build_auth_headers_from_mapping(auth_headers),
-            )
-        except AgentFileError as exc:
-            raise AgentOSFileTransferError(str(exc), code=exc.error_code) from exc
-        finally:
-            if held_runtime is not None:
-                await self._agent_manager.release(held_runtime.key, expected_agent_id=held_runtime.info.agent_id)
+            payload = dict(metadata)
+        except (TypeError, ValueError) as exc:
+            raise AgentOSFileTransferError("invalid upload metadata", code="INTERNAL_ERROR") from exc
+        # The authoritative written path wins over any metadata field of the same name.
+        payload["path"] = result.path
+        return payload
 
 
     async def download_container_file(
@@ -1435,27 +1552,22 @@ class ManagedRouter(SouthboundAgentClient):
         auth_headers: Mapping[str, str] | None = None,
     ) -> AgentFileDownloadChunk:
         """Download one chunk from the user's agent container."""
-        normalized_path = normalize_agent_file_download_path(path)
-        resolved_instance_id, held_runtime = await self._resolve_file_runtime(
-            user_id=user_id,
-            agent_type=agent_type,
-            session_id=session_id,
-            instance_id=instance_id,
-            acquire=True,
+        from agent_gateway.extensions_v2.business_models import FileRead
+
+        result = await self._managed_file_business(
+            user_id=user_id, operation="download", path=path,
+            options={"offset": offset, "limit": limit}, agent_type=agent_type, session_id=session_id,
+            instance_id=instance_id, auth_headers=auth_headers,
         )
+        if not isinstance(result, FileRead) or not isinstance(result.content, bytes):
+            raise AgentOSFileTransferError("invalid download result", code="INTERNAL_ERROR")
+        metadata = result.metadata
+        if not isinstance(metadata, Mapping) or not all(isinstance(key, str) for key in metadata):
+            raise AgentOSFileTransferError("invalid download metadata", code="INTERNAL_ERROR")
         try:
-            return await self._backend.download_agent_file(
-                resolved_instance_id,
-                normalized_path,
-                offset=max(int(offset), 0),
-                limit=max(int(limit), 1),
-                auth_headers=build_auth_headers_from_mapping(auth_headers),
-            )
-        except AgentFileError as exc:
-            raise AgentOSFileTransferError(str(exc), code=exc.error_code) from exc
-        finally:
-            if held_runtime is not None:
-                await self._agent_manager.release(held_runtime.key, expected_agent_id=held_runtime.info.agent_id)
+            return AgentFileDownloadChunk(data=result.content, **dict(metadata))
+        except (TypeError, ValueError) as exc:
+            raise AgentOSFileTransferError("invalid download metadata", code="INTERNAL_ERROR") from exc
 
 
     async def list_container_files(
@@ -1471,29 +1583,26 @@ class ManagedRouter(SouthboundAgentClient):
         auth_headers: Mapping[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """List files in a directory inside the user's agent container."""
-        if int(max_depth) < 0:
-            raise AgentOSFileTransferError("max_depth must be >= 0", code="BAD_REQUEST")
-        normalized_dir = normalize_agent_file_download_path(dir_path)
-        resolved_instance_id, held_runtime = await self._resolve_file_runtime(
-            user_id=user_id,
-            agent_type=agent_type,
-            session_id=session_id,
-            instance_id=instance_id,
-            acquire=True,
+        from agent_gateway.extensions_v2.business_models import FileEntries
+
+        result = await self._managed_file_business(
+            user_id=user_id, operation="list", path=dir_path,
+            options={"recursive": recursive, "max_depth": max_depth},
+            agent_type=agent_type, session_id=session_id, instance_id=instance_id,
+            auth_headers=auth_headers,
         )
+        if not isinstance(result, FileEntries):
+            raise AgentOSFileTransferError("invalid list result", code="INTERNAL_ERROR")
+        entries = result.entries
+        if not isinstance(entries, (list, tuple)) or not all(
+            isinstance(entry, Mapping) and all(isinstance(key, str) for key in entry)
+            for entry in entries
+        ):
+            raise AgentOSFileTransferError("invalid list result", code="INTERNAL_ERROR")
         try:
-            return await self._backend.list_agent_files(
-                resolved_instance_id,
-                normalized_dir,
-                recursive=bool(recursive),
-                max_depth=int(max_depth),
-                auth_headers=build_auth_headers_from_mapping(auth_headers),
-            )
-        except AgentFileError as exc:
-            raise AgentOSFileTransferError(str(exc), code=exc.error_code) from exc
-        finally:
-            if held_runtime is not None:
-                await self._agent_manager.release(held_runtime.key, expected_agent_id=held_runtime.info.agent_id)
+            return [dict(entry) for entry in entries]
+        except (TypeError, ValueError) as exc:
+            raise AgentOSFileTransferError("invalid list result", code="INTERNAL_ERROR") from exc
 
 
     async def mkdir_container_dir(
@@ -1818,6 +1927,44 @@ class ManagedRouter(SouthboundAgentClient):
         )
         return await self._managed_control.wait_until_running(instance_id, trace_id=poll_trace_id)
 
+    async def _consume_running_observation(
+        self, info: AgentInfo, consumer: str, *, trace_id: str = "",
+    ) -> dict[str, Any] | None:
+        """Return one readiness observation for a sandbox generation.
+
+        Only a registration observation may be reused by a later websocket
+        consumer: registration PATCHes the registry placement from the returned
+        instance dict, so it must always read fresh instance IPs instead of
+        inheriting a websocket observation. Callers receive a copy, so the
+        cached observation cannot be mutated. ``wait_until_running`` may resolve
+        without an instance dict; that value is passed through unchanged.
+        """
+        instance_id = str(info.sandbox_id or "").strip()
+        key = (instance_id, getattr(info, "agent_id", None))
+        observations = getattr(self, "_running_observations", None)
+        if observations is None:
+            observations = self._running_observations = {}
+        observation = observations.setdefault(key, _RunningObservation())
+        async with observation.lock:
+            reusable = (
+                consumer == "websocket"
+                and observation.info is not None
+                and "websocket" not in observation.consumers
+            )
+            if not reusable:
+                observation.info = None
+                observation.consumers.clear()
+                observation.info = await self._wait_environment_running(
+                    instance_id,
+                    user_id=str(info.user_id or ""),
+                    session_id=str(info.metadata.get("session_id") or ""),
+                    agent_type=str(info.agent_type or ""),
+                    trace_id=trace_id,
+                )
+            observation.consumers.add(consumer)
+            current = observation.info
+            return dict(current) if isinstance(current, Mapping) else current
+
     async def _get_ws_client(
         self, runtime: AgentRuntime, *, trace_id: str | None = None,
     ) -> WebSocketAgentServerClient:
@@ -1861,13 +2008,7 @@ class ManagedRouter(SouthboundAgentClient):
             else:
                 scope = bind_request_trace(current) if current is not None else nullcontext()
             with scope:
-                await self._wait_environment_running(
-                    instance_id,
-                    user_id=str(info.user_id or ""),
-                    session_id=str(info.metadata.get("session_id") or ""),
-                    agent_type=str(info.agent_type or ""),
-                    trace_id=trace_id or "",
-                )
+                await self._consume_running_observation(info, "websocket", trace_id=trace_id or "")
                 await validate_attempt()
                 return await self._connect_ws_until_ready(
                     instance_id=instance_id,
@@ -2143,6 +2284,86 @@ class ManagedRouter(SouthboundAgentClient):
             reason=reason,
         )
 
+    async def _resolve_business_target(self, envelope: E2AEnvelope) -> AgentRuntime:
+        from agent_gateway.extensions_v2.business_models import (
+            BusinessContext, CancelInput, Rejected, ResolvedTarget, TargetInput, TargetRef, TargetSpec,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        value = TargetInput(
+            context=BusinessContext(
+                protocol=str(envelope.channel or "e2a"), phase="southbound_target",
+                principal_id=self._extract_user_id(envelope),
+                session_id=envelope.session_id or None,
+            ),
+            purpose=envelope.method,
+            target=TargetSpec(transport="websocket"),
+        )
+        registry = {}
+        selected = None
+
+        async def native(current: TargetInput) -> ResolvedTarget | Rejected:
+            spec = current.target
+            if spec is not None and not isinstance(spec, TargetSpec):
+                return Rejected("INVALID_ARGUMENT", "target specification must be a TargetSpec")
+            if current.purpose != value.purpose or (
+                spec is not None and (
+                    spec.instance_id is not None or spec.service_url is not None
+                    or spec.transport not in (None, "websocket")
+                    or spec.credential_ref is not None or spec.attributes
+                )
+            ):
+                return Rejected("NOT_SUPPORTED", "managed routing only supports its scoped websocket target")
+            if not isinstance(current.create, bool):
+                return Rejected("INVALID_ARGUMENT", "creation policy must be boolean")
+            if current.create:
+                runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
+            else:
+                runtime = await self._agent_manager.get_agent(
+                    self._extract_user_id(envelope), self._extract_agent_type(envelope),
+                    key_values=self._agent_key_values(envelope.session_id), acquire=True,
+                )
+            if runtime is None or not runtime.is_ready():
+                # Neither resolver acquires a task for a runtime that is not
+                # READY, so an unready snapshot must not be released here.
+                return Rejected("NOT_FOUND", "no ready managed target exists")
+            reference = TargetRef(uuid.uuid4().hex)
+            description = TargetSpec(instance_id=runtime.info.sandbox_id, transport="websocket")
+            registry[reference.token] = (runtime, description)
+            return ResolvedTarget(description, reference)
+
+        async def cancel_native(current):
+            # The ops executor passes no timeout, so the AgentServer default applies.
+            result, _ = await self._send_cancel_native(current, envelope)
+            return result
+
+        # ``gateway.southbound_file`` stays unbound on purpose: container file
+        # access needs the HTTP route's upload admission and auth headers, which
+        # this envelope-scoped boundary does not carry.
+        try:
+            result = await invoke_business(
+                "gateway.southbound_target", value, native,
+                operations={
+                    "gateway.southbound_cancel": (CancelInput(value.context, source="managed_router"), cancel_native),
+                },
+            )
+            if isinstance(result, Rejected):
+                raise BusinessRejected(result.code, result.message)
+            if not isinstance(result, ResolvedTarget) or not isinstance(result.reference, TargetRef):
+                raise BusinessRejected("INVALID_ARGUMENT", "invalid managed target reference")
+            bound = registry.get(result.reference.token)
+            if bound is None:
+                raise BusinessRejected("FORBIDDEN", "target reference is not bound to this invocation")
+            if result.target != bound[1]:
+                raise BusinessRejected("NOT_SUPPORTED", "unregistered managed target specification")
+            selected = result.reference.token
+            return bound[0]
+        finally:
+            for reference, (runtime, _) in registry.items():
+                if reference != selected:
+                    await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+            registry.clear()
+
     async def _send_request_native(
         self,
         envelope: E2AEnvelope,
@@ -2158,14 +2379,7 @@ class ManagedRouter(SouthboundAgentClient):
         # chat.interrupt（含断连延迟 cancel）不得冷启动沙箱：没有就绪的
         # builtin 实例时直接视为成功 no-op，避免与断连清理竞态重建出孤儿沙箱。
         if self._is_cancel_method(envelope):
-            runtime = await self._agent_manager.get_agent(
-                self._extract_user_id(envelope),
-                self._extract_agent_type(envelope),
-                key_values={"session_id": envelope.session_id},
-                acquire=True,
-            )
-            if runtime is None or not runtime.is_ready():
-                return self._cancel_noop_response(envelope)
+            return await self._send_cancel_business(envelope, timeout=timeout)
         elif self._is_connection_cleanup_method(envelope):
             # webui.connection.closed 只清理已有 AgentServer 进程内的连接级视图；
             # 没有 READY 实例时直接成功 no-op，不得为清理通知冷启动新沙箱。
@@ -2182,7 +2396,14 @@ class ManagedRouter(SouthboundAgentClient):
                 return self._connection_closed_noop_response(envelope)
         else:
             try:
-                runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
+                runtime = await self._resolve_business_target(envelope)
+            except BusinessRejected as exc:
+                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+                return self._routing_error_response(envelope, exc.message, code=exc.code)
+            except AgentDeleted as exc:
+                error = f"agent instance unavailable: {exc}"
+                self._log_route("route.error", envelope, level=logging.WARNING, error=error)
+                return self._routing_error_response(envelope, error)
             except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
                 self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
                 return self._routing_error_response(envelope, str(exc))
@@ -2206,6 +2427,12 @@ class ManagedRouter(SouthboundAgentClient):
                     error=str(exc),
                 )
                 return self._routing_error_response(envelope, str(exc))
+            except AgentDeleted as exc:
+                error = f"agent instance unavailable: {exc}"
+                self._log_route(
+                    "route.error", envelope, runtime, level=logging.WARNING, error=error
+                )
+                return self._routing_error_response(envelope, error)
             except AgentApiError as exc:
                 # wait_until_running 确认实例不存在/停止（管理面删除沙箱、实例残留
                 # stopped 等）：不属于网络错误 token，但同为"沙箱不可用"的硬证据，
@@ -2396,7 +2623,16 @@ class ManagedRouter(SouthboundAgentClient):
     ) -> AsyncIterator[AgentResponseChunk]:
         await self._inject_external_cli_agents(envelope)
         try:
-            runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
+            runtime = await self._resolve_business_target(envelope)
+        except BusinessRejected as exc:
+            self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+            yield self._routing_error_chunk(envelope, exc.message, code=exc.code)
+            return
+        except AgentDeleted as exc:
+            error = f"agent instance unavailable: {exc}"
+            self._log_route("route.error", envelope, level=logging.WARNING, error=error)
+            yield self._routing_error_chunk(envelope, error)
+            return
         except (ValueError, AgentCreatingTimeout, AgentCreateFailed) as exc:
             self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
             yield self._routing_error_chunk(envelope, str(exc))
@@ -2422,6 +2658,13 @@ class ManagedRouter(SouthboundAgentClient):
                     error=str(exc),
                 )
                 yield self._routing_error_chunk(envelope, str(exc))
+                return
+            except AgentDeleted as exc:
+                error = f"agent instance unavailable: {exc}"
+                self._log_route(
+                    "route.error", envelope, runtime, level=logging.WARNING, error=error
+                )
+                yield self._routing_error_chunk(envelope, error)
                 return
             except AgentApiError as exc:
                 # wait_until_running 确认实例不存在/停止：同 send_request 分支，
@@ -2449,8 +2692,9 @@ class ManagedRouter(SouthboundAgentClient):
                 await self._sync_channel_config_for_runtime(runtime, ws_client)
             self._log_route("route.stream", envelope, runtime)
             try:
-                async for chunk in ws_client.send_request_stream(envelope):
-                    yield chunk
+                async with aclosing(ws_client.send_request_stream(envelope)) as stream:
+                    async for chunk in stream:
+                        yield chunk
             except Exception as exc:
                 if not _is_agent_network_error(exc):
                     raise
@@ -5255,6 +5499,7 @@ class ManagedRouter(SouthboundAgentClient):
         self, lifecycle: _SandboxLifecycle, agent_info: AgentInfo, best_effort_registry: bool,
     ) -> None:
         instance_id = str(agent_info.sandbox_id or "")
+        self._running_observations.pop((instance_id, getattr(agent_info, "agent_id", None)), None)
         self._web_ready_sandboxes = {
             key for key in self._web_ready_sandboxes if key[0] != instance_id
         }
@@ -5581,13 +5826,18 @@ class ManagedRouter(SouthboundAgentClient):
             sandbox_id = str(agent_info.sandbox_id or "").strip()
             trace_id = str(agent_info.metadata.get("trace_id") or "").strip()
             try:
-                instance_info = await self._wait_environment_running(
-                    sandbox_id,
-                    user_id=str(agent_info.user_id or ""),
-                    session_id=str(agent_info.metadata.get("session_id") or ""),
-                    agent_type=str(agent_info.agent_type or ""),
-                    trace_id=trace_id,
-                )
+                if _ws_readiness_required.get():
+                    instance_info = await self._consume_running_observation(
+                        agent_info, "registration", trace_id=trace_id,
+                    )
+                else:
+                    instance_info = await self._wait_environment_running(
+                        sandbox_id,
+                        user_id=str(agent_info.user_id or ""),
+                        session_id=str(agent_info.metadata.get("session_id") or ""),
+                        agent_type=str(agent_info.agent_type or ""),
+                        trace_id=trace_id,
+                    )
             except AgentApiError as exc:
                 if operation is not None:
                     outcome = "timeout" if isinstance(exc, AgentTimeoutError) else "failed"
@@ -5665,17 +5915,213 @@ class ManagedRouter(SouthboundAgentClient):
 
     @staticmethod
     def _extract_agent_type(envelope: E2AEnvelope) -> str:
-        raw = envelope.params.get("agent_type")
+        params = envelope.params if isinstance(envelope.params, Mapping) else {}
+        raw = params.get("agent_type")
         if raw is None:
-            raw = envelope.channel_context.get("agent_type")
+            channel_context = envelope.channel_context if isinstance(envelope.channel_context, Mapping) else {}
+            raw = channel_context.get("agent_type")
         try:
             return AgentRuntime.normalize_agent_type(raw)
         except ValueError as exc:
             raise UnsupportedAgentType(str(exc)) from exc
 
+    async def _send_cancel_native(self, value, envelope: E2AEnvelope, *, timeout: float | None = None):
+        """Run one managed cancellation against the user's ready sandbox.
+
+        ``value.source`` and ``value.request_id`` stay advisory: the wire
+        request keeps the envelope identity, so the response keeps the
+        envelope ``request_id``. The ops executor in ``_resolve_business_target``
+        calls this without a timeout, so the AgentServer default applies there.
+        """
+        from copy import deepcopy
+        from dataclasses import replace
+        from agent_gateway.extensions_v2.business_models import AlreadyTerminal, Cancelled, CancelNotFound, Rejected
+
+        source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
+        initial_run_id = source_params.get("run_id")
+        initial_reason = str(source_params.get("reason") or "")
+        if value.run_id != initial_run_id or value.reason != initial_reason:
+            # Only rewritten values are validated; untouched wire params keep
+            # the pre-event pass-through.
+            if value.run_id != initial_run_id and value.run_id is not None and not isinstance(value.run_id, str):
+                return Rejected("INVALID_ARGUMENT", "cancel run_id must be text"), None
+            if value.reason != initial_reason and not isinstance(value.reason, str):
+                return Rejected("INVALID_ARGUMENT", "cancel reason must be text"), None
+            params = deepcopy(source_params)
+            if value.run_id != initial_run_id:
+                if value.run_id is not None:
+                    params["run_id"] = value.run_id
+                else:
+                    params.pop("run_id", None)
+            if value.reason != initial_reason:
+                params["reason"] = value.reason
+            # The pinned context cannot change the session, so the envelope
+            # session and its params are not rewritten here.
+            current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value, params=params)
+        else:
+            current = replace(envelope, method=ReqMethod.CHAT_CANCEL.value)
+        runtime = await self._agent_manager.get_agent(
+            self._extract_user_id(current), self._extract_agent_type(current),
+            key_values={"session_id": current.session_id}, acquire=True,
+        )
+        if runtime is None:
+            return CancelNotFound(value.run_id), None
+        if not runtime.is_ready():
+            # get_agent only acquires a READY runtime, so an unready snapshot
+            # holds no task to release; the run is unavailable, not terminal.
+            return Rejected(_CANCEL_UNAVAILABLE_CODE, "agent instance is not ready"), None
+        try:
+            runtime.attach_to_envelope(current)
+            if not self._uses_websocket(runtime.info.agent_type):
+                return Rejected(
+                    "NOT_SUPPORTED",
+                    f"agent_type={runtime.info.agent_type} does not use websocket; "
+                    "use 3rdagent.switch / SSH",
+                ), None
+            try:
+                ws_client = await self._get_ws_client(runtime)
+            except ValueError as exc:
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=str(exc))
+                return Rejected("CANCEL_FAILED", str(exc)), None
+            except AgentDeleted as exc:
+                error = f"agent instance unavailable: {exc}"
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=error)
+                return Rejected("CANCEL_FAILED", error), None
+            except AgentApiError as exc:
+                error = f"agent instance unavailable: {exc}"
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=error)
+                await self._cleanup_agent_on_instance_unavailable(runtime, exc=exc)
+                return Rejected("CANCEL_FAILED", error), None
+            except Exception as exc:
+                if not _is_agent_network_error(exc):
+                    raise
+                error = f"agent server unreachable: {exc}"
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=error)
+                await self._cleanup_agent_on_network_failure(runtime, reason=type(exc).__name__)
+                return Rejected("CANCEL_FAILED", error), None
+            await self._sync_channel_config_for_runtime(runtime, ws_client)
+            self._log_route("route.unary", current, runtime)
+            try:
+                response = await ws_client.send_request(current, timeout=timeout)
+            except Exception as exc:
+                if not _is_agent_network_error(exc):
+                    self._log_route("route.error", current, runtime, level=logging.WARNING, error=str(exc))
+                    raise
+                error = f"agent server request failed: {exc}"
+                self._log_route("route.error", current, runtime, level=logging.WARNING, error=error)
+                await self._cleanup_agent_on_network_failure(runtime, reason=type(exc).__name__)
+                return Rejected("CANCEL_FAILED", error), None
+            payload = response.payload if isinstance(response.payload, dict) else {}
+            if not response.ok or payload.get("success") is False:
+                return Rejected(str(payload.get("code") or "CANCEL_REJECTED"),
+                                str(payload.get("error") or "cancel rejected")), response
+            if payload.get("already_terminal"):
+                return AlreadyTerminal(value.run_id), response
+            if payload.get("not_found"):
+                return CancelNotFound(value.run_id), response
+            return Cancelled(({"session_id": current.session_id, "run_id": value.run_id},)), response
+        finally:
+            await self._agent_manager.release(runtime.key, expected_agent_id=runtime.info.agent_id)
+
+    async def _send_cancel_business(self, envelope: E2AEnvelope, *, timeout: float | None = None) -> AgentResponse:
+        from agent_gateway.extensions_v2.business_models import (
+            AlreadyTerminal, BusinessContext, CancelInput, Cancelled, CancelNotFound, Rejected,
+        )
+        from agent_gateway.extensions_v2.business_runtime import invoke_business
+
+        response = None
+        native_result = None
+        native_called = False
+        native_error: BaseException | None = None
+
+        async def native(value):
+            nonlocal response, native_result, native_called, native_error
+            if native_called:
+                # ``ops.gateway.cancel`` bypasses the runtime result cache, so a
+                # second native call would send a second cancel to AgentServer
+                # and release the acquired runtime twice.
+                if native_error is not None:
+                    raise native_error
+                return native_result
+            native_called = True
+            try:
+                native_result, response = await self._send_cancel_native(value, envelope, timeout=timeout)
+            except BaseException as exc:
+                native_error = exc
+                raise
+            native_error = None
+            return native_result
+
+        source_params = dict(envelope.params) if isinstance(envelope.params, Mapping) else {}
+        value = CancelInput(
+            BusinessContext(
+                protocol="e2a", phase="southbound_cancel",
+                principal_id=str(envelope.user_id or "").strip() or None,
+                session_id=envelope.session_id,
+                attributes={key: source_params[key] for key in _CANCEL_OPERATION_PARAMS if key in source_params},
+            ),
+            source="managed_router", run_id=source_params.get("run_id"),
+            request_id=str(envelope.request_id or ""), reason=str(source_params.get("reason") or ""),
+        )
+        if self._is_cancel_intent(envelope):
+            result = await invoke_business("gateway.southbound_cancel", value, native)
+        else:
+            # Pause, resume, supplement and organization stop reuse
+            # chat.interrupt with their own operation params: they never
+            # become a cancel event and keep the plain native path.
+            result = await native(value)
+        if response is not None:
+            # The cancel already reached AgentServer: a handler that returns
+            # after next_handler must not turn an applied cancel into a
+            # "not cancelled" answer.
+            return response
+        reply = self._cancel_noop_response(envelope)
+        if isinstance(result, Rejected):
+            if result is native_result:
+                if result.code == _CANCEL_UNAVAILABLE_CODE:
+                    # An unready instance holds no request to send: keep the
+                    # original no-op answer instead of claiming a terminal run.
+                    return reply
+                return self._routing_error_response(envelope, result.message)
+            return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
+                                 ok=False, payload={"code": result.code, "error": result.message})
+        if result is native_result:
+            # 没有就绪实例：原生取消没有可发出的请求，保持原有的 no-op 成功响应，
+            # 不额外通告 not_found。
+            return reply
+        if isinstance(result, AlreadyTerminal):
+            reply.payload["already_terminal"] = True
+        elif isinstance(result, CancelNotFound):
+            reply.payload["not_found"] = True
+        elif isinstance(result, Cancelled):
+            targets = result.targets
+            if not isinstance(targets, (list, tuple)) or not all(
+                isinstance(target, Mapping) for target in targets
+            ):
+                return AgentResponse(request_id=str(envelope.request_id or ""),
+                                     channel_id=str(envelope.channel or ""), ok=False,
+                                     payload={"code": "INVALID_ARGUMENT", "error": "invalid cancel targets"})
+            reply.payload["cancelled_runs"] = [dict(target) for target in targets]
+        return reply
+
     @staticmethod
     def _is_cancel_method(envelope: E2AEnvelope) -> bool:
         return str(envelope.method or "") == ReqMethod.CHAT_CANCEL.value
+
+    @staticmethod
+    def _is_cancel_intent(envelope: E2AEnvelope) -> bool:
+        """Only a plain cancel request may enter ``gateway.southbound_cancel``.
+
+        Pause, resume, supplement and organization stop reuse the same
+        chat.interrupt protocol and keep their own operation params.
+        """
+        params = envelope.params if isinstance(envelope.params, Mapping) else {}
+        if params.get("organization_owner_stop") is True or params.get("organization_stop") is True:
+            return False
+        intent = params.get("intent")
+        if intent is None:
+            return True
+        return isinstance(intent, str) and intent.strip().lower() == "cancel"
 
     @staticmethod
     def _is_connection_cleanup_method(envelope: E2AEnvelope) -> bool:
@@ -5707,23 +6153,33 @@ class ManagedRouter(SouthboundAgentClient):
     def _routing_error_response(
         envelope: E2AEnvelope,
         message: str,
+        *,
+        code: str | None = None,
     ) -> AgentResponse:
+        payload: dict[str, Any] = {"error": message}
+        if code:
+            payload["code"] = code
         return AgentResponse(
             request_id=str(envelope.request_id or ""),
             channel_id=str(envelope.channel or ""),
             ok=False,
-            payload={"error": message},
+            payload=payload,
         )
 
     @staticmethod
     def _routing_error_chunk(
         envelope: E2AEnvelope,
         message: str,
+        *,
+        code: str | None = None,
     ) -> AgentResponseChunk:
+        payload: dict[str, Any] = {"error": message}
+        if code:
+            payload["code"] = code
         return AgentResponseChunk(
             request_id=str(envelope.request_id or ""),
             channel_id=str(envelope.channel or ""),
-            payload={"error": message},
+            payload=payload,
             is_complete=True,
         )
 

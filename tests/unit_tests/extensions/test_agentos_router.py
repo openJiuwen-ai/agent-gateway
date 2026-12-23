@@ -455,9 +455,9 @@ async def test_swarm_request_creates_builtin_supervisor_runtime() -> None:
         "ws://adx.test:8888/agent/ws"
         f"?target=urn%3Aadx%3Ainstance%3Asbx-1&port={fixed_port}"
     ]
-    # WS 连前 wait running；后台注册再 wait 一次，把 placeholder address
-    # PATCH 成 Environment/jiuwenbox 的实际 node/sandbox IP。
-    assert backend.wait_running_calls == ["sbx-1", "sbx-1"]
+    # WS 连前 wait running；后台注册先完成 readiness 观察，websocket 消费者单向复用
+    # 该观察，把 placeholder address PATCH 成 Environment/jiuwenbox 的实际 node/sandbox IP。
+    assert backend.wait_running_calls == ["sbx-1"]
     assert registry.updated_instances == [
         {
             "service_id": instance_service_id("u1", "jiuwenswarm"),

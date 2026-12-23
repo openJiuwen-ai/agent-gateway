@@ -492,6 +492,7 @@ async def test_message_finishes_before_background_registry_and_create(setup_rout
     assert create.context.trace_id == root.span.get_span_context().trace_id
     assert create.attributes['gateway.outcome'] == ('failed' if fail else 'success')
     assert registry.patches == (0 if fail == 'post' else 1)
+    # WS 连前先 wait running；后台注册不复用 websocket 的观察，必须再读一次实例 IP。
     assert backend.waits == (1 if fail == 'post' else 2)
 
 
