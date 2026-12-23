@@ -952,6 +952,78 @@ async def test_webui_connection_closed_skips_non_ready_runtime(status: AgentStat
     await client.shutdown()
 
 
+def _cron_sessions_delete_envelope() -> E2AEnvelope:
+    return E2AEnvelope(
+        request_id="req-cron-sessions",
+        channel="__cron__",
+        user_id="u1",
+        session_id=None,
+        method=ReqMethod.CRON_SESSIONS_DELETE.value,
+        params={"cron_id": "job-1"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_does_not_cold_start_when_no_runtime() -> None:
+    """cron.sessions.delete 在没有就绪实例时不得冷启动沙箱（no-op 成功）。
+
+    A deleted account has no sandbox to hold any session. Starting one just to
+    be told there is nothing to delete would bring the sandbox back.
+    """
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert response.payload == {"status": "noop", "results": [], "failed_count": 0}
+    assert backend.create_calls == 0
+    assert await agent_manager.list_user_agents("u1") == []
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_forwards_to_ready_runtime() -> None:
+    """cron.sessions.delete 在已有 READY builtin 时正常转发，不额外建沙箱。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert backend.create_calls == 1
+    assert backend.send_calls == 2
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [AgentStatus.CREATING, AgentStatus.FAILED])
+async def test_cron_sessions_delete_skips_non_ready_runtime(status: AgentStatus) -> None:
+    """删除会话遇到未就绪实例时不等待、不新建，直接 no-op 成功。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager()
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+    agents = await agent_manager.list_user_agents("u1")
+    assert len(agents) == 1
+    agent_manager._runtimes[agents[0].key].info.status = status
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert response.ok
+    assert response.payload == {"status": "noop", "results": [], "failed_count": 0}
+    assert backend.create_calls == 1
+    assert backend.send_calls == 1
+    await client.shutdown()
+
+
 def test_resolve_agent_workspace_requires_existing_writable_dir(tmp_path) -> None:
     workspace_root = tmp_path / "ws"
     alice = workspace_root / "alice"

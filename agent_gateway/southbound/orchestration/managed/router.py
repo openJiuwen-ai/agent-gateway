@@ -2166,9 +2166,10 @@ class ManagedRouter(SouthboundAgentClient):
             )
             if runtime is None or not runtime.is_ready():
                 return self._cancel_noop_response(envelope)
-        elif self._is_connection_cleanup_method(envelope):
-            # webui.connection.closed 只清理已有 AgentServer 进程内的连接级视图；
-            # 没有 READY 实例时直接成功 no-op，不得为清理通知冷启动新沙箱。
+        elif self._is_cleanup_only_method(envelope):
+            # webui.connection.closed 和 cron.sessions.delete 只清理已有 AgentServer
+            # 进程内的东西（连接级视图、定时任务的会话）；没有 READY 实例时直接成功
+            # no-op，不得为清理请求冷启动新沙箱，否则刚释放的沙箱会被重建。
             try:
                 runtime = await self._agent_manager.get_agent(
                     self._extract_user_id(envelope),
@@ -2177,9 +2178,9 @@ class ManagedRouter(SouthboundAgentClient):
                     acquire=True,
                 )
             except ValueError:
-                return self._connection_closed_noop_response(envelope)
+                return self._nothing_to_clean_response(envelope)
             if runtime is None or not runtime.is_ready():
-                return self._connection_closed_noop_response(envelope)
+                return self._nothing_to_clean_response(envelope)
         else:
             try:
                 runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
@@ -5678,16 +5679,25 @@ class ManagedRouter(SouthboundAgentClient):
         return str(envelope.method or "") == ReqMethod.CHAT_CANCEL.value
 
     @staticmethod
-    def _is_connection_cleanup_method(envelope: E2AEnvelope) -> bool:
-        return str(envelope.method or "") == ReqMethod.WEBUI_CONNECTION_CLOSED.value
+    def _is_cleanup_only_method(envelope: E2AEnvelope) -> bool:
+        # Both only act on what an existing AgentServer holds: the view of a
+        # connection that is gone, and the sessions of a cron job.
+        return str(envelope.method or "") in (
+            ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+            ReqMethod.CRON_SESSIONS_DELETE.value,
+        )
 
     @staticmethod
-    def _connection_closed_noop_response(envelope: E2AEnvelope) -> AgentResponse:
+    def _nothing_to_clean_response(envelope: E2AEnvelope) -> AgentResponse:
+        payload: dict[str, Any] = {"status": "closed"}
+        if str(envelope.method or "") == ReqMethod.CRON_SESSIONS_DELETE.value:
+            # What the scheduler reads from it: no session was listed, none failed.
+            payload = {"status": "noop", "results": [], "failed_count": 0}
         return AgentResponse(
             request_id=str(envelope.request_id or ""),
             channel_id=str(envelope.channel or ""),
             ok=True,
-            payload={"status": "closed"},
+            payload=payload,
         )
 
     @staticmethod
