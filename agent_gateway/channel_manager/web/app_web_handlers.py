@@ -2245,16 +2245,16 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
 
     from e2a.message import EventType, Message
 
-    from agent_gateway.application.client_policies import select_web_handler_policies
+    from agent_gateway.application.client_policies import select_web_handler_policies_from_client
 
     # A mutable legacy reference can be filled after handler registration.
     # Normal application assembly injects a fixed policy for the bound client.
     fixed_policies = bind.handler_policies
     if fixed_policies is None and not isinstance(agent_client, dict):
-        fixed_policies = select_web_handler_policies(agent_client)
+        fixed_policies = select_web_handler_policies_from_client(agent_client)
 
     def policies(client: Any) -> WebHandlerPolicies:
-        return fixed_policies if fixed_policies is not None else select_web_handler_policies(client)
+        return fixed_policies if fixed_policies is not None else select_web_handler_policies_from_client(client)
 
     def _config_use_local_handler(resolved_client: Any, *, enterprise: bool | None = None) -> bool:
         from agent_gateway.enterprise import is_enterprise
