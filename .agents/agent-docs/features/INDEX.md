@@ -238,6 +238,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [F_20261222_2113_template-create-share](F_20261222_2113_template-create-share.md) | F | 14 个企业模板服务共用 create 落库外壳 | mingo007 | 无独立 D：同构 create 流程去重，保留校验顺序、模块内取仓库、落库语义与返回形状；创建日志按检视意见使用仓库名。 |
 | [F_20261222_2216_quota-policy-tx-share](F_20261222_2216_quota-policy-tx-share.md) | F | 团队配额与 swarmflow 策略语句共用执行骨架 | mingo007 | 无独立 D：同包内两个服务的同构事务骨架去重，方法签名、SQL 与异常语义不变，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-enterprise-config-effective"></a>

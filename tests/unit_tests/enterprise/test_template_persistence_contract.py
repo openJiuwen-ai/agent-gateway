@@ -1,15 +1,18 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""企业模板共享落库原语（get / upsert / update / delete）的契约测试。
+"""企业模板共享落库原语（get / upsert / update / delete / create 外壳）的契约测试。
 
 覆盖 ``core/template/persistence.py`` 本身，以及 14 个模板模块的行建模函数
 配合共享 upsert 后的真实落库行为：主键归一化、库内 created_at 优先、
 updated_at 取本次落库时间；update 侧覆盖共享更新骨架的读行、模块归一化、
-空更新守卫与返回形状。
+空更新守卫与返回形状；create 侧覆盖共享外壳的落库、返回与日志文案，
+以及各模块在委托前自行完成的入参校验。
 """
 
 from __future__ import annotations
 
+import copy
+import logging
 from datetime import datetime, timezone
 from types import ModuleType
 from typing import Any
@@ -252,6 +255,91 @@ UPDATE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
 )
 
 _UPDATE_CASE_IDS = [module.__name__.rsplit(".", 1)[-1] for module, *_ in UPDATE_CASES]
+
+# 服务层 create 共享外壳的接线契约：(module, 服务类名, 校验错误中的模板集合名)
+CREATE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
+    (a2ui_template, "A2UITemplateService", "a2ui_templates"),
+    (
+        advanced_config_template,
+        "AdvancedConfigTemplateService",
+        "advanced_config_templates",
+    ),
+    (agent_template, "AgentTemplateService", "agent_templates"),
+    (embedding_template, "EmbeddingTemplateService", "embedding_templates"),
+    (
+        execution_guard_template,
+        "ExecutionGuardTemplateService",
+        "execution_guard_templates",
+    ),
+    (
+        expert_package_template,
+        "ExpertPackageTemplateService",
+        "expert_package_templates",
+    ),
+    (
+        extension_config_template,
+        "ExtensionConfigTemplateService",
+        "extension_config_templates",
+    ),
+    (mcp_template, "McpTemplateService", "mcp_templates"),
+    (model_template, "ModelTemplateService", "model_templates"),
+    (permissions_template, "PermissionsTemplateService", "permissions_templates"),
+    (react_template, "ReactTemplateService", "react_templates"),
+    (
+        recommendation_template,
+        "RecommendationTemplateService",
+        "recommendation_templates",
+    ),
+    (
+        skill_prebuilt_template,
+        "SkillPrebuiltTemplateService",
+        "skill_prebuilt_templates",
+    ),
+    (source_config_template, "SourceConfigTemplateService", "source_config_templates"),
+)
+
+_CREATE_CASE_IDS = [module.__name__.rsplit(".", 1)[-1] for module, *_ in CREATE_CASES]
+
+_TEMPLATE_BY_MODULE = {
+    module: (builder_name, template, template_id, template_name)
+    for module, builder_name, template, template_id, template_name in TEMPLATE_CASES
+}
+
+# 委托共享外壳前自行校验 body / template_id + template_name 的模块
+_BODY_REQUIRED_CASES = tuple(
+    case
+    for case in CREATE_CASES
+    if case[0] in {execution_guard_template, permissions_template, react_template}
+)
+_NAME_REQUIRED_CASES = tuple(
+    case
+    for case in CREATE_CASES
+    if case[0] in {a2ui_template, advanced_config_template, recommendation_template}
+)
+
+
+def _case_ids(cases: tuple[tuple[ModuleType, str, str], ...]) -> list[str]:
+    return [module.__name__.rsplit(".", 1)[-1] for module, *_ in cases]
+
+
+def _patch_module_repo(
+    module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    repo: AsyncMock,
+) -> list[str]:
+    """模块内取仓库的接缝保持不变：记录被请求的表名并返回假仓库。"""
+    requested: list[str] = []
+
+    def _require(table: str) -> AsyncMock:
+        requested.append(table)
+        return repo
+
+    monkeypatch.setattr(module, "require_enterprise_repository", _require)
+    return requested
+
+
+def _without(template: dict[str, Any], key: str) -> dict[str, Any]:
+    return {name: value for name, value in template.items() if name != key}
 
 
 def _row_builder(now: datetime) -> dict[str, object]:
@@ -681,4 +769,189 @@ async def test_module_update_returns_none_when_row_missing(
     )
 
     assert await getattr(module, update_name)(repo, "tpl-1", request) is None
+    repo.update.assert_not_awaited()
+
+
+def _demo_build_row(template: dict[str, Any], *, now: datetime) -> dict[str, Any]:
+    return {
+        "template_id": "tpl-1",
+        "template_name": template["template_name"],
+        "created_at": now,
+        "updated_at": now,
+    }
+
+
+@pytest.mark.asyncio
+async def test_create_via_service_creates_row_and_logs_store_name(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(persistence, "utc_now", lambda: _FIRST)
+    monkeypatch.setattr(
+        persistence,
+        "require_enterprise_repository",
+        lambda table: pytest.fail("共享外壳不应自行取仓库"),
+    )
+    repo = AsyncMock(store_name="demo_template")
+    repo.get.return_value = None
+    logger = logging.getLogger("template.create.contract")
+
+    with caplog.at_level(logging.INFO, logger=logger.name):
+        result = await persistence.create_template_via_service(
+            repo,
+            {"template_id": "  tpl-1  ", "template_name": "tpl"},
+            build_row=_demo_build_row,
+            logger=logger,
+        )
+
+    assert result == {"template_id": "tpl-1"}
+    repo.get.assert_awaited_once_with(template_id="tpl-1")
+    repo.create.assert_awaited_once_with(
+        {
+            "template_id": "tpl-1",
+            "template_name": "tpl",
+            "created_at": _FIRST,
+            "updated_at": _FIRST,
+        }
+    )
+    assert [
+        record.getMessage() for record in caplog.records if record.name == logger.name
+    ] == ["[ManagerConfigReceiver] demo_template create template_id=tpl-1"]
+
+
+@pytest.mark.asyncio
+async def test_create_via_service_updates_existing_row_preserving_created_at(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stamps = iter([_FIRST, _SECOND])
+    monkeypatch.setattr(persistence, "utc_now", lambda: next(stamps))
+    repo = AsyncMock(store_name="demo_template")
+    repo.get.return_value = {
+        "template_id": "tpl-1",
+        "created_at": _EXISTING_CREATED_AT,
+    }
+
+    result = await persistence.create_template_via_service(
+        repo,
+        {"template_id": "tpl-1", "template_name": "tpl"},
+        build_row=_demo_build_row,
+        logger=logging.getLogger("template.create.contract"),
+    )
+
+    repo.create.assert_not_awaited()
+    match, updates = repo.update.await_args.args
+    assert match == {"template_id": "tpl-1"}
+    assert "template_id" not in updates
+    assert updates["template_name"] == "tpl"
+    assert updates["created_at"] == _EXISTING_CREATED_AT_DT
+    assert updates["updated_at"] == _SECOND
+    assert result == {"template_id": "tpl-1"}
+
+
+@pytest.mark.parametrize("module,service_name,_kind", CREATE_CASES, ids=_CREATE_CASE_IDS)
+@pytest.mark.asyncio
+async def test_service_create_persists_row_through_shared_shell(
+    module: ModuleType,
+    service_name: str,
+    _kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _builder_name, template, template_id, template_name = _TEMPLATE_BY_MODULE[module]
+    monkeypatch.setattr(persistence, "utc_now", lambda: _FIRST)
+    repo = AsyncMock(store_name=module._TABLE)
+    repo.get.return_value = None
+    requested = _patch_module_repo(module, monkeypatch, repo)
+    service = getattr(module, service_name)()
+
+    with caplog.at_level(logging.INFO, logger=module.logger.name):
+        result = await service.create(copy.deepcopy(template))
+
+    assert requested == [module._TABLE]
+    assert result == {"template_id": template_id}
+    repo.update.assert_not_awaited()
+    row = repo.create.await_args.args[0]
+    assert row["template_id"] == template_id
+    assert row["template_name"] == template_name
+    assert row["created_at"] == _FIRST
+    assert row["updated_at"] == _FIRST
+    assert [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == module.logger.name
+    ] == [f"[ManagerConfigReceiver] {module._TABLE} create template_id={template_id}"]
+
+
+@pytest.mark.parametrize("module,service_name,kind", CREATE_CASES, ids=_CREATE_CASE_IDS)
+@pytest.mark.asyncio
+async def test_service_create_rejects_non_dict_before_touching_repository(
+    module: ModuleType,
+    service_name: str,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = AsyncMock()
+    requested = _patch_module_repo(module, monkeypatch, repo)
+    service = getattr(module, service_name)()
+
+    with pytest.raises(ValueError, match=f"{kind}.create requires template object"):
+        await service.create("not-a-dict")
+
+    assert requested == []
+    repo.get.assert_not_awaited()
+    repo.create.assert_not_awaited()
+    repo.update.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "module,service_name,kind",
+    _BODY_REQUIRED_CASES,
+    ids=_case_ids(_BODY_REQUIRED_CASES),
+)
+@pytest.mark.asyncio
+async def test_service_create_requires_body_before_touching_repository(
+    module: ModuleType,
+    service_name: str,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _builder_name, template, _template_id, _template_name = _TEMPLATE_BY_MODULE[module]
+    repo = AsyncMock()
+    requested = _patch_module_repo(module, monkeypatch, repo)
+    service = getattr(module, service_name)()
+
+    with pytest.raises(ValueError, match=f"{kind}.create requires body object"):
+        await service.create(_without(template, "body"))
+
+    assert requested == []
+    repo.get.assert_not_awaited()
+    repo.create.assert_not_awaited()
+    repo.update.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "module,service_name,kind",
+    _NAME_REQUIRED_CASES,
+    ids=_case_ids(_NAME_REQUIRED_CASES),
+)
+@pytest.mark.asyncio
+async def test_service_create_requires_id_and_name_before_touching_repository(
+    module: ModuleType,
+    service_name: str,
+    kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _builder_name, template, _template_id, _template_name = _TEMPLATE_BY_MODULE[module]
+    repo = AsyncMock()
+    requested = _patch_module_repo(module, monkeypatch, repo)
+    service = getattr(module, service_name)()
+
+    with pytest.raises(ValueError, match=f"{kind}.create requires template_id"):
+        await service.create(_without(template, "template_id"))
+    with pytest.raises(ValueError, match=f"{kind}.create requires template_name"):
+        await service.create(_without(template, "template_name"))
+
+    assert requested == []
+    repo.get.assert_not_awaited()
+    repo.create.assert_not_awaited()
     repo.update.assert_not_awaited()
