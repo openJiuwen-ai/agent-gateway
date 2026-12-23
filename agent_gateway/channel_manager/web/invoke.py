@@ -199,6 +199,10 @@ async def _invoke_handler(
 from agent_gateway.enterprise.capabilities.skill_upload.guard import (  # noqa: E402
     enterprise_skill_upload_denial,
 )
+from agent_gateway.enterprise.capabilities.experts.upload_guard import (  # noqa: E402
+    enterprise_expert_upload_denial,
+    inject_expert_upload_skill_flag,
+)
 
 
 async def dispatch_web_request(
@@ -272,6 +276,38 @@ async def dispatch_web_request(
             outbound, request_id, ok=False, error=error, code=code,
         )
         return
+
+    denial = await enterprise_expert_upload_denial(
+        method=method,
+        params=params,
+        authorization=authorization,
+        cluster_id=cluster_id,
+        agent_template_id=agent_template_id,
+    )
+    if denial is not None:
+        error, code = denial
+        logger.warning(
+            "[WebChannel] expert upload denied method=%s request_id=%s code=%s",
+            method,
+            request_id,
+            code,
+        )
+        await channel.send_response(
+            outbound, request_id, ok=False, error=error, code=code,
+        )
+        return
+    if method == "assets.import":
+        metadata = await inject_expert_upload_skill_flag(
+            metadata if isinstance(metadata, dict) else {},
+            method=method,
+            authorization=authorization,
+            cluster_id=cluster_id,
+            agent_template_id=agent_template_id,
+        )
+        if isinstance(user_message.metadata, dict):
+            user_message.metadata.update(metadata)
+        else:
+            user_message.metadata = metadata
 
     denial = await enterprise_slash_command_denial(
         method=method,

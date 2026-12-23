@@ -57,6 +57,13 @@ def test_personal_edition_hides_asset_transfer_http(mapped_mod: ModuleType) -> N
     assert "assets.import" not in personal
     assert "assets.export" in enterprise
     assert "assets.import" in enterprise
+    assert "assets.stage_url" not in personal
+    assert "assets.stage_url" in enterprise
+    assert "agent_templates.create" in enterprise
+    assert "agent_templates.update" in enterprise
+    assert "agent_templates.delete" in enterprise
+    assert "agent_groups.import_local" not in enterprise
+    assert "agent_templates.import_local" not in enterprise
 
 
 def test_register_http_routes_personal_skips_core(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3783,6 +3783,31 @@ class WebChannel(BaseWsChannel):
                 await self.send_response(ws, req_id, ok=False, error=error, code=code)
                 return
 
+        from agent_gateway.enterprise.capabilities.experts.upload_guard import (
+            GUARDED_METHODS as EXPERT_UPLOAD_METHODS,
+            enterprise_expert_upload_denial,
+        )
+
+        if method in EXPERT_UPLOAD_METHODS:
+            denial = await enterprise_expert_upload_denial(
+                method=method,
+                params=params,
+                authorization=_ws_authorization(ws),
+                cluster_id=_ws_cluster_id(ws) or None,
+                agent_template_id=(
+                    getattr(ws, "_web_agent_identity", None) or {}
+                ).get("agent_template_id"),
+            )
+            if denial is not None:
+                error, code = denial
+                logger.warning(
+                    "[WebChannel] expert upload denied via ws request_id=%s code=%s",
+                    req_id,
+                    code,
+                )
+                await self.send_response(ws, req_id, ok=False, error=error, code=code)
+                return
+
         from agent_gateway.channel_manager.web.invoke import (
             is_enterprise_write_forbidden,
         )

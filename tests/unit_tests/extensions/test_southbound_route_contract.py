@@ -97,6 +97,10 @@ _GATEWAY_ONLY: dict[str, str] = {
         "统一资产导入：AgentServer 已提供 POST /assets/import；"
         "协议包尚未登记，Gateway 先行对齐南向 path"
     ),
+    "assets.stage_url": (
+        "企业版资产 OBS 暂存：AgentServer 已提供 POST /assets/actions/stage-url；"
+        "协议包尚未登记，Gateway 先行对齐南向 path"
+    ),
     "command.compact.status": (
         "企业版 Web /compact 异步状态查询：AgentServer 已登记 "
         "GET /sessions/{session_id}/commands/compact/{operation_id}；"

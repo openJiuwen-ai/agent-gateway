@@ -1022,6 +1022,7 @@ _MCP_ROUTES: tuple[WebHttpMappedRoute, ...] = (
 _ENTERPRISE_HTTP_ONLY_ASSET_METHODS = frozenset({
     "assets.export",
     "assets.import",
+    "assets.stage_url",
 })
 _ASSET_TRANSFER_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     WebHttpMappedRoute(
@@ -1032,6 +1033,11 @@ _ASSET_TRANSFER_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     WebHttpMappedRoute(
         "POST", "/assets/import", "assets.import",
         "assets", "从受控暂存导入资产包",
+        accept_body=True,
+    ),
+    WebHttpMappedRoute(
+        "POST", "/assets/actions/stage-url", "assets.stage_url",
+        "assets", "从本租户 OBS URL 暂存资产包",
         accept_body=True,
     ),
 )
