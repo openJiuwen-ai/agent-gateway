@@ -4000,6 +4000,12 @@ class WebChannel(BaseWsChannel):
 
         payload = self._attach_automation_metadata(payload, msg)
 
+        # Session-live delivery uses this serializer instead of _build_event_payload.
+        # Status frames need the chat request_id; the live SSE id is the subscription.
+        missing_request_id = "request_id" not in payload and getattr(msg, "id", None)
+        if event_name == "chat.processing_status" and missing_request_id:
+            payload["request_id"] = msg.id
+
         agent_ref = getattr(msg, "agent_ref", None)
         if agent_ref:
             payload["agent_ref"] = agent_ref if isinstance(agent_ref, dict) else {
