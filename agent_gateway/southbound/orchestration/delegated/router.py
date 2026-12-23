@@ -66,6 +66,12 @@ _ROUTELESS_METHODS = frozenset(
 )
 
 
+def _mark_undispatched(envelope: E2AEnvelope, error: BaseException) -> None:
+    # Only AG-UI can release a pending run on this signal. Never mark a reroute.
+    if envelope.channel == "ag-ui":
+        setattr(error, "_gateway_undispatched_request_id", envelope.request_id)
+
+
 def _first_text(*values: Any) -> str:
     for value in values:
         if value is None:
@@ -702,7 +708,11 @@ class DelegatedRouter(SouthboundAgentClient):
         self, envelope: E2AEnvelope
     ) -> AsyncIterator[AgentResponseChunk]:
         self._ensure_connected()
-        authorized_identity = await self._authorize(envelope)
+        try:
+            authorized_identity = await self._authorize(envelope)
+        except asyncio.CancelledError as exc:
+            _mark_undispatched(envelope, exc)
+            raise
         if _is_heartbeat_envelope(envelope):
             yield AgentResponseChunk(
                 request_id=str(envelope.request_id or ""),
@@ -723,13 +733,17 @@ class DelegatedRouter(SouthboundAgentClient):
         session_id, group_id, bot_id, request_id, user_id = identity_from_envelope(
             envelope, authorized_identity=authorized_identity,
         )
-        base_url, route_id = await self._route_with_retry(
-            session_id=session_id,
-            group_id=group_id,
-            bot_id=bot_id,
-            request_id=request_id,
-            user_id=user_id,
-        )
+        try:
+            base_url, route_id = await self._route_with_retry(
+                session_id=session_id,
+                group_id=group_id,
+                bot_id=bot_id,
+                request_id=request_id,
+                user_id=user_id,
+            )
+        except (Exception, asyncio.CancelledError) as exc:
+            _mark_undispatched(envelope, exc)
+            raise
         yielded = 0
         try:
             async for chunk in self._stream_with_touch(
