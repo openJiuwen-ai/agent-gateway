@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Transport-level Web request identity helpers.
+"""Transport-level request and connection identity helpers.
 
 分层约定（企业版与个人版共用同一结构，按字段必填性区分）：
 
@@ -39,9 +39,8 @@
    写空串），避免匿名请求凭一个泄露的会话 id 就能让 Gateway 用别人的模型凭据
    发起调用；WS 沿用握手既有口径。
 
-实现已收口到 ``e2a.identity``（gateway 与 AgentServer 共用的
-唯一来源）；本模块只 re-export 并保留 gateway 本地 handler 的
-``merge_routing_into_params`` 适配。
+路由身份规则由 Gateway 与 AgentServer 共用的 ``e2a.identity`` 提供；
+本模块保留 Gateway 的连接身份读取、入口投影与本地 handler 适配。
 """
 
 from __future__ import annotations
@@ -78,13 +77,22 @@ AGENT_IDENTITY_FIELDS = (
 )
 
 
-def _identity_value(value: Any) -> str | None:
-    if isinstance(value, (list, tuple)):
-        value = value[0] if value else None
+def _identity_text(value: Any) -> str | None:
     if value is None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def read_gateway_user_id(ws: Any) -> str | None:
+    """读取 TUI/ACP 握手绑定的用户身份，去掉首尾空白，缺失或空白时返回 None。"""
+    return _identity_text(getattr(ws, "_gateway_user_id", None))
+
+
+def _identity_value(value: Any) -> str | None:
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else None
+    return _identity_text(value)
 
 
 def _pick_field(mapping: Mapping[str, Any], field: str) -> str | None:
@@ -304,6 +312,7 @@ __all__ = (
     "parse_cookie_value",
     "read_agent_identity",
     "read_cookie_value",
+    "read_gateway_user_id",
     "read_header_value",
     "resolve_auth_session",
     "strip_optional_quotes",

@@ -128,6 +128,28 @@ def _mark_deferred_session(channel, session_id: str, *, marked_at: float | None 
 
 
 @pytest.mark.asyncio
+async def test_session_event_snapshots_only_open_websockets(monkeypatch):
+    channel = make_web_channel()
+    live = _FakePeer("live")
+    closed = _FakePeer("closed")
+    closed.closed = True
+    _register_session_peer(channel, live, "session")
+    _register_session_peer(channel, live, "session", "second-key")
+    _register_session_peer(channel, closed, "session")
+    _register_session_peer(channel, _FakePeer("other"), "elsewhere")
+    channel.delivery.register(_FakeHttpOutbound("http-1", "session"))
+    sent = []
+
+    async def send_event(ws, event, payload):
+        sent.append((ws, event, payload))
+        _register_session_peer(channel, _FakePeer("late"), "session", "late-key")
+
+    monkeypatch.setattr(channel, "send_event", send_event)
+    await channel.send_session_event("session", "trace.updated", {"revision": 1})
+    assert sent == [(live, "trace.updated", {"revision": 1})]
+
+
+@pytest.mark.asyncio
 async def test_res_frame_falls_back_to_session_bucket_when_request_target_gone(
     monkeypatch: pytest.MonkeyPatch,
 ):

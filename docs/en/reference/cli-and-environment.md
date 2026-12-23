@@ -54,6 +54,24 @@ With origin checks off and no authentication configured, any webpage that can re
 | `A2A_SERVER_PROTOCOL_VERSION` | `1.0.0` | A2A protocol version |
 | `A2A_SERVER_REQUEST_TIMEOUT_SEC` | `600` | Idle timeout in seconds while waiting for messages of one A2A request; every non-terminal message restarts the countdown and the task ends as failed on timeout. Invalid or non-positive values fall back to the default |
 
+#### AG-UI shared threads
+
+WebChannel selects thread storage automatically at startup. Personal keeps the original `agent/.checkpoint/ag_ui.sqlite3` file. Standalone Enterprise uses that file when Gateway uses SQLite and reuses the Gateway database when configured for MariaDB or PostgreSQL. If the deployment requires shared storage, WebChannel rejects SQLite before listening.
+
+Install the Enterprise dependencies with `uv sync --extra enterprise`. Point every replica of the same Gateway at the same writable database and schema. Use `GATEWAY_DB_TYPE=mysql` for MariaDB or `GATEWAY_DB_TYPE=postgresql` for PostgreSQL. Shared storage is mandatory if `gateway.deployment_mode` or `DEPLOYMENT_MODE` declares `distributed` or `active-standby`, or if `GATEWAY_REPLICAS` exceeds one. These modes still require the shared database with one Pod or a degraded Redis connection. WebChannel checks both AG-UI tables and primary keys before listening. Database failures never trigger a fallback to local storage.
+
+Before the first cutover, drain requests and back up each original `agent/.checkpoint/ag_ui.sqlite3` file. Migrate and verify active conversations, outstanding approvals and run records separately. Keep old and new backends from serving the same threads concurrently. Once the shared database receives writes, use only a compatible image for rollback.
+
+After `RUN_FINISHED`, another replica can continue with the same thread and a new run ID. Running SSE connections cannot move between replicas. An unknown outcome keeps the claim until it can be reconciled. A storage failure returns HTTP 503 before streaming or `RUN_ERROR` during streaming when possible. If the first Runtime lookup fails before any host dispatch, Gateway releases the thread before sending `RUN_ERROR` and preserves pending tool results for a new run ID. If a claim times out after commit, Gateway checks ownership and the original snapshot before releasing the thread. Committed run IDs remain reserved. Verify any uncertain execution before retrying.
+
+If a claim commits but Gateway loses the reply and cannot verify ownership, the request returns `503 STORE_UNAVAILABLE` without dispatching to the host. The shared database retains the claim across Gateway restarts. A new run ID on the same thread may receive `409 THREAD_BUSY`. Use `owner_pod`, `active_request_id` and `claimed_at` to check the host's execution records. Claims do not expire automatically.
+
+When both `JIUWENSWARM_EDITION=enterprise` and `GATEWAY_AGENT_CLIENT_MODE=runtime` are set, send a current platform Bearer token, `X-Group-Id` and `X-Bot-Id` on each POST, including tool results. Users without an organization explicitly select `__none__`. Same-origin clients can send the `openjiuwen_user_access_token` cookie with JSON when Authorization is absent. Preflight additionally accepts these scope headers and optional `X-User-Id`. The platform session determines the user. Header, query and top-level body declarations must agree.
+
+Gateway checks top-level `user_id`, `group_id` and `bot_id` in the original body, then removes them and the untrusted `gateway_id` before validating `RunAgentInput`. Fields with these names inside `state` or `forwardedProps` remain application data and cannot override the verified routing identity.
+
+WebChannel verifies membership, instance access and Agent execution access before claiming the thread. HTTP 401, 403 or 503 at this step leaves the pending batch and run ID untouched. The same group, bot and user can resume after a token refresh. Other scopes cannot resume that thread. User-only and anonymous records are never consulted in Enterprise runtime mode. Other modes retain their existing handshake and storage keys.
+
 ### Workspace and runtime
 
 | Variable | Default | Description |

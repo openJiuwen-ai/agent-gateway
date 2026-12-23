@@ -14,6 +14,7 @@ from typing import Any, Optional
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
 from agent_gateway.common.config_panel import tui_models_handlers
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
+from agent_gateway.common.request_identity import read_gateway_user_id
 from agent_gateway.routing.agent_request_timeout import (
     resolve_agent_request_timeout_seconds,
     send_agent_request_with_timeout,
@@ -580,7 +581,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             req_id=req_id,
             params=create_params,
             session_id=None,
-            user_id=user_id or getattr(ws, "_gateway_user_id", None),
+            user_id=user_id,
             req_method=ReqMethod.SESSION_CREATE,
             label="session.create",
             default_error_code="SESSION_CREATE_FAILED",
@@ -641,7 +642,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 params=forward_params,
                 is_stream=False,
                 timestamp=time.time(),
-                user_id=user_id or getattr(ws, "_gateway_user_id", None),
+                user_id=user_id,
             )
             resp = await _send_tui_agent_request(
                 real_client, env, label="session.rebind_project",
@@ -1058,7 +1059,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             payload["intent"] = intent
         await channel.send_response(ws, req_id, ok=True, payload=payload)
 
-    async def _tui_disconnect_request(ws, req_id, params, session_id):
+    async def _tui_disconnect_request(ws, req_id, params, session_id, user_id=None):
         await _cancel_harmonyos_dev_init_tasks(ws)
         payload = {"accepted": True, "session_id": session_id}
         mh = bind.message_handler
@@ -1085,7 +1086,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                     await schedule_cleanup(
                         [("tui", sid)],
                         delay_seconds=_TUI_EXPLICIT_EXIT_CANCEL_GRACE_SECONDS,
-                        user_id=getattr(ws, "_gateway_user_id", None),
+                        user_id=user_id,
                         mode=disconnect_mode or None,
                     )
                     cleanup_handed_off = True
@@ -1093,7 +1094,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                     cleanup_handed_off = bool(
                         await mh.cancel_agent_sessions_on_disconnect(
                             [("tui", sid)],
-                            user_id=getattr(ws, "_gateway_user_id", None),
+                            user_id=user_id,
                         )
                     )
             except Exception:
@@ -1213,7 +1214,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                         params=run_params,
                         is_stream=False,
                         timestamp=time.time(),
-                        user_id=user_id or getattr(ws, "_gateway_user_id", None),
+                        user_id=user_id,
                     )
                     # dev_init 是长时操作（npm install 可达数分钟），豁免 TUI unary
                     # 超时上限，生命周期由本任务的取消机制控制。
@@ -1358,7 +1359,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             req_id=req_id,
             params=dict(params),
             session_id=session_id,
-            user_id=user_id or getattr(ws, "_gateway_user_id", None),
+            user_id=user_id,
             req_method=ReqMethod.HARMONYOS_PROJECT_INIT,
             label="harmonyos.project_init",
             default_error_code="INTERNAL_ERROR",
@@ -1378,7 +1379,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 channel=channel, agent_client=resolved_client, ws=ws,
                 req_id=req_id, params=params if isinstance(params, dict) else {},
                 session_id=session_id,
-                user_id=user_id or getattr(ws, "_gateway_user_id", None),
+                user_id=user_id,
                 req_method=ReqMethod.COMMAND_MODEL, label="command.model",
             )
             return
@@ -1398,10 +1399,9 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             or params.get("agent_type")
             or "jiuwenswarm"
         ).strip() or "jiuwenswarm"
-        uid = str(user_id or getattr(ws, "_gateway_user_id", None) or "").strip()
         try:
             result = await third_agent.thirdagent_list(
-                user_id=uid,
+                user_id=user_id or "",
                 current_agent_type=current,
                 access_mode="tui",
             )
@@ -1427,7 +1427,6 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
     async def _3rdagent_switch(ws, req_id, params, session_id, user_id=None):
         del session_id  # do not use gateway req_id fallback; require explicit params.session_id
         params = params if isinstance(params, dict) else {}
-        uid = str(user_id or getattr(ws, "_gateway_user_id", None) or "").strip()
         explicit_session_id = resolve_3rdagent_switch_session_id(params)
         if not explicit_session_id:
             await channel.send_response(
@@ -1440,7 +1439,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             return
         try:
             result = await third_agent.thirdagent_switch(
-                user_id=uid,
+                user_id=user_id or "",
                 agent_type=str(params.get("agent_type") or ""),
                 session_id=explicit_session_id,
                 params=params,
@@ -1526,15 +1525,14 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
     def _tui_clients(user_id: str | None, session_id: str | None = None) -> list[Any]:
         """Open TUI sockets of ``user_id``, optionally only those bound to ``session_id``."""
-        connection_user_id = getattr(channel, "_connection_user_id", None)
         if session_id is None:
             find_clients = getattr(channel, "_find_channel_clients", None)
             candidates = find_clients("tui") if callable(find_clients) else []
         else:
             candidates = [ws for key, ws in _tui_bindings() if key[1] == session_id and not getattr(ws, "closed", False)]
         clients: list[Any] = []
-        for ws in candidates if callable(connection_user_id) else []:
-            if all(ws is not seen for seen in clients) and str(connection_user_id(ws) or "") == str(user_id or ""):
+        for ws in candidates:
+            if all(ws is not seen for seen in clients) and (read_gateway_user_id(ws) or "") == str(user_id or ""):
                 clients.append(ws)
         return clients
 
@@ -1613,9 +1611,6 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         with it, a hook left over from an earlier switch would run after a newer
         switch was accepted and release the newer binding.
         """
-        connection_user_id = getattr(channel, "_connection_user_id", None)
-        if not callable(connection_user_id):
-            return None
         bindings = getattr(channel, "_session_to_client", {})
         # By Session, not by exact key: binding keys may carry an agent_ref part.
         client_ws = next((ws for key, ws in _tui_bindings() if key[1] == session_id), None)
@@ -1624,20 +1619,20 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             for key, ws in _tui_bindings():
                 if ws is client_ws and key[1] != session_id:
                     bindings.pop(key, None)
-        return _tui_resolve_lifecycle_session(client_ws, connection_user_id)
+        return _tui_resolve_lifecycle_session(client_ws)
 
-    async def _tui_resolve_lifecycle_session(client_ws: Any, connection_user_id: Any) -> None:
+    async def _tui_resolve_lifecycle_session(client_ws: Any) -> None:
         """Deferrable part of the bind hook; the membership lookup guards itself
         with the window's binding generation."""
         if client_ws is not None:
             # Resolve membership now so a deletion before the first poll still delivers.
             try:
-                await _tui_project_ids_for_client(connection_user_id(client_ws), client_ws)
+                await _tui_project_ids_for_client(read_gateway_user_id(client_ws), client_ws)
             except Exception:
                 logger.debug("[tui] initial lifecycle membership lookup deferred", exc_info=True)
         find_clients = getattr(channel, "_find_channel_clients", None)
         for ws in find_clients("tui") if callable(find_clients) else []:
-            channel.ensure_lifecycle_watch(connection_user_id(ws), ws)
+            channel.ensure_lifecycle_watch(read_gateway_user_id(ws), ws)
 
     channel._bind_tui_lifecycle_session = _tui_bind_lifecycle_session
 
@@ -1735,14 +1730,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="cron not available", code="INTERNAL_ERROR")
             return
         try:
-            raw = params if isinstance(params, dict) else {}
-            uid = str(user_id or getattr(ws, "_gateway_user_id", None) or "").strip()
-            jobs = await cc.list_jobs(
-                project_id=(str(raw.get("project_id") or "") if "project_id" in raw else None),
-                user_id=uid or str(raw.get("user_id") or ""),
-                group_id=str(raw.get("group_id") or ""),
-                bot_id=str(raw.get("bot_id") or ""),
-            )
+            jobs = await cc.list_jobs(**_cron_lookup_ids(params, user_id))
             await channel.send_response(ws, req_id, ok=True, payload={"jobs": jobs})
         except Exception as exc:
             logger.warning("[cron.job.list] %s", exc)
@@ -1759,13 +1747,12 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             logger.warning("[cron.job.meta] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
-    def _cron_lookup_ids(ws, params, user_id):
+    def _cron_lookup_ids(params, user_id):
         """连接上的用户优先。没有登录用户时，用请求里写的用户。"""
         raw = params if isinstance(params, dict) else {}
-        connected = str(user_id or getattr(ws, "_gateway_user_id", None) or "").strip()
         return {
             "project_id": (str(raw.get("project_id") or "") if "project_id" in raw else None),
-            "user_id": connected or str(raw.get("user_id") or ""),
+            "user_id": user_id or str(raw.get("user_id") or ""),
             "group_id": str(raw.get("group_id") or ""),
             "bot_id": str(raw.get("bot_id") or ""),
         }
@@ -1783,7 +1770,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         try:
-            job = await cc.get_job(job_id, **_cron_lookup_ids(ws, params, user_id))
+            job = await cc.get_job(job_id, **_cron_lookup_ids(params, user_id))
             if job is None:
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
                 return
@@ -1804,9 +1791,8 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             if session_id:
                 params["session_id"] = session_id
             # 与 Web _cron_job_create 对齐：写入创建者，执行时透传 AgentOS X-Session-Context。
-            uid = str(user_id or getattr(ws, "_gateway_user_id", None) or "").strip()
-            if uid:
-                params["user_id"] = uid
+            if user_id:
+                params["user_id"] = user_id
             # 共享目录单用户才可在 Gateway 读取 session metadata 补齐项目目录。
             # AgentOS 用户 session 不在 Gateway 部署目录，不能在这里作本地反查。
             if "project_dir" not in params and session_id:
@@ -1835,7 +1821,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
             bound, binding = await resolve_agent_cron_project_binding(
                 agent_client=_resolve_agent_client(agent_client), params=params,
-                user_id=uid or None, channel_id="tui", session_id=session_id,
+                user_id=user_id, channel_id="tui", session_id=session_id,
             )
             if not bound:
                 await channel.send_response(
@@ -1889,10 +1875,10 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             patch = dict(patch)
             # 先按项目和身份核对。连接上带了用户时，再对一次返回结果里的用户，
             # 避免假控制器忽略筛选参数后仍能改别人的任务。
-            uid = str(user_id or getattr(ws, "_gateway_user_id", None) or "").strip()
-            existing = await cc.get_job(job_id, **_cron_lookup_ids(ws, params, user_id))
+            owner_ids = _cron_lookup_ids(params, user_id)
+            existing = await cc.get_job(job_id, **owner_ids)
             owner_field = _cron_job_field(existing, "user_id", "")
-            if existing is None or (uid and str(owner_field or "").strip() != uid):
+            if existing is None or (user_id and str(owner_field or "").strip() != user_id):
                 await channel.send_response(
                     ws, req_id, ok=False, error="job not found", code="NOT_FOUND"
                 )
@@ -1911,7 +1897,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 )
                 bound, binding = await resolve_agent_cron_project_binding(
                     agent_client=_resolve_agent_client(agent_client), params=binding_params,
-                    user_id=uid or None, channel_id="tui",
+                    user_id=user_id, channel_id="tui",
                     session_id=_cron_job_field(existing, "session_id", None),
                 )
                 if not bound:
@@ -1940,7 +1926,6 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 })
                 patch.pop("project_dir", None)
                 patch["_agentos_project_binding_verified"] = True
-            owner_ids = _cron_lookup_ids(ws, params, user_id)
             job = await cc.update_job(
                 job_id,
                 patch,
@@ -1975,7 +1960,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         try:
-            owner_ids = _cron_lookup_ids(ws, params, user_id)
+            owner_ids = _cron_lookup_ids(params, user_id)
             deleted = await cc.delete_job(
                 job_id,
                 user_id=owner_ids["user_id"],
@@ -2015,7 +2000,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="enabled must be boolean", code="BAD_REQUEST")
             return
         try:
-            owner_ids = _cron_lookup_ids(ws, params, user_id)
+            owner_ids = _cron_lookup_ids(params, user_id)
             job = await cc.toggle_job(
                 job_id,
                 enabled,
@@ -2046,7 +2031,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             await channel.send_response(ws, req_id, ok=False, error="id is required", code="BAD_REQUEST")
             return
         try:
-            owner_ids = _cron_lookup_ids(ws, params, user_id)
+            owner_ids = _cron_lookup_ids(params, user_id)
             next_runs = await cc.preview_job(
                 job_id,
                 int(count) if count is not None else 5,
@@ -2076,7 +2061,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         try:
             # 先取 job 拿 last_session_id（回退值），再触发 run_now 取 run_id
             # 对齐 chat.send 的 {accepted, session_id} 语义
-            job = await cc.get_job(job_id, **_cron_lookup_ids(ws, params, user_id))
+            job = await cc.get_job(job_id, **_cron_lookup_ids(params, user_id))
             if job is None:
                 await channel.send_response(ws, req_id, ok=False, error="job not found", code="NOT_FOUND")
                 return
@@ -2218,7 +2203,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         try:
             job = await hc.create_job(
                 create_params,
-                user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
         except ValueError as exc:
@@ -2250,7 +2235,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 job_id,
                 patch,
                 access_session_id=session_id,
-                user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -2275,7 +2260,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             result = await hc.delete_job(
                 job_id,
                 access_session_id=session_id,
-                user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
         except (KeyError, RuntimeError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -2305,7 +2290,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 job_id,
                 enabled,
                 access_session_id=session_id,
-                user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload={"job": job})
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -2335,7 +2320,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 job_id,
                 count=count,
                 access_session_id=session_id,
-                user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -2365,7 +2350,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 job_id,
                 reschedule=reschedule,
                 access_session_id=session_id,
-                user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
         except (KeyError, ValueError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -2401,7 +2386,7 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
                 job_id,
                 pause_schedule=pause_schedule,
                 access_session_id=session_id,
-                user_id=str(user_id or getattr(ws, "_gateway_user_id", None) or ""),
+                user_id=str(user_id or ""),
             )
             await channel.send_response(ws, req_id, ok=True, payload=result)
         except (KeyError, PermissionError, HeartbeatServiceUnavailableError) as exc:
@@ -2454,6 +2439,7 @@ def build_cli_route_binding(bind: CliRouteBindParams) -> GatewayRouteBinding:
         stale_session_keys: list[tuple[str, ...]],
         stale_request_keys: list[tuple[str, ...]] | None = None,
     ) -> None:
+        user_id = read_gateway_user_id(_ws)
         await _cancel_harmonyos_dev_init_tasks(_ws)
         mh = bind.message_handler
         cleanup = getattr(mh, "unregister_ws_subscriptions", None)
@@ -2475,18 +2461,17 @@ def build_cli_route_binding(bind: CliRouteBindParams) -> GatewayRouteBinding:
             stale_session_keys, request_keys = unclaimed(_ws, stale_session_keys, request_keys)
         if not stale_session_keys and not request_keys:
             return
-        _ws_user_id = getattr(_ws, "_gateway_user_id", None)
         if hasattr(mh, "schedule_cancel_agent_sessions_on_disconnect"):
             await mh.schedule_cancel_agent_sessions_on_disconnect(
                 stale_session_keys,
                 stale_request_keys=request_keys,
-                user_id=_ws_user_id,
+                user_id=user_id,
             )
             return
         await mh.cancel_agent_sessions_on_disconnect(
             stale_session_keys,
             stale_request_keys=request_keys,
-            user_id=_ws_user_id,
+            user_id=user_id,
         )
 
     def _tui_session_bound(channel_id: str, session_id: str) -> Any:
