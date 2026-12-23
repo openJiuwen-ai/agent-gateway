@@ -3819,6 +3819,53 @@ async def test_document_upload_uses_e2a_for_remote_enterprise_client(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_document_pre_upload_shares_budget_across_lists(monkeypatch):
+    # Two bytes for {}, then three inline bytes across documents and media_items.
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 5)
+    saved = {"_persisted": True, "path": "saved"}
+    upload = AsyncMock(side_effect=[None, saved])
+    monkeypatch.setattr(app_web_handlers, "_upload_document_item_via_http", upload)
+    documents = [{"base64_data": "data:text/plain;base64,YWI="}, {"base64Data": "Y2Q="}]
+    media = [
+        None,
+        {"type": "image", "base64Data": "Y2Q="},
+        {"type": "document", "base64Data": "!YQ=="},
+        {"type": "document", "base64Data": "ZQ=="},
+        {"type": "document", "base64_data": "Zg=="},
+    ]
+    params = {"documents": documents, "media_items": media}
+    result = await app_web_handlers._pre_persist_large_documents(
+        params, session_id="session", agent_client=None, user_id="user",
+    )
+
+    assert result is params
+    assert result["documents"] == documents
+    assert result["documents"][1] is documents[1]
+    assert result["media_items"] == [*media[:-1], saved]
+    assert result["media_items"] is not media
+    assert [(call.args[1], call.kwargs["index"]) for call in upload.await_args_list] == [(b"cd", 1), (b"f", 4)]
+
+
+@pytest.mark.asyncio
+async def test_image_pre_upload_counts_documents_as_overhead(monkeypatch):
+    monkeypatch.setattr("agent_gateway.routing.agent_http_bridge.E2A_PAYLOAD_MAX_BYTES", 10)
+    upload = AsyncMock(return_value={"_persisted": True})
+    monkeypatch.setattr(app_web_handlers, "_upload_media_item_via_http", upload)
+    document = {"type": "document", "base64Data": "YQ=="}
+    image = {"type": "image", "base64_data": "data:image/png;base64,Yg=="}
+    documents = [document]
+    params = {"documents": documents, "media_items": [document, image]}
+    result = await app_web_handlers._pre_persist_large_media(
+        params, session_id="session", agent_client=None, user_id="user",
+    )
+
+    assert result is params
+    assert result["documents"] is documents
+    assert result["media_items"] == [document, upload.return_value]
+    upload.assert_awaited_once_with(image, b"b", index=1, session_id="session", agent_client=None, user_id="user")
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("upload_succeeds", [True, False])
 async def test_pre_persist_large_media_splits_or_keeps_oversized_images(monkeypatch, upload_succeeds):
     from agent_gateway.routing.agent_http_bridge import E2A_PAYLOAD_MAX_BYTES
