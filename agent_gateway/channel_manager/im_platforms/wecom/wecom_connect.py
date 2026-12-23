@@ -1469,14 +1469,11 @@ class WecomChannel(BaseChannel):
             "message_id": message_id,
             "file_category": media.body_key,
         }
+        details: list[str] = []
         if media is _MediaType.FILE:
             filename = media_data.get("filename", "unknown_file")
             download_kwargs["filename"] = filename
-            success_content = f"[{media.label}: {filename}]"
-            failure_content = f"[{media.label}: {filename} 下载失败]"
-        else:
-            success_content = f"[{media.label}]"
-            failure_content = f"[{media.label}: 下载失败]"
+            details.append(str(filename))
 
         try:
             file_info = await self._file_service.download_file(**download_kwargs)
@@ -1489,9 +1486,12 @@ class WecomChannel(BaseChannel):
 
         if file_info:
             logger.info("WecomChannel %s下载成功: %s", media.label, file_info["path"])
+        else:
+            details.append("下载失败")
 
+        suffix = f": {' '.join(details)}" if details else ""
         await self._send_file_message_to_handler(
-            frame, success_content if file_info else failure_content, [file_info] if file_info else None
+            frame, f"[{media.label}{suffix}]", [file_info] if file_info else None
         )
 
     async def _handle_image_message(self, frame: dict) -> None:
