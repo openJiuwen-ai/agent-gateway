@@ -209,7 +209,6 @@ class SkillPrebuiltTemplateService:
         return await create_template_via_service(
             repo,
             template,
-            kind="skill_prebuilt_templates",
             build_row=_build_row_from_template,
             logger=logger,
         )

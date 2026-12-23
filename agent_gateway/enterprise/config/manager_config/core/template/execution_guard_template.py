@@ -73,7 +73,6 @@ class ExecutionGuardTemplateService:
         return await create_template_via_service(
             repo,
             template,
-            kind="execution_guard_templates",
             build_row=_build_row_from_template,
             logger=logger,
         )

@@ -1,10 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026-2026. All rights reserved
 
-"""企业模板落库的共享原语：按 template_id 读取 / upsert / 更新 / 删除单行，以及服务层 delete 的共享外壳。
+"""企业模板落库的共享原语：按 template_id 读取 / upsert / 更新 / 删除单行，以及服务层 create / delete 的共享外壳。
 
 各模板模块只保留自身的字段建模与校验，读写与时间戳策略统一走这里，
-避免各模块各抄一份流程：get / upsert / delete 覆盖全部 14 个模板模块，
-服务层 create / delete 外壳同样覆盖这 14 个模块（a2a_access_policy /
+避免各模块各抄一份流程：服务层 create 外壳覆盖 14 个模板模块（a2a_access_policy /
 a2a_outbound 自维护 upsert 流程），update 骨架目前由 11 个模块复用，
 expert_package / extension_config / skill_prebuilt 仍自维护各自的更新流程。
 """
@@ -13,7 +12,8 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from typing import Any
+from datetime import datetime
+from typing import Any, Protocol
 
 from agent_gateway.config.enterprise.repository import EnterpriseRecordRepository
 
@@ -21,8 +21,12 @@ from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import parse_iso_datetime, utc_now
 from .template_id import normalize_template_id
 
-RowBuilder = Callable[[Any], dict[str, Any]]
+RowBuilder = Callable[[datetime], dict[str, Any]]
 UpdatesNormalizer = Callable[[dict[str, Any]], None]
+
+
+class _TemplateRowBuilder(Protocol):
+    def __call__(self, template: dict[str, Any], *, now: datetime) -> dict[str, Any]: ...
 
 
 async def get_template_row(repo: EnterpriseRecordRepository, template_id: Any) -> dict[str, Any] | None:
@@ -117,16 +121,13 @@ async def create_template_via_service(
     repo: EnterpriseRecordRepository,
     template: dict[str, Any],
     *,
-    kind: str,
-    build_row: Callable[[dict[str, Any], Any], dict[str, Any]],
+    build_row: _TemplateRowBuilder,
     logger: logging.Logger,
 ) -> dict[str, Any]:
     """服务层 ``create`` 的共享外壳：upsert 行、组装返回并记日志。
 
-    ``repo`` 由各模块用自己的 ``_TABLE`` 取到后传入（与 ``upsert_template_row`` /
-    ``apply_template_update`` 一致）；``kind`` 是日志文案里的模板集合名（如
-    ``embedding_templates``）；``build_row`` 是模块自身的行建模函数，签名
-    ``(template, *, now)``。模块专属的入参校验留在各自的 ``create`` 里。
+    各模块的 ``create`` 负责入参校验，按 ``_TABLE`` 取仓库并传入自身的行建模函数。
+    日志直接使用 ``repo.store_name``，与实际写入的表名一致。
     """
     await upsert_template_row(
         repo,
@@ -134,7 +135,7 @@ async def create_template_via_service(
         lambda now: build_row(template, now=now),
     )
     result = {"template_id": normalize_template_id(template.get("template_id"))}
-    logger.info("[ManagerConfigReceiver] %s create template_id=%s", kind, result["template_id"])
+    logger.info("[ManagerConfigReceiver] %s create template_id=%s", repo.store_name, result["template_id"])
     return result
 
 

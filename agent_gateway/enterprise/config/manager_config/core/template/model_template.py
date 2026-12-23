@@ -106,7 +106,6 @@ class ModelTemplateService:
         return await create_template_via_service(
             repo,
             template,
-            kind="model_templates",
             build_row=_build_row_from_template,
             logger=logger,
         )

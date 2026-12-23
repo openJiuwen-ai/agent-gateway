@@ -256,7 +256,7 @@ UPDATE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
 
 _UPDATE_CASE_IDS = [module.__name__.rsplit(".", 1)[-1] for module, *_ in UPDATE_CASES]
 
-# 服务层 create 共享外壳的接线契约：(module, 服务类名, 日志文案里的模板集合名)
+# 服务层 create 共享外壳的接线契约：(module, 服务类名, 校验错误中的模板集合名)
 CREATE_CASES: tuple[tuple[ModuleType, str, str], ...] = (
     (a2ui_template, "A2UITemplateService", "a2ui_templates"),
     (
@@ -782,7 +782,7 @@ def _demo_build_row(template: dict[str, Any], *, now: datetime) -> dict[str, Any
 
 
 @pytest.mark.asyncio
-async def test_create_via_service_creates_row_and_logs_kind(
+async def test_create_via_service_creates_row_and_logs_store_name(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
@@ -792,7 +792,7 @@ async def test_create_via_service_creates_row_and_logs_kind(
         "require_enterprise_repository",
         lambda table: pytest.fail("共享外壳不应自行取仓库"),
     )
-    repo = AsyncMock()
+    repo = AsyncMock(store_name="demo_template")
     repo.get.return_value = None
     logger = logging.getLogger("template.create.contract")
 
@@ -800,7 +800,6 @@ async def test_create_via_service_creates_row_and_logs_kind(
         result = await persistence.create_template_via_service(
             repo,
             {"template_id": "  tpl-1  ", "template_name": "tpl"},
-            kind="demo_templates",
             build_row=_demo_build_row,
             logger=logger,
         )
@@ -817,7 +816,7 @@ async def test_create_via_service_creates_row_and_logs_kind(
     )
     assert [
         record.getMessage() for record in caplog.records if record.name == logger.name
-    ] == ["[ManagerConfigReceiver] demo_templates create template_id=tpl-1"]
+    ] == ["[ManagerConfigReceiver] demo_template create template_id=tpl-1"]
 
 
 @pytest.mark.asyncio
@@ -826,7 +825,7 @@ async def test_create_via_service_updates_existing_row_preserving_created_at(
 ) -> None:
     stamps = iter([_FIRST, _SECOND])
     monkeypatch.setattr(persistence, "utc_now", lambda: next(stamps))
-    repo = AsyncMock()
+    repo = AsyncMock(store_name="demo_template")
     repo.get.return_value = {
         "template_id": "tpl-1",
         "created_at": _EXISTING_CREATED_AT,
@@ -835,7 +834,6 @@ async def test_create_via_service_updates_existing_row_preserving_created_at(
     result = await persistence.create_template_via_service(
         repo,
         {"template_id": "tpl-1", "template_name": "tpl"},
-        kind="demo_templates",
         build_row=_demo_build_row,
         logger=logging.getLogger("template.create.contract"),
     )
@@ -850,18 +848,18 @@ async def test_create_via_service_updates_existing_row_preserving_created_at(
     assert result == {"template_id": "tpl-1"}
 
 
-@pytest.mark.parametrize("module,service_name,kind", CREATE_CASES, ids=_CREATE_CASE_IDS)
+@pytest.mark.parametrize("module,service_name,_kind", CREATE_CASES, ids=_CREATE_CASE_IDS)
 @pytest.mark.asyncio
 async def test_service_create_persists_row_through_shared_shell(
     module: ModuleType,
     service_name: str,
-    kind: str,
+    _kind: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     _builder_name, template, template_id, template_name = _TEMPLATE_BY_MODULE[module]
     monkeypatch.setattr(persistence, "utc_now", lambda: _FIRST)
-    repo = AsyncMock()
+    repo = AsyncMock(store_name=module._TABLE)
     repo.get.return_value = None
     requested = _patch_module_repo(module, monkeypatch, repo)
     service = getattr(module, service_name)()
@@ -881,7 +879,7 @@ async def test_service_create_persists_row_through_shared_shell(
         record.getMessage()
         for record in caplog.records
         if record.name == module.logger.name
-    ] == [f"[ManagerConfigReceiver] {kind} create template_id={template_id}"]
+    ] == [f"[ManagerConfigReceiver] {module._TABLE} create template_id={template_id}"]
 
 
 @pytest.mark.parametrize("module,service_name,kind", CREATE_CASES, ids=_CREATE_CASE_IDS)

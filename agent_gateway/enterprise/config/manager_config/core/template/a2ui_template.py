@@ -109,7 +109,6 @@ class A2UITemplateService:
         return await create_template_via_service(
             repo,
             template,
-            kind="a2ui_templates",
             build_row=_build_row_from_template,
             logger=logger,
         )

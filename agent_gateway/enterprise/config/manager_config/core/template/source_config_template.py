@@ -88,7 +88,6 @@ class SourceConfigTemplateService:
         return await create_template_via_service(
             repo,
             template,
-            kind="source_config_templates",
             build_row=_build_row_from_template,
             logger=logger,
         )

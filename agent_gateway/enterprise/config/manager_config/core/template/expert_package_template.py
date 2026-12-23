@@ -160,7 +160,6 @@ class ExpertPackageTemplateService:
         return await create_template_via_service(
             repo,
             template,
-            kind="expert_package_templates",
             build_row=_build_row,
             logger=logger,
         )

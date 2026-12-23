@@ -81,7 +81,6 @@ class McpTemplateService:
         return await create_template_via_service(
             repo,
             template,
-            kind="mcp_templates",
             build_row=_build_row_from_template,
             logger=logger,
         )
