@@ -451,40 +451,23 @@ class OptionalChannels:
         self._runtimes: dict[ChannelKey, ChannelRuntime] = {}
         # WeLink 共享 reader 的族级 owner；Channel 实例真源仍是 _runtimes。
         self._welink_runtime_instance = None
-        # 预建各族锁，避免在配置回调（可能被测试替换 asyncio）里再构造锁。
-        self._family_locks: dict[str, asyncio.Lock] = {
-            name: asyncio.Lock()
-            for name in (
-                ChannelType.FEISHU.value,
-                ChannelType.FEISHU_ENTERPRISE.value,
-                ChannelType.XIAOYI.value,
-                ChannelType.DINGTALK.value,
-                ChannelType.WELINK.value,
-                ChannelType.TELEGRAM.value,
-                ChannelType.WHATSAPP.value,
-                ChannelType.DISCORD.value,
-                ChannelType.SLACK.value,
-                ChannelType.WECOM.value,
-                ChannelType.WECHAT.value,
-                ChannelType.SSH.value,
-            )
-        }
-        # 族级钩子用显式登记表分派，避免 getattr + 字符串拼接：调用关系可被 IDE、AST 扫描
-        # 与静态分析直接追踪，新增族时漏登记也会在评审中显式可见。
+        # 登记顺序即配置回调的执行顺序，与 _collect_changed_channels 的检测顺序不同。
         self._spec_builders: dict[str, Callable[[Any], dict[ChannelKey, ChannelSpec]]] = {
+            ChannelType.FEISHU.value: self._specs_feishu,
+            ChannelType.FEISHU_ENTERPRISE.value: self._specs_feishu_enterprise,
+            ChannelType.XIAOYI.value: self._specs_xiaoyi,
+            ChannelType.WELINK.value: self._specs_welink,
+            ChannelType.DINGTALK.value: self._specs_dingtalk,
             ChannelType.TELEGRAM.value: self._specs_telegram,
             ChannelType.DISCORD.value: self._specs_discord,
             ChannelType.SLACK.value: self._specs_slack,
             ChannelType.WHATSAPP.value: self._specs_whatsapp,
             ChannelType.WECOM.value: self._specs_wecom,
             ChannelType.WECHAT.value: self._specs_wechat,
-            ChannelType.FEISHU.value: self._specs_feishu,
-            ChannelType.FEISHU_ENTERPRISE.value: self._specs_feishu_enterprise,
-            ChannelType.XIAOYI.value: self._specs_xiaoyi,
-            ChannelType.DINGTALK.value: self._specs_dingtalk,
-            ChannelType.WELINK.value: self._specs_welink,
             ChannelType.SSH.value: self._specs_ssh,
         }
+        # 在配置回调前为每个登记族预建锁。
+        self._family_locks = {family: asyncio.Lock() for family in self._spec_builders}
         self._post_reconcile_hooks: dict[str, Callable[[Any], None]] = {
             ChannelType.FEISHU.value: self._post_reconcile_feishu,
             ChannelType.XIAOYI.value: self._post_reconcile_xiaoyi,
@@ -1159,43 +1142,14 @@ class OptionalChannels:
         changed_channels = self._collect_changed_channels(conf, restart_pending)
         self._last_channels_conf = dict(conf or {})
 
-        if ChannelType.FEISHU.value in changed_channels:
-            await self._reconcile(
-                ChannelType.FEISHU.value, force=ChannelType.FEISHU.value in restart_pending,
-            )
-
-        if ChannelType.FEISHU_ENTERPRISE.value in changed_channels:
-            await self._reconcile(
-                ChannelType.FEISHU_ENTERPRISE.value,
-                force=ChannelType.FEISHU_ENTERPRISE.value in restart_pending,
-            )
-
-        if ChannelType.XIAOYI.value in changed_channels:
-            await self._reconcile(
-                ChannelType.XIAOYI.value, force=ChannelType.XIAOYI.value in restart_pending,
-            )
-
-        if ChannelType.WELINK.value in changed_channels:
-            await self._apply_welink_channel_config(
-                force=ChannelType.WELINK.value in restart_pending,
-            )
-
-        if ChannelType.DINGTALK.value in changed_channels:
-            await self._reconcile(
-                ChannelType.DINGTALK.value, force=ChannelType.DINGTALK.value in restart_pending,
-            )
-
-        for family in (
-            ChannelType.TELEGRAM.value, ChannelType.DISCORD.value, ChannelType.SLACK.value,
-            ChannelType.WHATSAPP.value, ChannelType.WECOM.value, ChannelType.WECHAT.value,
-        ):
-            if family in changed_channels:
-                await self._reconcile(family, force=family in restart_pending)
-
-        if ChannelType.SSH.value in changed_channels:
-            await self._reconcile(
-                ChannelType.SSH.value, force=ChannelType.SSH.value in restart_pending,
-            )
+        for family in self._spec_builders:
+            if family not in changed_channels:
+                continue
+            force = family in restart_pending
+            if family == ChannelType.WELINK.value:
+                await self._apply_welink_channel_config(force=force)
+            else:
+                await self._reconcile(family, force=force)
 
         if ChannelType.WEB_PROXY.value in changed_channels:
             await self._apply_web_proxy_channel_config(conf)
