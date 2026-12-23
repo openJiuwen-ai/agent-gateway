@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""企业版才挂 CORE/mapped；personal 不挂；mapped 企业剔 A2A ingress。"""
+"""仅企业版默认挂载 CORE/mapped，两版映射均不包含 A2A 入站管理接口。"""
 
 from __future__ import annotations
 
@@ -39,15 +39,21 @@ def mapped_mod(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
     return _load_module("jw_mapped_edition_ut", MAPPED_PATH, monkeypatch)
 
 
-def test_mapped_routes_for_edition_strips_a2a_ingress(mapped_mod: ModuleType) -> None:
+def test_mapped_routes_for_edition_exclude_a2a_management(mapped_mod: ModuleType) -> None:
     personal = mapped_mod.mapped_routes_for_edition(enterprise=False)
     enterprise = mapped_mod.mapped_routes_for_edition(enterprise=True)
-    assert any("/a2a/ingress" in r.path for r in personal)
-    assert not any("/a2a/ingress" in r.path for r in enterprise)
-    assert not any("/a2a/outbound" in r.path for r in personal)
-    assert not any("/a2a/outbound" in r.path for r in enterprise)
+    for routes in (personal, enterprise):
+        assert not any(r.path.startswith(("/a2a/ingress", "/a2a/outbound")) for r in routes)
     assert not any(r.path.startswith("/agent-templates") for r in personal)
     assert any(r.path == "/agent-templates" for r in enterprise)
+
+
+def test_personal_catalog_excludes_a2a_ingress(mapped_mod: ModuleType) -> None:
+    routes = mapped_mod.mapped_routes_for_edition(enterprise=False)
+    catalog = mapped_mod.catalog_entries(routes=routes)
+    assert any(row["path"] == "/api/v1/config" for row in catalog)
+    assert not any(row["path"].startswith("/api/v1/a2a/ingress") for row in catalog)
+    assert not any((row["rpc_method"] or "").startswith("a2a.ingress.") for row in catalog)
 
 
 def test_personal_edition_hides_asset_transfer_http(mapped_mod: ModuleType) -> None:

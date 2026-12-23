@@ -63,30 +63,6 @@ _CONFIG_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     ),
 )
 
-_A2A_INGRESS_ROUTES: tuple[WebHttpMappedRoute, ...] = (
-    WebHttpMappedRoute("GET", "/a2a/ingress", "a2a.ingress.get", "a2a", "读取 A2A 入站服务状态"),
-    WebHttpMappedRoute(
-        "GET", "/a2a/ingress/history", "a2a.ingress.history", "a2a", "读取 A2A 入站请求处理历史",
-        query_keys=("limit",),
-    ),
-    WebHttpMappedRoute(
-        "PATCH", "/a2a/ingress", "a2a.ingress.update", "a2a", "保存 A2A 入站配置",
-        accept_body=True,
-    ),
-    WebHttpMappedRoute(
-        "POST", "/a2a/ingress:enable", "a2a.ingress.enable", "a2a", "启用 A2A 入站服务",
-        accept_body=True,
-    ),
-    WebHttpMappedRoute(
-        "POST", "/a2a/ingress:disable", "a2a.ingress.disable", "a2a", "停用 A2A 入站服务",
-        accept_body=True,
-    ),
-    WebHttpMappedRoute(
-        "POST", "/a2a/ingress:reload", "a2a.ingress.reload", "a2a", "重载 A2A 入站服务",
-        accept_body=True,
-    ),
-)
-
 _MODELS_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     WebHttpMappedRoute(
         "GET", "/models", "models.list",
@@ -269,7 +245,6 @@ _A4P_ROUTES: tuple[WebHttpMappedRoute, ...] = (
 
 SETTINGS_ROUTES: tuple[WebHttpMappedRoute, ...] = (
     *_CONFIG_ROUTES,
-    *_A2A_INGRESS_ROUTES,
     *_MODELS_ROUTES,
     *_LOCALE_ROUTES,
     *_CRON_ROUTES,
@@ -1175,14 +1150,7 @@ def mapped_routes_for_edition(*, enterprise: bool) -> tuple[WebHttpMappedRoute, 
         )
     from agent_gateway.enterprise.capabilities.experts.http_routes import northbound_routes
 
-    ingress_route_keys = {
-        (route.http_method, route.path) for route in _A2A_INGRESS_ROUTES
-    }
-    return tuple(
-        route
-        for route in (*MAPPED_ROUTES, *northbound_routes())
-        if (route.http_method, route.path) not in ingress_route_keys
-    )
+    return routes + northbound_routes()
 
 # Core routes implemented in web_http_routes.py (hand-written because of SSE / history collect).
 CORE_ROUTE_CATALOG: tuple[tuple[str, str, str, str], ...] = (
