@@ -16,6 +16,7 @@ from agent_gateway.storage.backends.db.bool_codec import (
     normalize_boolean_columns_for_read,
     normalize_boolean_columns_for_write,
 )
+from agent_gateway.storage.backends.db.column_metadata import QueryColumns
 from agent_gateway.storage.backends.db.datetime_codec import (
     normalize_datetime_columns_for_read,
     normalize_datetime_columns_for_write,
@@ -113,7 +114,8 @@ class DbPersistentBackend:
             offset=offset,
             order_by=order_by,
         )
-        return [self._read(handler, table, row) for row in rows or []]
+        columns = QueryColumns(handler)
+        return [self._read(columns, table, row) for row in rows or []]
 
     async def get(self, name: str, key: dict[str, Any]) -> dict[str, Any] | None:
         handler = await self._connection.ensure_ready()
