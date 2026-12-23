@@ -715,6 +715,44 @@ class TestProjectExecutionAllowed:
 
 
 class TestDropRunEvents:
+    def test_only_pending_wakes_are_unique_per_run(self, tmp_path):
+        svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+        now = datetime.now(tz=ZoneInfo("UTC"))
+        for kind in ("wake", "push", "push_update"):
+            svc.schedule_event(now, kind, "job", "first")
+            svc.schedule_event(now - timedelta(seconds=1), kind, "job", "first")
+        svc.schedule_event(now, "wake", "job", "second")
+        assert [ev.kind for _, _, ev in sorted(svc.events)] == [
+            "push", "push_update", "wake", "push", "push_update", "wake",
+        ]
+
+        assert svc.drop_run_events({"first"}) == 5
+        for run_id in ("first", "second"):
+            svc.schedule_event(now, "wake", "job", run_id)
+        assert [ev.run_id for _, _, ev in sorted(svc.events)] == ["second", "first"]
+
+    async def test_consumed_wake_can_be_requeued_during_dispatch(self, tmp_path):
+        handled = asyncio.Event()
+        now = datetime.now(tz=ZoneInfo("UTC"))
+        later = now + timedelta(hours=1)
+
+        class RequeueScheduler(_TestableScheduler):
+            async def _handle_event(self, ev):
+                self.schedule_event(later, ev.kind, ev.job_id, ev.run_id)
+                handled.set()
+
+        svc = RequeueScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=FakeAgentClient(),
+            message_handler=FakeMessageHandler(), now_fn=now.timestamp,
+        )
+        await svc.start()
+        try:
+            svc.schedule_event(now, "wake", "job", "run")
+            await asyncio.wait_for(handled.wait(), timeout=2)
+            assert [(ts, ev.run_id) for ts, _, ev in svc.events] == [(later.timestamp(), "run")]
+        finally:
+            await svc.stop()
+
     def test_drops_only_matching_runs_and_keeps_heap_order(self, tmp_path):
         """停止在途执行后其排队事件必须一并丢弃,否则隐藏后仍会推送结果。"""
         store = CronJobStore(path=tmp_path / "cron_jobs.json")
@@ -1459,6 +1497,8 @@ class TestReloadKeepsDueUnconsumedEvents:
 
         kept = [ev for _, _, ev in svc.events if ev.run_id == due_run_id]
         assert sorted(ev.kind for ev in kept) == ["push", "wake"]
+        svc.schedule_event(due_dt, "wake", job.id, due_run_id)
+        assert [ev for _, _, ev in svc.events if ev.run_id == due_run_id] == kept
 
     @pytest.mark.asyncio
     async def test_preserved_due_wake_still_triggers_run_after_reload(self, tmp_path):
@@ -1505,6 +1545,8 @@ class TestReloadKeepsDueUnconsumedEvents:
         await svc.reload()
 
         assert all(ev.run_id != stale_run_id for _, _, ev in svc.events)
+        svc.schedule_event(future_dt, "wake", job.id, stale_run_id)
+        assert any(ev.run_id == stale_run_id for _, _, ev in svc.events)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("edition", ["personal", "enterprise"])
