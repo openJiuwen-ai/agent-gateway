@@ -1512,7 +1512,18 @@ class ManagedRouter(SouthboundAgentClient):
         )
         if not isinstance(result, FileWritten):
             raise AgentOSFileTransferError("invalid upload result", code="INTERNAL_ERROR")
-        return {"path": result.path, **dict(result.metadata)}
+        if not isinstance(result.path, str) or not result.path:
+            raise AgentOSFileTransferError("invalid upload result", code="INTERNAL_ERROR")
+        metadata = result.metadata
+        if not isinstance(metadata, Mapping) or not all(isinstance(key, str) for key in metadata):
+            raise AgentOSFileTransferError("invalid upload metadata", code="INTERNAL_ERROR")
+        try:
+            payload = dict(metadata)
+        except (TypeError, ValueError) as exc:
+            raise AgentOSFileTransferError("invalid upload metadata", code="INTERNAL_ERROR") from exc
+        # The authoritative written path wins over any metadata field of the same name.
+        payload["path"] = result.path
+        return payload
 
 
     async def download_container_file(
@@ -1537,9 +1548,12 @@ class ManagedRouter(SouthboundAgentClient):
         )
         if not isinstance(result, FileRead) or not isinstance(result.content, bytes):
             raise AgentOSFileTransferError("invalid download result", code="INTERNAL_ERROR")
+        metadata = result.metadata
+        if not isinstance(metadata, Mapping) or not all(isinstance(key, str) for key in metadata):
+            raise AgentOSFileTransferError("invalid download metadata", code="INTERNAL_ERROR")
         try:
-            return AgentFileDownloadChunk(data=result.content, **dict(result.metadata))
-        except TypeError as exc:
+            return AgentFileDownloadChunk(data=result.content, **dict(metadata))
+        except (TypeError, ValueError) as exc:
             raise AgentOSFileTransferError("invalid download metadata", code="INTERNAL_ERROR") from exc
 
 
@@ -1566,7 +1580,16 @@ class ManagedRouter(SouthboundAgentClient):
         )
         if not isinstance(result, FileEntries):
             raise AgentOSFileTransferError("invalid list result", code="INTERNAL_ERROR")
-        return [dict(entry) for entry in result.entries]
+        entries = result.entries
+        if not isinstance(entries, (list, tuple)) or not all(
+            isinstance(entry, Mapping) and all(isinstance(key, str) for key in entry)
+            for entry in entries
+        ):
+            raise AgentOSFileTransferError("invalid list result", code="INTERNAL_ERROR")
+        try:
+            return [dict(entry) for entry in entries]
+        except (TypeError, ValueError) as exc:
+            raise AgentOSFileTransferError("invalid list result", code="INTERNAL_ERROR") from exc
 
 
     async def mkdir_container_dir(

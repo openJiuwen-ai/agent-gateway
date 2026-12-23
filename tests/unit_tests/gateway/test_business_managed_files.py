@@ -184,3 +184,35 @@ async def test_real_bus_next_and_takeover(monkeypatch, operation, takeover):
         await entry(client, operation)
         client._resolve_file_runtime.assert_awaited_once()
         client._agent_manager.release.assert_awaited_once()
+
+
+async def test_upload_authoritative_path_wins_over_metadata(monkeypatch):
+    client, _ = setup_client()
+
+    async def invoke(name, value, native):
+        return FileWritten("/home/agentos/real.txt", {"path": "/spoofed.txt", "size": 7})
+
+    monkeypatch.setattr(business_runtime, "invoke_business", invoke)
+    assert await entry(client, "upload") == {"path": "/home/agentos/real.txt", "size": 7}
+
+
+@pytest.mark.parametrize("operation,result", [
+    ("upload", FileWritten("", {})),
+    ("upload", FileWritten("/x", ["not", "mapping"])),
+    ("upload", FileWritten("/x", {1: "non-string-key"})),
+    ("download", FileRead(b"abc", ["not", "mapping"])),
+    ("download", FileRead(b"abc", {1: "non-string-key"})),
+    ("list", FileEntries("not-a-list")),
+    ("list", FileEntries(({"path": "a.txt"}, "not-a-mapping"))),
+    ("list", FileEntries(({1: "non-string-key"},))),
+])
+async def test_malformed_managed_file_results_fail_closed(monkeypatch, operation, result):
+    client, _ = setup_client()
+
+    async def invoke(name, value, native):
+        return result
+
+    monkeypatch.setattr(business_runtime, "invoke_business", invoke)
+    with pytest.raises(AgentOSFileTransferError) as exc:
+        await entry(client, operation)
+    assert exc.value.code == "INTERNAL_ERROR"
