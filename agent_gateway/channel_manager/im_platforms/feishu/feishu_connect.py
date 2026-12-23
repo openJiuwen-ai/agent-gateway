@@ -36,6 +36,7 @@ from agent_gateway.channel_manager.im_platforms.group_ack import (
     generate_group_ack_text,
     normalize_group_ack_text,
 )
+from agent_gateway.channel_manager.im_platforms.group_progress import GroupProgressTracker
 from agent_gateway.channel_manager.im_platforms.inbound_pipeline import (
     InboundAdmission,
     build_inbound_message,
@@ -463,8 +464,16 @@ class FeishuChannel(BaseChannel):
         self._message_storage = MessageStore(platform_adapter=self._im_platform_adapter)
         self._pending_message_batches: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_message_lock = asyncio.Lock()
-        self._pending_group_progress_tasks: dict[str, asyncio.Task[None]] = {}
-        self._sent_group_progress_requests: set[str] = set()
+        self._group_progress = GroupProgressTracker(
+            chat_id_key="feishu_chat_id",
+            task_name_prefix="feishu-progress",
+            log_tag="[FeishuChannel]",
+            logger=logger,
+            delay_seconds=self._GROUP_PROGRESS_HINT_DELAY_SECONDS,
+            should_send=self._should_send_group_progress_hint,
+            build_hint_text=self._build_group_progress_hint_text,
+            send_hint=self._send_group_progress_hint,
+        )
         self._stopping = False
         # 按 request_id 聚合 chat.delta，避免同一任务被拆分成多条消息发送到飞书。
         self._stream_text_buffers: dict[str, str] = {}
@@ -1325,87 +1334,26 @@ class FeishuChannel(BaseChannel):
             return self._GROUP_PROGRESS_HINT_TEXTS[2]
         return self._GROUP_PROGRESS_HINT_TEXTS[0]
 
-    def _clear_group_progress_state(self, request_id: str) -> None:
-        """清理指定请求的延迟提示任务和已发送标记。"""
-        pending_task = self._pending_group_progress_tasks.pop(request_id, None)
-        if pending_task and not pending_task.done():
-            pending_task.cancel()
-        self._sent_group_progress_requests.discard(request_id)
-
-    def _should_skip_group_progress_scheduling(self, request_id: str, metadata: dict[str, Any]) -> bool:
-        """判断是否应该跳过群内处理提示的调度。"""
-        if not request_id:
-            return True
-        if request_id in self._pending_group_progress_tasks:
-            return True
-        if request_id in self._sent_group_progress_requests:
-            return True
-        if not self._should_send_group_progress_hint(metadata):
-            return True
-        return False
-
-    def _schedule_group_progress_hint(self, request_id: str, metadata: dict[str, Any]) -> None:
-        """为慢请求安排一条延迟发送的群内处理提示。"""
-        if self._should_skip_group_progress_scheduling(request_id, metadata):
-            return
-
-        task = asyncio.create_task(
-            self._send_group_progress_hint_after_delay(request_id, dict(metadata)),
-            name=f"feishu-progress-{request_id}",
+    async def _send_group_progress_hint(
+        self, group_chat_id: str, hint_text: str, request_id: str
+    ) -> bool:
+        """把进度提示发到群里；返回是否真的发出去了。"""
+        card = self._build_card_content(hint_text)
+        await self._send_feishu_message(
+            group_chat_id,
+            "chat_id",
+            card,
+            f"group_progress:{request_id}",
         )
-        self._pending_group_progress_tasks[request_id] = task
-
-    async def _send_group_progress_hint_after_delay(
-        self, request_id: str, metadata: dict[str, Any]
-    ) -> None:
-        """仅在请求持续较久时，补发一条极短群内处理提示。"""
-        try:
-            await asyncio.sleep(self._GROUP_PROGRESS_HINT_DELAY_SECONDS)
-            if self._pending_group_progress_tasks.get(request_id) is not asyncio.current_task():
-                return
-            if request_id in self._sent_group_progress_requests:
-                return
-            if not self._should_send_group_progress_hint(metadata):
-                return
-
-            group_chat_id = str(metadata.get("feishu_chat_id") or "").strip()
-            hint_text = self._build_group_progress_hint_text(metadata)
-            if not group_chat_id or not hint_text:
-                return
-
-            card = self._build_card_content(hint_text)
-            await self._send_feishu_message(
-                group_chat_id,
-                "chat_id",
-                card,
-                f"group_progress:{request_id}",
-            )
-            self._sent_group_progress_requests.add(request_id)
-            logger.info(
-                "[FeishuChannel] 群进度提示已发送: request_id=%s chat_id=%s text=%s",
-                request_id,
-                group_chat_id,
-                hint_text,
-            )
-        except Exception as e:
-            logger.warning("[FeishuChannel] 群进度提示发送失败: %s", e)
-        finally:
-            if self._pending_group_progress_tasks.get(request_id) is asyncio.current_task():
-                self._pending_group_progress_tasks.pop(request_id, None)
+        return True
 
     async def _handle_processing_status_event(
         self, msg: Message, metadata: dict[str, Any], payload: dict[str, Any]
     ) -> None:
         """处理网关发出的 processing_status 事件。"""
-        request_id = str(msg.id or "").strip()
-        if not request_id or not self._should_send_group_progress_hint(metadata):
-            return
-
-        if bool(payload.get("is_processing")):
-            self._schedule_group_progress_hint(request_id, metadata)
-            return
-
-        self._clear_group_progress_state(request_id)
+        await self._group_progress.handle_processing_status(
+            str(msg.id or "").strip(), metadata, payload
+        )
 
     def _build_reply_metadata(
         self, *, message: Any, sender_open_id: str, base_metadata: dict[str, Any]
@@ -2483,7 +2431,7 @@ class FeishuChannel(BaseChannel):
                 card_json = json.dumps(card, ensure_ascii=False)
                 request_id = str(msg.id or "").strip()
                 if request_id and msg.event_type != EventType.HEALTH_CHECK_RELAY:
-                    self._clear_group_progress_state(request_id)
+                    self._group_progress.clear(request_id)
                 await self._create_and_send_message(
                     FeishuMessageSendRequest(
                         receive_id=receive_id,
@@ -2499,7 +2447,7 @@ class FeishuChannel(BaseChannel):
             if skills_card_content:
                 request_id = str(msg.id or "").strip()
                 if request_id and msg.event_type != EventType.HEALTH_CHECK_RELAY:
-                    self._clear_group_progress_state(request_id)
+                    self._group_progress.clear(request_id)
                 await self._send_feishu_message(receive_id, id_type, skills_card_content, msg.id)
                 return
             if (
@@ -2515,7 +2463,7 @@ class FeishuChannel(BaseChannel):
 
             request_id = str(msg.id or "").strip()
             if request_id and msg.event_type != EventType.HEALTH_CHECK_RELAY:
-                self._clear_group_progress_state(request_id)
+                self._group_progress.clear(request_id)
 
             # 过滤群聊消息中的用户敏感信息
             content_str = self._filter_user_info_for_group(content_str, meta)

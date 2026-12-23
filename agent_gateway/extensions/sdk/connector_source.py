@@ -20,6 +20,7 @@ from agent_gateway.extensions.sdk.base import (
     BaseExtension,
     DownloadPolicy,
     _ArtifactSourceProviderBase,
+    _prune_empty_fields,
     _verification_result_to_dict,
 )
 
@@ -198,12 +199,7 @@ class ConnectorCandidate:
             "all_versions": list(self.all_versions),
             "metadata": dict(self.metadata),
         }
-        result: dict[str, Any] = {}
-        for key, value in raw.items():
-            if value is None or value in ((), [], {}):
-                continue
-            result[key] = value
-        return result
+        return _prune_empty_fields(raw)
 
 
 @dataclass(frozen=True)
@@ -263,12 +259,7 @@ class ConnectorDetail:
             "category_name": self.category_name,
             "metadata": dict(self.metadata),
         }
-        result: dict[str, Any] = {}
-        for key, value in raw.items():
-            if value is None or value in ((), [], {}):
-                continue
-            result[key] = value
-        return result
+        return _prune_empty_fields(raw)
 
 
 @dataclass(frozen=True)

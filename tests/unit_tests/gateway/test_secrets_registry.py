@@ -6,7 +6,7 @@
   jiuwenswarm/resources 的包内语义一致），防止未来再搬迁时静默漂移；
 - bundled registry 文件缺失时按既有设计静默回退 user-only；
 - set_os_environ 的两个写出口必须失效 resolved-config 缓存，
-  与 promote_staged_env 等其余 tip 写入口对齐（检视意见回归）。
+  与其余 tip 写入口对齐（检视意见回归）。
 """
 
 from __future__ import annotations

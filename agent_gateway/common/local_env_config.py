@@ -16,8 +16,8 @@ Storage contract (acceptance)::
 Isolation dimension is always ``(service_id, agent_id)`` (request-side).
 Tip bags live here; Manager ``_latest_*`` is write-through only.
 
-Tip formula B (effective tip)::
-    active[(sid, aid)] ∪ staged[(sid, aid)]   # staged wins on key clash
+Effective tip::
+    active[(sid, aid)]
 
 Task seal: when overlay is bound (including ``{}``), readers only see overlay.
 Same-request ``set_os_environ`` writes also patch the bound overlay so apply_* /
@@ -286,7 +286,6 @@ _DEFAULT_AGENT_ID = "default"
 EnvNsKey = tuple[str, str]
 
 _active_bags: dict[EnvNsKey, dict[str, Any]] = {}
-_staged_bags: dict[EnvNsKey, dict[str, Any]] = {}
 # Process-shared Track B from .env / cold start (not a per-agent tip).
 _process_baseline: dict[str, str] = {}
 
@@ -362,31 +361,12 @@ def get_active_env(
     return dict(_bag(_active_bags, resolve_env_ns(service_id, agent_id)))
 
 
-def get_staged_env(
-    service_id: str | None = None,
-    agent_id: str | None = None,
-) -> dict[str, Any]:
-    """Return a copy of staged env overrides for the resolved ``(sid, aid)``."""
-    return dict(_bag(_staged_bags, resolve_env_ns(service_id, agent_id)))
-
-
-def clear_staged_env(
-    service_id: str | None = None,
-    agent_id: str | None = None,
-) -> None:
-    key = resolve_env_ns(service_id, agent_id)
-    _staged_bags.pop(key, None)
-
-
 def effective_tip(
     service_id: str | None = None,
     agent_id: str | None = None,
 ) -> dict[str, Any]:
-    """Formula B: ``active ∪ staged`` (staged wins)."""
-    key = resolve_env_ns(service_id, agent_id)
-    merged = dict(_bag(_active_bags, key))
-    merged.update(_bag(_staged_bags, key))
-    return merged
+    """Tip read for the resolved ``(sid, aid)``; the active bag is the tip."""
+    return get_active_env(service_id, agent_id)
 
 
 def _invalidate_resolved_config_cache(
@@ -428,56 +408,6 @@ def _stringify_env_value(value: Any) -> str:
         except (TypeError, ValueError):
             return str(value)
     return str(value)
-
-
-def stage_env_overrides(
-    env_overrides: dict[str, Any] | None,
-    *,
-    service_id: str | None = None,
-    agent_id: str | None = None,
-) -> None:
-    """Merge env reload payload into staged bag without touching active."""
-    if not isinstance(env_overrides, dict):
-        return
-    bag = _bag(_staged_bags, resolve_env_ns(service_id, agent_id))
-    for env_key, env_value in normalize_product_env_aliases(env_overrides).items():
-        key = str(env_key)
-        if key in SPAWN_ENV_KEYS:
-            logger.warning("拒绝 stage 轨道 A 键: %s", key)
-            continue
-        if env_value is None:
-            # 用 None 标记删除意图，让 promote_staged_env 能通过
-            # if value is None 分支正确执行 active.pop(name, None)。
-            # 不能用 bag.pop(key, None)，否则 staged bag 为空时
-            # promote_staged_env 会提前返回，删除意图丢失。
-            bag[key] = None
-        else:
-            text = _stringify_env_value(env_value)
-            if key in _EMPTY_OMIT_ENV_KEYS and not text.strip():
-                continue
-            bag[key] = text
-
-
-def promote_staged_env(
-    *,
-    service_id: str | None = None,
-    agent_id: str | None = None,
-) -> None:
-    """Promote staged bag into active tip for this pair (tip-only)."""
-    key = resolve_env_ns(service_id, agent_id)
-    staged = _staged_bags.get(key)
-    if not staged:
-        return
-    active = _bag(_active_bags, key)
-    sid, aid = key
-    for name, value in list(staged.items()):
-        if value is None:
-            active.pop(name, None)
-            _pop_bare_if_default_default(sid, aid, name)
-        else:
-            active[name] = _plaintext_tip_value(name, value)
-    _staged_bags.pop(key, None)
-    _invalidate_resolved_config_cache(service_id=sid, agent_id=aid)
 
 
 def _plaintext_tip_value(name: str, value: Any) -> str:
@@ -588,9 +518,8 @@ class _ActiveEnvDict(MutableMapping[str, Any]):
         return len(self._target())
 
     def clear(self) -> None:
-        # Test helper: wipe all bags (active + staged) for isolation.
+        # Test helper: wipe all bags for isolation.
         _active_bags.clear()
-        _staged_bags.clear()
 
     def update(
         self,
@@ -932,7 +861,7 @@ def mirror_bare_business_env_to_default_ns(*, force: bool = False) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Readers (seal + formula B)
+# Readers (seal + tip)
 # ---------------------------------------------------------------------------
 
 
@@ -952,7 +881,7 @@ def _read_from_mapping(name: str, mapping: dict[str, Any], default: Any = None) 
 
 
 def get_local_config(name: str, default=None):
-    """Track-B reader: bound overlay (seal) → formula B tip → process env.
+    """Track-B reader: bound overlay (seal) → tip → process env.
 
     Falls back to ``os.environ`` for names not present in the tip (e.g. cold
     start or non-Track-B keys) so ``${VAR}`` config substitution keeps working
@@ -1089,7 +1018,6 @@ def reset_local_env_state_for_tests() -> None:
     """Clear bags + baseline + unbound overlay/ns ContextVars (unit tests only)."""
     global _mirrored_once
     _active_bags.clear()
-    _staged_bags.clear()
     _process_baseline.clear()
     _mirrored_once = False
     # Best-effort: cannot fully reset ContextVar without tokens; set unbound.
