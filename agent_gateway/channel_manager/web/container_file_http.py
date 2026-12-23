@@ -840,9 +840,18 @@ def attach_container_file_routes(app: FastAPI, channel: WebChannel) -> None:
     """Mount ``/file-api`` when channel has an AgentOSRouterClient backend."""
     from agent_gateway.extensions.auth.common import headers_to_dict
 
-    from agent_gateway.application.client_policies import select_container_file_backend
+    from agent_gateway.application.client_policies import (
+        select_container_file_backend,
+        select_container_file_backend_from_client,
+    )
 
-    client = select_container_file_backend(getattr(channel, "container_file_client", None))
+    backend_client = getattr(channel, "container_file_client", None)
+    profile = getattr(channel, "deployment_profile", None)
+    client = (
+        select_container_file_backend(profile, backend_client)
+        if profile is not None
+        else select_container_file_backend_from_client(backend_client)
+    )
     if client is None:
         return
 

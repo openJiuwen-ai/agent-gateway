@@ -12,6 +12,7 @@ import os
 import re
 import threading
 import time
+from enum import Enum
 from typing import Any, Callable
 
 from e2a.message import EventType, Message, ReqMethod
@@ -32,6 +33,7 @@ from agent_gateway.channel_manager.im_platforms.group_ack import (
     generate_group_ack_text,
     normalize_group_ack_text,
 )
+from agent_gateway.channel_manager.im_platforms.group_progress import GroupProgressTracker
 from agent_gateway.channel_manager.im_platforms.inbound_pipeline import (
     InboundAdmission,
     build_inbound_message,
@@ -58,6 +60,17 @@ except ImportError:
     WECOM_AVAILABLE = False
     WSClient = None
     generate_req_id = None
+
+
+class _MediaType(Enum):
+    IMAGE = ("image", "图片")
+    FILE = ("file", "文件")
+    VOICE = ("voice", "语音")
+    VIDEO = ("video", "视频")
+
+    def __init__(self, body_key: str, label: str) -> None:
+        self.body_key = body_key
+        self.label = label
 
 
 class WecomConfig(BaseModel):
@@ -109,8 +122,16 @@ class WecomChannel(BaseChannel):
         self._main_loop: asyncio.AbstractEventLoop | None = None
         self._pending_message_batches: dict[tuple[str, str], dict[str, Any]] = {}
         self._pending_message_lock = asyncio.Lock()
-        self._pending_group_progress_tasks: dict[str, asyncio.Task[None]] = {}
-        self._sent_group_progress_requests: set[str] = set()
+        self._group_progress = GroupProgressTracker(
+            chat_id_key="wecom_chat_id",
+            task_name_prefix="wecom-progress",
+            log_tag="[WecomChannel]",
+            logger=logger,
+            delay_seconds=self._GROUP_PROGRESS_HINT_DELAY_SECONDS,
+            should_send=self._should_send_group_progress_hint,
+            build_hint_text=self._build_group_progress_hint_text,
+            send_hint=self._send_group_progress_hint,
+        )
         self._stopping = False
         self._stream_text_buffers: dict[str, str] = {}
         self._stream_completed_requests: set[str] = set()
@@ -355,81 +376,20 @@ class WecomChannel(BaseChannel):
             return self._GROUP_PROGRESS_HINT_TEXTS[1]
         return self._GROUP_PROGRESS_HINT_TEXTS[0]
 
-    def _clear_group_progress_state(self, request_id: str) -> None:
-        """清理指定请求的延迟提示任务和已发送标记。"""
-        pending_task = self._pending_group_progress_tasks.pop(request_id, None)
-        if pending_task and not pending_task.done():
-            pending_task.cancel()
-        self._sent_group_progress_requests.discard(request_id)
-
-    def _should_schedule_group_progress_hint(
-        self, request_id: str, metadata: dict[str, Any]
+    async def _send_group_progress_hint(
+        self, group_chat_id: str, hint_text: str, request_id: str
     ) -> bool:
-        """判断是否需要安排群内处理提示。
+        """把进度提示发到群里；未连接时返回 False，不算已发送。
 
-        Args:
-            request_id: 请求ID
-            metadata: 请求元数据
-
-        Returns:
-            bool: 是否需要安排提示
+        ``request_id`` 只为对齐共享契约，企微发送本身不需要它。
         """
-        if not request_id:
+        if not self._ws_client or not getattr(self._ws_client, "is_connected", False):
             return False
-        if request_id in self._pending_group_progress_tasks:
-            return False
-        if request_id in self._sent_group_progress_requests:
-            return False
-        if not self._should_send_group_progress_hint(metadata):
-            return False
-        return True
-
-    def _schedule_group_progress_hint(self, request_id: str, metadata: dict[str, Any]) -> None:
-        """为慢请求安排一条延迟发送的群内处理提示。"""
-        if not self._should_schedule_group_progress_hint(request_id, metadata):
-            return
-
-        task = asyncio.create_task(
-            self._send_group_progress_hint_after_delay(request_id, dict(metadata)),
-            name=f"wecom-progress-{request_id}",
+        await self._ws_client.send_message(
+            group_chat_id,
+            {"msgtype": "markdown", "markdown": {"content": hint_text}},
         )
-        self._pending_group_progress_tasks[request_id] = task
-
-    async def _send_group_progress_hint_after_delay(
-        self, request_id: str, metadata: dict[str, Any]
-    ) -> None:
-        """仅在请求持续较久时，补发一条极短群内处理提示。"""
-        try:
-            await asyncio.sleep(self._GROUP_PROGRESS_HINT_DELAY_SECONDS)
-            if self._pending_group_progress_tasks.get(request_id) is not asyncio.current_task():
-                return
-            if request_id in self._sent_group_progress_requests:
-                return
-            if not self._should_send_group_progress_hint(metadata):
-                return
-
-            group_chat_id = str(metadata.get("wecom_chat_id") or "").strip()
-            hint_text = self._build_group_progress_hint_text(metadata)
-            if not group_chat_id or not hint_text:
-                return
-
-            if self._ws_client and getattr(self._ws_client, "is_connected", False):
-                await self._ws_client.send_message(
-                    group_chat_id,
-                    {"msgtype": "markdown", "markdown": {"content": hint_text}},
-                )
-                self._sent_group_progress_requests.add(request_id)
-                logger.info(
-                    "[WecomChannel] 群进度提示已发送: request_id=%s chat_id=%s text=%s",
-                    request_id,
-                    group_chat_id,
-                    hint_text,
-                )
-        except Exception as e:
-            logger.warning("[WecomChannel] 群进度提示发送失败: %s", e)
-        finally:
-            if self._pending_group_progress_tasks.get(request_id) is asyncio.current_task():
-                self._pending_group_progress_tasks.pop(request_id, None)
+        return True
 
     @staticmethod
     def _should_send_private_reply(
@@ -460,15 +420,9 @@ class WecomChannel(BaseChannel):
         self, msg: Message, metadata: dict[str, Any], payload: dict[str, Any]
     ) -> None:
         """处理网关发出的 processing_status 事件。"""
-        request_id = str(msg.id or "").strip()
-        if not request_id or not self._should_send_group_progress_hint(metadata):
-            return
-
-        if bool(payload.get("is_processing")):
-            self._schedule_group_progress_hint(request_id, metadata)
-            return
-
-        self._clear_group_progress_state(request_id)
+        await self._group_progress.handle_processing_status(
+            str(msg.id or "").strip(), metadata, payload
+        )
 
     def _build_reply_metadata(
         self, *, frame: dict, sender_user_id: str, base_metadata: dict[str, Any]
@@ -1241,7 +1195,7 @@ class WecomChannel(BaseChannel):
 
         request_id = str(msg.id or "").strip()
         if request_id:
-            self._clear_group_progress_state(request_id)
+            self._group_progress.clear(request_id)
 
         try:
             is_dm = str(meta.get("reply_scope") or "").strip().lower() == "dm"
@@ -1401,11 +1355,7 @@ class WecomChannel(BaseChannel):
         self._stream_text_buffers.clear()
         self._stream_completed_requests.clear()
 
-        for task in list(self._pending_group_progress_tasks.values()):
-            if not task.done():
-                task.cancel()
-        self._pending_group_progress_tasks.clear()
-        self._sent_group_progress_requests.clear()
+        self._group_progress.cancel_all()
 
         if self._connect_task:
             self._connect_task.cancel()
@@ -1427,8 +1377,8 @@ class WecomChannel(BaseChannel):
 
     # ==================== 文件消息处理方法 ====================
 
-    async def _handle_image_message(self, frame: dict) -> None:
-        """处理图片消息"""
+    async def _handle_media_message(self, frame: dict, media: _MediaType) -> None:
+        """按企微回调的媒体类型下载附件并转交消息处理器。"""
         if not self.config.enable_file_download:
             logger.debug("WecomChannel 文件下载功能已禁用")
             return
@@ -1438,26 +1388,33 @@ class WecomChannel(BaseChannel):
             return
 
         body = frame.get("body", {})
-        image_data = body.get("image", {})
-        url = image_data.get("url", "")
-        aes_key = image_data.get("aeskey", "")
+        media_data = body.get(media.body_key, {})
+        url = media_data.get("url", "")
+        aes_key = media_data.get("aeskey", "")
 
         if not url or not aes_key:
-            logger.warning("WecomChannel 图片消息缺少 url 或 aeskey")
+            logger.warning("WecomChannel %s消息缺少 url 或 aeskey", media.label)
             return
 
-        # 提取消息信息
-        chatid, req_id, _ = self._extract_frame_info(frame)
-        message_id = req_id or f"img_{int(time.time() * 1000)}"
+        _, message_id, _ = self._extract_frame_info(frame)
+        if not message_id:
+            # 下载 ID 会写入文件名，图片沿用历史前缀 img。
+            prefix = "img" if media is _MediaType.IMAGE else media.body_key
+            message_id = f"{prefix}_{int(time.time() * 1000)}"
+        download_kwargs = {
+            "url": url,
+            "aes_key": aes_key,
+            "message_id": message_id,
+            "file_category": media.body_key,
+        }
+        details: list[str] = []
+        if media is _MediaType.FILE:
+            filename = media_data.get("filename", "unknown_file")
+            download_kwargs["filename"] = filename
+            details.append(str(filename))
 
-        # 下载图片
         try:
-            file_info = await self._file_service.download_file(
-                url=url,
-                aes_key=aes_key,
-                message_id=message_id,
-                file_category="images",
-            )
+            file_info = await self._file_service.download_file(**download_kwargs)
         except AttachmentPersistError:
             logger.warning(
                 "[WecomChannel] 附件落盘失败（AgentServer 不可达），整条消息按可重试错误失败"
@@ -1465,157 +1422,31 @@ class WecomChannel(BaseChannel):
             await self._send_attachment_error_reply(frame)
             return
 
-        if not file_info:
-            content = "[图片: 下载失败]"
+        if file_info:
+            logger.info("WecomChannel %s下载成功: %s", media.label, file_info["path"])
         else:
-            content = "[图片]"
-            logger.info(f"WecomChannel 图片下载成功: {file_info['path']}")
+            details.append("下载失败")
 
-        # 构建消息并发送
-        await self._send_file_message_to_handler(frame, content, [file_info] if file_info else None)
+        suffix = f": {' '.join(details)}" if details else ""
+        await self._send_file_message_to_handler(
+            frame, f"[{media.label}{suffix}]", [file_info] if file_info else None
+        )
+
+    async def _handle_image_message(self, frame: dict) -> None:
+        """处理图片消息"""
+        await self._handle_media_message(frame, _MediaType.IMAGE)
 
     async def _handle_file_message(self, frame: dict) -> None:
         """处理文件消息"""
-        if not self.config.enable_file_download:
-            logger.debug("WecomChannel 文件下载功能已禁用")
-            return
-
-        if not self._file_service:
-            logger.warning("WecomChannel 文件服务未初始化")
-            return
-
-        body = frame.get("body", {})
-        file_data = body.get("file", {})
-        url = file_data.get("url", "")
-        aes_key = file_data.get("aeskey", "")
-        filename = file_data.get("filename", "unknown_file")
-
-        if not url or not aes_key:
-            logger.warning("WecomChannel 文件消息缺少 url 或 aeskey")
-            return
-
-        # 提取消息信息
-        chatid, req_id, _ = self._extract_frame_info(frame)
-        message_id = req_id or f"file_{int(time.time() * 1000)}"
-
-        # 下载文件
-        try:
-            file_info = await self._file_service.download_file(
-                url=url,
-                aes_key=aes_key,
-                message_id=message_id,
-                file_category="files",
-                filename=filename,
-            )
-        except AttachmentPersistError:
-            logger.warning(
-                "[WecomChannel] 附件落盘失败（AgentServer 不可达），整条消息按可重试错误失败"
-            )
-            await self._send_attachment_error_reply(frame)
-            return
-
-        if not file_info:
-            content = f"[文件: {filename} 下载失败]"
-        else:
-            content = f"[文件: {filename}]"
-            logger.info(f"WecomChannel 文件下载成功: {file_info['path']}")
-
-        # 构建消息并发送
-        await self._send_file_message_to_handler(frame, content, [file_info] if file_info else None)
+        await self._handle_media_message(frame, _MediaType.FILE)
 
     async def _handle_voice_message(self, frame: dict) -> None:
         """处理语音消息"""
-        if not self.config.enable_file_download:
-            logger.debug("WecomChannel 文件下载功能已禁用")
-            return
-
-        if not self._file_service:
-            logger.warning("WecomChannel 文件服务未初始化")
-            return
-
-        body = frame.get("body", {})
-        voice_data = body.get("voice", {})
-        url = voice_data.get("url", "")
-        aes_key = voice_data.get("aeskey", "")
-
-        if not url or not aes_key:
-            logger.warning("WecomChannel 语音消息缺少 url 或 aeskey")
-            return
-
-        # 提取消息信息
-        chatid, req_id, _ = self._extract_frame_info(frame)
-        message_id = req_id or f"voice_{int(time.time() * 1000)}"
-
-        # 下载语音
-        try:
-            file_info = await self._file_service.download_file(
-                url=url,
-                aes_key=aes_key,
-                message_id=message_id,
-                file_category="voice",
-            )
-        except AttachmentPersistError:
-            logger.warning(
-                "[WecomChannel] 附件落盘失败（AgentServer 不可达），整条消息按可重试错误失败"
-            )
-            await self._send_attachment_error_reply(frame)
-            return
-
-        if not file_info:
-            content = "[语音: 下载失败]"
-        else:
-            content = "[语音]"
-            logger.info(f"WecomChannel 语音下载成功: {file_info['path']}")
-
-        # 构建消息并发送
-        await self._send_file_message_to_handler(frame, content, [file_info] if file_info else None)
+        await self._handle_media_message(frame, _MediaType.VOICE)
 
     async def _handle_video_message(self, frame: dict) -> None:
         """处理视频消息"""
-        if not self.config.enable_file_download:
-            logger.debug("WecomChannel 文件下载功能已禁用")
-            return
-
-        if not self._file_service:
-            logger.warning("WecomChannel 文件服务未初始化")
-            return
-
-        body = frame.get("body", {})
-        video_data = body.get("video", {})
-        url = video_data.get("url", "")
-        aes_key = video_data.get("aeskey", "")
-
-        if not url or not aes_key:
-            logger.warning("WecomChannel 视频消息缺少 url 或 aeskey")
-            return
-
-        # 提取消息信息
-        chatid, req_id, _ = self._extract_frame_info(frame)
-        message_id = req_id or f"video_{int(time.time() * 1000)}"
-
-        # 下载视频
-        try:
-            file_info = await self._file_service.download_file(
-                url=url,
-                aes_key=aes_key,
-                message_id=message_id,
-                file_category="video",
-            )
-        except AttachmentPersistError:
-            logger.warning(
-                "[WecomChannel] 附件落盘失败（AgentServer 不可达），整条消息按可重试错误失败"
-            )
-            await self._send_attachment_error_reply(frame)
-            return
-
-        if not file_info:
-            content = "[视频: 下载失败]"
-        else:
-            content = "[视频]"
-            logger.info(f"WecomChannel 视频下载成功: {file_info['path']}")
-
-        # 构建消息并发送
-        await self._send_file_message_to_handler(frame, content, [file_info] if file_info else None)
+        await self._handle_media_message(frame, _MediaType.VIDEO)
 
     async def _handle_mixed_message(self, frame: dict) -> None:
         """处理图文混排消息"""
@@ -1664,7 +1495,7 @@ class WecomChannel(BaseChannel):
                             url=url,
                             aes_key=aes_key,
                             message_id=f"{message_id}_{idx}",
-                            file_category="images",
+                            file_category=item_type,
                         )
                     except AttachmentPersistError:
                         logger.warning(
