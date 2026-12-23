@@ -378,21 +378,14 @@ class ExtensionInstallState:
             for key, existing in list(packages.items()):
                 if existing.package_id != record.package_id or existing.version == record.version:
                     continue
-                packages[key] = _retired(existing)
+                packages[key] = replace(existing, active=False, enabled=False)
             key = _key(record.package_id, record.version)
             previous = packages.get(key)
             updated = _with_defaults(record)
-            packages[key] = ExtensionInstallRecord(
-                package_id=updated.package_id,
-                version=updated.version,
-                origin=updated.origin,
-                asset_id=updated.asset_id,
-                install_path=updated.install_path,
+            packages[key] = replace(
+                updated,
                 active=True,
                 enabled=True,
-                installed_at=updated.installed_at
-                or (previous.installed_at if previous else "")
-                or _timestamp(),
                 domain=updated.domain or (previous.domain if previous else ""),
                 status="active",
                 error="",
@@ -410,20 +403,12 @@ class ExtensionInstallState:
             for key, record in list(packages.items()):
                 if record.package_id != package_id or (version and record.version != version):
                     continue
-                packages[key] = ExtensionInstallRecord(
-                    package_id=record.package_id,
-                    version=record.version,
-                    origin=record.origin,
-                    asset_id=record.asset_id,
-                    install_path=record.install_path,
+                packages[key] = replace(
+                    record,
                     active=record.active if active is None else active,
                     enabled=record.enabled if enabled is None else enabled,
-                    installed_at=record.installed_at,
-                    domain=record.domain,
                     status=status if status in _PACKAGE_STATUSES else record.status,
                     error=error,
-                    digest=record.digest,
-                    update_time=record.update_time,
                 )
                 changed = True
             return None, changed
@@ -780,24 +765,6 @@ def _with_defaults(record: ExtensionInstallRecord) -> ExtensionInstallRecord:
         installed_at=record.installed_at or _timestamp(),
         domain=record.domain,
         status=record.status if record.status in _PACKAGE_STATUSES else "active",
-        error=record.error,
-        digest=record.digest,
-        update_time=record.update_time,
-    )
-
-
-def _retired(record: ExtensionInstallRecord) -> ExtensionInstallRecord:
-    return ExtensionInstallRecord(
-        package_id=record.package_id,
-        version=record.version,
-        origin=record.origin,
-        asset_id=record.asset_id,
-        install_path=record.install_path,
-        active=False,
-        enabled=False,
-        installed_at=record.installed_at,
-        domain=record.domain,
-        status=record.status,
         error=record.error,
         digest=record.digest,
         update_time=record.update_time,

@@ -40,6 +40,7 @@ generated: true
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
 | [extensions/sdk](#module-extensions-sdk) |
 | [extensions_v2](#module-extensions_v2) |
+| [extensions_v2/management](#module-extensions_v2-management) |
 | [heartbeat](#module-heartbeat) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
@@ -51,6 +52,7 @@ generated: true
 | [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [storage](#module-storage) |
 | [storage/backends](#module-storage-backends) |
+| [storage/backends/db](#module-storage-backends-db) |
 | [storage_assembly](#module-storage_assembly) |
 | [telemetry.py](#module-telemetry-py) |
 | [tests/unit_tests/gateway](#module-tests-unit_tests-gateway) |
@@ -164,9 +166,11 @@ generated: true
 | [F_20261222_1049_channel-get-conf-registration](F_20261222_1049_channel-get-conf-registration.md) | F | Web 按渠道类型注册配置读取方法 | mingo007 | 无独立 D：仅收敛已有 Web 配置读取方法的注册逻辑，RPC 契约不变。 |
 | [F_20261222_1113_channel-set-conf-registration](F_20261222_1113_channel-set-conf-registration.md) | F | Web 按渠道类型绑定配置写入方法 | mingo007 | 无独立 D：仅调整既有 Web 配置写入处理器的绑定方式，RPC 契约不变。 |
 | [F_20261222_2249_file-picker-dialog-tail-share](F_20261222_2249_file-picker-dialog-tail-share.md) | F | 文件选择器对话框后端共用输出收尾与 Linux 参数拼装 | mingo007 | 无独立 D：单模块内对话框输出收尾与 zenity / yad 参数拼装去重，函数名与入参不变，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_0007_web-http-outbound-release](F_20261223_0007_web-http-outbound-release.md) | F | Web HTTP 处理函数共用请求 Outbound 释放 | mingo007 | 无独立 D：重复的 finally 释放块收敛为共享助手，响应、释放序列与日志逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261223_1251_web-unary-proxies](F_20261223_1251_web-unary-proxies.md) | F | Web 纯透传方法共用单次请求代理注册 | mingo007 | 无独立 D：仅复用 Web 内部代理注册，方法、请求和响应契约不变。 |
 | [F_20261223_1325_web-team-target-peers](F_20261223_1325_web-team-target-peers.md) | F | Web 响应和事件共用团队投递目标查找 | mingo007 | 无独立 D：仅统一 Web 内两处相同的目标查找，保留各自的请求优先级、未命中回退与协议。 |
 | [F_20261223_1356_web-tk-picker-child](F_20261223_1356_web-tk-picker-child.md) | F | Web 目录与单文件选择器共用 Linux Tk 子进程脚本 | mingo007 | 无独立 D：Web 单模块内合并两个 Tk 兜底脚本，不变更公开接口或平台选择策略，无需独立设计。 |
+| [F_20261223_1752_web-session-clients](F_20261223_1752_web-session-clients.md) | F | Web 会话投递共用活跃连接遍历 | mingo007 | 无独立 D：仅复用 Web 内部会话连接的遍历，不改变投递策略、协议或注册表结构。 |
 
 <a id="module-common"></a>
 
@@ -178,6 +182,7 @@ generated: true
 | [F_20261221_2102_gateway-logging-rework](F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
 | [F_20261222_2134_tui-dispatched-user-id](F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
 | [F_20261223_0133_local-env-staged-tip](F_20261223_0133_local-env-staged-tip.md) | F | 删除 local_env_config 里无写入方的 staged tip 机制 | mingo007 | 无独立 D：纯删除无调用方的两阶段 tip 机制，不改在用读写路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1658_model-default-inference](F_20261223_1658_model-default-inference.md) | F | 在已隔离的模型条目上推断默认项 | mingo007 | 无独立 D：仅调整私有推断函数的副本所有权，不改变模型配置契约。 |
 
 <a id="module-config"></a>
 
@@ -230,6 +235,7 @@ generated: true
 | [F_20261204_0931_agentos_workspace_affinity](F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261219_1709_cron-replay-expiry](F_20261219_1709_cron-replay-expiry.md) | F | 定时任务直播按到期顺序回收空闲回放 | mingo007 | 无独立 D：仅调整进程内回放缓存的过期索引，订阅、TTL 与 Redis 契约不变。 |
 | [F_20261221_1007_cron-claim-expiry](F_20261221_1007_cron-claim-expiry.md) | F | 定时任务按补发截止时间回收认领记录 | mingo007 | 无独立 D：仅调整调度器进程内的到期索引；生产认领、推送和补发规则不变，非法私有输入显式失败。 |
+| [F_20261223_1302_cron-pending-wake-index](F_20261223_1302_cron-pending-wake-index.md) | F | Cron 按运行标识查重待执行的唤醒事件 | mingo007 | 无独立 D：仅优化调度器进程内的待执行事件查重，调度与持久化契约不变。 |
 | [F_20261223_1347_cron-event-run-state](F_20261223_1347_cron-event-run-state.md) | F | 定时任务唤醒和推送共用运行记录初始化 | mingo007 | 无独立 D：只复用调度器内部的运行记录查找和构造，不改事件、持久化或认领规则。 |
 
 <a id="module-enterprise"></a>
@@ -239,6 +245,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [F_20261222_2113_template-create-share](F_20261222_2113_template-create-share.md) | F | 14 个企业模板服务共用 create 落库外壳 | mingo007 | 无独立 D：同构 create 流程去重，保留校验顺序、模块内取仓库、落库语义与返回形状；创建日志按检视意见使用仓库名。 |
 | [F_20261222_2216_quota-policy-tx-share](F_20261222_2216_quota-policy-tx-share.md) | F | 团队配额与 swarmflow 策略语句共用执行骨架 | mingo007 | 无独立 D：同包内两个服务的同构事务骨架去重，方法签名、SQL 与异常语义不变，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-enterprise-config-effective"></a>
@@ -301,6 +308,14 @@ generated: true
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261223_0150_orphaned-hub-client](F_20261223_0150_orphaned-hub-client.md) | F | 删除已无调用方的 Gateway SkillHub 客户端模块 | mingo007 | 无独立 D：纯删除无调用方的模块与其单测，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
+<a id="module-extensions_v2-management"></a>
+
+## extensions_v2/management
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1804_extension-record-updates](F_20261223_1804_extension-record-updates.md) | F | 扩展安装状态更新只声明变化字段 | mingo007 | 无独立 D：仅在扩展管理内部复用冻结记录，不改变共享文件格式、持锁范围或激活规则。 |
+
 <a id="module-heartbeat"></a>
 
 ## heartbeat
@@ -349,6 +364,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1738_cron-etcd-migration-delta](F_20261219_1738_cron-etcd-migration-delta.md) | F | 定时任务只回写需要迁移且版本未变的 etcd 记录 | mingo007 | 无独立 D：沿用现有模式推断和版本条件写接口，不改变任务格式或公开契约。 |
+| [F_20261223_1744_cron-job-builder](F_20261223_1744_cron-job-builder.md) | F | Cron 统一使用 build_cron_job 构建任务 | mingo007 | 无独立 D：移除文件后端的 build_job 浅封装，共享构建函数更名为 build_cron_job；参数契约和存储格式不变。 |
 
 <a id="module-scripts-gateway_perf"></a>
 
@@ -397,6 +413,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1726_yaml-write-snapshot](F_20261219_1726_yaml-write-snapshot.md) | F | 文件后端在单次写锁内复用 YAML 文档 | mingo007 | 无独立 D：仅调整文件后端持锁读写的内部数据传递，不改存储协议和文件格式。 |
+
+<a id="module-storage-backends-db"></a>
+
+## storage/backends/db
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1819_db-list-column-readers](F_20261223_1819_db-list-column-readers.md) | F | 数据库列表读取按查询复用列信息和方言 | mingo007 | 无独立 D：仅优化 DB 后端一次列表查询内的行转换，保持存储契约、字段类型和写入逻辑。 |
 
 <a id="module-storage_assembly"></a>
 

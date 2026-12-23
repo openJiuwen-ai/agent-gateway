@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi import FastAPI
@@ -121,6 +121,8 @@ def app_with_mock(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, AsyncMock]:
         "agent_gateway.channel_manager.web.web_http_timeouts",
         TIMEOUTS_PATH,
     )
+
+    monkeypatch.setitem(sys.modules, "agent_gateway.channel_manager.web.outbound", outbound_mod)
 
     web_http_routes = _load_module("jw_web_http_api_routes_under_test", HTTP_PATH)
     channel = SimpleNamespace(unregister_request_outbound=AsyncMock())
@@ -277,6 +279,24 @@ def test_http_sse_outbound_enterprise_keeps_open_on_foreign_processing_false(mon
         assert events[-1]["payload"]["request_id"] == "chat-new"
 
     asyncio.run(_run())
+
+
+async def test_release_skips_a_missing_outbound():
+    channel = SimpleNamespace(unregister_request_outbound=AsyncMock())
+    logger = Mock(spec=logging.Logger)
+    await outbound_mod.release_request_outbound(channel, None, caller_logger=logger)
+    channel.unregister_request_outbound.assert_not_awaited()
+    logger.debug.assert_not_called()
+
+
+async def test_release_propagates_cancellation():
+    channel = SimpleNamespace(unregister_request_outbound=AsyncMock(side_effect=asyncio.CancelledError))
+    peer = outbound_mod.HttpJsonOutbound()
+    logger = Mock(spec=logging.Logger)
+    with pytest.raises(asyncio.CancelledError):
+        await outbound_mod.release_request_outbound(channel, peer, caller_logger=logger)
+    channel.unregister_request_outbound.assert_awaited_once_with(peer)
+    logger.debug.assert_not_called()
 
 
 def test_http_json_outbound_wait_response():
@@ -797,6 +817,37 @@ def test_sse_positive_timeout_still_ends_stream():
         )
 
     asyncio.run(_run())
+
+
+@pytest.mark.parametrize("release_error", [None, RuntimeError("release failed")])
+@pytest.mark.parametrize("method,path,accept", [
+    ("GET", "/api/v1/connection/status", "application/json"),
+    ("GET", "/api/v1/sessions/s1/history", "application/json"),
+    ("POST", "/api/v1/chat/completions", "text/event-stream"),
+])
+def test_http_routes_release_outbound_once(app_with_mock, monkeypatch, method, path, accept, release_error):
+    app, dispatch = app_with_mock
+    peer = _FakePeer([{"type": "res", "id": "r", "ok": True, "payload": {}}])
+    dispatch.return_value = peer, "r", "s1"
+    release = app.state.test_channel.unregister_request_outbound
+    release.side_effect = release_error
+    logger = Mock(spec=logging.Logger)
+    monkeypatch.setattr(sys.modules["jw_web_http_api_routes_under_test"], "logger", logger)
+
+    body = {"session_id": "s1", "query": "hello"} if method == "POST" else None
+    response = TestClient(app).request(method, path, json=body, headers={"Accept": accept})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith(accept)
+    if accept == "text/event-stream":
+        assert "event: web.response" in response.text
+    else:
+        assert response.json()["ok"] is True
+    release.assert_awaited_once_with(peer)
+    if release_error is None:
+        logger.debug.assert_not_called()
+    else:
+        logger.debug.assert_called_once_with("[WebHTTP] unregister_request_outbound failed", exc_info=True)
 
 
 def test_history_json_collects_messages(app_with_mock):

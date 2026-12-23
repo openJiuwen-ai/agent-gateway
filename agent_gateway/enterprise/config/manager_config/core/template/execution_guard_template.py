@@ -17,9 +17,9 @@ from ...schemas.execution_guard_body import validate_execution_guard_body
 from ...schemas.template_schemas import ExecutionGuardTemplateUpdateRequest
 from .persistence import (
     apply_template_update,
+    create_template_via_service,
     delete_template_via_service,
     get_template_row,
-    upsert_template_row,
 )
 from .template_id import normalize_template_id
 
@@ -70,17 +70,12 @@ class ExecutionGuardTemplateService:
         if "body" not in template:
             raise ValueError("execution_guard_templates.create requires body object")
         repo = require_enterprise_repository(_TABLE)
-        await upsert_template_row(
+        return await create_template_via_service(
             repo,
-            template.get("template_id"),
-            lambda now: _build_row_from_template(template, now=now),
+            template,
+            build_row=_build_row_from_template,
+            logger=logger,
         )
-        result = {"template_id": normalize_template_id(template.get("template_id"))}
-        logger.info(
-            "[ManagerConfigReceiver] execution_guard_templates create template_id=%s",
-            result["template_id"],
-        )
-        return result
 
     async def update(self, template_id: str, updates: dict[str, Any]) -> None:
         if template_id is None:

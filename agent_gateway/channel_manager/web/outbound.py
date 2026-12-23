@@ -153,6 +153,18 @@ class Outbound(Protocol):
         ...
 
 
+async def release_request_outbound(
+    channel: Any, outbound: Outbound | None, *, caller_logger: logging.Logger,
+) -> None:
+    """Release a request outbound without masking the HTTP response or suppressing cancellation."""
+    if outbound is None:
+        return
+    try:
+        await channel.unregister_request_outbound(outbound)
+    except Exception:  # noqa: BLE001
+        caller_logger.debug("[WebHTTP] unregister_request_outbound failed", exc_info=True)
+
+
 class _HttpOutboundBase:
     """Shared fields for JSON / SSE HTTP outbounds."""
 
