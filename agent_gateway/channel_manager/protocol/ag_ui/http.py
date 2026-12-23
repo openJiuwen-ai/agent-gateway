@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from collections.abc import Awaitable
 from contextlib import aclosing
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import anyio
 from ag_ui.core import (
@@ -20,27 +22,29 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import ValidationError
 
-from agent_gateway.common.paths import get_user_workspace_dir
 from agent_gateway.common.security.ws_origin import (
     is_allowed_browser_origin,
     is_origin_check_enabled,
 )
+from agent_gateway.enterprise.user_plane_auth.enabled import user_plane_enabled
 from agent_gateway.extensions_v2.business_models import (
     AdmissionInput, Admitted, AnonymousPrincipal, BoundSession, BusinessContext,
-    DirectResponse, Dropped, IdentityInput, NormalizeInput, ProjectInput,
+    DirectResponse, Dropped, IdentityInput, NormalizeInput, NormalizeResult, ProjectInput,
     ProjectedFrames, ProtocolFrame, RecipientSpec, Rejected, ResolvedPrincipal,
     SessionBindInput,
 )
 from agent_gateway.extensions_v2.business_runtime import invoke_business
 from .adapter import assemble_input, input_message, normalize_input, validate_run
-from .backend import E2ABackend
+from .backend import DispatchRejected, E2ABackend, cancelled_before_dispatch
 from .events import EXECUTION_STATUS, EventMapper, execution_state
-from .store import AGUIError, ThreadStore
+from .identity import AgUIIdentity, resolve_enterprise_identity
+from .store import AGUIError, Claim, SqliteThreadStore, ThreadKey, ThreadStore, ThreadStoreProtocol
 
 logger = logging.getLogger(__name__)
 RUN_PATH = "/api/ag-ui/run"
 MAX_BODY_BYTES = 2 * 1024 * 1024
 ANONYMOUS_PRINCIPAL = "anonymous"
+_T = TypeVar("_T")
 
 
 @dataclass(frozen=True)
@@ -48,6 +52,40 @@ class AGUIConfig:
     store_path: Path | None = None
     execution_timeout: float = 600
     cancel_timeout: float = 20
+    store_timeout: float = 30
+
+
+async def _store_io(operation: Awaitable[_T], timeout: float) -> _T:
+    """Do not expose SQL, credentials or snapshot contents in protocol errors."""
+    try:
+        # Unlike asyncio.timeout, this respects run_sync's non-abandoning
+        # cancellation scope once a SQLite worker has started its transaction.
+        with anyio.fail_after(timeout, shield=True):
+            return await operation
+    except AGUIError:
+        raise
+    except Exception as exc:
+        logger.warning("AG-UI storage operation failed error=%s", type(exc).__name__)
+        raise AGUIError("Thread storage unavailable", "STORE_UNAVAILABLE", 503) from exc
+
+
+async def _store_write(operation: Awaitable[None], timeout: float) -> None:
+    """Settle the write even on a direct Task.cancel() from the ASGI server."""
+    with anyio.CancelScope(shield=True):
+        task = asyncio.create_task(_store_io(operation, timeout))
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # On Python 3.11+, cancelling asyncio.wait() leaves the writer running.
+            # Awaiting task directly here would forward a second cancellation to it.
+            while not task.done():
+                try:
+                    await asyncio.wait((task,))
+                except asyncio.CancelledError:
+                    continue
+            if not task.cancelled():
+                task.exception()  # Observe any storage error, preserving cancellation.
+            raise
 
 
 def _cors_headers(request: Request) -> dict[str, str]:
@@ -70,42 +108,134 @@ def _checked(result: Any) -> Any:
     return result
 
 
-async def _principal(channel: Any, request: Request) -> Any:
+async def _handshake_user(channel: Any, request: Request) -> str | None:
     result = await channel.authenticate_handshake(
         path=RUN_PATH, headers=request.headers,
         remote=request.client.host if request.client else "", channel="web",
     )
     if result is None:
-        authenticated = AnonymousPrincipal()
-        hint: dict[str, Any] = {}
-    else:
-        identity = str(getattr(result, "user_id", "") or "").strip()
-        if not bool(getattr(result, "success", False)) or not identity:
-            raise AGUIError("Unauthorized", "UNAUTHORIZED", 401)
-        authenticated = ResolvedPrincipal(identity, provenance="authenticated")
-        hint = {"authenticated": {"principal_id": identity, "provenance": "authenticated"}}
+        return None
+    identity = str(getattr(result, "user_id", "") or "").strip()
+    if not bool(getattr(result, "success", False)) or not identity:
+        raise AGUIError("Unauthorized", "UNAUTHORIZED", 401)
+    return identity
 
-    identity_input = IdentityInput(BusinessContext("ag-ui", "http"), "ag-ui", hint=hint)
+
+async def _read_body(request: Request) -> bytearray:
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_BODY_BYTES:
+            raise AGUIError("request body is too large", "BODY_TOO_LARGE", 413)
+    return body
+
+
+async def _enterprise_run(request: Request, bound_user: str | None) -> tuple[AgUIIdentity, RunAgentInput]:
+    """Reconcile top-level user_id, group_id and bot_id before parsing the AG-UI input.
+
+    The user-plane gate checks the original declarations against the headers,
+    query and platform session. Strip them and the untrusted gateway_id before
+    RunAgentInput validation. Only the verified identity determines routing.
+    """
+    if request.headers.get("cookie") and not request.headers.get("authorization"):
+        # A cookie must not turn a cross-site simple form POST into an execution.
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+            raise AGUIError("Expected application/json", "INVALID_CONTENT_TYPE", 415)
+    body = await _read_body(request)
+    try:
+        # The file-route guard inspects only small bodies with a Content-Length.
+        # Retain every top-level declaration, including on a chunked POST.
+        raw = json.loads(body)
+        if not isinstance(raw, dict):
+            raise ValueError("expected object")
+    except (ValueError, RecursionError) as exc:
+        raise AGUIError("invalid RunAgentInput", "INVALID_INPUT", 422) from exc
+    identity = await resolve_enterprise_identity(request, raw)
+    if bound_user is not None and bound_user != identity.user_id:
+        raise AGUIError("user mismatch", "USER_MISMATCH", 403)
+    for field in ("user_id", "group_id", "bot_id", "gateway_id"):
+        raw.pop(field, None)
+    try:
+        return identity, RunAgentInput.model_validate(raw)
+    except ValidationError as exc:
+        # Validation details can contain complete private prompts and state.
+        raise AGUIError("invalid RunAgentInput", "INVALID_INPUT", 422) from exc
+
+
+async def _admit(verified: str | AgUIIdentity | None) -> tuple[str | AgUIIdentity, BusinessContext]:
+    """Extensions can deny a platform identity, but cannot change its routing scope."""
+    context = BusinessContext("ag-ui", "http")
+    if isinstance(verified, AgUIIdentity):
+        context = replace(
+            context, principal_id=verified.user_id, tenant_id=verified.group_id,
+            provenance="authenticated", attributes={"bot_id": verified.bot_id},
+        )
+        authenticated = ResolvedPrincipal(verified.user_id, verified.group_id, "authenticated", context.attributes)
+    elif verified is not None:
+        authenticated = ResolvedPrincipal(verified, provenance="authenticated")
+    else:
+        authenticated = AnonymousPrincipal()
+    hint = {}
+    if isinstance(authenticated, ResolvedPrincipal):
+        hint["authenticated"] = {"principal_id": authenticated.principal_id, "provenance": "authenticated"}
+    identity_input = IdentityInput(context, "ag-ui", hint=hint)
 
     async def native(value):
         if value.provider != identity_input.provider or value.hint != identity_input.hint:
             return Rejected("NOT_SUPPORTED", "native AG-UI identity does not support input changes")
         return authenticated
 
-    return _checked(await invoke_business("gateway.identity_resolve", identity_input, native))
+    identity = _checked(await invoke_business("gateway.identity_resolve", identity_input, native))
+    if isinstance(verified, AgUIIdentity):
+        if (not isinstance(identity, ResolvedPrincipal) or identity.principal_id != verified.user_id
+                or identity.tenant_id != verified.group_id
+                or identity.attributes.get("bot_id", verified.bot_id) != verified.bot_id):
+            raise AGUIError("enterprise identity cannot be replaced", "FORBIDDEN", 403)
+        principal = verified
+        context = replace(context, phase="run", attributes={**identity.attributes, "bot_id": verified.bot_id})
+    else:
+        resolved = isinstance(identity, ResolvedPrincipal)
+        principal = identity.principal_id if resolved else ANONYMOUS_PRINCIPAL
+        context = BusinessContext(
+            "ag-ui", "run", principal_id=principal, tenant_id=identity.tenant_id if resolved else None,
+            provenance=identity.provenance if resolved else "anonymous", attributes=identity.attributes,
+        )
+
+    async def admit(value):
+        return Admitted()
+
+    admission = _checked(await invoke_business(
+        "gateway.admission_decide", AdmissionInput(context, "run"), admit,
+    ))
+    if (isinstance(verified, AgUIIdentity)
+            and admission.attributes.get("bot_id", verified.bot_id) != verified.bot_id):
+        raise AGUIError("enterprise agent cannot be replaced", "FORBIDDEN", 403)
+    return principal, replace(context, attributes={**context.attributes, **admission.attributes})
 
 
-async def _read_run(request: Request) -> RunAgentInput:
-    body = bytearray()
-    async for chunk in request.stream():
-        body.extend(chunk)
-        if len(body) > MAX_BODY_BYTES:
-            raise AGUIError("request body is too large", "BODY_TOO_LARGE", 413)
-    try:
-        return RunAgentInput.model_validate_json(body)
-    except ValidationError as exc:
-        # Validation details can contain complete private prompts and state.
-        raise AGUIError("invalid RunAgentInput", "INVALID_INPUT", 422) from exc
+async def _normalize_run(
+    run: RunAgentInput, claim: Claim, context: BusinessContext,
+) -> tuple[NormalizeResult, dict[str, Any] | None, list[dict[str, str]]]:
+    thread = claim.snapshot
+
+    async def native(value):
+        return normalize_input(value.message, thread)
+
+    normalized = await invoke_business(
+        "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
+    )
+    terminal = isinstance(normalized, (DirectResponse, Dropped, Rejected))
+    # A local response cannot settle an outstanding host interrupt.
+    if terminal and thread["pending"]:
+        raise AGUIError(
+            "short-circuited runs cannot consume pending tool results", "TOOL_RESULTS_MISMATCH", 409,
+        )
+    # Takeovers can skip native(), so always check the original history and tool batch.
+    normalize_input(input_message(run), thread)
+    if terminal:
+        return normalized, None, []
+    params, added = assemble_input(run, {**thread, "request_id": claim.request_id}, normalized)
+    return normalized, params, added
 
 
 def _verify_history(thread: dict, records: list[dict]) -> None:
@@ -130,16 +260,28 @@ def _verify_history(thread: dict, records: list[dict]) -> None:
 
 def attach_ag_ui_routes(
     app: FastAPI, channel: Any, *, config: AGUIConfig | None = None,
-    backend: Any = None, store: ThreadStore | None = None,
+    backend: Any = None, store: ThreadStore | ThreadStoreProtocol | None = None,
 ) -> None:
     config = config or AGUIConfig()
     backend = backend or E2ABackend(channel)
 
-    def get_store() -> ThreadStore:
-        nonlocal store
-        if store is None:
-            store = ThreadStore(config.store_path or get_user_workspace_dir() / "agent" / ".checkpoint" / "ag_ui.sqlite3")
-        return store
+    db = SqliteThreadStore(store) if isinstance(store, ThreadStore) else store
+    init_lock = asyncio.Lock()
+
+    async def get_store() -> ThreadStoreProtocol:
+        nonlocal db
+        if db is not None:
+            return db
+        # WebChannel prepares its store before listening. Standalone apps may omit it.
+        ready_store = getattr(app.state, "ag_ui_store", None)
+        if ready_store is not None:
+            return ready_store
+        async with init_lock:
+            if db is None:
+                from agent_gateway.storage_assembly.ag_ui import build_ag_ui_store
+
+                db = await build_ag_ui_store(config.store_path)
+        return db
 
     @app.options(RUN_PATH)
     async def preflight(request: Request) -> Response:
@@ -153,8 +295,11 @@ def attach_ag_ui_routes(
             for value in request.headers.get("access-control-request-headers", "").split(",")
             if value.strip()
         }
+        allowed = ["Content-Type", "Authorization", "Accept"]
+        if user_plane_enabled():
+            allowed.extend(("X-Group-Id", "X-Bot-Id", "X-User-Id"))
         if request.headers.get("access-control-request-method") != "POST" or not requested <= {
-            "content-type", "authorization", "accept",
+            name.lower() for name in allowed
         }:
             return JSONResponse(
                 {"error": "preflight method or headers are not allowed", "code": "CORS_NOT_ALLOWED"},
@@ -162,7 +307,7 @@ def attach_ag_ui_routes(
             )
         headers.update({
             "Access-Control-Allow-Methods": "POST",
-            "Access-Control-Allow-Headers": "Content-Type, Authorization, Accept",
+            "Access-Control-Allow-Headers": ", ".join(allowed),
         })
         return Response(status_code=204, headers=headers)
 
@@ -172,118 +317,127 @@ def attach_ag_ui_routes(
             "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
         }
-        thread = None
-        run = None
-        principal = ""
-        original_thread = None
+        claim: Claim | None = None
+
+        async def save(*, release: bool = False) -> None:
+            await _store_write(storage.save(claim, claim.snapshot, release=release), config.store_timeout)
+
+        async def finish() -> None:
+            try:
+                await save(release=True)
+            except AGUIError:
+                # A connection can fail after COMMIT. Only a fully matching, released
+                # snapshot containing our unique request is evidence of success.
+                snapshot, active = await _store_io(storage.load(claim.key), config.store_timeout)
+                if (active is not None or snapshot != claim.snapshot
+                        or not any(m.get("request_id") == claim.request_id for m in snapshot["messages"])):
+                    raise
+
+        async def cleanup(*, release: bool = True) -> None:
+            try:
+                await save(release=release)
+            except AGUIError:
+                logger.warning("AG-UI claim cleanup unconfirmed request_id=%s", claim.request_id)
+
         try:
             headers.update(_cors_headers(request))
-            identity = await _principal(channel, request)
-            principal = identity.principal_id if isinstance(identity, ResolvedPrincipal) else ANONYMOUS_PRINCIPAL
-            context = BusinessContext(
-                "ag-ui", "run", principal_id=principal,
-                tenant_id=identity.tenant_id if isinstance(identity, ResolvedPrincipal) else None,
-                provenance=identity.provenance if isinstance(identity, ResolvedPrincipal) else "anonymous",
-                attributes=identity.attributes,
-            )
+            bound_user = await _handshake_user(channel, request)
+            if user_plane_enabled():
+                # Authorize the complete platform scope before exposing it to extensions.
+                verified, run = await _enterprise_run(request, bound_user)
+                validate_run(run)
+                key = ThreadKey(verified.storage_principal(), run.thread_id)
+                storage = await _store_io(get_store(), config.store_timeout)
+                if run.messages and run.messages[-1].role == "tool":
+                    # Reject unknown scopes before extensions. Only the later
+                    # atomic claim can establish ownership and the pending batch.
+                    try:
+                        await _store_io(storage.load(key), config.store_timeout)
+                    except AGUIError as exc:
+                        if exc.code != "THREAD_NOT_FOUND":
+                            raise
+                        raise AGUIError("no matching pending tools", "TOOL_RESULTS_MISMATCH", 409) from exc
+                principal, context = await _admit(verified)
+            else:
+                principal, context = await _admit(bound_user)
+                try:
+                    run = RunAgentInput.model_validate_json(await _read_body(request))
+                except ValidationError as exc:
+                    raise AGUIError("invalid RunAgentInput", "INVALID_INPUT", 422) from exc
+                validate_run(run)
+                key = ThreadKey(principal, run.thread_id)
+                storage = await _store_io(get_store(), config.store_timeout)
 
-            async def admit(value):
-                return Admitted()
-
-            admission = _checked(await invoke_business(
-                "gateway.admission_decide", AdmissionInput(context, "run"), admit,
-            ))
-            context = replace(context, attributes={**context.attributes, **admission.attributes})
-            run = await _read_run(request)
-            validate_run(run)
-            db = get_store()
+            created_session_id = None
             normalized = None
             params = None
             added = []
 
-            async def normalize():
+            async def reserve() -> None:
+                nonlocal claim
+                claim = await storage.claim(key, run.run_id)
+
+            async def prepare(session_id: str | None) -> None:
                 nonlocal normalized, params, added
-
-                async def native(value):
-                    return normalize_input(value.message, thread)
-
-                normalized = await invoke_business(
-                    "gateway.message_normalize", NormalizeInput(context, input_message(run)), native,
+                if claim is None:
+                    await _store_write(reserve(), config.store_timeout)
+                if isinstance(principal, AgUIIdentity):
+                    if not claim.snapshot["pending"] and run.messages and run.messages[-1].role == "tool":
+                        raise AGUIError("no matching pending tools", "TOOL_RESULTS_MISMATCH", 409)
+                    if session_id is not None and session_id != claim.snapshot["session_id"]:
+                        raise AGUIError("enterprise session cannot be replaced", "FORBIDDEN", 403)
+                normalized, params, added = await _normalize_run(
+                    run, claim, replace(context, phase="message_normalize"),
                 )
-                terminal = isinstance(normalized, (DirectResponse, Dropped, Rejected))
-                if terminal:
-                    # 短路不执行宿主工具；宿主侧仍挂起的工具中断无法通过本次响应收尾，
-                    # 消费这批结果会让线程与宿主状态永久分叉，因此有待办批时直接拒绝。
-                    if thread["pending"]:
-                        raise AGUIError(
-                            "short-circuited runs cannot consume pending tool results",
-                            "TOOL_RESULTS_MISMATCH", 409,
-                        )
-                    # 短路同样要执行原生入参校验，避免畸形或过期输入被当作已消费写入 thread。
-                    normalize_input(input_message(run), thread)
-                else:
-                    # 扩展直接返回 NormalizedMessages 时不会经过 native，必须在这里对原始
-                    # 请求再校验一次，避免过期、缺条或错序的历史被直接交给宿主。
-                    normalize_input(input_message(run), thread)
-                    params, added = assemble_input(run, thread, normalized)
 
-            created_session_id = None
+            async def bind(value: SessionBindInput) -> BoundSession:
+                nonlocal created_session_id
+                await prepare(value.session_id)
+                current = claim.snapshot["session_id"]
+                candidate = current if value.session_id is None else value.session_id
+                if params is None:
+                    return BoundSession(current or "")
+                if candidate is None:
+                    created_session_id = await backend.create(principal, claim.snapshot["create_token"])
+                    return BoundSession(created_session_id, created=True)
+                return BoundSession(candidate)
 
-            async def bind(value):
-                nonlocal thread, original_thread, created_session_id
-                thread = db.claim(principal, run.thread_id, run.run_id)
-                original_thread = deepcopy(thread)
-                created = thread["session_id"] is None and value.session_id is None
-                if value.session_id is not None:
-                    thread["session_id"] = value.session_id
-                await normalize()
-                if isinstance(normalized, (DirectResponse, Dropped, Rejected)):
-                    return BoundSession(thread["session_id"] or "")
-                if thread["session_id"] is None:
-                    thread["session_id"] = await backend.create(principal, thread["create_token"])
-                    created_session_id = thread["session_id"]
-                return BoundSession(thread["session_id"], created)
-
-            async def discard_created_session() -> None:
-                if created_session_id is None:
-                    return
-                try:
-                    await backend.delete(principal, created_session_id)
-                except Exception:
-                    logger.warning(
-                        "AG-UI failed to delete unused session %s", created_session_id, exc_info=True,
-                    )
-
+            # Keep the candidate out of the snapshot until the entire binding
+            # chain returns. A handler may reject or replace the result of next().
+            selected = None
             try:
                 bound = _checked(await invoke_business(
                     "gateway.session_bind_decide",
-                    SessionBindInput(context, "thread", metadata={"thread_id": run.thread_id, "run_id": run.run_id}), bind,
+                    SessionBindInput(context, "thread", metadata={"thread_id": run.thread_id, "run_id": run.run_id}),
+                    bind,
                 ))
-            except BaseException:
-                await discard_created_session()
-                raise
-            if created_session_id is not None and bound.session_id != created_session_id:
-                await discard_created_session()
-            if thread is None:
-                # A takeover owns its mapping; only the local execution claim is acquired here.
-                thread = db.claim(principal, run.thread_id, run.run_id)
-                original_thread = deepcopy(thread)
-            if normalized is None:
-                await normalize()
-            terminal_input = isinstance(normalized, (DirectResponse, Dropped, Rejected))
-            if not terminal_input and not bound.session_id:
-                raise AGUIError("empty session binding", "INVALID_BINDING", 502)
-            if not terminal_input:
-                thread["session_id"] = bound.session_id
-                context = replace(context, session_id=bound.session_id)
-            if not terminal_input and thread["messages"]:
-                _verify_history(thread, await backend.history(principal, bound.session_id))
-            if terminal_input:
-                thread = original_thread
-            db.save(principal, run.thread_id, thread)
+                if normalized is None:
+                    # A takeover can skip native binding but still needs a local claim.
+                    await prepare(bound.session_id)
+                thread = claim.snapshot
+                terminal_input = params is None
+                if not terminal_input:
+                    if not isinstance(bound.session_id, str) or not bound.session_id.strip():
+                        raise AGUIError("invalid session binding", "INVALID_BINDING", 502)
+                    if (isinstance(principal, AgUIIdentity)
+                            and bound.session_id != (created_session_id or thread["session_id"])):
+                        raise AGUIError("enterprise session cannot be replaced", "FORBIDDEN", 403)
+                    if thread["messages"] and bound.session_id != created_session_id:
+                        _verify_history(thread, await backend.history(principal, bound.session_id))
+                    selected = bound.session_id
+            finally:
+                if created_session_id is not None and created_session_id != selected:
+                    with anyio.move_on_after(config.cancel_timeout, shield=True):
+                        try:
+                            await backend.delete(principal, created_session_id)
+                        except Exception as exc:
+                            logger.warning("AG-UI unused session cleanup failed error=%s", type(exc).__name__)
+            if selected is not None and selected != thread["session_id"]:
+                thread["session_id"] = selected
+                await save()
         except BaseException as exc:
-            if thread is not None and run is not None:
-                get_store().save(principal, run.thread_id, original_thread if original_thread is not None else thread, release=True)
+            if claim is not None:
+                await cleanup()
             if isinstance(exc, (asyncio.CancelledError, KeyboardInterrupt, SystemExit)):
                 raise
             if isinstance(exc, AGUIError):
@@ -294,10 +448,7 @@ def attach_ag_ui_routes(
         encoder = EventEncoder(accept=request.headers.get("accept"))
         entered = False
         recipient = RecipientSpec("ag-ui", run.run_id, run.thread_id)
-        projection_context = BusinessContext(
-            "ag-ui", "event_project", principal_id=principal,
-            provenance="authenticated" if principal != ANONYMOUS_PRINCIPAL else "anonymous",
-        )
+        projection_context = replace(context, phase="event_project")
 
         async def project(mapper, payload):
             async def native(value):
@@ -342,11 +493,11 @@ def attach_ag_ui_routes(
             nonlocal entered
             entered = True
             mapper = EventMapper(
-                run.thread_id, run.run_id, thread["request_id"],
+                run.thread_id, run.run_id, claim.request_id,
                 params["client_tools"] if params else [],
             )
             accepted = False
-            committed = False
+            finalizing = False
             dispatched = False
             rejected = False
             try:
@@ -361,9 +512,9 @@ def attach_ag_ui_routes(
                             raise AGUIError("direct response must be text", "NOT_SUPPORTED")
                         if direct_value:
                             for event in (
-                                TextMessageStartEvent(message_id=thread["request_id"], role="assistant"),
-                                TextMessageContentEvent(message_id=thread["request_id"], delta=direct_value),
-                                TextMessageEndEvent(message_id=thread["request_id"]),
+                                TextMessageStartEvent(message_id=claim.request_id, role="assistant"),
+                                TextMessageContentEvent(message_id=claim.request_id, delta=direct_value),
+                                TextMessageEndEvent(message_id=claim.request_id),
                             ):
                                 yield encoder.encode(event)
                     # DirectResponse 和 Dropped 都已消费本次输入：登记客户端已发送的
@@ -372,7 +523,7 @@ def attach_ag_ui_routes(
                     for message in run.messages[len(thread["messages"]):]:
                         ref = {
                             "id": message.id, "role": message.role,
-                            "request_id": thread["request_id"], "local": True,
+                            "request_id": claim.request_id, "local": True,
                         }
                         if message.role == "tool":
                             ref["tool_call_id"] = message.tool_call_id
@@ -381,20 +532,21 @@ def attach_ag_ui_routes(
                     # 消息；登记它会让下一次 run 触发 HISTORY_MISMATCH。
                     if direct_value:
                         thread["messages"].append({
-                            "id": thread["request_id"], "role": "assistant",
-                            "request_id": thread["request_id"], "local": True,
+                            "id": claim.request_id, "role": "assistant",
+                            "request_id": claim.request_id, "local": True,
                         })
                     thread["pending"] = []
-                    db.save(principal, run.thread_id, thread)
+                    finalizing = True
+                    await finish()
                     yield encoder.encode(RunFinishedEvent(thread_id=run.thread_id, run_id=run.run_id))
                     return
                 dispatched = True
                 async with asyncio.timeout(config.execution_timeout):
-                    async with aclosing(backend.stream(principal, thread["session_id"], thread["request_id"], params)) as stream:
+                    async with aclosing(backend.stream(principal, thread["session_id"], claim.request_id, params)) as stream:
                         terminal = None
                         async for payload in stream:
                             if payload.get("event_type") == EXECUTION_STATUS:
-                                state = execution_state(payload, thread["request_id"])
+                                state = execution_state(payload, claim.request_id)
                                 if state == "rejected" and not accepted:
                                     rejected = True
                                     raise AGUIError("AgentServer rejected the input", "INPUT_REJECTED", 502)
@@ -404,7 +556,7 @@ def attach_ag_ui_routes(
                                     accepted = True
                                     thread["messages"].extend(added)
                                     thread["pending"] = []
-                                    db.save(principal, run.thread_id, thread)
+                                    await save()
                                     continue
                             if payload.get("event_type") == "keepalive":
                                 continue
@@ -424,34 +576,48 @@ def attach_ag_ui_routes(
                         if ref:
                             thread["messages"].append(ref)
                         thread["pending"] = mapper.calls
-                        db.save(principal, run.thread_id, thread)
-                        committed = True
-                        yield encoder.encode(terminal)
-            except asyncio.CancelledError:
+                # Publish only after the host stream closed and the next worker can
+                # see the pending batch and acquire the thread in the same read.
+                finalizing = True
+                await finish()
+                yield encoder.encode(terminal)
+            except asyncio.CancelledError as exc:
+                if not accepted and cancelled_before_dispatch(exc, claim.request_id):
+                    rejected = True
                 raise
             except Exception as exc:
+                if not accepted and (isinstance(exc, DispatchRejected) or cancelled_before_dispatch(exc, claim.request_id)):
+                    rejected = True
+                if rejected:
+                    # The client can retry on another replica as soon as it sees RUN_ERROR.
+                    finalizing = True
+                    try:
+                        await save(release=True)
+                    except AGUIError as storage_error:
+                        exc = storage_error
                 if isinstance(exc, TimeoutError):
                     exc = AGUIError("execution timed out", "EXECUTION_TIMEOUT", 504)
-                logger.warning("AG-UI execution failed request_id=%s code=%s", thread["request_id"], getattr(exc, "code", "INTERNAL_ERROR"))
+                logger.warning("AG-UI execution failed request_id=%s code=%s", claim.request_id, getattr(exc, "code", "INTERNAL_ERROR"))
                 yield encoder.encode(RunErrorEvent(
                     message=str(exc) if isinstance(exc, AGUIError) else "Gateway execution failed",
                     code=exc.code if isinstance(exc, AGUIError) else "INTERNAL_ERROR",
                 ))
             finally:
-                # Shield cleanup from Starlette's disconnect cancellation scope.
-                # The persistent claim remains held if targeted cancel fails.
-                with anyio.CancelScope(shield=True):
-                    release = committed or not dispatched or rejected
-                    if dispatched and not committed and not rejected:
-                        thread["blocked"] = True
-                        try:
-                            release = await asyncio.wait_for(
-                                backend.cancel(principal, thread["session_id"], thread["request_id"]),
-                                timeout=config.cancel_timeout,
-                            )
-                        except Exception:
-                            logger.warning("AG-UI cancellation unconfirmed request_id=%s", thread["request_id"])
-                    db.save(principal, run.thread_id, thread, release=release)
+                # A lost final COMMIT acknowledgement is ambiguous. Never cancel a
+                # completed host or attempt a second write over its successor.
+                if not finalizing:
+                    with anyio.CancelScope(shield=True):
+                        release = not dispatched or rejected
+                        if not release:
+                            thread["blocked"] = True
+                            try:
+                                release = await asyncio.wait_for(
+                                    backend.cancel(principal, thread["session_id"], claim.request_id),
+                                    timeout=config.cancel_timeout,
+                                )
+                            except Exception:
+                                logger.warning("AG-UI cancellation unconfirmed request_id=%s", claim.request_id)
+                        await cleanup(release=release)
 
         class RunResponse(StreamingResponse):
             async def __call__(self, scope, receive, send):
@@ -464,6 +630,6 @@ def attach_ag_ui_routes(
                     with anyio.CancelScope(shield=True):
                         await self.body_iterator.aclose()
                         if not entered:
-                            db.save(principal, run.thread_id, thread, release=True)
+                            await cleanup()
 
         return RunResponse(events(), media_type=encoder.get_content_type(), headers=headers)

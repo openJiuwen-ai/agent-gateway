@@ -30,7 +30,9 @@
 
 ### 上游入口
 
-AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 后，预检和运行请求均使用 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 校验来源。[AG-UI 接入指南](../AG-UI.md)
+AG-UI 随 WebChannel 默认启用，`/api/ag-ui/run` 默认接受任意 Origin。设置 `AGENT_GATEWAY_ENABLE_ORIGIN_CHECK=1` 后，预检和运行请求均使用 `AGENT_GATEWAY_WS_ALLOWED_ORIGIN_HOSTS` 校验来源。企业 runtime 部署须在每轮提供平台会话、组织和 Agent 信息，详见[企业版用户面认证](../AG-UI.md#企业版用户面认证)。
+
+WebChannel 根据部署形态和 Gateway 数据库配置自动选择 AG-UI 线程存储。个人版沿用本地 SQLite，企业分布式、主备或多副本部署必须使用共享数据库。详见[跨副本续跑与存储切换](../AG-UI.md#跨副本续跑与存储切换)。
 
 | 变量 | 默认值 | 说明 |
 | --- | --- | --- |

@@ -1911,9 +1911,12 @@ class WebChannel(BaseWsChannel):
     async def _start_uvicorn_server(self) -> None:
         """同一端口承载 WebChannel 的 WebSocket 与 HTTP 路由（uvicorn/FastAPI）。"""
         from agent_gateway.channel_manager.web.web_channel_app import build_web_channel_app
+        from agent_gateway.storage_assembly.ag_ui import build_ag_ui_store
         from agent_gateway.transport.uvicorn_listener import UvicornListener
 
+        ag_ui_store = await build_ag_ui_store()
         app = build_web_channel_app(self)
+        app.state.ag_ui_store = ag_ui_store
         ssl_context = getattr(app.state, "web_listener_ssl_context", self.config.ssl_context)
         ws_enabled = getattr(app.state, "web_listener_ws_enabled", True)
         if self.config.plaintext_host and not ws_enabled:
