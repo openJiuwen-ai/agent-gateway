@@ -25,10 +25,11 @@ Bug 报告建议包含：Gateway 版本、操作系统与 Python 版本、复现
 ## 提交 Pull Request
 
 1. Fork [openJiuwen/agent-gateway](https://gitcode.com/openJiuwen/agent-gateway)。
-2. 从 `agent_os` 分支拉出特性分支（后续将切换到 `develop`）：
+2. 从上游 `develop` 分支拉出工作分支：
 
 ```bash
-git checkout -b feature/your-feature-name origin/agent_os
+git fetch origin develop
+git checkout -b feature/your-feature-name origin/develop
 ```
 
 3. 完成修改并本地验证：
@@ -45,14 +46,14 @@ bash scripts/build.sh      # 需要时验证打包
 git commit -s -m "feat(gateway): add xxx"
 ```
 
-5. 推送分支并创建 PR，按 `.gitcode/PULL_REQUEST_TEMPLATE.md` 填写问题、变更与测试结果。
+5. 先推送分支到个人 Fork 仓，再向主仓 `openJiuwen/agent-gateway` 的 `develop` 分支提交 PR，按 `.gitcode/PULL_REQUEST_TEMPLATE.md` 填写问题、变更、测试结果并关联 Issue（关闭独立问题用 `Fixes #<id>`，关联总跟踪 Issue 用 `Refs #<id>`）。
 
 ## 分支与提交规范
 
-- 分支名：`feature/<name>`、`fix/<name>`、`docs/<name>`、`chore/<name>`
+- 分支名：`feature/<name>`、`fix/<name>`、`refactor/<name>`、`docs/<name>`、`chore/<name>`（AI 辅助分支可使用 `codex/<name>`）
 - 提交信息：[Conventional Commits](https://www.conventionalcommits.org/zh-hans/v1.0.0/)，格式 `<type>(<scope>): <summary>`
 - 常用 type：`feat`、`fix`、`docs`、`refactor`、`test`、`chore`
-- 一个 PR 只做一件事，避免混入无关格式化或重构
+- 按模块粒度拆分提交与 PR：一个 PR 聚焦单一模块/单一职责，保持单个 sign-off 提交（避免多提交触发 `stat/needs-squash`），不混入无关格式化或跨模块顺手重构
 
 ## 代码规范
 

@@ -507,6 +507,14 @@ def _attach_package_allowlist_header(headers: dict[str, str]) -> None:
 _TEAM_LIST_CATALOG_ROUTE: tuple[str, str] = ("GET", "/teams")
 _TEAM_LIST_SESSION_ROUTE: tuple[str, str] = REST_ROUTES["team.list"]
 
+# 无 {session_id} 占位符的 team.* 路由（/teams、/teams/{team_name}、
+# /teams/templates、/teams/bindings、/teams/actions/* 等）：前端团队面板
+# 发起这些请求时携带的当前 UI 亲和会话号（信封顶层 session_id）可能指向
+# 已删除的共享会话；回填进 query/body 会被 AgentServer 团队控制面的会话
+# 存活 guard 当成显式业务 session_id 误拦（"session was permanently deleted"，
+# 毫秒级拒绝且不触碰 runtime）。这里仅阻断信封回填：params 显式携带的
+# 业务 session_id 原样保留。
+
 
 def declared_http_routes() -> tuple[tuple[str, str, str], ...]:
     """本仓声明的南向网址清单：``(方法名, 动词, 路径)``。
@@ -639,8 +647,15 @@ def assemble_rest_request(envelope: E2AEnvelope, *, base_url: str) -> AssembledR
     elif is_team_list_catalog:
         # 目录态不带业务会话号：清掉空串/空白等占位值，也不回填信封亲和号。
         values.pop("session_id", None)
+    elif method.startswith("team.") and "{session_id}" not in template:
+        # 无 {session_id} 占位符的 team.* 路由：信封亲和号不回填进 query/body
+        # （params 显式业务 session_id 保留原值）。X-Session-Id 头仍由
+        # identity_headers 透传，AgentServer 侧信封 session_id 供日志与
+        # 内部路由使用。
+        pass
     elif envelope.session_id and not values.get("session_id"):
-        # 仅目录态 team.list 例外；其他路由保持原有信封回填行为（含无占位符路由）。
+        # 仅目录态 team.list 与无 {session_id} 占位符的 team.* 路由例外；
+        # 其余路由保持原有信封回填行为（含无占位符路由）。
         values["session_id"] = envelope.session_id
     if method == "project.lifecycle" and (
         values.get("events") or values.get("inventory")

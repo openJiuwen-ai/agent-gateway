@@ -27,6 +27,7 @@ from agent_gateway.channel_manager.web.req_method_routing import (
     UnknownMethodPolicy,
     route_req_method,
 )
+from agent_gateway.common.request_identity import read_gateway_user_id
 from agent_gateway.common.request_method import parse_request_method
 from agent_gateway.common.security.ws_origin import extract_handshake_request, get_header_value
 from agent_gateway.common.ws_diagnostics import (
@@ -291,15 +292,6 @@ class ProtocolRuntime(BaseWebChannel):
         return None
 
     @staticmethod
-    def _connection_user_id(ws: Any) -> str | None:
-        """返回握手时确定的连接 user_id。"""
-        uid = getattr(ws, "_gateway_user_id", None)
-        if uid is None:
-            return None
-        text = str(uid).strip()
-        return text or None
-
-    @staticmethod
     def _connection_agent_type(ws: Any) -> str:
         """返回当前 WS 连接绑定的 agent_type（缺省 jiuwenswarm）。"""
         raw = getattr(ws, "_gateway_agent_type", None)
@@ -519,7 +511,7 @@ class ProtocolRuntime(BaseWebChannel):
         for key in session_keys:
             sid = key[1]
             self._detached_tui_sessions[sid] = _DetachedTuiSession(
-                user_id=self._connection_user_id(ws),
+                user_id=read_gateway_user_id(ws),
                 scope=self._tui_routing_scope(ws),
                 expires_at=now + _TUI_REATTACH_GRACE_SECONDS,
                 # All of them: a running stream may be older than any number of later
@@ -531,7 +523,7 @@ class ProtocolRuntime(BaseWebChannel):
             )
 
     def _detached_tui_session_matches(self, record: _DetachedTuiSession, ws: Any) -> bool:
-        user_id = self._connection_user_id(ws)
+        user_id = read_gateway_user_id(ws)
         return (
             record.expires_at > time.monotonic()
             and user_id is not None
@@ -586,8 +578,14 @@ class ProtocolRuntime(BaseWebChannel):
         end a turn that is being watched again. Requests of a Session another
         window holds are left alone for the same reason.
         """
+        # Many requests share a Session. A missing holder scans all bindings;
+        # reuse that result only within this synchronous disconnect check.
+        held_sessions: dict[str, bool] = {}
+
         def held(session_id: str) -> bool:
-            return self._session_holder_open("tui", session_id)
+            if session_id not in held_sessions:
+                held_sessions[session_id] = self._session_holder_open("tui", session_id)
+            return held_sessions[session_id]
 
         request_sessions = getattr(ws, "_tui_stale_request_sessions", None) or {}
         return (
@@ -829,7 +827,7 @@ class ProtocolRuntime(BaseWebChannel):
             return None
         # 关联条目的持有者由 origin.request_key 精确决定，不再做 2↔3 兜底。
         owner = self._request_to_client.get(origin.request_key)
-        if owner is not origin.ws or self._connection_user_id(owner) != origin.user_id:
+        if owner is not origin.ws or read_gateway_user_id(owner) != origin.user_id:
             return None
         response_user = getattr(msg, "user_id", None)
         if response_user and str(response_user) != str(origin.user_id or ""):
@@ -1516,7 +1514,7 @@ class ProtocolRuntime(BaseWebChannel):
                 # 作用域以门禁结论为准；连接钩子改写了连接身份时按最终主体重算，
                 # 保持接入前「钩子之后取最终身份」的口径。
                 identity = tui_identity.identity
-                final_user_id = self._connection_user_id(ws)
+                final_user_id = read_gateway_user_id(ws)
                 if final_user_id == (identity.user_id or None):
                     ws._web_routing = dict(identity.scope)
                 else:
@@ -1634,7 +1632,7 @@ class ProtocolRuntime(BaseWebChannel):
                         return await native(current)
                     return await invoke_business(event_type, current, native, runtime=business_runtime)
 
-                principal = self._connection_user_id(ws)
+                principal = read_gateway_user_id(ws)
                 value = MethodRouteInput(
                     BusinessContext(
                         protocol="tui", phase="method_route", principal_id=principal,
@@ -1740,7 +1738,7 @@ class ProtocolRuntime(BaseWebChannel):
         session_id = (str(params.get("session_id") or "").strip()) or req_id
         session_key = self._client_route_key(route.channel_id, session_id) if explicit_session_id else None
 
-        req_user_id = self._connection_user_id(ws)
+        req_user_id = read_gateway_user_id(ws)
         # Only foreground operations select the TUI window's Session. A target
         # ID on preview, rename, or lifecycle requests is not a selection. The one
         # exception is a reconnected window taking back the Session it dropped.

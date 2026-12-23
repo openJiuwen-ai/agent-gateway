@@ -2,10 +2,12 @@
 
 """Tests for DingTalkChannel file upload and download functionality."""
 
+import asyncio
 import json
 import os
 import tempfile
 from collections import Counter
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -15,10 +17,12 @@ from e2a.message import Message, EventType
 from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_connect import (
     DingTalkChannel,
     DingTalkConfig,
+    DingTalkHandler,
     _file_path_key,
 )
 from agent_gateway.channel_manager.im_platforms.dingtalk.dingtalk_file_service import DingTalkFileService
 from agent_gateway.channel_manager.base import RobotMessageRouter
+from agent_gateway.channel_manager.im_platforms.errors import AttachmentPersistError
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +360,163 @@ async def test_handle_picture_message_disabled():
     # Verify no download was attempted
     assert content == "[图片: 文件下载功能已禁用]"
     assert files is None
+
+
+# ---------------------------------------------------------------------------
+# Media message handlers (picture / audio / video)
+# ---------------------------------------------------------------------------
+
+_MEDIA_HANDLERS = (
+    ("handle_picture_message", "图片", "download_image"),
+    ("handle_audio_message", "音频", "download_audio"),
+    ("handle_video_message", "视频", "download_video"),
+)
+
+
+def _media_downloader(ch: DingTalkChannel, downloader_name: str, **kwargs) -> AsyncMock:
+    """Attach an async downloader stub to the channel's file service."""
+    downloader = AsyncMock(**kwargs)
+    setattr(getattr(ch, "_file_service"), downloader_name, downloader)
+    return downloader
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
+@pytest.mark.parametrize(("case", "reason"), [
+    ("disabled", "文件下载功能已禁用"),
+    ("no_service", "文件服务未初始化"),
+    ("no_code", "缺少下载码"),
+    ("download_failed", "下载失败"),
+])
+async def test_media_message_stops_before_downloading(
+        handler_name, label, downloader_name, case, reason,
+):
+    ch = _make_channel()
+    downloader = _media_downloader(ch, downloader_name, return_value={"name": "media"})
+    raw_data = {"content": {"downloadCode": "code"}, "msgId": "msg"}
+    if case == "disabled":
+        ch.config.enable_file_download = False
+    elif case == "no_service":
+        ch._file_service = None
+    elif case == "no_code":
+        raw_data = {"content": {}, "msgId": "msg"}
+    else:
+        downloader.return_value = None
+
+    result = await getattr(ch, handler_name)(raw_data, "test_user", "test_conv", "1")
+
+    assert result == (f"[{label}: {reason}]", None)
+    if case == "download_failed":
+        downloader.assert_awaited_once_with("code", "msg")
+    else:
+        downloader.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
+@pytest.mark.parametrize(("content_extra", "duration_suffix"), [
+    ({}, ""),
+    ({"duration": 0}, ""),
+    ({"duration": None}, ""),
+    ({"duration": False}, ""),
+    ({"duration": ""}, ""),
+    ({"duration": 1200}, " 1.2s"),
+    ({"duration": 1500}, " 1.5s"),
+])
+async def test_media_message_returns_the_downloaded_file(
+        handler_name, label, downloader_name, content_extra, duration_suffix,
+):
+    ch = _make_channel()
+    file_info = {"path": "/tmp/media", "name": "media", "size": 3, "mime_type": "image/png"}
+    downloader = _media_downloader(ch, downloader_name, return_value=file_info)
+    raw_data = {"content": {"downloadCode": "code", **content_extra}, "msgId": "msg"}
+
+    content, files = await getattr(ch, handler_name)(raw_data, "test_user", "test_conv", "1")
+
+    expected = "[图片]" if label == "图片" else f"[{label}{duration_suffix}]"
+    assert content == expected
+    assert files == [file_info]
+    downloader.assert_awaited_once_with("code", "msg")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
+async def test_media_message_falls_back_to_the_sender_id(
+        handler_name, label, downloader_name,
+):
+    ch = _make_channel()
+    downloader = _media_downloader(ch, downloader_name, return_value={"name": "media"})
+
+    await getattr(ch, handler_name)({"content": {"downloadCode": "code"}}, "test_user", "test_conv", "1")
+
+    downloader.assert_awaited_once_with("code", "test_user")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
+async def test_media_message_uses_only_its_own_downloader(
+        handler_name, label, downloader_name,
+):
+    ch = _make_channel()
+    downloaders = {
+        name: _media_downloader(ch, name, return_value={"name": "media"})
+        for name in ("download_image", "download_audio", "download_video")
+    }
+
+    await getattr(ch, handler_name)(
+        {"content": {"downloadCode": "code"}, "msgId": "msg"}, "test_user", "test_conv", "1",
+    )
+
+    assert {name: mock.await_count for name, mock in downloaders.items()} == {
+        name: (1 if name == downloader_name else 0) for name in downloaders
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("handler_name", "label", "downloader_name"), _MEDIA_HANDLERS)
+async def test_media_message_propagates_persist_failure(
+        handler_name, label, downloader_name,
+):
+    ch = _make_channel()
+    _media_downloader(ch, downloader_name, side_effect=AttachmentPersistError("unreachable"))
+
+    with pytest.raises(AttachmentPersistError):
+        await getattr(ch, handler_name)(
+            {"content": {"downloadCode": "code"}, "msgId": "msg"}, "test_user", "test_conv", "1",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("msgtype", "downloader_name", "expected"), [
+    ("picture", "download_image", "[图片]"),
+    ("audio", "download_audio", "[音频 1.5s]"),
+    ("voice", "download_audio", "[音频 1.5s]"),
+    ("video", "download_video", "[视频 1.5s]"),
+])
+async def test_inbound_dispatch_downloads_media_for_each_message_type(msgtype, downloader_name, expected):
+    ch = _make_channel()
+    file_info = {"path": "/tmp/media", "name": "media", "size": 3}
+    downloader = _media_downloader(ch, downloader_name, return_value=file_info)
+    ch.handle_incoming_message = AsyncMock()
+    handler = DingTalkHandler(ch)
+
+    await handler.process(SimpleNamespace(data={
+        "conversationType": "1",
+        "conversationId": "test_conv",
+        "msgtype": msgtype,
+        "msgId": f"msg-{msgtype}",
+        "senderStaffId": "test_user",
+        "senderId": "opaque",
+        "senderNick": "Tester",
+        "sessionWebhook": "https://example.invalid/temporary",
+        "content": {"downloadCode": "code", "duration": 1500},
+    }))
+    await asyncio.gather(*tuple(ch._background_tasks))
+
+    downloader.assert_awaited_once_with("code", f"msg-{msgtype}")
+    inbound = ch.handle_incoming_message.await_args.args[0]
+    assert inbound.content == expected
+    assert inbound.files == [file_info]
 
 
 if __name__ == "__main__":
