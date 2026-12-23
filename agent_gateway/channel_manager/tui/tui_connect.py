@@ -14,6 +14,7 @@ from typing import Any, Optional
 from agent_gateway.enterprise.edition import is_enterprise as _is_enterprise_edition
 from agent_gateway.common.config_panel import tui_models_handlers
 from agent_gateway.common.enterprise_methods import ENTERPRISE_TEAM_CONTROL_METHODS
+from agent_gateway.common.request_identity import read_gateway_user_id
 from agent_gateway.routing.agent_request_timeout import (
     resolve_agent_request_timeout_seconds,
     send_agent_request_with_timeout,
@@ -1663,15 +1664,14 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
 
     def _tui_clients(user_id: str | None, session_id: str | None = None) -> list[Any]:
         """Open TUI sockets of ``user_id``, optionally only those bound to ``session_id``."""
-        connection_user_id = getattr(channel, "_connection_user_id", None)
         if session_id is None:
             find_clients = getattr(channel, "_find_channel_clients", None)
             candidates = find_clients("tui") if callable(find_clients) else []
         else:
             candidates = [ws for key, ws in _tui_bindings() if key[1] == session_id and not getattr(ws, "closed", False)]
         clients: list[Any] = []
-        for ws in candidates if callable(connection_user_id) else []:
-            if all(ws is not seen for seen in clients) and str(connection_user_id(ws) or "") == str(user_id or ""):
+        for ws in candidates:
+            if all(ws is not seen for seen in clients) and (read_gateway_user_id(ws) or "") == str(user_id or ""):
                 clients.append(ws)
         return clients
 
@@ -1750,9 +1750,6 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
         with it, a hook left over from an earlier switch would run after a newer
         switch was accepted and release the newer binding.
         """
-        connection_user_id = getattr(channel, "_connection_user_id", None)
-        if not callable(connection_user_id):
-            return None
         bindings = getattr(channel, "_session_to_client", {})
         # By Session, not by exact key: binding keys may carry an agent_ref part.
         client_ws = next((ws for key, ws in _tui_bindings() if key[1] == session_id), None)
@@ -1761,20 +1758,20 @@ def register_cli_handlers(bind: CliHandlersBindParams) -> None:
             for key, ws in _tui_bindings():
                 if ws is client_ws and key[1] != session_id:
                     bindings.pop(key, None)
-        return _tui_resolve_lifecycle_session(client_ws, connection_user_id)
+        return _tui_resolve_lifecycle_session(client_ws)
 
-    async def _tui_resolve_lifecycle_session(client_ws: Any, connection_user_id: Any) -> None:
+    async def _tui_resolve_lifecycle_session(client_ws: Any) -> None:
         """Deferrable part of the bind hook; the membership lookup guards itself
         with the window's binding generation."""
         if client_ws is not None:
             # Resolve membership now so a deletion before the first poll still delivers.
             try:
-                await _tui_project_ids_for_client(connection_user_id(client_ws), client_ws)
+                await _tui_project_ids_for_client(read_gateway_user_id(client_ws), client_ws)
             except Exception:
                 logger.debug("[tui] initial lifecycle membership lookup deferred", exc_info=True)
         find_clients = getattr(channel, "_find_channel_clients", None)
         for ws in find_clients("tui") if callable(find_clients) else []:
-            channel.ensure_lifecycle_watch(connection_user_id(ws), ws)
+            channel.ensure_lifecycle_watch(read_gateway_user_id(ws), ws)
 
     channel._bind_tui_lifecycle_session = _tui_bind_lifecycle_session
 
@@ -2581,9 +2578,7 @@ def build_cli_route_binding(bind: CliRouteBindParams) -> GatewayRouteBinding:
         stale_session_keys: list[tuple[str, ...]],
         stale_request_keys: list[tuple[str, ...]] | None = None,
     ) -> None:
-        from agent_gateway.routing.protocol_runtime import ProtocolRuntime
-
-        user_id = ProtocolRuntime._connection_user_id(_ws)
+        user_id = read_gateway_user_id(_ws)
         await _cancel_harmonyos_dev_init_tasks(_ws)
         mh = bind.message_handler
         cleanup = getattr(mh, "unregister_ws_subscriptions", None)

@@ -4,10 +4,13 @@ title: TUI 本地方法统一使用分发时的用户身份
 type: F
 author: mingo007
 author_email: maoqiming1@huawei.com
-modules: [agent_gateway/channel_manager/tui]
+modules: [agent_gateway/channel_manager/tui, agent_gateway/common, agent_gateway/routing]
 files:
   - agent_gateway/channel_manager/tui/tui_connect.py
+  - agent_gateway/common/request_identity.py
+  - agent_gateway/routing/protocol_runtime.py
   - tests/unit_tests/gateway/test_channel_dispatch_contracts.py
+  - tests/unit_tests/gateway/test_inbound_identity_projection.py
 designs: []
 design_note: 沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。
 ---
@@ -35,10 +38,21 @@ design_note: 沿用现有本地方法分发契约，未改变握手、公开协�
 
 ## 2026-12-23 异常断线清理
 
-检视 !1214 时发现，直接读取连接属性会把原始空白传给取消流程。`_tui_disconnect` 现在在首次
+检视 !1214 时发现，直接读取连接属性会把原始空白传给取消流程。`34952959f` 在 `_tui_disconnect` 首次
 `await` 前调用 `ProtocolRuntime._connection_user_id`，延迟和即时清理共用该结果。清理前仍重新
 检查会话是否已被其他连接接管。
 
 从 `_teardown_connection(normal_close=False)` 验证两条清理路径：`" owner "` 归为 `"owner"`，
 纯空白归为 `None`。新增 4 项在 `210aa3e08` 上均失败，修复后均通过。分发、断线、重连、
 流取消、认证及协议运行时相关回归共 414 项通过，4 项因通道委托条件跳过。
+
+## 2026-12-23 共享连接身份读取
+
+为避免 TUI 依赖 `ProtocolRuntime` 的私有方法，将读取规则移到 `common.request_identity.read_gateway_user_id`。
+请求分发、重连校验、窗口筛选、会话绑定和物理断线清理共用该函数。断线仍在首次 `await` 前取值；
+有请求上下文的本地方法仍只使用分发时注入的 `user_id`。
+
+在 `34952959f` 上应用本次修改后，`test_inbound_identity_projection.py` 新增的 6 组契约测试均通过：
+去除首尾空白，纯空白、空串、`None` 和属性缺失均返回 `None`，数值 `0` 保留为 `"0"`。
+使用上述环境运行身份投影、TUI/ACP 分发、断线重连、生命周期、流取消、运行时导入和 AgentOS 认证等
+13 个单测文件，共 594 项通过，4 项因通道委托条件跳过。
