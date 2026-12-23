@@ -371,8 +371,8 @@ def test_parent_path_normalization_deduplicates_references(tmp_path: Path) -> No
     path.write_text("normalized duplicate", encoding="utf-8")
 
     result = MessageHandler.resolve_at_file_references(
-        f'@"{path}" and @"../same.txt"',
-        cwd=str(nested),
+        f'@"{path}" and @"nested/../same.txt"',
+        cwd=str(tmp_path),
     )
 
     assert result.count("<file-content") == 1
