@@ -355,6 +355,12 @@ def select_new_messages(
         deliver.sort(key=lambda item: int(item.message_id))
         advanced = max(ahead, key=lambda item: int(item.message_id)).message_id if ahead else cursor
         return deliver, advanced
+    ids = [item.message_id for item in messages]
+    if cursor in ids:
+        ahead = messages[ids.index(cursor) + 1 :]
+        deliver = [item for item in ahead if item.sender_id.strip() not in ignored]
+        advanced = ahead[-1].message_id if ahead else cursor
+        return deliver, advanced
     deliver = [item for item in messages if item.message_id != cursor and item.sender_id.strip() not in ignored]
     advanced = messages[-1].message_id if messages and messages[-1].message_id != cursor else cursor
     if deliver:
