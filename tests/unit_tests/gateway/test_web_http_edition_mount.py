@@ -20,7 +20,6 @@ ROOT = Path(agent_gateway.__file__).resolve().parent
 MAPPED_PATH = ROOT / "channel_manager" / "web" / "http_routes" / "mapped.py"
 OUTBOUND_PATH = ROOT / "channel_manager" / "web" / "outbound.py"
 TIMEOUTS_PATH = ROOT / "channel_manager" / "web" / "web_http_timeouts.py"
-RELEASE_PATH = ROOT / "channel_manager" / "web" / "web_http_outbound_release.py"
 HTTP_PATH = ROOT / "channel_manager" / "web" / "web_http_routes.py"
 CHANNEL_APP_PATH = ROOT / "channel_manager" / "web" / "web_channel_app.py"
 
@@ -240,7 +239,6 @@ def test_register_http_routes_enterprise_mounts_core(monkeypatch: pytest.MonkeyP
     routes_pkg.WebHttpMappedRoute = mapped.WebHttpMappedRoute  # type: ignore[attr-defined]
 
     _load_module("agent_gateway.channel_manager.web.web_http_timeouts", TIMEOUTS_PATH, monkeypatch)
-    _load_module("agent_gateway.channel_manager.web.web_http_outbound_release", RELEASE_PATH, monkeypatch)
     _load_module("agent_gateway.channel_manager.web.outbound", OUTBOUND_PATH, monkeypatch)
     web_http = _load_module(
         "agent_gateway.channel_manager.web.web_http_routes",

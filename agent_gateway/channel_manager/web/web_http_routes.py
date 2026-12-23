@@ -30,8 +30,8 @@ from agent_gateway.channel_manager.web.http_routes.mapped import (
     catalog_entries,
     mapped_routes_for_edition,
 )
+from agent_gateway.channel_manager.web.outbound import release_request_outbound
 from agent_gateway.channel_manager.web.web_http_dispatch import dispatch_http_request
-from agent_gateway.channel_manager.web.web_http_outbound_release import release_request_outbound
 from agent_gateway.channel_manager.web.web_http_timeouts import (
     resolve_web_http_history_timeout,
     resolve_web_http_sse_idle_timeout,

@@ -6,26 +6,25 @@ author: mingo007
 author_email: maoqiming1@huawei.com
 modules: [agent_gateway/channel_manager/web]
 files:
-  - agent_gateway/channel_manager/web/web_http_outbound_release.py
+  - agent_gateway/channel_manager/web/outbound.py
   - agent_gateway/channel_manager/web/web_http_routes.py
   - agent_gateway/channel_manager/web/http_routes/workspace.py
-  - tests/unit_tests/channel/test_web_http_outbound_release.py
   - tests/unit_tests/test_web_http.py
-  - tests/unit_tests/gateway/test_web_http_edition_mount.py
+  - tests/unit_tests/enterprise/workspace/test_workspace_web_handlers.py
 designs: []
 design_note: 重复的 finally 释放块收敛为共享助手，响应、释放序列与日志逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。
 ---
 
 # Web HTTP 处理函数共用请求 Outbound 释放
 
-2026-12-23，Refs #121。Web HTTP 入口有 4 处逐字相同的 6 行释放块：`web_http_routes` 的 `_history_json`、
+2026-12-23，Refs #121。Web HTTP 入口有 4 处相同的释放逻辑：`web_http_routes` 的 `_history_json`、
 `_unary`、`_stream` 的 `gen()`，以及 `http_routes/workspace` 的 `workspace_download_response`。
 每处都是 `dispatch_http_request` 绑定请求级 outbound 之后，在 `finally` 里判空、释放、把失败降级成一条
-DEBUG 日志。同一份契约抄了 4 遍，任何一处调整（比如日志文案、判空规则）都要同步 4 个文件。
+DEBUG 日志。调整日志文案或判空规则时，需要同步修改两个文件中的 4 处代码。
 
-现在新增零依赖模块 `web_http_outbound_release.py::release_request_outbound(channel, outbound, *, caller_logger)`，
-4 处调用点各收敛为一行 `await release_request_outbound(channel, outbound, caller_logger=logger)`。
-生产代码 +42/−20（`git diff --numstat` 口径），测试 +240（9 个新用例 + 两个夹具各加一行）。
+按 !1226 检视意见，复用已有的 `outbound.py`，4 处 `finally` 各调用一次
+`await release_request_outbound(channel, outbound, caller_logger=logger)`。回归用例并入现有路由和工作区测试，
+不新增 Python 文件。相对 PR 共同祖先 `3efd9ce15`，生产代码 +18/−20，测试 +64/−7。
 
 ## 保留的差异（显式未统一）
 
@@ -38,15 +37,9 @@ DEBUG 日志。同一份契约抄了 4 遍，任何一处调整（比如日志�
 
 ## 决策
 
-- **助手放零依赖新模块，而不是 `web_http_dispatch`**：第一版把助手放在 `web_http_dispatch`，
-  `tests/unit_tests/test_web_http.py`（`app_with_mock` 夹具）与
-  `tests/unit_tests/gateway/test_web_http_edition_mount.py` 会用 `ModuleType` 桩替换
-  `agent_gateway.channel_manager.web.web_http_dispatch`，再按路径加载 `web_http_routes.py`；
-  桩里没有新符号，import 期直接 ImportError（定向运行 94 passed / 126 errors，基线同文件 172 passed）。已回退。
-  放进只依赖 stdlib 的独立模块后，两个夹具各加一行 `_load_module` 即可，路由用例继续跑真实释放逻辑，
-  不需要在测试里抄一份。包内先例：`web_http_timeouts.py` 同为 stdlib-only 小模块。
-- **顶层导入无循环风险**：`http_routes/workspace.py` 为避免与 `web_http_routes` 的顶层循环依赖，
-  在函数内延迟导入 routes 的私有助手；助手独立成模块后，workspace 与 routes 都可以在顶层导入它。
+- **复用 `outbound.py`**：该模块已定义 `Outbound` 和请求级 HTTP 出站对象，路由与工作区都可直接导入，
+  不依赖彼此。检视前的独立实现和测试文件已删除。`app_with_mock` 将已加载的真实 `outbound_mod`
+  注册到模块路径，路由测试仍覆盖实际释放逻辑，版型挂载测试无需改动。
 - **`caller_logger` 用关键字参数传入**：保持 handler 自己的 logger 名，record 的 `name` / 级别 / 文案 /
   `exc_info` 与基线一致；差异只在 `pathname` / `lineno` / `funcName` 指向助手模块。
 - **只吞 `Exception`**：取消（`BaseException`）仍向上传播，与基线一致；差分里 4 个 `release-cancelled`
@@ -55,8 +48,8 @@ DEBUG 日志。同一份契约抄了 4 遍，任何一处调整（比如日志�
 
 ## 拒绝的方案
 
-- **助手放 `web_http_dispatch`（第一版，已回退）**：打桩路由用例 import 期失败；若改为在两个夹具里各抄一份
-  释放逻辑，路由用例就不再覆盖真实助手。
+- **助手放 `web_http_dispatch`**：`test_web_http.py` 和 `test_web_http_edition_mount.py` 的夹具用桩替代
+  该模块，导入时找不到新符号；若在两个夹具里各抄一份释放逻辑，路由用例就不再覆盖真实助手。
 - **助手放 `web_http_routes.py`**：`workspace.py` 已经在延迟导入 routes 的私有助手，再把释放助手放进去会加重
   这层耦合，而且 routes 模块本身较重。
 - **顺手统一 `_session_live` / `share_snapshot`**：前者自建 outbound 且日志文案不同，后者故意让失败上抛，
@@ -64,7 +57,18 @@ DEBUG 日志。同一份契约抄了 4 遍，任何一处调整（比如日志�
 - **把 None 守卫下放到调用点**：等于把 4 处重复再留一半。
 - **让助手吞掉 `BaseException`**：会改变取消传播；差分敏感度自检里会暴露 4 处差异。
 
-## 验证
+## 检视修改后的验证
+
+- `test_web_http.py` 验证 `None` 跳过、取消向上传播，以及普通 JSON、历史记录、SSE 三个入口的释放。
+  `test_workspace_web_handlers.py` 覆盖小文件下载。四个入口都验证正常和释放抛错两种情况：
+  响应不受影响、仅释放一次，失败时由调用方记录一条带 `exc_info=True` 的 DEBUG 日志。
+- 上述两个文件与 `test_web_http_edition_mount.py` 定向运行 228 项通过。
+- 扩展运行 `test_web_http*.py`、`test_outbound_lifecycle.py` 和 `test_workspace_web_handlers.py`，
+  共 329 项通过、1 项因 `requires wave 4 gateway ops` 跳过，包含上述定向用例。
+- Windows、Python 3.14、仓库 `.venv`，使用钉住的 agent-core 与 e2a SDK 源码。
+  本次未重跑首版差分脚本、全量单测、integration 或 `st_test`。
+
+## 首版验证（检视前的独立模块方案）
 
 - **差分对照**（`diff_web_http_outbound_release.py`，不进仓）：基线 worktree（`bf6309cd7`）与候选 worktree
   各起一个进程，跑同一场景矩阵并比较 JSON——响应类、状态码、全部响应头、body 或 SSE chunk、释放调用序列、
@@ -110,7 +114,7 @@ DEBUG 日志。同一份契约抄了 4 遍，任何一处调整（比如日志�
 ## 遗留
 
 - `_session_live` 与 `share_snapshot` 的释放未统一（见上表）。
-- 释放失败日志的 `pathname` / `lineno` / `funcName` 现在指向 `web_http_outbound_release.py`
+- 释放失败日志的 `pathname` / `lineno` / `funcName` 现在指向 `outbound.py` 中的释放助手
   （logger 名、级别、文案与 `exc_info` 不变）。
 - `dispatch_http_request` 的文档串仍写“Caller must ``unregister_request_outbound``”；
   本轮保持 dispatch 模块零改动，若评审希望改为指向助手可后续微调。

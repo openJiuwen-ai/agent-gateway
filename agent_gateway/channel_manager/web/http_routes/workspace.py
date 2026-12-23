@@ -17,8 +17,8 @@ from urllib.parse import quote
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
+from agent_gateway.channel_manager.web.outbound import release_request_outbound
 from agent_gateway.channel_manager.web.web_http_dispatch import dispatch_http_request
-from agent_gateway.channel_manager.web.web_http_outbound_release import release_request_outbound
 from agent_gateway.channel_manager.web.web_http_timeouts import resolve_web_http_unary_timeout
 
 logger = logging.getLogger(__name__)
