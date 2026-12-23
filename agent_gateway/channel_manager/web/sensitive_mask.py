@@ -15,7 +15,7 @@ import logging
 import re
 from typing import Any
 
-from agent_gateway.common.config import get_config, update_config
+from agent_gateway.common.config import get_config
 from agent_gateway.enterprise.edition import is_enterprise
 from agent_gateway.storage.revision import revision_of
 
@@ -98,10 +98,6 @@ def _has_nested_quantifier(pattern: str) -> bool:
             stack[-1] = True
         index += 1
     return False
-
-
-class SensitiveMaskConfigReadOnly(PermissionError):
-    """企业版内容脱敏配置由管理端管控，本端只读。"""
 
 
 def _load_mask_types() -> tuple[Any, Any] | None:
@@ -261,23 +257,6 @@ def validate_sensitive_mask_rules(
     return cleaned
 
 
-def set_sensitive_mask_config(enabled: bool, rules: list[Any]) -> dict[str, Any]:
-    if is_enterprise():
-        # 企业版 config.yaml 是只读挂载，且该配置由管理端统一管控。
-        raise SensitiveMaskConfigReadOnly("内容脱敏配置由管理端下发，本端不支持修改")
-    cleaned = validate_sensitive_mask_rules(rules)
-
-    def _mutate(data: Any) -> dict[str, Any]:
-        if not isinstance(data, dict):
-            data = {}
-        data["sensitive_mask"] = {"enabled": bool(enabled), "rules": cleaned}
-        return data
-
-    update_config(_mutate)
-    reset_sensitive_mask_state()
-    return {"enabled": bool(enabled), "rules": cleaned}
-
-
 def reset_sensitive_mask_state() -> None:
     global _COMPILED
     _STREAMS.clear()
@@ -320,23 +299,6 @@ def _mask_string(text: str, patterns: list[str], mask_complete: Any) -> str:
     except re.error:
         logger.warning("[sensitive_mask] 替换失败，本段原文直出", exc_info=True)
         return text
-
-
-def mask_permission_question(text: str) -> str:
-    """对定稿后的权限审批文案做一次整段脱敏。
-
-    复用 ``sensitive_mask`` 开关与 rules；关闭、无规则或库未安装时原文返回。
-    """
-    if not isinstance(text, str) or not text:
-        return text
-    patterns = _active_patterns()
-    if not patterns:
-        return text
-    loaded = _load_mask_types()
-    if loaded is None:
-        return text
-    _, mask_complete = loaded
-    return _mask_string(text, patterns, mask_complete)
 
 
 def _mask_value(value: Any, patterns: list[str], mask_complete: Any, depth: int = 0) -> Any:
@@ -383,19 +345,6 @@ def mask_history_message(
     copied = dict(message)
     _mask_known_fields(copied, patterns, mask_complete)
     return copied
-
-
-def mask_history_records(records: list[Any]) -> list[Any]:
-    patterns = _active_patterns()
-    if not patterns:
-        return records
-    out: list[Any] = []
-    for item in records:
-        if isinstance(item, dict):
-            out.append(mask_history_message(item, patterns))
-        else:
-            out.append(item)
-    return out
 
 
 def _stream_key(
@@ -525,17 +474,13 @@ def apply_web_event_mask(
 
 
 __all__ = [
-    "SensitiveMaskConfigReadOnly",
     "apply_content_masking_row",
     "apply_web_event_mask",
     "get_sensitive_mask_config",
     "mask_history_message",
-    "mask_history_records",
-    "mask_permission_question",
     "pop_final_tail_frames",
     "reload_content_masking_from_db",
     "reset_sensitive_mask_state",
     "select_content_masking_row",
-    "set_sensitive_mask_config",
     "validate_sensitive_mask_rules",
 ]

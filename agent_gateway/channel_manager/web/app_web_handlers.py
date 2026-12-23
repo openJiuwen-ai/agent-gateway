@@ -2810,27 +2810,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             logger.warning("[openai_account.models.list] %s", exc)
             await channel.send_response(ws, req_id, ok=False, error=str(exc), code="INTERNAL_ERROR")
 
-    async def _session_list(ws, req_id, params, session_id, user_id=None):
-        """返回会话列表，包含完整的会话管理信息。
-
-        经统一薄代理 E2A 转发目标 AgentServer（SessionAdapter 处理），
-        AgentServer 输出与迁移前 Web fallback 投影（to_session_info）完全一致。
-        """
-        from e2a.message import ReqMethod
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_LIST,
-            label="session.list",
-        )
-
     async def _session_get_metadata(ws, req_id, params, session_id, user_id=None):
         """返回单个会话的元数据（mode / model / project_dir / last_user_message_at 等）。
 
@@ -2870,45 +2849,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             req_method=ReqMethod.SESSION_GET_METADATA,
             label="session.get_metadata",
             on_done=project_activity,
-        )
-
-    async def _session_message_continue_queued(ws, req_id, params, session_id, user_id=None):
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_MESSAGE_CONTINUE_QUEUED,
-            label="session.message.continue_queued",
-        )
-
-    async def _session_plan_status(ws, req_id, params, session_id, user_id=None):
-        """查询会话当前是否处于计划模式（只读，刷新后恢复前端「计划」标签）。
-
-        转发 AgentServer ``SESSION_PLAN_STATUS``：单 agent 读 live
-        ``plan_mode``，集群 / 读不到 agent 状态时回退 metadata.mode。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_PLAN_STATUS,
-            label="session.plan_status",
         )
 
     async def _session_create(ws, req_id, params, session_id, user_id=None):
@@ -2953,50 +2893,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             default_error_code="SESSION_CREATE_FAILED",
         )
 
-    async def _session_rename(ws, req_id, params, session_id, user_id=None):
-        """重命名会话标题(查询/设置/清除三种语义)。
-
-        经统一薄代理 E2A 转发目标 AgentServer（SESSION_RENAME，
-        AgentServer 注入目录 session_metadata），不再 Gateway 本地直写——AgentOS
-        下重命名必须落在用户 AgentServer 的会话目录（方案 §10.3 契约）。
-        title 不传→查询、空串/纯空白→清除、非空→设置(截断 200 字符)。
-        """
-        from e2a.message import ReqMethod
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_RENAME,
-            label="session.rename",
-        )
-
-    async def _session_pin(ws, req_id, params, session_id, user_id=None):
-        """置顶/取消置顶会话,操作后对所有置顶会话紧凑重编号为 1..N。幂等。
-
-        经统一薄代理 E2A 转发目标 AgentServer（SessionAdapter
-        SESSION_PIN，AgentServer 注入目录 session_metadata）。
-        """
-        from e2a.message import ReqMethod
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.SESSION_PIN,
-            label="session.pin",
-        )
-
     async def _project_list(ws, req_id, params, session_id, user_id=None):
         channel.ensure_lifecycle_watch(user_id, ws)
         """获取项目列表(含统计),已排序,包含默认项目。
@@ -3025,42 +2921,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             label="project.list",
         )
         return
-
-    async def _project_get_sessions(ws, req_id, params, session_id, user_id=None):
-        """获取项目下的非置顶普通会话列表（目标 AgentServer 执行）。"""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_GET_SESSIONS,
-            label="project.get_sessions",
-        )
-
-    async def _project_get_cron_sessions(ws, req_id, params, session_id, user_id=None):
-        """获取项目 cron 会话（目标 AgentServer 执行）。"""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_GET_CRON_SESSIONS,
-            label="project.get_cron_sessions",
-        )
 
     async def _project_create(ws, req_id, params, session_id, user_id=None):
         """Forward project creation to the target AgentServer.
@@ -3094,50 +2954,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             on_done=after_create,
         )
 
-    async def _project_rename(ws, req_id, params, session_id, user_id=None):
-        """重命名项目,仅修改展示名,不改动工作目录路径。
-
-        默认项目禁止重命名(``FORBIDDEN``)。``name`` 与已有项目(含隐藏)重复时返回 ``CONFLICT``。
-        ``name`` 含文件系统非法字符 / 为保留设备名时返回 ``BAD_REQUEST``。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_RENAME,
-            label="project.rename",
-        )
-
-    async def _project_pin(ws, req_id, params, session_id, user_id=None):
-        """置顶/取消置顶项目,操作后对所有置顶项目紧凑重编号为 1..N。幂等。
-
-        默认项目禁止置顶(``FORBIDDEN``)。新置顶项目 ``pin_order`` 默认 0,
-        重编号后置于置顶区顶部(与 ``session.pin`` 行为一致)。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_PIN,
-            label="project.pin",
-        )
-
     async def _broadcast_project_event(event: str, project_id: str, user_id) -> None:
         """Notify every connection of ``user_id`` that a project was hidden/restored.
 
@@ -3161,6 +2977,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         """Forward project soft-deletion; stop its cron jobs, clean Git watchers."""
         from e2a.message import ReqMethod
 
+        from agent_gateway.common.request_identity import apply_routing_metadata
         from agent_gateway.routing.e2a_proxy import fetch_agent_unary
 
         project_id = str((params or {}).get("project_id") or "").strip()
@@ -3215,6 +3032,10 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
                 req_method=ReqMethod.PROJECT_REMOVE,
                 channel_id="web",
                 label="project.remove",
+                # Enterprise routing picks the AgentServer from the trusted identity
+                # on channel_context. Unlike proxy_unary_request, fetch_agent_unary
+                # does not attach the Web connection identity by itself.
+                metadata=apply_routing_metadata(None, getattr(ws, "_web_routing", None)),
             )
             if not ok:
                 raise _RemoveCommitError(payload)
@@ -3266,52 +3087,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             req_method=ReqMethod.PROJECT_RESTORE,
             label="project.restore",
             on_done=_after_restore,
-        )
-
-    async def _project_info(ws, req_id, params, session_id, user_id=None):
-        """获取单个项目详情(含统计),支持虚拟默认项目。
-
-        ``project_id`` 为 ``"default"`` / ``"default_code"`` 时返回对应虚拟默认项目;
-        为真实 project_id 时返回该项目的详情。字段与 ``project.list`` 条目一致。
-
-        统计口径同 ``project.list``:仅统计该项目的非置顶普通会话(``cron_id`` 为空)。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_INFO,
-            label="project.info",
-        )
-
-    async def _project_pinned_sessions(ws, req_id, params, session_id, user_id=None):
-        """获取全部置顶会话,按 ``pin_order`` 升序排列。
-
-        置顶会话已从项目分组中剥离,通过本接口独立获取。``project_dir`` 仍指向
-        原归属项目。不接受任何参数。
-        """
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params if isinstance(params, dict) else {},
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.PROJECT_PINNED_SESSIONS,
-            label="project.pinned_sessions",
         )
 
     # ── Git RPC thin proxies ────────────────────────────────────────────────
@@ -3849,16 +3624,20 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             payload={"accepted": True, "session_id": session_id},
         )
 
-    def _file_proxy(req_method):
+    def _register_unary_proxy(req_method: ReqMethod, *, normalize_params: bool = False) -> None:
+        """注册无本地副作用的透传方法；项目 RPC 将非对象参数视为空对象。"""
         async def handler(ws, req_id, params, session_id, user_id=None):
             from agent_gateway.routing.e2a_proxy import proxy_unary_request
 
+            if normalize_params and not isinstance(params, dict):
+                params = {}
             await proxy_unary_request(
                 channel=channel, agent_client=_resolve(agent_client), ws=ws,
                 req_id=req_id, params=params, session_id=session_id, user_id=user_id,
                 req_method=req_method, label=req_method.value,
             )
-        return handler
+
+        channel.register_method(req_method.value, handler)
 
     async def _media_persist(ws, req_id, params, session_id, user_id=None):
         """浏览器上传媒体附件落盘（E2A 转发 AgentServer 注入目录 uploads）。
@@ -3892,24 +3671,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             label="media.persist",
         )
 
-    async def _media_discard(ws, req_id, params, session_id, user_id=None):
-        """删除尚未发送的会话 uploads 副本（E2A 转发，路径边界在 AgentServer）。"""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.MEDIA_DISCARD,
-            label="media.discard",
-        )
-
     async def _document_persist(ws, req_id, params, session_id, user_id=None):
         """文档附件落盘（E2A 转发；base64 小文档由 AgentServer 注入目录落盘，
         大文档在 Gateway 侧解码后经受认证 HTTP bridge 上传，避免超内部 WS 帧限制）。"""
@@ -3936,24 +3697,6 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             user_id=user_id,
             req_method=ReqMethod.DOCUMENT_PERSIST,
             label="document.persist",
-        )
-
-    async def _document_formats(ws, req_id, params, session_id, user_id=None):
-        """返回文档上传黑名单格式（E2A 转发 AgentServer）。"""
-        from e2a.message import ReqMethod
-
-        from agent_gateway.routing.e2a_proxy import proxy_unary_request
-
-        await proxy_unary_request(
-            channel=channel,
-            agent_client=_resolve(agent_client),
-            ws=ws,
-            req_id=req_id,
-            params=params,
-            session_id=session_id,
-            user_id=user_id,
-            req_method=ReqMethod.DOCUMENT_FORMATS,
-            label="document.formats",
         )
 
     async def _chat_resume(ws, req_id, params, session_id):
@@ -5505,13 +5248,13 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     channel.register_method("openai_account.auth.logout", _openai_account_auth_logout)
     channel.register_method("openai_account.models.list", _openai_account_models_list)
 
-    channel.register_method("session.list", _session_list)
+    _register_unary_proxy(ReqMethod.SESSION_LIST)
     channel.register_method("session.create", _session_create)
     channel.register_method("session.get_metadata", _session_get_metadata)
-    channel.register_method("session.message.continue_queued", _session_message_continue_queued)
-    channel.register_method("session.plan_status", _session_plan_status)
-    channel.register_method("session.rename", _session_rename)
-    channel.register_method("session.pin", _session_pin)
+    _register_unary_proxy(ReqMethod.SESSION_MESSAGE_CONTINUE_QUEUED)
+    _register_unary_proxy(ReqMethod.SESSION_PLAN_STATUS)
+    _register_unary_proxy(ReqMethod.SESSION_RENAME)
+    _register_unary_proxy(ReqMethod.SESSION_PIN)
 
     from agent_gateway.channel_manager.web.designer_handlers import (
         register_designer_handlers,
@@ -5519,12 +5262,12 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
     register_designer_handlers(channel, lambda: _resolve(agent_client))
 
     channel.register_method("project.list", _project_list)
-    channel.register_method("project.info", _project_info)
-    channel.register_method("project.get_sessions", _project_get_sessions)
-    channel.register_method("project.get_cron_sessions", _project_get_cron_sessions)
+    _register_unary_proxy(ReqMethod.PROJECT_INFO, normalize_params=True)
+    _register_unary_proxy(ReqMethod.PROJECT_GET_SESSIONS, normalize_params=True)
+    _register_unary_proxy(ReqMethod.PROJECT_GET_CRON_SESSIONS, normalize_params=True)
     channel.register_method("project.create", _project_create)
-    channel.register_method("project.rename", _project_rename)
-    channel.register_method("project.pin", _project_pin)
+    _register_unary_proxy(ReqMethod.PROJECT_RENAME, normalize_params=True)
+    _register_unary_proxy(ReqMethod.PROJECT_PIN, normalize_params=True)
     channel.register_method("project.remove", _project_remove)
     channel.register_method("project.restore", _project_restore)
     from agent_gateway.channel_manager.web.lifecycle_handlers import (
@@ -5539,7 +5282,7 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
             lambda: _resolve(message_handler)
         ),
     )
-    channel.register_method("project.pinned_sessions", _project_pinned_sessions)
+    _register_unary_proxy(ReqMethod.PROJECT_PINNED_SESSIONS, normalize_params=True)
 
     # Git RPC handlers (设计文档 §4.1.11-§4.1.15)
     channel.register_method("project.git.status", _project_git_status)
@@ -5599,12 +5342,12 @@ def _register_web_handlers(bind: WebHandlersBindParams) -> None:
         register_workspace_web_methods,
     )
 
-    channel.register_method(_FileReq.FILE_IMPORT_URL.value, _file_proxy(_FileReq.FILE_IMPORT_URL))
+    _register_unary_proxy(_FileReq.FILE_IMPORT_URL)
     register_workspace_web_methods(channel, agent_client=lambda: _resolve(agent_client))
     channel.register_method("media.persist", _media_persist)
-    channel.register_method("media.discard", _media_discard)
+    _register_unary_proxy(ReqMethod.MEDIA_DISCARD)
     channel.register_method("document.persist", _document_persist)
-    channel.register_method("document.formats", _document_formats)
+    _register_unary_proxy(ReqMethod.DOCUMENT_FORMATS)
     channel.register_method("chat.resume", _chat_resume)
     channel.register_method("chat.interrupt", _chat_interrupt)
     channel.register_method("chat.user_answer", _chat_user_answer)

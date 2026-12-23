@@ -6,7 +6,7 @@ The management plane is the authority on account validity. Every deletion it
 commits is published as a short-lived record under a key of its own in etcd;
 every Gateway process reads the records, marks a deleted account revoked and
 closes what belongs to it. Nothing in this package writes to etcd, decides that
-an account is valid again, or cleans up user resources other than closing connections.
+an account is valid again, or cleans up user resources other than closing connections and deleting cron jobs.
 
 - :mod:`.event` parses and checks one deletion record.
 - :mod:`.watch` reads a linearizable snapshot and follows one duplex watch stream.
@@ -15,6 +15,7 @@ an account is valid again, or cleans up user resources other than closing connec
 - :mod:`.close` closes the connections of an account once it is revoked.
 - :mod:`.jobs` runs such cleanup in the background, so the subscription's
   callbacks can return at once.
+- :mod:`.cron_cleanup` deletes the cron jobs of an account once it is revoked.
 
 The etcd endpoint must be restricted to trusted networks; deployments grant
 the management plane write access and each Gateway read-only access to the
@@ -26,6 +27,15 @@ from __future__ import annotations
 from agent_gateway.extensions.agentos.auth_revocation.close import (
     ConnectionCloser,
     close_account_connections,
+)
+from agent_gateway.extensions.agentos.auth_revocation.cron_cleanup import (
+    CONFIRM_DELAY_SECONDS,
+    REPORT_EVERY_ATTEMPTS,
+    RETRY_DELAYS_SECONDS,
+    CronCleaner,
+    CronCleanupIncomplete,
+    delete_account_jobs,
+    retry_delay,
 )
 from agent_gateway.extensions.agentos.auth_revocation.event import (
     DELETION_PREFIX,
@@ -57,6 +67,10 @@ from agent_gateway.extensions.agentos.auth_revocation.watch import (
 __all__ = [
     "BackgroundJobs",
     "ConnectionCloser",
+    "CronCleaner",
+    "CronCleanupIncomplete",
+    "CONFIRM_DELAY_SECONDS",
+    "REPORT_EVERY_ATTEMPTS",
     "DEFAULT_CONCURRENCY",
     "DELETION_PREFIX",
     "DeletionMark",
@@ -68,11 +82,14 @@ __all__ = [
     "EtcdWatchStalled",
     "EtcdWatchStream",
     "MARK_LEASE_SECONDS",
+    "RETRY_DELAYS_SECONDS",
     "RevocationSubscription",
     "SubscriptionState",
     "close_account_connections",
+    "delete_account_jobs",
     "instance_deletion_key",
     "is_deletion_key",
     "parse_deletion_mark",
+    "retry_delay",
     "user_deletion_key",
 ]

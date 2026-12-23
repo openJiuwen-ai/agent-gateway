@@ -584,6 +584,28 @@ async def test_reconnect_during_teardown_does_not_schedule_the_disconnect_cancel
     assert handler.scheduled == []
 
 
+def test_disconnect_checks_each_session_once_and_rechecks_on_the_next_call(mocker):
+    server = GatewayServer(GatewayServerConfig(), SimpleNamespace())
+    check = mocker.spy(server, "_session_holder_open")
+    dropped, live = _Socket("alice"), _Socket("alice")
+    session = ("tui", "dropped")
+    requests = [("tui", name) for name in ("first", "adopted", "other", "last")]
+    first, adopted, other, last = requests
+    dropped._tui_stale_request_sessions = {
+        first: "dropped", adopted: "dropped", other: "elsewhere", last: "dropped",
+    }
+    server._request_to_client[adopted] = live
+    server._session_to_client[("tui", "elsewhere", "code:default")] = live
+
+    assert server.unclaimed_tui_disconnect_keys(dropped, [session], requests) == ([session], [first, last])
+    assert check.call_count == 2
+
+    server._session_to_client[session] = live
+    del server._session_to_client[("tui", "elsewhere", "code:default")]
+    assert server.unclaimed_tui_disconnect_keys(dropped, [session], requests) == ([], [other])
+    assert check.call_count == 4
+
+
 @pytest.mark.asyncio
 async def test_another_windows_session_is_untouched_when_the_turn_starter_drops(pair):
     """Window 0 starts a turn in old-0 and moves on; window 1 takes old-0; window 0 drops."""
