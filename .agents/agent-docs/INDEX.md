@@ -19,9 +19,11 @@ generated: true
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
 | [channel_manager/im_platforms/dingtalk](#module-channel_manager-im_platforms-dingtalk) |
+| [channel_manager/im_platforms/feishu](#module-channel_manager-im_platforms-feishu) |
 | [channel_manager/im_platforms/wechat](#module-channel_manager-im_platforms-wechat) |
 | [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
+| [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/tui](#module-channel_manager-tui) |
@@ -29,6 +31,7 @@ generated: true
 | [common](#module-common) |
 | [config](#module-config) |
 | [config/channel](#module-config-channel) |
+| [config/enterprise/tables](#module-config-enterprise-tables) |
 | [config/permissions](#module-config-permissions) |
 | [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
@@ -47,6 +50,7 @@ generated: true
 | [hooks](#module-hooks) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
+| [runtime](#module-runtime) |
 | [runtime/cron](#module-runtime-cron) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
 | [southbound](#module-southbound) |
@@ -92,6 +96,7 @@ generated: true
 | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) | D | 版本化下行帧的单调去重 | liangfuqi | — |
 | [F_20261217_1211_gateway_web_outbound_flow_control](features/F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
 | [F_20261222_2034_im-group-progress-share](features/F_20261222_2034_im-group-progress-share.md) | F | 飞书与企微共用群内进度提示状态机 | mingo007 | 无独立 D：两侧同构状态机去重，不改提示文案、发送方式、日志与状态语义；渠道差异按参数显式保留。 |
+| [F_20261222_2200_dingtalk-media-message-share](features/F_20261222_2200_dingtalk-media-message-share.md) | F | 钉钉图片/音频/视频消息下载处理共用实现 | mingo007 | 无独立 D：单模块内部同构实现去重，公开方法签名与返回语义不变，按 jw-coding-flow 评估无需独立设计。 |
 | [B_20261208_2134_enterprise-models-catalog](bugfix/channel_manager/B_20261208_2134_enterprise-models-catalog.md) | B | 企业版 web models.list 下发幽灵模型条目 | zmingh | 无独立 D：无独立 D，方案取舍浓缩于修复与遗留节；服务端另一半修复见 jiuwenswarm 仓 B_20261208_2127。 |
 | [B_20261217_0823_duplicate-processing-status](bugfix/message_handler/B_20261217_0823_duplicate-processing-status.md) | B | 飞书单轮出现重复「处理中 / 已完成」状态消息 | liangfuqi | [D-20261217-0115-processing-status-dedup](designs/proposals/D-20261217-0115-processing-status-dedup/design.md) |
 | [S_01_processing-status-dedup](specs/message_handler/S_01_processing-status-dedup.md) | S | 出站状态帧去重规约 | liangfuqi | — |
@@ -111,6 +116,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [B_20261219_1541_dingtalk-file-delivery](bugfix/channel_manager/B_20261219_1541_dingtalk-file-delivery.md) | B | 钉钉兜底文件复用原消息的投递上下文 | mingo007 | 无独立 D：在钉钉渠道内部恢复已有的兜底发送流程，沿用原有文件消息协议和上传开关。 |
+
+<a id="module-channel_manager-im_platforms-feishu"></a>
+
+## channel_manager/im_platforms/feishu
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_1414_feishu-post-decode-once](features/F_20261223_1414_feishu-post-decode-once.md) | F | 飞书富文本正文和内嵌图片复用一次解码与语言选择 | mingo007 | 无独立 D：仅复用飞书单条入站消息的解码结果，不改变协议、下载或落盘策略，无需独立设计。 |
 
 <a id="module-channel_manager-im_platforms-wechat"></a>
 
@@ -136,6 +149,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261219_1411_welink-mention-lookup](features/F_20261219_1411_welink-mention-lookup.md) | F | WeLink 历史消息按群、发送者和正文匹配待回复任务 | mingo007 | 无独立 D：单渠道内部查询优化，保持既有消息关联规则及投递协议。 |
 | [F_20261219_2017_welink-inbound-media](features/F_20261219_2017_welink-inbound-media.md) | F | 将 WeLink 入站附件下载与文件校验移出事件循环 | mingo007 | 无独立 D：只调整 WeLink 入站附件的内部 I/O 调度和文件选择，不改 CLI、消息协议或游标提交规则。 |
+
+<a id="module-channel_manager-im_platforms-xiaoyi"></a>
+
+## channel_manager/im_platforms/xiaoyi
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_0046_xiaoyi-orphaned-helpers](features/F_20261223_0046_xiaoyi-orphaned-helpers.md) | F | 删除 XiaoYi 适配器里无调用方的响应构造与图片提取代码 | mingo007 | 无独立 D：纯删除无调用方代码，不改任何在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-channel_manager-protocol-acp"></a>
 
@@ -163,6 +184,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261222_2316_tui-target-socket-resolution](features/F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1332_tui-forward-method-sets](features/F_20261223_1332_tui-forward-method-sets.md) | F | TUI 用纯转发清单和本地处理例外构造转发集合 | mingo007 | 无独立 D：只调整 TUI 模块内两个既有常量的构造方式，版别、转发与本地响应契约不变。 |
 
 <a id="module-channel_manager-web"></a>
 
@@ -179,6 +201,7 @@ generated: true
 | [F_20261222_1049_channel-get-conf-registration](features/F_20261222_1049_channel-get-conf-registration.md) | F | Web 按渠道类型注册配置读取方法 | mingo007 | 无独立 D：仅收敛已有 Web 配置读取方法的注册逻辑，RPC 契约不变。 |
 | [F_20261222_1113_channel-set-conf-registration](features/F_20261222_1113_channel-set-conf-registration.md) | F | Web 按渠道类型绑定配置写入方法 | mingo007 | 无独立 D：仅调整既有 Web 配置写入处理器的绑定方式，RPC 契约不变。 |
 | [F_20261222_2249_file-picker-dialog-tail-share](features/F_20261222_2249_file-picker-dialog-tail-share.md) | F | 文件选择器对话框后端共用输出收尾与 Linux 参数拼装 | mingo007 | 无独立 D：单模块内对话框输出收尾与 zenity / yad 参数拼装去重，函数名与入参不变，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1251_web-unary-proxies](features/F_20261223_1251_web-unary-proxies.md) | F | Web 纯透传方法共用单次请求代理注册 | mingo007 | 无独立 D：仅复用 Web 内部代理注册，方法、请求和响应契约不变。 |
 | [F_20261223_1356_web-tk-picker-child](features/F_20261223_1356_web-tk-picker-child.md) | F | Web 目录与单文件选择器共用 Linux Tk 子进程脚本 | mingo007 | 无独立 D：Web 单模块内合并两个 Tk 兜底脚本，不变更公开接口或平台选择策略，无需独立设计。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
@@ -221,6 +244,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261218_1131_channel-config-retries](features/F_20261218_1131_channel-config-retries.md) | F | 渠道配置写入共用版本冲突重试流程 | mingo007 | 无独立 D：单模块重构，保持渠道配置接口、存储格式和版本冲突规则。 |
 
+<a id="module-config-enterprise-tables"></a>
+
+## config/enterprise/tables
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2333_enterprise-table-id-column](features/F_20261222_2333_enterprise-table-id-column.md) | F | 企业版表定义共用自增整数主键列 | mingo007 | 无独立 D：声明式列定义去重，表结构逐字段不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+
 <a id="module-config-permissions"></a>
 
 ## config/permissions
@@ -246,6 +277,7 @@ generated: true
 | [F_20261204_0931_agentos_workspace_affinity](features/F_20261204_0931_agentos_workspace_affinity.md) | F | 一体机 Gateway 按 workspace 接入和排程 | Yoggaboomin | 无独立 D：依据用户提供的一体机 VIP 引导方案和已确认的固定 workspace 归属约束，设计文件不在本仓。 |
 | [F_20261219_1709_cron-replay-expiry](features/F_20261219_1709_cron-replay-expiry.md) | F | 定时任务直播按到期顺序回收空闲回放 | mingo007 | 无独立 D：仅调整进程内回放缓存的过期索引，订阅、TTL 与 Redis 契约不变。 |
 | [F_20261221_1007_cron-claim-expiry](features/F_20261221_1007_cron-claim-expiry.md) | F | 定时任务按补发截止时间回收认领记录 | mingo007 | 无独立 D：仅调整调度器进程内的到期索引；生产认领、推送和补发规则不变，非法私有输入显式失败。 |
+| [F_20261223_1347_cron-event-run-state](features/F_20261223_1347_cron-event-run-state.md) | F | 定时任务唤醒和推送共用运行记录初始化 | mingo007 | 无独立 D：只复用调度器内部的运行记录查找和构造，不改事件、持久化或认领规则。 |
 | [B_20261204_1115_etcd_watch_reload_retry](bugfix/cron/B_20261204_1115_etcd_watch_reload_retry.md) | B | 恢复 etcd 定时任务监听的重载重试 | Yoggaboomin | 无独立 D：恢复此前的监听重试行为，沿用 etcd 存储已有的退避机制。 |
 | [B_20261204_1517_workspace_result_push_retry](bugfix/cron/B_20261204_1517_workspace_result_push_retry.md) | B | workspace 归属查询失败后重试推送定时任务结果 | Yoggaboomin | 无独立 D：修复既有 workspace 归属过滤中的漏推，沿用当前调度队列，无独立设计。 |
 | [B_20261215_1553_parallel-swarmflow-round](bugfix/cron/B_20261215_1553_parallel-swarmflow-round.md) | B | 同一轮并行运行的 SwarmFlow 工作流提前结束会话 | Yoggaboomin | 无独立 D：在已有轮次完成判定中区分并行工作流，沿用现有事件协议。 |
@@ -401,6 +433,15 @@ generated: true
 | [F_20261219_1952_ws-routing-membership](features/F_20261219_1952_ws-routing-membership.md) | F | 按 WebSocket 连接索引逻辑路由 | mingo007 | 无独立 D：只调整共享通道的逻辑路由索引，不改物理寻址、出站队列或协议。 |
 | [F_20261219_2024_interaction-single-scan](features/F_20261219_2024_interaction-single-scan.md) | F | 用一次目录扫描完成待回复追问查找和过期清理 | mingo007 | 无独立 D：优化 PendingInteraction 的内部读取路径，保留生产调用接口，不修改追问文件格式或渠道投递协议。 |
 | [F_20261222_2316_tui-target-socket-resolution](features/F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1316_tui-disconnect-holder-checks](features/F_20261223_1316_tui-disconnect-holder-checks.md) | F | TUI 断连取消检查按会话复用持有状态 | mingo007 | 无独立 D：仅在一次同步过滤中复用查询结果，不改变协议、会话归属或延迟取消策略。 |
+
+<a id="module-runtime"></a>
+
+## runtime
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_0216_runtime-event-dataclass](features/F_20261223_0216_runtime-event-dataclass.md) | F | 删除 runtime/events 中零消费方的 RuntimeEvent 数据类 | mingo007 | 无独立 D：纯删除零消费方的数据类与其工厂方法，保留在用常量，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-runtime-cron"></a>
 

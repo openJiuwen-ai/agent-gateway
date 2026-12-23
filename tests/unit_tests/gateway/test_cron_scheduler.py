@@ -548,6 +548,39 @@ async def test_web_cron_stream_broadcasts_final_result(tmp_path, mode):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "suffix", "push_ts"), [("push", "bad", 1800), ("wake", "1234", 1234)])
+async def test_wake_and_push_reuse_the_first_event_run_state(tmp_path, first, suffix, push_ts):
+    store = CronJobStore(path=tmp_path / "jobs.json")
+    job = await store.create_job(
+        name="job", cron_expr="0 0 9 * * ? *", timezone="Asia/Shanghai", wake_offset_seconds=120,
+        description="reminder", targets="web", user_id="owner", mode="agent",
+    )
+    scheduler = _make_scheduler(store, now_fn=lambda: 1800.75)
+    await scheduler.reload()
+    run_id = f"{job.id}:{suffix}"
+    push = cron_scheduler_module._Event(at_ts=1800, seq=1, kind="push", job_id=job.id, run_id=run_id)
+    if first == "push":
+        await scheduler.handle_event(push)
+        state = scheduler.runs[run_id]
+        assert state.placeholder_sent
+        await scheduler.on_wake(job, run_id)
+    else:
+        await scheduler.on_wake(job, run_id)
+        state = scheduler.runs[run_id]
+        await scheduler.run_tasks[run_id]
+        await scheduler.handle_event(push)
+
+    assert scheduler.runs[run_id] is state
+    expected = datetime.fromtimestamp(push_ts, tz=ZoneInfo(job.timezone))
+    assert state.push_at_iso == expected.isoformat()
+    assert state.wake_at_iso == (expected - timedelta(seconds=120)).isoformat()
+    assert state.exec_user_id == "owner"
+    if first == "push":
+        await scheduler.run_tasks[run_id]
+        assert state.placeholder_sent
+
+
+@pytest.mark.asyncio
 async def test_web_cron_placeholder_stays_silent(tmp_path):
     """A web run without a result yet must not broadcast the running hint."""
     store = CronJobStore(path=tmp_path / "jobs.json")

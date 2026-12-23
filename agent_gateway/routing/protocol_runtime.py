@@ -586,8 +586,14 @@ class ProtocolRuntime(BaseWebChannel):
         end a turn that is being watched again. Requests of a Session another
         window holds are left alone for the same reason.
         """
+        # Many requests share a Session. A missing holder scans all bindings;
+        # reuse that result only within this synchronous disconnect check.
+        held_sessions: dict[str, bool] = {}
+
         def held(session_id: str) -> bool:
-            return self._session_holder_open("tui", session_id)
+            if session_id not in held_sessions:
+                held_sessions[session_id] = self._session_holder_open("tui", session_id)
+            return held_sessions[session_id]
 
         request_sessions = getattr(ws, "_tui_stale_request_sessions", None) or {}
         return (

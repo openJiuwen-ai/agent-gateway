@@ -16,6 +16,8 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
+from .columns import id_column
+
 TEAM_QUOTA_POLICY_TABLE_DEF = TableDefinition(
     table_name="team_quota_policy",
     columns=with_reserve_columns([
@@ -42,7 +44,7 @@ TEAM_QUOTA_POLICY_TABLE_DEF = TableDefinition(
 TEAM_QUOTA_ACCOUNT_TABLE_DEF = TableDefinition(
     table_name="team_quota_account",
     columns=[
-        ColumnDefinition("id", "integer", primary_key=True, autoincrement=True, nullable=False),
+        id_column(),
         ColumnDefinition("user_id", "string", length=64, nullable=False, default=""),
         ColumnDefinition("group_id", "string", length=64, nullable=False, default=""),
         ColumnDefinition("bot_id", "string", length=256, nullable=False, default=""),
