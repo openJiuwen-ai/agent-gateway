@@ -1,6 +1,7 @@
 import logging
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -83,6 +84,47 @@ def test_picker_tkinter_wrappers_use_shared_capture(monkeypatch):
         assert kwargs["errors"] == "replace"
         assert kwargs["timeout"] == 600.0
         assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
+
+
+@pytest.mark.parametrize("directory", [True, False])
+def test_linux_tk_child_uses_the_requested_single_picker(monkeypatch, directory):
+    from agent_gateway.channel_manager.web import directory_picker
+
+    # Exercise the actual child script without importing Tk or opening a window.
+    fake_tk = """
+import sys
+from unittest.mock import Mock
+root = Mock()
+root.destroy.side_effect = lambda: sys.stderr.write('destroyed')
+tk = sys.modules['tkinter'] = Mock()
+tk.Tk.return_value = root
+def ask(*, parent, initialdir, title, mustexist=False):
+    assert parent is root and initialdir == '起始 目录'
+    root.withdraw.assert_called_once_with()
+    return '已选目录' if mustexist is True and title == '选择项目目录' else ''
+tk.filedialog.askdirectory = ask
+def open_file(*, parent, initialdir, title):
+    assert parent is root and initialdir == '起始 目录'
+    root.withdraw.assert_called_once_with()
+    return '已选文件' if title == '选择 "程序"' else ''
+tk.filedialog.askopenfilename = open_file
+"""
+
+    def capture(command, *, env):
+        command[2] = fake_tk + command[2]
+        completed = dialog_capture.run_dialog_capture(command, env=env)
+        assert completed.returncode == 0, completed.stderr
+        assert completed.stderr == "destroyed"
+        return completed
+
+    monkeypatch.setattr(directory_picker, "run_dialog_capture", capture)
+    monkeypatch.setattr(directory_picker.shutil, "which", lambda name: None)
+    if directory:
+        selected = directory_picker._select_directory_linux("起始 目录")
+        assert selected == str(Path("已选目录").resolve())
+    else:
+        selected = directory_picker._select_file_linux("起始 目录", '选择 "程序"')
+        assert selected == str(Path("已选文件").resolve())
 
 
 def test_decode_dialog_stdout_handles_ok_cancel_and_error():
