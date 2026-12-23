@@ -197,12 +197,14 @@ UUID 大小写与订阅一致（归一后比较）。失效标记的删除条件
 
 | 项 | 定义 |
 | --- | --- |
-| 找哪些任务 | `CronController.jobs_of_user(identity)` 列出 `user_id` 等于该身份的全部任务，不核对归属，也不做项目准入。先后用记录里的 `user_name` 和 `user_id` 各查一次，同一个任务只删一次 |
+| 找哪些任务 | `CronController.jobs_of_user(identity)` 列出 `user_id` 等于该身份的全部任务，不核对归属，也不做项目准入。先后用记录里的 `user_name` 和 `user_id` 各查一次，每次查询单独处理，同一个任务只删一次 |
 | 为什么按 `user_name` 找 | 定时任务记录的是创建它的请求里的 `user_id`，也就是账户的 username，不记录 IAM UUID。再用 `user_id` 查一次，是为了覆盖把 UUID 记进任务的身份的部署 |
-| 怎么删 | 逐个调用 `delete_job(job_id, force=True, delete_sessions=True, skip_ownership=True)`：先停掉正在执行的任务并删除它的会话，再删除任务本身。不做归属检查（调用方是系统），也不保留“主动推荐”任务（那是为还能修改设置的用户保留的） |
-| 返回值 | 删除成功的任务数 |
-| 一个任务删除失败 | 记录警告（`revocation.cron_job_delete_failed`，带异常类型和消息），继续删除其余任务 |
-| 耗时 | 没有时限。一次删除受控制器自己的等待限制：等正在执行的任务停止最多 10 秒，请求 AgentServer 删除会话最长 120 秒 |
+| 怎么删 | 逐个调用 `CronController.purge_job(job_id)`，它是供系统清理使用的删除：任务还启用着时先停用它并重载调度器，然后停掉正在执行的任务、删除它的会话，最后删除任务本身并重载调度器。企业版同样停止运行、删除会话；面向用户的 `delete_job` 在企业版只删除任务记录，这个行为不变。`purge_job` 不做归属检查（调用方是系统），也不保留“主动推荐”任务（那是为还能修改设置的用户保留的） |
+| 返回值 | 删除成功的任务数。有身份没能查询或有任务没能删除时抛出 `CronCleanupIncomplete`（带没能查询的身份数和没能删除的任务数），此时能删的已经删了 |
+| 一个任务删除失败 | 记录警告（`revocation.cron_job_delete_failed`，带异常类型和消息），继续删除其余任务，这一遍结束时按下面两行处理。停止运行、删除会话没有完成时，任务记录不删除，留给下一遍。存储读不到某个任务时（etcd 存储的 `get_job` 此时返回“没有这个任务”），这一遍也按没有删除处理，由下一遍重新列出后再判断 |
+| 一个身份查询失败 | 记录警告（`revocation.cron_jobs_unreadable`，带身份、异常类型和消息），继续查询另一个身份，已经找到的任务照常删除。`jobs_of_user` 读不到时抛出异常，不返回空列表：etcd 存储和文件存储普通的 `list_jobs` 在读失败时也返回空列表，那样会把“读失败”当成“该账户没有任务”。etcd 存储用 `list_jobs_read_failure_safe()` 读取，只有 etcd 不可达才报错，单条损坏的记录照旧跳过；其他存储用 `list_jobs(strict=True)` |
+| 没有清理完时 | `CronCleaner` 把这个账户再清理一遍，最多 5 遍，相邻两遍之间分别等待 1 秒、5 秒、30 秒、120 秒。每一遍都重新列出该账户的任务，上一遍已经删除的、或者被其他请求删掉的任务，下一遍不会再列出。仍然没有清理完时记录警告（`revocation.cron_cleanup_given_up`，带遍数、没能查询的身份数和没能删除的任务数），结束这个账户的清理。记录在订阅里只应用一次，之后不会再触发这个账户的回调，所以重试由清理器负责 |
+| 耗时 | 一遍没有时限。一次删除受控制器自己的等待限制：等正在执行的任务停止最多 10 秒，请求 AgentServer 删除会话最长 120 秒。重试之前的等待合计最多 156 秒 |
 | 身份为空 | `jobs_of_user` 返回空列表，不会把“没有身份”的任务当成某个账户的 |
 | 与失效标记的关系 | 失效标记在回调之前已经生效，回调的全部结果都不改变它 |
 
@@ -288,6 +290,6 @@ etcd 只在订阅已经跟上存储时才回答进度请求，否则不回答。
 - 4.3 etcd 访问、流上的消息和错误、非 200 泄漏与端点一致性：`tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py`。
 - 4.2f 关闭执行器（1008 关闭、跳过不可关闭的登记对象、失败与超时不影响其余连接、回调按记录里的账户关闭、回调先返回而关闭在后台进行、关闭超时后放弃等待、与真实的订阅一起运行时排在慢账户后面的记录不等它关闭完成）：`tests/unit_tests/extensions/test_agentos_auth_revocation_close.py`。
 - 4.2f 后台任务（登记后立即返回、等待全部结束、同一个键同时只运行一个任务、运行期间再次登记只再执行一次、并发上限、失败隔离、关闭后不再接受任务）：`tests/unit_tests/extensions/test_agentos_auth_revocation_jobs.py`。
-- 4.2g 定时任务清理（按 username 与 UUID 查找并去重、删除参数、失败隔离、回调先返回而删除在后台进行、运行期间再次到达的记录让该账户再清理一次、`jobs_of_user` 的身份过滤）：`tests/unit_tests/extensions/test_agentos_auth_revocation_cron_cleanup.py`。
+- 4.2g 定时任务清理（按 username 与 UUID 查找并去重、系统删除在企业版也停止运行和删除会话、读取失败不当作没有任务、没有清理完时的重试与放弃、失败隔离、回调先返回而删除在后台进行、运行期间再次到达的记录让该账户再清理一次、`jobs_of_user` 的身份过滤）：`tests/unit_tests/extensions/test_agentos_auth_revocation_cron_cleanup.py`。其中系统删除和读取方式用真实的 `CronController` 验证，存储和调度器为替身。
 - 3 的不变量、4.2 的接口、第 5 章的状态转移，以及按 `scope` 分派、不合法记录的跳过、多条记录的快照和 `sandbox` 记录的按键去重：`tests/unit_tests/extensions/test_agentos_auth_revocation_service.py`。
 - 4.3 在真实 HTTP 栈上的行为：`tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py`。它面对的是回环服务器上的替身，不是真实的 etcd。

@@ -519,12 +519,22 @@ class CronController:
 
         供系统清理使用，例如账户被删除后清理它留下的任务；业务查询请用
         ``list_jobs``。身份为空时返回空列表，不会列出“没有身份”的任务。
+
+        存储读不到时抛出异常，不返回空列表：etcd 存储和文件存储普通的
+        ``list_jobs`` 在读失败时也返回空列表，调用方会把“读失败”当成
+        “该用户没有任务”，清理就此结束。etcd 存储只把 etcd 不可达报成错误，
+        单条损坏的记录照旧跳过。
         """
         wanted = normalize_tenant_id(user_id)
         if not wanted:
             return []
+        list_unless_unreadable = getattr(self._store, "list_jobs_read_failure_safe", None)
+        if callable(list_unless_unreadable):
+            jobs = await list_unless_unreadable()
+        else:
+            jobs = await self._store.list_jobs(strict=True)
         return [
-            job for job in await self._store.list_jobs()
+            job for job in jobs
             if normalize_tenant_id(getattr(job, "user_id", None)) == wanted
         ]
 
@@ -1132,6 +1142,29 @@ class CronController:
                 await self._scheduler.stop_job_runs(job_id)
                 await self._scheduler.delete_cron_sessions(job_id, existing.user_id)
         deleted = await self._store.delete_job(job_id, force=force)
+        if deleted:
+            await self._scheduler.reload()
+        return deleted
+
+    async def purge_job(self, job_id: str) -> bool:
+        """删除一个任务，连同它正在执行的任务和会话；哪个版本都这样做。
+
+        供系统清理使用，例如账户被删除后清理它留下的任务。与 ``delete_job``
+        不同：不核对三个身份，也不保留“主动推荐”任务（那是为还能修改设置的
+        用户保留的）；企业版的 ``delete_job`` 只删除任务记录，这里照样停止
+        正在执行的任务并删除会话。返回 ``False`` 表示存储里已经没有这个任务，
+        或者存储读不到它。
+        """
+        await self._wait_for_startup()
+        existing = await self._store.get_job(job_id)
+        if existing is None:
+            return False
+        if existing.enabled:
+            await self._store.update_job(job_id, {"enabled": False})
+            await self._scheduler.reload()
+        await self._scheduler.stop_job_runs(job_id)
+        await self._scheduler.delete_cron_sessions(job_id, existing.user_id)
+        deleted = await self._store.delete_job(job_id, force=True)
         if deleted:
             await self._scheduler.reload()
         return deleted

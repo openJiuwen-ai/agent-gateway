@@ -12,9 +12,14 @@ later account, which is the same trade-off the design accepts for stopping
 instances.
 
 Nothing here decides that an account is deleted. The action runs once the
-subscription says so, and it does not depend on the account's other cleanup:
-one job that cannot be deleted is logged and left, and the rest are still
-deleted.
+subscription says so, and it does not depend on the account's other cleanup.
+Within one pass nothing is held up by a failure: an identity whose jobs
+cannot be read does not stop the other identity from being read, and a job
+that cannot be deleted is logged and left while the rest are still deleted.
+A pass that leaves anything behind is not the end, though. The record of the
+account is gone from the subscription by then, so nobody would ask again;
+:class:`CronCleaner` runs the pass again a few times, with growing pauses,
+and only then gives up with a warning.
 
 Deleting a job stops its runs and asks the agent server to drop its sessions,
 which waits on the network, so it does not run where the subscription calls
@@ -28,6 +33,7 @@ also calls ``drain`` and ``aclose``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -35,7 +41,53 @@ from agent_gateway.extensions.agentos.agentos_router.logutil import log_agentos
 from agent_gateway.extensions.agentos.auth_revocation.event import DeletionMark
 from agent_gateway.extensions.agentos.auth_revocation.jobs import BackgroundJobs
 
+#: How long to wait before each further pass over an account whose jobs could
+#: not all be read or deleted. The pauses grow, because a store that is still
+#: unreachable after a few seconds is likely to stay so for longer. A pass
+#: that fails once and succeeds on the first retry is over in about a second.
+RETRY_DELAYS_SECONDS: tuple[float, ...] = (1.0, 5.0, 30.0, 120.0)
+
 logger = logging.getLogger(__name__)
+
+
+class CronCleanupIncomplete(Exception):
+    """Jobs of the account are left: some could not be read, some not deleted."""
+
+    def __init__(self, *, unreadable: int, left: int) -> None:
+        super().__init__(f"{unreadable} identities unreadable, {left} jobs not deleted")
+        #: How many of the account's identities could not be read at all.
+        self.unreadable = unreadable
+        #: How many jobs were found but not deleted.
+        self.left = left
+
+
+async def _jobs_of_account(controller: Any, mark: DeletionMark) -> tuple[list[Any], int]:
+    """The account's jobs, and how many of its identities could not be read.
+
+    Each identity is read on its own, so that one that fails neither hides
+    the jobs of the other nor makes the pass give up before deleting them.
+    """
+    jobs: list[Any] = []
+    seen: set[str] = set()
+    unreadable = 0
+    for identity in (mark.username, mark.user_id):
+        if not identity:
+            continue
+        try:
+            found = await controller.jobs_of_user(identity)
+        except Exception as exc:  # noqa: BLE001 - the other identity and the jobs found so far still get their turn
+            log_agentos(
+                logger, logging.WARNING, "revocation.cron_jobs_unreadable",
+                user_id=mark.user_id, identity=identity, error=f"{type(exc).__name__}: {exc}",
+            )
+            unreadable += 1
+            continue
+        for job in found:
+            job_id = str(getattr(job, "id", "") or "")
+            if job_id and job_id not in seen:
+                seen.add(job_id)
+                jobs.append(job)
+    return jobs, unreadable
 
 
 async def delete_account_jobs(controller: Any, mark: DeletionMark) -> int:
@@ -47,29 +99,20 @@ async def delete_account_jobs(controller: Any, mark: DeletionMark) -> int:
     without the guard that keeps the "proactive" job in place (that guard
     exists for a user who can still change the setting).
 
-    A job whose delete raises is logged and left, and the others are still
-    deleted. Nothing here limits the time the whole takes: the action runs in
-    the background, and each delete is bounded by the controller's own waits
-    (up to 10 seconds for the runs to stop, up to 120 seconds for the
-    sessions to be dropped).
+    Raises :class:`CronCleanupIncomplete` if anything is left behind: an
+    identity whose jobs could not be read, or a job that was not deleted
+    because its delete raised or the store no longer knew it. What could be
+    deleted is deleted either way. Nothing here limits the time one pass
+    takes: the action runs in the background, and each delete is bounded by
+    the controller's own waits (up to 10 seconds for the runs to stop, up to
+    120 seconds for the sessions to be dropped).
     """
-    jobs: list[Any] = []
-    seen: set[str] = set()
-    for identity in (mark.username, mark.user_id):
-        if not identity:
-            continue
-        for job in await controller.jobs_of_user(identity):
-            job_id = str(getattr(job, "id", "") or "")
-            if job_id and job_id not in seen:
-                seen.add(job_id)
-                jobs.append(job)
+    jobs, unreadable = await _jobs_of_account(controller, mark)
 
     deleted = 0
     for job in jobs:
         try:
-            removed = await controller.delete_job(
-                str(job.id), force=True, delete_sessions=True, skip_ownership=True,
-            )
+            removed = await controller.purge_job(str(job.id))
         except Exception as exc:  # noqa: BLE001 - one failing job must not keep the others
             log_agentos(
                 logger, logging.WARNING, "revocation.cron_job_delete_failed", job_id=str(job.id),
@@ -78,10 +121,13 @@ async def delete_account_jobs(controller: Any, mark: DeletionMark) -> int:
             continue
         if removed:
             deleted += 1
+    left = len(jobs) - deleted
     log_agentos(
-        logger, logging.INFO, "revocation.cron_jobs_deleted",
-        user_id=mark.user_id, found=len(jobs), deleted=deleted,
+        logger, logging.WARNING if left or unreadable else logging.INFO, "revocation.cron_jobs_deleted",
+        user_id=mark.user_id, found=len(jobs), deleted=deleted, left=left, unreadable=unreadable,
     )
+    if left or unreadable:
+        raise CronCleanupIncomplete(unreadable=unreadable, left=left)
     return deleted
 
 
@@ -92,8 +138,13 @@ class CronCleaner:
     deletion is scheduled. A record for an account whose deletion is still
     running does not start a second one; the jobs are deleted once more when
     the running job has finished, going by the record that arrived last.
-    ``drain`` waits for the deletions scheduled so far; ``aclose`` gives up on
-    what is still running.
+
+    A pass that leaves jobs behind is repeated after the pauses in
+    :data:`RETRY_DELAYS_SECONDS`. While the account waits for its next pass,
+    its job is still running, so a record that arrives meanwhile is picked up
+    by the pass that follows.
+    ``drain`` waits for the deletions scheduled so far, retries included;
+    ``aclose`` gives up on what is still running.
     """
 
     def __init__(self, controller: Any) -> None:
@@ -112,8 +163,22 @@ class CronCleaner:
         # Taken before the work starts, so that a record arriving meanwhile
         # is left for the run that follows it.
         mark = self._latest.pop(user_id, None)
-        if mark is not None:
-            await delete_account_jobs(self._controller, mark)
+        if mark is None:
+            return
+        attempts = len(RETRY_DELAYS_SECONDS) + 1
+        for attempt in range(1, attempts + 1):
+            try:
+                await delete_account_jobs(self._controller, mark)
+                return
+            except CronCleanupIncomplete as exc:
+                if attempt == attempts:
+                    log_agentos(
+                        logger, logging.WARNING, "revocation.cron_cleanup_given_up",
+                        user_id=mark.user_id, attempts=attempt,
+                        unreadable=exc.unreadable, left=exc.left,
+                    )
+                    return
+                await asyncio.sleep(RETRY_DELAYS_SECONDS[attempt - 1])
 
     async def drain(self) -> None:
         """Wait until every deletion scheduled so far has finished."""
@@ -125,6 +190,8 @@ class CronCleaner:
 
 
 __all__ = [
+    "RETRY_DELAYS_SECONDS",
     "CronCleaner",
+    "CronCleanupIncomplete",
     "delete_account_jobs",
 ]

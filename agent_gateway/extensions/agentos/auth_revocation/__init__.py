@@ -29,7 +29,9 @@ from agent_gateway.extensions.agentos.auth_revocation.close import (
     close_account_connections,
 )
 from agent_gateway.extensions.agentos.auth_revocation.cron_cleanup import (
+    RETRY_DELAYS_SECONDS,
     CronCleaner,
+    CronCleanupIncomplete,
     delete_account_jobs,
 )
 from agent_gateway.extensions.agentos.auth_revocation.event import (
@@ -63,6 +65,7 @@ __all__ = [
     "BackgroundJobs",
     "ConnectionCloser",
     "CronCleaner",
+    "CronCleanupIncomplete",
     "DEFAULT_CONCURRENCY",
     "DELETION_PREFIX",
     "DeletionMark",
@@ -74,6 +77,7 @@ __all__ = [
     "EtcdWatchStalled",
     "EtcdWatchStream",
     "MARK_LEASE_SECONDS",
+    "RETRY_DELAYS_SECONDS",
     "RevocationSubscription",
     "SubscriptionState",
     "close_account_connections",
