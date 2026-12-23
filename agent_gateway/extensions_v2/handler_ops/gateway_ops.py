@@ -444,12 +444,15 @@ def build_gateway_ops_build_handler(bus: ExtensionEventBus) -> EventHandler:
 
     async def cancel(
         ops_view: EventHandlerOps, run_id: str | None = None, reason: str | None = None,
+        request_id: str | None = None,
     ) -> object:
         from agent_gateway.extensions_v2.business_runtime import execute_operation
 
         changes: dict[str, Any] = {}
         if run_id is not None:
             changes["run_id"] = run_id
+        if request_id is not None:
+            changes["request_id"] = request_id
         if reason is not None:
             changes["reason"] = reason
         return await execute_operation(ops_view, "gateway.southbound_cancel", changes)

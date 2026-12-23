@@ -459,6 +459,36 @@ async def test_cancel_ops_override_only_explicit_arguments():
     assert foreign == [Rejected("FORBIDDEN", "operation belongs to another handler activation")]
 
 
+async def test_cancel_ops_override_request_id_only_when_explicit():
+    from agent_gateway.extensions_v2.business_models import CancelInput, Cancelled
+
+    runtime = await _runtime()
+    value = CancelInput(
+        BusinessContext("test", "cancel"), "user", run_id="run-1", request_id="req-1",
+    )
+    calls = []
+
+    async def native(current):
+        calls.append(current)
+        return Cancelled(({"request_id": current.request_id},))
+
+    async def outer(event, ops, next_handler):
+        assert await ops.gateway.cancel(request_id="req-2") == Cancelled(({"request_id": "req-2"},))
+        assert (await ops.gateway.cancel()).targets == ({"request_id": "req-1"},)
+        assert await ops.gateway.cancel("run-3", "reason", request_id="req-3") == Cancelled(
+            ({"request_id": "req-3"},),
+        )
+        return await next_handler(event)
+
+    async def wrapped_outer(event, ops, next_handler):
+        return await run_business_handler(outer, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.southbound_cancel", wrapped_outer, {})
+    result = await invoke_business("gateway.southbound_cancel", value, native, runtime=runtime)
+    assert result == Cancelled(({"request_id": "req-1"},))
+    assert [current.request_id for current in calls] == ["req-2", "req-1", "req-3", "req-1"]
+
+
 async def test_identity_resolve_ops_keep_native_contract_and_block_other_boundaries():
     from agent_gateway.extensions_v2.business_models import (
         IdentityInput, MethodRouteInput, ResolvedPrincipal,

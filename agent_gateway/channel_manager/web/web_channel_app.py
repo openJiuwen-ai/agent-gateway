@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -433,29 +434,25 @@ async def _resolve_websocket_business_identity(
     from agent_gateway.extensions_v2.business_runtime import invoke_business
 
     native_principal = None
-    # Memoized native decision, rejections included. An extension may call
-    # identity_verify before identity is established, and a repeat call must not
-    # re-run authenticate_handshake or the user-plane gate.
-    native_outcome = None
+    # The native identity decision, rejections included, runs once per
+    # connection. An extension may call identity_verify concurrently while
+    # identity is still being resolved; every caller awaits the same task so
+    # authenticate_handshake and the user-plane gate run exactly once.
     native_authenticated = None
     native_verified = None
     native_plane = None
     native_denial = None
+    native_task: asyncio.Task[Any] | None = None
     identity_input = IdentityInput(BusinessContext("web-ws", "identity"), provider="web-ws")
 
-    async def native_identity(value):
-        nonlocal native_principal, native_outcome, native_authenticated, native_verified, native_plane, native_denial
-        if value.provider != identity_input.provider or value.hint != identity_input.hint:
-            return Rejected("NOT_SUPPORTED", "native WS identity does not support input changes")
-        if native_outcome is not None:
-            return native_outcome
+    async def _resolve_native_identity() -> Any:
+        nonlocal native_principal, native_authenticated, native_verified, native_plane, native_denial
         result = await channel.authenticate_handshake(
             path=path, headers=websocket.headers, remote=remote, channel="web",
         )
         if result is not None:
             if not bool(getattr(result, "success", True)):
-                native_outcome = Rejected("UNAUTHORIZED", "Unauthorized")
-                return native_outcome
+                return Rejected("UNAUTHORIZED", "Unauthorized")
             native_authenticated = str(getattr(result, "user_id", "") or "").strip()
             extensions = getattr(result, "extensions", None)
             verified = extensions.get("connection_user_id") if isinstance(extensions, dict) else None
@@ -465,14 +462,22 @@ async def _resolve_websocket_business_identity(
         if user_plane_enabled() and native_verified is None:
             native_denial, native_plane = await _decide_user_plane_handshake(websocket)
             if native_denial is not None:
-                native_outcome = Rejected("UNAUTHORIZED", "user plane rejected")
-                return native_outcome
+                return Rejected("UNAUTHORIZED", "user plane rejected")
         user_id = native_plane.user_id if native_plane is not None else native_authenticated
         native_principal = (
             ResolvedPrincipal(user_id, provenance="native") if user_id else AnonymousPrincipal()
         )
-        native_outcome = native_principal
         return native_principal
+
+    async def native_identity(value):
+        nonlocal native_task
+        if value.provider != identity_input.provider or value.hint != identity_input.hint:
+            return Rejected("NOT_SUPPORTED", "native WS identity does not support input changes")
+        task = native_task
+        if task is None:
+            task = asyncio.ensure_future(_resolve_native_identity())
+            native_task = task
+        return await asyncio.shield(task)
 
     async def identity_verify(value: IdentityVerifyInput):
         if value.provider != identity_input.provider:

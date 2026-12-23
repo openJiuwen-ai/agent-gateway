@@ -2,6 +2,7 @@
 
 """WS business identity and admission run before connection registration."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -75,6 +76,67 @@ async def test_identity_verification_service_reuses_handshake_and_returns_public
     assert observations[1] == observations[2]
     channel.authenticate_handshake.assert_awaited_once()
     assert channel.handle_connection.await_args.args[0].verified_user_id == "native-user"
+
+
+@pytest.mark.parametrize("outcome", ["authenticated", "anonymous", "unauthorized"])
+async def test_concurrent_identity_verify_and_resolve_run_native_auth_once(monkeypatch, entry, outcome):
+    from agent_gateway.extensions_v2.business_models import VerifiedEvidence
+    from agent_gateway.extensions_v2.handler_ops.gateway_ops import build_gateway_ops_build_handler
+
+    channel, ws = entry
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_auth(**kwargs):
+        started.set()
+        await release.wait()
+        if outcome == "authenticated":
+            return _hook_result("native-user")
+        if outcome == "unauthorized":
+            return SimpleNamespace(success=False, user_id="", extensions={})
+        return None
+
+    channel.authenticate_handshake = AsyncMock(side_effect=slow_auth)
+    bus = ExtensionEventBus()
+    register_business_events(bus)
+    bus.register_event_handler(OPS_BUILD_EVENT_TYPE, build_gateway_ops_build_handler(bus), {})
+    await bus.trigger(Event(OPS_BUILD_EVENT_TYPE, None))
+    observations = []
+
+    async def identity(event, ops, next_handler):
+        provider = event.event_input.provider
+        verify_task = asyncio.ensure_future(ops.gateway.identity_verify(provider))
+
+        async def release_when_waiting():
+            await started.wait()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            release.set()
+            return await verify_task
+
+        watcher = asyncio.ensure_future(release_when_waiting())
+        resolved = await next_handler(event)
+        verified = await watcher
+        observations.extend([verified, resolved])
+        return resolved
+
+    async def guarded(event, ops, next_handler):
+        return await run_business_handler(identity, SimpleNamespace(_released=False), event, ops, next_handler)
+
+    bus.register_event_handler("gateway.identity_resolve", guarded, {})
+    runtime = SimpleNamespace(bus=bus, config=SimpleNamespace(enabled=True), _started=True)
+    monkeypatch.setattr(assembly, "get_gateway_runtime", lambda: runtime)
+    await app._serve_channel_websocket(channel, ws)
+    channel.authenticate_handshake.assert_awaited_once()
+    if outcome == "authenticated":
+        assert isinstance(observations[0], VerifiedEvidence)
+        assert observations[0].subject == "native-user"
+        assert observations[1] == ResolvedPrincipal("native-user", provenance="native")
+    elif outcome == "anonymous":
+        assert observations[0] == Rejected("UNAUTHENTICATED", "current request has no verified identity")
+        assert observations[1] == AnonymousPrincipal()
+    else:
+        assert observations[0] == observations[1] == Rejected("UNAUTHORIZED", "Unauthorized")
 
 
 async def test_next_native_once_and_admission_before_accept(monkeypatch, entry):
