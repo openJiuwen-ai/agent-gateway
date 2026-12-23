@@ -55,6 +55,19 @@ def _verification_result_to_dict(
     }
 
 
+def _prune_empty_fields(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop ``None`` and empty tuple / list / dict values, keeping the key order.
+
+    Catalogue cards and details share this rule; ``0`` / ``False`` / ``""`` stay.
+    """
+    result: dict[str, Any] = {}
+    for key, value in raw.items():
+        if value is None or value in ((), [], {}):
+            continue
+        result[key] = value
+    return result
+
+
 def _manifest_path(root: Path) -> Path | None:
     p = root / MANIFEST_FILENAME
     return p if p.exists() else None
