@@ -15,7 +15,7 @@ from agent_gateway.runtime.cron.cron_job_mutations import (
     _PROACTIVE_TICK_MODE,
     _ProactiveJobProtected,
     apply_cron_job_patch,
-    build_new_cron_job,
+    build_cron_job,
     ensure_proactive_deletable,
     migrate_work_mode_on_items,
     parse_cron_jobs,
@@ -125,65 +125,6 @@ class FileCronJobStore:
                 return job
         return None
 
-    @staticmethod
-    def build_job(
-        *,
-        job_id: str | None = None,
-        name: str,
-        cron_expr: str,
-        timezone: str,
-        description: str,
-        targets: str,
-        enabled: bool = True,
-        wake_offset_seconds: int | None = None,
-        session_id: str | None = None,
-        chat_type: str | None = None,
-        mode: str | None = None,
-        delete_after_run: bool | None = None,
-        timeout_seconds: int | None = None,
-        project_id: str = "",
-        model_name: str | None = None,
-        model_selection: dict[str, str] | None = None,
-        mcp: list[str] | None = None,
-        app_id: str = "",
-        work_mode: str = DEFAULT_WEB_WORK_MODE,
-        user_id: str = "",
-        group_id: str = "",
-        bot_id: str = "",
-        credential_ref: str = "",
-    ) -> CronJob:
-        """Construct and validate a ``CronJob`` without persisting it.
-
-        Gateway remains the single persistence owner.  Runtime cron tools use
-        this builder to produce the same validated wire representation before
-        submitting a mutation through the resident host.
-        """
-        return build_new_cron_job(
-            job_id=job_id,
-            name=name,
-            cron_expr=cron_expr,
-            timezone=timezone,
-            description=description,
-            targets=targets,
-            enabled=enabled,
-            wake_offset_seconds=wake_offset_seconds,
-            session_id=session_id,
-            chat_type=chat_type,
-            mode=mode,
-            delete_after_run=delete_after_run,
-            timeout_seconds=timeout_seconds,
-            project_id=project_id,
-            model_name=model_name,
-            model_selection=model_selection,
-            mcp=mcp,
-            app_id=app_id,
-            work_mode=work_mode,
-            user_id=user_id,
-            group_id=group_id,
-            bot_id=bot_id,
-            credential_ref=credential_ref,
-        )
-
     async def create_job(
         self,
         *,
@@ -211,7 +152,7 @@ class FileCronJobStore:
         bot_id: str = "",
         credential_ref: str = "",
     ) -> CronJob:
-        job = self.build_job(
+        job = build_cron_job(
             job_id=job_id,
             name=name,
             cron_expr=cron_expr,
