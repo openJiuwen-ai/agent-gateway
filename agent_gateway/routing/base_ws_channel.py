@@ -320,8 +320,8 @@ class BaseWsChannel(BaseWebChannel):
         """子类可覆写控制是否启用广播兜底."""
         return self.channel_id in _BROADCAST_FALLBACK_CHANNEL_IDS
 
-    def _resolve_target_sockets(self, routing_target: RoutingTarget) -> set[Any]:
-        routing_keys = routing_target.routing_keys
+    def _resolve_target_sockets_by_delivery_or_keys(self, routing_target: RoutingTarget) -> set[Any]:
+        """delivery.ws_id 物理寻址优先，未命中再按 routing_keys 查 _clients_by_key（不含广播兜底）."""
         ws_set: set[Any] = set()
 
         # ── 优先：按 delivery.ws_id 物理寻址（V2 §3.1 职责分界）──
@@ -335,11 +335,16 @@ class BaseWsChannel(BaseWebChannel):
 
         # ── 兜底：按 routing_keys 5 维逻辑查 _clients_by_key ──
         if not ws_set:
-            for rk in routing_keys:
+            for rk in routing_target.routing_keys:
                 ws_list = self._clients_by_key.get(rk) or []
                 for w in ws_list:
                     if not getattr(w, "closed", False):
                         ws_set.add(w)
+
+        return ws_set
+
+    def _resolve_target_sockets(self, routing_target: RoutingTarget) -> set[Any]:
+        ws_set = self._resolve_target_sockets_by_delivery_or_keys(routing_target)
 
         if not ws_set and self._broadcast_fallback_enabled():
             for ws_list in self._clients_by_key.values():
