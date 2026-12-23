@@ -172,6 +172,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261222_2316_tui-target-socket-resolution](features/F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_1332_tui-forward-method-sets](features/F_20261223_1332_tui-forward-method-sets.md) | F | TUI 用纯转发清单和本地处理例外构造转发集合 | mingo007 | 无独立 D：只调整 TUI 模块内两个既有常量的构造方式，版别、转发与本地响应契约不变。 |
 
 <a id="module-channel_manager-web"></a>
 
