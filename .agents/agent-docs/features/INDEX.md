@@ -17,14 +17,17 @@ generated: true
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
 | [channel_manager/im_platforms](#module-channel_manager-im_platforms) |
+| [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
 | [channel_manager/protocol/a2a](#module-channel_manager-protocol-a2a) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
+| [channel_manager/tui](#module-channel_manager-tui) |
 | [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
 | [config](#module-config) |
 | [config/channel](#module-config-channel) |
+| [config/permissions](#module-config-permissions) |
 | [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
 | [enterprise](#module-enterprise) |
@@ -33,6 +36,7 @@ generated: true
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
+| [extensions/sdk](#module-extensions-sdk) |
 | [extensions_v2](#module-extensions_v2) |
 | [heartbeat](#module-heartbeat) |
 | [message_handler](#module-message_handler) |
@@ -62,6 +66,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261217_1211_gateway_web_outbound_flow_control](F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
+| [F_20261222_2034_im-group-progress-share](F_20261222_2034_im-group-progress-share.md) | F | 飞书与企微共用群内进度提示状态机 | mingo007 | 无独立 D：两侧同构状态机去重，不改提示文案、发送方式、日志与状态语义；渠道差异按参数显式保留。 |
 
 <a id="module-channel_manager-im_platforms"></a>
 
@@ -71,6 +76,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261219_1534_im-workspace-file-dedup](F_20261219_1534_im-workspace-file-dedup.md) | F | 共享工作区文件候选解析器 | mingo007 | 无独立 D：IM 渠道内部共享文件筛选逻辑，保留各渠道的候选提取规则。 |
 | [F_20261223_0031_native-business-hooks](F_20261223_0031_native-business-hooks.md) | F | 业务边界入口共用原生 identity_verify 与准入回退 | mingo007 | 无独立 D：逐字重复的原生钩子收敛为共享工厂，钩子契约、错误码与各入口的缓存/快照语义逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
+
+<a id="module-channel_manager-im_platforms-wecom"></a>
+
+## channel_manager/im_platforms/wecom
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_1635_wecom-media-download](F_20261222_1635_wecom-media-download.md) | F | 企业微信按媒体类型处理附件下载 | mingo007 | 无独立 D：仅调整企微内部的媒体下载流程，按文件服务约定传递媒体类型，保留现有落盘目录。 |
 
 <a id="module-channel_manager-im_platforms-welink"></a>
 
@@ -106,6 +119,14 @@ generated: true
 | [F_20261207_1141_ag_ui_default_access](F_20261207_1141_ag_ui_default_access.md) | F | AG-UI 默认启用与开放跨域访问 | Yukuan Jia | 无独立 D：本次是现有 AG-UI 入口默认行为的小范围修正，没有独立设计文档。 |
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 
+<a id="module-channel_manager-tui"></a>
+
+## channel_manager/tui
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2316_tui-target-socket-resolution](F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
+
 <a id="module-channel_manager-web"></a>
 
 ## channel_manager/web
@@ -120,6 +141,7 @@ generated: true
 | [F_20261218_2012_web_plaintext_compat](F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
 | [F_20261222_1049_channel-get-conf-registration](F_20261222_1049_channel-get-conf-registration.md) | F | Web 按渠道类型注册配置读取方法 | mingo007 | 无独立 D：仅收敛已有 Web 配置读取方法的注册逻辑，RPC 契约不变。 |
 | [F_20261222_1113_channel-set-conf-registration](F_20261222_1113_channel-set-conf-registration.md) | F | Web 按渠道类型绑定配置写入方法 | mingo007 | 无独立 D：仅调整既有 Web 配置写入处理器的绑定方式，RPC 契约不变。 |
+| [F_20261222_2249_file-picker-dialog-tail-share](F_20261222_2249_file-picker-dialog-tail-share.md) | F | 文件选择器对话框后端共用输出收尾与 Linux 参数拼装 | mingo007 | 无独立 D：单模块内对话框输出收尾与 zenity / yad 参数拼装去重，函数名与入参不变，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261223_0031_native-business-hooks](F_20261223_0031_native-business-hooks.md) | F | 业务边界入口共用原生 identity_verify 与准入回退 | mingo007 | 无独立 D：逐字重复的原生钩子收敛为共享工厂，钩子契约、错误码与各入口的缓存/快照语义逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-common"></a>
@@ -130,6 +152,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261221_2102_gateway-logging-rework](F_20261221_2102_gateway-logging-rework.md) | F | 网关日志 | hh0205 | 无独立 D：网关与 JiuwenSwarm 使用相同的服务日志目录和消息关联字段。 |
+| [F_20261223_0133_local-env-staged-tip](F_20261223_0133_local-env-staged-tip.md) | F | 删除 local_env_config 里无写入方的 staged tip 机制 | mingo007 | 无独立 D：纯删除无调用方的两阶段 tip 机制，不改在用读写路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-config"></a>
 
@@ -147,6 +170,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261218_1131_channel-config-retries](F_20261218_1131_channel-config-retries.md) | F | 渠道配置写入共用版本冲突重试流程 | mingo007 | 无独立 D：单模块重构，保持渠道配置接口、存储格式和版本冲突规则。 |
+
+<a id="module-config-permissions"></a>
+
+## config/permissions
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261223_0202_permissions-typed-writes](F_20261223_0202_permissions-typed-writes.md) | F | 删除 permissions_config 仓库无调用方的类型化写方法 | mingo007 | 无独立 D：纯删除零调用方的类型化写方法与其私有校验助手，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-config-user_preference"></a>
 
@@ -173,6 +204,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [F_20261222_2216_quota-policy-tx-share](F_20261222_2216_quota-policy-tx-share.md) | F | 团队配额与 swarmflow 策略语句共用执行骨架 | mingo007 | 无独立 D：同包内两个服务的同构事务骨架去重，方法签名、SQL 与异常语义不变，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-enterprise-config-effective"></a>
 
@@ -215,6 +247,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
+<a id="module-extensions-sdk"></a>
+
+## extensions/sdk
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2259_sdk-catalogue-dict-prune](F_20261222_2259_sdk-catalogue-dict-prune.md) | F | SDK 目录卡片与详情共用空字段裁剪规则 | mingo007 | 无独立 D：两个公开 SPI 模块里 4 处逐字相同的裁剪循环收敛为 base 的一个私有助手，输出与键序不变，按 jw-coding-flow 评估无需独立设计。 |
+
 <a id="module-extensions_v2"></a>
 
 ## extensions_v2
@@ -224,6 +264,7 @@ generated: true
 | [F_20261211_1715_gateway_message_normalize_event](F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [F_20261215_2310_builtin_system_plugins](F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
 | [F_20261223_0031_native-business-hooks](F_20261223_0031_native-business-hooks.md) | F | 业务边界入口共用原生 identity_verify 与准入回退 | mingo007 | 无独立 D：逐字重复的原生钩子收敛为共享工厂，钩子契约、错误码与各入口的缓存/快照语义逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
+| [F_20261223_0150_orphaned-hub-client](F_20261223_0150_orphaned-hub-client.md) | F | 删除已无调用方的 Gateway SkillHub 客户端模块 | mingo007 | 无独立 D：纯删除无调用方的模块与其单测，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-heartbeat"></a>
 
@@ -252,6 +293,7 @@ generated: true
 | [F_20261218_1510_session-subscription-index](F_20261218_1510_session-subscription-index.md) | F | 共享会话按订阅编号和连接定位注销目标 | mingo007 | 无独立 D：仅调整进程内订阅表的查找与清理方式，沿用现有注册、退出和投递契约。 |
 | [F_20261219_1952_ws-routing-membership](F_20261219_1952_ws-routing-membership.md) | F | 按 WebSocket 连接索引逻辑路由 | mingo007 | 无独立 D：只调整共享通道的逻辑路由索引，不改物理寻址、出站队列或协议。 |
 | [F_20261219_2024_interaction-single-scan](F_20261219_2024_interaction-single-scan.md) | F | 用一次目录扫描完成待回复追问查找和过期清理 | mingo007 | 无独立 D：优化 PendingInteraction 的内部读取路径，保留生产调用接口，不修改追问文件格式或渠道投递协议。 |
+| [F_20261222_2316_tui-target-socket-resolution](F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-runtime-cron"></a>
 

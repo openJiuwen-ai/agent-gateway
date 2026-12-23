@@ -116,8 +116,8 @@ def build_web_channel_app(channel: WebChannel) -> FastAPI:
 def register_http_routes(app: FastAPI, channel: WebChannel) -> None:
     """Register optional HTTP routes on the WebChannel port.
 
-    Container file APIs are mounted when ``channel.container_file_client`` is an
-    ``AgentOSRouterClient`` (wired during web handler registration).
+    Container file APIs are mounted when the deployment profile admits managed
+    routing and ``channel.container_file_client`` is available.
 
     企业版经 ``gateway.enterprise`` 平面增量挂载管理面 + ``/api/v1`` chat/SSE 等；
     个人版不挂，继续主用 WS。不依赖 ``jiuwenswarm.enterprise``（便于 gateway 拆仓）。

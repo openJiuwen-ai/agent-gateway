@@ -689,12 +689,12 @@ class ChannelManager(ABC):
         agent_client = getattr(self._message_handler, "agent_client", None)
         if agent_client is None:
             return
-        from agent_gateway.application.client_policies import select_im_attachment_guard
+        from agent_gateway.application.client_policies import select_im_attachment_guard_from_client
 
         # Bind the guard to the same client captured by the persistence hook.
         guard = self._im_attachment_guard
         if guard is None or agent_client is not self._im_attachment_client:
-            guard = select_im_attachment_guard(agent_client)
+            guard = select_im_attachment_guard_from_client(agent_client)
         # A1g：legacy 单用户也装真 hook（E2A IM_FILE_PERSIST 落 AgentServer
         # 注入目录，server 侧 docstring 明言"Gateway 不再直写"决策 D6）——
         # 本地回落仅为无 AgentServer 上下文的测试场景保留（hook 未注入时）。
