@@ -35,6 +35,7 @@ generated: true
 | [extensions/adx](#module-extensions-adx) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [extensions/runtime_management_extension](#module-extensions-runtime_management_extension) |
+| [extensions/sdk](#module-extensions-sdk) |
 | [extensions_v2](#module-extensions_v2) |
 | [heartbeat](#module-heartbeat) |
 | [message_handler](#module-message_handler) |
@@ -115,6 +116,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261222_2134_tui-dispatched-user-id](F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
+| [F_20261222_2316_tui-target-socket-resolution](F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-channel_manager-web"></a>
 
@@ -193,6 +195,7 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
+| [F_20261222_2216_quota-policy-tx-share](F_20261222_2216_quota-policy-tx-share.md) | F | 团队配额与 swarmflow 策略语句共用执行骨架 | mingo007 | 无独立 D：同包内两个服务的同构事务骨架去重，方法签名、SQL 与异常语义不变，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-enterprise-config-effective"></a>
 
@@ -235,6 +238,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261205_1754_enterprise_user_plane_auth](F_20261205_1754_enterprise_user_plane_auth.md) | F | 企业版用户面认证与准入收进 Gateway | yechenzhen | [D-20261205-1646-enterprise-user-plane-auth](../designs/active/D-20261205-1646-enterprise-user-plane-auth/design.md) |
 
+<a id="module-extensions-sdk"></a>
+
+## extensions/sdk
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2259_sdk-catalogue-dict-prune](F_20261222_2259_sdk-catalogue-dict-prune.md) | F | SDK 目录卡片与详情共用空字段裁剪规则 | mingo007 | 无独立 D：两个公开 SPI 模块里 4 处逐字相同的裁剪循环收敛为 base 的一个私有助手，输出与键序不变，按 jw-coding-flow 评估无需独立设计。 |
+
 <a id="module-extensions_v2"></a>
 
 ## extensions_v2
@@ -273,6 +284,7 @@ generated: true
 | [F_20261219_1952_ws-routing-membership](F_20261219_1952_ws-routing-membership.md) | F | 按 WebSocket 连接索引逻辑路由 | mingo007 | 无独立 D：只调整共享通道的逻辑路由索引，不改物理寻址、出站队列或协议。 |
 | [F_20261219_2024_interaction-single-scan](F_20261219_2024_interaction-single-scan.md) | F | 用一次目录扫描完成待回复追问查找和过期清理 | mingo007 | 无独立 D：优化 PendingInteraction 的内部读取路径，保留生产调用接口，不修改追问文件格式或渠道投递协议。 |
 | [F_20261222_2134_tui-dispatched-user-id](F_20261222_2134_tui-dispatched-user-id.md) | F | TUI 本地方法统一使用分发时的用户身份 | mingo007 | 无独立 D：沿用现有本地方法分发契约，未改变握手、公开协议或任务归属规则。 |
+| [F_20261222_2316_tui-target-socket-resolution](F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-runtime-cron"></a>
 

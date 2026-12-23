@@ -24,7 +24,6 @@ from agent_gateway.enterprise.db.team_store_actor import (
     list_record_dicts,
     policy_enabled_value,
     run_team_store,
-    run_tx,
     upsert_policy_sql,
     use_shared_team_store,
 )
@@ -35,6 +34,7 @@ from agent_gateway.enterprise.team_quota_selection import (
 )
 
 from ...schemas.quota_schemas import INT32_MAX, INT32_MIN, TeamQuotaPolicyUpsertRequest
+from .policy_tx import run_policy_statement
 
 KIND_TEAM_CREATE = "team_create"
 KIND_TEAMMATE_SPAWN = "teammate_spawn"
@@ -148,14 +148,8 @@ class TeamQuotaPolicyService:
             "updated_by": None,
         }
 
-        async def _op() -> None:
-            async def _tx(conn: Any) -> None:
-                await conn.execute(text(upsert_policy_sql()), row)
-
-            await run_tx(actor.handler, _tx)
-
         try:
-            actor.call(_op)
+            run_policy_statement(actor, text(upsert_policy_sql()), row)
         except DataError as exc:
             # 兜底：Schema 校验被绕过时落库的 MySQL 1264 也要转成可读 4xx（issue #200）。
             # 不外泄原始 SQL/绑定参数：仅给出字段范围提示。
@@ -169,16 +163,7 @@ class TeamQuotaPolicyService:
         if not pid:
             raise ValueError("policy_id is required")
         actor = _require_mysql()
-
-        async def _op() -> None:
-            async def _tx(conn: Any) -> None:
-                await conn.execute(
-                    _DELETE_POLICY_SQL, {"pid": pid}
-                )
-
-            await run_tx(actor.handler, _tx)
-
-        actor.call(_op)
+        run_policy_statement(actor, _DELETE_POLICY_SQL, {"pid": pid})
 
     async def list_usage(self) -> dict[str, Any]:
         return await run_team_store(self._list_usage_sync)
