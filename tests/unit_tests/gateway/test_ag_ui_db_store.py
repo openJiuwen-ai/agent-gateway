@@ -7,7 +7,7 @@ import json
 import sqlite3
 from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, call
+from unittest.mock import AsyncMock, Mock, call
 from uuid import uuid4
 
 import pytest
@@ -151,6 +151,34 @@ class DbStoreContract:
             assert await second.load(key) == (owner.snapshot, owner.request_id)
             await second.save(owner, owner.snapshot, release=True)
             await assert_conflict(second, key, "run", "DUPLICATE_RUN")
+
+    async def test_lost_commit_reply_and_failed_readback_keep_thread_busy(self, stores, key, monkeypatch):
+        first, second = stores
+        write = first._write
+        committed = None
+        readback = Mock(side_effect=ConnectionError("readback unavailable"))
+
+        async def lose_reply(operation):
+            nonlocal committed
+            committed = await write(operation)
+            monkeypatch.setattr(first._engine.sync_engine.pool, "connect", readback)
+            raise ConnectionError("lost commit reply")
+
+        monkeypatch.setattr(first, "_write", lose_reply)
+        host, app = Host(), FastAPI()
+        attach_ag_ui_routes(app, Channel(), backend=host, store=first)
+        payload = body(threadId=key.thread_id, run_id="lost-reply")
+        async with client(app) as http:
+            reply = await http.post(RUN_PATH, json=payload)
+        assert (reply.status_code, reply.json()["code"]) == (503, "STORE_UNAVAILABLE")
+        readback.assert_called()
+        assert not host.creates and not host.inputs and not host.cancelled
+        assert committed is not None
+        assert await second.load(key) == (committed.snapshot, committed.request_id)
+        await assert_conflict(second, key, "retry", "THREAD_BUSY")
+        # Only the test has the original token captured before losing the reply.
+        await second.save(committed, committed.snapshot, release=True)
+        await assert_conflict(second, key, payload["runId"], "DUPLICATE_RUN")
 
     async def test_claim_timeout_after_commit_preserves_pending_and_allows_retry(self, stores, key, monkeypatch):
         first, second = stores

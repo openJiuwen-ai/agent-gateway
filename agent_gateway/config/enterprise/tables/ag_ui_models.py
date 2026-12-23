@@ -1,5 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""AG-UI execution claims and durable run reservations."""
+"""AG-UI execution claims and durable run reservations.
+
+If a claim commits but both the reply and the ownership check fail, its
+active_request_id survives a Gateway restart. claimed_at is diagnostic only.
+"""
 
 from openjiuwen_runtime.foundation.db.table_def import (
     ColumnDefinition,

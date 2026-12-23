@@ -76,8 +76,8 @@ async def _store_write(operation: Awaitable[None], timeout: float) -> None:
         try:
             await asyncio.shield(task)
         except asyncio.CancelledError:
-            # A disconnect and server shutdown can both cancel the response.
-            # asyncio.wait never propagates another cancellation to the writer.
+            # On Python 3.11+, cancelling asyncio.wait() leaves the writer running.
+            # Awaiting task directly here would forward a second cancellation to it.
             while not task.done():
                 try:
                     await asyncio.wait((task,))
@@ -131,6 +131,12 @@ async def _read_body(request: Request) -> bytearray:
 
 
 async def _enterprise_run(request: Request, bound_user: str | None) -> tuple[AgUIIdentity, RunAgentInput]:
+    """Reconcile top-level user_id, group_id and bot_id before parsing the AG-UI input.
+
+    The user-plane gate checks the original declarations against the headers,
+    query and platform session. Strip them and the untrusted gateway_id before
+    RunAgentInput validation. Only the verified identity determines routing.
+    """
     if request.headers.get("cookie") and not request.headers.get("authorization"):
         # A cookie must not turn a cross-site simple form POST into an execution.
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":

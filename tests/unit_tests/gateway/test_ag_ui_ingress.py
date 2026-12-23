@@ -76,6 +76,11 @@ async def test_session_cookie_and_verified_business_context(entry, sources, monk
 
     async def observe(name, value, native):
         assert "platform-cookie" not in repr(value)
+        if name == "gateway.message_normalize":
+            run = value.message.metadata["run"]
+            assert {"user_id", "group_id", "bot_id", "gateway_id"}.isdisjoint(run)
+            assert run["state"] == {"user_id": "forged"}
+            assert run["forwardedProps"] == {"bot_id": "other"}
         calls.append(name)
         contexts.append(value.context)
         return await invoke(name, value, native)
@@ -89,8 +94,10 @@ async def test_session_cookie_and_verified_business_context(entry, sources, monk
         rejected = await http.post(RUN_PATH, headers={**SCOPE, "Content-Type": "text/plain"},
                                    content=json.dumps(body()))
         assert rejected.status_code == 415
+        sources.user_session.assert_not_awaited()
         reply = await http.post(RUN_PATH + "?bot_id=bot", json=body(
-            user_id="user", group_id="org", state={"user_id": "forged"}, forwardedProps={"bot_id": "other"},
+            user_id="user", group_id="org", bot_id="bot", gateway_id="untrusted",
+            state={"user_id": "forged"}, forwardedProps={"bot_id": "other"},
         ))
         assert decode(reply)[-1]["type"] == "RUN_FINISHED"
     sources.user_session.assert_awaited_once_with("Bearer platform-cookie")
