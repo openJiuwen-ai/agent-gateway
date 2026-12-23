@@ -357,3 +357,73 @@ async def test_delivery_decision_keeps_matching_target(boundary):
     assert [
         (target.protocol, target.recipient_id, target.thread_id) for target in targets
     ] == [("web", message.id, message.session_id)]
+
+
+async def test_delivery_identity_drift_between_metadata_and_connection_is_dropped(boundary):
+    channel, bus = boundary
+    seen = []
+
+    async def delivery(event, ops, next_handler):
+        seen.append(event.event_input.context.principal_id)
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    channel._ws_by_id["ws-1"] = SimpleNamespace(_web_connection_user_id="bob")
+    msg = Message(
+        id="m1", type="event", channel_id="web", session_id="s1", params={},
+        timestamp=time.time(), ok=True, payload={"content": "he"},
+        event_type=EventType.CHAT_DELTA,
+        metadata={"ws_id": "ws-1", "user_id": "alice"},
+    )
+    assert await channel._resolve_web_frames(msg, (_frame(),)) == ([], "delivery-dropped")
+    assert seen == []
+
+
+async def test_delivery_context_prefers_connection_identity(boundary):
+    channel, bus = boundary
+    seen = []
+
+    async def delivery(event, ops, next_handler):
+        seen.append((event.event_input.context.principal_id, event.event_input.context.provenance))
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    channel._ws_by_id["ws-1"] = SimpleNamespace(_web_connection_user_id="bob")
+    msg = Message(
+        id="m1", type="event", channel_id="web", session_id="s1", params={},
+        timestamp=time.time(), ok=True, payload={"content": "he"},
+        event_type=EventType.CHAT_DELTA,
+        metadata={"ws_id": "ws-1", "user_id": "bob"},
+    )
+    assert await channel._resolve_web_frames(msg, (_frame(),)) == ([_frame()], "")
+    assert seen == [("bob", "host")]
+
+
+async def test_interrupt_and_synthesized_processing_status_decide_with_frame_payloads(boundary):
+    channel, bus = boundary
+    seen = []
+
+    async def delivery(event, ops, next_handler):
+        seen.append((
+            event.event_input.event,
+            event.event_input.payload["event_type"],
+            event.event_input.payload["payload"],
+        ))
+        return await next_handler(event)
+
+    bus.register_event_handler("gateway.delivery_decide", delivery, {})
+    channel._ws_by_id["ws-1"] = SimpleNamespace(_web_connection_user_id="bob")
+    interrupt_payload = {"event_type": "chat.interrupt_result", "intent": "cancel", "source": "user"}
+    msg = Message(
+        id="m1", type="event", channel_id="web", session_id="s1", params={},
+        timestamp=time.time(), ok=True, payload=interrupt_payload,
+        event_type=EventType("chat.interrupt_result"),
+        metadata={"ws_id": "ws-1", "user_id": "bob"},
+    )
+    interrupt_frame = {"type": "event", "event": "chat.interrupt_result", "payload": interrupt_payload}
+    status_payload = {"session_id": "s1", "is_processing": False}
+    status_frame = {"type": "event", "event": "chat.processing_status", "payload": status_payload}
+    await channel._resolve_web_frames(msg, (interrupt_frame,))
+    await channel._resolve_web_frames(msg, (status_frame,))
+    assert seen[0] == ("chat.interrupt_result", "chat.interrupt_result", interrupt_payload)
+    assert seen[1] == ("chat.processing_status", "chat.processing_status", status_payload)

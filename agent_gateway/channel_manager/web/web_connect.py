@@ -2197,31 +2197,52 @@ class WebChannel(BaseWsChannel):
             protocol="web", phase="event_project", session_id=msg.session_id, provenance="host",
         )
         metadata = msg.metadata if isinstance(msg.metadata, dict) else {}
-        principal_id = str(getattr(msg, "user_id", None) or metadata.get("user_id") or "").strip() or None
-        if principal_id is None:
-            source_ws = self._ws_by_id.get(metadata.get("ws_id"))
-            if source_ws is not None:
-                principal_id = self.connection_user_id(source_ws)
+        claimed_principal = (
+            str(getattr(msg, "user_id", None) or metadata.get("user_id") or "").strip() or None
+        )
+        source_ws = self._ws_by_id.get(metadata.get("ws_id"))
+        if source_ws is not None:
+            principal_id = self.connection_user_id(source_ws)
+            if claimed_principal is not None and claimed_principal != principal_id:
+                logger.warning(
+                    "[WebChannel] delivery identity mismatch: event=%s claimed=%s connection=%s",
+                    raw_event, claimed_principal, principal_id,
+                )
+                return [], "delivery-dropped"
+            provenance = "host"
+        else:
+            # Server-generated messages may not carry a connection; keep the
+            # metadata principal but mark it as untrusted for policy decisions.
+            principal_id = claimed_principal
+            provenance = "untrusted" if principal_id is not None else "anonymous"
         delivery_context = BusinessContext(
             protocol="web", phase="delivery_decide", session_id=msg.session_id,
-            principal_id=principal_id, provenance="host",
+            principal_id=principal_id, provenance=provenance,
         )
 
         async def decide(current):
             return DeliveryPlan(current.targets)
 
+        frame_events = [str(frame.get("event", "")) for frame in frames]
+        if raw_event in control_events or any(event in control_events for event in frame_events):
+            decision_event = frame_events[0] or raw_event
+            frame_payload = frames[0].get("payload")
+            decision_payload = deepcopy(frame_payload) if isinstance(frame_payload, dict) else {}
+        else:
+            decision_event = raw_event
+            decision_payload = deepcopy(msg.payload) if isinstance(msg.payload, dict) else {}
         source_payload: dict[str, Any] = {
             "id": msg.id,
             "type": msg.type,
             "channel_id": msg.channel_id,
             "session_id": msg.session_id,
-            "event_type": raw_event,
-            "payload": deepcopy(msg.payload) if isinstance(msg.payload, dict) else {},
+            "event_type": decision_event,
+            "payload": decision_payload,
         }
         try:
             decision = await invoke_business(
                 "gateway.delivery_decide",
-                DeliveryInput(delivery_context, raw_event, source_payload, (recipient,)), decide,
+                DeliveryInput(delivery_context, decision_event, source_payload, (recipient,)), decide,
             )
         except Exception:  # noqa: BLE001
             logger.exception(
