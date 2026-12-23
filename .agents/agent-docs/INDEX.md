@@ -30,6 +30,7 @@ generated: true
 | [common](#module-common) |
 | [config](#module-config) |
 | [config/channel](#module-config-channel) |
+| [config/enterprise/tables](#module-config-enterprise-tables) |
 | [config/permissions](#module-config-permissions) |
 | [config/user_preference](#module-config-user_preference) |
 | [cron](#module-cron) |
@@ -231,6 +232,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261218_1131_channel-config-retries](features/F_20261218_1131_channel-config-retries.md) | F | 渠道配置写入共用版本冲突重试流程 | mingo007 | 无独立 D：单模块重构，保持渠道配置接口、存储格式和版本冲突规则。 |
+
+<a id="module-config-enterprise-tables"></a>
+
+## config/enterprise/tables
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261222_2333_enterprise-table-id-column](features/F_20261222_2333_enterprise-table-id-column.md) | F | 企业版表定义共用自增整数主键列 | mingo007 | 无独立 D：声明式列定义去重，表结构逐字段不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-config-permissions"></a>
 
