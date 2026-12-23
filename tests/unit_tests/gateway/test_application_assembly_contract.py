@@ -311,20 +311,32 @@ def test_entrypoint_installs_filelock_task_affinity_patch(
 
 async def test_tui_assembly_registers_channels_before_client_subscription(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_gateway.application import tui_acp
+    from agent_gateway.application.channel_mount import ChannelMountPlan
     from agent_gateway.application.inbound import MessagePreprocessor
-    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.application.optional_channels import OptionalChannels
+    from agent_gateway.channel_manager.channel_manager import ChannelManager
+    from agent_gateway.routing.keys import ChannelKey
 
     events = []
-    channels = {}
-    manager = SimpleNamespace(
-        register_channel_with_inbound=lambda channel, callback: (channels.update({channel.channel_id: channel}), events.append('tui.register')),
-        register_external_channel=lambda channel_id, channel: channels.update({channel_id: channel}),
-        deliver_to_message_handler=AsyncMock(),
-    )
+    manager = ChannelManager(SimpleNamespace())
+    original_register = manager.register_channel_with_inbound
+
+    def record_register(channel, callback, *, key=None):
+        events.append('tui.register')
+        original_register(channel, callback, key=key)
+
+    def record_external(key, channel):
+        events.append('acp.register')
+        manager.__class__.register_external_channel(manager, key, channel)
+
+    monkeypatch.setattr(manager, 'register_channel_with_inbound', record_register)
+    monkeypatch.setattr(manager, 'register_external_channel', record_external)
+    monkeypatch.setattr(manager, 'set_config_callback', Mock())
+
     def subscribe(value):
-        assert value is manager and 'web' in channels and 'tui' in channels
+        assert value is manager and manager.get_by_key(ChannelKey('tui', 'default')) is not None
         events.append('client.subscribe')
-    channels['web'] = object()
+
     client = SimpleNamespace(set_channel_manager=subscribe)
     from agent_gateway.channel_manager.tui import tui_connect
     monkeypatch.setattr(tui_connect, 'build_cli_route_binding', lambda params: tui_acp.GatewayRouteBinding(path='/tui', channel_id='tui', ws_channel=params.ws_channel))
@@ -342,18 +354,35 @@ async def test_tui_assembly_registers_channels_before_client_subscription(monkey
         client=client, message_handler=object(), channel_manager=manager,
         third_agent=object(), cron_controller=object(), heartbeat_controller=object(),
     )
+    owner = OptionalChannels(
+        channel_manager=manager, message_handler=SimpleNamespace(),
+        im_inbound=None, im_outbound=None, agent_server_ext=SimpleNamespace(),
+        web_channel=SimpleNamespace(), initial_channels_conf={},
+        homepage_request_dispatched=asyncio.Event(), schedule_agent_prewarm_sync=Mock(),
+        log_stage=Mock(), deployment_profile=profile,
+    )
     assembly = await tui_acp.assemble_tui_acp(
         profile=profile, services=services, ctx=ctx, on_config_saved=AsyncMock(),
     )
+    assert manager.get_by_key(ChannelKey('tui', 'default')) is None
+    plan = ChannelMountPlan(owner=owner, services=services, log_stage=ctx.log_stage)
+    from agent_gateway.channel_manager.catalog import MountPrecondition
+    with pytest.raises(RuntimeError, match='web_registered'):
+        await plan.mount_protocol_channels(assembly)
+    # 完整宿主中 Web 阶段先于协议路由阶段完成；此处模拟 Web 挂载已完成。
+    plan._gates[MountPrecondition.WEB_REGISTERED].set()
     try:
-        assert events[:2] == ['tui.register', 'client.subscribe']
-        assert channels['tui'] is assembly.tui_channel
-        assert channels['acp'] is assembly.protocol_runtime
+        await plan.mount_protocol_channels(assembly)
+        assert events[-3:] == ['tui.register', 'client.subscribe', 'acp.register']
+        assert manager.get_by_key(ChannelKey('tui', 'default')) is assembly.tui_channel
+        assert manager.get_by_key(ChannelKey('acp', 'default')) is assembly.protocol_runtime
         assert assembly.protocol_runtime.message_handler_ref is not None
         assert assembly.protocol_runtime._listener is None
         assert assembly.protocol_runtime.config.routes['/tui'].ws_channel is assembly.tui_channel
     finally:
         await assembly.stop()
+    assert manager.get_by_key(ChannelKey('tui', 'default')) is None
+    assert manager.get_by_key(ChannelKey('acp', 'default')) is None
 
 
 async def test_preprocessor_keeps_refresh_normalize_work_mode_and_local_dispatch_order(
@@ -761,15 +790,16 @@ async def test_web_assembly_keeps_original_instances_and_first_request_gate(monk
     assert params.heartbeat_controller is heartbeat
     watchers.set_channel.assert_called_once_with(channel)
     assert channel.git_watcher_registry is watchers
-    manager.register_channel_with_inbound.assert_called_once()
-    inbound = manager.register_channel_with_inbound.call_args.args[1]
-    assert await inbound(SimpleNamespace(req_method=None)) is False
+    manager.register_channel_with_inbound.assert_not_called()
+    channel.wrap_message_callback.assert_not_called()
+    spec = actual.mount_spec
+    assert spec.mount.inbound_mode.value == 'custom'
+    assert spec.key.channel_id == 'web' and spec.key.app_id == 'default'
+    assert not gate.is_set()
+    assert await spec.on_message(SimpleNamespace(req_method=None)) is False
+    assert gate.is_set()
     plugins.bind_application_plugins.assert_called_once()
     await handler.on_prompt_suggestion('s', 'r', {'event_type': PROMPT_SUGGESTION_READY_EVENT, 'suggestion_id': 'p'})
     assert channel.send.await_args.args[0].session_id == 's'
     await handler.on_recommendation_event(TOPIC_STARTERS_READY_EVENT, {'ok': True})
     channel.broadcast_event.assert_awaited_once_with(TOPIC_STARTERS_READY_EVENT, {'ok': True})
-    callback = channel.wrap_message_callback.call_args.args[0]
-    original = AsyncMock(return_value=True)
-    assert await callback(original, object()) is True
-    assert gate.is_set()

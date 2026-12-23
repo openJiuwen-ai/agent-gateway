@@ -25,7 +25,9 @@ from e2a.message import (
 )
 from agent_gateway.channel_manager.web.media import normalize_chat_media_attachments
 from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
+from agent_gateway.application.channel_runtime import ChannelSpec
 from agent_gateway.application.inbound import MessagePreprocessor
+from agent_gateway.routing.keys import ChannelKey
 
 logger = logging.getLogger("gateway")
 _PLAINTEXT_HOST_ENV = "AGENT_GATEWAY_WEB_PLAINTEXT_HOST"
@@ -207,10 +209,9 @@ def assemble_web(
         local_methods=web_channel.registered_methods(),
         unknown_method=UNKNOWN_METHOD_FORWARD,
     )
-    channel_manager.register_channel_with_inbound(web_channel, web_norm_and_forward)
-
-    async def _mark_homepage_request_dispatched(callback, msg: Message):
-        result = callback(msg) if callback is not None else None
+    async def _web_inbound(msg: Message) -> Any:
+        # 先完成原回调派发再置首页事件，保持可选通道延迟装配的触发时机不变。
+        result = web_norm_and_forward(msg)
         if inspect.isawaitable(result):
             result = await result
         if not homepage_request_dispatched.is_set():
@@ -220,5 +221,13 @@ def assemble_web(
             )
         return result
 
-    web_channel.wrap_message_callback(_mark_homepage_request_dispatched)
+    async def _existing_web_channel() -> Any:
+        return web_channel
+
+    web_channel.mount_spec = ChannelSpec(
+        key=ChannelKey(web_channel.channel_id, "default"),
+        config={},
+        factory=_existing_web_channel,
+        on_message=_web_inbound,
+    )
     return web_channel, homepage_request_dispatched

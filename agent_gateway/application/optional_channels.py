@@ -25,6 +25,7 @@ from agent_gateway.application.channel_runtime import (
 from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.catalog import (
     DEFAULT_CHANNEL_MOUNT,
+    ListenOwnership,
     StopMode,
     describe,
     iter_descriptors,
@@ -698,9 +699,18 @@ class OptionalChannels:
         if cleanup is not None:
             cleanup(rt)
 
+    async def mount_runtime(self, spec: ChannelSpec) -> ChannelRuntime | None:
+        """按 spec 与挂载声明装配一个运行记录，供非 reconcile 挂载循环调用。"""
+        await self._start_runtime(spec.key, spec)
+        return self._runtimes.get(spec.key)
+
+    async def unmount_runtime(self, key: ChannelKey, *, background_wait: bool = False) -> None:
+        """按显式 ChannelKey 停止并注销一个挂载运行记录。"""
+        await self._stop_runtime(key, background_wait=background_wait)
+
     async def _start_runtime(self, key: ChannelKey, spec: ChannelSpec) -> None:
         # 挂载声明先解析：非法声明在写入运行记录和构造通道前直接失败，无资源残留。
-        adapter = adapter_for_inbound(spec.mount.inbound_mode)
+        adapter = adapter_for_inbound(spec.mount.inbound_mode, spec.on_message)
         rt = self._runtimes.get(key)
         if rt is None:
             rt = ChannelRuntime(key=key, descriptor=describe(key.channel_id), desired=spec.config)
@@ -708,6 +718,7 @@ class OptionalChannels:
         else:
             rt.desired = spec.config
         rt.state = LifecycleState.STARTING
+        rt.on_stop = spec.on_stop
         try:
             channel = await spec.factory()
         except Exception as exc:
@@ -736,10 +747,22 @@ class OptionalChannels:
                     return
                 raise
         rt.effective = spec.config
-        task = asyncio.create_task(self._run_channel(rt), name=f"{key.channel_id}-{key.app_id}")
-        rt.start_task = task
-        channel.start_task = task
-        task.add_done_callback(lambda t: self._on_start_done(rt, t))
+        if spec.on_start is not None:
+            try:
+                await spec.on_start(rt)
+            except Exception as exc:
+                rt.last_error = str(exc)
+                await self._stop_runtime(key, background_wait=False)
+                raise
+            rt.state = LifecycleState.RUNNING
+        elif spec.mount.listen_ownership is ListenOwnership.SELF:
+            task = asyncio.create_task(self._run_channel(rt), name=f"{key.channel_id}-{key.app_id}")
+            rt.start_task = task
+            channel.start_task = task
+            task.add_done_callback(lambda t: self._on_start_done(rt, t))
+        else:
+            # 监听归属共享协议运行时（如 TUI）：实例注册即就绪，不自建 start 任务。
+            rt.state = LifecycleState.RUNNING
 
     async def _run_channel(self, rt: ChannelRuntime) -> None:
         # 启动任务开始执行即标记 RUNNING；部分通道 start() 建立后台任务后立即返回。
@@ -769,15 +792,21 @@ class OptionalChannels:
         if rt is None:
             return
         rt.state = LifecycleState.STOPPING
-        if background_wait is None:
-            background_wait = resolve_family(key.channel_id) in _BACKGROUND_STOP_FAMILIES
-        mount = rt.descriptor.mount if rt.descriptor is not None else DEFAULT_CHANNEL_MOUNT
-        await self._stop_channel(
-            rt.channel, rt.start_task, key.channel_id,
-            background_wait=background_wait,
-            unregister=False,
-            stop_timeout=mount.stop_timeout_sec,
-        )
+        if rt.on_stop is not None:
+            try:
+                await rt.on_stop(rt)
+            except Exception as e:  # noqa: BLE001 - shutdown must not skip remaining channels
+                logger.warning("[App] failed to stop mount runtime %s: %s", key, e)
+        else:
+            if background_wait is None:
+                background_wait = resolve_family(key.channel_id) in _BACKGROUND_STOP_FAMILIES
+            mount = rt.descriptor.mount if rt.descriptor is not None else DEFAULT_CHANNEL_MOUNT
+            await self._stop_channel(
+                rt.channel, rt.start_task, key.channel_id,
+                background_wait=background_wait,
+                unregister=False,
+                stop_timeout=mount.stop_timeout_sec,
+            )
         if rt.channel is not None:
             # 仅注销仍由该实例占用的精确键：启动任务被取消或冲突跳过时，不得误删同键其它实例。
             find = getattr(self._channel_manager, "get_by_key", None)

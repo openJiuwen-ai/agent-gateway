@@ -2138,6 +2138,7 @@ async def test_enterprise_feishu_tasks_and_adapters_keep_original_ownership(monk
 @pytest.mark.parametrize('fail_tui', [False, True])
 async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(monkeypatch, fail_tui):
     from agent_gateway.application import single
+    from agent_gateway.application.optional_channels import OptionalChannels
     from agent_gateway.common import config as config_module
     from agent_gateway.cron import proactive_cron_sync
 
@@ -2153,13 +2154,25 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
         client=object(), third_agent=object(), agent_server_ext=object(), extension_registry=object(),
         message_handler=object(), im_inbound=object(), im_outbound=object(),
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
-        heartbeat_service=object(), config_updater=None, channel_manager=object(),
+        heartbeat_service=object(), config_updater=None,
+        channel_manager=SimpleNamespace(
+            register_channel_with_inbound=Mock(), unregister_channel=Mock(),
+        ),
         deployment_profile=finalized_profile,
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )
     monkeypatch.setattr(single, 'assemble_services', AsyncMock(return_value=services))
+    from agent_gateway.application.channel_runtime import ChannelSpec
+    from agent_gateway.channel_manager.catalog import describe
+    from agent_gateway.routing.keys import ChannelKey
+
     web = SimpleNamespace(stop=AsyncMock(side_effect=lambda: events.append('web.stop')))
+    web_factory = AsyncMock(return_value=web)
+    web.mount_spec = ChannelSpec(
+        key=ChannelKey('web', 'default'), config={}, factory=web_factory,
+        mount=describe('web').mount, on_message=AsyncMock(),
+    )
     homepage = asyncio.Event()
     assemble_web_mock = Mock(return_value=(web, homepage))
     monkeypatch.setattr(single, 'assemble_web', assemble_web_mock)
@@ -2170,22 +2183,23 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
 
     monkeypatch.setattr(single, 'start_web_core', start_web)
     runtime = SimpleNamespace(start=AsyncMock(side_effect=lambda: events.append('protocol.ready')), wait_until_closed=asyncio.Event().wait)
-    tui = SimpleNamespace(protocol_runtime=runtime, stop=AsyncMock(side_effect=lambda: events.append('tui.stop')))
+    tui = SimpleNamespace(
+        protocol_runtime=runtime, specs=(),
+        stop=AsyncMock(side_effect=lambda: events.append('tui.stop')),
+    )
     assemble_tui_mock = AsyncMock(return_value=tui, side_effect=RuntimeError('TUI startup failed') if fail_tui else None)
     monkeypatch.setattr(single, 'assemble_tui_acp', assemble_tui_mock)
     monkeypatch.setattr(config_module, 'get_config', lambda: {})
     monkeypatch.setattr(proactive_cron_sync, 'sync_proactive_tick_job', AsyncMock())
     monkeypatch.setattr(single, 'shutdown_gateway_telemetry', AsyncMock(side_effect=lambda: events.append('telemetry.stop')))
 
-    class Channels:
-        def __init__(self, *, channel_manager, message_handler, im_inbound, im_outbound,
-                     agent_server_ext, web_channel, initial_channels_conf,
-                     homepage_request_dispatched, schedule_agent_prewarm_sync, log_stage,
-                     deployment_profile=None):
-            assert channel_manager is services.channel_manager
-            assert web_channel is web
-            assert homepage_request_dispatched is homepage
-            assert deployment_profile is finalized_profile
+    class Channels(OptionalChannels):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            assert kwargs['channel_manager'] is services.channel_manager
+            assert kwargs['web_channel'] is web
+            assert kwargs['homepage_request_dispatched'] is homepage
+            assert kwargs['deployment_profile'] is finalized_profile
             events.append('optional.create')
 
         def start_a2a(self):
@@ -2221,13 +2235,16 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
     if fail_tui:
         with pytest.raises(RuntimeError, match='TUI startup failed'):
             await run()
-        assert events == ['web.ready', 'web.stop', 'services.stop', 'telemetry.stop']
+        assert events == [
+            'optional.create', 'web.ready', 'optional.config.stop', 'optional.a2a.stop',
+            'web.stop', 'optional.channels.stop', 'services.stop', 'telemetry.stop',
+        ]
         services.stop.assert_awaited_once()
         assert assemble_web_mock.call_args.kwargs['profile'] is finalized_profile
         return
     await run()
     assert events == [
-        'web.ready', 'optional.create', 'optional.a2a', 'optional.install',
+        'optional.create', 'web.ready', 'optional.a2a', 'optional.install',
         'protocol.ready', 'optional.schedule', 'optional.config.stop',
         'optional.a2a.stop', 'tui.stop', 'web.stop', 'optional.channels.stop',
         'services.stop', 'telemetry.stop',
@@ -2258,7 +2275,17 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
         start_preparation=Mock(),
     )
     monkeypatch.setattr(single, 'assemble_services', AsyncMock(return_value=services))
-    web = SimpleNamespace(stop=AsyncMock(side_effect=lambda: events.append('web.stop')))
+    from agent_gateway.application.channel_runtime import ChannelSpec
+    from agent_gateway.routing.keys import ChannelKey
+
+    web = SimpleNamespace(
+        channel_id='web', on_message=Mock(),
+        stop=AsyncMock(side_effect=lambda: events.append('web.stop')),
+    )
+    web.mount_spec = ChannelSpec(
+        key=ChannelKey('web', 'default'), config={}, factory=AsyncMock(return_value=web),
+        on_message=AsyncMock(),
+    )
     homepage = asyncio.Event()
     homepage.set()
     monkeypatch.setattr(single, 'assemble_web', Mock(return_value=(web, homepage)))
@@ -2269,7 +2296,7 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
 
     monkeypatch.setattr(single, 'start_web_core', start_web)
     runtime = SimpleNamespace(start=AsyncMock(side_effect=lambda: events.append('protocol.ready')), wait_until_closed=asyncio.Event().wait)
-    tui = SimpleNamespace(protocol_runtime=runtime, stop=AsyncMock())
+    tui = SimpleNamespace(protocol_runtime=runtime, specs=(), stop=AsyncMock())
     monkeypatch.setattr(single, 'assemble_tui_acp', AsyncMock(return_value=tui))
     monkeypatch.setattr(config_module, 'get_config', lambda: {})
     monkeypatch.setattr(proactive_cron_sync, 'sync_proactive_tick_job', AsyncMock())

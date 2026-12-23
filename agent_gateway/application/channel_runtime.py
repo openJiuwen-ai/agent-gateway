@@ -47,12 +47,17 @@ class ChannelSpec:
 
     factory 惰性 import 并构造通道实例，返回 awaitable 以兼容 off-loop 导入。
     mount 默认继承通道目录的挂载声明，显式传入可覆盖单实例语义。
+    on_message 供 CUSTOM 入站适配器使用；on_start/on_stop 仅用于需要自定义
+    监听就绪或停机顺序的挂载项，其余实例走统一 start 任务与停止流程。
     """
 
     key: ChannelKey
     config: dict[str, Any]
     factory: Callable[[], Awaitable[Any]]
     mount: ChannelMountDeclaration | None = None
+    on_message: Callable[..., Any] | None = None
+    on_start: Callable[[ChannelRuntime], Awaitable[None]] | None = None
+    on_stop: Callable[[ChannelRuntime], Awaitable[None]] | None = None
 
     def __post_init__(self) -> None:
         if self.mount is None:
@@ -74,6 +79,7 @@ class ChannelRuntime:
     state: LifecycleState = LifecycleState.STOPPED
     last_error: str | None = None
     revision: int = 0
+    on_stop: Callable[[ChannelRuntime], Awaitable[None]] | None = None
 
 
 class ChannelLifecycleAdapter(ABC):

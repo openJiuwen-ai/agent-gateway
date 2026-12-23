@@ -14,6 +14,7 @@ from typing import Any
 
 from e2a.gateway_normalize import e2a_from_agent_fields
 from agent_gateway.common.protocol_methods import ReqMethod
+from agent_gateway.application.channel_mount import ChannelMountPlan
 from agent_gateway.application.connection import (
     _stop_web_runtime,
     _wait_for_web_channel_listening,
@@ -165,7 +166,7 @@ async def run_single(ctx: StartupContext) -> None:
     if finalized_profile is None:
         raise RuntimeError("deployment profile was not finalized during service assembly")
     deployment_profile = finalized_profile
-    web_channel = web_task = tui_assembly = optional_channels = None
+    web_channel = web_task = tui_assembly = optional_channels = mount_plan = None
     protocol_runtime_task = prewarm_sync_task = prewarm_sync_debounce_task = None
     config_updater = None
     restart_requested = False
@@ -245,14 +246,6 @@ async def run_single(ctx: StartupContext) -> None:
             web_proxy_listener_ssl_context=web_proxy_listener_ssl_context,
             plaintext_host=plaintext_host,
         )
-        web_task = await start_web_core(web_channel, services, log_startup_stage)
-        services.start_preparation()
-        tui_assembly = await assemble_tui_acp(
-            profile=deployment_profile, services=services, ctx=ctx,
-            on_config_saved=_on_config_saved,
-        )
-        protocol_runtime = tui_assembly.protocol_runtime
-
         optional_channels = OptionalChannels(
             channel_manager=channel_manager, message_handler=message_handler,
             im_inbound=im_inbound, im_outbound=im_outbound,
@@ -263,6 +256,18 @@ async def run_single(ctx: StartupContext) -> None:
             schedule_agent_prewarm_sync=_schedule_agent_prewarm_sync,
             log_stage=log_startup_stage,
         )
+        mount_plan = ChannelMountPlan(
+            owner=optional_channels, services=services, log_stage=log_startup_stage,
+        )
+        web_task = await mount_plan.mount_web_core(web_channel)
+        services.start_preparation()
+        tui_assembly = await assemble_tui_acp(
+            profile=deployment_profile, services=services, ctx=ctx,
+            on_config_saved=_on_config_saved,
+        )
+        await mount_plan.mount_protocol_channels(tui_assembly)
+        protocol_runtime = tui_assembly.protocol_runtime
+
         optional_channels.start_a2a()
         optional_channels.install()
 
@@ -346,8 +351,8 @@ async def run_single(ctx: StartupContext) -> None:
                 pass
         if tui_assembly is not None:
             await tui_assembly.stop()
-        if web_task is not None:
-            await _stop_web_runtime(web_channel, web_task)
+        if mount_plan is not None:
+            await mount_plan.stop_web()
         if optional_channels is not None:
             await optional_channels.stop_channels()
 
