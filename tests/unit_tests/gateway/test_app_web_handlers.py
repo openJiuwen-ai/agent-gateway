@@ -1179,6 +1179,8 @@ async def test_session_management_unavailable_without_server(
     "method, params, payload",
     [
         ("session.list", {"limit": 5, "offset": 2}, {"sessions": [], "total": 0}),
+        ("session.message.continue_queued", {"session_id": "target"}, {"accepted": True}),
+        ("session.plan_status", {"session_id": "target"}, {"plan_mode": True}),
         ("session.rename", {"session_id": "target", "title": "New title"}, {"title": "New title"}),
         ("session.pin", {"session_id": "target", "pinned": True}, {"pinned": True, "pin_order": 1}),
     ],
@@ -1201,6 +1203,40 @@ async def test_session_management_forwards_to_server(monkeypatch, enterprise, me
     assert envelope.is_stream is False
     assert channel.responses[-1]["ok"] is True
     assert channel.responses[-1]["payload"] == payload
+
+
+@pytest.mark.parametrize("method", [
+    "project.info", "project.get_sessions", "project.get_cron_sessions",
+    "project.rename", "project.pin", "project.pinned_sessions",
+    "file.import_url", "media.discard", "document.formats",
+])
+async def test_web_unary_proxy_resolves_client_at_request_time(monkeypatch, method):
+    ref = {}
+    channel = _bind(agent_client=ref)
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send = AsyncMock(return_value=SimpleNamespace(ok=False, payload={"code": "NOT_FOUND", "error": "missing"}))
+    monkeypatch.setattr(client, "send_request", send)
+    ref["value"] = client
+
+    await channel.methods[method](object(), "req", {"id": "target"}, "current", user_id="user-42")
+
+    send.assert_awaited_once()
+    envelope = send.call_args.args[0]
+    assert (envelope.method, envelope.session_id, envelope.user_id) == (method, "current", "user-42")
+    assert envelope.params == {"id": "target"}
+    assert channel.responses == [{"id": "req", "ok": False, "payload": None, "code": "NOT_FOUND", "error": "missing"}]
+
+
+@pytest.mark.parametrize("method, expected", [("project.info", {}), ("session.list", {"limit": 5})])
+async def test_web_unary_proxy_non_object_params(monkeypatch, method, expected):
+    client = WebSocketAgentServerClient()
+    client._apply_connection_ack({"payload": {"readiness": "AGENT_READY"}})
+    send = AsyncMock(return_value=SimpleNamespace(ok=True, payload={}))
+    monkeypatch.setattr(client, "send_request", send)
+    channel = _bind(agent_client=client)
+    await channel.methods[method](object(), "req", [["limit", 5]], "current")
+    assert send.call_args.args[0].params == expected
 
 
 @pytest.mark.asyncio
