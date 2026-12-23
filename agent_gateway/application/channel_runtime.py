@@ -21,7 +21,13 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-from agent_gateway.channel_manager.catalog import ChannelDescriptor
+from agent_gateway.channel_manager.catalog import (
+    DEFAULT_CHANNEL_MOUNT,
+    ChannelDescriptor,
+    ChannelMountDeclaration,
+    InboundMode,
+    describe,
+)
 from agent_gateway.routing.keys import ChannelKey
 
 
@@ -40,11 +46,18 @@ class ChannelSpec:
     """一个目标实例（族 + 实例键）的期望描述。
 
     factory 惰性 import 并构造通道实例，返回 awaitable 以兼容 off-loop 导入。
+    mount 默认继承通道目录的挂载声明，显式传入可覆盖单实例语义。
     """
 
     key: ChannelKey
     config: dict[str, Any]
     factory: Callable[[], Awaitable[Any]]
+    mount: ChannelMountDeclaration | None = None
+
+    def __post_init__(self) -> None:
+        if self.mount is None:
+            descriptor = describe(self.key.channel_id)
+            self.mount = descriptor.mount if descriptor is not None else DEFAULT_CHANNEL_MOUNT
 
 
 @dataclass
@@ -102,7 +115,29 @@ class CustomInboundAdapter(ChannelLifecycleAdapter):
 
 
 class ProxyAdapter(ChannelLifecycleAdapter):
-    """非消息代理：register_external_channel（入站已由外部装配）。"""
+    """外部入站或非消息代理：register_external_channel（入站已由外部装配）。"""
 
     def register(self, manager: Any, key: ChannelKey, channel: Any) -> None:
         manager.register_external_channel(key, channel)
+
+
+def adapter_for_inbound(
+    mode: InboundMode,
+    on_message: Callable[..., Any] | None = None,
+) -> ChannelLifecycleAdapter | None:
+    """按挂载声明选择注册适配器；NONE 表示不注册为独立消息通道。
+
+    on_message 仅 CUSTOM 模式使用，预留给后续统一挂载循环接入自带入站通道；
+    当前生产装配仍通过 ChannelManager.register_channel_with_inbound 直连。
+    """
+    if mode is InboundMode.SHARED:
+        return SharedInboundAdapter()
+    if mode is InboundMode.CUSTOM:
+        if on_message is None:
+            raise ValueError("custom inbound mode requires an on_message callback")
+        return CustomInboundAdapter(on_message)
+    if mode is InboundMode.EXTERNAL:
+        return ProxyAdapter()
+    if mode is InboundMode.NONE:
+        return None
+    raise ValueError(f"unsupported inbound mode: {mode!r}")
