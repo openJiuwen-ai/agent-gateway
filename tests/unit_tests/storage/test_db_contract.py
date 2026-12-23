@@ -3,7 +3,7 @@
 
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from openjiuwen_runtime.foundation.db import sqlalchemy_handler
@@ -125,3 +125,30 @@ async def test_invalid_datetime_is_rejected_before_db_write():
     with pytest.raises(ValueError):
         await db_store(handler, "event").create("records", {"started_at": "invalid"})
     handler.create.assert_not_awaited()
+
+
+async def test_list_converts_each_row_with_the_current_query_metadata():
+    table = Table("event", MetaData(), Column("enabled", Boolean), Column("started_at", DateTime))
+    rows = [{"enabled": "false", "started_at": "2026-01-02T12:30:00+08:00"}, {"enabled": "yes"}]
+    engine = SimpleNamespace(dialect=SimpleNamespace(name="mysql"))
+    handler = SimpleNamespace(
+        get_table=Mock(return_value=table),
+        get_engine=Mock(return_value=engine),
+        list_records=AsyncMock(side_effect=[[], rows, rows, [{"started_at": "invalid"}]]),
+    )
+    store = db_store(handler, "event")
+
+    assert await store.list("records") == []
+    handler.get_table.assert_not_called()
+    mysql = await store.list("records")
+    assert handler.get_table.call_count == 2  # One lookup per column type, not per row.
+    handler.get_engine.assert_called_once_with()
+    assert mysql == [{"enabled": 0, "started_at": "2026-01-02 04:30:00"}, {"enabled": 1}]
+    assert all(type(row["enabled"]) is int for row in mysql)
+    engine.dialect.name = "postgresql"
+    pg = await store.list("records")
+    assert pg[0]["enabled"] is False and pg[1]["enabled"] is True
+    assert pg[0]["started_at"] == "2026-01-02 04:30:00"
+    assert rows == [{"enabled": "false", "started_at": "2026-01-02T12:30:00+08:00"}, {"enabled": "yes"}]
+    with pytest.raises(ValueError):
+        await store.list("records")

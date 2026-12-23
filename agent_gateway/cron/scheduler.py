@@ -416,6 +416,8 @@ class CronSchedulerService:
 
         self._jobs: dict[str, CronJob] = {}
         self._events: list[tuple[float, int, _Event]] = []
+        # 只索引仍在堆中的 wake；push 和 push_update 允许同一 run 重复排队。
+        self._pending_wakes: dict[str, _Event] = {}
         self._seq = 0
         self._lifecycle_mutation_lock = asyncio.Lock()
         self._hiding_projects: set[str] = set()
@@ -1247,8 +1249,7 @@ class CronSchedulerService:
         # 用户已明确删除了这些任务（或删除了整个文件），它们的运行结果
         # 也应该中止，否则会形成"幽灵任务"——/cron 显示无任务但后台仍在推送。
         pending_push_updates = [
-            (at_ts, seq, ev)
-            for at_ts, seq, ev in self._events
+            ev for _, _, ev in self._events
             if ev.kind == "push_update" and ev.job_id in new_global_job_ids
         ]
         # 已到点但尚未被主循环消费的 wake/push 事件必须原样保留。
@@ -1265,28 +1266,28 @@ class CronSchedulerService:
         # 与 push_update 同口径防幽灵任务。
         now_ts = self._now_fn()
         due_unconsumed_events = [
-            (at_ts, seq, ev)
-            for at_ts, seq, ev in self._events
+            ev for at_ts, _, ev in self._events
             if ev.kind in ("wake", "push") and at_ts <= now_ts and ev.job_id in new_global_job_ids
         ]
-        due_unconsumed_job_ids = {ev.job_id for _, _, ev in due_unconsumed_events}
+        due_unconsumed_job_ids = {ev.job_id for ev in due_unconsumed_events}
         self._events.clear()
+        self._pending_wakes.clear()
         # 不重置 _seq：保留的 push_update 事件携带原始 seq 值，
         # 若重置为 0，新调度事件的 seq 会从 1 开始递增，与保留事件的 seq 碰撞。
         # 当 at_ts 也相同时，heapq 元组比较回退到 _Event 比较（即使 _Event
         # 已加 order=True，仍应避免 seq 碰撞以保证排序语义正确）。
-        for item in pending_push_updates:
-            heapq.heappush(self._events, item)
+        for ev in pending_push_updates:
+            self._enqueue_event(ev)
         if due_unconsumed_events:
             logger.info(
                 "[Cron] reload kept %d due unconsumed event(s): %s",
                 len(due_unconsumed_events),
                 ", ".join(
-                    f"{ev.kind}:{ev.run_id}" for _, _, ev in due_unconsumed_events
+                    f"{ev.kind}:{ev.run_id}" for ev in due_unconsumed_events
                 ),
             )
-        for item in due_unconsumed_events:
-            heapq.heappush(self._events, item)
+        for ev in due_unconsumed_events:
+            self._enqueue_event(ev)
 
         # 取消并清理不再存在于 store 中的运行任务（ghost tasks）。
         # 这些 task 的 job 已经没有持久化记录了，继续运行只会产生
@@ -1603,6 +1604,8 @@ class CronSchedulerService:
         if dropped:
             self._events = kept
             heapq.heapify(self._events)
+            for run_id in run_ids:
+                self._pending_wakes.pop(run_id, None)
             logger.info("[Cron] dropped %d queued event(s) of stopped runs", dropped)
         return dropped
 
@@ -1923,6 +1926,11 @@ class CronSchedulerService:
             state.stream_error_seen = True
         return published
 
+    def _enqueue_event(self, ev: _Event) -> None:
+        heapq.heappush(self._events, (ev.at_ts, ev.seq, ev))
+        if ev.kind == "wake":
+            self._pending_wakes[ev.run_id] = ev
+
     def _schedule_event(self, at_dt: datetime, kind: str, job_id: str, run_id: str) -> None:
         at_ts = float(at_dt.timestamp())
         # 幂等去重（仅 wake，同 run_id 维度）：若堆里已有相同 run_id + wake 的 event，
@@ -1941,17 +1949,17 @@ class CronSchedulerService:
         # 只对 wake 去重：push/push_update 是补发场景，可能需重复（如 push_update 补
         # 最终结果），不去重。
         if kind == "wake":
-            for _, _, e in self._events:
-                if e.kind == "wake" and e.run_id == run_id:
-                    logger.info(
-                        "[Cron] _schedule_event skip duplicate wake: job=%s run_id=%s "
-                        "already in heap (at=%.3f)",
-                        job_id, run_id, e.at_ts,
-                    )
-                    return
+            pending = self._pending_wakes.get(run_id)
+            if pending is not None:
+                logger.info(
+                    "[Cron] _schedule_event skip duplicate wake: job=%s run_id=%s "
+                    "already in heap (at=%.3f)",
+                    job_id, run_id, pending.at_ts,
+                )
+                return
         self._seq += 1
         ev = _Event(at_ts=at_ts, seq=self._seq, kind=kind, job_id=job_id, run_id=run_id)
-        heapq.heappush(self._events, (ev.at_ts, ev.seq, ev))
+        self._enqueue_event(ev)
         # 若事件已在 1 秒内到期（如 push_update 补发），需唤醒主循环，否则会等到 timeout（可能 1 小时）
         if at_ts <= self._now_fn() + 1.0:
             self._reload_event.set()
@@ -2163,7 +2171,9 @@ class CronSchedulerService:
                             continue
 
                 # due
-                heapq.heappop(self._events)
+                _, _, popped = heapq.heappop(self._events)
+                if popped.kind == "wake":
+                    self._pending_wakes.pop(popped.run_id, None)
                 await self._handle_event(ev)
             except asyncio.CancelledError:
                 break
