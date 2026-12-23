@@ -16,16 +16,12 @@ from openjiuwen_runtime.foundation.db.table_def import (
     with_reserve_columns,
 )
 
+from .columns import id_column
+
 MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="model_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -52,13 +48,7 @@ MODEL_TEMPLATE_TABLE_DEF = TableDefinition(
 EMBEDDING_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="embedding_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -82,13 +72,7 @@ EMBEDDING_TEMPLATE_TABLE_DEF = TableDefinition(
 EXTENSION_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="extension_config_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -109,13 +93,7 @@ EXTENSION_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 SKILL_PREBUILT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="skill_prebuilt_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -136,13 +114,7 @@ SKILL_PREBUILT_TEMPLATE_TABLE_DEF = TableDefinition(
 EXPERT_PACKAGE_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="expert_package_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -163,13 +135,7 @@ EXPERT_PACKAGE_TEMPLATE_TABLE_DEF = TableDefinition(
 MCP_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="mcp_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -188,13 +154,7 @@ MCP_TEMPLATE_TABLE_DEF = TableDefinition(
 SOURCE_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="source_config_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -215,13 +175,7 @@ SOURCE_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 PERMISSIONS_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="permissions_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -239,13 +193,7 @@ PERMISSIONS_TEMPLATE_TABLE_DEF = TableDefinition(
 EXECUTION_GUARD_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="execution_guard_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -264,13 +212,7 @@ EXECUTION_GUARD_TEMPLATE_TABLE_DEF = TableDefinition(
 ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="advanced_config_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -308,13 +250,7 @@ ADVANCED_CONFIG_TEMPLATE_TABLE_DEF = TableDefinition(
 RECOMMENDATION_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="recommendation_template",
     columns=[
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -343,13 +279,7 @@ RECOMMENDATION_TEMPLATE_TABLE_DEF = TableDefinition(
 A2UI_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2ui_template",
     columns=[
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -386,13 +316,7 @@ A2UI_TEMPLATE_TABLE_DEF = TableDefinition(
 AGENT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="agent_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -411,13 +335,7 @@ AGENT_TEMPLATE_TABLE_DEF = TableDefinition(
 A2A_OUTBOUND_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2a_outbound_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -442,13 +360,7 @@ A2A_OUTBOUND_TEMPLATE_TABLE_DEF = TableDefinition(
 A2A_ACCESS_POLICY_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="a2a_access_policy_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("policy_id", "string", length=100, nullable=False),
         ColumnDefinition("policy_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
@@ -467,13 +379,7 @@ A2A_ACCESS_POLICY_TEMPLATE_TABLE_DEF = TableDefinition(
 REACT_TEMPLATE_TABLE_DEF = TableDefinition(
     table_name="react_template",
     columns=with_reserve_columns([
-        ColumnDefinition(
-            "id",
-            "integer",
-            primary_key=True,
-            autoincrement=True,
-            nullable=False,
-        ),
+        id_column(),
         ColumnDefinition("template_id", "string", length=100, nullable=False),
         ColumnDefinition("template_name", "string", length=128, nullable=False),
         ColumnDefinition("description", "string", length=512, nullable=True),
