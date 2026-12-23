@@ -246,37 +246,38 @@ class _ApprovalCardContext:
         return bool(indexes) and all(index in self.answers for index in indexes)
 
 
-def _extract_feishu_post_text(content: str) -> str:
-    """Parse Feishu rich-text (post) message JSON into plain text.
-
-    Supports both the flat shape ``{"title", "content"}`` and the locale-wrapped
-    shape ``{"zh_cn": {...}, "en_us": {...}}`` (zh_cn preferred). On parse failure
-    returns a clear placeholder instead of silently dropping the body.
-    """
+def _decode_feishu_post(content: str | dict) -> dict:
+    """Select one rich-text body: flat content, zh_cn, en_us, then the first other locale."""
     try:
         data = json.loads(content) if isinstance(content, str) else (content or {})
     except (json.JSONDecodeError, TypeError):
-        return "[富文本消息解析失败]"
-
+        return {}
     if not isinstance(data, dict):
-        return "[富文本消息解析失败]"
+        return {}
+    if "content" in data:
+        return data
+    for key in ("zh_cn", "en_us"):
+        candidate = data.get(key)
+        if isinstance(candidate, dict) and ("content" in candidate or "title" in candidate):
+            return candidate
+    for candidate in data.values():
+        if isinstance(candidate, dict) and ("content" in candidate or "title" in candidate):
+            return candidate
+    return data
 
-    # Locale-wrapped payload: prefer zh_cn, then en_us, then first dict with content/title
-    if "content" not in data:
-        post = None
-        for key in ("zh_cn", "en_us"):
-            cand = data.get(key)
-            if isinstance(cand, dict) and ("content" in cand or "title" in cand):
-                post = cand
-                break
-        if post is None:
-            for cand in data.values():
-                if isinstance(cand, dict) and ("content" in cand or "title" in cand):
-                    post = cand
-                    break
-        if post is not None:
-            data = post
 
+def _extract_feishu_post_text(content: str | dict) -> str:
+    """Parse a post into plain text, returning a placeholder on parse failure."""
+    return _render_feishu_post_text(_decode_feishu_post(content))
+
+
+def _parse_feishu_post_with_images(content: str | dict) -> tuple[str, list[str]]:
+    """Extract both results without retaining the decoded post during downloads."""
+    post = _decode_feishu_post(content)
+    return _render_feishu_post_text(post), _feishu_post_image_keys(post)
+
+
+def _render_feishu_post_text(data: dict) -> str:
     parts: list[str] = []
     title = data.get("title") or ""
     if isinstance(title, str) and title.strip():
@@ -324,33 +325,12 @@ def _extract_feishu_post_text(content: str) -> str:
     return result if result else "[富文本消息解析失败]"
 
 
-def _extract_feishu_post_image_keys(content):
-    """Collect image_key values from a Feishu post (rich-text) payload.
+def _extract_feishu_post_image_keys(content: str | dict) -> list[str]:
+    """Collect unique inline image keys in document order, or none on parse failure."""
+    return _feishu_post_image_keys(_decode_feishu_post(content))
 
-    Walks both the flat shape ``{"title", "content"}`` and the locale-wrapped
-    shape ``{"zh_cn": {...}, ...}``. Returns keys in document order,
-    de-duplicated. Empty list when there is no img node or on parse failure.
-    """
-    try:
-        data = json.loads(content) if isinstance(content, str) else (content or {})
-    except (json.JSONDecodeError, TypeError):
-        return []
-    if not isinstance(data, dict):
-        return []
-    if "content" not in data:
-        post = None
-        for key in ("zh_cn", "en_us"):
-            cand = data.get(key)
-            if isinstance(cand, dict) and ("content" in cand or "title" in cand):
-                post = cand
-                break
-        if post is None:
-            for cand in data.values():
-                if isinstance(cand, dict) and ("content" in cand or "title" in cand):
-                    post = cand
-                    break
-        if post is not None:
-            data = post
+
+def _feishu_post_image_keys(data: dict) -> list[str]:
     keys = []
     seen = set()
     content_blocks = data.get("content") or []
@@ -4202,8 +4182,8 @@ class FeishuChannel(BaseChannel):
         # 富文本 (post) 消息：解析正文，避免落到 [post] 占位符；
         # 同时下载正文内嵌图片（img 节点携带 image_key），与独立图片消息同链路落盘。
         if msg_type == "post":
-            text = _extract_feishu_post_text(message.content or "")
-            file_infos = await self._download_post_inline_images(message)
+            text, image_keys = _parse_feishu_post_with_images(message.content or "")
+            file_infos = await self._download_post_inline_images(message, image_keys=image_keys)
             if file_infos is None:
                 text = text + "\n[图片下载失败]"
             return text, file_infos or None
@@ -4215,7 +4195,9 @@ class FeishuChannel(BaseChannel):
         # 其他类型
         return MSG_TYPE_MAP.get(msg_type, f"[{msg_type}]"), None
 
-    async def _download_post_inline_images(self, message: Any) -> list[dict] | None:
+    async def _download_post_inline_images(
+        self, message: Any, *, image_keys: list[str] | None = None,
+    ) -> list[dict] | None:
         """下载 post 富文本正文内嵌的图片，返回 file_info 列表。
 
         返回语义：
@@ -4226,7 +4208,8 @@ class FeishuChannel(BaseChannel):
         AttachmentPersistError（附件落盘失败）按既有约定向上抛出，
         由入站主流程整条消息按可重试错误处理。
         """
-        image_keys = _extract_feishu_post_image_keys(message.content or "")
+        if image_keys is None:
+            image_keys = _extract_feishu_post_image_keys(message.content or "")
         if not image_keys or self._file_service is None:
             return []
         infos: list[dict] = []
