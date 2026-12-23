@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, KeysView, Mapping
+from collections.abc import Awaitable, Callable, Iterator, KeysView, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
@@ -1137,17 +1137,21 @@ class WebChannel(BaseWsChannel):
             if not getattr(peer, "closed", False)
         }
 
+    def _iter_open_session_clients(self, session_id: str) -> Iterator[Any]:
+        """Yield open WS registrations; callers filter before deduplicating across keys."""
+        for rk, ws_list in self._clients_by_key.items():
+            if rk.session_id != session_id:
+                continue
+            for ws in ws_list:
+                if not getattr(ws, "closed", False):
+                    yield ws
+
     def _peers_for_session(self, session_id: str) -> set[Any]:
         """WS clients + HTTP outbounds bound to ``session_id``."""
-        peers: set[Any] = set()
         sid = str(session_id or "").strip()
         if not sid:
-            return peers
-        for rk, ws_list in self._clients_by_key.items():
-            if rk.session_id == sid:
-                for w in ws_list:
-                    if not getattr(w, "closed", False):
-                        peers.add(w)
+            return set()
+        peers = self._clients_for_session(sid)
         peers.update(self.delivery.peers_for_session(sid))
         return peers
 
@@ -1208,21 +1212,10 @@ class WebChannel(BaseWsChannel):
         sid = str(msg.session_id or "").strip()
         if not sid or (msg_user is None and is_enterprise()):
             return set()
-        peers: set[Any] = set()
-        for key, ws_list in self._clients_by_key.items():
-            if key.session_id != sid:
-                continue
-            if msg_user:
-                matched = [
-                    w for w in ws_list
-                    if not getattr(w, "closed", False)
-                    and self.connection_user_id(w) == msg_user
-                ]
-                if not matched:
-                    continue
-                peers.update(matched)
-            else:
-                peers.update(w for w in ws_list if not getattr(w, "closed", False))
+        peers = {
+            ws for ws in self._iter_open_session_clients(sid)
+            if not msg_user or self.connection_user_id(ws) == msg_user
+        }
         for outbound in self.delivery.peers_for_session(sid):
             if getattr(outbound, "closed", False):
                 continue
@@ -2129,14 +2122,7 @@ class WebChannel(BaseWsChannel):
 
     def _clients_for_session(self, session_id: str) -> set[Any]:
         """Return open connections registered for ``session_id``."""
-        clients: set[Any] = set()
-        for routing_key, ws_list in self._clients_by_key.items():
-            if routing_key.session_id != session_id:
-                continue
-            for ws in ws_list:
-                if not getattr(ws, "closed", False):
-                    clients.add(ws)
-        return clients
+        return set(self._iter_open_session_clients(session_id))
 
     async def send_session_event(
         self,
@@ -2817,21 +2803,11 @@ class WebChannel(BaseWsChannel):
         anonymous_owner 为真时无主连接（user_id 为 None）可见，
         否则仅 user_id 等于 owner_scope_id 的连接可见。
         """
-        clients: set[Any] = set()
-        for rk, ws_list in self._clients_by_key.items():
-            if rk.session_id != session_id:
-                continue
-            for ws in ws_list:
-                if getattr(ws, "closed", False):
-                    continue
-                ws_user_id = self.connection_user_id(ws)
-                owner_matched = (
-                    ws_user_id is None if anonymous_owner
-                    else ws_user_id == owner_scope_id
-                )
-                if owner_matched:
-                    clients.add(ws)
-        return clients
+        owner = None if anonymous_owner else owner_scope_id
+        return {
+            ws for ws in self._iter_open_session_clients(session_id)
+            if self.connection_user_id(ws) == owner
+        }
 
     def _remember_a4p_route(self, msg: Message) -> None:
         """Remember only Host-provided request identity, never client parameters."""

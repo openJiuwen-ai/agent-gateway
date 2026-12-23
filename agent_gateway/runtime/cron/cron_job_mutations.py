@@ -145,7 +145,7 @@ def parse_cron_jobs(jobs_raw: list[Any]) -> list[CronJob]:
     return sort_cron_jobs(jobs)
 
 
-def build_new_cron_job(
+def build_cron_job(
     *,
     job_id: str | None = None,
     name: str,

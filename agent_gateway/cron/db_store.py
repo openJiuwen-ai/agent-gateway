@@ -18,7 +18,7 @@ from typing import Any
 
 from agent_gateway.runtime.cron.cron_job_mutations import (
     apply_cron_job_patch,
-    build_new_cron_job,
+    build_cron_job,
     ensure_proactive_deletable,
     sort_cron_jobs,
 )
@@ -333,7 +333,7 @@ class GatewayDbCronJobStore:
         store = await self._require_store()
         kwargs.pop("service_id", None)
         kwargs.pop("agent_id", None)
-        job = build_new_cron_job(**kwargs)
+        job = build_cron_job(**kwargs)
         row_data = self._job_to_row(job)
         identity = self._job_identity(job_id=job.id)
         async with self._lock:
