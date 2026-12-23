@@ -20,10 +20,16 @@ from agent_gateway.application.channel_runtime import (
     ChannelRuntime,
     ChannelSpec,
     LifecycleState,
-    SharedInboundAdapter,
+    adapter_for_inbound,
 )
 from agent_gateway.channel_manager.base import ChannelType
-from agent_gateway.channel_manager.catalog import describe, resolve_family
+from agent_gateway.channel_manager.catalog import (
+    DEFAULT_CHANNEL_MOUNT,
+    StopMode,
+    describe,
+    iter_descriptors,
+    resolve_family,
+)
 from agent_gateway.routing.keys import ChannelKey
 
 logger = logging.getLogger("gateway")
@@ -35,8 +41,13 @@ _XIAOYI_DEFAULT_PUSH_URL = "https://hag.cloud.huawei.com/open-ability-agent/v1/a
 _START_NOT_RUNNING = "channel start returned without running (check configuration or optional dependency)"
 # 单实例通道的默认实例标识。
 _DEFAULT_INSTANCE = "default"
+# 停止通道时的等待上限；挂载声明可按族覆盖（None 表示等待优雅退出不设上限）。
+_DEFAULT_TASK_CANCEL_TIMEOUT_SECONDS = 5.0
+_DEFAULT_CHANNEL_STOP_TIMEOUT_SECONDS = 10.0
 # 这些族保留原有停止语义：取消旧任务后在后台等待，不阻塞配置回调。
-_BACKGROUND_STOP_FAMILIES = frozenset({ChannelType.DINGTALK.value})
+_BACKGROUND_STOP_FAMILIES = frozenset(
+    d.family for d in iter_descriptors() if d.mount.stop_mode is StopMode.BACKGROUND
+)
 
 
 def _a2a_request_timeout(default: float = 600.0) -> float:
@@ -435,8 +446,7 @@ class OptionalChannels:
         self._channel_retry_tasks: set[asyncio.Task[None]] = set()
         self._background_stop_tasks: set[asyncio.Task[None]] = set()
         self._channels_stopped = False
-        self._a2a_channel = None
-        self._a2a_task: asyncio.Task[None] | None = None
+        self._a2a_start_task: asyncio.Task[None] | None = None
         # 所有配置驱动族都按 ChannelKey 记录运行实例；专属引擎只保留真实共享资源。
         self._runtimes: dict[ChannelKey, ChannelRuntime] = {}
         # WeLink 共享 reader 的族级 owner；Channel 实例真源仍是 _runtimes。
@@ -459,7 +469,6 @@ class OptionalChannels:
                 ChannelType.SSH.value,
             )
         }
-        self._shared_inbound = SharedInboundAdapter()
         # 族级钩子用显式登记表分派，避免 getattr + 字符串拼接：调用关系可被 IDE、AST 扫描
         # 与静态分析直接追踪，新增族时漏登记也会在评审中显式可见。
         self._spec_builders: dict[str, Callable[[Any], dict[ChannelKey, ChannelSpec]]] = {
@@ -484,6 +493,7 @@ class OptionalChannels:
         }
         self._start_failed_hooks: dict[str, Callable[[BaseException], None]] = {
             ChannelType.SSH.value: self._on_start_failed_ssh,
+            ChannelType.A2A.value: self._on_start_failed_a2a,
         }
         self._runtime_cleanup_hooks: dict[str, Callable[[ChannelRuntime], None]] = {
             ChannelType.FEISHU_ENTERPRISE.value: self._cleanup_runtime_feishu_enterprise,
@@ -498,9 +508,8 @@ class OptionalChannels:
 
     def start_a2a(self) -> None:
         """Start the optional A2A listener at its original startup stage."""
-        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
-
-        if self._a2a_task is not None:
+        key = ChannelKey(ChannelType.A2A.value, _DEFAULT_INSTANCE)
+        if key in self._runtimes:
             return
         a2a_server_enabled = str(os.getenv("A2A_SERVER_ENABLED", "")).strip().lower() in {
             "1",
@@ -508,59 +517,69 @@ class OptionalChannels:
             "yes",
             "on",
         }
-        if a2a_server_enabled:
-            # A2A is disabled in the normal Desktop path.  Avoid importing its
-            # protocol server and dependencies unless this optional listener is on.
-            from agent_gateway.channel_manager.protocol.a2a.a2a_connect import (
-                A2AChannel,
-                A2AChannelConfig,
-            )
+        if not a2a_server_enabled:
+            return
+        # A2A is disabled in the normal Desktop path.  Avoid importing its
+        # protocol server and dependencies unless this optional listener is on.
+        from agent_gateway.channel_manager.protocol.a2a.a2a_connect import (
+            A2AChannel,
+            A2AChannelConfig,
+        )
+        from agent_gateway.channel_manager.web.app_web_handlers import _DummyBus
 
-            self._a2a_channel = A2AChannel(
-                A2AChannelConfig(
-                    enabled=True,
-                    host=str(os.getenv("A2A_SERVER_HOST", "127.0.0.1")).strip() or "127.0.0.1",
-                    port=int(os.getenv("A2A_SERVER_PORT", "19100")),
-                    rpc_path=str(os.getenv("A2A_SERVER_PATH", "/a2a")).strip() or "/a2a",
-                    protocol_version=str(os.getenv("A2A_SERVER_PROTOCOL_VERSION", "1.0.0")).strip() or "1.0.0",
-                    card_path=str(
-                        os.getenv("A2A_SERVER_CARD_PATH", "/.well-known/agent-card.json")
-                    ).strip() or "/.well-known/agent-card.json",
-                    extended_card_path=str(
-                        os.getenv("A2A_SERVER_EXTENDED_CARD_PATH", "/agent/authenticatedExtendedCard")
-                    ).strip() or "/agent/authenticatedExtendedCard",
-                    app_name=str(
-                        os.getenv("A2A_SERVER_APP_NAME", "JiuwenSwarm Gateway A2A Server")
-                    ).strip() or "JiuwenSwarm Gateway A2A Server",
-                    app_description=str(
-                        os.getenv("A2A_SERVER_APP_DESCRIPTION", "A2A ingress for JiuwenSwarm Gateway")
-                    ).strip() or "A2A ingress for JiuwenSwarm Gateway",
-                    app_version=str(os.getenv("A2A_SERVER_APP_VERSION", "0.1.0")).strip() or "0.1.0",
-                    expose_reasoning=str(os.getenv("A2A_SERVER_EXPOSE_REASONING", "true")).strip().lower()
-                    not in {"0", "false", "no", "off"},
-                    request_timeout_sec=_a2a_request_timeout(),
-                ),
-                _DummyBus(),
-            )
-            self._channel_manager.register_channel(self._a2a_channel)
-            self._a2a_task = asyncio.create_task(self._a2a_channel.start(), name="a2a-channel")
+        config = A2AChannelConfig(
+            enabled=True,
+            host=str(os.getenv("A2A_SERVER_HOST", "127.0.0.1")).strip() or "127.0.0.1",
+            port=int(os.getenv("A2A_SERVER_PORT", "19100")),
+            rpc_path=str(os.getenv("A2A_SERVER_PATH", "/a2a")).strip() or "/a2a",
+            protocol_version=str(os.getenv("A2A_SERVER_PROTOCOL_VERSION", "1.0.0")).strip() or "1.0.0",
+            card_path=str(
+                os.getenv("A2A_SERVER_CARD_PATH", "/.well-known/agent-card.json")
+            ).strip() or "/.well-known/agent-card.json",
+            extended_card_path=str(
+                os.getenv("A2A_SERVER_EXTENDED_CARD_PATH", "/agent/authenticatedExtendedCard")
+            ).strip() or "/agent/authenticatedExtendedCard",
+            app_name=str(
+                os.getenv("A2A_SERVER_APP_NAME", "JiuwenSwarm Gateway A2A Server")
+            ).strip() or "JiuwenSwarm Gateway A2A Server",
+            app_description=str(
+                os.getenv("A2A_SERVER_APP_DESCRIPTION", "A2A ingress for JiuwenSwarm Gateway")
+            ).strip() or "A2A ingress for JiuwenSwarm Gateway",
+            app_version=str(os.getenv("A2A_SERVER_APP_VERSION", "0.1.0")).strip() or "0.1.0",
+            expose_reasoning=str(os.getenv("A2A_SERVER_EXPOSE_REASONING", "true")).strip().lower()
+            not in {"0", "false", "no", "off"},
+            request_timeout_sec=_a2a_request_timeout(),
+        )
 
-            # Keep gateway startup non-blocking; surface background A2A boot failures with actionable logs.
+        channel = A2AChannel(config, _DummyBus())
 
-            def _on_a2a_task_done(task: asyncio.Task) -> None:
-                try:
-                    task.result()
-                except asyncio.CancelledError:
-                    return
-                except Exception as exc:  # noqa: BLE001
-                    logger.error(
-                        "[App] A2A server failed to start: %s. "
-                        "If A2A is enabled, install optional dependency with "
-                        "`uv sync --extra a2a` or `pip install \"agent-gateway[a2a]\"`.",
-                        exc,
-                    )
+        async def _create_a2a():
+            return channel
 
-            self._a2a_task.add_done_callback(_on_a2a_task_done)
+        spec = ChannelSpec(key=key, config={}, factory=_create_a2a)
+        self._runtimes[key] = ChannelRuntime(
+            key=key, descriptor=describe(key.channel_id), desired={},
+            channel=channel, state=LifecycleState.STARTING,
+        )
+
+        async def _start_a2a() -> None:
+            try:
+                await self._start_runtime(key, spec)
+            except Exception as exc:  # noqa: BLE001 - optional channel isolation
+                self._runtimes.pop(key, None)
+                self._on_start_failed_a2a(exc)
+
+        # Keep gateway startup non-blocking; failures are surfaced by the reserved start task.
+        self._a2a_start_task = asyncio.create_task(_start_a2a(), name="a2a-channel-start")
+
+    @staticmethod
+    def _on_start_failed_a2a(exc: BaseException) -> None:
+        logger.error(
+            "[App] A2A server failed to start: %s. "
+            "If A2A is enabled, install optional dependency with "
+            "`uv sync --extra a2a` or `pip install \"agent-gateway[a2a]\"`.",
+            exc,
+        )
 
     def _set_agentos_ssh_key_issuer(self, 
         issuer,
@@ -585,7 +604,11 @@ class OptionalChannels:
             return False
         return old_channel_conf != new_channel_conf
 
-    async def _stop_channel(self, channel, task, channel_name: str, background_wait: bool = False, *, unregister: bool = True) -> None:
+    async def _stop_channel(
+        self, channel, task, channel_name: str, background_wait: bool = False, *,
+        unregister: bool = True,
+        stop_timeout: float | None = _DEFAULT_CHANNEL_STOP_TIMEOUT_SECONDS,
+    ) -> None:
         if task is not None:
             task.cancel()
             if background_wait:
@@ -607,7 +630,7 @@ class OptionalChannels:
                 waiter.add_done_callback(self._background_stop_tasks.discard)
             else:
                 try:
-                    await asyncio.wait_for(task, timeout=5.0)
+                    await asyncio.wait_for(task, timeout=_DEFAULT_TASK_CANCEL_TIMEOUT_SECONDS)
                 except asyncio.TimeoutError:
                     logger.warning(
                         "[App] timeout while waiting for %sChannel task cancellation",
@@ -624,7 +647,7 @@ class OptionalChannels:
 
         if channel is not None:
             try:
-                await asyncio.wait_for(channel.stop(), timeout=10.0)
+                await asyncio.wait_for(channel.stop(), timeout=stop_timeout)
             except asyncio.TimeoutError:
                 logger.warning("[App] timeout while stopping %sChannel", channel_name.capitalize())
             except Exception as e:  # noqa: BLE001
@@ -693,8 +716,14 @@ class OptionalChannels:
             cleanup(rt)
 
     async def _start_runtime(self, key: ChannelKey, spec: ChannelSpec) -> None:
-        rt = ChannelRuntime(key=key, descriptor=describe(key.channel_id), desired=spec.config)
-        self._runtimes[key] = rt
+        # 挂载声明先解析：非法声明在写入运行记录和构造通道前直接失败，无资源残留。
+        adapter = adapter_for_inbound(spec.mount.inbound_mode)
+        rt = self._runtimes.get(key)
+        if rt is None:
+            rt = ChannelRuntime(key=key, descriptor=describe(key.channel_id), desired=spec.config)
+            self._runtimes[key] = rt
+        else:
+            rt.desired = spec.config
         rt.state = LifecycleState.STARTING
         try:
             channel = await spec.factory()
@@ -705,16 +734,24 @@ class OptionalChannels:
             self._cleanup_runtime(rt)
             raise
         rt.channel = channel
-        try:
-            self._shared_inbound.register(self._channel_manager, key, channel)
-        except ValueError as exc:
-            # 该 ChannelKey 已被其它装配路径占用：跳过本实例并释放刚构造的资源，
-            # 不能让整族 reconcile 失败或进入无终止的重试循环。
-            logger.warning("[App] channel instance %r skipped: %s", key.app_id, exc)
-            await self._stop_channel(channel, None, key.channel_id, unregister=False)
-            self._runtimes.pop(key, None)
-            self._cleanup_runtime(rt)
-            return
+        if adapter is not None:
+            try:
+                adapter.register(self._channel_manager, key, channel)
+            except Exception as exc:  # noqa: BLE001
+                # 注册失败统一回滚：仅注销本实例实际写入的键，避免误删占用同键的其它实例。
+                find = getattr(self._channel_manager, "get_by_key", None)
+                if callable(find) and find(key) is channel:
+                    self._channel_manager.unregister_channel(key)
+                await self._stop_channel(channel, None, key.channel_id, unregister=False)
+                if self._runtimes.get(key) is rt:
+                    self._runtimes.pop(key, None)
+                self._cleanup_runtime(rt)
+                if isinstance(exc, ValueError):
+                    # 该 ChannelKey 已被其它装配路径占用：跳过本实例并释放刚构造的资源，
+                    # 不能让整族 reconcile 失败或进入无终止的重试循环。
+                    logger.warning("[App] channel instance %r skipped: %s", key.app_id, exc)
+                    return
+                raise
         rt.effective = spec.config
         task = asyncio.create_task(self._run_channel(rt), name=f"{key.channel_id}-{key.app_id}")
         rt.start_task = task
@@ -751,13 +788,18 @@ class OptionalChannels:
         rt.state = LifecycleState.STOPPING
         if background_wait is None:
             background_wait = resolve_family(key.channel_id) in _BACKGROUND_STOP_FAMILIES
+        mount = rt.descriptor.mount if rt.descriptor is not None else DEFAULT_CHANNEL_MOUNT
         await self._stop_channel(
             rt.channel, rt.start_task, key.channel_id,
             background_wait=background_wait,
             unregister=False,
+            stop_timeout=mount.stop_timeout_sec,
         )
         if rt.channel is not None:
-            self._channel_manager.unregister_channel(key)
+            # 仅注销仍由该实例占用的精确键：启动任务被取消或冲突跳过时，不得误删同键其它实例。
+            find = getattr(self._channel_manager, "get_by_key", None)
+            if not callable(find) or find(key) is rt.channel:
+                self._channel_manager.unregister_channel(key)
         self._cleanup_runtime(rt)
         rt.state = LifecycleState.STOPPED
 
@@ -1483,17 +1525,15 @@ class OptionalChannels:
 
     async def stop_a2a(self) -> None:
         """Stop A2A before the original TUI/Web shutdown stages."""
-        if self._a2a_task is not None:
-            self._a2a_task.cancel()
+        start_task = self._a2a_start_task
+        self._a2a_start_task = None
+        if start_task is not None and not start_task.done():
+            start_task.cancel()
             try:
-                await self._a2a_task
+                await start_task
             except asyncio.CancelledError:
                 pass
-            self._a2a_task = None
-        if self._a2a_channel is not None:
-            await self._a2a_channel.stop()
-            self._channel_manager.unregister_channel(self._a2a_channel.channel_id)
-            self._a2a_channel = None
+        await self._stop_runtime(ChannelKey(ChannelType.A2A.value, _DEFAULT_INSTANCE))
 
     @staticmethod
     async def _await_channel_task_stopped(task, channel_name: str) -> None:
