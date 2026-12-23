@@ -389,6 +389,33 @@ def test_http_sse_outbound_waiting_consumer_accepts_sync_burst():
     asyncio.run(_run())
 
 
+def test_http_sse_outbound_overflow_survives_close_while_queue_full():
+    async def _run():
+        peer = outbound_mod.HttpSseOutbound(maxsize=2, session_id="s-overflow-close")
+        for content in ("a", "b", "c"):
+            assert peer.accept_frame({
+                "type": "event", "event": "chat.delta", "payload": {"content": content},
+            }) is True
+        assert peer.accept_frame({
+            "type": "event", "event": "chat.delta", "payload": {"content": "d"},
+        }) is False
+        await peer.close()
+        events = []
+        async for frame in peer.iter_sse_frames("r1", timeout=2):
+            events.append(frame)
+        event_frames = [frame for frame in events if frame.get("type") == "event"]
+        assert [frame.get("event") for frame in event_frames] == [
+            "chat.delta", "chat.delta", "chat.delta", "chat.error", "chat.processing_status",
+        ]
+        assert [frame["payload"]["content"] for frame in event_frames[:3]] == ["a", "b", "c"]
+        assert event_frames[3]["payload"]["code"] == outbound_mod.SSE_OUTBOUND_OVERFLOW
+        assert event_frames[3]["payload"]["session_id"] == "s-overflow-close"
+        assert event_frames[4]["payload"]["is_processing"] is False
+        assert event_frames[4]["payload"]["request_id"] == "r1"
+
+    asyncio.run(_run())
+
+
 def test_http_sse_outbound_iter_ends_on_history_done():
     async def _run():
         peer = outbound_mod.HttpSseOutbound()
