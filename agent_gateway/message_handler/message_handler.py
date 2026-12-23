@@ -534,8 +534,10 @@ class MessageHandler(ABC):
         # is_processing=False 写入（含挂在本次请求上的外部专家终态），不能直接
         # 当作「本流自己的完成证据」，否则会吞掉本该补发的收尾 false。
         self._push_terminal_streams: set[str] = set()
+        # Only an owner terminal, not a nested expert's false, suppresses EOF fallback.
+        self._owner_terminal_streams: set[str] = set()
         # 版本化状态帧出站去重：同一 (事件, session, app 作用域) 只放行更高 revision，
-        # 以及同一 (session, request) 的权威终态只放行一次。这两张表让追加型消费方
+        # 以及同一 (session, request) 每轮的权威终态只放行一次。这两张表让追加型消费方
         # （飞书等把每条状态帧渲染成一条消息的渠道）不再重复渲染上游重发的状态。
         # AgentServer 三条生产者路径（Front / Worker / Supervisor）都会把同一个会话
         # 投影 revision 附在帧上重发；Web 自己用 revision 单调门丢弃，网关此前是纯透传。
@@ -562,6 +564,18 @@ class MessageHandler(ABC):
         self._stream_app_ids: dict[str, str] = {}  # request_id -> app_id, 多应用流式精确路由
         self._fire_and_forget_tasks: set[asyncio.Task] = set()  # prevent GC of fire-and-forget tasks
         self._server_push_lock = asyncio.Lock()
+        # session_id -> pause request ids whose authoritative interrupt_result
+        # has not been published yet. Server-push completion frames for those
+        # sessions wait until the result is out so the frontend cannot stop
+        # reading at ps{false} before it sees chat.interrupt_result (issue 8378).
+        self._pause_result_pending: dict[str, set[str]] = {}
+        self._deferred_pause_pushes: dict[str, list[dict[str, Any]]] = {}
+        # session_id -> monotonically increasing sequence of session-owning
+        # work registrations. A pause result window snapshots this sequence so
+        # pre-existing unary chats or other consumers that pause does not cancel
+        # are not mistaken for a newer round superseding the pause terminal.
+        self._session_work_seq: dict[str, int] = {}
+        self._pause_result_work_baseline: dict[str, int] = {}
         self._evolution_approval = EvolutionApprovalCoordinator()
         self._session_last_user_query: dict[str, str] = {}
         # session_id -> 最近一次人类发起请求的 (channel_id, member_name)。
@@ -1215,6 +1229,12 @@ class MessageHandler(ABC):
             return
         self._session_last_user_query.pop(sid, None)
         self._session_last_originator.pop(sid, None)
+        work_seq = getattr(self, "_session_work_seq", None)
+        if work_seq is not None:
+            work_seq.pop(sid, None)
+        work_baseline = getattr(self, "_pause_result_work_baseline", None)
+        if work_baseline is not None:
+            work_baseline.pop(sid, None)
         for external in self._acp_alias_by_internal.pop(sid, None) or ():
             if self._acp_session_aliases.get(external) == sid:
                 self._acp_session_aliases.pop(external, None)
@@ -1954,6 +1974,7 @@ class MessageHandler(ABC):
         self._stream_metadata.pop(rid, None)
         self._stream_processing_finished.discard(rid)
         self._push_terminal_streams.discard(rid)
+        self._owner_terminal_streams.discard(rid)
         self._stream_user_ids.pop(rid, None)
         self._stream_emits_processing_status.pop(rid, None)
         self._stream_methods.pop(rid, None)
@@ -2105,6 +2126,112 @@ class MessageHandler(ABC):
                     await channel.finish_chat_sse(outbound_id, session_id)
         return had_active_work
 
+    def _note_session_work_registered(self, session_id: str | None) -> None:
+        """Advance the session work sequence after registering owning work."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return
+        seq = getattr(self, "_session_work_seq", None)
+        if seq is None:
+            seq = self._session_work_seq = {}
+        seq[sid] = seq.get(sid, 0) + 1
+
+    def _begin_pause_result_window(
+        self, session_id: str | None, request_id: str,
+    ) -> str:
+        """Hold pause completion pushes until the authoritative result is sent."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return ""
+        pending = getattr(self, "_pause_result_pending", None)
+        if pending is None:
+            pending = self._pause_result_pending = {}
+        if sid not in pending:
+            baseline = getattr(self, "_pause_result_work_baseline", None)
+            if baseline is None:
+                baseline = self._pause_result_work_baseline = {}
+            seq = getattr(self, "_session_work_seq", None) or {}
+            baseline.setdefault(sid, seq.get(sid, 0))
+        pending.setdefault(sid, set()).add(request_id)
+        return sid
+
+    def _pause_result_window_superseded(
+        self, session_id: str, *, check_busy: bool = True,
+        work_baseline: int | None = None,
+    ) -> bool:
+        """Whether a newer pause or active round owns the session now.
+
+        ``check_busy`` is disabled for directed or refused pauses: those
+        requests intentionally leave existing stream consumers alive, so an
+        active stream is not evidence that the deferred completion is stale.
+        ``work_baseline`` narrows the active-round check to session-owning work
+        registered after the pause result window opened.
+        """
+        pending_pauses = getattr(self, "_pending_team_pauses", None) or {}
+        current_pause = pending_pauses.get(session_id)
+        if current_pause is not None and current_pause is not asyncio.current_task():
+            return True
+        if not check_busy:
+            return False
+        if work_baseline is not None:
+            seq = getattr(self, "_session_work_seq", None) or {}
+            return seq.get(session_id, 0) > work_baseline
+        return self._session_has_streams_blocking_processing_false(session_id)
+
+    async def _end_pause_result_window(
+        self, session_id: str, request_id: str, *, check_busy: bool = True,
+    ) -> None:
+        """Release deferred pause completion pushes in original order."""
+        if not session_id:
+            return
+        lock = getattr(self, "_server_push_lock", None)
+        if lock is None:
+            lock = self._server_push_lock = asyncio.Lock()
+        async with lock:
+            pending = getattr(self, "_pause_result_pending", None)
+            work_baseline = None
+            if pending:
+                request_ids = pending.get(session_id)
+                if request_ids is not None:
+                    request_ids.discard(request_id)
+                    if not request_ids:
+                        pending.pop(session_id, None)
+                        baseline = getattr(self, "_pause_result_work_baseline", None)
+                        if baseline is not None:
+                            work_baseline = baseline.pop(session_id, None)
+            if pending and session_id in pending:
+                return
+            deferred = getattr(self, "_deferred_pause_pushes", None)
+            if not deferred:
+                return
+            wires = deferred.pop(session_id, [])
+            if not wires:
+                return
+            if self._pause_result_window_superseded(
+                session_id, check_busy=check_busy, work_baseline=work_baseline,
+            ):
+                logger.info(
+                    "[MessageHandler] dropped stale deferred pause completion pushes: "
+                    "session_id=%s count=%d", session_id, len(wires),
+                )
+                return
+            for index, wire in enumerate(wires):
+                if self._pause_result_window_superseded(
+                    session_id, check_busy=check_busy, work_baseline=work_baseline,
+                ):
+                    logger.info(
+                        "[MessageHandler] dropped remaining stale deferred pause pushes: "
+                        "session_id=%s dropped=%d", session_id, len(wires) - index,
+                    )
+                    break
+                try:
+                    await self._handle_agent_server_push_ordered(wire)
+                except Exception:
+                    logger.warning(
+                        "[MessageHandler] deferred pause completion push failed: "
+                        "session_id=%s", session_id, exc_info=True,
+                    )
+
     async def _send_pause_and_govern_streams(
         self,
         env: "E2AEnvelope",
@@ -2112,90 +2239,124 @@ class MessageHandler(ABC):
         session_mode: str,
         snapshot: dict[str, asyncio.Task],
     ) -> None:
-        """Confirm the Team pause before touching its stream consumers or UI state."""
+        """Confirm the Team pause before touching its stream consumers or UI state.
+
+        The AgentServer response is the only source of truth for pause state.
+        Only team consumers are cancelled after the backend confirms that the
+        work actually stopped, and the user-facing pause copy is normalized.
+        AgentServer pause completion pushes travel on a side channel and can
+        arrive before that response; hold them until the result is published
+        so the frontend observes ``chat.interrupt_result`` before the terminal
+        ``ps{false}`` frame (issue 8378).
+        """
         pause_task = asyncio.current_task()
 
         def is_current() -> bool:
             return not msg.session_id or self._pending_team_pauses.get(msg.session_id) is pause_task
 
-        resp = await self._send_interrupt_to_agent(env)
-        payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
-        params = env.params if isinstance(env.params, dict) else {}
-        metadata = dict(msg.metadata) if isinstance(msg.metadata, dict) else {}
-        metadata["mode"] = session_mode
-        target = params.get("target_request_id")
-        response_ok = resp is not None and resp.ok is True
-        is_interrupt_result = (
-            payload.get("event_type") in (None, "chat.interrupt_result")
-            and payload.get("intent") in (None, "pause")
-            and payload.get("queued") is not True
-        )
-        if target:
-            confirmed = (
-                response_ok and is_interrupt_result and isinstance(target, str) and bool(target.strip())
-                and payload.get("target_request_id") == target
-                and payload.get("success") is True and payload.get("stop_confirmed") is True
+        defer_session_id = self._begin_pause_result_window(msg.session_id, msg.id)
+        check_busy_on_release = False
+        try:
+            resp = await self._send_interrupt_to_agent(
+                env,
+                channel_id=msg.channel_id,
+                session_id=msg.session_id,
+                metadata=msg.metadata if isinstance(msg.metadata, dict) else None,
             )
+            payload = resp.payload if resp is not None and isinstance(resp.payload, dict) else {}
+            params = env.params if isinstance(env.params, dict) else {}
+            metadata = dict(msg.metadata) if isinstance(msg.metadata, dict) else {}
+            metadata["mode"] = session_mode
+            target = params.get("target_request_id")
+            response_ok = resp is not None and resp.ok is True
+            is_interrupt_result = (
+                payload.get("event_type") in (None, "chat.interrupt_result")
+                and payload.get("intent") in (None, "pause")
+                and payload.get("queued") is not True
+            )
+            if target:
+                confirmed = (
+                    response_ok and is_interrupt_result and isinstance(target, str) and bool(target.strip())
+                    and payload.get("target_request_id") == target
+                    and payload.get("success") is True and payload.get("stop_confirmed") is True
+                )
+                await self._send_interrupt_result_notification(
+                    msg.id, msg.channel_id, msg.session_id, "pause", metadata=metadata,
+                    message="指定请求已停止" if confirmed else "未确认指定请求停止",
+                    success=confirmed, work_stopped=False, resumable=False,
+                    target_request_id=target if isinstance(target, str) else None,
+                )
+                return
+            is_pause_result = (
+                is_interrupt_result and "stop_confirmed" not in payload and not payload.get("target_request_id")
+            )
+            success = (
+                response_ok and is_pause_result and payload.get("success") is True
+                and payload.get("work_stopped", True) is True
+            )
+            reported = is_pause_result and (success or payload.get("success") is False)
+            message = payload.get("message") if reported else None
+            if not isinstance(message, str) or not message.strip():
+                message = None
+            if not success and not response_ok and message is None:
+                error_message = payload.get("error")
+                if isinstance(error_message, str) and error_message.strip():
+                    message = error_message
+            if (
+                success
+                and message == "团队已暂停"
+                and payload.get("work_stopped") is True
+                and payload.get("resumable") is True
+            ):
+                message = "任务已暂停"
+            outcome = payload.get("outcome") if reported else None
+            if not success:
+                logger.warning(
+                    "[MessageHandler] pause 治理跳过: AgentServer 未确认暂停, "
+                    "session_id=%s request_id=%s ok=%s success=%s work_stopped=%s outcome=%s",
+                    msg.session_id, msg.id, getattr(resp, "ok", None),
+                    payload.get("success"), payload.get("work_stopped"), payload.get("outcome"),
+                )
+                await self._send_interrupt_result_notification(
+                    msg.id, msg.channel_id, msg.session_id, "pause",
+                    message=message or "未确认暂停", success=False, metadata=metadata,
+                    work_stopped=False, resumable=False, outcome=outcome,
+                    should_publish=is_current,
+                )
+                return
+
+            check_busy_on_release = True
+            had_active_work = await self._cancel_streams_for_paused_session(
+                msg.session_id, snapshot,
+            )
+
+            def session_still_idle() -> bool:
+                return is_current() and not self._session_has_streams_blocking_processing_false(msg.session_id)
+
+            resumable = payload.get("resumable")
+            has_active_task = payload.get("has_active_task")
+            if not isinstance(has_active_task, bool):
+                has_active_task = resumable
+            if not isinstance(has_active_task, bool):
+                has_active_task = outcome != "already_idle" and had_active_work
             await self._send_interrupt_result_notification(
-                msg.id, msg.channel_id, msg.session_id, "pause", metadata=metadata,
-                message="指定请求已停止" if confirmed else "未确认指定请求停止",
-                success=confirmed, work_stopped=False, resumable=False,
-                target_request_id=target if isinstance(target, str) else None,
+                msg.id, msg.channel_id, msg.session_id, "pause", message=message,
+                success=True, has_active_task=has_active_task, metadata=metadata,
+                work_stopped=True, resumable=resumable if isinstance(resumable, bool) else has_active_task,
+                outcome=outcome,
+                should_publish=session_still_idle,
             )
-            return
-        is_pause_result = (
-            is_interrupt_result and "stop_confirmed" not in payload and not payload.get("target_request_id")
-        )
-        success = (
-            response_ok and is_pause_result and payload.get("success") is True
-            and payload.get("work_stopped", True) is True
-        )
-        reported = is_pause_result and (success or payload.get("success") is False)
-        message = payload.get("message") if reported else None
-        if not isinstance(message, str) or not message.strip():
-            message = None
-        outcome = payload.get("outcome") if reported else None
-        if not success:
-            logger.warning(
-                "[MessageHandler] pause 治理跳过: AgentServer 未确认暂停, "
-                "session_id=%s request_id=%s ok=%s success=%s work_stopped=%s outcome=%s",
-                msg.session_id, msg.id, getattr(resp, "ok", None),
-                payload.get("success"), payload.get("work_stopped"), payload.get("outcome"),
-            )
-            await self._send_interrupt_result_notification(
-                msg.id, msg.channel_id, msg.session_id, "pause",
-                message=message or "未确认暂停", success=False, metadata=metadata,
-                work_stopped=False, resumable=False, outcome=outcome,
-                should_publish=is_current,
-            )
-            return
 
-        had_active_work = await self._cancel_streams_for_paused_session(
-            msg.session_id, snapshot,
-        )
-
-        def session_still_idle() -> bool:
-            return is_current() and not self._session_has_streams_blocking_processing_false(msg.session_id)
-
-        web_interrupt = msg.channel_id == "web" and metadata.get("method") in ("chat.interrupt", "chat.cancel")
-        if not web_interrupt and session_still_idle():
-            await self._send_processing_status(
-                msg.id, msg.session_id, msg.channel_id, is_processing=False,
-                app_id=msg.app_id or "", metadata=metadata, should_publish=session_still_idle,
+            web_interrupt = msg.channel_id == "web" and metadata.get("method") in ("chat.interrupt", "chat.cancel")
+            if not web_interrupt and session_still_idle():
+                await self._send_processing_status(
+                    msg.id, msg.session_id, msg.channel_id, is_processing=False,
+                    app_id=msg.app_id or "", metadata=metadata, should_publish=session_still_idle,
+                )
+        finally:
+            await self._end_pause_result_window(
+                defer_session_id, msg.id, check_busy=check_busy_on_release,
             )
-        resumable = payload.get("resumable")
-        has_active_task = payload.get("has_active_task")
-        if not isinstance(has_active_task, bool):
-            has_active_task = resumable
-        if not isinstance(has_active_task, bool):
-            has_active_task = outcome != "already_idle" and had_active_work
-        await self._send_interrupt_result_notification(
-            msg.id, msg.channel_id, msg.session_id, "pause", message=message,
-            success=True, has_active_task=has_active_task, metadata=metadata,
-            work_stopped=True, resumable=resumable if isinstance(resumable, bool) else has_active_task,
-            outcome=outcome,
-            should_publish=session_still_idle,
-        )
 
     async def _cancel_agent_work_for_session(
         self,
@@ -3803,25 +3964,39 @@ class MessageHandler(ABC):
             if delivery_scope:
                 app_scope = f"{app_scope}\0{delivery_scope}"
             revision = read_revision(payload, metadata)
-            if not self._status_frame_watermark.admit(
-                ("status", event_type, session_id, app_scope), revision,
-            ):
+            status_key = ("status", event_type, session_id, app_scope)
+            if not self._status_frame_watermark.admit(status_key, revision):
                 logger.debug(
                     "[MessageHandler] 丢弃重复状态帧: event=%s request_id=%s session_id=%s "
                     "app_scope=%s revision=%s",
                     event_type, msg.id, session_id, app_scope, revision,
                 )
                 return False
-            # 只认帧里显式携带的 request_id：cron 的 team idle 补帧没有这个字段，
-            # 拿 msg.id 兜底会把「cron-status-<run_id>」纳入终态去重，改变
-            # cron 收尾帧的既有语义。
+            # cron 补帧没有显式 request_id，不能用 msg.id 兜底。
             request_id = str(payload.get("request_id") or "")
-            terminal_key = (
-                f"{session_id}\0{request_id}\0{app_scope}"
-                if request_id and session_id
-                else ""
-            )
-            if terminal_key and payload.get("is_processing") is False and payload.get("is_complete") is True:
+            if not request_id or not session_id:
+                return True
+            terminal_key = f"{session_id}\0{request_id}\0{app_scope}"
+            marker = payload.get("runtime_event")
+            if (
+                event_type == "chat.processing_status"
+                and payload.get("is_processing") is True
+                # 兼容从未发过版本的旧渠道；已有水位后，无版本忙态不能重开。
+                and (revision is not None or self._status_frame_watermark.peek(status_key) is None)
+                and payload.get("live_replay") is not True
+                and not (isinstance(marker, dict) and marker.get("replayed") is True)
+            ):
+                self._status_terminal_requests.forget(terminal_key)
+                if (
+                    request_id in self._stream_tasks
+                    and self._stream_sessions.get(request_id) == session_id
+                    and not delivery_scope
+                    and (self._stream_app_ids.get(request_id) or self._stream_channels.get(request_id)) == app_scope
+                ):
+                    self._push_terminal_streams.discard(request_id)
+                    self._owner_terminal_streams.discard(request_id)
+                    self._stream_processing_finished.discard(request_id)
+            elif payload.get("is_processing") is False and payload.get("is_complete") is True:
                 if self._status_terminal_requests.is_duplicate(terminal_key):
                     logger.debug(
                         "[MessageHandler] 丢弃重复权威终态: request_id=%s session_id=%s "
@@ -3829,10 +4004,6 @@ class MessageHandler(ABC):
                         request_id, session_id, app_scope,
                     )
                     return False
-            elif terminal_key and payload.get("is_processing") is True:
-                # 同一 request 跨轮复用（Worker 持久执行 / pause→resume / team 常驻流）：
-                # 重新变忙说明上一轮已收口，撤销终态登记，让新一轮终态放行。
-                self._status_terminal_requests.forget(terminal_key)
         except Exception:  # pylint: disable=broad-exception-caught
             # 判定失败不能吞帧：退回纯透传语义并留下告警。
             logger.warning(
@@ -4482,6 +4653,31 @@ class MessageHandler(ABC):
         else:
             session_id = self._stream_sessions.get(rid)
 
+        push_payload = chunk.payload if isinstance(chunk.payload, dict) else {}
+        push_session_id = (
+            session_id
+            or str(push_payload.get("session_id") or "").strip()
+            or None
+        )
+        pending_pauses = getattr(self, "_pause_result_pending", None)
+        if (
+            push_session_id
+            and pending_pauses
+            and push_session_id in pending_pauses
+            and push_payload.get("event_type") == "chat.processing_status"
+            and push_payload.get("is_processing") is False
+        ):
+            deferred = getattr(self, "_deferred_pause_pushes", None)
+            if deferred is None:
+                deferred = self._deferred_pause_pushes = {}
+            deferred.setdefault(push_session_id, []).append(wire)
+            logger.info(
+                "[MessageHandler] deferred pause completion push until interrupt_result: "
+                "session_id=%s request_id=%s",
+                push_session_id, rid,
+            )
+            return
+
         from agent_gateway.extensions.video_duplex.backend.tasks.bridge import (
             EVENT,
             handle_checkpoint_push,
@@ -4645,7 +4841,8 @@ class MessageHandler(ABC):
         # 企业版 cron 执行页只订 /live，不挂会话 WS；send_file 的 chat.file
         # 若只进 WebChannel 会被丢掉。旁路抄进 CronLiveBus。
         self._mirror_cron_live_file_push(out)
-        await self.publish_robot_messages(out)
+        if await self.publish_robot_messages(out) is False:
+            return
         if isinstance(chunk.payload, dict):
             if chunk.channel_id == "web" and chunk.payload.get("event_type") == "chat.processing_status":
                 self._web_status.observe(rid, session_id, chunk.payload, wmd)
@@ -5401,7 +5598,8 @@ class MessageHandler(ABC):
             metadata=request_metadata,
             app_id=self._stream_app_ids.get(chunk.request_id, ""),
         )
-        await self.publish_robot_messages(out)
+        if await self.publish_robot_messages(out) is False:
+            return False
         if (
             isinstance(payload, dict)
             and payload.get("event_type") == "chat.processing_status"
@@ -6268,6 +6466,7 @@ class MessageHandler(ABC):
         self._non_stream_chat_messages[rid] = msg
         if msg.session_id and not self._expert_stream_route(msg.params):
             self._pending_team_pauses.pop(msg.session_id, None)
+            self._note_session_work_registered(msg.session_id)
         operation = get_message_trace(msg)
         if operation is not None:
             operation.accepted = True
@@ -7178,7 +7377,6 @@ class MessageHandler(ABC):
         has_processing_status_false = False
         track_cron_resume = self._is_permission_resume(env, session_id)
         saw_another_pause = False
-        forwarded_processing_false = False
         _proc_count = 0
         logger.debug(
             "[MessageHandler] process_stream started: request_id=%s channel=%s session_id=%s",
@@ -7289,8 +7487,7 @@ class MessageHandler(ABC):
                         if tracked_session and owns_status:
                             self._web_status.observe(rid, session_id, payload, chunk.metadata)
                         if payload.get("is_processing") is False and owns_status:
-                            has_processing_status_false = True
-                            forwarded_processing_false = True
+                            self._owner_terminal_streams.add(rid)
                     elif event_type == "chat.processing_status_deferred":
                         # Internal placeholder from the cluster-mode
                         # follow-up short stream: the real round-complete
@@ -7347,7 +7544,7 @@ class MessageHandler(ABC):
                 )
                 await self.publish_robot_messages(self._build_error_out_message(request_message, exc))
                 return
-            if self._enterprise_parked_read_timeout(exc, forwarded_processing_false):
+            if self._enterprise_parked_read_timeout(exc, rid in self._owner_terminal_streams):
                 # 结束灯已经送到浏览器。队长流空挂到读超时不是用户可见的失败，
                 # 补一帧不带 idle 的 false，让企业版 SSE 按现有规则收口。
                 logger.warning(
@@ -7413,6 +7610,7 @@ class MessageHandler(ABC):
             # 补发判定必须在 pop 之前取值：_pop_stream_tracking() 会 discard 掉
             # _push_terminal_streams，晚读恒为假，server_push 路径已下发的终态
             # 就又会被补发一条。
+            has_processing_status_false = has_processing_status_false or rid in self._owner_terminal_streams
             push_terminal_published = rid in self._push_terminal_streams
             if owns_tracking:
                 await self._pop_stream_tracking_and_broadcast([rid])
@@ -7482,6 +7680,7 @@ class MessageHandler(ABC):
         self._stream_methods[rid] = str(getattr(env.method, "value", env.method))
         if session_id and self._stream_owns_session_work(rid):
             self._pending_team_pauses.pop(session_id, None)
+            self._note_session_work_registered(session_id)
         self._stream_modes[rid] = (env.params or {}).get("mode", "plan")
         self._stream_tasks[rid] = task
         self._stream_channels[rid] = env.channel
@@ -7817,11 +8016,11 @@ class MessageHandler(ABC):
     ) -> "AgentResponse | None":
         """Fire-and-forget: 发送中断到 AgentServer，不阻塞转发循环.
 
-        返回 AgentServer 的响应，调用方（如 pause 治理）可据此确认中断
-        是否被接受；请求失败时返回 ``None``。其余既有调用方忽略返回值，
-        行为不变。
-        同时把响应里的 ``cancelled_tools`` 转成 ``chat.tool_result``，否则前端 tool 卡片会一直转圈，
-        直到刷新历史才看到 ``[Interrupted]``.
+        返回 AgentServer 的响应，调用方（如 pause 治理）可据此发布权威
+        ``interrupt_result`` 并确认中断是否被接受；请求失败时返回 ``None``。
+        其余既有调用方忽略返回值，行为不变。
+        同时把响应里的 ``cancelled_tools`` 转成 ``chat.tool_result``，否则前端
+        tool 卡片会一直转圈，直到刷新历史才看到 ``[Interrupted]``.
         """
         try:
             resp = await self._send_non_stream_agent_request(env)
@@ -7830,7 +8029,8 @@ class MessageHandler(ABC):
                 resp.request_id, resp.ok,
             )
             await self._finish_cancelled_cron_session_runs(env, resp)
-            payload = resp.payload if isinstance(resp.payload, dict) else {}
+            payload = getattr(resp, "payload", None)
+            payload = payload if isinstance(payload, dict) else {}
             ch = (channel_id or getattr(env, "channel", None) or "").strip()
             sid = (session_id or getattr(env, "session_id", None) or "").strip()
             if ch and sid and payload.get("cancelled_tools"):
@@ -8210,6 +8410,7 @@ class MessageHandler(ABC):
         self._stream_metadata.clear()
         self._stream_processing_finished.clear()
         self._push_terminal_streams.clear()
+        self._owner_terminal_streams.clear()
         # 出站状态帧去重的两张表是进程内投影，停机后必须与新进程一致地重来，
         # 否则单例复用会把上一轮的 revision 水位带进下一轮。
         self._status_frame_watermark.clear()
@@ -8247,6 +8448,10 @@ class MessageHandler(ABC):
         # 在飞的 host 请求等不到 SESSION_REQUEST_COMPLETED_EVENT（:4078 是它唯一的
         # 弹出点），停机后这些 request_id 再也不会命中，留着只是残留。
         self._awaiting_host_completion.clear()
+        self._pause_result_pending.clear()
+        self._deferred_pause_pushes.clear()
+        self._session_work_seq.clear()
+        self._pause_result_work_baseline.clear()
 
         # 取消转发循环
         if self._forward_task is not None:

@@ -391,6 +391,9 @@ _ORPHAN_ESCALATION_THRESHOLD = 50
 _REGISTRY_BACKOFF_INITIAL_SECONDS = 1.0
 _REGISTRY_BACKOFF_MULTIPLIER = 2.0
 _REGISTRY_BACKOFF_MAX_SECONDS = 30.0
+_REGISTRY_UNREGISTER_MAX_ATTEMPTS = 3
+_REGISTRY_UNREGISTER_RETRY_INITIAL_SECONDS = 0.1
+_REGISTRY_UNREGISTER_RETRY_MAX_SECONDS = 0.5
 
 
 def _is_agent_network_error(exc: BaseException) -> bool:
@@ -4610,6 +4613,118 @@ class ManagedRouter(SouthboundAgentClient):
         task.add_done_callback(self._background_tasks.discard)
         return agent_info
 
+    def _runtime_key_values(self, runtime: AgentRuntime) -> dict[str, Any]:
+        """Extra key fields for one runtime, kept inside the managed layer."""
+        return {
+            name: value
+            for name, value in zip(self._agent_manager.key_fields, runtime.key, strict=False)
+            if name not in ("user_id", "agent_type")
+        }
+
+    async def stop_instance(
+        self,
+        user_id: str,
+        agent_type: str,
+        instance_id: str,
+        *,
+        reason: str = DELETE_REASON_EXPLICIT,
+    ) -> bool:
+        """Stop the local runtime that owns *instance_id*.
+
+        A matching runtime may still be recovering an existing sandbox. The
+        manager waits for that creation to settle, then compares the published
+        sandbox ID before deleting: a restore of the deleted sandbox is stopped,
+        while a replacement sandbox with another ID is preserved. The shared
+        retirement path performs the actual sandbox cleanup and registry
+        unregister with CAS protection.
+        """
+        target = str(instance_id or "").strip()
+        uid = str(user_id or "").strip()
+        normalized_type = str(agent_type or "").strip()
+        if not target or not uid or not normalized_type:
+            return False
+        waited_agent_ids: set[str] = set()
+        while True:
+            runtimes = await self._agent_manager.list_user_agents(uid)
+            matching = [rt for rt in runtimes if rt.info.agent_type == normalized_type]
+            for runtime in matching:
+                if not runtime.is_ready():
+                    continue
+                if str(runtime.info.sandbox_id or "") != target:
+                    continue
+                key_values = self._runtime_key_values(runtime)
+                if await self.delete_agent(
+                    uid,
+                    normalized_type,
+                    key_values=key_values or None,
+                    expected_agent_id=runtime.info.agent_id,
+                    reason=reason,
+                ):
+                    return True
+            pending = [
+                rt for rt in matching
+                if rt.is_creating() and rt.info.agent_id not in waited_agent_ids
+            ]
+            if not pending:
+                return False
+            for runtime in pending:
+                waited_agent_ids.add(runtime.info.agent_id)
+                key_values = self._runtime_key_values(runtime)
+                await self._agent_manager.wait_for_creation(
+                    uid,
+                    normalized_type,
+                    expected_agent_id=runtime.info.agent_id,
+                    key_values=key_values or None,
+                )
+
+    async def stop_user_instances(
+        self,
+        user_id: str,
+        *,
+        reason: str = DELETE_REASON_EXPLICIT,
+    ) -> bool:
+        """Stop every local managed runtime of *user_id* across agent types."""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return False
+        stopped = False
+        waited_agent_ids: set[str] = set()
+        attempted_agent_ids: set[str] = set()
+        while True:
+            runtimes = await self._agent_manager.list_user_agents(uid)
+            ready = [
+                rt for rt in runtimes
+                if rt.is_ready() and rt.info.agent_id not in attempted_agent_ids
+            ]
+            if ready:
+                for runtime in ready:
+                    attempted_agent_ids.add(runtime.info.agent_id)
+                    key_values = self._runtime_key_values(runtime)
+                    if await self.delete_agent(
+                        uid,
+                        runtime.info.agent_type,
+                        key_values=key_values or None,
+                        expected_agent_id=runtime.info.agent_id,
+                        reason=reason,
+                    ):
+                        stopped = True
+                continue
+            pending = [
+                rt for rt in runtimes
+                if rt.is_creating() and rt.info.agent_id not in waited_agent_ids
+            ]
+            if not pending:
+                return stopped
+            for runtime in pending:
+                waited_agent_ids.add(runtime.info.agent_id)
+                key_values = self._runtime_key_values(runtime)
+                await self._agent_manager.wait_for_creation(
+                    uid,
+                    runtime.info.agent_type,
+                    expected_agent_id=runtime.info.agent_id,
+                    key_values=key_values or None,
+                )
+
     async def delete_agent(
         self,
         user_id: str,
@@ -5152,7 +5267,7 @@ class ManagedRouter(SouthboundAgentClient):
         else:
             _cleanup_step("frontend", "skipped", "no_instance")
         try:
-            await self._unregister_agent(agent_info)
+            await self._unregister_agent_with_retry(agent_info)
         except Exception as exc:
             _cleanup_step("registry", "failed", type(exc).__name__)
             if not best_effort_registry:
@@ -5164,9 +5279,84 @@ class ManagedRouter(SouthboundAgentClient):
             agent_info.agent_id,
             user_id=agent_info.user_id,
             agent_type=agent_info.agent_type,
+            expected_instance_id=str(agent_info.sandbox_id or ""),
         )
         if get_cleanup_result("registry.unregister") is None:
             _cleanup_step("registry", "incomplete", "result_unconfirmed")
+
+    async def _unregister_agent_with_retry(self, agent_info: AgentInfo) -> None:
+        """Retry registry unregister with the original service_id/instance_id.
+
+        The runtime has already been popped before retirement runs, so retrying
+        through the outer deletion handler cannot find it again. Keep the
+        identity here and retry the CAS unregister directly, then alarm when
+        the bounded budget is exhausted.
+        """
+        last_error: BaseException | None = None
+        service_id = instance_service_id(agent_info.user_id, agent_info.agent_type)
+        sandbox_id = str(agent_info.sandbox_id or "")
+        for attempt in range(1, _REGISTRY_UNREGISTER_MAX_ATTEMPTS + 1):
+            try:
+                await self._unregister_agent(agent_info)
+                if attempt > 1:
+                    log_agentos(
+                        logger,
+                        logging.INFO,
+                        "sandbox.retire.registry.ok",
+                        user_id=agent_info.user_id,
+                        session_id=str(agent_info.metadata.get("session_id") or ""),
+                        sandbox_id=sandbox_id,
+                        agent_type=agent_info.agent_type,
+                        instance=sandbox_id,
+                        service_id=service_id,
+                        attempts=attempt,
+                    )
+                return
+            except asyncio.CancelledError:
+                raise
+            except RegistryValidationError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - retried below, then reported
+                last_error = exc
+                _cleanup_step("registry", "failed", type(exc).__name__)
+                if attempt >= _REGISTRY_UNREGISTER_MAX_ATTEMPTS:
+                    break
+                delay = compute_backoff_delay(
+                    attempt,
+                    initial_delay=_REGISTRY_UNREGISTER_RETRY_INITIAL_SECONDS,
+                    multiplier=_REGISTRY_BACKOFF_MULTIPLIER,
+                    max_delay=_REGISTRY_UNREGISTER_RETRY_MAX_SECONDS,
+                )
+                log_agentos(
+                    logger,
+                    logging.WARNING,
+                    "sandbox.retire.registry.retry",
+                    user_id=agent_info.user_id,
+                    session_id=str(agent_info.metadata.get("session_id") or ""),
+                    sandbox_id=sandbox_id,
+                    agent_type=agent_info.agent_type,
+                    instance=sandbox_id,
+                    service_id=service_id,
+                    attempt=attempt,
+                    error=type(exc).__name__,
+                    sleep=f"{delay:.1f}s",
+                )
+                await asyncio.sleep(delay)
+        log_agentos(
+            logger,
+            logging.ERROR,
+            "sandbox.retire.registry_exhausted",
+            user_id=agent_info.user_id,
+            session_id=str(agent_info.metadata.get("session_id") or ""),
+            sandbox_id=sandbox_id,
+            agent_type=agent_info.agent_type,
+            instance=sandbox_id,
+            service_id=service_id,
+            attempts=_REGISTRY_UNREGISTER_MAX_ATTEMPTS,
+            error=type(last_error).__name__ if last_error is not None else "unknown",
+        )
+        if last_error is not None:
+            raise last_error
 
     async def _call_registry_with_backoff(
         self,

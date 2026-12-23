@@ -22,12 +22,12 @@ from agent_gateway.config.enterprise.expressions import validate_match_expr
 from agent_gateway.enterprise.db.team_store_actor import (
     get_team_store_actor,
     policy_enabled_value,
-    run_tx,
     upsert_swarmflow_policy_sql,
     use_shared_team_store,
 )
 
 from ...schemas.quota_schemas import TeamSwarmflowPolicyUpsertRequest
+from .policy_tx import run_policy_statement
 
 _POLICY_TABLE = "team_swarmflow_policy"
 
@@ -77,13 +77,7 @@ class TeamSwarmflowPolicyService:
             "updated_by": None,
         }
 
-        async def _op() -> None:
-            async def _tx(conn: Any) -> None:
-                await conn.execute(text(upsert_swarmflow_policy_sql()), row)
-
-            await run_tx(actor.handler, _tx)
-
-        actor.call(_op)
+        run_policy_statement(actor, text(upsert_swarmflow_policy_sql()), row)
         logger.info(
             "[TeamSwarmflow] policy upserted: policy_id=%s priority=%s enabled=%s keys=%s",
             _clean(req.policy_id),
@@ -105,14 +99,7 @@ class TeamSwarmflowPolicyService:
         if not pid:
             raise ValueError("policy_id is required")
         actor = _require_mysql()
-
-        async def _op() -> None:
-            async def _tx(conn: Any) -> None:
-                await conn.execute(_DELETE_POLICY_SQL, {"pid": pid})
-
-            await run_tx(actor.handler, _tx)
-
-        actor.call(_op)
+        run_policy_statement(actor, _DELETE_POLICY_SQL, {"pid": pid})
 
 
 __all__ = ["TeamSwarmflowPolicyService"]

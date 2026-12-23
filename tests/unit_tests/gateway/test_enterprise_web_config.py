@@ -20,6 +20,16 @@ async def _read_panel(monkeypatch, config, *, ws=None):
     return args.kwargs["payload"]
 
 
+@pytest.mark.parametrize(
+    "managed,platform,expected",
+    [("1", "", "harmony"), ("0", " Harmony ", "harmony"), ("0", "Linux", "linux"), ("0", "", "default")],
+)
+async def test_panel_runtime_platform(monkeypatch, managed, platform, expected):
+    monkeypatch.setenv("JIUWEN_HARMONY_RUNTIME", managed)
+    monkeypatch.setenv("JIUWENSWARM_RUNTIME_PLATFORM", platform)
+    assert (await _read_panel(monkeypatch, {}))["runtime_platform"] == expected
+
+
 @pytest.mark.asyncio
 async def test_enterprise_config_disables_setup_guide_and_keeps_web_flags(monkeypatch):
     monkeypatch.setenv("API_KEY", "fixture-model-key")

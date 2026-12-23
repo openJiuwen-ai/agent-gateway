@@ -16,8 +16,9 @@ design_note: null
 
 - 设计：[D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md)。
 - spec：[S_02_auth_revocation_subscription](../specs/agentos/S_02_auth_revocation_subscription.md)，适用于订阅组件被创建并启动之后的行为。
+- 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写；2026-12-21 记录契约定稿后再次修订，同日把键方案改为每次删除一个键；同日增加 PR5 与 PR6；2026-12-22 记录 PR5、PR6 的检视修复和 PR4 的关闭。
 - 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写；2026-12-21 记录契约定稿后再次修订，同日把键方案改为每次删除一个键；同日增加 PR5。
-- 实际实施范围：十个 MR 中的前五个。PR1（订阅基础，已合入 develop，squash `10e21cd86`）、PR2（连接索引，已合入）、PR3（Web 入口接线，已合入，squash `43493115f`）、记录契约修订（已合入 develop）与 PR5（web_proxy 接线，本批）。PR4（写出屏障与 TUI）另行提交。PR3 把 `ConnectionIndex` 接到 Web 入口：`WebChannel` 构造新增 `revocation_gate` 参数（None 即未启用），握手拿到 IAM UUID 后登记（失效账户 1008 拒绝），`dispatch_web_request` 入口复核失效即 FORBIDDEN 拒答，断开时摘除。记录契约修订把已合入的解析和订阅改为定稿契约：四字段记录，删用户的写在 `/agentos/manager/delete/{user_id}`，删实例的写在 `/agentos/manager/delete/{user_id}/{inst_id}`，按 `scope` 分派到 `on_revoke` 与新增的 `on_sandbox_delete`，不合法的记录跳过并告警，`sandbox` 记录按键去重。PR5 把 web_proxy 入口接到同一个 gate：被代理的请求和隧道在鉴权后登记，已删除账户的请求不转发（HTTP 403、隧道 1008）；等上游应答、流式写出、隧道转发期间账户被删除时，内容不再交给客户端。后四个 MR（关闭动作、定时任务清理、实例停止、应用装配）尚未实施。
+- 实际实施范围：十个 MR 中的六个。PR1（订阅基础，已合入 develop，squash `10e21cd86`）、PR2（连接索引，已合入）、PR3（Web 入口接线，已合入，squash `43493115f`）、记录契约修订（已合入 develop）、PR5（web_proxy 接线，已合入 develop）与 PR6（关闭动作，本批）。PR3 把 `ConnectionIndex` 接到 Web 入口：`WebChannel` 构造新增 `revocation_gate` 参数（None 即未启用），握手拿到 IAM UUID 后登记（失效账户 1008 拒绝），`dispatch_web_request` 入口复核失效即 FORBIDDEN 拒答，断开时摘除。记录契约修订把已合入的解析和订阅改为定稿契约：四字段记录，删用户的写在 `/agentos/manager/delete/{user_id}`，删实例的写在 `/agentos/manager/delete/{user_id}/{inst_id}`，按 `scope` 分派到 `on_revoke` 与新增的 `on_sandbox_delete`，不合法的记录跳过并告警，`sandbox` 记录按键去重。PR5 把 web_proxy 入口接到同一个 gate：被代理的请求和隧道在鉴权后登记，已删除账户的请求不转发（HTTP 403、隧道 1008）；等上游应答、流式写出、隧道转发期间账户被删除时，内容不再交给客户端。PR6 提供关闭连接的执行器（本批：`auth_revocation/close.py` 与 `jobs.py`）：按索引以 1008 关闭已删除账户的连接，关闭在后台执行，订阅的回调只登记任务。PR4（写出屏障与 TUI）已于 12-22 关闭，不再实施。停止实例的处理器、分发器和路由器方法已随 !951 合入 develop（`auth_revocation/instance_stop.py`、`ManagedRouter.stop_instance`、`stop_user_instances`），订阅的 Watch 传输同时改为 gRPC 优先。PR7 定时任务清理、PR9 应用装配尚未实施；原计划的 PR8 不再单独提交。
 - 契约来源：`2026-12-09 方案文档《用户删除后的登录态吊销与连接注销设计》`（第 5.3 节定义标记结构）。12-15 修订：初版按 `/mindagent/{认证域}/auth/revocations/{事件 ID}` JSON 通知实现；新版方案把标记改为 `/agentos/manager/deleted-user/{username}`，值为纯 UUID，lease 86400 秒，按 username 键、按 UUID 匹配。12-21 定稿：管理面把删用户的记录写在 `/agentos/manager/delete/{user_id}`，删实例的记录写在 `/agentos/manager/delete/{user_id}/{inst_id}`，值为四字段 JSON（`user_id`、`user_name`、`scope`、`agent_type`），`user` 记录租约 86400 秒、`sandbox` 记录租约 600 秒，删除之间互不覆盖；不合法的记录跳过并告警；停止实例不核对归属。同日的第一稿是所有删除共用一个固定键 `/agentos/manager/deletion`，评估并发后果后排除，改为用键的层数区分两种删除（见决策 30）。本文件描述定稿后的现状。
 
 ## 决策归属与关系
@@ -79,6 +80,10 @@ design_note: null
 35. **流式写出和隧道转发逐块复核。** 账户在流或隧道存续期间被删除时，不再把之后的内容交给客户端，流或隧道随之结束；不另发拒绝应答，因为 HTTP 应答头已经发出（12-21，PR5）。
 36. **流式应答在开始之前也复核一次。** 等上游应答期间账户被删除时，流式应答与非流式应答一致：不把 200 的应答头和流交给客户端，改回 403。此前只在流里逐块复核，客户端会先收到 200，再得到一个中途停止的流（12-22，PR5，机器检视意见）。
 37. **认证成功却没有 UUID 的请求，在装配了吊销时被拒绝。** 吊销只能按 IAM UUID 判断，这样的请求无法判断账户是否已删除，此前会被放行且没有日志。现在与 Web 入口一致回 401 并记录警告；没有装配吊销（gate 为 None）时保持原来的行为（12-22，PR5，机器检视意见）。
+38. **关闭连接是一个独立的执行器，不放进连接索引。** 索引只记录连接属于哪个账户，不执行动作；`close.py` 按索引取出连接后逐个关闭，每个连接最多等 5 秒，失败或超时只记警告，不影响其余连接，也不改变已经生效的失效标记。回调交给订阅的时机在装配批（12-21，PR6）。
+39. **关闭连接在后台执行，回调只登记任务。** 第一稿让订阅的 `on_revoke` 回调自己执行关闭循环，并用“每个连接最多 5 秒，远小于订阅 15 秒的消息等待超时”说明它不会拖住订阅。这只对一个连接成立：一个账户有多个连接都卡住时，总耗时是连接数乘以 5 秒，会超过看门狗的超时，订阅因此暂停并重新开始一轮，这个账户剩下的连接不再关闭；其他账户的记录也要等它关完才被处理。关闭要等待网络，不应放在订阅串行应用记录的位置。现在 `ConnectionCloser(index)` 的 `on_revoke` 只把记录里的账户交给 `BackgroundJobs` 并立即返回，关闭在该账户的后台任务里进行（12-22，PR6，检视意见）。
+40. **后台任务按键合并并限制并发。** 新增 `jobs.py` 的 `BackgroundJobs(work, concurrency=4)`，各清理动作各用一个实例。同一个键同时只运行一个任务，运行期间再次登记这个键，只在它结束后再执行一次：重复到达的记录不会让任务堆积，运行期间到达的请求也不会丢失。同时运行的任务不超过 4 个，超出的按登记顺序等待；一个任务失败只记录错误日志。任务由装配方持有：`drain()` 等待它们结束，`aclose()` 放弃尚未结束的任务。订阅暂停或重连不取消已登记的任务（12-22，PR6，检视意见）。
+41. **“关闭的连接数”指关闭方法正常返回的连接数。** 它不等于客户端实际收到的关闭帧数：Web 入口登记的适配器在连接已经关闭、或发送关闭帧失败时也正常返回。日志 `revocation.closed` 的字段因此由 `closed` 改名为 `close_returned`，函数说明写明了这一点（12-22，PR6，检视意见）。
 
 ## 与设计的偏差
 
@@ -92,6 +97,8 @@ design_note: null
 
 | 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 / 记录链接 | 实际结果 | 未覆盖项 / 失败原因 |
 | --- | --- | --- | --- | --- |
+| 2026-12-22 / PR6 检视修复（关闭改为后台执行） | 分支 `feature/user-revocation-close`，变基到 develop `e02d2b4a7`（PR5 合入后）；连接与订阅为替身 | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_close.py tests/unit_tests/extensions/test_agentos_auth_revocation_jobs.py --no-cov -q -p no:cacheprovider` | 通过 24 项：关闭执行器 13 项，后台任务 11 项。关闭执行器新增 7 项：回调在慢连接关闭之前返回、连接由后台任务关闭、运行期间再次到达的记录让该账户再关闭一次、`drain` 等待慢连接直到它的超时、`aclose` 不等超时就放弃、再次运行时关闭仍登记着的连接、用真实的订阅和关闭执行器复现检视意见里的场景（一个账户的 5 条连接各用 0.4 秒关闭，另一个账户的记录紧随其后：后者的连接在 1 秒内关闭，订阅保持就绪，前者的 5 条连接全部关闭；把关闭放回回调里执行时该用例失败）；去掉 2 项：“关闭时限小于订阅的等待上限”（关闭已不在回调里执行，这个比较不再有意义）和“重复关闭无害”（由“再次运行时关闭仍登记着的连接”取代）。后台任务 11 项：登记后立即返回、等待全部结束、同一个键同时只运行一个任务、多次再次登记只再执行一次、任务结束后再次登记会开始新任务、不同键互不等待、并发上限为 2 时同时运行的不超过 2 个、默认并发数为正、并发数必须为正、失败被记录且不影响其他任务、关闭后不再接受任务 | 没有经过真实入口的连接对象；关闭没有总时限，一个账户的连接很多且都卡住时，该账户的任务会持续较久 |
+| 2026-12-21 / PR6 关闭执行器 | 分支 `feature/user-revocation-close`，基于记录契约修订分支；连接与订阅为替身 | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_close.py --no-cov -q -p no:cacheprovider` | 通过 9 项：全部连接以 1008 关闭、其他账户不受影响、UUID 大小写无关、没有关闭方法的登记对象被跳过、关闭失败与关闭卡住都不影响其余连接、重复关闭无害、回调按记录里的账户关闭、超时上限小于订阅的等待上限。吊销相关单测合计 140 项通过 | 没有经过真实入口的连接对象；装配后的端到端行为在装配批验证 |
 | 2026-12-21 / 记录改为两层键 | 分支 `feature/user-revocation-mark-contract`，基于 develop `40f23a8a8`；etcd 为替身 | 对吊销相关的六个测试文件逐个运行 `.venv/bin/python -m pytest <文件> --no-cov -q -p no:cacheprovider` | 通过 168 项：记录解析 61 项，订阅 49 项，连接索引 10 项，Watch 流 33 项，回环 HTTP 6 项，Web 入口 9 项。覆盖键的两种形态、键与值在账户和 scope 上一致、多条记录的快照、`sandbox` 记录按键去重与遗忘、同一个键再次写入时重新应用，以及快照记录很多时订阅不再误判停滞（去掉修正后该用例失败） | 真实 etcd 未执行 |
 | 2026-12-21 / 记录改为两层键的全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 10009 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`，用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`。该文件和被测代码与 develop 一致（在不含本批改动的另一个工作区里单独运行同样失败），与本批改动无关 |
 | 2026-12-21 / 记录改为两层键的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
@@ -99,7 +106,7 @@ design_note: null
 | 2026-12-21 / PR5 web_proxy 接线 | 分支 `feature/user-revocation-web-proxy`，基于 develop `40f23a8a8`（PR3 合入后）；IAM 客户端、上游、gate 与 WebSocket 均为替身，不监听端口 | `.venv/bin/python -m pytest tests/unit_tests/channel/test_web_proxy_revocation_gate.py tests/unit_tests/channel/test_web_proxy_refresh_lock_release.py --no-cov -q -p no:cacheprovider` | 新增 12 项全部通过：IAM 开启时认证返回 UUID、关闭时为空；已删除账户的 HTTP 请求回 403 且不解析沙箱，隧道以 1008 关闭且不建立；未失效请求与隧道在结束后释放登记；等待上游应答期间失效时不交付应答；流与隧道在失效后停止；流式响应在流结束时才释放登记。刷新锁用例 3 项通过 | 真实 IAM、真实上游未执行；真实 etcd 未执行 |
 | 2026-12-21 / PR5 全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 9987 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`：用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`（`Errno 49`）。其中认证函数完整返回值的 3 处断言已随返回值的变化更新 |
 | 2026-12-21 / PR5 的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
-| 2026-12-21 / 记录契约修订的第一稿（所有删除共用一个键，已被下一行取代） | 分支 `feature/user-revocation-mark-contract`，基于 develop `40f23a8a8`（PR3 合入后）；etcd 为替身 | 对吊销相关的六个测试文件逐个运行 `.venv/bin/python -m pytest <文件> --no-cov -q -p no:cacheprovider` | 通过 146 项：记录解析 44 项，订阅 44 项，连接索引 10 项，Watch 流 33 项，回环 HTTP 6 项，Web 入口 9 项。覆盖固定键与四个字段的校验、不合法的记录跳过后订阅保持就绪、`sandbox` 记录不吊销账户、同一修订号只应用一次、更新的记录再次应用。ruff 在同一范围内由 166 项降到 154 项，没有新增 | 真实 etcd 未执行 |
+| 2026-12-21 / 记录契约修订的第一稿（所有删除共用一个键，已被上面「记录改为两层键」的各行取代） | 分支 `feature/user-revocation-mark-contract`，基于 develop `40f23a8a8`（PR3 合入后）；etcd 为替身 | 对吊销相关的六个测试文件逐个运行 `.venv/bin/python -m pytest <文件> --no-cov -q -p no:cacheprovider` | 通过 146 项：记录解析 44 项，订阅 44 项，连接索引 10 项，Watch 流 33 项，回环 HTTP 6 项，Web 入口 9 项。覆盖固定键与四个字段的校验、不合法的记录跳过后订阅保持就绪、`sandbox` 记录不吊销账户、同一修订号只应用一次、更新的记录再次应用。ruff 在同一范围内由 166 项降到 154 项，没有新增 | 真实 etcd 未执行 |
 | 2026-12-21 / 记录契约修订的全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth tests/unit -q --no-cov -p no:cacheprovider` | 通过 9987 项，跳过 18 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`：用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`（`Errno 49`）。该文件和被测代码与 develop 一致，与本批改动无关 |
 | 2026-12-21 / 记录契约修订的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 297 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行（无法绑定 `127.0.0.2`） |
 | 2026-12-15 / 契约修订后的用例 | 分支 `feature/user-revocation-subscription`，基于 develop `3208ebb8c`；Python 3.11.14、aiohttp 3.14.5、httpx 0.28.1；etcd 为替身 | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_event.py tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py tests/unit_tests/extensions/test_agentos_auth_revocation_service.py tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py --no-cov` | 通过 111 项：标记解析 27 项，Watch 流 35 项，订阅 43 项，回环 HTTP 6 项 | 真实 etcd 未执行 |
@@ -127,17 +134,17 @@ design_note: null
 
 ## 验证结论
 
-- 已证明范围：删除记录（键的两种形态、键与值在账户和 scope 上一致、四个字段、UUID 与 scope 取值）的校验，不合法记录的跳过，`user` 与 `sandbox` 两种记录的分派、多条记录的快照和 `sandbox` 记录的按键去重；Watch 流对订阅确认、变更、进度、取消和压缩的识别，以及无法解析的内容被拒绝；订阅的状态转移、代次、活性检测、暂停和恢复；失效标记的保留和引用；在真实的 HTTP 栈上进度请求与订阅请求位于同一个请求；非 200 应答读错误体失败时不泄漏连接并换端点重试；`kv_client` 与 `endpoints` 不一致时立即报错；Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路；web_proxy 入口的鉴权后登记、转发前拒绝、HTTP 应答与流式复核、隧道转发复核与摘除。
-- 未覆盖或未通过的承诺：没有在真实 etcd 上运行。写出屏障与 TUI 入口的检查（PR4，另行提交）、连接关闭、实例停止和定时任务移除（PR6–PR9）没有实现，也没有验证；已删除账户在删除前建立的流和隧道被结束时没有明确的关闭码（PR6）；`on_revoke` 与 `on_sandbox_delete` 的生产调用方尚未接入。
-- 可支持的交付判断：前五批的范围（I-01、Web 入口与 web_proxy 入口接线）已经实现并经过替身验证，可以作为写出屏障与清理接线的基础。默认关闭下不改变现有行为。
+- 已证明范围：删除记录（键的两种形态、键与值在账户和 scope 上一致、四个字段、UUID 与 scope 取值）的校验，不合法记录的跳过，`user` 与 `sandbox` 两种记录的分派、多条记录的快照和 `sandbox` 记录的按键去重；Watch 流对订阅确认、变更、进度、取消和压缩的识别，以及无法解析的内容被拒绝；订阅的状态转移、代次、活性检测、暂停和恢复；失效标记的保留和引用；在真实的 HTTP 栈上进度请求与订阅请求位于同一个请求；非 200 应答读错误体失败时不泄漏连接并换端点重试；`kv_client` 与 `endpoints` 不一致时立即报错；Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路；web_proxy 入口的鉴权后登记、转发前拒绝、HTTP 应答与流式复核、隧道转发复核与摘除；关闭执行器按索引以 1008 关闭已删除账户的连接，失败与超时不影响其余连接。
+- 未覆盖或未通过的承诺：没有在真实 etcd 上运行。定时任务移除（PR7）没有实现；停止实例的处理器和分发器已随 !951 合入，但没有在本批验证，也没有装配；写出前检查与 TUI 接线（原 PR4）已关闭，不再实施，Web 入口因此没有写出前的检查；关闭连接的执行器已实现，但回调要到装配批才交给订阅，存量连接与在途的流、隧道目前仍不会被主动关闭；`on_revoke` 与 `on_sandbox_delete` 的生产调用方尚未接入。
+- 可支持的交付判断：前六批的范围（I-01、Web 入口与 web_proxy 入口接线、关闭连接的执行器）已经实现并经过替身验证，可以作为清理接线的基础。默认关闭下不改变现有行为。
 
 ### 覆盖与资料同步
 
 - 已盘点：与通知订阅相关的现有代码，包括 `common/etcd/client.py`、registry watcher、config updater、Web 和 TUI 的握手入口。
 - 已理解：etcd JSON 网关的 Watch 用法和进度请求的规则，依据是两版源码。
 - 已检视：本批新增的四个源文件和四个测试文件；12-15 复核了检视意见两条（session 泄漏与端点一致性）并修复。
-- 已更新：spec `S_02_auth_revocation_subscription` 随 12-15 与 12-21 两次契约修订同步；设计文档 5.2、6.1 与验证表同步到定稿契约和两层键方案；PR5 增加 4.2e（web_proxy 入口接线）。
-- 明确排除：写出屏障与 TUI 入口的检查（PR4）、关闭连接（PR6）、移除定时任务（PR7）、按记录停止实例（PR8）。
+- 已更新：spec `S_02_auth_revocation_subscription` 随 12-15 与 12-21 两次契约修订同步；设计文档 5.2、6.1 与验证表同步到定稿契约和两层键方案；PR5 增加 4.2e（web_proxy 入口接线）；PR6 增加 4.2f（关闭执行器与后台任务）。
+- 明确排除：移除定时任务（PR7）；按记录停止实例已随 !951 合入，不在本批范围。写出屏障与 TUI 入口的检查（原 PR4）已关闭，不再实施。
 
 ## 已知遗留
 
@@ -145,15 +152,15 @@ design_note: null
 | --- | --- | --- | --- |
 | 没有在真实 etcd 上运行 | 开发环境没有 etcd | 与真实 etcd 的差异只能由实际运行发现 | 在有 etcd 的环境验证进度请求与修订号顺序 |
 | PR2 连接索引 | 已实现并合入：`ConnectionIndex`（register/unregister/connections/user_ids），登记时 retain、摘除时 release，失效账户拒绝登记且不留引用 | 已由 PR3 接入 Web 入口 | 已闭合 |
-| PR3 Web 入口接线 | 已实现：`WebChannel` 构造注入 `revocation_gate`（None 旁路），握手登记/1008 拒绝，`dispatch_web_request` 复核 FORBIDDEN，断开摘除；UUID 存连接属性，路由身份不变 | `revocation_gate` 尚无生产装配方（PR9 前默认 None，行为与未引入一致）；失效连接不会被主动关闭（PR6） | PR4 起接入写出屏障；PR6 关闭动作 |
-| PR4 写出屏障与 TUI | 另行提交 | Web 与 TUI 入口尚无写出检查 | 设计 6.1 |
+| PR3 Web 入口接线 | 已实现：`WebChannel` 构造注入 `revocation_gate`（None 旁路），握手登记/1008 拒绝，`dispatch_web_request` 复核 FORBIDDEN，断开摘除；UUID 存连接属性，路由身份不变 | `revocation_gate` 尚无生产装配方（PR9 前默认 None，行为与未引入一致）；失效连接要到装配后才会被主动关闭（PR6） | PR6 关闭动作；装配批 |
+| PR4 写出屏障与 TUI | 已关闭（12-22），不再实施：一体机不向用户提供 TUI 和 ACP 入口；WebSocket 连接在账户失效后由 PR6 关闭，关闭之后不再有写出 | Web 入口没有写出前的检查：账户失效之后、连接关闭之前，已在执行的请求产生的流仍会写出 | 已闭合。如需拦住这段写出，在 `base_ws_channel.py` 写出前复核失效 |
 | PR5 web_proxy | 已实现：鉴权后登记、转发前复核、HTTP 应答与流式复核、隧道转发复核与摘除；`revocation_gate` 默认 None 即旁路 | 已删除账户在删除前建立的流和隧道会被结束，但不会收到明确的关闭码 | PR6 关闭动作 |
-| PR6 关闭动作 | 尚未实现 | `on_revoke` 仍为空操作 | 设计 6.1。1008 关闭、幂等合并 |
+| PR6 关闭动作 | 已实现：`close.py` 按索引以 1008 关闭已删除账户的连接，失败与超时不影响其余连接；`ConnectionCloser` 把关闭交给 `BackgroundJobs` 在后台执行，回调立即返回 | 回调还没有交给订阅（装配批），目前 `on_revoke` 仍为空操作 | PR9 装配时把 `ConnectionCloser(index).on_revoke` 交给订阅；停机时先停订阅，再调用 `drain()` 或 `aclose()` |
 | PR7 定时任务清理 | 尚未实现 | 定时任务不被清理 | 设计 6.1。按归属删除 + 取消在途 |
-| PR8 实例停止 | 尚未实现：`on_sandbox_delete` 与 `on_revoke` 没有生产调用方 | 托管实例不被停止 | 设计 6.1。`sandbox` 记录停止对应类型，`user` 记录停止全部类型；不核对归属；失败 3 次重试后告警；重复停止同一沙箱须无害 |
+| 实例停止（原 PR8） | 已由 !951 提供：`auth_revocation/instance_stop.py` 的处理器和分发器，`ManagedRouter.stop_instance`、`stop_user_instances`；尚未装配，`on_revoke` 的这一部分与 `on_sandbox_delete` 仍为空操作 | 收到记录后托管实例不会被停止 | PR9 装配时把处理器交给订阅；在真实环境验证 |
 | PR9 应用装配 | 尚未实现 | 订阅没有启动，闸门没有接到任何入口 | 设计 6.1。装配与启用条件、暂停 30 秒后 1013/503 |
 | 请求或响应经过会缓存整个请求体的中间件时，Watch 无法工作 | 已知限制 | 这类部署下订阅无法建立，会一直处于暂停 | 部署时确认 Gateway 到 etcd 之间没有这样的中间件 |
 | 所有删除共用一个键 | 已闭合：12-21 改为删用户和删实例的记录分在两层的键上（决策 30） | 新的删除不再替换别的删除的记录 | 已闭合 |
 | 键的租约随最后一次写入变化 | 已闭合：每条记录自带租约，互不影响 | 无 | 已闭合 |
 | 进程离线超过记录的租期 | 记录带租约，etcd 不长期保留 | 离线或订阅暂停超过租期（`user` 记录 24 小时、`sandbox` 记录 10 分钟）时，这段时间的记录已经过期，恢复后读不到；被删除用户的定时任务和实例可能残留 | 契约由管理面与 Gateway 双方约定；需要更长的窗口时调整租约 |
-| 记录串行处理，被打断的那一条不会补做 | 订阅以快照为准恢复；失效标记一旦生效，同一账户的 `on_revoke` 不再触发 | 回调超过 15 秒时订阅暂停并从新的快照开始；排在后面的记录仍会被应用，但被打断的这一条（例如尚未关闭的连接）在这个进程里不再执行。账户保持失效，写出仍被拦住 | 如需补做，要为未完成的清理增加有次数上限的重试：无条件重试会让一直失败的清理把订阅反复暂停。PR6–PR8 把耗时的操作放到后台执行，并用告警报告结果 |
+| 记录串行处理，被打断的那一条不会补做 | 订阅以快照为准恢复；失效标记一旦生效，同一账户的 `on_revoke` 不再触发 | 回调超过 15 秒时订阅暂停并从新的快照开始；排在后面的记录仍会被应用，但被打断的这一条里，回调尚未登记的部分在这个进程里不再执行。账户保持失效，写出仍被拦住。PR6 起回调只登记后台任务并立即返回，已登记的任务不随订阅暂停而取消 | 如需补做，要为未完成的清理增加有次数上限的重试：无条件重试会让一直失败的清理反复执行。PR6–PR8 把耗时的操作放到后台执行，并用告警报告结果 |
