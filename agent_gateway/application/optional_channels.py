@@ -11,7 +11,6 @@ from collections.abc import Awaitable, Callable
 import logging
 import math
 import os
-import ssl
 import time
 from typing import Any
 
@@ -23,6 +22,7 @@ from agent_gateway.application.channel_runtime import (
     LifecycleState,
     adapter_for_inbound,
 )
+from agent_gateway.application.web_proxy_mount import WebProxyMount
 from agent_gateway.channel_manager.base import ChannelType
 from agent_gateway.channel_manager.catalog import (
     DEFAULT_CHANNEL_MOUNT,
@@ -418,10 +418,11 @@ async def _create_dingtalk_channel(settings: dict):
 
 
 class OptionalChannels:
-    """Keep optional channel instances, config work, and shutdown ownership together.
+    """Own channel runtime records, config reconcile and deferred mount retries.
 
-    The single host calls the three stop stages around its existing Web/TUI
-    shutdown. Web proxy resources remain owned and closed by WebChannel.
+    The single host drives mount/unmount stages around its existing Web/TUI
+    shutdown order. Web Proxy is expressed by WebProxyMount (registered=False)
+    and its final port cleanup remains owned by WebChannel.
     """
 
     def __init__(
@@ -446,6 +447,11 @@ class OptionalChannels:
         self._im_outbound = im_outbound
         self._agent_server_ext = agent_server_ext
         self._web_channel = web_channel
+        self._web_proxy_mount = WebProxyMount(
+            web_channel=web_channel,
+            agent_server_ext=agent_server_ext,
+            deployment_profile=deployment_profile,
+        )
         self._initial_channels_conf = initial_channels_conf
         self._homepage_request_dispatched = homepage_request_dispatched
         self._schedule_agent_prewarm_sync = schedule_agent_prewarm_sync
@@ -486,6 +492,9 @@ class OptionalChannels:
             ChannelType.XIAOYI.value: self._post_reconcile_xiaoyi,
             ChannelType.WELINK.value: self._post_reconcile_welink,
             ChannelType.SSH.value: self._post_reconcile_ssh,
+        }
+        self._family_stop_hooks: dict[str, Callable[[], Awaitable[None]]] = {
+            ChannelType.WELINK.value: self._stop_welink_reader,
         }
         self._start_failed_hooks: dict[str, Callable[[BaseException], None]] = {
             ChannelType.SSH.value: self._on_start_failed_ssh,
@@ -827,10 +836,10 @@ class OptionalChannels:
         self._cleanup_runtime(rt)
         rt.state = LifecycleState.STOPPED
 
-    async def _stop_family_runtimes(self, family: str) -> None:
-        """停止并移除一族运行记录。"""
+    async def _stop_family_runtimes(self, family: str, *, background_wait: bool | None = None) -> None:
+        """停止并移除一族运行记录；background_wait=None 时按目录停止声明选择。"""
         for key in self._family_runtime_keys(family):
-            await self._stop_runtime(key)
+            await self._stop_runtime(key, background_wait=background_wait)
 
     # ---- 单实例 IM 族的期望描述与惰性构造 ----
 
@@ -1227,120 +1236,9 @@ class OptionalChannels:
                 await runtime.reconcile_reader(settings)
 
     async def _apply_web_proxy_section(self, *, force: bool = False) -> None:
-        """按锁内读取的最新 Web Proxy 配置段重建，锁覆盖整个释放与重建过程。"""
-        from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import WebProxyChannelConfig
-        from agent_gateway.common.config import get_config
-
         async with self._family_locks[ChannelType.WEB_PROXY.value]:
-            web_proxy_conf = self._channel_manager.get_conf_section(ChannelType.WEB_PROXY.value)
-            await self._release_web_proxy_runtime()
-            if not isinstance(web_proxy_conf, dict):
-                logger.info("[App] channels.web_proxy missing or invalid, web proxy disabled")
-                return
-            enabled, reason = _is_channel_enabled(web_proxy_conf, [])
-            full_cfg = get_config()
-            client_type = self._deployment_profile.agent_client_type
-            wp_config = WebProxyChannelConfig.from_dict(web_proxy_conf)
-            if not enabled:
-                logger.info("[App] channels.web_proxy.%s, web proxy disabled", reason or "enabled=false")
-                return
-            if client_type != "agentos_router":
-                logger.warning(
-                    "[App] channels.web_proxy.enabled=true but gateway.agent_client.type=%s "
-                    "(require agentos_router); web proxy will not start",
-                    client_type,
-                )
-                return
-            web_resolver = getattr(self._agent_server_ext, "resolve_web_endpoint", None)
-            if not callable(web_resolver):
-                logger.warning(
-                    "[App] channels.web_proxy.enabled=true but agent_server_ext has no "
-                    "resolve_web_endpoint; web proxy will not start"
-                )
-                return
-            await self._start_web_proxy_runtime(wp_config, full_cfg, web_resolver)
-
-    async def _release_web_proxy_runtime(self) -> None:
-        """先复位 Web Proxy 状态，再拆旧 watcher/manager，避免拆除窗口内继续接流量。"""
-        self._web_channel.web_proxy_enabled = False
-        self._web_channel.web_proxy_auth_enabled = True
-        self._web_channel.web_resolver = None
-        self._web_channel.web_runtime_release = None
-        self._web_channel.web_proxy_ssl_context = None
-        previous_watcher = getattr(self._web_channel, "web_registry_watcher", None)
-        if previous_watcher is not None:
-            await previous_watcher.stop()
-            self._web_channel.web_registry_watcher = None
-        # 旧 manager 不置空：最终 close_all 仍由 WebChannel.stop() 负责。
-        previous_manager = getattr(self._web_channel, "web_port_manager", None)
-        if previous_manager is not None:
-            await previous_manager.close_all()
-
-    async def _start_web_proxy_runtime(self, wp_config: Any, full_cfg: Any, web_resolver: Any) -> None:
-        """绑定 resolver/release/ssl 后先启 manager，再由 registry watcher 驱动监听。"""
-        from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import WebPortManager
-
-        web_release = getattr(self._agent_server_ext, "release_web_endpoint", None)
-        token_resolver = getattr(self._agent_server_ext, "acquire_web_endpoint", None)
-
-        self._web_channel.web_proxy_enabled = wp_config.enabled
-        self._web_channel.web_proxy_auth_enabled = wp_config.auth_enabled
-        self._web_channel.web_proxy_config = wp_config
-        self._web_channel.web_resolver = (
-            token_resolver if callable(token_resolver)
-            else self._build_held_web_resolver(web_resolver)
-        )
-        self._web_channel.web_runtime_release = web_release if callable(web_release) else None
-        upstream_ssl = getattr(self._agent_server_ext, "web_ssl_context", None)
-        self._web_channel.web_proxy_ssl_context = (
-            upstream_ssl if isinstance(upstream_ssl, ssl.SSLContext) else None
-        )
-        manager = WebPortManager(self._web_channel, wp_config)
-        self._web_channel.web_port_manager = manager
-        manager.start()
-        # 保持原有失败顺序：watcher/cron 依赖缺失时 manager 已启动，不得前移这两处导入。
-        from agent_gateway.runtime.cron.factory import (
-            load_cron_store_settings,
-        )
-        from agent_gateway.extensions.agentos.registry_watcher.service import (
-            RegistryWatcherService,
-        )
-
-        endpoints = list(load_cron_store_settings(full_cfg).endpoints)
-        watcher = RegistryWatcherService(
-            etcd_endpoints=endpoints,
-            on_desired=manager.reconcile,
-        )
-        self._web_channel.web_registry_watcher = watcher
-        await watcher.start()
-        logger.info(
-            "[App] 3rd-agent web proxy: listeners driven by registry_watcher "
-            "(listen %s, auth=%s, etcd=%s)",
-            wp_config.listen_host,
-            "on" if wp_config.auth_enabled else "off",
-            "on" if watcher.enabled else "off",
-        )
-
-    def _build_held_web_resolver(self, resolve: Any) -> Callable[..., Any]:
-        """无 acquire_web_endpoint 时回退到 resolve_web_endpoint，并持有 sandbox 租约。"""
-        async def _held_web_resolver(
-            user_id: str,
-            agent_type: str,
-            protocol: str,
-            *,
-            trace_id: str | None = None,
-            _resolve=resolve,
-        ) -> str | None:
-            from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_listen import (
-                _resolver_trace_kwargs,
-            )
-            return await _resolve(
-                user_id, agent_type, protocol,
-                acquire=True,
-                **_resolver_trace_kwargs(_resolve, trace_id or ""),
-            )
-
-        return _held_web_resolver
+            section = self._channel_manager.get_conf_section(ChannelType.WEB_PROXY.value)
+            await self._web_proxy_mount.reconcile(section, force=force)
 
     async def _apply_family_section(self, family: str, *, force: bool = False) -> None:
         applier = self._family_appliers.get(family)
@@ -1514,56 +1412,21 @@ class OptionalChannels:
                 pass
         await self._stop_runtime(ChannelKey(ChannelType.A2A.value, _DEFAULT_INSTANCE))
 
-    @staticmethod
-    async def _await_channel_task_stopped(task, channel_name: str) -> None:
-        """Cancel a channel task and wait for it; a failed start must not break shutdown.
-
-        The task may have ended with an exception long before shutdown (bad
-        credentials, unreachable platform). That failure was logged when it
-        happened; re-raising it here would skip the remaining channels,
-        ``services.stop()`` and a requested restart, and turn a clean stop into
-        a crash exit.
-        """
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-        except Exception as e:  # noqa: BLE001 - optional channel isolation
-            logger.warning(
-                "[App] ignored exception while waiting for %s channel task: %s",
-                channel_name,
-                e,
-            )
-
-    async def stop_channels(self) -> None:
-        """Stop optional channels after Web, retaining the original order."""
-        if self._channels_stopped:
-            return
-        for family in (
-            ChannelType.FEISHU.value, ChannelType.FEISHU_ENTERPRISE.value, ChannelType.XIAOYI.value,
-        ):
-            await self._stop_family_runtimes(family)
-        # 先停 WeLink 共享 reader，再由公共流程停止 Channel 实例。
+    async def _stop_welink_reader(self) -> None:
         if self._welink_runtime_instance is not None:
             await self._welink_runtime_instance.stop()
-        for _cid in (ChannelType.FEISHU.value, ChannelType.XIAOYI.value):
-            for ch in self._channel_manager.pop_channels_by_id(_cid):
-                task = getattr(ch, "start_task", None)
-                if task is not None:
-                    await self._await_channel_task_stopped(task, _cid)
-                await ch.stop()
-        # dingtalk/welink 均已由统一生命周期持有，需完整停止。
-        # DingTalk 关闭沿用原顺序：先等待启动任务结束，再调用 stop()，避免与 start 收尾竞争。
-        for key in self._family_runtime_keys(ChannelType.DINGTALK.value):
-            await self._stop_runtime(key, background_wait=False)
-        await self._stop_family_runtimes(ChannelType.WELINK.value)
-        for family in (
-            ChannelType.TELEGRAM.value, ChannelType.DISCORD.value, ChannelType.SLACK.value,
-            ChannelType.WHATSAPP.value, ChannelType.WECOM.value, ChannelType.WECHAT.value,
-        ):
-            await self._stop_family_runtimes(family)
-        await self._stop_family_runtimes(ChannelType.SSH.value)
+
+    async def stop_channels(self) -> None:
+        """统一由运行记录前台停止配置驱动族；族级共享资源按声明先停。"""
+        if self._channels_stopped:
+            return
+        for descriptor in iter_descriptors():
+            family = descriptor.family
+            if family not in self._spec_builders:
+                continue
+            if descriptor.mount.stop_family_first and family in self._family_stop_hooks:
+                await self._family_stop_hooks[family]()
+            await self._stop_family_runtimes(family, background_wait=False)
 
         waiters = tuple(self._background_stop_tasks)
         if waiters:

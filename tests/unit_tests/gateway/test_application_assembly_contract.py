@@ -51,7 +51,10 @@ def test_deployment_business_policies(mode, shared, managed, owns_config):
     assert select_harmonyos_local_execution(profile) is shared
 
 
-@pytest.mark.parametrize('module', ['services', 'web', 'tui_acp', 'single', 'config_saved_effects'])
+@pytest.mark.parametrize('module', [
+    'services', 'web', 'tui_acp', 'single', 'config_saved_effects',
+    'channel_mount', 'web_proxy_mount',
+])
 def test_application_import_does_not_initialize_entrypoint(tmp_path: Path, module: str) -> None:
     env = os.environ.copy()
     for key, suffix in [('JIUWENSWARM_HOME', 'home'), ('JIUWENSWARM_DATA_DIR', 'data'), ('AGENTOS_GATEWAY_LOG_DIR', 'logs')]:

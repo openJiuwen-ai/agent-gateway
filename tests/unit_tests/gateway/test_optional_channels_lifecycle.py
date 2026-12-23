@@ -19,20 +19,18 @@ from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.routing.keys import ChannelKey
 
 
-def _owner(manager=None, homepage=None, initial=None):
+def _owner(manager=None, homepage=None, initial=None, web_channel=None):
     from agent_gateway.application.optional_channels import OptionalChannels
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     manager = manager if manager is not None else ChannelManager(SimpleNamespace())
-    if not hasattr(manager, 'pop_channels_by_id'):
-        manager.pop_channels_by_id = Mock(return_value=[])
     owner = OptionalChannels(
         channel_manager=manager,
         message_handler=SimpleNamespace(handle_persistent_welink_event=AsyncMock()),
         im_inbound=object(),
         im_outbound=object(),
         agent_server_ext=SimpleNamespace(set_key_issuer=Mock()),
-        web_channel=SimpleNamespace(),
+        web_channel=web_channel if web_channel is not None else SimpleNamespace(),
         initial_channels_conf=initial or {},
         homepage_request_dispatched=homepage or asyncio.Event(),
         schedule_agent_prewarm_sync=Mock(),
@@ -375,6 +373,95 @@ async def test_shutdown_cancels_configuration_and_joins_background_stop(monkeypa
     assert not owner._background_stop_tasks
     assert finished.is_set()
     channel.stop.assert_awaited_once()
+
+
+async def test_stop_channels_uses_runtime_records_and_declared_family_stop_order():
+    from agent_gateway.application.channel_runtime import ChannelRuntime
+    from agent_gateway.routing.keys import ChannelKey
+
+    owner, manager = _owner()
+    manager.pop_channels_by_id = Mock(side_effect=AssertionError('legacy pop stop path used'))
+    events = []
+    owner._welink_runtime_instance = SimpleNamespace(
+        stop=AsyncMock(side_effect=lambda: events.append('reader.stop')),
+    )
+    instance = SimpleNamespace(
+        channel_id='welink', on_message=Mock(),
+        stop=AsyncMock(side_effect=lambda: events.append('instance.stop')),
+    )
+    key = ChannelKey('welink', 'default')
+    owner._runtimes[key] = ChannelRuntime(
+        key=key, descriptor=None, desired={}, channel=instance, start_task=None,
+    )
+    orphan = SimpleNamespace(channel_id='feishu', stop=AsyncMock(), start_task=None)
+    manager.register_external_channel(ChannelKey('feishu', 'orphan'), orphan)
+
+    await owner.stop_channels()
+
+    assert events == ['reader.stop', 'instance.stop']
+    assert owner._runtimes == {}
+    manager.pop_channels_by_id.assert_not_called()
+    orphan.stop.assert_not_awaited()
+    await _close(owner)
+
+
+async def test_web_proxy_mount_tracks_lifecycle_record_without_channel_registration(monkeypatch):
+    from dataclasses import replace
+
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.application.web_proxy_mount import WebProxyMount
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
+    from agent_gateway.common import config
+    from agent_gateway.extensions.agentos.registry_watcher import service
+    from agent_gateway.routing.keys import ChannelKey
+    from agent_gateway.runtime.cron import factory
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
+
+    monkeypatch.setattr(config, 'get_config', lambda: {})
+    monkeypatch.setattr(factory, 'load_cron_store_settings',
+                       lambda cfg: SimpleNamespace(endpoints=['http://etcd:2379']))
+
+    class Manager:
+        def __init__(self, channel, cfg):
+            self.closed = 0
+
+        def start(self):
+            pass
+
+        async def reconcile(self, desired):
+            pass
+
+        async def close_all(self):
+            self.closed += 1
+
+    class Watcher:
+        def __init__(self, *, etcd_endpoints, on_desired):
+            self.enabled = True
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(web_proxy_listen, 'WebPortManager', Manager)
+    monkeypatch.setattr(service, 'RegistryWatcherService', Watcher)
+    profile = replace(resolve_deployment_profile(), agent_client_type='agentos_router')
+    web = SimpleNamespace()
+    mount = WebProxyMount(
+        web_channel=web,
+        agent_server_ext=SimpleNamespace(resolve_web_endpoint=AsyncMock()),
+        deployment_profile=profile,
+    )
+    key = ChannelKey('web_proxy', 'default')
+
+    await mount.reconcile({'enabled': False})
+    assert mount.runtime.state is LifecycleState.STOPPED and mount.runtime.effective == {'enabled': False}
+    await mount.reconcile({'enabled': True})
+    assert mount.runtime.state is LifecycleState.RUNNING and web.web_proxy_enabled is True
+    assert mount.runtime.key == key
+    assert ChannelManager(SimpleNamespace()).get_by_key(key) is None
+    await mount._release()
 
 
 async def test_dingtalk_shutdown_waits_for_start_task_before_stop(monkeypatch):
@@ -2389,9 +2476,8 @@ async def test_web_proxy_reconfiguration_closes_old_resources_and_preserves_web_
     watcher_factory = Mock(side_effect=lambda **values: SimpleNamespace(start=AsyncMock(), stop=AsyncMock(), enabled=True))
     monkeypatch.setattr(web_proxy_listen, 'WebPortManager', manager_factory)
     monkeypatch.setattr(service, 'RegistryWatcherService', watcher_factory)
-    owner, manager = _owner()
     web = WebChannel(WebChannelConfig(host='127.0.0.1', port=0), _DummyBus())
-    owner._web_channel = web
+    owner, manager = _owner(web_channel=web)
     owner._agent_server_ext.resolve_web_endpoint = AsyncMock(return_value='http://127.0.0.1:1')
     owner._agent_server_ext.release_web_endpoint = AsyncMock()
     try:
