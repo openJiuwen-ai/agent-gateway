@@ -133,6 +133,44 @@ async def test_static_cancel_override_keeps_native_verdict(monkeypatch):
     assert original.params == {"run_id": "run", "reason": "stop"}
 
 
+async def test_static_takeover_backfills_target_request_id(monkeypatch):
+    from agent_gateway.southbound.orchestration.static import client as client_module
+
+    client = object.__new__(client_module.StaticAgentClient)
+    client._send_fixed_request = AsyncMock(side_effect=AssertionError("native cancel"))
+
+    async def invoke(name, value, native):
+        return CancelNotFound("run")
+
+    monkeypatch.setattr(business_runtime, "invoke_business", invoke)
+    current = replace(envelope(), params={
+        "run_id": "run", "reason": "stop", "target_request_id": "req-7",
+    })
+    response = await client._send_request_native(current)
+    assert response.ok
+    assert response.payload["not_found"] is True
+    assert response.payload["target_request_id"] == "req-7"
+
+
+async def test_static_rewritten_cancel_preserves_cancelled_tools(monkeypatch):
+    from agent_gateway.southbound.orchestration.static import client as client_module
+
+    client = object.__new__(client_module.StaticAgentClient)
+    client._send_fixed_request = AsyncMock(return_value=AgentResponse(
+        request_id="request", channel_id="web", ok=True,
+        payload={"success": True, "cancelled_tools": [{"tool_call_id": "tool-1"}]},
+    ))
+
+    async def invoke(name, value, native):
+        await native(value)
+        return Cancelled(({"session_id": "session", "run_id": "run"},))
+
+    monkeypatch.setattr(business_runtime, "invoke_business", invoke)
+    response = await client._send_request_native(envelope())
+    assert response.ok
+    assert response.payload["cancelled_tools"] == [{"tool_call_id": "tool-1"}]
+
+
 @pytest.mark.parametrize("payload, expected", [
     ({"already_terminal": True}, AlreadyTerminal),
     ({"not_found": True}, CancelNotFound),

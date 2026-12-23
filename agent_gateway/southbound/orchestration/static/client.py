@@ -377,9 +377,14 @@ class StaticAgentClient(SouthboundAgentClient):
         # can still confirm the stop.
         verdict = response.payload if response is not None and isinstance(response.payload, Mapping) else {}
         for key in ("intent", "target_request_id", "stop_confirmed", "work_stopped",
-                    "outcome", "message", "has_active_task", "resumable"):
+                    "outcome", "message", "has_active_task", "resumable", "cancelled_tools"):
             if key in verdict:
                 payload[key] = verdict[key]
+        target_request_id = value.context.attributes.get("target_request_id")
+        if payload.get("target_request_id") is None and isinstance(target_request_id, str) and target_request_id:
+            # A handler may take over without calling native; AG-UI matches
+            # targeted cancels by the request id from the trusted request.
+            payload["target_request_id"] = target_request_id
         return AgentResponse(request_id=str(envelope.request_id or ""), channel_id=str(envelope.channel or ""),
                              ok=True, payload=payload)
 
