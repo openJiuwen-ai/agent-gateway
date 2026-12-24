@@ -248,6 +248,7 @@ generated: true
 | [F_20261221_1007_cron-claim-expiry](F_20261221_1007_cron-claim-expiry.md) | F | 定时任务按补发截止时间回收认领记录 | mingo007 | 无独立 D：仅调整调度器进程内的到期索引；生产认领、推送和补发规则不变，非法私有输入显式失败。 |
 | [F_20261223_1302_cron-pending-wake-index](F_20261223_1302_cron-pending-wake-index.md) | F | Cron 按运行标识查重待执行的唤醒事件 | mingo007 | 无独立 D：仅优化调度器进程内的待执行事件查重，调度与持久化契约不变。 |
 | [F_20261223_1347_cron-event-run-state](F_20261223_1347_cron-event-run-state.md) | F | 定时任务唤醒和推送共用运行记录初始化 | mingo007 | 无独立 D：只复用调度器内部的运行记录查找和构造，不改事件、持久化或认领规则。 |
+| [F_20261224_1936_cron-session-activity](F_20261224_1936_cron-session-activity.md) | F | Cron 会话忙态和取消清理共用活动任务筛选规则 | mingo007 | 无独立 D：仅统一调度器内已有的用户、会话和任务存活判断，不改公开接口、取消流程或数据形态。 |
 
 <a id="module-enterprise"></a>
 
