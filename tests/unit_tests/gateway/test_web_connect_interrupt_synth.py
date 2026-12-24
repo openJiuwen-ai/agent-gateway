@@ -182,8 +182,8 @@ async def test_supplement_still_synthesizes_true() -> None:
 async def test_team_structured_pause_result_updates_web_busy_state(
     work_stopped, success, expected_busy,
 ) -> None:
-    """``work_stopped`` decides busy before ``success``: it always clears busy
-    when True; when False, a failed pause keeps busy and anything else sets it."""
+    """Only ``work_stopped=True`` clears busy; ``work_stopped=False``
+    (directed stop or failed pause) keeps the existing value."""
     channel = _make_channel()
     channel._session_busy[SESSION_ID] = True
     calls = await _capture_broadcast(channel)
@@ -199,3 +199,34 @@ async def test_team_structured_pause_result_updates_web_busy_state(
 
     assert channel._session_busy[SESSION_ID] is expected_busy
     assert [frame["event"] for frame in calls] == ["chat.interrupt_result"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("work_stopped", "success", "target_request_id"),
+    [
+        # Confirmed directed stop does not mean the whole session is running.
+        (False, True, "round-1"),
+        (False, True, None),
+        (False, False, None),
+    ],
+)
+async def test_structured_pause_does_not_mark_idle_session_busy(
+    work_stopped, success, target_request_id,
+) -> None:
+    channel = _make_channel()
+    channel._session_busy[SESSION_ID] = False
+    message = _interrupt_result_msg("pause")
+    message.metadata = {"mode": "team.work.normal"}
+    message.payload.update({
+        "work_stopped": work_stopped,
+        "success": success,
+    })
+    if target_request_id:
+        message.payload["target_request_id"] = target_request_id
+        message.payload["stop_confirmed"] = success
+
+    channel._track_session_busy(message)
+
+    assert channel._session_busy[SESSION_ID] is False
+    assert channel.is_session_busy(SESSION_ID) is False

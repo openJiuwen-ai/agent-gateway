@@ -2922,11 +2922,12 @@ class WebChannel(BaseWsChannel):
         事件语义:
           - chat.processing_status: 直接取 payload.is_processing,
             session_id 缺失时回退 msg.session_id
-          - 携带 work_stopped 的结构化 pause 结果（含 Team 模式）按
-            work_stopped 优先于 success 更新 busy：work_stopped 为 True 时
-            一律清除 busy；为 False 时 success=False 保持 busy，其余置 busy。
-            旧协议（无 work_stopped）的团队 pause 结果不改 busy，由
-            chat.processing_status 更新；其他中断维持原有 intent 判定。
+          - 携带 work_stopped 的结构化 pause 结果（含 Team 模式）仅在
+            work_stopped 为 True 时清除 busy；work_stopped 为 False（定向
+            停止或失败暂停）保持原值，busy 仍由 chat.processing_status
+            与 expert 请求跟踪驱动。旧协议（无 work_stopped）的团队 pause
+            结果不改 busy，由 chat.processing_status 更新；其他中断维持
+            原有 intent 判定。
         """
         if isinstance(msg.payload, dict) and msg.payload.get("output_suppressed") is True:
             return
@@ -2987,11 +2988,9 @@ class WebChannel(BaseWsChannel):
                 # including Team mode before the legacy team-mode short-circuit.
                 if payload.get("work_stopped") is True:
                     self._session_busy[sid] = False
-                elif payload.get("success") is False:
-                    # A failed pause must keep the session busy.
-                    pass
-                else:
-                    self._session_busy[sid] = True
+                # work_stopped=False (directed stop or failed pause) does not
+                # define session-wide busy: keep the current value so
+                # chat.processing_status and expert tracking stay authoritative.
             elif intent == "pause" and is_team_mode((msg.metadata or {}).get("mode")):
                 return
             elif sid:
