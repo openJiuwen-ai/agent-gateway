@@ -144,17 +144,27 @@ def _unwrap_version(payload: dict) -> dict:
     return inner if isinstance(inner, dict) else payload
 
 
+class _ConfigValidationError(ValueError):
+    """远端配置结构不符合约定（顶层不是对象、``is_effective`` 非布尔等）。"""
+
+
 def parse_config(payload: Any) -> RemoteConfig:
     if not isinstance(payload, dict):
-        return RemoteConfig()
+        raise _ConfigValidationError(f"远端配置顶层必须是 JSON 对象，实际为 {type(payload).__name__}")
     payload = _unwrap_version(payload)
-    gateway = payload.get("gateway") if isinstance(payload.get("gateway"), dict) else {}
-    models = payload.get("models") if isinstance(payload.get("models"), dict) else {}
+    is_effective = payload.get("is_effective")
+    if not isinstance(is_effective, bool):
+        raise _ConfigValidationError(f"远端配置 is_effective 必须是布尔值，实际为 {is_effective!r}")
+    for key in ("gateway", "models"):
+        if key in payload and not isinstance(payload[key], dict):
+            raise _ConfigValidationError(f"远端配置 {key} 必须是 JSON 对象")
+    gateway = payload.get("gateway") or {}
+    models = payload.get("models") or {}
 
     whitelist = _as_str_set(models.get("whitelist"))
 
     return RemoteConfig(
-        is_effective=bool(payload.get("is_effective")),
+        is_effective=is_effective,
         logins=_login_sections(payload),
         gateway=GatewaySettings(
             base_url=_normalize_base_url(str(gateway.get("base_url") or "")),

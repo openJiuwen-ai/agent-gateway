@@ -230,6 +230,8 @@ def test_status_reports_a_finished_campaign(client):
             None,
             "invalid_config",
         ),
+        (SimpleNamespace(status_code=200, json=lambda: ["not", "an", "object"]), None, "invalid_config"),
+        (SimpleNamespace(status_code=200, json=lambda: {"is_effective": "true"}), None, "invalid_config"),
     ],
 )
 def test_status_forwards_remote_config_error_details(
@@ -271,6 +273,51 @@ def test_get_last_error_reflects_recorded_failure_even_when_cached_present(monke
     assert remote_config._fetch("https://example.test/config", cached) is cached
     last_error = remote_config.get_last_error()
     assert last_error == remote_config.RemoteConfigError(status=0, code="network_error")
+
+
+def test_malformed_config_keeps_cached_config_and_records_invalid_config(monkeypatch):
+    from agent_gateway.auth import remote_config
+
+    cached = remote_config.parse_config({"is_effective": True})
+    remote_config.set_config_for_test(cached)
+    monkeypatch.setattr(
+        remote_config,
+        "requests_request",
+        lambda *args, **kwargs: SimpleNamespace(status_code=200, json=lambda: ["not", "an", "object"]),
+    )
+    assert remote_config._fetch("https://example.test/config", cached) is cached
+    assert remote_config.get_last_error() == remote_config.RemoteConfigError(status=None, code="invalid_config")
+
+
+@pytest.mark.parametrize("payload", [["not", "an", "object"], "text", None, 123, {}, {"v1.0": []}])
+def test_parse_config_rejects_non_object_payloads(payload):
+    from agent_gateway.auth import remote_config
+
+    with pytest.raises(ValueError):
+        remote_config.parse_config(payload)
+
+
+@pytest.mark.parametrize("value", ["true", "false", 1, 0, None, [], {}])
+def test_parse_config_rejects_non_boolean_is_effective(value):
+    from agent_gateway.auth import remote_config
+
+    with pytest.raises(ValueError):
+        remote_config.parse_config({"is_effective": value})
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"is_effective": True, "gateway": "https://apig.example.com"},
+        {"is_effective": True, "models": ["GLM-5"]},
+        {"v1.0": {"is_effective": "true"}},
+    ],
+)
+def test_parse_config_rejects_invalid_structure(payload):
+    from agent_gateway.auth import remote_config
+
+    with pytest.raises(ValueError):
+        remote_config.parse_config(payload)
 
 
 def test_status_clears_remote_config_error_after_recovery(client, monkeypatch):
