@@ -11,6 +11,7 @@ from agent_gateway.storage import (
     DuplicateRecordError,
     FileLayout,
     FilePersistentBackend,
+    StorageUnavailableError,
     StoreLayout,
     StoreRegistry,
 )
@@ -133,6 +134,44 @@ async def test_filter_sort_and_page_across_partitioned_files(tmp_path):
     ) == [rows[0]]
     assert await store.delete("records", {"scope": "second", "id": "same"}) is True
     assert await store.get("records", {"scope": "first", "id": "same"}) == rows[0]
+
+
+@pytest.mark.parametrize(("offset", "limit", "expected"), [
+    (1, 2, [2, 3]),
+    (2, None, [3, 4]),
+    (0, 0, []),
+    (-2, 1, [3]),
+    (1, -1, [2, 3]),
+])
+async def test_partition_page_counts_only_matching_rows(tmp_path, offset, limit, expected):
+    store = backend(FileLayout(path=str(tmp_path / "{scope}.json"), shape="list", key_fields=("id",)))
+    for scope, ids in (("c", [3, 4]), ("b", [0]), ("a", [1, 0, 2])):
+        rows = [{"id": i, "enabled": i != 0} for i in ids]
+        (tmp_path / f"{scope}.json").write_text(json.dumps(rows), encoding="utf-8")
+
+    page = await store.list("records", filters={"enabled": True}, offset=offset, limit=limit)
+    assert [row["id"] for row in page] == expected
+
+
+@pytest.mark.parametrize("operation", ["get", "update", "delete"])
+async def test_partition_scan_checks_later_files_before_returning_or_writing(tmp_path, operation):
+    store = backend(FileLayout(
+        path=str(tmp_path / "{scope}.json"), shape="list", key_fields=("id",), json_document_key="jobs",
+    ))
+    first = tmp_path / "a.json"
+    first.write_text('{"jobs": [{"id": "match"}]}', encoding="utf-8")
+    original = first.read_bytes()
+    (tmp_path / "b.json").write_text('{"jobs": {}}', encoding="utf-8")
+
+    key = {"id": "match"}
+    with pytest.raises(StorageUnavailableError, match="expected JSON array"):
+        if operation == "get":
+            await store.get("records", key)
+        elif operation == "update":
+            await store.update("records", key, {"enabled": False})
+        else:
+            await store.delete("records", key)
+    assert first.read_bytes() == original
 
 
 async def test_reads_legacy_wrapped_rows_and_writes_versioned_document(tmp_path):
