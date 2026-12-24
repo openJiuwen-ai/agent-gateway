@@ -227,6 +227,7 @@ generated: true
 | [F_20261223_1340_web-forward-method-sets](features/F_20261223_1340_web-forward-method-sets.md) | F | Web 强制转发和转发后跳过本地处理的清单共用同一组方法 | mingo007 | 无独立 D：只调整 Web 模块内常量构造，保留 Web 和 ACP 的方法集合、版本过滤和本地分发规则。 |
 | [F_20261223_1356_web-tk-picker-child](features/F_20261223_1356_web-tk-picker-child.md) | F | Web 目录与单文件选择器共用 Linux Tk 子进程脚本 | mingo007 | 无独立 D：Web 单模块内合并两个 Tk 兜底脚本，不变更公开接口或平台选择策略，无需独立设计。 |
 | [F_20261223_1706_web-attachment-budget](features/F_20261223_1706_web-attachment-budget.md) | F | Web 文档和图片预上传共用内联预算逻辑 | mingo007 | 无独立 D：统一 Web 附件预处理，按已有文档识别规则补齐缺省类型的预算判断，不改变请求、上传或持久化契约。 |
+| [F_20261223_1722_git-watch-cleanup](features/F_20261223_1722_git-watch-cleanup.md) | F | Git 差异订阅按连接和项目清理时复用移除逻辑 | mingo007 | 无独立 D：仅复用注册表内部的同步清理逻辑，保持订阅协议和轮询生命周期不变。 |
 | [F_20261223_1752_web-session-clients](features/F_20261223_1752_web-session-clients.md) | F | Web 会话投递共用活跃连接遍历 | mingo007 | 无独立 D：仅复用 Web 内部会话连接的遍历，不改变投递策略、协议或注册表结构。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |
 | [B_20261203_0953_execution-completion-marker](bugfix/message_handler/B_20261203_0953_execution-completion-marker.md) | B | 携带执行标识的结束标记被发布为空 chat.final | 刘瑜 | 无独立 D：补齐既有内部结束标记的执行标识兼容，不新增事件或改变业务事件语义。 |
