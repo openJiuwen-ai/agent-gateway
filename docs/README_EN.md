@@ -32,7 +32,7 @@ This documentation covers installation, usage, reference, and design for Agent G
 | [cli-and-environment](en/reference/cli-and-environment.md) | CLI options, environment variables, config file, managed HarmonyOS startup, runtime directories, and exit behavior |
 | [logging](en/reference/logging.md) | Log files, level configuration, and the hot-path logging contract |
 | [e2a-protocol](en/reference/e2a-protocol.md) | E2A request/response protocol between the gateway and AgentServer |
-| [web-slash-commands](en/reference/web-slash-commands.md) | Slash-command HTTP API: enterprise catalog filtering, execution gate, and async compact contract |
+| [web-slash-commands](en/reference/web-slash-commands.md) | Slash-command HTTP API: enterprise catalog filtering, execution gates (compact / mcp), and async compact contract |
 
 ## Explanation
 
