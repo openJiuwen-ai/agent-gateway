@@ -433,41 +433,54 @@ class FilePersistentBackend:
             return
         self._dump_json(document.path, document.layout, document.records)
 
-    def _read_files(
+    def _iter_files(
         self,
         file_layout: FileLayout,
         values: dict[str, Any],
-        *, strict: bool = True,
-    ) -> list[tuple[Path, list[dict[str, Any]]]]:
-        """路径完整则读单文件；占位符缺失则 glob 多文件后合并。"""
-        placeholders = _PLACEHOLDER.findall(file_layout.path)
-        missing = [name for name in placeholders if name not in values]
-        if not placeholders or not missing:
-            path = self._resolve_file(file_layout, values)
-            return [(path, self._load_document(path, file_layout, strict=strict).records)]
-        packed: list[tuple[Path, list[dict[str, Any]]]] = []
-        for path in self._glob_files(file_layout, values):
-            packed.append((path, self._load_document(path, file_layout, strict=strict).records))
-        return packed
+        *,
+        strict: bool = True,
+    ) -> Iterator[tuple[Path, list[dict[str, Any]]]]:
+        """逐文件读取；调用方须遍历完所有分区，避免漏报后续文件的解析错误。"""
+        if any(name not in values for name in _PLACEHOLDER.findall(file_layout.path)):
+            paths = self._glob_files(file_layout, values)
+        else:
+            paths = [self._resolve_file(file_layout, values)]
+        for path in paths:
+            yield path, self._load_document(path, file_layout, strict=strict).records
 
     @staticmethod
     def _filter_page(
-        rows: list[dict[str, Any]],
+        files: Iterator[tuple[Path, list[dict[str, Any]]]],
         *,
-        filters: dict[str, Any] | None,
+        filters: dict[str, Any],
         order_by: str,
         limit: int | None,
         offset: int,
     ) -> list[dict[str, Any]]:
-        """等值过滤后再排序、分页。"""
-        key = dict(filters or {})
-        if key:
-            rows = [row for row in rows if _matches(row, key)]
-        rows = _apply_order(rows, order_by)
-        if offset:
-            rows = rows[offset:]
-        if limit is not None:
-            rows = rows[:limit]
+        """排序和负数切片需要全部命中行；其余查询只保留当前页。"""
+        full = bool(order_by) or offset < 0 or (limit is not None and limit < 0)
+        skip = 0 if full else offset
+        take = None if full else limit
+        rows: list[dict[str, Any]] = []
+        for _, records in files:
+            if not filters and not skip and take is None:
+                rows.extend(records)
+                continue
+            for row in records:
+                if take is not None and len(rows) >= take:
+                    break  # 只结束当前文件的匹配，后续文件仍要解析。
+                if filters and not _matches(row, filters):
+                    continue
+                if skip:
+                    skip -= 1
+                else:
+                    rows.append(row)
+        if full:
+            rows = _apply_order(rows, order_by)
+            if offset:
+                rows = rows[offset:]
+            if limit is not None:
+                rows = rows[:limit]
         return [dict(row) for row in rows]
 
     async def _run(self, lock_path: str, fn: Any) -> Any:
@@ -493,11 +506,8 @@ class FilePersistentBackend:
         }
 
         def _body() -> list[dict[str, Any]]:
-            rows: list[dict[str, Any]] = []
-            for _, records in self._read_files(file_layout, values, strict=False):
-                rows.extend(records)
             return self._filter_page(
-                rows,
+                self._iter_files(file_layout, values, strict=False),
                 filters=record_filters,
                 order_by=order_by,
                 limit=limit,
@@ -559,12 +569,10 @@ class FilePersistentBackend:
             try:
                 path = self._resolve_file(file_layout, values)
             except StorageUnavailableError:
-                packed = self._read_files(file_layout, dict(key))
-                path = next(
-                    (candidate for candidate, rows in packed
-                     if any(_matches(row, key) for row in rows)),
-                    None,
-                )
+                path = None
+                for candidate, rows in self._iter_files(file_layout, dict(key)):
+                    if path is None and any(_matches(row, key) for row in rows):
+                        path = candidate
                 if path is None:
                     return None
 
@@ -606,7 +614,7 @@ class FilePersistentBackend:
                 path = self._resolve_file(file_layout, values)
                 targets = [path]
             except StorageUnavailableError:
-                targets = [item[0] for item in self._read_files(file_layout, values)]
+                targets = [path for path, _ in self._iter_files(file_layout, values)]
 
             deleted = False
             for path in targets:
