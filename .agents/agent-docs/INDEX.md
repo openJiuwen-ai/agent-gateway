@@ -228,6 +228,7 @@ generated: true
 | [F_20261223_1356_web-tk-picker-child](features/F_20261223_1356_web-tk-picker-child.md) | F | Web 目录与单文件选择器共用 Linux Tk 子进程脚本 | mingo007 | 无独立 D：Web 单模块内合并两个 Tk 兜底脚本，不变更公开接口或平台选择策略，无需独立设计。 |
 | [F_20261223_1706_web-attachment-budget](features/F_20261223_1706_web-attachment-budget.md) | F | Web 文档和图片预上传共用内联预算逻辑 | mingo007 | 无独立 D：统一 Web 附件预处理，按已有文档识别规则补齐缺省类型的预算判断，不改变请求、上传或持久化契约。 |
 | [F_20261223_1722_git-watch-cleanup](features/F_20261223_1722_git-watch-cleanup.md) | F | Git 差异订阅按连接和项目清理时复用移除逻辑 | mingo007 | 无独立 D：仅复用注册表内部的同步清理逻辑，保持订阅协议和轮询生命周期不变。 |
+| [F_20261223_1734_git-watch-fingerprints](features/F_20261223_1734_git-watch-fingerprints.md) | F | 同一轮 Git 订阅按会话和来源复用文件列表指纹 | mingo007 | 无独立 D：仅调整轮询内部的重复计算，不改变状态请求、指纹算法或事件契约。 |
 | [F_20261223_1752_web-session-clients](features/F_20261223_1752_web-session-clients.md) | F | Web 会话投递共用活跃连接遍历 | mingo007 | 无独立 D：仅复用 Web 内部会话连接的遍历，不改变投递策略、协议或注册表结构。 |
 | [F_20261224_1213_web-orphan-delivery-policy](features/F_20261224_1213_web-orphan-delivery-policy.md) | F | Web 响应与事件共用请求断连续投规则 | mingo007 | 无独立 D：Web 模块内部收拢既有投递规则，不改变公开接口、协议或状态结构。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |

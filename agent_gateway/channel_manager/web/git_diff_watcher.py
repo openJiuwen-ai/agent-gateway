@@ -999,6 +999,8 @@ class GitDiffWatcherRegistry:
                     status_dict["session_id"] = session_id
                     status_dict["last_turn"] = None
 
+            # 同一轮、同一会话共用状态快照，按来源只对文件列表排序、序列化一次。
+            file_fingerprints: dict[str, str] = {}
             for watch in group_watches:
                 summary_fp = _summary_fingerprint(
                     status_dict, include_last_turn=watch.include_last_turn,
@@ -1009,11 +1011,12 @@ class GitDiffWatcherRegistry:
                         watch, status_dict, summary_fp, revision,
                     )
 
-                if watch.files_source:
-                    files_dict = extract_files_from_status(
-                        status_dict, watch.files_source
-                    )
-                    files_fp = _files_fingerprint(files_dict)
+                source = watch.files_source
+                if source:
+                    files_dict = extract_files_from_status(status_dict, source)
+                    if source not in file_fingerprints:
+                        file_fingerprints[source] = _files_fingerprint(files_dict)
+                    files_fp = file_fingerprints[source]
                     if files_fp != watch.last_files_fingerprint:
                         watch.last_files_fingerprint = files_fp
                         await self._push_files_changed(
@@ -1027,6 +1030,8 @@ class GitDiffWatcherRegistry:
                     detail_fp = _detail_fingerprint(files_dict, watch.detail_files)
                     if detail_fp != watch.last_detail_fingerprint:
                         watch.last_detail_fingerprint = detail_fp
+                        # 详情事件直接传递原始文件条目，出站处理后不能再假定条目未变。
+                        file_fingerprints.pop(watch.detail_source, None)
                         await self._push_detail_changed(
                             watch, status_dict, files_dict, detail_fp, revision,
                         )
