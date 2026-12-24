@@ -1,9 +1,9 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""compact 命令北向路由、catalog 与命令目录企业版过滤。
+"""compact / mcp 命令北向路由、catalog 与命令目录企业版过滤。
 
-三条路由（commands.list / command.compact / command.compact.status）并入
-MAPPED_ROUTES 真源分组并进 catalog；命令目录请求 bind_session_param=False 不占
+四条路由（commands.list / command.compact / command.compact.status / command.mcp）
+并入 MAPPED_ROUTES 真源分组并进 catalog；命令目录请求 bind_session_param=False 不占
 会话名额。企业版目录按模板勾选过滤并返回 allowed_args，个人版不过滤、不带该字段。
 """
 
@@ -42,6 +42,7 @@ _COMMAND_ROWS = (
     ("GET", "/commands", "commands.list"),
     ("POST", "/sessions/{session_id}/commands/compact", "command.compact"),
     ("GET", "/sessions/{session_id}/commands/compact/{operation_id}", "command.compact.status"),
+    ("POST", "/sessions/{session_id}/commands/mcp", "command.mcp"),
 )
 
 
@@ -97,6 +98,13 @@ def test_compact_routes_bind_path_session() -> None:
     status = next(r for r in MAPPED_ROUTES if r.rpc_method == "command.compact.status")
     assert status.bind_session_param is True
     assert status.path_to_param == {"session_id": "session_id", "operation_id": "operation_id"}
+
+
+def test_mcp_route_binds_path_session() -> None:
+    mcp = next(r for r in MAPPED_ROUTES if r.rpc_method == "command.mcp")
+    assert mcp.bind_session_param is True
+    assert mcp.accept_body is True
+    assert mcp.path_to_param == {"session_id": "session_id"}
 
 
 @pytest.mark.parametrize("enterprise", [False, True])
@@ -155,39 +163,78 @@ async def test_compact_status_params_take_path_ids() -> None:
     assert params["operation_id"] == "cmp_01"
 
 
+@pytest.mark.asyncio
+async def test_mcp_params_take_path_session_and_body_action() -> None:
+    row = next(r for r in MAPPED_ROUTES if r.rpc_method == "command.mcp")
+    request = _request(
+        "POST", "/api/v1/sessions/sess-1/commands/mcp", {"session_id": "sess-1"},
+    )
+    params = await _params_from_mapped_route(
+        request, row, {"action": "show", "name": "jira"},
+    )
+    assert params["session_id"] == "sess-1"
+    assert params["action"] == "show"
+    assert params["name"] == "jira"
+    # body 里写了 session_id 也被路径值覆盖
+    params = await _params_from_mapped_route(
+        request, row, {"session_id": "other", "action": "list"},
+    )
+    assert params["session_id"] == "sess-1"
+    assert params["action"] == "list"
+
+
 # ── 命令目录过滤（函数级）─────────────────────────────────────
 
 
 @pytest.mark.asyncio
 async def test_filter_keeps_checked_compact_with_empty_allowed_args(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.return_value = {"data": {"slash_commands": {"compact": []}}}
     payload = list_builtin_commands({})
-    out = await guard.filter_commands_for_enterprise(payload, {"agent_identity": {"agent_template_id": "tpl-1"}})
+    out = await guard.filter_commands_for_enterprise(payload, {"routing": {"bot_id": "bot-1"}})
     assert [c["name"] for c in out["commands"]] == ["compact"]
     assert out["commands"][0]["allowed_args"] == []
 
 
 @pytest.mark.asyncio
+async def test_filter_keeps_checked_mcp_with_allowed_args(monkeypatch, fetchers):
+    _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
+    fetchers.template.return_value = {
+        "data": {"slash_commands": {"mcp": ["show", "list_tools", "bogus"]}}
+    }
+    payload = list_builtin_commands({})
+    out = await guard.filter_commands_for_enterprise(payload, {"routing": {"bot_id": "bot-1"}})
+    assert [c["name"] for c in out["commands"]] == ["mcp"]
+    # list_tools 跟随 show 勾选、不单独登记；bogus 不在可勾选参数里，均被忽略
+    assert out["commands"][0]["allowed_args"] == ["show"]
+
+
+@pytest.mark.asyncio
 async def test_filter_ignores_unknown_config_entries(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.return_value = {
         "data": {"slash_commands": {"mcp": ["list"], "compact": [], "bogus": []}}
     }
     payload = list_builtin_commands({})
-    out = await guard.filter_commands_for_enterprise(payload, {"agent_identity": {"agent_template_id": "tpl-1"}})
-    assert [c["name"] for c in out["commands"]] == ["compact"]
+    out = await guard.filter_commands_for_enterprise(payload, {"routing": {"bot_id": "bot-1"}})
+    assert [c["name"] for c in out["commands"]] == ["compact", "mcp"]
+    by_name = {c["name"]: c for c in out["commands"]}
+    assert by_name["mcp"]["allowed_args"] == ["list"]
 
 
 @pytest.mark.asyncio
 async def test_filter_empty_when_unchecked_or_unavailable(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.return_value = {"data": {"slash_commands": {}}}
     payload = list_builtin_commands({})
-    out = await guard.filter_commands_for_enterprise(payload, {"agent_identity": {"agent_template_id": "tpl-1"}})
+    out = await guard.filter_commands_for_enterprise(payload, {"routing": {"bot_id": "bot-1"}})
     assert out == {"commands": []}
     fetchers.template.side_effect = RuntimeError("db down")
-    out = await guard.filter_commands_for_enterprise(payload, {"agent_identity": {"agent_template_id": "tpl-1"}})
+    out = await guard.filter_commands_for_enterprise(payload, {"routing": {"bot_id": "bot-1"}})
     assert out == {"commands": []}
 
 
@@ -247,7 +294,7 @@ async def test_commands_list_personal_not_filtered(monkeypatch, fetchers):
     resp = channel.responses[-1]
     assert resp["ok"] is True
     names = [c["name"] for c in resp["payload"]["commands"]]
-    assert names == ["fork", "compact", "plan", "goal", "persist", "extension"]
+    assert names == ["fork", "compact", "mcp", "plan", "goal", "persist", "extension"]
     assert all("allowed_args" not in c for c in resp["payload"]["commands"])
 
 
@@ -270,11 +317,12 @@ async def test_commands_list_enterprise_checked_compact(monkeypatch, fetchers):
 @pytest.mark.asyncio
 async def test_commands_list_enterprise_unchecked_empty(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.return_value = {"data": {"slash_commands": {}}}
     channel = _bind()
     await channel.methods["commands.list"](
         object(), "req", {}, None,
-        metadata={"agent_identity": {"agent_template_id": "tpl-1"}},
+        metadata={"routing": {"bot_id": "bot-1"}},
     )
     assert channel.responses[-1]["payload"] == {"commands": []}
 
@@ -282,11 +330,12 @@ async def test_commands_list_enterprise_unchecked_empty(monkeypatch, fetchers):
 @pytest.mark.asyncio
 async def test_commands_list_enterprise_config_failure_empty(monkeypatch, fetchers):
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.side_effect = RuntimeError("db down")
     channel = _bind()
     await channel.methods["commands.list"](
         object(), "req", {}, None,
-        metadata={"agent_identity": {"agent_template_id": "tpl-1"}},
+        metadata={"routing": {"bot_id": "bot-1"}},
     )
     assert channel.responses[-1]["ok"] is True
     assert channel.responses[-1]["payload"] == {"commands": []}
@@ -310,18 +359,22 @@ async def test_commands_list_ignores_injected_params_identity(monkeypatch, fetch
 
 
 @pytest.mark.asyncio
-async def test_commands_list_metadata_template_wins_over_params(monkeypatch, fetchers):
-    """metadata 模板已勾选时，params 注入未勾选模板不能把目录清空。"""
+async def test_commands_list_bot_instance_wins_over_injected_identity(monkeypatch, fetchers):
+    """metadata 里伪造的 agent_template_id 和 params 注入均不能覆盖 bot 实例行模板。"""
     _set_edition(monkeypatch, True)
+    fetchers.instance.return_value = {"ref_template_id": "tpl-1"}
     fetchers.template.return_value = {"data": {"slash_commands": {"compact": []}}}
     channel = _bind()
     await channel.methods["commands.list"](
         object(), "req", {"agent_template_id": "tpl-evil"}, None,
-        metadata={"agent_identity": {"agent_template_id": "tpl-1"}},
+        metadata={
+            "routing": {"bot_id": "bot-1"},
+            "agent_identity": {"agent_template_id": "tpl-evil"},
+        },
     )
     assert [c["name"] for c in channel.responses[-1]["payload"]["commands"]] == ["compact"]
+    fetchers.instance.assert_awaited_once_with("bot-1")
     fetchers.template.assert_awaited_once_with("tpl-1")
-    fetchers.instance.assert_not_awaited()
 
 
 @pytest.mark.asyncio
