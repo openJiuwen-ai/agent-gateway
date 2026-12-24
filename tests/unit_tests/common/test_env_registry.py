@@ -55,6 +55,7 @@ _ALLOWED_UNREGISTERED = frozenset(
         # deployment is confirmed not to set them (plan section 10.3).
         "JIUWENSWARM_CONFIG_DIR",
         "JIUWENCLAW_DATA_DIR",
+        "JIUWENSWARM_AGENT_RPC_TOKEN",
         "JIUWENSWARM_AGENT_HTTP_BASE",
         "JIUWENSWARM_AGENT_UPLOAD_HTTP_BASE",
         "JIUWENSWARM_AGENT_HTTP_PORT",
