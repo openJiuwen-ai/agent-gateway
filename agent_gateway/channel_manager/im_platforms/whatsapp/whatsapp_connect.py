@@ -27,6 +27,82 @@ from agent_gateway.routing.session_sharing import RoutingTarget
 logger = logging.getLogger(__name__)
 
 
+def _split_windows_command_line(command: str) -> list[str]:
+    """Parse a Windows command line following Microsoft CommandLineToArgvW rules.
+
+    Supports embedded quotes (e.g. ``--flag="a b"``), escaped quotes (``\\"``),
+    doubled quotes inside quoted segments, Windows backslash paths, and empty
+    quoted arguments (``""``). Raises ``ValueError`` on unterminated quotes.
+    """
+    args: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    has_token = False
+    i = 0
+    n = len(command)
+
+    while i < n:
+        ch = command[i]
+        if not in_quotes and ch in (" ", "\t"):
+            if has_token:
+                args.append("".join(buf))
+                buf.clear()
+                has_token = False
+            i += 1
+            continue
+
+        has_token = True
+        if ch == "\\":
+            bs_count = 0
+            while i < n and command[i] == "\\":
+                bs_count += 1
+                i += 1
+            if i < n and command[i] == '"':
+                buf.append("\\" * (bs_count // 2))
+                if bs_count % 2 == 1:
+                    buf.append('"')
+                else:
+                    if in_quotes and i + 1 < n and command[i + 1] == '"':
+                        buf.append('"')
+                        i += 1
+                    else:
+                        in_quotes = not in_quotes
+                i += 1
+            else:
+                buf.append("\\" * bs_count)
+            continue
+
+        if ch == '"':
+            if in_quotes and i + 1 < n and command[i + 1] == '"':
+                buf.append('"')
+                i += 2
+            else:
+                in_quotes = not in_quotes
+                i += 1
+            continue
+
+        buf.append(ch)
+        i += 1
+
+    if in_quotes:
+        raise ValueError("No closing quotation")
+    if has_token:
+        args.append("".join(buf))
+    return args
+
+
+def parse_bridge_command(command: str | list[str] | tuple[str, ...]) -> list[str]:
+    """Parse ``bridge_command`` into an argv list without invoking a shell."""
+    if isinstance(command, (list, tuple)):
+        return [str(part) for part in command]
+    text = (command or "").strip()
+    if not text:
+        return []
+    if os.name == "nt":
+        return _split_windows_command_line(text)
+    return shlex.split(text, posix=True)
+
+
 @dataclass
 class WhatsAppChannelConfig:
     enabled: bool = False
@@ -35,7 +111,7 @@ class WhatsAppChannelConfig:
     allow_from: list[str] = field(default_factory=list)
     default_jid: str = ""
     auto_start_bridge: bool = False
-    bridge_command: str = "node scripts/whatsapp-bridge.js"
+    bridge_command: str | list[str] = "node scripts/whatsapp-bridge.js"
     bridge_workdir: str = ""
     bridge_env: dict[str, str] = field(default_factory=dict)
 
@@ -175,8 +251,10 @@ class WhatsAppChannel(BaseChannel):
         if self._bridge_process is not None and self._bridge_process.returncode is None:
             return True
 
-        command = (self.config.bridge_command or "").strip()
-        if not command:
+        raw_command = self.config.bridge_command
+        if isinstance(raw_command, str):
+            raw_command = raw_command.strip()
+        if not raw_command:
             logger.error("WhatsAppChannel auto_start_bridge enabled but bridge_command is empty")
             self._bridge_process = None
             return False
@@ -190,17 +268,12 @@ class WhatsAppChannel(BaseChannel):
             env[str(key)] = str(value)
 
         try:
-            argv = shlex.split(command, posix=(os.name != "nt"))
+            argv = parse_bridge_command(raw_command)
         except ValueError as exc:
-            logger.error("WhatsApp bridge_command failed shell parsing: %s", exc)
+            logger.error("WhatsApp bridge_command failed command-line parsing: %s", exc)
             self._bridge_process = None
             return False
-        if os.name == "nt":
-            argv = [
-                arg[1:-1] if len(arg) >= 2 and arg[0] == arg[-1] and arg[0] in ("'", '"') else arg
-                for arg in argv
-            ]
-        if not argv:
+        if not argv or not argv[0]:
             logger.error("WhatsApp bridge_command parsed to empty argument list")
             self._bridge_process = None
             return False

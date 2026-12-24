@@ -6,9 +6,12 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import pytest
+
 from agent_gateway.channel_manager.im_platforms.whatsapp.whatsapp_connect import (
     WhatsAppChannel,
     WhatsAppChannelConfig,
+    parse_bridge_command,
 )
 
 
@@ -100,3 +103,27 @@ def test_start_aborts_and_sets_failed_state_when_exec_raises(tmp_path):
     meta = ch.get_metadata().extra
     assert meta["bridge_state"] == "bridge_start_failed"
     assert getattr(ch, "_connect_task") is None
+
+
+def test_parse_bridge_command_windows_embedded_escaped_quotes_and_empty_args(monkeypatch):
+    monkeypatch.setattr("os.name", "nt")
+    cmd = (
+        r'"C:\Program Files\nodejs\node.exe" bridge.js '
+        r'--flag="a b" --msg="say \"hi\"" "" --trailing="path\\"'
+    )
+    assert parse_bridge_command(cmd) == [
+        r"C:\Program Files\nodejs\node.exe",
+        "bridge.js",
+        "--flag=a b",
+        '--msg=say "hi"',
+        "",
+        "--trailing=path\\",
+    ]
+
+    with pytest.raises(ValueError, match="closing quotation"):
+        parse_bridge_command('node --flag="unterminated')
+
+
+def test_parse_bridge_command_accepts_explicit_argv_list():
+    argv = ["node", "bridge.js", "--flag=a b", ""]
+    assert parse_bridge_command(argv) == argv
