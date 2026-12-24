@@ -128,7 +128,14 @@ Proxy configuration, instances and tasks. The host supplies explicit
 dependencies and retains lazy SDK imports, per-channel failure isolation and
 revision-aware retries. Shutdown has three boundaries: configuration/retry work,
 A2A, then other channels after TUI/Web. Background cancellation waiters are
-joined. Prewarming remains in the host; WebChannel.stop owns Web Proxy cleanup.
+joined. `WebChannel.stop` owns Web Proxy cleanup.
+
+The single-process host creates one `application/single.py::AgentPrewarmSync` per run.
+Initial configuration, channel changes and local configuration reloads share a debounce
+task. A separate task syncs every 60 seconds. Before sending, the synchronizer checks
+the opt-in switch again and reads, deduplicates and sorts the current channel IDs,
+excluding ACP and A2A. After stopping configuration work and before stopping A2A,
+the host cancels and awaits the debounce task first, then the periodic task.
 
 `test_optional_channels_lifecycle.py` checks ownership, retries and cleanup.
 The process test `test_gateway_optional_channels_lifecycle.py` checks the host's

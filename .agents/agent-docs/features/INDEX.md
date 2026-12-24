@@ -73,6 +73,7 @@ generated: true
 | [F_20261218_2012_web_plaintext_compat](F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
 | [F_20261221_1052_channel-mount-declarations](F_20261221_1052_channel-mount-declarations.md) | F | 统一启动期通道挂载模型 | d-0771 | 无独立 D：方案二（统一启动期通道挂载模型）实施记录；前置方案一（部署 profile 与 StartupContext）已随 MR !1191 合入 upstream/develop。无独立设计文档入库。 |
 | [F_20261223_1715_channel-config-dispatch](F_20261223_1715_channel-config-dispatch.md) | F | 可选渠道按构建器登记顺序应用配置 | mingo007 | 无独立 D：复用现有私有登记表，不改变配置、生命周期或渠道接口。 |
+| [F_20261224_1424_application-prewarm-lifecycle](F_20261224_1424_application-prewarm-lifecycle.md) | F | 单进程宿主的渠道预热同步任务归属 | mingo007 | 无独立 D：仅收拢 application 内已有的预热任务和请求构造，保留回调、启停阶段和南向契约。 |
 
 <a id="module-channel_manager"></a>
 

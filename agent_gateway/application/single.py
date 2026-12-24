@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 import logging
 import time
 import uuid as uuid_module
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from e2a.gateway_normalize import e2a_from_agent_fields
 from agent_gateway.common.protocol_methods import ReqMethod
@@ -26,6 +27,10 @@ from agent_gateway.application.tui_acp import assemble_tui_acp
 from agent_gateway.common.security.link_tls import ServerTLS
 from agent_gateway.startup.startup_context import StartupContext
 from agent_gateway.telemetry import shutdown_gateway_telemetry
+
+if TYPE_CHECKING:
+    from agent_gateway.channel_manager.channel_manager import ChannelManager
+    from agent_gateway.southbound.client import AgentServerClient
 
 logger = logging.getLogger("gateway")
 _AGENT_PREWARM_EXCLUDED_CHANNELS = frozenset({"acp", "a2a"})
@@ -118,7 +123,7 @@ async def start_web_core(
 class AgentPrewarmSync:
     """合并并周期执行 agent.prewarm.sync，预热失败不阻断配置回调。"""
 
-    def __init__(self, client: Any, channel_manager: Any) -> None:
+    def __init__(self, client: AgentServerClient, channel_manager: ChannelManager) -> None:
         self._client = client
         self._channel_manager = channel_manager
         self._periodic_task: asyncio.Task[None] | None = None
@@ -153,7 +158,7 @@ class AgentPrewarmSync:
             await self._sync()
 
     def start(self) -> None:
-        if _agent_prewarm_enabled():
+        if self._periodic_task is None and _agent_prewarm_enabled():
             self._periodic_task = asyncio.create_task(
                 self._periodic(), name="agent-prewarm-periodic-sync",
             )
@@ -163,24 +168,19 @@ class AgentPrewarmSync:
             return
         if self._debounce_task is not None and not self._debounce_task.done():
             self._debounce_task.cancel()
+        self._debounce_task = asyncio.create_task(self._run_delayed(delay_seconds), name=name)
 
-        async def _delayed_sync() -> None:
-            try:
-                await asyncio.sleep(max(0.0, delay_seconds))
-                await self._sync()
-            except asyncio.CancelledError:
-                return
-
-        self._debounce_task = asyncio.create_task(_delayed_sync(), name=name)
+    async def _run_delayed(self, delay_seconds: float) -> None:
+        with suppress(asyncio.CancelledError):
+            await asyncio.sleep(max(0.0, delay_seconds))
+            await self._sync()
 
     async def stop(self) -> None:
         for task in (self._debounce_task, self._periodic_task):
             if task is not None:
                 task.cancel()
-                try:
+                with suppress(asyncio.CancelledError):
                     await task
-                except asyncio.CancelledError:
-                    pass
         self._debounce_task = self._periodic_task = None
 
 
