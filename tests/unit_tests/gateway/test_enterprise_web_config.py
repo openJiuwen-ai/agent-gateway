@@ -165,3 +165,100 @@ async def test_enterprise_config_ignores_invalid_moa_interval(monkeypatch, value
         "experimental": {"multi_model_collaboration": {"verifier_interval": value}},
     })
     assert payload["moa_verifier_interval"] == "3"
+
+
+# ---------------------------------------------------------------------------
+# swarmflow 欢迎页门禁：按连接身份命中条件策略（issue #8769）
+#
+# 企业版 config.get 走 Gateway 本地 handler（不到 AgentServer 的 ConfigAdapter
+# overlay），门禁必须用握手核对的连接身份（ws._web_routing scope，含
+# user_id/group_id/bot_id 全三元组，对应管理面匹配维度）解析
+# team_swarmflow_policy——空身份只命中无条件策略，条件策略（如
+# user_id in ('test')）会把命名主体（用户/群组/集群 agent）的开关
+# fail-closed 藏掉。带 bot_id 的用例须桩掉模板槽位查库（a2ui/recommendation
+# overlay 会按 bot_id 查库）。
+# ---------------------------------------------------------------------------
+
+
+def _stub_resolve_swarmflow(monkeypatch, *, match=None):
+    """桩到解析入口：记录传入身份三元组，match(identity)->bool 命中时回 allowed 策略。"""
+    import agent_gateway.enterprise.team.swarmflow_policy as policy_module
+
+    seen = []
+
+    def _resolve(identity):
+        triple = (
+            str(getattr(identity, "user_id", "") or ""),
+            str(getattr(identity, "group_id", "") or ""),
+            str(getattr(identity, "bot_id", "") or ""),
+        )
+        seen.append(triple)
+        if match is not None and match(triple):
+            return {"allowed": True, "default_enabled": True}
+        return None
+
+    monkeypatch.setattr(policy_module, "resolve_swarmflow", _resolve)
+    return seen
+
+
+def _stub_slot_template_rows(monkeypatch) -> None:
+    """槽位模板查库桩成空集：a2ui/recommendation overlay fail-closed 短路，不碰真库。"""
+    from agent_gateway.enterprise.config.effective import db_queries
+
+    monkeypatch.setattr(db_queries, "list_records", AsyncMock(return_value=[]))
+
+
+@pytest.mark.asyncio
+async def test_enterprise_swarmflow_gate_hits_conditional_policy_for_connection_user(
+    monkeypatch,
+):
+    """连接身份 test 命中 user_id 维度策略：allowed/default 均放行，三元组完整传入。"""
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    seen = _stub_resolve_swarmflow(monkeypatch, match=lambda t: t[0] == "test")
+    ws = SimpleNamespace(_web_routing={"user_id": "test", "group_id": "g1"})
+    payload = await _read_panel(monkeypatch, {}, ws=ws)
+    assert seen == [("test", "g1", "")]
+    assert payload["swarmflow_allowed"] == "true"
+    assert payload["swarmflow_default_enabled"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_swarmflow_gate_matches_group_dimension(monkeypatch):
+    """群组维度：策略按 group_id 命中，user_id 不同也放行。"""
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    _stub_resolve_swarmflow(monkeypatch, match=lambda t: t[1] == "org1")
+    ws = SimpleNamespace(_web_routing={"user_id": "other", "group_id": "org1"})
+    payload = await _read_panel(monkeypatch, {}, ws=ws)
+    assert payload["swarmflow_allowed"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_swarmflow_gate_matches_bot_dimension(monkeypatch):
+    """集群 agent 维度：策略按 bot_id 命中（bot 维度策略只在 bot 维连接上生效）。"""
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    _stub_resolve_swarmflow(monkeypatch, match=lambda t: t[2] == "bot-9")
+    _stub_slot_template_rows(monkeypatch)
+    ws = SimpleNamespace(_web_routing={"user_id": "u1", "bot_id": "bot-9"})
+    payload = await _read_panel(monkeypatch, {}, ws=ws)
+    assert payload["swarmflow_allowed"] == "true"
+
+
+@pytest.mark.asyncio
+async def test_enterprise_swarmflow_gate_denies_subject_outside_conditional_policy(monkeypatch):
+    """策略未命中的主体 fail-closed：allowed=false 且不下发 default 键。"""
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    _stub_resolve_swarmflow(monkeypatch, match=lambda t: t[0] == "test")
+    ws = SimpleNamespace(_web_routing={"user_id": "other"})
+    payload = await _read_panel(monkeypatch, {}, ws=ws)
+    assert payload["swarmflow_allowed"] == "false"
+    assert "swarmflow_default_enabled" not in payload
+
+
+@pytest.mark.asyncio
+async def test_enterprise_swarmflow_gate_degrades_to_empty_identity_without_scope(monkeypatch):
+    """连接无 _web_routing（身份未核对）时退回空身份：仅无条件策略语义。"""
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+    seen = _stub_resolve_swarmflow(monkeypatch, match=lambda t: t == ("", "", ""))
+    payload = await _read_panel(monkeypatch, {}, ws=object())
+    assert seen == [("", "", "")]
+    assert payload["swarmflow_allowed"] == "true"
