@@ -14,16 +14,18 @@ from typing import Any, AsyncIterator
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.models import E2AEnvelope
 
+from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
+
 
 def is_failed_agent_chunk(chunk: object) -> bool:
-    """Recognize runtime, chat and legacy terminal errors without mutating the payload."""
+    """Recognize terminal error events and legacy error frames without mutating the payload."""
     if getattr(chunk, "ok", True) is False:
         return True
     payload = getattr(chunk, "payload", None)
     if not isinstance(payload, dict):
         return False
     event = payload.get("event_type")
-    return event in ("chat.error", "runtime.error") or (
+    return (isinstance(event, str) and event in TERMINAL_ERROR_EVENT_TYPES) or (
         event in (None, "") and bool(getattr(chunk, "is_complete", False)) and "error" in payload
     )
 
