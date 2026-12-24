@@ -687,6 +687,11 @@ class AgentManager:
                         operation.record_outcome("failed", reason="creator_failed")
                     elif operation is not None and runtime.is_deleted():
                         operation.record_outcome("incomplete", reason="deleted")
+                    elif operation is not None and runtime.rebuild_pending is not None:
+                        operation.record_outcome("incomplete", reason="rebuild_pending")
+                    elif operation is not None and runtime.is_creating():
+                        # A discarded pre-create placeholder wakes waiters to retry, not to use an instance.
+                        operation.record_outcome("incomplete", reason="precreate_retry")
             except asyncio.TimeoutError as exc:
                 log_agentos(
                     logger,
