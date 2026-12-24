@@ -80,11 +80,17 @@ class AdxControl(ManagedSandboxControl):
     async def create(self, request: SandboxCreateRequest) -> SandboxInfo:
         if request.builtin is None and request.web_port is None:
             return await super().create(request)
+        # Only the native client can defer trace capture past its preflight GET.
+        options: dict[str, Any] = {}
+        if isinstance(self.backend, AdxControlClient):
+            options["env_vars"] = request.env_vars
+            options["trace_env"] = request.trace_env
+        else:
+            options["env_vars"] = request.startup_env()
         return await self.backend.create_sandbox(
             namespace=request.namespace, name=request.name, workspace=request.workspace,
-            runtime_spec=request.runtime_spec, env_vars=request.env_vars,
-            builtin=request.builtin, web_port=request.web_port,
-            trace_id=request.trace_id,
+            runtime_spec=request.runtime_spec, builtin=request.builtin, web_port=request.web_port,
+            trace_id=request.trace_id, **options,
         )
 
     async def verify_generation(
