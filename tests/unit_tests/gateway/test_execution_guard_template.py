@@ -32,6 +32,8 @@ validate_execution_guard_body = _BODY.validate_execution_guard_body
 
 
 class _MemoryRepo:
+    store_name = "execution_guard_template"
+
     def __init__(self) -> None:
         self.rows: dict[str, dict] = {}
 

@@ -30,6 +30,7 @@ from agent_gateway.channel_manager.web.http_routes.mapped import (
     catalog_entries,
     mapped_routes_for_edition,
 )
+from agent_gateway.channel_manager.web.outbound import release_request_outbound
 from agent_gateway.channel_manager.web.web_http_dispatch import dispatch_http_request
 from agent_gateway.channel_manager.web.web_http_timeouts import (
     resolve_web_http_history_timeout,
@@ -304,6 +305,11 @@ def _envelope_from_res(
         "SKILL_UPLOAD_NAME_CONFLICT": 409,
         "SKILL_UPLOAD_BUILTIN_READ_ONLY": 403,
         "SKILL_UPLOAD_FEATURE_DISABLED": 403,
+        "MCP_BAD_REQUEST": 400,
+        "MCP_FORBIDDEN_ACTION": 403,
+        "MCP_NOT_FOUND": 404,
+        "MCP_INTERNAL": 500,
+        "MCP_CONFIG_UNAVAILABLE": 503,
     }.get(err_code, 500)
     return body, status
 
@@ -778,11 +784,7 @@ async def _history_json(
             headers={"X-Request-Id": req_id},
         )
     finally:
-        if outbound is not None:
-            try:
-                await channel.unregister_request_outbound(outbound)
-            except Exception:  # noqa: BLE001
-                logger.debug("[WebHTTP] unregister_request_outbound failed", exc_info=True)
+        await release_request_outbound(channel, outbound, caller_logger=logger)
 
 
 def _chat_identity_error(
@@ -950,11 +952,7 @@ async def _unary(
             status_code=500,
         )
     finally:
-        if outbound is not None:
-            try:
-                await channel.unregister_request_outbound(outbound)
-            except Exception:  # noqa: BLE001
-                logger.debug("[WebHTTP] unregister_request_outbound failed", exc_info=True)
+        await release_request_outbound(channel, outbound, caller_logger=logger)
 
 
 async def _session_live(request: Request, channel: Any, session_id: str) -> Response:
@@ -1091,11 +1089,7 @@ async def _stream(
             logger.exception("[WebHTTP] stream %s failed: %s", method, exc)
             yield _sse_pack(req_id, "chat.error", {"error": str(exc)})
         finally:
-            if outbound is not None:
-                try:
-                    await channel.unregister_request_outbound(outbound)
-                except Exception:  # noqa: BLE001
-                    logger.debug("[WebHTTP] unregister_request_outbound failed", exc_info=True)
+            await release_request_outbound(channel, outbound, caller_logger=logger)
 
     return StreamingResponse(
         gen(),

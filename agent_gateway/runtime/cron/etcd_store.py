@@ -20,7 +20,7 @@ from agent_gateway.common.etcd.client import (
 from agent_gateway.common.work_mode import DEFAULT_WEB_WORK_MODE
 from agent_gateway.runtime.cron.cron_job_mutations import (
     apply_cron_job_patch,
-    build_new_cron_job,
+    build_cron_job,
     ensure_proactive_deletable,
     migrate_work_mode_on_item,
     parse_cron_jobs,
@@ -225,7 +225,7 @@ class EtcdCronJobStore:
         bot_id: str = "",
         credential_ref: str = "",
     ) -> CronJob:
-        job = build_new_cron_job(
+        job = build_cron_job(
             job_id=job_id,
             name=name,
             cron_expr=cron_expr,

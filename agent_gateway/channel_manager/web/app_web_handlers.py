@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -49,6 +49,7 @@ from agent_gateway.channel_manager.web.cron_access import (
     owned_job_or_none,
     ownership_request,
 )
+from agent_gateway.common.attachment_safety import is_forbidden_document
 from agent_gateway.common.config import (
     get_config,
     get_config_raw,
@@ -1976,14 +1977,13 @@ async def _upload_document_item_via_http(
     上传失败返回 ``None``（调用方保留原 base64 项）。
     """
     from agent_gateway.common.attachment_safety import (
-        is_forbidden_document,
         safe_session_dirname,
         safe_upload_filename,
     )
     from agent_gateway.routing.agent_http_bridge import upload_file_bytes_via_e2a
 
     filename = safe_upload_filename(
-        str(item.get("filename") or f"document-{index + 1}"),
+        str(item.get("filename") or item.get("name") or ""),
         fallback=f"document-{index + 1}",
     )
     if is_forbidden_document(filename=filename):
@@ -2019,80 +2019,74 @@ async def _upload_document_item_via_http(
     }
 
 
-async def _pre_persist_large_documents(
-    params: dict[str, Any], *, session_id: str | None, agent_client: Any, user_id: str | None
+async def _pre_upload_attachments(
+    params: dict[str, Any],
+    *,
+    fields: dict[str, Callable[[dict[str, Any]], bool] | None],
+    upload: Callable[..., Awaitable[dict[str, Any] | None]],
 ) -> dict[str, Any]:
-    """转发 document.persist 前，把超预算的 base64 文档改为 HTTP bridge 上传。
-
-    小文档保留 base64 走 E2A（AgentServer 注入目录落盘）；大文档在 Gateway 侧
-    解码后经 HTTP 上传并标记 ``_persisted``，AgentServer 侧直接透传落盘记录，
-    避免超内部 WS 帧限制。返回处理后的 params（原对象就地修改）。
-
-    扫描范围与 AgentServer 侧 ``_collect_document_items`` 对齐：同时处理
-    ``documents`` 列表和 ``media_items`` 中 ``type == "document"`` 的 base64 项，
-    否则走 media_items 通道的大文档不会被 HTTP 预上传，原 base64 随 E2A 转发
-    可能超内部 WS 帧限制。
-    """
-    from agent_gateway.common.attachment_safety import (
-        strip_data_uri_prefix as _strip_data_uri_prefix,
-    )
+    """按字段顺序共享内联预算；未指定筛选函数的字段处理所有字典项。"""
+    from agent_gateway.common.attachment_safety import strip_data_uri_prefix
     from agent_gateway.routing.agent_http_bridge import E2A_PAYLOAD_MAX_BYTES
 
     try:
-        base_payload = {k: v for k, v in params.items() if k not in ("documents", "media_items")}
+        base_payload = {k: v for k, v in params.items() if k not in fields}
         overhead = len(json.dumps(base_payload, ensure_ascii=False, default=str))
     except Exception:  # noqa: BLE001
         overhead = 4096
     remaining = E2A_PAYLOAD_MAX_BYTES - overhead
 
     async def _maybe_upload(item: dict[str, Any], index: int) -> dict[str, Any]:
-        """超预算的 base64 文档走 HTTP 上传；否则原样返回并扣减预算。"""
         nonlocal remaining
         raw = item.get("base64Data") or item.get("base64_data")
         if not isinstance(raw, str) or not raw.strip():
             return item
         try:
-            data = base64.b64decode(_strip_data_uri_prefix(raw), validate=True)
+            data = base64.b64decode(strip_data_uri_prefix(raw), validate=True)
         except Exception:  # noqa: BLE001
             return item
         if not data:
             return item
-        if len(data) > remaining:
-            persisted = await _upload_document_item_via_http(
-                item,
-                data,
-                session_id=session_id,
-                index=index,
-                agent_client=agent_client,
-                user_id=user_id,
-            )
-            if persisted is not None:
-                return persisted
-            # 上传失败：保留原 base64（若仍超帧限制，由下游链路返回可重试错误）
+        if len(data) <= remaining:
+            remaining -= len(data)
             return item
-        remaining -= len(data)
-        return item
+        persisted = await upload(item, data, index=index)
+        # 上传失败时保留原 base64，由下游处理，不扣减后续条目的预算。
+        return persisted if persisted is not None else item
 
-    items = params.get("documents")
-    if isinstance(items, list):
+    for field, matches in fields.items():
+        items = params.get(field)
+        if not isinstance(items, list):
+            continue
         new_items: list[Any] = []
         for index, item in enumerate(items):
-            if isinstance(item, dict):
-                new_items.append(await _maybe_upload(item, index))
-            else:
-                new_items.append(item)
-        params["documents"] = new_items
-
-    media_items = params.get("media_items")
-    if isinstance(media_items, list):
-        new_media: list[Any] = []
-        for index, item in enumerate(media_items):
-            if isinstance(item, dict) and item.get("type") == "document":
-                new_media.append(await _maybe_upload(item, index))
-            else:
-                new_media.append(item)
-        params["media_items"] = new_media
+            if isinstance(item, dict) and (matches is None or matches(item)):
+                item = await _maybe_upload(item, index)
+            new_items.append(item)
+        params[field] = new_items
     return params
+
+
+def _is_document_media_item(item: dict[str, Any]) -> bool:
+    """与 AgentServer 的 _collect_document_items 对齐，仅在 type 缺省时按文件名判断。"""
+    item_type = item.get("type")
+    if item_type is not None:
+        return item_type == "document"
+    name = Path(str(item.get("filename") or item.get("name") or item.get("path") or "")).name.strip()
+    return name not in {"", ".", ".."} and not is_forbidden_document(filename=name)
+
+
+async def _pre_persist_large_documents(
+    params: dict[str, Any], *, session_id: str | None, agent_client: Any, user_id: str | None
+) -> dict[str, Any]:
+    """分块上传 documents 和 media_items 中超预算的文档。"""
+    return await _pre_upload_attachments(
+        params,
+        fields={"documents": None, "media_items": _is_document_media_item},
+        upload=partial(
+            _upload_document_item_via_http, session_id=session_id, agent_client=agent_client, user_id=user_id,
+        ),
+    )
 
 
 async def _upload_media_item_via_http(
@@ -2156,64 +2150,16 @@ async def _upload_media_item_via_http(
 async def _pre_persist_large_media(
     params: dict[str, Any], *, session_id: str | None, agent_client: Any, user_id: str | None
 ) -> dict[str, Any]:
-    """转发 media.persist 前，把超预算的 base64 图片改为 HTTP bridge 上传。
-
-    小图保留 base64 走 E2A（AgentServer 注入目录落盘）；大图在 Gateway 侧
-    解码后经 HTTP 上传并标记 ``_persisted``，AgentServer 侧直接透传落盘记录，
-    不重复解码。返回处理后的 params（原对象就地修改 media_items）。
-    """
-    items = params.get("media_items")
-    if not isinstance(items, list):
+    """转发 media.persist 前，分块上传 media_items 中超预算的图片。"""
+    if not isinstance(params.get("media_items"), list):
         return params
-    import json as _json
-
-    from agent_gateway.common.attachment_safety import (
-        strip_data_uri_prefix as _strip_data_uri_prefix,
+    return await _pre_upload_attachments(
+        params,
+        fields={"media_items": lambda item: item.get("type") == "image"},
+        upload=partial(
+            _upload_media_item_via_http, session_id=session_id, agent_client=agent_client, user_id=user_id,
+        ),
     )
-    from agent_gateway.routing.agent_http_bridge import E2A_PAYLOAD_MAX_BYTES
-
-    try:
-        base_payload = {k: v for k, v in params.items() if k != "media_items"}
-        overhead = len(_json.dumps(base_payload, ensure_ascii=False, default=str))
-    except Exception:  # noqa: BLE001
-        overhead = 4096
-    remaining = E2A_PAYLOAD_MAX_BYTES - overhead
-    new_items: list[Any] = []
-    for index, item in enumerate(items):
-        if not isinstance(item, dict) or item.get("type") != "image":
-            new_items.append(item)
-            continue
-        raw = item.get("base64Data") or item.get("base64_data")
-        if not isinstance(raw, str) or not raw.strip():
-            new_items.append(item)
-            continue
-        try:
-            data = base64.b64decode(_strip_data_uri_prefix(raw), validate=True)
-        except Exception:  # noqa: BLE001
-            new_items.append(item)
-            continue
-        if not data:
-            new_items.append(item)
-            continue
-        if len(data) > remaining:
-            persisted = await _upload_media_item_via_http(
-                item,
-                data,
-                session_id=session_id,
-                index=index,
-                agent_client=agent_client,
-                user_id=user_id,
-            )
-            if persisted is not None:
-                new_items.append(persisted)
-                continue
-            # 上传失败：保留原 base64（若仍超帧限制，由下游链路返回可重试错误）
-            new_items.append(item)
-            continue
-        remaining -= len(data)
-        new_items.append(item)
-    params["media_items"] = new_items
-    return params
 
 
 def _bind_session_close_release(channel: Any, message_handler: Any) -> None:

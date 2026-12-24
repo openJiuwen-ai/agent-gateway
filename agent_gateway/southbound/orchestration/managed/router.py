@@ -15,6 +15,7 @@ import uuid
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Coroutine, Mapping
 from uuid import UUID
@@ -133,9 +134,9 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     deterministic_agent_instance_id,
     extract_trace_id,
 )
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from agent_gateway.southbound.control.managed import ManagedSandboxControl, SandboxCreateRequest
 from agent_gateway.southbound.data.managed_websocket import ManagedWebSocketPool
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.telemetry import (
     TraceOperation, bind_request_trace, current_request_trace, current_trace_env,
     start_gateway_trace, trace_operation, unsampled_background_trace, bind_cleanup_trace, current_cleanup_trace,
@@ -314,7 +315,7 @@ def is_ws_connect_retryable(exc: BaseException) -> bool:
     return _is_ws_connect_retryable(exc)
 
 
-# AgentServer 请求阶段网络层错误的文本特征：WebSocketAgentServerClient 将
+# AgentServer 请求阶段网络层错误的文本特征：WebSocketConnection 将
 # 连接断开 / 收包失败 / unary 超时统一包装成 RuntimeError，只能按文本识别。
 _AGENT_NETWORK_ERROR_TEXT_TOKENS = (
     "connection closed",
@@ -402,7 +403,7 @@ def _is_agent_network_error(exc: BaseException) -> bool:
     覆盖两类场景：
     - 连接阶段：``_connect_ws_until_ready`` 重试耗尽后抛出的原始网络异常
       （ConnectionError / Timeout / OSError / 502 等）；
-    - 请求阶段：WebSocketAgentServerClient 包装的 ``RuntimeError``（连接
+    - 请求阶段：WebSocketConnection 包装的 ``RuntimeError``（连接
       断开、非流式请求超时）。
 
     业务层错误（ValueError、duplicate request_id 等非网络 RuntimeError）
@@ -742,12 +743,14 @@ class ManagedRouter(SouthboundAgentClient):
         max_instances_per_node: int = 0,
         connect_warmup_enabled: bool = True,
         auth_client: AgentOSAuthenticator | None = None,
-        ws_client_factory: Callable[[], WebSocketAgentServerClient] | None = None,
+        ws_client_factory: Callable[[], WebSocketConnection] | None = None,
         probe_settings: RuntimeProbeSettings | None = None,
         strict_ws_headers: bool = False,
+        prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None,
     ) -> None:
         self._managed_control = managed_control
         self._backend = managed_control.backend
+        self._envelope_preparer = prepare_envelope
         self._strict_ws_headers = strict_ws_headers
         self._registry = registry
         self._agent_manager = agent_manager
@@ -812,9 +815,8 @@ class ManagedRouter(SouthboundAgentClient):
         self._pre_reconnect_semaphore = asyncio.Semaphore(
             _PRE_RECONNECT_MAX_CONCURRENCY
         )
-        # create 后走 Environment frontend 的 WS 代理直连 instance（不走 invoke 链路）：
-        # instance_id(sandbox_id) → 已连接的 WebSocketAgentServerClient
-        self._ws_pool = ManagedWebSocketPool(ws_client_factory or WebSocketAgentServerClient)
+        # 按 sandbox_id 复用直连实例的 WebSocket。
+        self._ws_pool = ManagedWebSocketPool(ws_client_factory)
         self._preparation_traces: dict[str, _PreparationTrace] = {}
         # sandbox_id 集合：已确认 web 南向 running。所有访问同一沙箱的请求
         # 共享就绪结果，热了直接跳过（避免每请求一次 GET）；沙箱删除时移除。
@@ -1768,7 +1770,7 @@ class ManagedRouter(SouthboundAgentClient):
         session_id: str = "",
         agent_type: str = "",
         trace_id: str = "",
-    ) -> WebSocketAgentServerClient:
+    ) -> WebSocketConnection:
         uri = self._agent_ws_url(instance_id, agent_port)
         headers = self._managed_control.ws_headers(trace_id or None)
         return await self._ws_pool.connect_until_ready(
@@ -1820,7 +1822,7 @@ class ManagedRouter(SouthboundAgentClient):
 
     async def _get_ws_client(
         self, runtime: AgentRuntime, *, trace_id: str | None = None,
-    ) -> WebSocketAgentServerClient:
+    ) -> WebSocketConnection:
         """获取（或建立）到该 agent instance 的 WS 直连，不走 invoke 链路.
 
         create 后先 GET 等到 status=running（端口探针成功），再连 WS。
@@ -1849,7 +1851,7 @@ class ManagedRouter(SouthboundAgentClient):
             if not await self._agent_manager.is_current(runtime):
                 raise AgentDeleted("sandbox retired before connecting")
 
-        async def connect(validate_attempt) -> WebSocketAgentServerClient:
+        async def connect(validate_attempt) -> WebSocketConnection:
             preparation = self._preparation_traces.get(instance_id)
             current = current_request_trace()
             owner = preparation.operation if preparation is not None else None
@@ -2143,6 +2145,11 @@ class ManagedRouter(SouthboundAgentClient):
             reason=reason,
         )
 
+    async def _prepare_outbound_envelope(self, envelope: E2AEnvelope) -> None:
+        """Keep asynchronous business preparation outside connection acquisition and network error handling."""
+        if self._envelope_preparer is not None:
+            await self._envelope_preparer(envelope)
+
     async def _send_request_native(
         self,
         envelope: E2AEnvelope,
@@ -2166,9 +2173,10 @@ class ManagedRouter(SouthboundAgentClient):
             )
             if runtime is None or not runtime.is_ready():
                 return self._cancel_noop_response(envelope)
-        elif self._is_connection_cleanup_method(envelope):
-            # webui.connection.closed 只清理已有 AgentServer 进程内的连接级视图；
-            # 没有 READY 实例时直接成功 no-op，不得为清理通知冷启动新沙箱。
+        elif self._is_cleanup_only_method(envelope):
+            # webui.connection.closed 和 cron.sessions.delete 只清理已有 AgentServer
+            # 进程内的东西（连接级视图、定时任务的会话）；没有 READY 实例时直接成功
+            # no-op，不得为清理请求冷启动新沙箱，否则刚释放的沙箱会被重建。
             try:
                 runtime = await self._agent_manager.get_agent(
                     self._extract_user_id(envelope),
@@ -2176,10 +2184,19 @@ class ManagedRouter(SouthboundAgentClient):
                     key_values=self._agent_key_values(envelope.session_id),
                     acquire=True,
                 )
-            except ValueError:
-                return self._connection_closed_noop_response(envelope)
+            except ValueError as exc:
+                if not self._is_cron_sessions_delete(envelope):
+                    # Nothing names an instance to clean (no user, or a key
+                    # field such as the session is missing). The notification
+                    # has nothing left to do.
+                    return self._nothing_to_clean_response(envelope)
+                # The scheduler removes the cron job's record once this
+                # succeeds. A request that could not be answered must fail
+                # like any other, so that the job is tried again later.
+                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+                return self._routing_error_response(envelope, str(exc))
             if runtime is None or not runtime.is_ready():
-                return self._connection_closed_noop_response(envelope)
+                return self._nothing_to_clean_response(envelope)
         else:
             try:
                 runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
@@ -2194,6 +2211,7 @@ class ManagedRouter(SouthboundAgentClient):
                     f"agent_type={runtime.info.agent_type} does not use websocket; "
                     "use 3rdagent.switch / SSH",
                 )
+            await self._prepare_outbound_envelope(envelope)
             # create 后通过 ADX Ingress WS 代理直连 instance，不走 invoke。
             try:
                 ws_client = await self._get_ws_client(runtime)
@@ -2249,7 +2267,7 @@ class ManagedRouter(SouthboundAgentClient):
     async def _sync_channel_config_for_runtime(
         self,
         runtime: AgentRuntime,
-        ws_client: WebSocketAgentServerClient,
+        ws_client: WebSocketConnection,
     ) -> None:
         """Send the current channel snapshot once to a newly used builtin AS."""
         if runtime.info.agent_type != BUILTIN_AGENT_TYPE:
@@ -2276,6 +2294,7 @@ class ManagedRouter(SouthboundAgentClient):
         )
         runtime.attach_to_envelope(envelope)
         try:
+            await self._prepare_outbound_envelope(envelope)
             response = await ws_client.send_request(envelope, timeout=5.0)
         except Exception as exc:  # noqa: BLE001 - retry on the next request
             if generation == self._channel_sync_generation:
@@ -2352,6 +2371,7 @@ class ManagedRouter(SouthboundAgentClient):
                 params={"channels": changes},
             )
             runtime.attach_to_envelope(envelope)
+            await self._prepare_outbound_envelope(envelope)
             ws_client = await self._get_ws_client(runtime)
             response = await ws_client.send_request(envelope, timeout=5.0)
             if not getattr(response, "ok", False):
@@ -2410,6 +2430,7 @@ class ManagedRouter(SouthboundAgentClient):
                     "use 3rdagent.switch / SSH",
                 )
                 return
+            await self._prepare_outbound_envelope(envelope)
             # create 后通过 ADX Ingress WS 代理直连 instance，不走 invoke。
             try:
                 ws_client = await self._get_ws_client(runtime)
@@ -4038,13 +4059,28 @@ class ManagedRouter(SouthboundAgentClient):
                 return
             lifecycle.attempt = None
             raise AgentSandboxCleanupExhausted(self._retirement_message(lifecycle))
+        try:
+            with trace_operation(
+                "gw.agent.retire.wait", attributes={"instance_id": lifecycle.retired_instance},
+            ) as wait_op:
+                await self._poll_retired_sandbox(lifecycle, deadline, wait_op)
+        except TimeoutError as exc:
+            raise AgentRebuildPending("AGENT_REBUILD_PENDING: waiting for the old sandbox") from exc
+
+    async def _poll_retired_sandbox(
+        self, lifecycle: _SandboxLifecycle, deadline: float, wait_op: TraceOperation | None,
+    ) -> None:
         loop = asyncio.get_running_loop()
         retries = 0
+        polls = 0
         try:
             async with asyncio.timeout_at(deadline):
                 while True:
                     retry_at = lifecycle.delete_retry_at
-                    if await self._observe_retired_sandbox(lifecycle, allow_retry=retries < 3):
+                    polls += 1
+                    if await self._observe_retired_sandbox(
+                        lifecycle, allow_retry=retries < 3, polling=True, wait_op=wait_op,
+                    ):
                         return
                     if lifecycle.retired_exhausted:
                         lifecycle.attempt = None
@@ -4055,15 +4091,20 @@ class ManagedRouter(SouthboundAgentClient):
                         max(0.1, self._probe_settings.wait_running_interval_seconds),
                         max(0.0, deadline - loop.time()),
                     ))
-        except TimeoutError as exc:
-            raise AgentRebuildPending("AGENT_REBUILD_PENDING: waiting for the old sandbox") from exc
+        finally:
+            if wait_op is not None:
+                wait_op.set_attribute("poll.count", polls)
 
     async def _observe_retired_sandbox(
-        self, lifecycle: _SandboxLifecycle, *, allow_retry: bool = True,
+        self, lifecycle: _SandboxLifecycle, *, allow_retry: bool = True, polling: bool = False,
+        wait_op: TraceOperation | None = None,
     ) -> bool:
         """Return true only for an explicit absence; retry only after a positive observation."""
+        trace_id = wait_op.trace_id if wait_op is not None else None
         try:
-            await self._managed_control.query(lifecycle.retired_instance)
+            # Even without a wait span, suppress polling GETs only. Keep DELETE on the caller's trace.
+            with unsampled_background_trace("gw.agent.retire.poll", trace_id=trace_id) if polling else nullcontext():
+                await self._managed_control.query(lifecycle.retired_instance)
         except AgentNotFoundError:
             # Keep retired_instance for the caller's generation check: a
             # replacement must not publish the just-retired ID.
@@ -4073,6 +4114,9 @@ class ManagedRouter(SouthboundAgentClient):
             lifecycle.retired_started_at = asyncio.get_running_loop().time()
             return True
         except AgentApiError as exc:
+            if wait_op is not None:
+                error = f"HTTP {exc.status_code}" if exc.status_code else type(exc).__name__
+                wait_op.set_attribute("poll.last_error", error)
             lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
             if self._retirement_exhausted(lifecycle):
                 self._mark_retired_exhausted(lifecycle)
@@ -4497,17 +4541,18 @@ class ManagedRouter(SouthboundAgentClient):
         generation = agent_info.agent_id
         physical_name = self._sandbox_physical_name(agent_info)
         namespace = self._managed_control.agent_namespace
-        # Freeze the create payload once per attempt: a replay of an unknown
-        # create must not change the spec (ADX rejects a changed digest) and
-        # the sandbox inherits the trace of the request that started it.
+
+        # Freeze startup context per POST key (per attempt for backends without keys).
+        # HTTP headers always follow the caller executing the request.
+        @lru_cache(maxsize=1)
+        def create_trace_env(_operation_id: str | None) -> dict[str, str]:
+            return current_trace_env()
+
         create_env_vars = {
             **(env_vars or {}),
             AGENT_GENERATION_ENV: generation,
-            **current_trace_env(),
         }
 
-        # The saved attempt can outlive its caller. Only the body is frozen:
-        # every HTTP exchange belongs to the request executing the attempt.
         async def _create_sandbox_once(request_trace_id: str | None) -> SandboxInfo:
             request = SandboxCreateRequest(
                 namespace=namespace,
@@ -4515,6 +4560,7 @@ class ManagedRouter(SouthboundAgentClient):
                 workspace=workspace,
                 runtime_spec=runtime_spec,
                 env_vars=create_env_vars,
+                trace_env=create_trace_env,
                 builtin=agent_info.agent_type == BUILTIN_AGENT_TYPE,
                 web_port=web_port,
                 trace_id=request_trace_id,
@@ -5498,7 +5544,7 @@ class ManagedRouter(SouthboundAgentClient):
             preparation.operation.record_outcome(outcome, reason="ws_readiness_unconfirmed")
             self._preparation_ready(instance_id, confirmed=False)
 
-    def _observe_ws_ready(self, instance_id: str, client: WebSocketAgentServerClient) -> None:
+    def _observe_ws_ready(self, instance_id: str, client: WebSocketConnection) -> None:
         confirmed = getattr(client, "server_ready", None) is not False
         if not confirmed:
             preparation = self._preparation_traces.get(instance_id)
@@ -5678,16 +5724,29 @@ class ManagedRouter(SouthboundAgentClient):
         return str(envelope.method or "") == ReqMethod.CHAT_CANCEL.value
 
     @staticmethod
-    def _is_connection_cleanup_method(envelope: E2AEnvelope) -> bool:
-        return str(envelope.method or "") == ReqMethod.WEBUI_CONNECTION_CLOSED.value
+    def _is_cleanup_only_method(envelope: E2AEnvelope) -> bool:
+        # Both only act on what an existing AgentServer holds: the view of a
+        # connection that is gone, and the sessions of a cron job.
+        return str(envelope.method or "") in (
+            ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+            ReqMethod.CRON_SESSIONS_DELETE.value,
+        )
 
     @staticmethod
-    def _connection_closed_noop_response(envelope: E2AEnvelope) -> AgentResponse:
+    def _is_cron_sessions_delete(envelope: E2AEnvelope) -> bool:
+        return str(envelope.method or "") == ReqMethod.CRON_SESSIONS_DELETE.value
+
+    @staticmethod
+    def _nothing_to_clean_response(envelope: E2AEnvelope) -> AgentResponse:
+        payload: dict[str, Any] = {"status": "closed"}
+        if ManagedRouter._is_cron_sessions_delete(envelope):
+            # What the scheduler reads from it: no session was listed, none failed.
+            payload = {"status": "noop", "results": [], "failed_count": 0}
         return AgentResponse(
             request_id=str(envelope.request_id or ""),
             channel_id=str(envelope.channel or ""),
             ok=True,
-            payload={"status": "closed"},
+            payload=payload,
         )
 
     @staticmethod
@@ -5736,5 +5795,8 @@ class AgentOSRouterClient(ManagedRouter):
     def __init__(self, backend: AdxControlClient, registry: RegistryClient,
                  agent_manager: AgentManager, *args, **kwargs) -> None:
         from agent_gateway.extensions.adx.control_adapter import AdxControl
+        from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
 
+        if "prepare_envelope" not in kwargs:
+            kwargs["prepare_envelope"] = resolve_envelope_preparer()
         super().__init__(AdxControl(backend), registry, agent_manager, *args, **kwargs)

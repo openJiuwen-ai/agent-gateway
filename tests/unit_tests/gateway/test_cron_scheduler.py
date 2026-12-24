@@ -748,6 +748,44 @@ class TestProjectExecutionAllowed:
 
 
 class TestDropRunEvents:
+    def test_only_pending_wakes_are_unique_per_run(self, tmp_path):
+        svc = _make_scheduler(CronJobStore(path=tmp_path / "cron_jobs.json"))
+        now = datetime.now(tz=ZoneInfo("UTC"))
+        for kind in ("wake", "push", "push_update"):
+            svc.schedule_event(now, kind, "job", "first")
+            svc.schedule_event(now - timedelta(seconds=1), kind, "job", "first")
+        svc.schedule_event(now, "wake", "job", "second")
+        assert [ev.kind for _, _, ev in sorted(svc.events)] == [
+            "push", "push_update", "wake", "push", "push_update", "wake",
+        ]
+
+        assert svc.drop_run_events({"first"}) == 5
+        for run_id in ("first", "second"):
+            svc.schedule_event(now, "wake", "job", run_id)
+        assert [ev.run_id for _, _, ev in sorted(svc.events)] == ["second", "first"]
+
+    async def test_consumed_wake_can_be_requeued_during_dispatch(self, tmp_path):
+        handled = asyncio.Event()
+        now = datetime.now(tz=ZoneInfo("UTC"))
+        later = now + timedelta(hours=1)
+
+        class RequeueScheduler(_TestableScheduler):
+            async def _handle_event(self, ev):
+                self.schedule_event(later, ev.kind, ev.job_id, ev.run_id)
+                handled.set()
+
+        svc = RequeueScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=FakeAgentClient(),
+            message_handler=FakeMessageHandler(), now_fn=now.timestamp,
+        )
+        await svc.start()
+        try:
+            svc.schedule_event(now, "wake", "job", "run")
+            await asyncio.wait_for(handled.wait(), timeout=2)
+            assert [(ts, ev.run_id) for ts, _, ev in svc.events] == [(later.timestamp(), "run")]
+        finally:
+            await svc.stop()
+
     def test_drops_only_matching_runs_and_keeps_heap_order(self, tmp_path):
         """停止在途执行后其排队事件必须一并丢弃,否则隐藏后仍会推送结果。"""
         store = CronJobStore(path=tmp_path / "cron_jobs.json")
@@ -1492,6 +1530,8 @@ class TestReloadKeepsDueUnconsumedEvents:
 
         kept = [ev for _, _, ev in svc.events if ev.run_id == due_run_id]
         assert sorted(ev.kind for ev in kept) == ["push", "wake"]
+        svc.schedule_event(due_dt, "wake", job.id, due_run_id)
+        assert [ev for _, _, ev in svc.events if ev.run_id == due_run_id] == kept
 
     @pytest.mark.asyncio
     async def test_preserved_due_wake_still_triggers_run_after_reload(self, tmp_path):
@@ -1538,6 +1578,8 @@ class TestReloadKeepsDueUnconsumedEvents:
         await svc.reload()
 
         assert all(ev.run_id != stale_run_id for _, _, ev in svc.events)
+        svc.schedule_event(future_dt, "wake", job.id, stale_run_id)
+        assert any(ev.run_id == stale_run_id for _, _, ev in svc.events)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("edition", ["personal", "enterprise"])
@@ -3518,9 +3560,9 @@ class _MemoryCronStore:
 class TestCrashRecoverySkip:
     @pytest.mark.asyncio
     async def test_skips_wake_when_offset_already_passed(self):
-        from agent_gateway.runtime.cron.cron_job_mutations import build_new_cron_job
+        from agent_gateway.runtime.cron.cron_job_mutations import build_cron_job
 
-        job = build_new_cron_job(
+        job = build_cron_job(
             name="past-wake",
             cron_expr="* * * * *",
             timezone="UTC",
@@ -3544,9 +3586,9 @@ class TestCrashRecoverySkip:
 
     @pytest.mark.asyncio
     async def test_future_wake_is_scheduled(self):
-        from agent_gateway.runtime.cron.cron_job_mutations import build_new_cron_job
+        from agent_gateway.runtime.cron.cron_job_mutations import build_cron_job
 
-        job = build_new_cron_job(
+        job = build_cron_job(
             name="future-wake",
             cron_expr="0 0 9 * * ? *",
             timezone="UTC",
@@ -4440,8 +4482,8 @@ def test_cron_store_rejects_groups_on_create_and_update(package):
     }
     group = {"type": "model_group", "id": "group"}
     with pytest.raises(ValueError, match="only support a single model"):
-        mutations.build_new_cron_job(**params, model_selection=group)
-    job = mutations.build_new_cron_job(**params, model_name="configured-model")
+        mutations.build_cron_job(**params, model_selection=group)
+    job = mutations.build_cron_job(**params, model_name="configured-model")
     assert job.model_name == "configured-model"
     with pytest.raises(ValueError, match="only support a single model"):
         mutations.apply_cron_job_patch(job, {"model_selection": group})
@@ -4625,6 +4667,269 @@ class TestCronTeamIdlePublish:
         frames = _cron_status_frames(handler, state.run_id)
         assert len(frames) == 1
         assert frames[0].payload["is_processing"] is False
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("idle_first", [True, False])
+    async def test_enterprise_team_web_drains_reply_before_settling(self, tmp_path, monkeypatch, idle_first, caplog):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        state = _team_idle_state()
+        envelope = SimpleNamespace(
+            request_id="req-web", channel="web", channel_context={}, params={}, user_id="owner",
+        )
+        drained = False
+
+        def status(revision, busy):
+            return AgentResponseChunk(
+                request_id=envelope.request_id,
+                channel_id="web",
+                payload={"event_type": "chat.processing_status", "is_processing": busy},
+                metadata={"runtime_state_revision": revision},
+                is_complete=False,
+            )
+
+        class TeamReply(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                nonlocal drained
+                yield status(1, True)
+                yield status("8", False)
+                yield status(8, "false")
+                yield status(None, False)
+                yield status(2, False)
+                yield status(3, True)
+                if idle_first:
+                    yield status(4, False)
+                yield AgentResponseChunk(
+                    request_id=envelope.request_id,
+                    channel_id="web",
+                    payload={"event_type": "chat.final", "role": "leader", "content": "team result"},
+                    is_complete=False,
+                )
+                if not idle_first:
+                    yield status(4, False)
+                yield status(3, True)
+                yield status(4, False)
+                drained = True
+
+        handler = _RecordingNowaitHandler()
+        client = TeamReply()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"),
+            agent_client=client,
+            message_handler=handler,
+        )
+        result = await svc.run_team_stream_job(
+            envelope=envelope,
+            exec_session_id=state.exec_session_id,
+            cron_meta={"job_id": state.job_id, "run_id": state.run_id},
+            mode="team",
+            timeout_seconds=1,
+            state=state,
+        )
+
+        assert result == ("team result", True)
+        assert drained
+        assert caplog.text.count("invalid team status") == 3
+        assert [(name, frame.get("runtime_state_revision")) for name, frame in svc.live_frames] == [
+            ("chat.processing_status", 1),
+            ("chat.processing_status", 3),
+            ("chat.final", None),
+            ("chat.processing_status", 4),
+        ]
+        assert svc.live_frames[-1][1]["is_processing"] is False
+        assert not _cron_status_frames(handler, state.run_id)
+
+        assert [
+            (msg.payload["runtime_state_revision"], msg.payload["is_processing"])
+            for msg in handler.published if msg.payload.get("event_type") == "chat.processing_status"
+        ] == [(1, True), (3, True), (4, False)]
+        assert not client.unary_requests
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("revision", [None, 2])
+    async def test_manual_team_status_waits_for_approval(self, tmp_path, monkeypatch, revision):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+
+        class WaitingClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                yield AgentResponseChunk(
+                    request_id=envelope.request_id, channel_id="web", is_complete=False,
+                    payload={"event_type": "chat.processing_status", "is_processing": False,
+                             "awaiting_user_input": True, "runtime_state_revision": revision},
+                )
+                pytest.fail("approval must pause consumption")
+
+        state = _team_idle_state()
+        state.manually_triggered = True
+        client = WaitingClient()
+        handler = _RecordingNowaitHandler()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=client, message_handler=handler,
+        )
+        result = await svc.run_team_stream_job(
+            envelope=SimpleNamespace(request_id="req-web", channel="web", channel_context={}, params={}, user_id="owner"),
+            exec_session_id=state.exec_session_id, cron_meta={}, mode="team", timeout_seconds=1, state=state,
+        )
+        assert result == ("", True)
+        assert state.status == "awaiting_approval"
+        assert not client.unary_requests
+        assert not svc.live_frames and not handler.published and not handler.nowait_published
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("ending, cached_revision", [
+        ("eof", None), ("timeout", None), ("exception", None), ("error", None), ("interrupt", None),
+        ("timeout", 2), ("exception", 2), ("error", 4), ("interrupt", 2),
+    ])
+    async def test_team_rechecks_idle_after_cleanup(self, tmp_path, monkeypatch, ending, cached_revision):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        state = _team_idle_state()
+
+        class InterruptedClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                yield AgentResponseChunk(
+                    request_id=envelope.request_id, channel_id="web", is_complete=False,
+                    payload={"event_type": "chat.processing_status", "is_processing": True, "runtime_state_revision": 1},
+                )
+                if cached_revision is not None:
+                    yield AgentResponseChunk(
+                        request_id=envelope.request_id, channel_id="web", is_complete=False,
+                        payload={"event_type": "chat.processing_status", "is_processing": False,
+                                 "runtime_state_revision": cached_revision},
+                    )
+                if ending == "timeout":
+                    await asyncio.Event().wait()
+                if ending == "exception":
+                    raise ConnectionError("test disconnect")
+                if ending in ("error", "interrupt"):
+                    yield AgentResponseChunk(
+                        request_id=envelope.request_id, channel_id="web", is_complete=False,
+                        payload={"event_type": "team.error" if ending == "error" else "chat.ask_user_question"},
+                    )
+
+            async def send_request(self, envelope):
+                self.unary_requests.append(envelope)
+                return SimpleNamespace(ok=True, payload={
+                    "session_id": state.exec_session_id, "runtime": {"revision": 4, "is_processing": False},
+                })
+
+        client = InterruptedClient()
+        handler = _RecordingNowaitHandler()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=client, message_handler=handler,
+        )
+        task = svc.run_team_stream_job(
+            envelope=SimpleNamespace(
+                request_id="req-web", channel="web", params={}, user_id="owner",
+                channel_context={"app_id": "app", "routing": {"group_id": "group", "bot_id": "bot"}},
+            ),
+            exec_session_id=state.exec_session_id, cron_meta={}, mode="team",
+            timeout_seconds=0.05 if ending == "timeout" else 1, state=state,
+        )
+        if ending == "exception":
+            with pytest.raises(ConnectionError):
+                await task
+        else:
+            _, ok = await task
+            assert not ok
+        methods = [request.method for request in client.unary_requests]
+        assert methods == ([ReqMethod.CHAT_CANCEL.value] if ending != "eof" else []) + ["session.get_metadata"]
+        query = client.unary_requests[-1]
+        assert query.user_id == "owner" and query.channel_context["app_id"] == "app"
+        assert query.params == {"session_id": state.exec_session_id}
+        assert query.channel_context["routing"] == {"group_id": "group", "bot_id": "bot"}
+        for frames in ([p for _, p in svc.live_frames], [msg.payload for msg in handler.published]):
+            assert [p["runtime_state_revision"] for p in frames if p.get("is_processing") is False] == [4]
+        assert not handler.nowait_published
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["busy", "unfinished", "retry"])
+    async def test_team_cached_idle_requires_confirmation_after_failed_cancel(self, tmp_path, monkeypatch, case):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        state = _team_idle_state()
+
+        class InterruptedClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                yield AgentResponseChunk(
+                    request_id=envelope.request_id, channel_id="web", is_complete=False,
+                    payload={"event_type": "chat.processing_status", "is_processing": False,
+                             "runtime_state_revision": 2},
+                )
+                raise ConnectionError("stream lost")
+
+            async def send_request(self, envelope):
+                self.unary_requests.append(envelope)
+                if envelope.method == ReqMethod.CHAT_CANCEL.value:
+                    raise ConnectionError("cancel failed")
+                attempt = len(self.unary_requests) - 1
+                if case == "retry":
+                    if attempt == 1:
+                        raise ConnectionError("metadata unavailable")
+                    if attempt == 2:
+                        await asyncio.sleep(3)
+                        pytest.fail("a stalled query must leave time for the last attempt")
+                # A newer busy observation must also invalidate subsequent stale snapshots.
+                busy = case == "busy" and attempt == 1
+                return SimpleNamespace(ok=True, payload={"runtime": {
+                    "revision": 3 if busy or case == "retry" else 2,
+                    "is_processing": busy, "has_unfinished": case == "unfinished",
+                }})
+
+        client = InterruptedClient()
+        handler = _RecordingNowaitHandler()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=client, message_handler=handler,
+        )
+        with pytest.raises(ConnectionError, match="stream lost"):
+            await svc.run_team_stream_job(
+                envelope=SimpleNamespace(request_id="req", channel="web", channel_context={}, params={}, user_id="owner"),
+                exec_session_id=state.exec_session_id, cron_meta={}, mode="team", timeout_seconds=1, state=state,
+            )
+        methods = [req.method for req in client.unary_requests]
+        assert methods == [ReqMethod.CHAT_CANCEL.value] + ["session.get_metadata"] * 3
+        expected = [(3, False)] if case == "retry" else []
+        for frames in ([p for _, p in svc.live_frames], [msg.payload for msg in handler.published]):
+            assert [(p["runtime_state_revision"], p["is_processing"]) for p in frames] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("case", ["busy", "stale", "pending", "other", "unavailable", "waiting"])
+    async def test_team_recovery_never_invents_idle(self, tmp_path, monkeypatch, case):
+        monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
+        state = _team_idle_state()
+
+        class BusyClient(FakeAgentClient):
+            async def send_request_stream(self, envelope):
+                for revision, busy in [(2, False), (3, True)]:
+                    yield AgentResponseChunk(
+                        request_id=envelope.request_id, channel_id="web", is_complete=False,
+                        payload={"event_type": "chat.processing_status", "is_processing": busy,
+                                 "runtime_state_revision": revision},
+                    )
+
+            async def send_request(self, envelope):
+                self.unary_requests.append(envelope)
+                if case == "unavailable":
+                    raise ConnectionError("no metadata")
+                return SimpleNamespace(ok=True, payload={"runtime": {
+                    "session_id": "other" if case == "other" else state.exec_session_id,
+                    "revision": 3 if case == "stale" else 4,
+                    "is_processing": case == "busy", "recovery_pending": case == "pending",
+                    "execution_state": "waiting_for_control" if case == "waiting" else "succeeded",
+                }})
+
+        client = BusyClient()
+        handler = _RecordingNowaitHandler()
+        svc = _RecordingLiveScheduler(
+            store=CronJobStore(path=tmp_path / "cron_jobs.json"), agent_client=client, message_handler=handler,
+        )
+        _, ok = await svc.run_team_stream_job(
+            envelope=SimpleNamespace(request_id="req-web", channel="web", channel_context={}, params={}, user_id="owner"),
+            exec_session_id=state.exec_session_id, cron_meta={}, mode="team", timeout_seconds=1, state=state,
+        )
+        assert not ok
+        assert len(client.unary_requests) == 3
+        assert all(req.method == "session.get_metadata" for req in client.unary_requests)
+        assert [p["is_processing"] for _, p in svc.live_frames] == [True]
+        assert [msg.payload["is_processing"] for msg in handler.published] == [True]
+        assert not handler.nowait_published
 
     @pytest.mark.asyncio
     async def test_paused_team_stream_keeps_the_session_busy(self, tmp_path, monkeypatch):

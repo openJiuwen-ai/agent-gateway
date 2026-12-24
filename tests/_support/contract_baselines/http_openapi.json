@@ -4555,6 +4555,54 @@
         ]
       }
     },
+    "/api/v1/sessions/{session_id}/commands/mcp": {
+      "post": {
+        "description": "查看会话可用的 MCP 服务和工具",
+        "operationId": "webhttp_command_mcp_POST__sessions__session_id__commands_mcp_api_v1_sessions__session_id__commands_mcp_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "additionalProperties": true,
+                    "type": "object"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "查看会话可用的 MCP 服务和工具",
+        "tags": [
+          "commands"
+        ]
+      }
+    },
     "/api/v1/sessions/{session_id}/documents": {
       "post": {
         "description": "保存会话文档",

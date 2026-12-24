@@ -19,20 +19,18 @@ from agent_gateway.channel_manager.channel_manager import ChannelManager
 from agent_gateway.routing.keys import ChannelKey
 
 
-def _owner(manager=None, homepage=None, initial=None):
+def _owner(manager=None, homepage=None, initial=None, web_channel=None):
     from agent_gateway.application.optional_channels import OptionalChannels
     from agent_gateway.startup.deployment_profile import resolve_deployment_profile
 
     manager = manager if manager is not None else ChannelManager(SimpleNamespace())
-    if not hasattr(manager, 'pop_channels_by_id'):
-        manager.pop_channels_by_id = Mock(return_value=[])
     owner = OptionalChannels(
         channel_manager=manager,
         message_handler=SimpleNamespace(handle_persistent_welink_event=AsyncMock()),
         im_inbound=object(),
         im_outbound=object(),
         agent_server_ext=SimpleNamespace(set_key_issuer=Mock()),
-        web_channel=SimpleNamespace(),
+        web_channel=web_channel if web_channel is not None else SimpleNamespace(),
         initial_channels_conf=initial or {},
         homepage_request_dispatched=homepage or asyncio.Event(),
         schedule_agent_prewarm_sync=Mock(),
@@ -199,8 +197,8 @@ async def test_initial_configuration_waits_for_homepage_and_preserves_delay(monk
     from agent_gateway.application import optional_channels as module
 
     gate = asyncio.Event()
-    manager = SimpleNamespace(set_config_callback=Mock(), set_conf=AsyncMock())
-    owner, _ = _owner(manager, gate, {'telegram': {'enabled': False}})
+    owner, manager = _owner(None, gate, {'telegram': {'enabled': False}})
+    manager.set_conf = AsyncMock(wraps=manager.set_conf)
     original_sleep = asyncio.sleep
     delays = []
 
@@ -215,13 +213,13 @@ async def test_initial_configuration_waits_for_homepage_and_preserves_delay(monk
     task = owner.schedule_initial_configuration()
     assert owner.schedule_initial_configuration() is task
     await original_sleep(0)
-    manager.set_conf.assert_not_awaited()
+    assert manager.get_conf('telegram') == {}
     gate.set()
     await task
-    manager.set_conf.assert_awaited_once_with('telegram', {'enabled': False})
+    assert manager.get_conf('telegram') == {'enabled': False}
+    manager.set_conf.assert_not_awaited()
     assert delays == [0.75]
     owner._log_stage.assert_any_call('channel_configuration_applied')
-    # Only the lightweight fake was patched; restore the real module for cleanup.
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
 
@@ -229,8 +227,7 @@ async def test_initial_configuration_waits_for_homepage_and_preserves_delay(monk
 async def test_initial_configuration_headless_timeout_still_applies(monkeypatch):
     from agent_gateway.application import optional_channels as module
 
-    manager = SimpleNamespace(set_config_callback=Mock(), set_conf=AsyncMock())
-    owner, _ = _owner(manager, initial={'telegram': {'enabled': False}})
+    owner, manager = _owner(None, initial={'telegram': {'enabled': False}})
     timeouts = []
 
     async def timeout(awaitable, timeout):
@@ -244,7 +241,7 @@ async def test_initial_configuration_headless_timeout_still_applies(monkeypatch)
     ))
     await owner.schedule_initial_configuration()
     assert timeouts == [5.0]
-    manager.set_conf.assert_awaited_once()
+    assert manager.get_conf('telegram') == {'enabled': False}
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
 
@@ -252,31 +249,112 @@ async def test_initial_configuration_headless_timeout_still_applies(monkeypatch)
 async def test_initial_failure_resets_snapshot_and_does_not_skip_other_channels(monkeypatch):
     from agent_gateway.application import optional_channels as module
 
-    calls = []
+    owner, manager = _owner(None, initial={
+        'telegram': {'enabled': True, 'bot_token': 'tok'},
+        'discord': {'enabled': False},
+    })
+    owner._homepage_request_dispatched.set()
 
-    async def set_conf(name, conf):
-        calls.append((name, conf))
-        if name == 'broken' and conf:
+    def fail_telegram(section):
+        if section:
             raise RuntimeError('SDK unavailable')
+        return {}
 
-    manager = SimpleNamespace(set_config_callback=Mock(), set_conf=set_conf, get_conf_revision=lambda name: 2)
-    gate = asyncio.Event()
-    gate.set()
-    owner, _ = _owner(manager, gate, {'broken': {'enabled': True}, 'healthy': {'enabled': False}})
+    owner._spec_builders['telegram'] = Mock(side_effect=fail_telegram)
     retries = Mock()
     monkeypatch.setattr(owner, '_schedule_channel_config_retry', retries)
-    real_sleep = asyncio.sleep
-
-    async def sleep(delay):
-        await real_sleep(0)
-
-    monkeypatch.setattr(module, 'asyncio', SimpleNamespace(
-        create_task=asyncio.create_task, wait_for=asyncio.wait_for,
-        sleep=sleep, TimeoutError=asyncio.TimeoutError,
-    ))
     await owner.schedule_initial_configuration()
-    assert calls == [('broken', {'enabled': True}), ('broken', {}), ('healthy', {'enabled': False})]
-    retries.assert_called_once_with('broken', {'enabled': True}, expected_revision=2)
+
+    assert manager.get_conf('telegram') == {}
+    assert owner._last_channels_conf['telegram'] == {}
+    assert manager.get_conf('discord') == {'enabled': False}
+    assert manager.get_conf_revision('telegram') == 2
+    retries.assert_called_once_with(
+        'telegram', {'enabled': True, 'bot_token': 'tok'}, expected_revision=2,
+    )
+    await _close(owner)
+
+
+async def test_initial_snapshot_does_not_overwrite_user_write_before_mount():
+    owner, manager = _owner(None, initial={'telegram': {'enabled': True, 'bot_token': 'old'}})
+    owner._homepage_request_dispatched.set()
+    await manager.set_conf('telegram', {'enabled': False})
+    await owner.schedule_initial_configuration()
+    assert manager.get_conf('telegram') == {'enabled': False}
+    await _close(owner)
+
+
+async def test_set_config_during_initial_window_skips_only_written_families():
+    owner, manager = _owner(None, initial={
+        'telegram': {'enabled': True, 'bot_token': 'stale'},
+        'discord': {'enabled': False},
+    })
+    owner._homepage_request_dispatched.set()
+    # 整体替换只把 telegram 写入新配置；telegram revision 递增，未写入的 discord 保持 0。
+    await manager.set_config({'telegram': {'enabled': False}})
+    await owner.schedule_initial_configuration()
+    assert manager.get_conf('telegram') == {'enabled': False}
+    assert manager.get_conf('discord') == {'enabled': False}
+    await _close(owner)
+
+
+async def test_initial_apply_failure_does_not_reset_concurrent_user_write(monkeypatch):
+    owner, manager = _owner(None, initial={'telegram': {'enabled': True, 'bot_token': 'old'}})
+    owner._homepage_request_dispatched.set()
+    applying = asyncio.Event()
+    release_apply = asyncio.Event()
+    calls = 0
+
+    async def apply_once(*, force=False):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            applying.set()
+            await release_apply.wait()
+            raise RuntimeError('SDK unavailable')
+
+    owner._family_appliers['telegram'] = apply_once
+    retries = Mock()
+    monkeypatch.setattr(owner, '_schedule_channel_config_retry', retries)
+    task = owner.schedule_initial_configuration()
+    await applying.wait()
+    await manager.set_conf('telegram', {'enabled': False})
+    release_apply.set()
+    await task
+
+    assert manager.get_conf('telegram') == {'enabled': False}
+    assert owner._last_channels_conf['telegram'] == {'enabled': False}
+    retries.assert_not_called()
+    await _close(owner)
+
+
+async def test_retry_does_not_reset_user_write_made_during_retry_apply(monkeypatch):
+    from agent_gateway.application import optional_channels as module
+
+    owner, manager = _owner()
+    applying = asyncio.Event()
+    release_apply = asyncio.Event()
+    retry_calls = 0
+
+    async def apply(*, force=False):
+        nonlocal retry_calls
+        if force:
+            retry_calls += 1
+            applying.set()
+            await release_apply.wait()
+            raise RuntimeError('still failing')
+
+    owner._family_appliers['telegram'] = apply
+    monkeypatch.setattr(module, 'asyncio', SimpleNamespace(create_task=asyncio.create_task, sleep=AsyncMock()))
+    owner._schedule_channel_config_retry('telegram', {'enabled': True}, expected_revision=0)
+    await applying.wait()
+    await manager.set_conf('telegram', {'enabled': False})
+    release_apply.set()
+    await asyncio.gather(*tuple(owner._channel_retry_tasks))
+
+    assert retry_calls == 1
+    assert manager.get_conf('telegram') == {'enabled': False}
+    assert owner._last_channels_conf['telegram'] == {'enabled': False}
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
 
@@ -309,16 +387,23 @@ async def test_old_retry_cannot_resurrect_a_disabled_channel(monkeypatch):
 async def test_retry_failure_resets_then_backs_off_until_success(monkeypatch):
     from agent_gateway.application import optional_channels as module
 
-    manager = SimpleNamespace(set_config_callback=Mock(), get_conf_revision=lambda name: 2)
-    calls = []
+    owner, manager = _owner()
+    committed = []
+    real_commit = manager.commit_conf_snapshot
 
-    async def set_conf(name, conf):
-        calls.append((name, conf))
-        if len(calls) == 1:
+    def commit(sections):
+        committed.append(sections)
+        return real_commit(sections)
+
+    monkeypatch.setattr(manager, 'commit_conf_snapshot', commit)
+    applies = []
+
+    async def apply_once_failing(*, force=False):
+        applies.append(force)
+        if len(applies) == 1:
             raise RuntimeError('transient SDK error')
 
-    manager.set_conf = set_conf
-    owner, _ = _owner(manager)
+    owner._family_appliers['telegram'] = apply_once_failing
     delays = []
     real_sleep = asyncio.sleep
 
@@ -327,10 +412,12 @@ async def test_retry_failure_resets_then_backs_off_until_success(monkeypatch):
         await real_sleep(0)
 
     monkeypatch.setattr(module, 'asyncio', SimpleNamespace(create_task=asyncio.create_task, sleep=sleep))
-    owner._schedule_channel_config_retry('example', {'enabled': True}, expected_revision=2)
+    owner._schedule_channel_config_retry('telegram', {'enabled': False}, expected_revision=0)
     await asyncio.gather(*tuple(owner._channel_retry_tasks))
-    assert calls == [('example', {'enabled': True}), ('example', {}), ('example', {'enabled': True})]
+    assert committed == [{'telegram': {'enabled': False}}, {'telegram': {}}, {'telegram': {'enabled': False}}]
+    assert applies == [True, False, True]
     assert delays == [2.0, 4.0]
+    assert manager.get_conf('telegram') == {'enabled': False}
     monkeypatch.setattr(module, 'asyncio', asyncio)
     await _close(owner)
 
@@ -361,6 +448,98 @@ async def test_shutdown_cancels_configuration_and_joins_background_stop(monkeypa
     assert not owner._background_stop_tasks
     assert finished.is_set()
     channel.stop.assert_awaited_once()
+
+
+async def test_stop_channels_uses_runtime_records_and_declared_family_stop_order():
+    from agent_gateway.application.channel_runtime import ChannelRuntime
+    from agent_gateway.routing.keys import ChannelKey
+
+    owner, manager = _owner()
+    manager.pop_channels_by_id = Mock(side_effect=AssertionError('legacy pop stop path used'))
+    events = []
+    owner._welink_runtime_instance = SimpleNamespace(
+        stop=AsyncMock(side_effect=lambda: events.append('reader.stop')),
+    )
+    instance = SimpleNamespace(
+        channel_id='welink', on_message=Mock(),
+        stop=AsyncMock(side_effect=lambda: events.append('instance.stop')),
+    )
+    key = ChannelKey('welink', 'default')
+    owner._runtimes[key] = ChannelRuntime(
+        key=key, descriptor=None, desired={}, channel=instance, start_task=None,
+    )
+    orphan = SimpleNamespace(channel_id='feishu', stop=AsyncMock(), start_task=None)
+    manager.register_external_channel(ChannelKey('feishu', 'orphan'), orphan)
+
+    await owner.stop_channels()
+
+    assert events == ['reader.stop', 'instance.stop']
+    assert owner._runtimes == {}
+    manager.pop_channels_by_id.assert_not_called()
+    orphan.stop.assert_not_awaited()
+    await _close(owner)
+
+
+async def test_web_proxy_mount_tracks_lifecycle_record_without_channel_registration(monkeypatch):
+    from dataclasses import replace
+
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.application.web_proxy_mount import WebProxyMount
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
+    from agent_gateway.common import config
+    from agent_gateway.extensions.agentos.registry_watcher import service
+    from agent_gateway.routing.keys import ChannelKey
+    from agent_gateway.runtime.cron import factory
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
+
+    monkeypatch.setattr(config, 'get_config', lambda: {})
+    monkeypatch.setattr(factory, 'load_cron_store_settings',
+                       lambda cfg: SimpleNamespace(endpoints=['http://etcd:2379']))
+
+    class Manager:
+        def __init__(self, channel, cfg):
+            self.closed = 0
+
+        def start(self):
+            pass
+
+        async def reconcile(self, desired):
+            pass
+
+        async def close_all(self):
+            self.closed += 1
+
+    class Watcher:
+        def __init__(self, *, etcd_endpoints, on_desired):
+            self.enabled = True
+
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(web_proxy_listen, 'WebPortManager', Manager)
+    monkeypatch.setattr(service, 'RegistryWatcherService', Watcher)
+    profile = replace(resolve_deployment_profile(), agent_client_type='agentos_router')
+    web = SimpleNamespace()
+    mount = WebProxyMount(
+        web_channel=web,
+        agent_server_ext=SimpleNamespace(resolve_web_endpoint=AsyncMock()),
+        deployment_profile=profile,
+    )
+    key = ChannelKey('web_proxy', 'default')
+
+    await mount.reconcile({'enabled': False})
+    assert mount.runtime.state is LifecycleState.STOPPED and mount.runtime.effective == {'enabled': False}
+    await mount.reconcile({'listen_host': '127.0.0.1'})
+    assert mount.runtime.state is LifecycleState.STOPPED
+    assert web.web_proxy_enabled is False
+    await mount.reconcile({'enabled': True})
+    assert mount.runtime.state is LifecycleState.RUNNING and web.web_proxy_enabled is True
+    assert mount.runtime.key == key
+    assert ChannelManager(SimpleNamespace()).get_by_key(key) is None
+    await mount._release()
 
 
 async def test_dingtalk_shutdown_waits_for_start_task_before_stop(monkeypatch):
@@ -920,6 +1099,56 @@ async def test_dropping_a_section_stops_instead_of_starting_defaults(monkeypatch
         assert not manager.get_channels_by_id('whatsapp')
     finally:
         await _close(owner)
+
+
+async def test_config_callback_preserves_detection_and_apply_order(monkeypatch):
+    owner, manager = _owner()
+    detected = []
+    applied = []
+    should_restart = owner._should_restart_channel
+
+    def detect(family, old, new):
+        detected.append(family)
+        return should_restart(family, old, new)
+
+    async def reconcile(family, *, force):
+        applied.append((family, force))
+
+    async def welink(*, force):
+        applied.append(('welink-reader', force))
+
+    async def proxy(*, force):
+        applied.append(('proxy', force))
+
+    appliers = {}
+    for family in owner._family_appliers:
+        if family == 'welink':
+            appliers[family] = welink
+        elif family == 'web_proxy':
+            appliers[family] = proxy
+        else:
+            async def record(*, force, family=family):
+                await reconcile(family, force=force)
+            appliers[family] = record
+    monkeypatch.setattr(owner, '_should_restart_channel', detect)
+    monkeypatch.setattr(owner, '_family_appliers', appliers)
+    families = [
+        'feishu', 'feishu_enterprise', 'xiaoyi', 'dingtalk', 'welink', 'telegram',
+        'whatsapp', 'discord', 'slack', 'wecom', 'wechat', 'ssh', 'web_proxy',
+    ]
+    manager.mark_channel_restart_pending('welink')
+    manager.mark_channel_restart_pending('ssh')
+    await manager.set_config({name: {'enabled': True} for name in reversed(families) if name not in ('welink', 'ssh')})
+
+    assert detected == families
+    assert applied == [
+        ('feishu', False), ('feishu_enterprise', False), ('xiaoyi', False), ('welink-reader', True),
+        ('dingtalk', False), ('telegram', False), ('discord', False), ('slack', False),
+        ('whatsapp', False), ('wecom', False), ('wechat', False), ('ssh', True), ('proxy', False),
+    ]
+    owner._schedule_agent_prewarm_sync.assert_called_once_with(
+        'agent-prewarm-sync-after-channel-change', delay_seconds=1.0,
+    )
 
 
 async def test_force_restart_pending_rebuilds_unchanged_config(monkeypatch):
@@ -2096,6 +2325,7 @@ async def test_enterprise_feishu_tasks_and_adapters_keep_original_ownership(monk
 @pytest.mark.parametrize('fail_tui', [False, True])
 async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(monkeypatch, fail_tui):
     from agent_gateway.application import single
+    from agent_gateway.application.optional_channels import OptionalChannels
     from agent_gateway.common import config as config_module
     from agent_gateway.cron import proactive_cron_sync
 
@@ -2111,13 +2341,25 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
         client=object(), third_agent=object(), agent_server_ext=object(), extension_registry=object(),
         message_handler=object(), im_inbound=object(), im_outbound=object(),
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
-        heartbeat_service=object(), config_updater=None, channel_manager=object(),
+        heartbeat_service=object(), config_updater=None,
+        channel_manager=SimpleNamespace(
+            register_channel_with_inbound=Mock(), unregister_channel=Mock(),
+        ),
         deployment_profile=finalized_profile,
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )
     monkeypatch.setattr(single, 'assemble_services', AsyncMock(return_value=services))
+    from agent_gateway.application.channel_runtime import ChannelSpec
+    from agent_gateway.channel_manager.catalog import describe
+    from agent_gateway.routing.keys import ChannelKey
+
     web = SimpleNamespace(stop=AsyncMock(side_effect=lambda: events.append('web.stop')))
+    web_factory = AsyncMock(return_value=web)
+    web.mount_spec = ChannelSpec(
+        key=ChannelKey('web', 'default'), config={}, factory=web_factory,
+        mount=describe('web').mount, on_message=AsyncMock(),
+    )
     homepage = asyncio.Event()
     assemble_web_mock = Mock(return_value=(web, homepage))
     monkeypatch.setattr(single, 'assemble_web', assemble_web_mock)
@@ -2128,22 +2370,23 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
 
     monkeypatch.setattr(single, 'start_web_core', start_web)
     runtime = SimpleNamespace(start=AsyncMock(side_effect=lambda: events.append('protocol.ready')), wait_until_closed=asyncio.Event().wait)
-    tui = SimpleNamespace(protocol_runtime=runtime, stop=AsyncMock(side_effect=lambda: events.append('tui.stop')))
+    tui = SimpleNamespace(
+        protocol_runtime=runtime, specs=(),
+        stop=AsyncMock(side_effect=lambda: events.append('tui.stop')),
+    )
     assemble_tui_mock = AsyncMock(return_value=tui, side_effect=RuntimeError('TUI startup failed') if fail_tui else None)
     monkeypatch.setattr(single, 'assemble_tui_acp', assemble_tui_mock)
     monkeypatch.setattr(config_module, 'get_config', lambda: {})
     monkeypatch.setattr(proactive_cron_sync, 'sync_proactive_tick_job', AsyncMock())
     monkeypatch.setattr(single, 'shutdown_gateway_telemetry', AsyncMock(side_effect=lambda: events.append('telemetry.stop')))
 
-    class Channels:
-        def __init__(self, *, channel_manager, message_handler, im_inbound, im_outbound,
-                     agent_server_ext, web_channel, initial_channels_conf,
-                     homepage_request_dispatched, schedule_agent_prewarm_sync, log_stage,
-                     deployment_profile=None):
-            assert channel_manager is services.channel_manager
-            assert web_channel is web
-            assert homepage_request_dispatched is homepage
-            assert deployment_profile is finalized_profile
+    class Channels(OptionalChannels):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            assert kwargs['channel_manager'] is services.channel_manager
+            assert kwargs['web_channel'] is web
+            assert kwargs['homepage_request_dispatched'] is homepage
+            assert kwargs['deployment_profile'] is finalized_profile
             events.append('optional.create')
 
         def start_a2a(self):
@@ -2179,13 +2422,16 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
     if fail_tui:
         with pytest.raises(RuntimeError, match='TUI startup failed'):
             await run()
-        assert events == ['web.ready', 'web.stop', 'services.stop', 'telemetry.stop']
+        assert events == [
+            'optional.create', 'web.ready', 'optional.config.stop', 'optional.a2a.stop',
+            'web.stop', 'optional.channels.stop', 'services.stop', 'telemetry.stop',
+        ]
         services.stop.assert_awaited_once()
         assert assemble_web_mock.call_args.kwargs['profile'] is finalized_profile
         return
     await run()
     assert events == [
-        'web.ready', 'optional.create', 'optional.a2a', 'optional.install',
+        'optional.create', 'web.ready', 'optional.a2a', 'optional.install',
         'protocol.ready', 'optional.schedule', 'optional.config.stop',
         'optional.a2a.stop', 'tui.stop', 'web.stop', 'optional.channels.stop',
         'services.stop', 'telemetry.stop',
@@ -2216,7 +2462,17 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
         start_preparation=Mock(),
     )
     monkeypatch.setattr(single, 'assemble_services', AsyncMock(return_value=services))
-    web = SimpleNamespace(stop=AsyncMock(side_effect=lambda: events.append('web.stop')))
+    from agent_gateway.application.channel_runtime import ChannelSpec
+    from agent_gateway.routing.keys import ChannelKey
+
+    web = SimpleNamespace(
+        channel_id='web', on_message=Mock(),
+        stop=AsyncMock(side_effect=lambda: events.append('web.stop')),
+    )
+    web.mount_spec = ChannelSpec(
+        key=ChannelKey('web', 'default'), config={}, factory=AsyncMock(return_value=web),
+        on_message=AsyncMock(),
+    )
     homepage = asyncio.Event()
     homepage.set()
     monkeypatch.setattr(single, 'assemble_web', Mock(return_value=(web, homepage)))
@@ -2227,7 +2483,7 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
 
     monkeypatch.setattr(single, 'start_web_core', start_web)
     runtime = SimpleNamespace(start=AsyncMock(side_effect=lambda: events.append('protocol.ready')), wait_until_closed=asyncio.Event().wait)
-    tui = SimpleNamespace(protocol_runtime=runtime, stop=AsyncMock())
+    tui = SimpleNamespace(protocol_runtime=runtime, specs=(), stop=AsyncMock())
     monkeypatch.setattr(single, 'assemble_tui_acp', AsyncMock(return_value=tui))
     monkeypatch.setattr(config_module, 'get_config', lambda: {})
     monkeypatch.setattr(proactive_cron_sync, 'sync_proactive_tick_job', AsyncMock())
@@ -2298,9 +2554,8 @@ async def test_web_proxy_reconfiguration_closes_old_resources_and_preserves_web_
     watcher_factory = Mock(side_effect=lambda **values: SimpleNamespace(start=AsyncMock(), stop=AsyncMock(), enabled=True))
     monkeypatch.setattr(web_proxy_listen, 'WebPortManager', manager_factory)
     monkeypatch.setattr(service, 'RegistryWatcherService', watcher_factory)
-    owner, manager = _owner()
     web = WebChannel(WebChannelConfig(host='127.0.0.1', port=0), _DummyBus())
-    owner._web_channel = web
+    owner, manager = _owner(web_channel=web)
     owner._agent_server_ext.resolve_web_endpoint = AsyncMock(return_value='http://127.0.0.1:1')
     owner._agent_server_ext.release_web_endpoint = AsyncMock()
     try:
@@ -2328,6 +2583,71 @@ async def test_web_proxy_reconfiguration_closes_old_resources_and_preserves_web_
         http_session.close.assert_awaited_once()
     finally:
         await _close(owner)
+
+
+async def test_web_proxy_start_failure_cleans_partial_resources_after_rollback(monkeypatch):
+    from dataclasses import replace
+
+    from agent_gateway.application.channel_runtime import LifecycleState
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
+    from agent_gateway.common import config as config_module
+    from agent_gateway.extensions.agentos.registry_watcher import service
+    from agent_gateway.runtime.cron import factory
+    from agent_gateway.startup.deployment_profile import resolve_deployment_profile
+
+    close_all = AsyncMock()
+    watcher_stop = AsyncMock()
+
+    class Manager:
+        def __init__(self, channel, cfg):
+            pass
+
+        def start(self):
+            pass
+
+        async def close_all(self):
+            await close_all()
+
+        async def reconcile(self, desired):
+            pass
+
+    class Watcher:
+        def __init__(self, *, etcd_endpoints, on_desired):
+            self.enabled = True
+
+        async def start(self):
+            raise RuntimeError('etcd unavailable')
+
+        async def stop(self):
+            await watcher_stop()
+
+    monkeypatch.setattr(web_proxy_listen, 'WebPortManager', Manager)
+    monkeypatch.setattr(service, 'RegistryWatcherService', Watcher)
+    monkeypatch.setattr(factory, 'load_cron_store_settings',
+                       lambda cfg: SimpleNamespace(endpoints=['http://etcd:2379']))
+    monkeypatch.setattr(config_module, 'get_config', lambda: {})
+    web = SimpleNamespace()
+    owner, manager = _owner(web_channel=web)
+    owner._web_proxy_mount._deployment_profile = replace(
+        resolve_deployment_profile(), agent_client_type='agentos_router',
+    )
+    owner._web_proxy_mount._agent_server_ext.resolve_web_endpoint = AsyncMock()
+    mount = owner._web_proxy_mount
+    try:
+        with pytest.raises(RuntimeError, match='etcd unavailable'):
+            await manager.set_conf('web_proxy', {'enabled': True})
+    finally:
+        await _close(owner)
+
+    assert manager.get_conf('web_proxy') == {}
+    assert manager.get_conf_revision('web_proxy') == 1
+    assert close_all.await_count == 1
+    assert watcher_stop.await_count == 1
+    assert web.web_proxy_enabled is False
+    assert web.web_resolver is None
+    assert web.web_registry_watcher is None
+    assert mount.runtime.state is LifecycleState.FAILED
+    assert 'etcd unavailable' in mount.runtime.last_error
 
 
 @pytest.mark.parametrize('replacement', [

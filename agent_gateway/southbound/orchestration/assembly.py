@@ -12,7 +12,22 @@ from agent_gateway.southbound.client import AgentServerClient, SouthboundAgentCl
 from agent_gateway.southbound.control.local import RestartAgentServer
 
 if TYPE_CHECKING:
+    from e2a.models import E2AEnvelope
+
     from agent_gateway.startup.deployment_profile import DeploymentProfile
+
+
+def resolve_envelope_preparer(*, enterprise: bool | None = None) -> Callable[[E2AEnvelope], Awaitable[None]] | None:
+    """Prefer the finalized profile. Managed extensions can also be constructed without one."""
+    if enterprise is None:
+        from agent_gateway.enterprise.edition import is_enterprise
+
+        enterprise = is_enterprise()
+    if not enterprise:
+        return None
+    from agent_gateway.enterprise.capabilities.experts.outbound_packages import stamp_expert_packages
+
+    return stamp_expert_packages
 
 
 def assemble_client(
@@ -35,18 +50,13 @@ def assemble_client(
     )
 
     def websocket_factory() -> AgentServerClient:
-        if not profile.is_enterprise:
-            from agent_gateway.southbound.orchestration.static.client import build_static_client
+        from agent_gateway.southbound.orchestration.static.client import build_static_client
 
-            return build_static_client(
-                uri, shared_directory_layout=shared_directory_layout,
-                ssl_context=ssl_context, restart_agentserver=restart_agentserver,
-            )
-        client = WebSocketAgentServerClient(
-            ping_interval=20.0, ping_timeout=600.0, ssl_context=ssl_context,
+        return build_static_client(
+            uri, shared_directory_layout=shared_directory_layout, ssl_context=ssl_context,
+            restart_agentserver=None if profile.is_enterprise else restart_agentserver,
+            prepare_envelope=resolve_envelope_preparer(enterprise=profile.is_enterprise),
         )
-        client.shared_directory_layout = shared_directory_layout
-        return client
 
     client = resolve_agent_server_client(
         extension, mode=profile.client_mode, websocket_factory=websocket_factory,
