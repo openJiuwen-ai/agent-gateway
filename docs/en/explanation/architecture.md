@@ -61,9 +61,10 @@ See the [E2A protocol reference](../reference/e2a-protocol.md) for field definit
 
 ## Outbound target model
 
-Interactive channels (Web / TUI / ACP) resolve outbound targets in three classes with a
-fixed precedence: **request level > connection level > session level > explicit broadcast
-policy**. The first level that hits an open connection short-circuits.
+For ordinary targeted delivery, interactive channels (Web / TUI / ACP) check **request >
+connection > session** and stop at the first open connection. Explicit broadcasts and team
+fan-out have separate policies. Web team events check `RoutingTarget` first, while responses
+check the request connection first.
 
 | Target class | Authoritative source |
 | --- | --- |
@@ -75,14 +76,15 @@ The resolution outcome is read-only and used only for diagnostic logs and test
 assertions; it does not change the return contract of `channel.send` /
 `dispatch_to_session`:
 
-- `delivered`: a single target was hit and delivered.
+- `delivered`: the channel sent the frame to the resolved recipients.
 - `no_target`: no candidate could be resolved.
 - `ambiguous`: several incompatible candidates at one level; **never delivered**, none is picked arbitrarily.
-- `disconnected`: a candidate exists but is closed; a closed request-level target is **not** degraded to session level.
+- `disconnected`: the original target disconnected and no eligible replacement was found.
 
 Invariants:
 
-- When a request-level target is gone, only two continuations are allowed: an A4P rebind, or the reconnect successor of the same subject and session. Other windows, other subjects, and connections past the grace period never inherit.
+- When a request target is gone, an A4P rebind or a reconnect successor for the same subject and session takes priority. The grace period limits when a successor can claim the request, not how long it can receive output while connected to that session.
+- Without an explicit team target or a successor, Web sends a background heartbeat event only to a single matching WebSocket. Zero or multiple matches mean no delivery. Other responses and events can reach session subscribers filtered by frame identity only while the session has an active deferred round registration. An ordinary disconnect never triggers a session broadcast.
 - No level may fall back across users or across sessions.
 - Session-less broadcast is allowed only for explicit policies (cron push, cron status, health-check relay, proactive notification) and is never the fallback of a failed resolution.
 

@@ -672,51 +672,19 @@ class GitDiffWatcherRegistry:
         self.mark_dirty(watch.project_id, watch_id=watch_id)
 
     def cleanup_ws(self, ws: Any) -> None:
-        """清理该连接下所有 watcher(设计文档 §4.2.0 / §5.2.4)。
-
-        断连时调用,避免 watcher 仍继续轮询推送。
-        同步方法:在 event loop 内序列化执行,dict 遍历使用 ``list()`` 快照,
-        写入操作与持锁的 ``add_watch``/``remove_watch`` 可能交错但不会
-        导致迭代异常(dict size 变更已被 ``list()`` 快照规避)。
-        """
-        ws_id = id(ws)
-        watch_ids: set[str] = set()
-        for wid in list(self._ws_watches.get(ws_id, set())):
-            watch_ids.add(wid)
-        self._ws_watches.pop(ws_id, None)
-        for watch_id in watch_ids:
-            watch = self._watches.pop(watch_id, None)
-            if watch is not None:
-                pid = watch.project_id
-                pw = self._project_watches.get(pid)
-                if pw is not None:
-                    pw.discard(watch_id)
-                    if not pw:
-                        self._project_watches.pop(pid, None)
-                        self._cancel_poll_task(pid)
+        """断连时移除该连接的订阅，保留仍有其他订阅的项目轮询。"""
+        # 先摘下整组索引，逐条移除时就不会修改正在遍历的集合。
+        for watch_id in self._ws_watches.pop(id(ws), ()):
+            self._remove_watch_internal(watch_id)
 
     def cleanup_project(self, project_id: str) -> None:
-        """清理该项目下所有 watcher(设计文档 §4.1.4 / §4.2.0)。
-
-        隐藏/删除项目时调用。同步方法,与 ``cleanup_ws`` 一样依赖 ``list()``
-        快照规避 dict 迭代期间 size 变更,与持锁的 add/remove/update 可能交错
-        但不破坏结构。
-        """
-        watch_ids = list(self._project_watches.get(project_id, set()))
-        for watch_id in watch_ids:
-            watch = self._watches.pop(watch_id, None)
-            if watch is not None:
-                ws_id = id(watch.ws)
-                ws_set = self._ws_watches.get(ws_id)
-                if ws_set is not None:
-                    ws_set.discard(watch_id)
-                    if not ws_set:
-                        self._ws_watches.pop(ws_id, None)
-        self._project_watches.pop(project_id, None)
+        """隐藏或删除项目时移除其所有连接的订阅，并停止项目轮询。"""
+        for watch_id in self._project_watches.pop(project_id, ()):
+            self._remove_watch_internal(watch_id)
         self._cancel_poll_task(project_id)
 
     def _remove_watch_internal(self, watch_id: str) -> GitDiffWatch | None:
-        """从所有索引中移除 watcher(调用方需持锁)。"""
+        """从剩余索引中移除订阅；调用方持锁或在事件循环内同步清理。"""
         watch = self._watches.pop(watch_id, None)
         if watch is None:
             return None

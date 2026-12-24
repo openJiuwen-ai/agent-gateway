@@ -60,3 +60,22 @@ async def test_config_revision_changes_when_a_user_disables_a_channel() -> None:
 
     assert manager.get_conf("telegram") == {}
     assert manager.get_conf_revision("telegram") == initial_revision + 1
+
+
+async def test_commit_conf_snapshot_bumps_revisions_without_callback() -> None:
+    calls = []
+
+    async def on_updated(conf: dict) -> None:
+        calls.append(conf)
+
+    manager = ChannelManager(
+        _MessageHandler(),
+        config={"working": {"enabled": True}},
+        on_config_updated=on_updated,
+    )
+    revisions = manager.commit_conf_snapshot({"telegram": {"enabled": False}})
+    assert revisions == {"telegram": 1}
+    assert manager.get_conf("telegram") == {"enabled": False}
+    assert manager.get_conf("working") == {"enabled": True}
+    assert manager.get_conf_revision("telegram") == 1
+    assert calls == []

@@ -26,6 +26,7 @@ from agent_gateway.channel_manager.web.web_connect import (
     _DEFERRED_SESSION_TTL_SEC,
 )
 from agent_gateway.routing.keys import RoutingKey
+from agent_gateway.routing.outbound_resolution import OutboundOutcome, OutboundResolution, TargetLevel
 from e2a.agent_models import AgentRef
 from tests.unit_tests.channel._web_channel_factory import make_web_channel
 
@@ -274,6 +275,45 @@ async def test_deferred_session_heartbeat_unreachable_still_dropped(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("make_message", "windows", "level"), [
+    (_res_message, 2, TargetLevel.SESSION),
+    (_event_message, 1, TargetLevel.CONNECTION),
+    (_event_message, 2, None),
+])
+async def test_deferred_heartbeat_only_restricts_events_to_one_socket(
+    monkeypatch, make_message, windows, level,
+):
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal")
+    channel = make_web_channel()
+    _mark_deferred_session(channel, "sess-1")
+    sockets = [_FakePeer(str(index)) for index in range(windows)]
+    for ws in sockets:
+        ws._web_connection_user_id = "u1"
+        _register_session_peer(channel, ws, "sess-1")
+    http = _FakeHttpOutbound("http", "sess-1", user_id="u1")
+    channel.delivery.register(http)
+    channel.delivery.register(_FakeHttpOutbound("other", "sess-1", user_id="u2"))
+    msg = make_message("sess-1")
+    msg.metadata.update(user_id="u1", automation={"kind": "heartbeat"})
+    broadcast = _capture_broadcast(monkeypatch, channel)
+    _patch_projection(monkeypatch, channel)
+    resolutions = []
+    monkeypatch.setattr(channel, "_log_outbound_resolution", lambda _, result: resolutions.append(result))
+
+    await channel.send(msg)
+
+    if level is None:
+        assert broadcast == []
+        assert resolutions == [OutboundResolution(
+            OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
+        )]
+    else:
+        expected = {*sockets, http} if level is TargetLevel.SESSION else set(sockets)
+        assert {peer for _, peer in broadcast} == expected
+        assert resolutions == [OutboundResolution(OutboundOutcome.DELIVERED, level, "web", "resolved")]
+
+
+@pytest.mark.asyncio
 async def test_fallback_filters_peers_by_frame_user_id(monkeypatch: pytest.MonkeyPatch):
     """回退 peers 按帧 user_id 过滤：其它用户的同会话连接不接收。"""
     channel = make_web_channel()
@@ -395,8 +435,9 @@ async def test_fallback_skips_closed_http_outbound(monkeypatch: pytest.MonkeyPat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("make_message", [_res_message, _event_message])
 async def test_expired_deferred_session_falls_back_to_explicit_drop(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, make_message,
 ):
     """登记超过 TTL 的会话不再回退，判定期顺带摘除过期登记。"""
     channel = make_web_channel()
@@ -408,7 +449,11 @@ async def test_expired_deferred_session_falls_back_to_explicit_drop(
     broadcast = _capture_broadcast(monkeypatch, channel)
     _patch_projection(monkeypatch, channel)
 
-    await channel.send(_res_message("sess-1"))
+    msg = make_message("sess-1")
+    if msg.type == "event":
+        # A heartbeat without a matching socket still prunes the expired registration.
+        msg.metadata.update(user_id="u1", automation={"kind": "heartbeat"})
+    await channel.send(msg)
 
     assert broadcast == []
     assert "sess-1" not in channel._deferred_round_sessions
