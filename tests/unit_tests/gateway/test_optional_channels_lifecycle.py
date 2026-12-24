@@ -2345,7 +2345,7 @@ async def test_single_retains_optional_startup_and_shutdown_stage_boundaries(mon
         channel_manager=SimpleNamespace(
             register_channel_with_inbound=Mock(), unregister_channel=Mock(),
         ),
-        deployment_profile=finalized_profile,
+        deployment_profile=finalized_profile, revocation=None,
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )
@@ -2458,6 +2458,7 @@ async def test_single_shutdown_still_stops_services_after_a_channel_start_failed
         cron_scheduler=object(), cron_controller=object(), heartbeat_controller=object(),
         heartbeat_service=object(), config_updater=None, channel_manager=manager,
         deployment_profile=DeploymentProfile("personal", "", "", "websocket", requires_initial_connection=True),
+        revocation=None,
         stop=AsyncMock(side_effect=lambda: events.append('services.stop')),
         start_preparation=Mock(),
     )

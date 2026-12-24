@@ -15,6 +15,7 @@ from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from agent_gateway.auth.credential_access import CredentialAccess, CredentialUpdate, CredentialUpdateSink
     from agent_gateway.auth.service import AuthService
+    from agent_gateway.extensions.agentos.auth_revocation import RevocationRuntime
     from agent_gateway.startup.deployment_profile import DeploymentProfile
     from agent_gateway.startup.startup_context import StartupContext
 
@@ -62,6 +63,9 @@ class GatewayServices:
     credential_update_sink: CredentialUpdateSink | None = None
     _callback_task: asyncio.Task | None = None
     deployment_profile: DeploymentProfile | None = None
+    #: The account-revocation subscription and its executors; ``None`` where
+    #: accounts are not deleted through etcd, or in the enterprise edition.
+    revocation: RevocationRuntime | None = None
 
     def start_preparation(self) -> None:
         self.cron_startup.start()
@@ -77,6 +81,13 @@ class GatewayServices:
             self._callback_task = asyncio.create_task(prepare(), name="gateway-callback-preparation")
 
     async def stop(self) -> None:
+        # 先停订阅：之后不会再登记新的清理；手头的清理在吊销自己的收尾里等待，有上限。
+        # 订阅要在定时任务和 AgentServer 客户端之前停，清理会用到它们。
+        if self.revocation is not None:
+            try:
+                await self.revocation.stop()
+            except Exception:
+                logger.exception("[App] revocation stop failed")
         await self.cron_startup.stop()
         if self._callback_task is not None:
             self._callback_task.cancel()
@@ -321,6 +332,13 @@ async def assemble_services(
     cron_controller.set_credential_access(credential_access)
     cron_controller.bind_agent_client(client)
     from agent_gateway.application.cron_startup import CronStartup
+    from agent_gateway.extensions.agentos.auth_revocation import assemble_revocation
+
+    # 账户吊销：订阅 etcd 里的删除记录，并接上关闭连接、清理定时任务、停止实例。
+    # 只在通过 etcd 删除账户的部署里装配，其余部署得到 None，行为不变。
+    revocation = assemble_revocation(
+        config=get_config(), agent_client=client, cron_controller=cron_controller,
+    )
     from agent_gateway.runtime.cron.factory import load_cron_store_settings
 
     cron_startup = CronStartup(
@@ -454,4 +472,5 @@ async def assemble_services(
         credential_access=credential_access,
         credential_update_sink=credential_update_sink,
         deployment_profile=profile,
+        revocation=revocation,
     )

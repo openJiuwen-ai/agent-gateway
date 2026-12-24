@@ -5,7 +5,7 @@ type: F
 author: yechenzhen
 author_email: yechenzhen1@huawei.com
 modules: [extensions/agentos]
-files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/channel_manager/web/web_connect.py, agent_gateway/channel_manager/web/invoke.py, tests/unit_tests/extensions/test_agentos_auth_revocation_event.py, tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py, tests/unit_tests/extensions/test_agentos_auth_revocation_service.py, tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py, tests/unit_tests/channel/test_web_revocation_gate.py, tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py, agent_gateway/channel_manager/protocol/web_proxy/web_proxy_connect.py, agent_gateway/channel_manager/protocol/web_proxy/web_proxy_listen.py, tests/unit_tests/channel/test_web_proxy_revocation_gate.py]
+files: [agent_gateway/extensions/agentos/auth_revocation/__init__.py, agent_gateway/extensions/agentos/auth_revocation/assembly.py, agent_gateway/extensions/agentos/auth_revocation/event.py, agent_gateway/extensions/agentos/auth_revocation/watch.py, agent_gateway/extensions/agentos/auth_revocation/service.py, agent_gateway/extensions/agentos/auth_revocation/connections.py, agent_gateway/channel_manager/web/web_connect.py, agent_gateway/channel_manager/web/invoke.py, agent_gateway/application/services.py, agent_gateway/application/single.py, agent_gateway/application/web.py, tests/unit_tests/extensions/test_agentos_auth_revocation_assembly.py, tests/unit_tests/gateway/test_application_assembly_contract.py, tests/unit_tests/extensions/test_agentos_auth_revocation_event.py, tests/unit_tests/extensions/test_agentos_auth_revocation_watch.py, tests/unit_tests/extensions/test_agentos_auth_revocation_service.py, tests/unit_tests/extensions/test_agentos_auth_revocation_connections.py, tests/unit_tests/channel/test_web_revocation_gate.py, tests/integration/gateway/test_agentos_auth_revocation_watch_wire.py, agent_gateway/channel_manager/protocol/web_proxy/web_proxy_connect.py, agent_gateway/channel_manager/protocol/web_proxy/web_proxy_listen.py, tests/unit_tests/channel/test_web_proxy_revocation_gate.py]
 designs: [D-20261210-1341-agentos-auth-revocation]
 design_note: null
 ---
@@ -15,10 +15,10 @@ design_note: null
 ## 关联依据
 
 - 设计：[D-20261210-1341-agentos-auth-revocation](../designs/active/D-20261210-1341-agentos-auth-revocation/design.md)。
-- spec：[S_02_auth_revocation_subscription](../specs/agentos/S_02_auth_revocation_subscription.md)，适用于订阅组件被创建并启动之后的行为。
-- 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写；2026-12-21 记录契约定稿后再次修订，同日把键方案改为每次删除一个键；同日增加 PR5 与 PR6；2026-12-22 记录 PR5、PR6 的检视修复和 PR4 的关闭，并增加 PR7；2026-12-23 记录 PR7 两轮检视修复和删除会话请求重建沙箱的缺口。
+- spec：[S_02_auth_revocation_subscription](../specs/agentos/S_02_auth_revocation_subscription.md)，适用于订阅组件被创建并启动之后的行为，以及它在进程里的装配。
+- 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写；2026-12-21 记录契约定稿后再次修订，同日把键方案改为每次删除一个键；同日增加 PR5 与 PR6；2026-12-22 记录 PR5、PR6 的检视修复和 PR4 的关闭，并增加 PR7；2026-12-23 记录 PR7 两轮检视修复和删除会话请求重建沙箱的缺口；2026-12-24 增加 PR9（装配）。
 - 日期：2026-12-10 初版；2026-12-15 按新版方案修订通知契约后重写；2026-12-21 记录契约定稿后再次修订，同日把键方案改为每次删除一个键；同日增加 PR5。
-- 实际实施范围：十个 MR 中的七个。PR1（订阅基础，已合入 develop，squash `10e21cd86`）、PR2（连接索引，已合入）、PR3（Web 入口接线，已合入，squash `43493115f`）、记录契约修订（已合入 develop）、PR5（web_proxy 接线，已合入 develop）与 PR6（关闭动作，已合入 develop）。PR3 把 `ConnectionIndex` 接到 Web 入口：`WebChannel` 构造新增 `revocation_gate` 参数（None 即未启用），握手拿到 IAM UUID 后登记（失效账户 1008 拒绝），`dispatch_web_request` 入口复核失效即 FORBIDDEN 拒答，断开时摘除。记录契约修订把已合入的解析和订阅改为定稿契约：四字段记录，删用户的写在 `/agentos/manager/delete/{user_id}`，删实例的写在 `/agentos/manager/delete/{user_id}/{inst_id}`，按 `scope` 分派到 `on_revoke` 与新增的 `on_sandbox_delete`，不合法的记录跳过并告警，`sandbox` 记录按键去重。PR5 把 web_proxy 入口接到同一个 gate：被代理的请求和隧道在鉴权后登记，已删除账户的请求不转发（HTTP 403、隧道 1008）；等上游应答、流式写出、隧道转发期间账户被删除时，内容不再交给客户端。PR6 提供关闭连接的执行器（本批：`auth_revocation/close.py` 与 `jobs.py`）：按索引以 1008 关闭已删除账户的连接，关闭在后台执行，订阅的回调只登记任务。PR4（写出屏障与 TUI）已于 12-22 关闭，不再实施。PR7 提供定时任务清理的执行器（本批：`auth_revocation/cron_cleanup.py`），同样在后台执行。停止实例的处理器、分发器和路由器方法已随 !951 合入 develop，订阅的 Watch 传输同时改为 gRPC 优先；原计划的 PR8 不再单独提交。PR9 应用装配尚未实施。
+- 实际实施范围：十个 MR 中的八个。PR1（订阅基础，已合入 develop，squash `10e21cd86`）、PR2（连接索引，已合入）、PR3（Web 入口接线，已合入，squash `43493115f`）、记录契约修订（已合入 develop）、PR5（web_proxy 接线，已合入 develop）与 PR6（关闭动作，已合入 develop）。PR3 把 `ConnectionIndex` 接到 Web 入口：`WebChannel` 构造新增 `revocation_gate` 参数（None 即未启用），握手拿到 IAM UUID 后登记（失效账户 1008 拒绝），`dispatch_web_request` 入口复核失效即 FORBIDDEN 拒答，断开时摘除。记录契约修订把已合入的解析和订阅改为定稿契约：四字段记录，删用户的写在 `/agentos/manager/delete/{user_id}`，删实例的写在 `/agentos/manager/delete/{user_id}/{inst_id}`，按 `scope` 分派到 `on_revoke` 与新增的 `on_sandbox_delete`，不合法的记录跳过并告警，`sandbox` 记录按键去重。PR5 把 web_proxy 入口接到同一个 gate：被代理的请求和隧道在鉴权后登记，已删除账户的请求不转发（HTTP 403、隧道 1008）；等上游应答、流式写出、隧道转发期间账户被删除时，内容不再交给客户端。PR6 提供关闭连接的执行器（本批：`auth_revocation/close.py` 与 `jobs.py`）：按索引以 1008 关闭已删除账户的连接，关闭在后台执行，订阅的回调只登记任务。PR4（写出屏障与 TUI）已于 12-22 关闭，不再实施。PR7 提供定时任务清理的执行器（本批：`auth_revocation/cron_cleanup.py`），同样在后台执行。停止实例的处理器、分发器和路由器方法已随 !951 合入 develop，订阅的 Watch 传输同时改为 gRPC 优先；原计划的 PR8 不再单独提交。PR9 把以上各部分装配到一起（本批：`auth_revocation/assembly.py`，以及 `application/services.py`、`single.py`、`web.py` 里的接线）：只在一体机运行时下装配，进程读完删除记录之后才开始监听，收到记录后关闭连接、清理定时任务、停止实例。
 - 契约来源：`2026-12-09 方案文档《用户删除后的登录态吊销与连接注销设计》`（第 5.3 节定义标记结构）。12-15 修订：初版按 `/mindagent/{认证域}/auth/revocations/{事件 ID}` JSON 通知实现；新版方案把标记改为 `/agentos/manager/deleted-user/{username}`，值为纯 UUID，lease 86400 秒，按 username 键、按 UUID 匹配。12-21 定稿：管理面把删用户的记录写在 `/agentos/manager/delete/{user_id}`，删实例的记录写在 `/agentos/manager/delete/{user_id}/{inst_id}`，值为四字段 JSON（`user_id`、`user_name`、`scope`、`agent_type`），`user` 记录租约 86400 秒、`sandbox` 记录租约 600 秒，删除之间互不覆盖；不合法的记录跳过并告警；停止实例不核对归属。同日的第一稿是所有删除共用一个固定键 `/agentos/manager/deletion`，评估并发后果后排除，改为用键的层数区分两种删除（见决策 30）。本文件描述定稿后的现状。
 
 ## 决策归属与关系
@@ -91,20 +91,30 @@ design_note: null
 46. **读取失败和删除失败都会重试，不当作清理完成，并且不放弃。** etcd 存储和文件存储的 `list_jobs` 在读失败时返回空列表，原先的 `jobs_of_user` 会把读失败当成“该账户没有任务”。现在 `jobs_of_user` 用不吞掉读失败的方式读取，读不到就抛出异常；`delete_account_jobs` 对每个身份的查询和每个任务的删除分别隔离，能删的照常删，有遗漏时抛出 `CronCleanupIncomplete`。`CronCleaner` 随后再清理一遍。第一稿重试 5 遍之后放弃；检视意见指出，存储或 AgentServer 的故障如果比重试窗口长，残留的任务在这个进程里就再也不会被清理，并且会继续执行。现在重试没有尽头：间隔从 1 秒增长到 5 分钟后保持不变，直到清理完为止。等待用定时器实现，等待中的账户不占用后台任务的并发名额；`aclose()` 取消等待中的重试，进程重启后仍在租约内的记录会重新触发清理；`retry_now()` 让所有还在清理中的账户立即再清理一遍，装配时在订阅重新开始一轮后调用。一直没有清理完的账户，前 5 遍逐遍告警，之后每 12 遍告警一次。检视意见建议把记录放回待处理位置；只放回不会带来新的运行，等待中的重试才会（12-23，PR7，依据检视意见）。
 47. **账户查空之后再确认一遍。** 账户失效之前已经通过入口检查的请求，可能还在处理中，并可能在清理列出任务之后才把任务写入存储；这时任务列表里已经没有剩余项，不会触发重试。检视意见给了两种办法：在创建任务的路径上用失效标记做原子校验或写前复核，或者在清理返回成功之前再次列出并清理，直到连续的快照为空。失效标记以 IAM UUID 为键，入口已经据此拒绝新的请求；定时任务以 username 为键，创建任务有三个入口，写入前的复核属于装配批的接线。所以本批采用第二种：账户被查空之后 30 秒再查一遍（`CONFIRM_DELAY_SECONDS`），查到任务就删除并重新开始确认，连续两遍为空才结束（12-23，PR7，依据检视意见）。
 48. **删除会话的请求不会为没有实例的用户重建沙箱（已修复）。** 定时任务的会话保存在用户沙箱的 AgentServer 里，`purge_job` 通过 `delete_cron_sessions` 向它发请求。AgentOS 路由器对一般请求是“没有就绪的实例就创建一个”，只对取消对话和连接关闭通知两种请求例外，代码注释写明这类清理请求不得冷启动新沙箱，而 `cron.sessions.delete` 不在例外之内。处理 PR7 的第二轮检视意见时发现了这一点：用户被删除时实例停止和定时任务清理同时进行，沙箱先被释放时，清理发出的删除会话请求会给已删除的用户重建一个沙箱；工作目录已随用户删除时，请求报错，清理无法完成。修复把删除会话的请求并入路由器现有的“只清理已有实例”分支：没有就绪的实例时直接返回成功（没有会话、没有失败），实例就绪时照常转发。修复前用替身运行，请求进入创建沙箱的路径；修复后同一请求直接返回，创建接口没有被调用。普通用户在没有沙箱时删除定时任务，也不再只为删除会话而创建沙箱（12-23）。PR9 装配不再有这一项前置条件。检视意见指出，清理分支原有的 `except ValueError` 对删除会话的请求是一条新引入的成功路径：信封里没有用户，或者实例按会话划分而这个请求不带会话时，查找实例会抛出 `ValueError`，原先被当成“没有会话可删”而返回成功，任务记录随之被删除，沙箱里的会话却还在。现在只有“没有就绪的实例”才返回成功；查找实例失败时返回路由错误，调度器保留任务记录并重试。连接关闭通知在同样情况下仍直接成功，与改动之前一致。
+49. **按部署形态启用，不设单独的开关。** 设计 5.3 把启用条件留到装配时确定，6.1 的 PR9 一栏写的是“启用开关（默认关）”。一体机功能目前没有生产环境，不做过渡阶段，所以不设开关：运行时是一体机（`JIUWENSWARM_RUNTIME_PROFILE=agentos`）、不是企业版，并且配置了 etcd 端点（`gateway.cron.etcd_endpoints`）时装配；其他部署不装配，行为与引入之前一致。端点复用定时任务存储的配置项，不新增地址。一体机运行时没有配置端点时不装配，记录一次警告后照常启动：这是部署问题，不以此拒绝启动（12-24，PR9，按用户“不做过渡阶段”的要求）。
+50. **进程读完删除记录之后才开始监听，读不到就不启动。** 启动流程在装配 Web 通道之前等待订阅的第一轮完成，最多 30 秒；超时则停止订阅和执行器，启动失败并记录原因。没有采用“先启动、在后台同步”：同步完成之前进程不知道哪些账户已删除，这段时间里接入的连接和处理的请求都得不到复核。订阅自己会在后台一直重试，这里的时限只约束启动流程（12-24，PR9）。
+51. **关停时先停订阅，等待手头的清理，等待有上限。** 订阅先停，之后不再登记新的清理；清理用到的定时任务控制器和 AgentServer 客户端此时都还在。随后等待正在进行的关闭连接和清理定时任务，最多 5 秒；超过后不再等待，取消还在进行的实例停止尝试，释放两个执行器。没有完成的清理不在这次关停里继续：记录仍在 etcd 里，下次启动读到后重新执行，重复执行无害。不加这个上限时，一次卡住的删除会让进程退不出来；定时任务的一次删除本身可能长达两分多钟（等运行停止最多 10 秒，请求删除会话最长 120 秒）。吊销的停止抛出异常时只记录日志，其余服务照常停止（12-24，PR9）。
+52. **新一轮就绪时，定时任务清理器立即重试。** 订阅每进入一次 `ready`，装配方调用一次 `CronCleaner.retry_now()`：上一轮暂停期间没能清理完的账户立即再清理一遍，不等各自的重试间隔（12-24，PR9）。
+53. **`grpcio` 声明为直接依赖。** Watch 自 12-22 起优先走 gRPC，此前 `grpcio` 只由 OpenTelemetry 的 gRPC 上报器和 pymilvus 间接带入，这两个依赖一旦变化，Watch 会悄悄回退到 HTTP。现在直接声明。没有安装它时仍然回退，订阅照常工作（12-24，PR9）。
 
 ## 与设计的偏差
 
 | # | 设计 | 实际做法 | 原因与影响 |
 | --- | --- | --- | --- |
-| 1 | 方案文档 5.2 要求“发现 Watch 断线或订阅失败时关闭相关存量连接，使用 1013” | 订阅只进入暂停并关闸；关闭连接属于第二批清理接线 | 本批未接入任何入口，没有可关闭的存量连接。闸门状态已可供第二批使用 |
+| 1 | 方案文档 5.2 要求“发现 Watch 断线或订阅失败时关闭相关存量连接，使用 1013”；5.6 要求暂停超过 30 秒时关闭存量连接、新请求返回 503 | 订阅只进入暂停。暂停期间已有的失效标记继续生效，存量连接不断开，新连接照常接入，新请求照常处理 | PR9 只做装配，装配之后这一项才有了可关闭的存量连接。暂停期间的入口行为要改动 Web 和 web_proxy 两个入口，单独作为一个 MR 评审。在那之前，订阅暂停期间发生的删除要到订阅恢复后才生效 |
 | 2 | 方案文档 5.2 恢复时“对存量凭据做一次校准” | 校准钩子已按 12-10 版实现，12-15 按新版方案移除 | 新版方案 5.2 的恢复策略是“新连接重新经过 Manager 鉴权，不保存 token 做批量复核”，不需要校准钩子 |
 | 3 | I-01 的验证要求在真实 etcd 上验证进度请求和修订号的顺序 | 阅读两版 etcd 的源码核对行为，并在回环服务器的替身上验证线的用法；真实 etcd 上没有运行 | 开发环境没有 etcd 和容器运行时。与真实 etcd 的差异只能由实际运行发现，列为遗留 |
 | 4 | 方案要求清理被删除账户的定时任务时删除它的会话 | `purge_job` 通过 `delete_cron_sessions` 向用户沙箱发请求；路由器原先对没有就绪实例的用户会创建实例 | 已修复：路由器把删除会话的请求按“没有就绪的实例时直接成功”处理，与取消对话、连接关闭通知相同。在替身上验证，没有在真实部署上运行 |按会话划分实例（`agent_key_fields` 含 `session_id`）的部署里，删除会话的请求不带会话，定位不到实例，清理会一直重试并告警；这类部署里的会话清理需要另行设计。
+| 5 | 设计 6.1 的 PR9 一栏：启用开关（默认关） | 按部署形态启用，不设开关（决策 49） | 一体机功能没有生产环境，不做过渡阶段。不在启用范围内的部署不装配，行为不变 |
+| 6 | 设计 6.1 的 PR9 一栏包含“暂停超 30 秒 1013/503”和用户文档 | PR9 只做装配，这两项另提一个 MR | 装配是独立的一步：把它单独合入，暂停期间的入口行为再单独评审。见第 1 行 |
 
 ## 实际执行与证据
 
 | 执行日期 / 验证范围 | 实现版本与环境 | 命令 / 复现步骤 / 记录链接 | 实际结果 | 未覆盖项 / 失败原因 |
 | --- | --- | --- | --- | --- |
+| 2026-12-24 / PR9 装配的聚焦用例 | 分支 `feature/user-revocation-assembly`，基于 develop `4bde13a30`；订阅是真实对象，etcd、定时任务控制器和路由器是替身 | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_assembly.py tests/unit_tests/gateway/test_application_assembly_contract.py tests/unit_tests/gateway/test_optional_channels_lifecycle.py --no-cov -q -p no:cacheprovider` | 三个文件通过 153 项。装配 14 项：一体机之外、没有 etcd 端点、企业版都不装配，没有端点时记录警告；端点取自定时任务存储的配置；删除账户后它的连接以 1008 关闭、定时任务按两个身份各读一次后被删除、实例被停止；删除沙箱只停止那一个实例，连接和定时任务不受影响；订阅重新进入 `ready` 时清理器重试；启动时等待第一轮完成；读不到记录时启动失败并记录原因，之后不再清理；关停时先停订阅并等待手头的清理；清理没有结束时放弃等待并记录警告；关停之后不再清理；`GatewayServices.stop()` 先停吊销，吊销停止出错时其余服务照常停止。接线契约新增 2 个测试（4 个用例）：个人版的服务装配得到 `None`；Web 通道拿到装配对象的连接索引，没有装配时为 `None`；进程读完删除记录之后才装配 Web 通道并监听，读不到时不监听、启动失败 | 没有在真实 etcd 上运行；停止实例用替身路由器验证 |
+| 2026-12-24 / PR9 的全量单元测试 | 同上 | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 11414 项，跳过 21 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`，用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`，与本次改动无关 |
+| 2026-12-24 / PR9 的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 298 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
 | 2026-12-22 / PR6 检视修复（关闭改为后台执行） | 分支 `feature/user-revocation-close`，变基到 develop `e02d2b4a7`（PR5 合入后）；连接与订阅为替身 | `.venv/bin/python -m pytest tests/unit_tests/extensions/test_agentos_auth_revocation_close.py tests/unit_tests/extensions/test_agentos_auth_revocation_jobs.py --no-cov -q -p no:cacheprovider` | 通过 24 项：关闭执行器 13 项，后台任务 11 项。关闭执行器新增 7 项：回调在慢连接关闭之前返回、连接由后台任务关闭、运行期间再次到达的记录让该账户再关闭一次、`drain` 等待慢连接直到它的超时、`aclose` 不等超时就放弃、再次运行时关闭仍登记着的连接、用真实的订阅和关闭执行器复现检视意见里的场景（一个账户的 5 条连接各用 0.4 秒关闭，另一个账户的记录紧随其后：后者的连接在 1 秒内关闭，订阅保持就绪，前者的 5 条连接全部关闭；把关闭放回回调里执行时该用例失败）；去掉 2 项：“关闭时限小于订阅的等待上限”（关闭已不在回调里执行，这个比较不再有意义）和“重复关闭无害”（由“再次运行时关闭仍登记着的连接”取代）。后台任务 11 项：登记后立即返回、等待全部结束、同一个键同时只运行一个任务、多次再次登记只再执行一次、任务结束后再次登记会开始新任务、不同键互不等待、并发上限为 2 时同时运行的不超过 2 个、默认并发数为正、并发数必须为正、失败被记录且不影响其他任务、关闭后不再接受任务 | 没有经过真实入口的连接对象；关闭没有总时限，一个账户的连接很多且都卡住时，该账户的任务会持续较久 |
 | 2026-12-23 / PR7 的全量单元测试（两轮检视修复后重跑） | 分支 `feature/user-revocation-cron-cleanup`，基于 develop `082c95795`（PR6 合入后） | `.venv/bin/python -m pytest tests/unit_tests tests/auth -q --no-cov -p no:cacheprovider` | 通过 10814 项，跳过 21 项，失败 7 项 | 7 项失败都在 `tests/unit_tests/channel/test_web_proxy_channel.py`，用例要绑定 `127.0.0.2`，开发机的回环接口只有 `127.0.0.1`，与本次改动无关 |
 | 2026-12-23 / PR7 的 ST | 同上 | `.venv/bin/python -m pytest st_test/testcases_gateway --no-cov -q -p no:cacheprovider` | 通过 298 项，失败 1 项 | 失败的是 `test_gateway_tls.py::test_gateway_serves_wss_on_web_and_ws_on_protocol[127.0.0.2]`，原因同上一行 |
@@ -137,41 +147,41 @@ design_note: null
 
 ### 可见行为、副作用与证据有效范围
 
-前五批没有改变 Gateway 的任何对外行为（订阅组件与连接索引没有被装配）。PR3 与 PR5 引入 Web、web_proxy 入口的接线点，但 `revocation_gate` 默认 None：未装配（PR9 之前）时各路径逐分支旁路，对外行为不变。可以被观察到的是接线本身：构造传入 gate 后，握手登记、失效拒绝、派发拒答、断开摘除都可通过替身验证。
+PR1–PR7 没有改变 Gateway 的对外行为（订阅组件与连接索引没有被装配）。PR9 起，在一体机运行时下（配置了 etcd 端点、不是企业版）对外行为有了变化：启动时最多等待 30 秒读完删除记录，读不到时进程不启动；已删除账户的新连接被拒绝（WebSocket 1008，被代理的 HTTP 请求 403），它的存量连接被关闭，定时任务被删除，实例被停止；删除沙箱后，对应的实例被停止。个人版、企业版和没有配置 etcd 端点的一体机运行时不装配，对外行为不变。
 
-- 模型和用户可见结果：无（默认关闭）。
-- 真实入口：WebChannel 构造参数；测试直接构造并驱动 `handle_connection`。
-- 独立副作用：无。gate 为替身时不触任何外部系统。
+- 模型和用户可见结果：已删除账户的连接以 1008 `account revoked` 关闭，它的定时任务被删除、实例被停止；删除沙箱后该实例被停止。
+- 真实入口：装配后的行为用真实的订阅加替身的 etcd、定时任务控制器和路由器验证。两个入口拿到连接索引、进程读完删除记录之后才监听，由启动流程的契约测试验证。
+- 独立副作用：装配后，进程在运行期间读取 etcd，向路由器发出停止实例的请求，删除定时任务。订阅暂停期间，访问 etcd 的请求会一直重试。
 
-以上证据对应当前提交。以下情况需要重新验证：换用真实 etcd；更换 aiohttp 或 Python 的小版本；清理接线合入后。
+以上证据对应当前提交。以下情况需要重新验证：换用真实 etcd；更换 aiohttp、grpcio 或 Python 的小版本；暂停期间的入口行为合入后。
 
 ## 验证结论
 
-- 已证明范围：删除记录（键的两种形态、键与值在账户和 scope 上一致、四个字段、UUID 与 scope 取值）的校验，不合法记录的跳过，`user` 与 `sandbox` 两种记录的分派、多条记录的快照和 `sandbox` 记录的按键去重；Watch 流对订阅确认、变更、进度、取消和压缩的识别，以及无法解析的内容被拒绝；订阅的状态转移、代次、活性检测、暂停和恢复；失效标记的保留和引用；在真实的 HTTP 栈上进度请求与订阅请求位于同一个请求；非 200 应答读错误体失败时不泄漏连接并换端点重试；`kv_client` 与 `endpoints` 不一致时立即报错；Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路；web_proxy 入口的鉴权后登记、转发前拒绝、HTTP 应答与流式复核、隧道转发复核与摘除；关闭执行器按索引以 1008 关闭已删除账户的连接，失败与超时不影响其余连接；路由器对删除会话的请求在没有就绪实例时不创建沙箱；定时任务清理执行器的查找范围、企业版下的停止运行与删除会话、读取失败不当作没有任务、没有清理完时一直重试、账户查空后再确认一遍、失败隔离，以及回调先返回而删除在后台进行。
-- 未覆盖或未通过的承诺：没有在真实 etcd 上运行。停止实例的处理器和分发器已随 !951 合入，但没有在本批验证，也没有装配；关闭连接和定时任务清理的执行器已实现，但回调要到装配批才交给订阅，存量连接、在途的流、隧道和定时任务目前仍不会被处理；写出前检查与 TUI 接线（原 PR4）已关闭，不再实施，Web 入口因此没有写出前的检查；`on_revoke` 与 `on_sandbox_delete` 的生产调用方尚未接入。按会话划分实例的部署里，删除会话的请求定位不到实例，被删除账户的定时任务会一直重试并告警，尚未设计解决办法；
-- 可支持的交付判断：前七批的范围（I-01、Web 入口与 web_proxy 入口接线、关闭连接与清理定时任务的执行器）已经实现并经过替身验证，可以作为装配的基础。默认关闭下不改变现有行为。
+- 已证明范围：删除记录（键的两种形态、键与值在账户和 scope 上一致、四个字段、UUID 与 scope 取值）的校验，不合法记录的跳过，`user` 与 `sandbox` 两种记录的分派、多条记录的快照和 `sandbox` 记录的按键去重；Watch 流对订阅确认、变更、进度、取消和压缩的识别，以及无法解析的内容被拒绝；订阅的状态转移、代次、活性检测、暂停和恢复；失效标记的保留和引用；在真实的 HTTP 栈上进度请求与订阅请求位于同一个请求；非 200 应答读错误体失败时不泄漏连接并换端点重试；`kv_client` 与 `endpoints` 不一致时立即报错；Web 入口的握手登记、1008 拒绝、派发阻断与默认关闭旁路；web_proxy 入口的鉴权后登记、转发前拒绝、HTTP 应答与流式复核、隧道转发复核与摘除；关闭执行器按索引以 1008 关闭已删除账户的连接，失败与超时不影响其余连接；路由器对删除会话的请求在没有就绪实例时不创建沙箱；定时任务清理执行器的查找范围、企业版下的停止运行与删除会话、读取失败不当作没有任务、没有清理完时一直重试、账户查空后再确认一遍、失败隔离，以及回调先返回而删除在后台进行；装配的启用条件与端点来源；装配之后删除账户时关闭连接、清理定时任务、停止实例，删除沙箱时只停止那一个实例；启动时等待第一轮完成，超时后不启动；关停的顺序、等待上限和关停后不再清理；服务装配、Web 通道和启动流程三处接线。
+- 未覆盖或未通过的承诺：没有在真实 etcd 上运行，gRPC 与 JSON 网关两种传输都只在替身和回环服务器上验证过。停止实例在装配测试里用替身路由器验证，没有在真实环境运行。订阅暂停期间的入口行为（以 1013 关闭存量连接，暂停超过 30 秒时新请求返回 503）和取消本地待执行的请求没有实现，另提 MR。写出前检查与 TUI 接线（原 PR4）已关闭，不再实施，Web 入口因此没有写出前的检查。用户文档还没有补充关闭码的含义。按会话划分实例的部署里，删除会话的请求定位不到实例，被删除账户的定时任务会一直重试并告警，尚未设计解决办法；
+- 可支持的交付判断：八个 MR 的范围（I-01、Web 入口与 web_proxy 入口接线、关闭连接与清理定时任务的执行器、装配）已经实现并经过替身验证。装配只在一体机运行时下生效，其他部署的行为不变。真实 etcd 上的验证和暂停期间的入口行为是仍需完成的两项。
 
 ### 覆盖与资料同步
 
 - 已盘点：与通知订阅相关的现有代码，包括 `common/etcd/client.py`、registry watcher、config updater、Web 和 TUI 的握手入口。
 - 已理解：etcd JSON 网关的 Watch 用法和进度请求的规则，依据是两版源码。
 - 已检视：本批新增的四个源文件和四个测试文件；12-15 复核了检视意见两条（session 泄漏与端点一致性）并修复。
-- 已更新：spec `S_02_auth_revocation_subscription` 随 12-15 与 12-21 两次契约修订同步；设计文档 5.2、6.1 与验证表同步到定稿契约和两层键方案；PR5 增加 4.2e（web_proxy 入口接线）；PR6 增加 4.2f（关闭执行器与后台任务）；PR7 增加 4.2g（定时任务清理）。
-- 明确排除：按记录停止实例已随 !951 合入，不在本批范围。写出屏障与 TUI 入口的检查（原 PR4）已关闭，不再实施。
+- 已更新：spec `S_02_auth_revocation_subscription` 随 12-15 与 12-21 两次契约修订同步；设计文档 5.2、6.1 与验证表同步到定稿契约和两层键方案；PR5 增加 4.2e（web_proxy 入口接线）；PR6 增加 4.2f（关闭执行器与后台任务）；PR7 增加 4.2g（定时任务清理）；PR9 增加 4.2h（装配），并在 1.3 和 4.3 补上 gRPC 优先的传输选择（12-22 起这样实现，此前规格只写了 JSON 网关）。
+- 明确排除：按记录停止实例已随 !951 合入，PR9 只做装配。写出屏障与 TUI 入口的检查（原 PR4）已关闭，不再实施。订阅暂停期间的入口行为和用户文档另提 MR。
 
 ## 已知遗留
 
 | 遗留项 | 未处理原因 / 性质 | 影响与现有处置 | 后续入口 / 条件及所需验证 |
 | --- | --- | --- | --- |
-| 没有在真实 etcd 上运行 | 开发环境没有 etcd | 与真实 etcd 的差异只能由实际运行发现 | 在有 etcd 的环境验证进度请求与修订号顺序 |
-| PR2 连接索引 | 已实现并合入：`ConnectionIndex`（register/unregister/connections/user_ids），登记时 retain、摘除时 release，失效账户拒绝登记且不留引用 | 已由 PR3 接入 Web 入口 | 已闭合 |
-| PR3 Web 入口接线 | 已实现：`WebChannel` 构造注入 `revocation_gate`（None 旁路），握手登记/1008 拒绝，`dispatch_web_request` 复核 FORBIDDEN，断开摘除；UUID 存连接属性，路由身份不变 | `revocation_gate` 尚无生产装配方（PR9 前默认 None，行为与未引入一致）；失效连接要到装配后才会被主动关闭（PR6） | PR6 关闭动作；装配批 |
+| 没有在真实 etcd 上运行 | 开发环境没有 etcd | 与真实 etcd 的差异只能由实际运行发现；gRPC 与 JSON 网关两种传输的首次就绪、重连和压缩都没有在真实 etcd 上运行过 | 在有 etcd 的环境验证进度请求与修订号的顺序，以及两种传输 |
+| PR2 连接索引 | 已实现并合入：`ConnectionIndex`（register/unregister/connections/user_ids），登记时 retain、摘除时 release，失效账户拒绝登记且不留引用 | 已由 PR3 接入 Web 入口，由 PR9 装配 | 已闭合 |
+| PR3 Web 入口接线 | 已实现：`WebChannel` 构造注入 `revocation_gate`（None 旁路），握手登记/1008 拒绝，`dispatch_web_request` 复核 FORBIDDEN，断开摘除；UUID 存连接属性，路由身份不变 | 已由 PR9 装配：一体机运行时下 `WebChannel` 拿到装配对象的连接索引，失效连接由 PR6 的执行器关闭；其他部署仍为 None | 已闭合 |
 | PR4 写出屏障与 TUI | 已关闭（12-22），不再实施：一体机不向用户提供 TUI 和 ACP 入口；WebSocket 连接在账户失效后由 PR6 关闭，关闭之后不再有写出 | Web 入口没有写出前的检查：账户失效之后、连接关闭之前，已在执行的请求产生的流仍会写出 | 已闭合。如需拦住这段写出，在 `base_ws_channel.py` 写出前复核失效 |
-| PR5 web_proxy | 已实现：鉴权后登记、转发前复核、HTTP 应答与流式复核、隧道转发复核与摘除；`revocation_gate` 默认 None 即旁路 | 已删除账户在删除前建立的流和隧道会被结束，但不会收到明确的关闭码 | PR6 关闭动作 |
-| PR6 关闭动作 | 已实现：`close.py` 按索引以 1008 关闭已删除账户的连接，失败与超时不影响其余连接；`ConnectionCloser` 把关闭交给 `BackgroundJobs` 在后台执行，回调立即返回 | 回调还没有交给订阅（装配批），目前 `on_revoke` 仍为空操作 | PR9 装配时把 `ConnectionCloser(index).on_revoke` 交给订阅；停机时先停订阅，再调用 `drain()` 或 `aclose()` |
-| PR7 定时任务清理 | 已实现：`cron_cleanup.py` 按记录里的 `user_name`（以及 `user_id`）删除该账户的全部定时任务，不做归属检查，连同会话和正在执行的任务一起处理（企业版相同）；存储读不到或有任务没能删除时重试，仍没有清理完时告警；`CronCleaner` 把删除交给 `BackgroundJobs` 在后台执行，回调立即返回 | 回调还没有交给订阅（装配批），目前 `on_revoke` 仍为空操作；中断正在执行的任务是尽力而为 | PR9 装配时把 `CronCleaner(controller).on_revoke` 与关闭连接的回调一起交给订阅；在真实的任务存储上验证 |
-| 实例停止（原 PR8） | 已由 !951 提供：`auth_revocation/instance_stop.py` 的处理器和分发器，`ManagedRouter.stop_instance`、`stop_user_instances`；尚未装配，`on_revoke` 的这一部分与 `on_sandbox_delete` 仍为空操作 | 收到记录后托管实例不会被停止 | PR9 装配时把处理器交给订阅；在真实环境验证 |
-| PR9 应用装配 | 尚未实现 | 订阅没有启动，闸门没有接到任何入口 | 设计 6.1。装配与启用条件、暂停 30 秒后 1013/503 |
+| PR5 web_proxy | 已实现：鉴权后登记、转发前复核、HTTP 应答与流式复核、隧道转发复核与摘除；`revocation_gate` 默认 None 即旁路 | 已由 PR9 装配：与 WebSocket 入口共用同一个通道对象，因此共用同一个连接索引。已删除账户在删除前建立的流和隧道会被结束，但不会收到明确的关闭码 | 已闭合 |
+| PR6 关闭动作 | 已实现：`close.py` 按索引以 1008 关闭已删除账户的连接，失败与超时不影响其余连接；`ConnectionCloser` 把关闭交给 `BackgroundJobs` 在后台执行，回调立即返回 | 已由 PR9 装配：`on_revoke` 交给订阅；关停时先等待手头的关闭（最多 5 秒），再 `aclose()` | 已闭合 |
+| PR7 定时任务清理 | 已实现：`cron_cleanup.py` 按记录里的 `user_name`（以及 `user_id`）删除该账户的全部定时任务，不做归属检查，连同会话和正在执行的任务一起处理（企业版相同）；存储读不到或有任务没能删除时重试，仍没有清理完时告警；`CronCleaner` 把删除交给 `BackgroundJobs` 在后台执行，回调立即返回 | 已由 PR9 装配：`on_revoke` 交给订阅，订阅每进入一次 `ready` 就调用一次 `retry_now()`。中断正在执行的任务是尽力而为 | 在真实的任务存储上验证 |
+| 实例停止（原 PR8） | 已由 !951 提供：`auth_revocation/instance_stop.py` 的处理器和分发器，`ManagedRouter.stop_instance`、`stop_user_instances`。已由 PR9 装配：`on_revoke` 和 `on_sandbox_delete` 都接到分发器 | 关停时还在进行的停止尝试被取消，它们的记录在下次启动时重读 | 在真实环境验证 |
+| PR9 应用装配 | 已实现：`assembly.py` 的 `assemble_revocation` 和 `RevocationRuntime`，以及服务装配、Web 通道、启动流程三处接线。暂停超过 30 秒后的 1013/503 和用户文档不在这个 MR 里 | 订阅暂停期间，存量连接不断开，新连接照常接入：暂停期间发生的删除要到订阅恢复之后才生效（设计 5.6 要求 30 秒后关闭存量连接、新请求返回 503） | 另提 MR：暂停期间的入口行为，以及用户文档里关闭码的含义 |
 | 请求或响应经过会缓存整个请求体的中间件时，Watch 无法工作 | 已知限制 | 这类部署下订阅无法建立，会一直处于暂停 | 部署时确认 Gateway 到 etcd 之间没有这样的中间件 |
 | 所有删除共用一个键 | 已闭合：12-21 改为删用户和删实例的记录分在两层的键上（决策 30） | 新的删除不再替换别的删除的记录 | 已闭合 |
 | 键的租约随最后一次写入变化 | 已闭合：每条记录自带租约，互不影响 | 无 | 已闭合 |

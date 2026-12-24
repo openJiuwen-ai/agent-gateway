@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from pathlib import Path
 import subprocess
@@ -314,7 +315,8 @@ class TestAgentPrewarmSync:
         monkeypatch.setenv("JIUWENSWARM_AGENT_PREWARM", "1")
         monkeypatch.setattr("agent_gateway.common.config.get_config", lambda: {})
         monkeypatch.setattr("agent_gateway.cron.proactive_cron_sync.sync_proactive_tick_job", AsyncMock())
-        services = Mock(config_updater=None, stop=AsyncMock())
+        # Revocation is not assembled here: Mock would otherwise stand in for it.
+        services = Mock(config_updater=None, stop=AsyncMock(), revocation=None)
         services.channel_manager.enabled_channels = ["web"]
         services.client.send_request = AsyncMock(return_value=SimpleNamespace(ok=True))
         monkeypatch.setattr(single, "assemble_services", AsyncMock(return_value=services))
@@ -881,6 +883,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
         assert value.message_handler is handler and value.channel_manager is cm
         assert value.deployment_profile is not None
         assert value.deployment_profile.edition == profile.edition
+        assert value.revocation is None  # Accounts are not deleted through etcd in these deployments.
         handler_factory.assert_called_once_with(
             value.client, session_login_bindings=bindings_seen[0],
         )
@@ -1040,7 +1043,7 @@ async def test_web_assembly_keeps_original_instances_and_first_request_gate(monk
     services = SimpleNamespace(
         client=client, message_handler=handler, channel_manager=manager,
         extension_registry=plugins, heartbeat_service=health, cron_controller=cron,
-        heartbeat_controller=heartbeat,
+        heartbeat_controller=heartbeat, revocation=None,
         auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink,
     )
     actual, gate = assemble_web(profile=profile, services=services, ctx=ctx, on_config_saved=save)
@@ -1069,3 +1072,110 @@ async def test_web_assembly_keeps_original_instances_and_first_request_gate(monk
     assert channel.send.await_args.args[0].session_id == 's'
     await handler.on_recommendation_event(TOPIC_STARTERS_READY_EVENT, {'ok': True})
     channel.broadcast_event.assert_awaited_once_with(TOPIC_STARTERS_READY_EVENT, {'ok': True})
+
+
+@pytest.mark.parametrize('assembled', [False, True])
+async def test_web_assembly_hands_the_channel_the_revocation_gate(monkeypatch: pytest.MonkeyPatch, assembled: bool) -> None:
+    # Both entries (the WebSocket entry and the web_proxy listener) use the one
+    # WebChannel, so the connection index it is given is what they all register with.
+    from agent_gateway.application.inbound import MessagePreprocessor
+    from agent_gateway.application.web import assemble_web
+    from agent_gateway.channel_manager.protocol.web_proxy import web_proxy_listen
+    from agent_gateway.channel_manager.web import (
+        app_web_handlers,
+        git_diff_watcher,
+        web_connect,
+    )
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+    from agent_gateway.startup.startup_context import StartupContext
+
+    profile = DeploymentProfile('personal', '', '', 'websocket', requires_initial_connection=True)
+    gate = object()
+    built = []
+    def constructor(*args, **kwargs):
+        built.append(kwargs)
+        return SimpleNamespace(channel_id='web', registered_methods=lambda: set())
+    monkeypatch.setattr(web_connect, 'WebChannel', constructor)
+    monkeypatch.setattr(web_proxy_listen, 'register_3rdagent_web_method', Mock())
+    watchers = SimpleNamespace(set_channel=Mock(), set_diff_status_fetcher=Mock())
+    monkeypatch.setattr(git_diff_watcher, 'get_git_diff_watcher_registry', lambda: watchers)
+    monkeypatch.setattr(app_web_handlers, '_register_web_handlers', Mock())
+    ctx = StartupContext(
+        agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+        shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=MessagePreprocessor(),
+        connect_with_retry=AsyncMock(), log_stage=Mock(),
+    )
+    manager = SimpleNamespace(register_channel_with_inbound=Mock(), deliver_to_message_handler=AsyncMock())
+    services = SimpleNamespace(
+        client=object(), message_handler=SimpleNamespace(), channel_manager=manager,
+        extension_registry=SimpleNamespace(bind_application_plugins=Mock()),
+        heartbeat_service=None, cron_controller=None, heartbeat_controller=None,
+        auth_service_provider=None, credential_update_sink=None,
+        revocation=SimpleNamespace(gate=gate) if assembled else None,
+    )
+
+    assemble_web(profile=profile, services=services, ctx=ctx, on_config_saved=AsyncMock())
+
+    assert built[0]['revocation_gate'] is (gate if assembled else None)
+
+
+@pytest.mark.parametrize('records_read', [False, True])
+async def test_single_start_reads_deletion_records_before_listening(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, records_read: bool,
+) -> None:
+    # Nothing listens before the process knows which accounts are already
+    # deleted. When the records cannot be read, nothing listens at all.
+    from agent_gateway.application import single
+    from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
+    from agent_gateway.routing.keys import ChannelKey
+    from agent_gateway.startup.startup_context import StartupContext
+
+    events = []
+    async def start():
+        events.append('revocation.start')
+        if not records_read:
+            raise RuntimeError('revocation subscription is not ready: etcd is unreachable')
+    services = Mock(
+        config_updater=None, stop=AsyncMock(),
+        revocation=SimpleNamespace(start=start, stop=AsyncMock()),
+    )
+    services.channel_manager.start_dispatch = AsyncMock()
+    monkeypatch.setattr(single, 'assemble_services', AsyncMock(return_value=services))
+
+    def assemble_web(**kwargs):
+        events.append('web.assembled')
+        web = Mock(
+            start=asyncio.Event().wait, stop=AsyncMock(),
+            wait_ready=AsyncMock(side_effect=lambda: events.append('web.listening')),
+        )
+        web.mount_spec = ChannelSpec(
+            key=ChannelKey('web', 'default'), config={}, factory=constant_factory(web), on_message=AsyncMock(),
+        )
+        return web, asyncio.Event()
+    monkeypatch.setattr(single, 'assemble_web', assemble_web)
+    monkeypatch.setattr(single, 'assemble_tui_acp', AsyncMock(return_value=Mock(
+        protocol_runtime=Mock(start=AsyncMock(), wait_until_closed=lambda: asyncio.sleep(0)),
+        specs=(), stop=AsyncMock(),
+    )))
+    monkeypatch.setattr(single.OptionalChannels, 'start_a2a', Mock())
+    monkeypatch.setattr(single.OptionalChannels, 'schedule_initial_configuration', Mock(return_value=None))
+    monkeypatch.setattr('agent_gateway.cron.proactive_cron_sync.sync_proactive_tick_job', AsyncMock())
+    monkeypatch.setattr(single, 'shutdown_gateway_telemetry', AsyncMock())
+    ctx = StartupContext(
+        agent_server_url='ws://example/ws', web_host='127.0.0.1', web_port=0, web_path='/ws',
+        shutdown_event=asyncio.Event(), config_saved_factory=Mock(), restart_gateway=Mock(),
+        process_start_t0=0.0, startup_import_phases=[], preprocessor=Mock(), connect_with_retry=AsyncMock(),
+    )
+    ctx.shutdown_event.set()
+
+    if records_read:
+        with caplog.at_level(logging.INFO, logger='gateway'):
+            await single.run_single(ctx)
+        assert events[:3] == ['revocation.start', 'web.assembled', 'web.listening']
+        assert 'startup stage=revocation_ready' in caplog.text
+    else:
+        with pytest.raises(RuntimeError, match='revocation subscription is not ready'):
+            await single.run_single(ctx)
+        assert events == ['revocation.start']
+    services.stop.assert_awaited_once()

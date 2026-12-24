@@ -24,6 +24,12 @@ deletion records.
 
 from __future__ import annotations
 
+from agent_gateway.extensions.agentos.auth_revocation.assembly import (
+    SHUTDOWN_DRAIN_TIMEOUT_SECONDS,
+    STARTUP_READY_TIMEOUT_SECONDS,
+    RevocationRuntime,
+    assemble_revocation,
+)
 from agent_gateway.extensions.agentos.auth_revocation.close import (
     ConnectionCloser,
     close_account_connections,
@@ -85,6 +91,10 @@ __all__ = [
     "RETRY_DELAYS_SECONDS",
     "RevocationSubscription",
     "SubscriptionState",
+    "RevocationRuntime",
+    "SHUTDOWN_DRAIN_TIMEOUT_SECONDS",
+    "STARTUP_READY_TIMEOUT_SECONDS",
+    "assemble_revocation",
     "close_account_connections",
     "delete_account_jobs",
     "instance_deletion_key",
