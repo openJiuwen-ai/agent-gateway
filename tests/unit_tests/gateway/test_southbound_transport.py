@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import aclosing
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -60,8 +60,15 @@ async def test_cancelled_pool_waiter_does_not_cancel_other_waiter():
 
 @pytest.mark.asyncio
 async def test_http_transport_unary_and_stream_preserve_wire_and_source(monkeypatch):
+    monkeypatch.setenv("JIUWENSWARM_AGENT_RPC_TOKEN", "ab" * 32)
+    spoofed = HttpSseConnection(extra_headers={"x-AGENT-rpc-Token": "spoof"})
+    assert spoofed._request_headers() == {"X-Agent-RPC-Token": "ab" * 32}
+    profile = Mock()
+    profile.headers.return_value = {"binding": "test"}
+    assert HttpSseConnection(link_profile=profile)._request_headers() == {"binding": "test"}
     target = ConnectionTarget(TransportKind.HTTP_SSE, "http://pod", "pod")
     async def respond(request):
+        assert request.headers.get_list("x-agent-rpc-token") == ["ab" * 32]
         if request.url.path.endswith("/health"):
             return httpx.Response(200, json={"ok": True})
         if request.method == "GET":

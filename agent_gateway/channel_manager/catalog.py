@@ -4,7 +4,7 @@
 
 本模块是纯数据，禁止 import 任何通道实现或可选 SDK，否则会破坏
 ``channel_manager`` 冷启动不加载可选依赖的契约。目录覆盖现有全部北向入口，
-为后续生命周期与场景编排提供共同依据；本阶段不据此启停通道。
+``mount`` 挂载声明供启动期统一挂载循环与生命周期管理消费。
 ``PERSISTENT_DELIVERY`` 是出站持久投递的准入门禁，由通道目录能力派生；
 企业飞书通过 ``feishu`` 载荷投递，不作为独立载荷通道。
 
@@ -99,15 +99,25 @@ class StopMode(str, Enum):
     BACKGROUND = "background"
 
 
+class MountPrecondition(str, Enum):
+    """挂载前置条件声明，由挂载循环按名称显式满足。"""
+
+    WEB_REGISTERED = "web_registered"
+    TUI_REGISTERED = "tui_registered"
+    CLIENT_SUBSCRIBED = "client_subscribed"
+
+
 @dataclass(frozen=True)
 class ChannelMountDeclaration:
     """通道启动期挂载声明：只描述配置来源、监听、入站、阶段与停止语义。
 
-    当前生产消费方覆盖 inbound_mode（入站适配器选择）、stop_mode
-    （后台停止族集合）与 stop_timeout_sec（通道 stop() 等待上限，None 表示
-    不设上限等待优雅退出）。config_source、listen_ownership、startup_stage、
-    stop_family_first、isolate_instance、retry_on_failure 为后续统一挂载循环
-    预留，接入前不得据此改变现有启动、停止与失败隔离行为。
+    inbound_mode 决定注册适配器，startup_stage 与 preconditions 决定挂载批次
+    与前置门控，listen_ownership 决定是否自建通道 start 任务，stop_mode 决定
+    配置变更时的后台等待策略（进程停机统一前台等待），stop_timeout_sec 为
+    通道 stop() 等待上限（None 表示不设上限等待优雅退出），stop_family_first
+    控制族级共享资源先于实例停止。config_source、isolate_instance、
+    retry_on_failure 当前仅为预留纯数据声明，生产运行时尚未消费，不代表已生效
+    的行为配置。
     """
 
     config_source: ConfigSource
@@ -119,6 +129,7 @@ class ChannelMountDeclaration:
     isolate_instance: bool = True
     retry_on_failure: bool = False
     stop_timeout_sec: float | None = 10.0
+    preconditions: tuple[MountPrecondition, ...] = ()
 
 
 DEFAULT_CHANNEL_MOUNT = ChannelMountDeclaration(
@@ -179,10 +190,12 @@ _WEB_MOUNT = ChannelMountDeclaration(
 _TUI_MOUNT = ChannelMountDeclaration(
     ConfigSource.FIXED, ListenOwnership.PROTOCOL_RUNTIME, InboundMode.CUSTOM,
     StartupStage.AFTER_WEB_READY, isolate_instance=False,
+    preconditions=(MountPrecondition.WEB_REGISTERED,),
 )
 _ACP_MOUNT = ChannelMountDeclaration(
     ConfigSource.FIXED, ListenOwnership.PROTOCOL_RUNTIME, InboundMode.EXTERNAL,
     StartupStage.AFTER_WEB_READY, isolate_instance=False,
+    preconditions=(MountPrecondition.TUI_REGISTERED, MountPrecondition.CLIENT_SUBSCRIBED),
 )
 _A2A_MOUNT = ChannelMountDeclaration(
     ConfigSource.ENV, ListenOwnership.SELF, InboundMode.SHARED, StartupStage.STARTUP,
