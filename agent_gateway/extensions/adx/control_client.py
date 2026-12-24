@@ -12,6 +12,7 @@ import math
 import ssl
 import uuid
 from collections import OrderedDict
+from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 from urllib.parse import quote, urljoin
@@ -26,7 +27,7 @@ from agent_gateway.extensions.agentos.agentos_router.backend import (
     AgentGenerationMismatchError, AgentFailedError, AgentCreateUncertainError,
     TRACE_ID_HEADER, bind_southbound_trace_id,
 )
-from agent_gateway.telemetry import TraceOperation, current_request_trace, trace_operation
+from agent_gateway.telemetry import TraceOperation, current_request_trace, record_cleanup_result, trace_operation
 from agent_gateway.trace_context import outbound_trace_headers, resolve_trace_id
 
 
@@ -172,16 +173,25 @@ class AdxControlClient:
             if correlation_id:
                 detail = f'{detail} (request ID: {correlation_id})'
             raise AdxControlError(detail, code=code, outcome=outcome, status_code=status)
+        result = value
         if isinstance(value, dict) and 'data' in value and 'code' in value:
             if value['code'] not in (200, 201):
                 raise AdxControlError('ADX operation failed')
             if value['data'] is None:
-                return None
-            try:
-                return json.loads(base64.b64decode(value['data'], validate=True))
-            except (ValueError, TypeError) as exc:
-                raise AdxControlError('Invalid ADX response envelope') from exc
-        return value
+                result = None
+            else:
+                try:
+                    result = json.loads(base64.b64decode(value['data'], validate=True))
+                except (ValueError, TypeError) as exc:
+                    raise AdxControlError('Invalid ADX response envelope') from exc
+        # ADX confirms deletion with an empty success envelope. A tolerated
+        # 404 or an asynchronous 202 must not satisfy the cleanup owner.
+        if method == 'DELETE' and status == 200 and isinstance(value, dict):
+            if (value.get('code') == 200 and result is None) or (
+                isinstance(result, dict) and result.get('success') is True
+            ):
+                record_cleanup_result('frontend.delete', 'success')
+        return result
 
     async def _lookup(self, instance: str, *, trace_id: str | None = None,
                       wait_op: TraceOperation | None = None) -> dict | None:
@@ -505,7 +515,8 @@ class AdxControlClient:
     async def create_sandbox(self, *, namespace: str, name: str, workspace: str, runtime_spec: dict,
                              env_vars: dict | None = None, mounts: list | None = None,
                              trace_id: str | None = None, builtin: bool | None = None,
-                             web_port: int | None = None) -> SandboxInfo:
+                             web_port: int | None = None,
+                             trace_env: Callable[[], dict[str, str]] | None = None) -> SandboxInfo:
         trace_id = _resolve_trace_id(trace_id)
         instance = f'{namespace}-{name}'
         existing = await self._lookup(instance, trace_id=trace_id)
@@ -522,6 +533,9 @@ class AdxControlClient:
         if instance in self._deletes:
             # Confirmed absence permits a fresh create after an uncertain delete.
             self._forget_environment(instance)
+        # The preflight GET may be cancelled before any POST is attempted.
+        if trace_env is not None:
+            env_vars = {**(env_vars or {}), **trace_env()}
         body = self._creation_body(namespace, name, workspace, runtime_spec, env_vars, mounts,
                                    builtin=builtin, web_port=web_port)
         digest = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
