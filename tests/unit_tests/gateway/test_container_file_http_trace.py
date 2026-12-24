@@ -460,11 +460,11 @@ async def test_verified_download_keeps_file_entry_across_web_chunk_requests(monk
     from e2a.agent_models import AgentResponse
     from e2a.models import E2AEnvelope
     from e2a.wire_codec import encode_agent_response_for_wire
-    from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+    from agent_gateway.southbound.data.websocket import WebSocketConnection
 
     payload = json.dumps({"kind": "verified_asset_v1", "sid": "chat-1"}).encode()
     token = base64.urlsafe_b64encode(payload).decode() + ".opaque"
-    agent = WebSocketAgentServerClient()
+    agent = WebSocketConnection()
     calls = []
 
     async def send(value):

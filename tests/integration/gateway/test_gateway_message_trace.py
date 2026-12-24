@@ -36,7 +36,7 @@ from agent_gateway.channel_manager.web.webui_handlers import register_webui_hand
 from agent_gateway.common.log_sanitize import mask_sensitive
 from agent_gateway.message_handler.message_handler import MessageHandler
 from agent_gateway.routing import agent_http_bridge
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from agent_gateway.routing.e2a_proxy import proxy_unary_request
 from agent_gateway.routing.keys import AgentRef, RoutingKey
 from agent_gateway.routing.ws_outbound_buffer import OutboundBudget, WsOutboundBuffer
@@ -258,7 +258,7 @@ async def test_registered_unary_exports_after_actual_client_write(
         {"telemetry": {"enabled": True, "exporter": "otlp", "protocol": "http", "endpoint": endpoint}},
         user_id_formatter=lambda value: mask_sensitive(f"user_id={value}").removeprefix("user_id="),
     )
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = UnaryAgentSocket(client, agent_tracer, response_ok)
     client._ws = agent
     client._server_ready = True
@@ -372,7 +372,7 @@ async def test_attachment_pre_upload_trace(monkeypatch, method, incoming, size, 
     """Pre-upload chunks and final persistence must share the browser request's span."""
     monkeypatch.setattr(agent_http_bridge, "E2A_PAYLOAD_MAX_BYTES", 128)
     monkeypatch.setattr(agent_http_bridge, "_E2A_UPLOAD_CHUNK_BYTES", 64)
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     calls = []
 
     class UploadSocket:
@@ -478,7 +478,7 @@ async def test_stream_trace_waits_for_producer_and_web_writer(
         {'telemetry': {'enabled': True, 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint}},
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = AgentSocket(client, agent_tracer)
     client._ws = agent
     client._server_ready = True
@@ -619,7 +619,7 @@ async def test_stream_trace_finishes_on_failure_or_cancellation(
         {'telemetry': {'enabled': True, 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint}},
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = AgentSocket(client, agent_tracer)
     agent.fail_send = failure == 'send'
     client._ws = agent
@@ -752,7 +752,7 @@ async def test_stream_business_delivery_without_tracing(collector, monkeypatch, 
         {'telemetry': {'enabled': False, 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint}},
         user_id_formatter=lambda value: mask_sensitive(f'user_id={value}').removeprefix('user_id='),
     )
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     agent = AgentSocket(client)
     client._ws = agent
     client._server_ready = True
@@ -845,7 +845,7 @@ async def test_three_provider_wire_acceptance_and_request_isolation(collector, m
     runtime = telemetry.configure_gateway_telemetry({'telemetry': {
         'enabled': mode != 'disabled', 'exporter': 'otlp', 'protocol': 'http', 'endpoint': endpoint,
     }})
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     captured = {}
 
     class AgentSocket:
@@ -983,7 +983,7 @@ async def test_collector_failure_does_not_block_web_messages(monkeypatch, failur
         'enabled': True, 'exporter': 'otlp', 'protocol': 'http',
         'endpoint': f'http://127.0.0.1:{server.server_port}',
     }})
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
 
     class AgentSocket:
         closed = False
@@ -1065,7 +1065,7 @@ async def test_real_websocket_wire_has_sdk_parent(monkeypatch, stream):
         await ws.wait_closed()
     server = await serve(handler, '127.0.0.1', 0)
     port = server.sockets[0].getsockname()[1]
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     client._ws = await connect(f'ws://127.0.0.1:{port}')
     client._server_ready = True
     client._running = True

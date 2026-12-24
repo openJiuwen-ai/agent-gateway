@@ -120,7 +120,7 @@ _PUSH_MAX_CONNECT_FAILURES = _env_int("PUSH_MAX_CONNECT_FAILURES", 3)
 # 前端能感知并重建 SSE，而不是无限挂等（issue #115 现象 1：events/stream 失败
 # 3 次后直接丢弃客户端，前端无感知）。
 _PUSH_TERMINATED_EVENT_TYPE = "gateway.push_terminated"
-# 与 WebSocketAgentServerClient._delayed_cleanup_cancelled_request_id 对齐。
+# 与 WebSocketConnection._delayed_cleanup_cancelled_request_id 对齐。
 _CANCELLED_RID_TTL_SECONDS = 2.0
 
 

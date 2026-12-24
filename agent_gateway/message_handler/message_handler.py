@@ -491,8 +491,8 @@ class MessageHandler(ABC):
     - _user_messages：Channel 发来的消息，由内部转发循环消费并调用 agent_client.send_request
     - _robot_messages：AgentServer 的响应，由 ChannelManager 消费并派发到对应 Channel
 
-    AgentServer 经 WebSocket 下行 **E2AResponse** 线 JSON；``WebSocketAgentServerClient`` 内
-    （``jiuwenswarm.e2a.wire_codec``）解析并还原为 ``AgentResponse`` / ``AgentResponseChunk``，
+    AgentServer 经 WebSocket 下行 **E2AResponse** 线 JSON；``WebSocketConnection`` 内
+    （``e2a.wire_codec``）解析并还原为 ``AgentResponse`` / ``AgentResponseChunk``，
     本类仍通过 ``_response_to_message`` / ``_chunk_to_message`` 转为 ``Message`` 供 Channel 消费。
 
     单例模式：全局仅存在一个 MessageHandler 实例，可通过
@@ -689,10 +689,7 @@ class MessageHandler(ABC):
 
     def _register_agent_server_push_handler(self) -> None:
         """Attach the side-channel callback for local and routed clients."""
-        # Both the local WebSocket client and AgentOSRouterClient expose this
-        # callback.  Restricting registration to WebSocketAgentServerClient
-        # silently discarded AgentOS AgentServer ``send_push`` frames, so cron
-        # tool mutations never reached the Gateway-owned store.
+        # Bind by capability so routed AgentServer pushes also reach the Gateway cron store.
         setter = getattr(self.agent_client, "set_server_push_handler", None)
         if callable(setter):
             setter(self._handle_agent_server_push)

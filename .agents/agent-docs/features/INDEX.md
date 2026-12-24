@@ -48,12 +48,14 @@ generated: true
 | [runtime](#module-runtime) |
 | [runtime/cron](#module-runtime-cron) |
 | [scripts/gateway_perf](#module-scripts-gateway_perf) |
+| [southbound](#module-southbound) |
 | [southbound/control](#module-southbound-control) |
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/delegated](#module-southbound-orchestration-delegated) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
 | [southbound/orchestration/static](#module-southbound-orchestration-static) |
+| [startup](#module-startup) |
 | [storage](#module-storage) |
 | [storage/backends](#module-storage-backends) |
 | [storage/backends/db](#module-storage-backends-db) |
@@ -365,6 +367,7 @@ generated: true
 | [F_20261222_2316_tui-target-socket-resolution](F_20261222_2316_tui-target-socket-resolution.md) | F | TUI 与 base 通道共用 delivery/routing_keys 两级目标解析 | mingo007 | 无独立 D：单个私有方法抽取，行为不变、无公开契约与数据形态变化，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261223_1316_tui-disconnect-holder-checks](F_20261223_1316_tui-disconnect-holder-checks.md) | F | TUI 断连取消检查按会话复用持有状态 | mingo007 | 无独立 D：仅在一次同步过滤中复用查询结果，不改变协议、会话归属或延迟取消策略。 |
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+| [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
 
 <a id="module-runtime"></a>
 
@@ -391,6 +394,14 @@ generated: true
 |---|---|---|---|---|
 | [F_20261210_1117_gateway_forwarding_perf](F_20261210_1117_gateway_forwarding_perf.md) | F | Gateway 转发压测工具实施记录 | Yoggaboomin | [D-20261210-0927-gateway-forwarding-perf](../designs/active/D-20261210-0927-gateway-forwarding-perf/design.md) |
 
+<a id="module-southbound"></a>
+
+## southbound
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
+
 <a id="module-southbound-control"></a>
 
 ## southbound/control
@@ -416,6 +427,7 @@ generated: true
 | [F_20261204_1705_agentos-instance-admission](F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](../designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
 | [F_20261224_1000_enterprise-static-websocket](F_20261224_1000_enterprise-static-websocket.md) | F | 企业版固定地址直连复用 Static 编排 | zhuyutong | 无独立 D：按 GitCode 议题 477 已确认的第二阶段计划实施，复用第一阶段的预处理函数，未另建独立设计。 |
+| [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
 
 <a id="module-southbound-orchestration-delegated"></a>
 
@@ -440,6 +452,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261224_1000_enterprise-static-websocket](F_20261224_1000_enterprise-static-websocket.md) | F | 企业版固定地址直连复用 Static 编排 | zhuyutong | 无独立 D：按 GitCode 议题 477 已确认的第二阶段计划实施，复用第一阶段的预处理函数，未另建独立设计。 |
+
+<a id="module-startup"></a>
+
+## startup
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261224_1535_retire-websocket-client](F_20261224_1535_retire-websocket-client.md) | F | 退役 WebSocket 兼容客户端并明确南向发送契约 | zhuyutong | 无独立 D：沿用 GitCode 议题 477 已确认的第三阶段，未另建独立设计。 |
 
 <a id="module-storage"></a>
 

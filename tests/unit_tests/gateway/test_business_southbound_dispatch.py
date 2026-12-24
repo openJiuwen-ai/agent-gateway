@@ -22,6 +22,12 @@ from agent_gateway.southbound.orchestration.static.client import StaticAgentClie
 CLIENTS = (StaticAgentClient, ManagedRouter, AdxRouterClient, DelegatedRouter)
 
 
+def test_only_orchestration_clients_require_native_dispatch_methods():
+    native = {"_send_request_native", "_send_request_stream_native"}
+    assert native <= client_module.SouthboundAgentClient.__abstractmethods__
+    assert native.isdisjoint(client_module.AgentServerClient.__abstractmethods__)
+
+
 def envelope():
     return E2AEnvelope(method="chat.send", request_id="request", channel="web", session_id="session",
                        params={"text": "before"}, user_id="unverified", agent_ref={"bot_id": "bot"})

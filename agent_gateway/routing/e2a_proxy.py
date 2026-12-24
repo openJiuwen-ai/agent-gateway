@@ -66,7 +66,7 @@ def _agent_unavailable(agent_client: Any) -> bool:
 def _new_fetch_request_id() -> str:
     """生成 Gateway 侧主动发起的 E2A request_id（``fetch-`` 前缀）。
 
-    request_id 是 ``WebSocketAgentServerClient`` 路由响应的唯一键：同一连接上
+    request_id 是 ``WebSocketConnection`` 路由响应的唯一键：同一连接上
     若两个在途请求撞号，客户端会拒绝注册第二个队列并抛错（请求根本发不出去）。
 
     因此不能只用 ``time.time_ns()``：
@@ -167,8 +167,7 @@ async def proxy_unary_request(
     Args:
         channel: 通道对象，提供 ``send_response(ws, req_id, *, ok, payload,
             error, code)``。
-        agent_client: 已解析的 AgentServerClient（WebSocketAgentServerClient /
-            AgentOSRouterClient）；None 视为不可达。
+        agent_client: 已解析的 AgentServerClient，None 视为不可达。
         extra_params: 追加到请求 params 的字段（如 create_token、user_id）。
         drop_params: 需从请求 params 剔除的字段（如内部 session_id）。
         timeout_seconds: 显式超时；None 走既有超时策略

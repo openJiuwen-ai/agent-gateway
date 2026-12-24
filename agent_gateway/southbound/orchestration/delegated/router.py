@@ -469,7 +469,7 @@ class DelegatedRouter(SouthboundAgentClient):
     def agent_ready(self) -> bool:
         """Agent 可执行：至少有一个 Pod 的推流通道已连上。
 
-        与 ``WebSocketAgentServerClient.agent_ready`` 语义对齐。动态路由器没有
+        与 ``WebSocketConnection.agent_ready`` 语义对齐。动态路由器没有
         唯一目标 Pod，因此这里表示"本网关至少握有一个可执行 Pod"，不代表
         **当前会话**已经落在可执行 Pod 上——会话级就绪要靠 route 结果。
         """

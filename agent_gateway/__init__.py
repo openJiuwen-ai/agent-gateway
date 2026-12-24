@@ -33,14 +33,10 @@ if TYPE_CHECKING:  # 静态分析(mypy/IDE)仍然可见全部导出名
         IHealthCheck,
     )
     from agent_gateway.message_handler import MessageHandler
-    from agent_gateway.routing.agent_client import (
-        AgentServerClient,
-        WebSocketAgentServerClient,
-    )
+    from agent_gateway.routing.agent_client import AgentServerClient
 
 __all__ = [
     "AgentServerClient",
-    "WebSocketAgentServerClient",
     "ChannelManager",
     "GatewayHealthCheckService",
     "HEALTH_CHECK_CHANNEL_ID",
@@ -51,7 +47,6 @@ __all__ = [
 
 _LAZY_EXPORTS: dict[str, str] = {
     "AgentServerClient": "agent_gateway.routing.agent_client",
-    "WebSocketAgentServerClient": "agent_gateway.routing.agent_client",
     "ChannelManager": "agent_gateway.channel_manager",
     "GatewayHealthCheckService": "agent_gateway.health_check",
     "HEALTH_CHECK_CHANNEL_ID": "agent_gateway.health_check",

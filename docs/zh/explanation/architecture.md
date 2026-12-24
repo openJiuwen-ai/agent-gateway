@@ -43,7 +43,7 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 | --- | --- |
 | `app_gateway.py`、`startup/`、`application/`、`transport/` | 进程入口、装配根、分阶段启停编排与 uvicorn 监听管理 |
 | `channel_manager/`、`im_pipeline/`、`message_handler/` | 北向频道注册与惰性加载（`web/`、`tui/`、`im_platforms/`、`protocol/`）、IM 入站/出站媒体管道、命令与会话处理 |
-| `routing/`、`southbound/` | E2A 转发、会话与路由绑定、南向传输与编排（delegated / managed）及内部契约 |
+| `routing/`、`southbound/` | E2A 转发、会话与路由绑定、南向传输与编排（Static / Managed / Delegated）及内部契约 |
 | `cron/`、`heartbeat/`、`health_check/`、`config_poll/`、`hooks/`、`runtime/` | 定时任务存储与调度、心跳与健康检查、配置轮询、生命周期钩子与运行时共享模型 |
 | `storage/`、`storage_assembly/`、`config/` | Persistent / Ephemeral 存储屏蔽层、按版本形态装配与配置 Repository |
 | `auth/`、`enterprise/` | 统一认证闸门与会话凭据、企业版控制/数据平面及 `is_enterprise()` 边界 |
@@ -104,6 +104,36 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 
 企业版在实际发送前按当前机器人绑定覆盖专家包，无绑定时写入空列表。接管或拒绝的请求不会触发默认查询和发送。
 企业直连支持断线重连，不共享本地目录，也不触发个人版的进程重启。
+
+### 扩展升级与客户端选择
+
+`agent_gateway` 和 `agent_gateway.routing.agent_client` 已移除 `WebSocketAgentServerClient`。
+升级前请检查扩展、脚本和测试的导入、实例化与继承。
+
+- 仅需连接收发时，使用 `agent_gateway.southbound.data.websocket.WebSocketConnection`。它不执行公共业务分发或企业专家包预处理。
+- 扩展的 `get_client()` 返回固定目标客户端时，只有在两端确实共享单用户目录时才传入 `shared_directory_layout=True`，默认不共享。
+
+下例要求扩展在构造客户端时就知道 Gateway 启动时使用的 AgentServer 地址。`uri` 必须与该地址逐字一致。
+即使只差一个末尾斜杠，`StaticAgentClient.connect()` 也会抛出 `ValueError`，Gateway 耗尽重试次数后启动失败。
+
+Gateway 命令行入口优先使用 `--agent-server-url`，其次使用 `AGENT_SERVER_URL`，最后按 `ws://主机:端口` 拼接。
+主机取 `AGENT_SERVER_HOST`，默认为 `127.0.0.1`。端口依次取 `AGENT_SERVER_PORT`、`AGENT_PORT`，默认为 `18092`。
+
+```python
+from agent_gateway.southbound.orchestration.assembly import resolve_envelope_preparer
+from agent_gateway.southbound.orchestration.static.client import build_static_client
+
+client = build_static_client(uri, prepare_envelope=resolve_envelope_preparer())
+```
+
+`get_client()` 不接收启动地址，单看环境变量可能漏掉命令行覆盖。如果扩展无法提前确定地址，可实现 `AgentServerClient`，
+声明 `requires_initial_connection = True` 并沿用基类 `start()`，在 `connect(uri)` 中使用 Gateway 传入的最终地址。
+
+- **TLS**　普通 `wss://` 可使用默认信任链。Gateway 不会把内置直连的 TLS 配置注入扩展。使用私有 CA 或双向 TLS 时，扩展需自行向 `build_static_client` 传入 `ssl_context`。
+- **进程恢复**　示例未传入 `restart_agentserver`，仍支持 WebSocket 断线重连，但不会重启个人版的本地 AgentServer 进程。
+
+直接实现 `AgentServerClient` 的扩展沿用原接口。继承 `SouthboundAgentClient` 的编排类须同时实现
+`_send_request_native` 和 `_send_request_stream_native`，后者返回异步迭代器。缺少任一方法的子类无法实例化。
 
 ### 一体机的 ADX 南向客户端
 

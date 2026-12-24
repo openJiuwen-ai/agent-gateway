@@ -18,7 +18,7 @@ from agent_gateway import telemetry
 from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
     AgentManager, AgentPreCreateError, AgentRebuildPending,
 )
-from agent_gateway.routing.agent_client import WebSocketAgentServerClient
+from agent_gateway.southbound.data.websocket import WebSocketConnection
 from e2a.models import E2AEnvelope
 from e2a.agent_models import AgentResponse
 from agent_gateway.extensions.agentos.agentos_router import router_client
@@ -638,8 +638,8 @@ async def test_ws_handshake_scope_is_not_inherited_by_receiver(monkeypatch):
         captured['receiver'] = telemetry.current_request_trace()
         receiver_ran.set()
     monkeypatch.setattr('websockets.legacy.client.connect', connect)
-    monkeypatch.setattr(WebSocketAgentServerClient, '_message_receiver_loop', receiver)
-    client = WebSocketAgentServerClient()
+    monkeypatch.setattr(WebSocketConnection, '_message_receiver_loop', receiver)
+    client = WebSocketConnection()
     with telemetry.bind_request_trace(parent):
         await client.connect('ws://localhost', extra_headers={'Authorization': 'secret', 'X-Trace-Id': 'legacy'})
         await receiver_ran.wait()
@@ -684,7 +684,7 @@ async def test_ws_cancel_records_cancelled_without_changing_exception(monkeypatc
         entered.set()
         await asyncio.Event().wait()
     monkeypatch.setattr('websockets.legacy.client.connect', connect)
-    client = WebSocketAgentServerClient()
+    client = WebSocketConnection()
     with telemetry.bind_request_trace(parent):
         task = asyncio.create_task(client.connect('ws://localhost'))
         await entered.wait()
@@ -710,8 +710,8 @@ async def test_ws_reconnect_does_not_reuse_router_sdk_headers(monkeypatch):
     async def receiver(self):
         return None
     monkeypatch.setattr('websockets.legacy.client.connect', connect)
-    monkeypatch.setattr(WebSocketAgentServerClient, '_message_receiver_loop', receiver)
-    client = WebSocketAgentServerClient()
+    monkeypatch.setattr(WebSocketConnection, '_message_receiver_loop', receiver)
+    client = WebSocketConnection()
     with telemetry.bind_request_trace(parent):
         router_headers = telemetry.inject_request_headers({'Authorization': 'Bearer token'})
         await client.connect('ws://localhost', extra_headers=router_headers)
