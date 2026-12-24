@@ -670,8 +670,9 @@ class CronController:
     async def job_metadata() -> dict[str, Any]:
         """Return cron job client metadata, including advisory ``max_jobs_per_user``.
 
-        The quota is for Web CronPanel soft limits on **enterprise** only; personal
-        edition omits the field (unlimited). This controller does not reject
+        The quota is for Web CronPanel soft limits on **enterprise** only.
+        Personal edition, and enterprise clusters without a managed cron_policy
+        row, omit the field (unlimited). This controller does not reject
         create/enable when the count exceeds the limit (chat/TUI remain
         unrestricted by design).
         """
