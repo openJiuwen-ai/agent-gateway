@@ -696,6 +696,8 @@ class AgentManager:
                         operation.record_outcome("failed", reason="creator_failed")
                     elif operation is not None and runtime.is_deleted():
                         operation.record_outcome("incomplete", reason="deleted")
+                    elif operation is not None and runtime.rebuild_pending is not None:
+                        operation.record_outcome("incomplete", reason="rebuild_pending")
             except asyncio.TimeoutError as exc:
                 log_agentos(
                     logger,
