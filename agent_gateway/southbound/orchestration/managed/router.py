@@ -15,6 +15,7 @@ import uuid
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Coroutine, Mapping
 from uuid import UUID
@@ -2172,9 +2173,10 @@ class ManagedRouter(SouthboundAgentClient):
             )
             if runtime is None or not runtime.is_ready():
                 return self._cancel_noop_response(envelope)
-        elif self._is_connection_cleanup_method(envelope):
-            # webui.connection.closed 只清理已有 AgentServer 进程内的连接级视图；
-            # 没有 READY 实例时直接成功 no-op，不得为清理通知冷启动新沙箱。
+        elif self._is_cleanup_only_method(envelope):
+            # webui.connection.closed 和 cron.sessions.delete 只清理已有 AgentServer
+            # 进程内的东西（连接级视图、定时任务的会话）；没有 READY 实例时直接成功
+            # no-op，不得为清理请求冷启动新沙箱，否则刚释放的沙箱会被重建。
             try:
                 runtime = await self._agent_manager.get_agent(
                     self._extract_user_id(envelope),
@@ -2182,10 +2184,19 @@ class ManagedRouter(SouthboundAgentClient):
                     key_values=self._agent_key_values(envelope.session_id),
                     acquire=True,
                 )
-            except ValueError:
-                return self._connection_closed_noop_response(envelope)
+            except ValueError as exc:
+                if not self._is_cron_sessions_delete(envelope):
+                    # Nothing names an instance to clean (no user, or a key
+                    # field such as the session is missing). The notification
+                    # has nothing left to do.
+                    return self._nothing_to_clean_response(envelope)
+                # The scheduler removes the cron job's record once this
+                # succeeds. A request that could not be answered must fail
+                # like any other, so that the job is tried again later.
+                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+                return self._routing_error_response(envelope, str(exc))
             if runtime is None or not runtime.is_ready():
-                return self._connection_closed_noop_response(envelope)
+                return self._nothing_to_clean_response(envelope)
         else:
             try:
                 runtime = await self._resolve_agent(envelope, acquire=True, ws_ready=True)
@@ -4048,13 +4059,28 @@ class ManagedRouter(SouthboundAgentClient):
                 return
             lifecycle.attempt = None
             raise AgentSandboxCleanupExhausted(self._retirement_message(lifecycle))
+        try:
+            with trace_operation(
+                "gw.agent.retire.wait", attributes={"instance_id": lifecycle.retired_instance},
+            ) as wait_op:
+                await self._poll_retired_sandbox(lifecycle, deadline, wait_op)
+        except TimeoutError as exc:
+            raise AgentRebuildPending("AGENT_REBUILD_PENDING: waiting for the old sandbox") from exc
+
+    async def _poll_retired_sandbox(
+        self, lifecycle: _SandboxLifecycle, deadline: float, wait_op: TraceOperation | None,
+    ) -> None:
         loop = asyncio.get_running_loop()
         retries = 0
+        polls = 0
         try:
             async with asyncio.timeout_at(deadline):
                 while True:
                     retry_at = lifecycle.delete_retry_at
-                    if await self._observe_retired_sandbox(lifecycle, allow_retry=retries < 3):
+                    polls += 1
+                    if await self._observe_retired_sandbox(
+                        lifecycle, allow_retry=retries < 3, polling=True, wait_op=wait_op,
+                    ):
                         return
                     if lifecycle.retired_exhausted:
                         lifecycle.attempt = None
@@ -4065,15 +4091,20 @@ class ManagedRouter(SouthboundAgentClient):
                         max(0.1, self._probe_settings.wait_running_interval_seconds),
                         max(0.0, deadline - loop.time()),
                     ))
-        except TimeoutError as exc:
-            raise AgentRebuildPending("AGENT_REBUILD_PENDING: waiting for the old sandbox") from exc
+        finally:
+            if wait_op is not None:
+                wait_op.set_attribute("poll.count", polls)
 
     async def _observe_retired_sandbox(
-        self, lifecycle: _SandboxLifecycle, *, allow_retry: bool = True,
+        self, lifecycle: _SandboxLifecycle, *, allow_retry: bool = True, polling: bool = False,
+        wait_op: TraceOperation | None = None,
     ) -> bool:
         """Return true only for an explicit absence; retry only after a positive observation."""
+        trace_id = wait_op.trace_id if wait_op is not None else None
         try:
-            await self._managed_control.query(lifecycle.retired_instance)
+            # Even without a wait span, suppress polling GETs only. Keep DELETE on the caller's trace.
+            with unsampled_background_trace("gw.agent.retire.poll", trace_id=trace_id) if polling else nullcontext():
+                await self._managed_control.query(lifecycle.retired_instance)
         except AgentNotFoundError:
             # Keep retired_instance for the caller's generation check: a
             # replacement must not publish the just-retired ID.
@@ -4083,6 +4114,9 @@ class ManagedRouter(SouthboundAgentClient):
             lifecycle.retired_started_at = asyncio.get_running_loop().time()
             return True
         except AgentApiError as exc:
+            if wait_op is not None:
+                error = f"HTTP {exc.status_code}" if exc.status_code else type(exc).__name__
+                wait_op.set_attribute("poll.last_error", error)
             lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
             if self._retirement_exhausted(lifecycle):
                 self._mark_retired_exhausted(lifecycle)
@@ -4507,17 +4541,18 @@ class ManagedRouter(SouthboundAgentClient):
         generation = agent_info.agent_id
         physical_name = self._sandbox_physical_name(agent_info)
         namespace = self._managed_control.agent_namespace
-        # Freeze the create payload once per attempt: a replay of an unknown
-        # create must not change the spec (ADX rejects a changed digest) and
-        # the sandbox inherits the trace of the request that started it.
+
+        # Freeze startup context per POST key (per attempt for backends without keys).
+        # HTTP headers always follow the caller executing the request.
+        @lru_cache(maxsize=1)
+        def create_trace_env(_operation_id: str | None) -> dict[str, str]:
+            return current_trace_env()
+
         create_env_vars = {
             **(env_vars or {}),
             AGENT_GENERATION_ENV: generation,
-            **current_trace_env(),
         }
 
-        # The saved attempt can outlive its caller. Only the body is frozen:
-        # every HTTP exchange belongs to the request executing the attempt.
         async def _create_sandbox_once(request_trace_id: str | None) -> SandboxInfo:
             request = SandboxCreateRequest(
                 namespace=namespace,
@@ -4525,6 +4560,7 @@ class ManagedRouter(SouthboundAgentClient):
                 workspace=workspace,
                 runtime_spec=runtime_spec,
                 env_vars=create_env_vars,
+                trace_env=create_trace_env,
                 builtin=agent_info.agent_type == BUILTIN_AGENT_TYPE,
                 web_port=web_port,
                 trace_id=request_trace_id,
@@ -5688,16 +5724,29 @@ class ManagedRouter(SouthboundAgentClient):
         return str(envelope.method or "") == ReqMethod.CHAT_CANCEL.value
 
     @staticmethod
-    def _is_connection_cleanup_method(envelope: E2AEnvelope) -> bool:
-        return str(envelope.method or "") == ReqMethod.WEBUI_CONNECTION_CLOSED.value
+    def _is_cleanup_only_method(envelope: E2AEnvelope) -> bool:
+        # Both only act on what an existing AgentServer holds: the view of a
+        # connection that is gone, and the sessions of a cron job.
+        return str(envelope.method or "") in (
+            ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+            ReqMethod.CRON_SESSIONS_DELETE.value,
+        )
 
     @staticmethod
-    def _connection_closed_noop_response(envelope: E2AEnvelope) -> AgentResponse:
+    def _is_cron_sessions_delete(envelope: E2AEnvelope) -> bool:
+        return str(envelope.method or "") == ReqMethod.CRON_SESSIONS_DELETE.value
+
+    @staticmethod
+    def _nothing_to_clean_response(envelope: E2AEnvelope) -> AgentResponse:
+        payload: dict[str, Any] = {"status": "closed"}
+        if ManagedRouter._is_cron_sessions_delete(envelope):
+            # What the scheduler reads from it: no session was listed, none failed.
+            payload = {"status": "noop", "results": [], "failed_count": 0}
         return AgentResponse(
             request_id=str(envelope.request_id or ""),
             channel_id=str(envelope.channel or ""),
             ok=True,
-            payload={"status": "closed"},
+            payload=payload,
         )
 
     @staticmethod

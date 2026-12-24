@@ -456,7 +456,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     from agent_gateway.extensions import registry, manager
     from agent_gateway.extensions import redis
     from agent_gateway.storage_assembly import setup
-    from agent_gateway.routing import agent_client, third_agent, session_metadata_remote, mcp_remote
+    from agent_gateway.routing import third_agent, session_metadata_remote, mcp_remote
     from agent_gateway.southbound.orchestration.static import client as static_client
     from agent_gateway.message_handler import message_handler
     from agent_gateway.channel_manager import channel_manager
@@ -491,23 +491,14 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     monkeypatch.setattr(redis, 'init_gateway_redis_from_config', initialize_redis)
     monkeypatch.setattr(setup, 'start_gateway_storage', start_storage)
 
-    class Client:
-        requires_initial_connection = True
-
-        def __init__(self, *, ping_interval=20.0, ping_timeout=600.0, ssl_context=None,
-                     shared_directory_layout=None):
-            assert ssl_context is None
-            events.append('client.created')
-            self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
-            self.set_or_update_server_config = Mock()
-            self.shared_directory_layout = shared_directory_layout
-    monkeypatch.setattr(agent_client, 'WebSocketAgentServerClient', Client)
     class StaticClient:
         requires_initial_connection = True
 
-        def __init__(self, uri, *, shared_directory_layout=False, ssl_context=None, restart_agentserver=None):
+        def __init__(self, uri, *, shared_directory_layout=False, ssl_context=None,
+                     restart_agentserver=None, prepare_envelope=None):
             assert uri == 'ws://example/ws'
             assert restart_agentserver is None
+            assert (prepare_envelope is not None) is enterprise
             assert ssl_context is None
             events.append('client.created')
             self.connect = AsyncMock(side_effect=lambda uri: events.append('client.connected'))
@@ -579,7 +570,7 @@ async def test_service_assembly_preserves_selection_storage_order_and_single_ins
     if extension_client:
         assert "AGENT_GATEWAY_AGENT_SERVER_TLS_* is ignored" in caplog.text
     try:
-        assert value.client is selected if extension_client else type(value.client) is (Client if enterprise else StaticClient)
+        assert value.client is selected if extension_client else type(value.client) is StaticClient
         assert getattr(value.client, 'shared_directory_layout', False) is (not enterprise and not extension_client)
         assert value.third_agent is third
         assert value.storage_ctx is storage if enterprise else value.storage_ctx is None

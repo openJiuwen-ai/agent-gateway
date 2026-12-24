@@ -96,6 +96,15 @@ E2A 的字段定义见[E2A 协议参考](../reference/e2a-protocol.md)。
 受限组合（如 AgentOS 下的 IM、个人/企业下的代理通道、企业下的普通 A2A）保持明确状态。
 完整矩阵见[北向通道支持矩阵](../reference/northbound-support-matrix.md)。
 
+### 固定地址 WebSocket 直连
+
+未选择 Runtime 且没有扩展提供南向客户端时，个人版和企业版都由 `StaticAgentClient` 连接配置的 AgentServer。
+企业直连的单次和流式请求也会经过一次 `gateway.southbound_dispatch`。升级前请检查业务扩展的匹配条件，
+已有处理器现在可以改写、接管或拒绝这部分请求。
+
+企业版在实际发送前按当前机器人绑定覆盖专家包，无绑定时写入空列表。接管或拒绝的请求不会触发默认查询和发送。
+企业直连支持断线重连，不共享本地目录，也不触发个人版的进程重启。
+
 ### 一体机的 ADX 南向客户端
 
 在 ADX 部署中，`agentos_router` 扩展返回的 `AdxRouterClient` 直接复用 `ManagedRouter` 的实例管理和请求编排。

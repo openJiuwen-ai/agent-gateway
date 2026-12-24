@@ -1,6 +1,7 @@
 """ADX create/wait/delete carry the caller business trace end to end."""
 
 import asyncio
+import json
 from dataclasses import replace
 from uuid import UUID
 
@@ -79,17 +80,103 @@ async def exporter(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method,flags", [("chat.send", "01"), ("session.list", "00")])
-async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch, exporter, method, flags):
-    """Replay the same creation after A is cancelled, with B's HTTP parents and sampling."""
+@pytest.mark.parametrize("status,body,expected", [
+    (200, {"code": 200, "data": None}, "success"),
+    (200, {"success": True}, "success"),
+    (200, {"success": False}, None),
+    (202, {"success": True}, None),
+    (404, {}, None),
+])
+async def test_delete_reports_only_confirmed_cleanup(monkeypatch, exporter, status, body, expected):
+    transport = httpx.MockTransport(lambda _: httpx.Response(status, json=body))
+    client = AdxControlClient(_config(monkeypatch), transport=transport)
+    try:
+        with (
+            telemetry.trace_operation("gw.agent.delete", root=True) as operation,
+            telemetry.bind_cleanup_trace(operation),
+        ):
+            await client.delete_sandbox("test-alice")
+            assert telemetry.get_cleanup_result("frontend.delete") == expected
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_retirement_wait_aggregates_queries_but_traces_delete(monkeypatch, exporter):
+    router, _ = _router(_config(monkeypatch))
+    api = router.test_api
+    api.environments["old"] = {"id": "old", "tenant_id": "appliance", "status": "running"}
+
+    async def fail_first_query(response):
+        if len(api.requests) == 1:
+            response.status_code = 503
+
+    router._control.http.event_hooks["response"].append(fail_first_query)
+    router._probe_settings = replace(router._probe_settings, wait_running_interval_seconds=0.1)
+    try:
+        async with router._sandbox_lifecycle("alice") as lifecycle:
+            router._fence_retired_instance(lifecycle, "old")
+            lifecycle.delete_retry_at = 0
+            with telemetry.trace_operation("gw.agent.create") as create:
+                await router._wait_for_retired_sandbox(lifecycle, asyncio.get_running_loop().time() + 5)
+                assert telemetry.current_request_trace() is create
+    finally:
+        await router.shutdown()
+
+    assert [r.method for r in api.requests] == ["GET", "GET", "DELETE", "GET"]
+    first, retry, delete, last = api.requests
+    for query in (first, retry, last):
+        _, trace_id, _, flags = query.headers["traceparent"].split("-")
+        assert trace_id == UUID(query.headers["x-trace-id"]).hex == create.trace_id
+        assert flags == "00"
+    request, wait, parent = exporter.get_finished_spans()
+    assert wait.name == "gw.agent.retire.wait" and wait.parent.span_id == parent.context.span_id
+    assert wait.attributes["poll.count"] == 3 and wait.attributes["gateway.outcome"] == "success"
+    assert wait.attributes["poll.last_error"] == "HTTP 503"
+    assert request.name == "adx.control.request" and request.parent.span_id == wait.context.span_id
+    assert delete.headers["traceparent"] == f"00-{create.trace_id}-{request.context.span_id:016x}-01"
+
+
+@pytest.mark.asyncio
+async def test_rejected_replacement_refreshes_startup_trace(tmp_path, monkeypatch, exporter):
     async with _network(tmp_path, monkeypatch) as (router, _, _, _):
-        first_post = None
+        assert (await router.send_request(_request(rid="initial"))).ok
+        assert await router.delete_agent("alice", "jiuwenswarm")
+        send = router._control.http.send
+        rejected = []
+
+        async def rate_limit(request, **kwargs):
+            if request.method == "POST":
+                rejected.append(request)
+                return httpx.Response(429, json={"error": {"code": "RATE_LIMITED"}}, request=request)
+            return await send(request, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(router._control.http, "send", rate_limit)
+            patch.setattr("agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay", lambda _: 0)
+            assert not (await router.send_request(_request(rid="A"))).ok
+
+        router.test_api.requests.clear()
+        assert (await router.send_request(_request(rid="B"))).ok
+        created, = (r for r in router.test_api.requests if r.method == "POST")
+        assert created.headers["x-request-id"] != rejected[-1].headers["x-request-id"]
+        startup = json.loads(created.content)["env"]["TRACEPARENT"]
+        assert startup.split("-")[1] == created.headers["traceparent"].split("-")[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_on", ["GET", "POST"])
+@pytest.mark.parametrize("method,flags", [("chat.send", "01"), ("session.list", "00")])
+async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch, exporter, method, flags, cancel_on):
+    """The first POST owns startup context. A replay must preserve its exact body."""
+    async with _network(tmp_path, monkeypatch) as (router, _, _, _):
+        interrupted = None
         send = router._control.http.send
 
         async def lose_first_response(request, **kwargs):
-            nonlocal first_post
-            if request.method == "POST" and first_post is None:
-                first_post = request
+            nonlocal interrupted
+            if request.method == cancel_on and interrupted is None:
+                interrupted = request
                 raise asyncio.CancelledError
             return await send(request, **kwargs)
 
@@ -98,7 +185,7 @@ async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch,
         with telemetry.bind_request_trace(first), pytest.raises(asyncio.CancelledError):
             await router.send_request(_request(rid="A"))
         first.finish("cancelled")
-        assert first_post is not None
+        assert interrupted is not None
         router.test_api.requests.clear()
 
         second = telemetry.start_request_trace("B", method, channel="web", connection_id="c")
@@ -109,12 +196,20 @@ async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch,
         second.finish("success")
 
         replay, = (r for r in router.test_api.requests if r.method == "POST")
-        assert first_post.content == replay.content
-        assert first_post.headers["x-request-id"] == replay.headers["x-request-id"]
-        assert first_post.headers["traceparent"].split("-")[1] == first.trace_id
+        if cancel_on == "POST":
+            assert interrupted.content == replay.content
+            assert interrupted.headers["x-request-id"] == replay.headers["x-request-id"]
+            assert interrupted.headers["traceparent"].split("-")[1] == first.trace_id
+            assert json.loads(interrupted.content)["env"]["TRACEPARENT"].split("-")[1] == first.trace_id
         assert first.trace_id != second.trace_id
         exported = {f"{s.context.span_id:016x}": s.name for s in exporter.get_finished_spans()
                     if s.context.trace_id == int(second.trace_id, 16)}
+        if cancel_on == "GET":
+            _, tid, parent, sampled = json.loads(replay.content)["env"]["TRACEPARENT"].split("-")
+            assert tid == second.trace_id
+            assert (int(sampled, 16) & 1) == int(flags, 16)
+            if flags == "01":
+                assert exported[parent] == "gw.agent.create"
         for request in router.test_api.requests:
             _, trace_id, parent_id, sampled = request.headers["traceparent"].split("-")
             assert (trace_id, sampled) == (second.trace_id, flags)
