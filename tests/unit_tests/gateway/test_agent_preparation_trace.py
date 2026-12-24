@@ -15,7 +15,9 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from agent_gateway import telemetry
-from agent_gateway.extensions.agentos.agentos_router.agent_manager import AgentManager
+from agent_gateway.extensions.agentos.agentos_router.agent_manager import (
+    AgentManager, AgentPreCreateError, AgentRebuildPending,
+)
 from agent_gateway.routing.agent_client import WebSocketAgentServerClient
 from e2a.models import E2AEnvelope
 from e2a.agent_models import AgentResponse
@@ -490,6 +492,7 @@ async def test_message_finishes_before_background_registry_and_create(setup_rout
     create = named(exporter, 'gw.agent.create')[0]
     assert create.parent.span_id == root.span.get_span_context().span_id
     assert create.context.trace_id == root.span.get_span_context().trace_id
+    assert [event.name for event in create.events].count("agent.ready") == 1
     assert create.attributes['gateway.outcome'] == ('failed' if fail else 'success')
     assert registry.patches == (0 if fail == 'post' else 1)
     assert backend.waits == (1 if fail == 'post' else 2)
@@ -512,6 +515,26 @@ async def test_warmup_is_root_and_message_reuses_prepared_instance(setup_router)
         assert (await asyncio.wait_for(router.send_request(message('caller')), 5)).ok
     assert backend.creates == 1
     caller.finish('success')
+
+
+@pytest.mark.parametrize("failure,reason", [
+    (AgentRebuildPending, "rebuild_pending"),
+    (AgentPreCreateError, "precreate_retry"),
+])
+async def test_shared_wait_reports_incomplete_creation(setup_router, failure, reason):
+    router, *_, exporter = setup_router
+
+    async def create(info):
+        await asyncio.sleep(0)  # Let the second caller join the in-flight creation.
+        raise failure("creation deferred")
+
+    results = await asyncio.gather(*(
+        router._agent_manager.get_or_create_agent("alice", "jiuwenswarm", creator=create) for _ in range(2)
+    ), return_exceptions=True)
+    assert all(isinstance(result, failure) for result in results)
+    wait, = named(exporter, 'gw.agent.create.wait')
+    assert wait.attributes["gateway.outcome"] == "incomplete"
+    assert wait.attributes["gateway.reason"] == reason
 
 
 async def test_shared_create_and_cancelled_ws_waiter_keep_owners(setup_router):
