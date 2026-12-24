@@ -9,7 +9,9 @@
   "logger_routes": {
     "agent_gateway.channel_manager.web": {
       "console": true,
-      "files": []
+      "files": [
+        "logs/gateway/agent_gateway/gateway.log"
+      ]
     },
     "gateway": {
       "console": true,

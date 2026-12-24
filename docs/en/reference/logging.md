@@ -6,6 +6,10 @@ This page describes the Gateway's log level configuration and the hot-path loggi
 
 Gateway component logs are written to `logs/gateway/agent_gateway/gateway.log` (rotating file); components are split by logger name and also produce `channel.log`, `agent_server.log`, `full.log`, and `permissions.log`.
 
+In standalone deployments, each component file defaults to a 20 MiB rotation threshold and 20 retained archives. Set `max_bytes` and `backup_count` under `logging.gateway` to override the global rotation settings. `max_bytes` accepts 1 byte to 100 MiB. `backup_count` accepts a nonnegative integer. Set it to `0` to disable rotation. Restart the gateway to apply changes.
+
+Archive names use the machine's local time at rotation in `<name>_YYYYMMDD_HHMMSS.log`, for example `gateway_20261222_090000.log`. Only archives matching this format count toward retention. Excess archives are removed in order of file modification time, oldest first. Existing numbered archives remain in place. Component and Runtime SDK handlers coordinate appends and rotation by locking the active log file directly. If archiving or truncation fails, the current log is kept.
+
 When Gateway is installed together with JiuWenSwarm, the lines Gateway writes while it handles a message are written by JiuWenSwarm into its own `logs/gateway/gateway.log`. The correlation column of these lines carries the session id and the request id of the message being handled, taken from its `session_id` and `id`.
 
 Log levels are configured in the `logging` section. Gateway first looks in its own `config-gateway.yaml`, then in the `config.yaml` it shares with JiuwenSwarm for what that file does not set; when both files hold a setting, `config-gateway.yaml` wins:
@@ -22,7 +26,7 @@ Log levels are configured in the `logging` section. Gateway first looks in its o
 
 The `LOG_LEVEL` environment variable only overrides the **console** level; it does not change component log file levels.
 
-`agent_server` and `permissions` can also be written inside the `server` section. When `gateway` or `channel` is written as the section of its directory, the level goes inside that section.
+Use `logging.gateway.level` to set the default for Gateway files and `logging.gateway.files` to override levels per file. Gateway owns its `agent_server.log` and `permissions.log`, so configure them under `logging.gateway.files`. File keys may include `.log`, as in `runtime.log` or `full.log`.
 
 In Enterprise Edition, set the independent `permissions` level in YAML. The configured level still applies when the management plane updates other log levels.
 
@@ -30,7 +34,9 @@ You can save `harness` alongside the log levels. In Enterprise Edition, AgentSer
 
 The two configuration templates shipped with Gateway no longer carry levels, so in a new installation changing `config.yaml` alone also governs the gateway's own logs. When an existing `config-gateway.yaml` holds these levels, they take precedence and the levels in `config.yaml` do not apply to the gateway's own logs; delete them from the `logging` section of `config-gateway.yaml` to make the logs follow `config.yaml`.
 
-The location of the logs is also set in the `logging` section: `unified_dir` is the directory of all logs, and `gateway` and `runtime` can each be a section whose `dir` is the location of that directory. The location is also read from `config-gateway.yaml` first, then from the `config.yaml` shared with JiuwenSwarm for what that file does not set. See the JiuwenSwarm log documentation for the form and the rules.
+`logging.unified_dir` sets the log root. `logging.gateway.dir` can set a custom location. The path receives a `gateway` suffix unless it already ends with that directory name. Gateway reads locations from `config-gateway.yaml` first and falls back to the shared JiuwenSwarm `config.yaml`.
+
+The Gateway Runtime SDK writes `runtime.log` in the Gateway directory. Component files use its `agent_gateway/` subdirectory. The file's level comes from the first available setting in this order: `runtime.log` in `logging.gateway.files`, `logging.gateway.level`, then `logging.level`. The default is `INFO`. The rotation settings `max_bytes` and `backup_count` each use the Gateway value, then the global value, with defaults of 20 MiB and 20 archives.
 
 The process reads log directory settings on first use. Restart the service after changing a log directory to apply the new location.
 
@@ -43,22 +49,9 @@ Request dispatch and streaming fan-out in the gateway run per request and per ch
 
 When troubleshooting needs this detail, set `logging.gateway` to `DEBUG` in `config.yaml`. Note that `LOG_LEVEL` only affects the console and does not enable DEBUG records in component log files; DEBUG restores all hot-path logging, which is very voluminous under peak traffic — enable it only for a troubleshooting window.
 
-### Wiring status (standalone deployment)
-
-`setup_gateway_logger` configures only the `gateway` logger tree. Today only
-`app_gateway` uses `logging.getLogger("gateway")`; modules such as
-`message_handler`, `routing/agent_client`, `web/web_connect`, and
-`routing/base_ws_channel` use `getLogger(__name__)` (i.e. `agent_gateway.*`)
-and are not yet attached to that tree in a standalone deployment. Therefore:
-
-- Logs from those modules do not reach `gateway.log` or the component console;
-  setting `logging.gateway` to `DEBUG` currently restores only the `app_gateway`
-  hot-path detail, and the per-stream completion/cancellation INFO lines are
-  likewise not visible yet.
-- This wiring gap is a repository-split legacy; once it is fixed, the contract
-  above applies in full. Co-installed deployments (where the mother repo's
-  `setup_logger` already configures the root logger tree) are unaffected and
-  can use the level contract as-is.
+In standalone deployments, `setup_gateway_logger` attaches the `agent_gateway.*`
+loggers to `gateway`. The file and console levels apply to message processing,
+southbound forwarding, and WebSocket modules.
 
 ## See also
 

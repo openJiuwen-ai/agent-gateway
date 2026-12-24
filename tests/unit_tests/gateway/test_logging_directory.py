@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import logging
 import os
 import subprocess
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 
 import agent_gateway.common.logging_setup as logging_setup
+from openjiuwen.core.common.logging.default import default_impl
 
 
 _EXPECTED_LOG_FILES = {
@@ -36,12 +38,13 @@ def isolated_global_logger_state(monkeypatch, caplog):
     monkeypatch.setattr(logging_setup, "_reconfigure_stdio_utf8", lambda: None)
 
     states: dict[str, dict[str, Any]] = {}
-    for name in ("gateway", "jiuwenswarm"):
+    for name in ("gateway", "jiuwenswarm", "agent_gateway"):
         logger = logging.getLogger(name)
         states[name] = {
             "handlers": list(logger.handlers),
             "level": logger.level,
             "propagate": logger.propagate,
+            "parent": logger.parent,
             "disabled": logger.disabled,
             _CONFIGURED_ATTR: getattr(logger, _CONFIGURED_ATTR, _MISSING),
             _EXPLICIT_ATTR: getattr(logger, _EXPLICIT_ATTR, _MISSING),
@@ -66,6 +69,7 @@ def isolated_global_logger_state(monkeypatch, caplog):
         logger.handlers = original_handlers
         logger.level = state["level"]
         logger.propagate = state["propagate"]
+        logger.parent = state["parent"]
         logger.disabled = state["disabled"]
         for attr in (_CONFIGURED_ATTR, _EXPLICIT_ATTR, _LOG_DIRECTORY_ATTR):
             value = state[attr]
@@ -131,6 +135,56 @@ def test_default_without_mother_handlers_uses_default_and_gateway_paths(tmp_path
     assert next(path for path in paths if path.name == "gateway.log").parent == gateway_dir
     assert logging_setup.setup_gateway_logger() is root
     assert len(paths) == len(_file_paths(root))
+
+
+def test_standalone_package_logger_uses_gateway_level_and_file(tmp_path, monkeypatch, capsys):
+    _clear_capture_handlers()
+    monkeypatch.setattr(
+        logging_setup, "_load_logging_config_from_yaml",
+        lambda: {"level": "INFO", "console_level": "INFO", "gateway": "DEBUG"},
+    )
+    root = logging_setup.setup_gateway_logger(log_directory=tmp_path)
+    module = logging.getLogger("agent_gateway.message_handler.acceptance")
+    module.debug("dispatch marker from package")
+    module.info("completion marker from package")
+    _flush(root)
+    gateway_log = (tmp_path / "gateway.log").read_text(encoding="utf-8")
+    assert gateway_log.count("dispatch marker from package") == 1
+    assert gateway_log.count("completion marker from package") == 1
+    assert not (tmp_path / "full.log").read_bytes()
+    console = capsys.readouterr().err
+    assert "dispatch marker from package" not in console
+    assert "completion marker from package" in console
+    logging_setup.update_gateway_log_levels(gateway="ERROR")
+    module.info("filtered after update")
+    _flush(root)
+    assert "filtered after update" not in (tmp_path / "gateway.log").read_text(encoding="utf-8")
+
+
+def test_configured_rotation_reaches_standalone_file_handlers(tmp_path, monkeypatch):
+    _clear_capture_handlers()
+    rotation_second = 0
+
+    class FixedTime(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 22, 9, 0, rotation_second).astimezone(tz)
+
+    monkeypatch.setattr(default_impl, "datetime", FixedTime)
+    monkeypatch.setattr(
+        logging_setup, "_load_logging_config_from_yaml",
+        lambda: {"max_bytes": 1024, "backup_count": 4, "gateway": {"max_bytes": 256, "backup_count": 2}},
+    )
+    root = logging_setup.setup_gateway_logger(log_directory=tmp_path)
+    for index in range(4):
+        rotation_second = index
+        root.info("entry %d %s", index, "x" * 200)
+
+    archives = sorted(tmp_path.glob("gateway_*.log"))
+    assert [path.name for path in archives] == ["gateway_20261222_090002.log", "gateway_20261222_090003.log"]
+    assert "entry 1" in archives[0].read_text(encoding="utf-8")
+    assert "entry 2" in archives[1].read_text(encoding="utf-8")
+    assert "entry 3" in (tmp_path / "gateway.log").read_text(encoding="utf-8")
 
 
 def test_default_gateway_override_falls_back_when_not_writable(tmp_path, monkeypatch):
@@ -282,6 +336,8 @@ for handler in root.handlers:
     assert second_result.returncode == 0, second_result.stdout + second_result.stderr
 
     for log_dir in (first_dir, second_dir):
-        assert {path.name for path in log_dir.iterdir()} == _EXPECTED_LOG_FILES
+        assert {path.name for path in log_dir.glob("*.log")} == _EXPECTED_LOG_FILES
+        assert not list(log_dir.glob("*.lock"))
         for path in log_dir.iterdir():
             assert token not in path.read_text(encoding="utf-8")
+    assert not list((tmp_path / "data" / "log-locks").glob("*.lock"))

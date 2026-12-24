@@ -10,14 +10,12 @@
 
 from __future__ import annotations
 
-import datetime
 import logging
 import os
-import re
-import shutil
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from logging.handlers import BaseRotatingHandler, QueueHandler
+from logging.handlers import QueueHandler
 from pathlib import Path
 from typing import Any, Optional
 
@@ -42,28 +40,6 @@ from agent_gateway.common.runtime_log_filter import install_runtime_log_filter
 
 logger = logging.getLogger(__name__)
 
-# 单文件轮转阈值与保留份数（与母仓一致）
-_LOG_FILE_MAX_BYTES = 20 * 1024 * 1024
-_LOG_FILE_BACKUP_COUNT = 20
-
-# Linux 上日志仅允许所有者读写：服务常以 root 启动，umask 派生的 0644
-# 会让本机任意用户读到业务日志。Windows ACL / macOS 权限语义不同，不在本次收紧范围。
-_LOG_FILE_MODE = 0o600
-_LOG_PERMISSIONS_RESTRICTED = sys.platform.startswith("linux")
-
-
-def _restrict_log_permissions(path: Path | str) -> None:
-    """Best-effort chmod on Linux; a permission failure must not break logging."""
-    if not _LOG_PERMISSIONS_RESTRICTED:
-        return
-    try:
-        os.chmod(path, _LOG_FILE_MODE)
-    except OSError as exc:
-        logger.warning(
-            "Failed to set %s permissions to %#o: %s",
-            path, _LOG_FILE_MODE, exc,
-        )
-
 
 @dataclass
 class LoggingLevels:
@@ -83,135 +59,14 @@ class LoggingLevels:
         return min(self.console, self.gateway, self.channel, self.agent_server, self.full, self.permissions)
 
 
-class SafeRotatingFileHandler(BaseRotatingHandler):
-    """Safe rotating file handler"""
-
-    def __init__(self, filename, maxBytes=0, backupCount=0, encoding=None,
-                 delay=False, errors=None):
-        """Initialize the handler."""
-        super().__init__(filename, 'a', encoding, errors)
-        self.max_bytes = maxBytes
-        self.backup_count = backupCount
-        self._current_filename = filename
-
-        if delay:
-            self.stream = None
-
-        if _LOG_PERMISSIONS_RESTRICTED:
-            # Upgrade path: older releases honoured umask (0644); tighten the
-            # active log and rotated backups as soon as the handler starts.
-            self._restrict_existing_files()
-
-    def _restrict_existing_files(self) -> None:
-        """Tighten the active log and rotated backups left by older releases."""
-        base_path = Path(self.baseFilename)
-        if base_path.exists():
-            _restrict_log_permissions(base_path)
-        try:
-            backups = base_path.parent.glob(f"{base_path.stem}_*{base_path.suffix}")
-            for backup in backups:
-                if backup.is_file() and backup != base_path:
-                    _restrict_log_permissions(backup)
-        except OSError:
-            pass
-
-    def _open(self):
-        # Create with 0600 from the start (umask must not widen it), then
-        # tighten a file inherited from an older release.
-        if _LOG_PERMISSIONS_RESTRICTED:
-            os.close(
-                os.open(
-                    self.baseFilename,
-                    os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-                    _LOG_FILE_MODE,
-                )
-            )
-        stream = super()._open()
-        _restrict_log_permissions(self.baseFilename)
-        return stream
-
-    def shouldRollover(self, record):
-        """
-        Determine if rollover should occur.
-
-        Returns True if the log file size exceeds maxBytes.
-        """
-        if self.stream is None:
-            return False
-        if self.max_bytes > 0:
-            msg = "%s\n" % self.format(record)
-            self.stream.seek(0, 2)  # Seek to end of file
-            if self.stream.tell() + len(msg) >= self.max_bytes:
-                return True
-        return False
-
-    def doRollover(self):
-        """
-        Perform log rotation to keep app.log as the active log file.
-        """
-        base_path = Path(self.baseFilename)
-
-        timestamp = datetime.datetime.now(tz=datetime.timezone.utc).strftime("%Y%m%d_%H%M%S")
-        backup_filename = base_path.parent / f"{base_path.stem}_{timestamp}{base_path.suffix}"
-
-        try:
-            if base_path.exists():
-                # copy2 preserves the source mode; tighten first so a log
-                # inherited from an older release cannot seed a 0644 backup.
-                _restrict_log_permissions(base_path)
-                shutil.copy2(base_path, backup_filename)
-                _restrict_log_permissions(backup_filename)
-        except OSError as e:
-            print(f"WARNING: Could not copy log file to backup: {e}", file=sys.stderr)
-
-        # Clean up old backup files
-        self._cleanup_old_backups()
-
-        try:
-            if self.stream:
-                self.stream.seek(0)  # Seek to beginning
-                self.stream.truncate(0)  # Truncate to 0 bytes
-        except OSError as e:
-            print(f"WARNING: Could not truncate log file: {e}", file=sys.stderr)
-
-    def _cleanup_old_backups(self):
-        """
-        Remove old backup files if they exceed backupCount.
-
-        Backup files are sorted by modification time (oldest first).
-        """
-        if self.backup_count <= 0:
-            return
-
-        try:
-            base_path = Path(self.baseFilename)
-            log_dir = base_path.parent
-
-            backup_files = []
-            for f in log_dir.glob(f"{base_path.stem}_*{base_path.suffix}"):
-                if f.is_file() and f != base_path:
-                    backup_files.append(f)
-
-            # Sort by modification time (oldest first)
-            backup_files.sort(key=lambda x: x.stat().st_mtime)
-
-            # Remove excess files
-            files_to_delete = len(backup_files) - self.backup_count
-            if files_to_delete > 0:
-                for f in backup_files[:files_to_delete]:
-                    try:
-                        f.unlink()
-                    except OSError as e:
-                        print(f"WARNING: Could not delete old log file {f}: {e}", file=sys.stderr)
-        except Exception as e:
-            print(f"WARNING: Error during backup cleanup: {e}", file=sys.stderr)
-
-
-def _parse_log_level(name: str, default: int = logging.INFO) -> int:
-    """Parse level name to logging module constant."""
-    if not name or not isinstance(name, str):
-        return default
-    return getattr(logging, name.strip().upper(), default)
+def _parse_log_level(name: Any, default: int = logging.INFO) -> int:
+    if type(name) is int:
+        return name
+    if isinstance(name, str):
+        level = logging.getLevelName(name.strip().upper())
+        if isinstance(level, int):
+            return level
+    return default
 
 
 def _log_component_from_logger_name(name: str) -> str:
@@ -280,64 +135,95 @@ def _load_logging_config_from_yaml() -> dict[str, Any]:
         except Exception as e:  # noqa: BLE001 - the other file still names the levels it holds
             logger.warning("load logging config failed, file=%s, caused by=%s", config, e)
             continue
-        # Resolve the aliases in each file before applying file priority.
-        # A gateway-level setting must override a shared setting in the server section too.
-        server = settings.get("server")
-        if isinstance(server, dict):
-            for key in ("agent_server", "permissions"):
-                if server.get(key) is not None:
-                    settings[key] = server[key]
+        # Normalize aliases per file so the Gateway config's precedence also
+        # applies when it and the shared config use different spellings.
+        gateway = settings.get("gateway")
+        scoped = dict(gateway) if isinstance(gateway, Mapping) else {}
+        file_levels = dict(scoped["files"]) if isinstance(scoped.get("files"), Mapping) else {}
+        for name in ("gateway", "channel", "agent_server", "permissions", "full"):
+            value = _file_level(scoped, name)
+            if value is None:
+                value = _legacy_file_level(settings, name)
+            if value is not None:
+                file_levels[name] = value
+                file_levels.pop(f"{name}.log", None)
+        runtime_level = _file_level(scoped, "runtime")
+        if runtime_level is not None:
+            file_levels["runtime"] = runtime_level
+            file_levels.pop("runtime.log", None)
+        scoped["files"] = file_levels
+        settings["gateway"] = scoped
         for key, value in settings.items():
-            if isinstance(value, dict) and isinstance(merged.get(key), dict):
-                merged[key] = {**merged[key], **value}
+            previous = merged.get(key)
+            if isinstance(value, dict) and isinstance(previous, dict):
+                combined = {**previous, **value}
+                if isinstance(previous.get("files"), dict) and isinstance(value.get("files"), dict):
+                    combined["files"] = {**previous["files"], **value["files"]}
+                merged[key] = combined
             else:
                 merged[key] = value
     return merged
 
 
-def configured_log_level(directory: str, name: str) -> int:
-    """logging 段里一个日志的级别：写在 directory 那一段里的用它，没写用 level。"""
-    section = _load_logging_config_from_yaml()
-    default = _parse_log_level(str(section.get("level", "INFO")))
+def _file_level(section: Mapping[str, Any], name: str) -> Any:
+    for entries in (section.get("files"), section):
+        if isinstance(entries, Mapping):
+            for key in (f"{name}.log", name):
+                value = entries.get(key)
+                if value is not None:
+                    return value
+    return None
+
+
+def _legacy_file_level(section: Mapping[str, Any], name: str) -> Any:
+    value = section.get(name)
+    if isinstance(value, Mapping):
+        return value.get(name) if name == "channel" else None
+    return value
+
+
+def configured_log_level(directory: str, name: str, *, section: dict[str, Any] | None = None) -> int:
+    """Resolve a log threshold against its service and the global default."""
+    section = _load_logging_config_from_yaml() if section is None else section
+    default = _parse_log_level(section.get("level"))
     entry = section.get(directory)
-    if isinstance(entry, dict) and entry.get(name) is not None:
-        return _parse_log_level(str(entry.get(name)), default)
-    return default
+    if not isinstance(entry, Mapping):
+        return default
+    return _parse_log_level(_file_level(entry, name), _parse_log_level(entry.get("level"), default))
+
+
+def _resolve_log_rotation(section: dict[str, Any]) -> tuple[int, int]:
+    from openjiuwen.core.common.logging import LogManager
+
+    rotation = LogManager.resolve_file_rotation(section, "gateway", warn=logger.warning)
+    return rotation["max_bytes"], rotation["backup_count"]
 
 
 def _resolve_logging_levels(
     log_level_override: Optional[str],
+    *,
+    section: dict[str, Any] | None = None,
 ) -> LoggingLevels:
     """返回日志级别配置。"""
-    cfg = _load_logging_config_from_yaml()
-    base = _parse_log_level(str(cfg.get("level", "INFO")))
+    cfg = _load_logging_config_from_yaml() if section is None else section
+    base = _parse_log_level(cfg.get("level"))
+    gateway_section = cfg.get("gateway")
+    scoped = gateway_section if isinstance(gateway_section, Mapping) else {}
+    service_level = _parse_log_level(scoped.get("level"), base)
 
     def _written(key: str) -> Any:
-        """Read a level, including the same-named key in a directory section."""
-        value = cfg.get(key)
-        if isinstance(value, dict):
-            # gateway、channel 既是目录那一段的名字，又是级别的键名。写成目录那一段时，
-            # 这个日志的级别写在段里面，键名不变。
-            return value.get(key)
-        return value
-
-    def _coerce(key: str) -> int:
-        value = _written(key)
+        value = _file_level(scoped, key)
         if value is not None:
-            return _parse_log_level(str(value), base)
-        return base
+            return value
+        return _legacy_file_level(cfg, key)
 
-    console = _coerce("console_level")
-    env_console = os.getenv("LOG_LEVEL")
-    if env_console:
-        console = _parse_log_level(env_console, console)
-
-    gateway = _coerce("gateway")
-    channel = _coerce("channel")
-    agent_server = _coerce("agent_server")
+    console = _parse_log_level(os.getenv("LOG_LEVEL"), _parse_log_level(cfg.get("console_level"), base))
+    gateway = _parse_log_level(_written("gateway"), service_level)
+    channel = _parse_log_level(_written("channel"), service_level)
+    agent_server = _parse_log_level(_written("agent_server"), service_level)
     permissions_own = _written("permissions") is not None
-    permissions = _coerce("permissions") if permissions_own else agent_server
-    full = _coerce("full")
+    permissions = _parse_log_level(_written("permissions"), agent_server)
+    full = _parse_log_level(_written("full"), service_level)
 
     if log_level_override is not None:
         v = _parse_log_level(log_level_override)
@@ -429,9 +315,17 @@ def setup_gateway_logger(
     logs_root = log_directory if log_directory is not None else get_agent_gateway_logs_dir()
     logs_root.mkdir(parents=True, exist_ok=True)
 
-    levels = _resolve_logging_levels(log_level)
+    from openjiuwen.core.common.logging import LogManager
+
+    section = _load_logging_config_from_yaml()
+    levels = _resolve_logging_levels(log_level, section=section)
+    max_bytes, backup_count = _resolve_log_rotation(section)
     root.setLevel(levels.logger)
     root.propagate = False
+    package_logger = logging.getLogger("agent_gateway")
+    package_logger.parent = root
+    package_logger.setLevel(logging.NOTSET)
+    package_logger.propagate = True
     for handler in root.handlers[:]:
         handler.close()
         root.removeHandler(handler)
@@ -450,14 +344,15 @@ def setup_gateway_logger(
         target_dir: Optional[Path] = None,
     ) -> None:
         base_dir = target_dir if target_dir is not None else logs_root
-        h = SafeRotatingFileHandler(
-            filename=base_dir / filename,
-            maxBytes=_LOG_FILE_MAX_BYTES,
-            backupCount=_LOG_FILE_BACKUP_COUNT,
-            encoding="utf-8",
+        h = LogManager.create_file_handler(
+            base_dir / filename,
+            level=level,
+            max_bytes=max_bytes,
+            backup_count=backup_count,
+            lock_on_log_file=True,
+            formatter=custom_formatter if custom_formatter is not None else formatter,
+            owner_only=True,
         )
-        h.setLevel(level)
-        h.setFormatter(custom_formatter if custom_formatter is not None else formatter)
         if name_filter is not None:
             h.addFilter(name_filter)
         h.addFilter(privacy_filter)
@@ -505,6 +400,8 @@ def setup_gateway_logger(
         setattr(root, _EXPLICIT_LOG_DIRECTORY_ATTR, requested_directory)
     _mark_gateway_logging_configured(root)
     return root
+
+
 _FILE_LEVEL_ATTR_BY_NAME: dict[str, str] = {
     "gateway.log": "gateway",
     "gateway.json": "gateway",
