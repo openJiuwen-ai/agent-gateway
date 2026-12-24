@@ -7140,6 +7140,12 @@ class MessageHandler(ABC):
         self._stream_user_ids[rid] = str(env.user_id or "").strip()
         self._stream_app_ids[rid] = app_id
 
+    @staticmethod
+    def _uses_agent_team_cron_status(env: "E2AEnvelope") -> bool:
+        from agent_gateway.enterprise import is_enterprise
+
+        return env.channel == "web" and is_team_mode((env.params or {}).get("mode")) and is_enterprise()
+
     async def register_background_stream(self, env: "E2AEnvelope", session_id: str) -> None:
         """Let a scheduler-owned stream use ordinary chat bookkeeping."""
         task = asyncio.current_task()
@@ -7152,6 +7158,9 @@ class MessageHandler(ABC):
         )
         self._scheduler_stream_ids.add(env.request_id)
         try:
+            if self._uses_agent_team_cron_status(env):
+                await self._broadcast_task_global_running()
+                return
             await self._send_processing_status(
                 env.request_id, session_id, env.channel, is_processing=True, app_id=app_id, metadata=metadata,
             )
@@ -7169,6 +7178,9 @@ class MessageHandler(ABC):
         metadata = self._stream_metadata.get(env.request_id)
         processing_finished = env.request_id in self._stream_processing_finished
         await self._pop_stream_tracking_and_broadcast([env.request_id])
+        # An approval pause or lost connection cannot establish session idle.
+        if self._uses_agent_team_cron_status(env):
+            return
         if not processing_finished and not self._session_has_streams_blocking_processing_false(session_id):
             await self._send_processing_status(
                 env.request_id, session_id, env.channel, is_processing=False, app_id=app_id, metadata=metadata,
