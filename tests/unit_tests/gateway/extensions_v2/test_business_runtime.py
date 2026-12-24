@@ -2,9 +2,11 @@
 
 """Business boundary substitution and at-most-once effects."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any, get_type_hints
 
+import pytest
 from openjiuwen.core.events import Event, ExtensionEventBus, OPS_BUILD_EVENT_TYPE, SessionContext
 
 from agent_gateway.extensions_v2.business_models import (
@@ -13,8 +15,8 @@ from agent_gateway.extensions_v2.business_models import (
     IdentityInput, IdentityVerifyInput, MethodRouteInput, Rejected, ResolvedPrincipal, VerifiedEvidence,
 )
 from agent_gateway.extensions_v2.business_runtime import (
-    execute_operation, execute_service, invoke_business, register_business_events, run_business_handler,
-    validate_result,
+    Invocation, current_invocation, execute_operation, execute_service, invoke_business,
+    register_business_events, run_business_handler, validate_result,
 )
 
 
@@ -50,9 +52,28 @@ async def _verify(ops, credential_ref, provider="oidc"):
     return await execute_service(ops, "identity_verify", {"provider": provider, "credential_ref": credential_ref})
 
 
-async def test_business_event_preserves_core_session_scope():
-    from agent_gateway.extensions_v2.business_runtime import current_invocation
+def test_invocation_type_hints_resolve_at_runtime():
+    assert get_type_hints(Invocation)["streams"] == list[Any]
 
+
+async def test_native_frozen_error_propagates_unchanged_after_scope_cleanup():
+    @dataclass(frozen=True)
+    class DomainError(Exception):
+        code: str
+
+    error = DomainError("denied")
+    runtime = SimpleNamespace(config=SimpleNamespace(enabled=False))
+
+    async def native(value):
+        raise error
+
+    with pytest.raises(DomainError) as raised:
+        await invoke_business("gateway.admission_decide", _input(), native, runtime=runtime)
+    assert raised.value is error
+    assert current_invocation() is None
+
+
+async def test_business_event_preserves_core_session_scope():
     runtime = await _runtime()
     calls = []
     value = AdmissionInput(BusinessContext("test", "request", session_id="session-probe"), "original")
