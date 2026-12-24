@@ -161,6 +161,7 @@ generated: true
 | [F_20261216_1258_enterprise-web-compact-gateway](F_20261216_1258_enterprise-web-compact-gateway.md) | F | 企业版 Web 斜杠命令门禁与目录过滤（批次一） | hanxinyang | 无独立 D：无独立 D：按需求实施。 |
 | [F_20261217_1211_gateway_web_outbound_flow_control](F_20261217_1211_gateway_web_outbound_flow_control.md) | F | Gateway WebSocket 出站流控第一阶段实施记录 | yechenzhen | D-20261217-0919-gateway-web-outbound-flow-control（非本仓或待定位） |
 | [F_20261218_2012_web_plaintext_compat](F_20261218_2012_web_plaintext_compat.md) | F | WebChannel 在同一端口兼容旧客户端 | zhuyutong | 无独立 D：沿用 #276 的 TLS 配置，移植 release/0.1.1 的双监听实现。 |
+| [F_20261221_1714_enterprise-web-mcp-gateway](F_20261221_1714_enterprise-web-mcp-gateway.md) | F | 企业版 Web /mcp 命令门禁、目录与路由（批次二） | hanxinyang | 无独立 D：无独立 D：按需求实施。 |
 | [F_20261222_1049_channel-get-conf-registration](F_20261222_1049_channel-get-conf-registration.md) | F | Web 按渠道类型注册配置读取方法 | mingo007 | 无独立 D：仅收敛已有 Web 配置读取方法的注册逻辑，RPC 契约不变。 |
 | [F_20261222_1113_channel-set-conf-registration](F_20261222_1113_channel-set-conf-registration.md) | F | Web 按渠道类型绑定配置写入方法 | mingo007 | 无独立 D：仅调整既有 Web 配置写入处理器的绑定方式，RPC 契约不变。 |
 | [F_20261222_2249_file-picker-dialog-tail-share](F_20261222_2249_file-picker-dialog-tail-share.md) | F | 文件选择器对话框后端共用输出收尾与 Linux 参数拼装 | mingo007 | 无独立 D：单模块内对话框输出收尾与 zenity / yad 参数拼装去重，函数名与入参不变，按 jw-coding-flow 评估无需独立设计。 |
