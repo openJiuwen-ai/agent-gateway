@@ -160,11 +160,15 @@ def assemble_web(
         select_web_frame_projector,
     )
 
+    # 连接索引同时服务于 WebSocket 入口和 web_proxy 入口：登记连接、按账户复核失效。
+    # 没有装配账户吊销时为 None，入口的行为不变。
+    revocation = services.revocation
     web_channel = WebChannel(
         web_config, _DummyBus(), agent_client=client,
         auth_service_provider=auth_service_provider, credential_update_sink=credential_update_sink,
         frame_projector=select_web_frame_projector(profile),
         attachment_overwrite=select_attachment_overwrite(profile),
+        revocation_gate=revocation.gate if revocation is not None else None,
     )
     web_channel.deployment_profile = profile
     register_3rdagent_web_method(web_channel)

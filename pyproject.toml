@@ -32,6 +32,9 @@ dependencies = [
     "openai>=1.0,<3",
     "imageio-ffmpeg>=0.6,<1",
     "aiohttp>=3.9,<4",
+    # 账户吊销订阅的 gRPC Watch 传输直接使用（extensions/agentos/auth_revocation/watch.py，
+    # 未安装时回退到 HTTP），此前仅靠 OpenTelemetry gRPC 上报器和 pymilvus 间接带入
+    "grpcio>=1.52,<2",
     "requests>=2.31,<3",
     "charset-normalizer>=3.3,<4",
     # 配置 / 序列化 / 日志
