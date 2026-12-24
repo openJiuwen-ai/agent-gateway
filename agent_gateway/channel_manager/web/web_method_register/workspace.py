@@ -492,9 +492,9 @@ def _parse_used_bytes(raw: Any) -> int | None:
 
 async def _usage_payload_from_used(
     used_bytes: int,
-    identity: tuple[str, str, str],
+    params: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    user_id, group_id, bot_id = identity
+    user_id, group_id, bot_id = _identity_from_params(params)
     snap = await resolve_quota_snapshot(
         used_bytes,
         user_id=user_id,
@@ -525,20 +525,23 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
     except Exception:  # noqa: BLE001
         logger.debug("[workspace] usage reconciler start skipped", exc_info=True)
 
-    async def _forward_and_respond(
+    def _resolve_ac() -> Any:
+        if callable(agent_client):
+            return agent_client()
+        return agent_client
+
+    def _fwd(
+        *,
         ws: Any,
         req_id: Any,
         params: dict[str, Any],
         session_id: str | None,
-        user_id: str | None,
-        identity: tuple[str, str, str],
-        *,
-        req_method: ReqMethod,
-    ) -> None:
-        """转发已绑定身份的请求，按 workspace 方法处理用量并回包。"""
-        call = _AgentForwardCall(
+        req_method: Any,
+        user_id: str | None = None,
+    ) -> _AgentForwardCall:
+        return _AgentForwardCall(
             channel=channel,
-            agent_client=agent_client,
+            agent_client=_resolve_ac,
             ws=ws,
             req_id=req_id,
             params=params,
@@ -546,61 +549,51 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
             req_method=req_method,
             user_id=user_id,
         )
-        ok, payload, err, code = await _forward_to_agent(call)
+
+    async def _forward_payload(ws, req_id, p, session_id, user_id, req_method):
+        """转发一次 workspace 调用；失败时已回错误响应并返回 ``None``。"""
+        ok, payload, err, code = await _forward_to_agent(
+            _fwd(
+                ws=ws,
+                req_id=req_id,
+                params=p,
+                session_id=session_id,
+                req_method=req_method,
+                user_id=user_id,
+            )
+        )
         if not ok:
             await channel.send_response(
                 ws, req_id, ok=False, error=err or "failed", code=code or "BAD_REQUEST"
             )
-            return
-
-        if req_method in (ReqMethod.WORKSPACE_TREE, ReqMethod.WORKSPACE_ENTRIES_DELETE):
-            used = _parse_used_bytes(payload.get("used_bytes"))
-            if used is not None:
-                uid, gid, bid = identity
-                await upsert_usage_cache(
-                    user_id=uid,
-                    group_id=gid,
-                    bot_id=bid,
-                    used_bytes=used,
-                )
-            payload = {k: v for k, v in payload.items() if k != "used_bytes"}
-        elif req_method == ReqMethod.WORKSPACE_USAGE:
-            used = _parse_used_bytes(payload.get("used_bytes"))
-            if used is None:
-                logger.error(
-                    "[workspace.usage] agent payload missing/invalid used_bytes: %r",
-                    payload.get("used_bytes"),
-                )
-                await channel.send_response(
-                    ws,
-                    req_id,
-                    ok=False,
-                    error="invalid used_bytes from agent",
-                    code="INTERNAL_ERROR",
-                )
-                return
-            payload = await _usage_payload_from_used(used, identity)
-        await channel.send_response(ws, req_id, ok=True, payload=payload)
+            return None
+        return payload
 
     async def _tree(ws, req_id, params, session_id, user_id=None):
         p = dict(params) if isinstance(params, dict) else {}
         try:
-            identity = _bind_trusted_identity(ws, p, user_id=user_id)
+            uid, gid, bid = _bind_trusted_identity(ws, p, user_id=user_id)
         except WorkspaceIdentityError as exc:
             await _reject_identity(channel, ws, req_id, exc)
             return
         relative_path = p.get("relative_path")
         try:
             if not _use_local_workspace():
-                await _forward_and_respond(
-                    ws,
-                    req_id,
-                    p,
-                    session_id,
-                    user_id,
-                    identity,
-                    req_method=ReqMethod.WORKSPACE_TREE,
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_TREE
                 )
+                if payload is None:
+                    return
+                used = _parse_used_bytes(payload.get("used_bytes"))
+                if used is not None:
+                    await upsert_usage_cache(
+                        user_id=uid,
+                        group_id=gid,
+                        bot_id=bid,
+                        used_bytes=used,
+                    )
+                data = {k: v for k, v in payload.items() if k != "used_bytes"}
+                await channel.send_response(ws, req_id, ok=True, payload=data)
                 return
 
             data = await asyncio.to_thread(_local_list_tree, p, relative_path)
@@ -618,11 +611,10 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
     async def _usage(ws, req_id, params, session_id, user_id=None):
         p = dict(params) if isinstance(params, dict) else {}
         try:
-            identity = _bind_trusted_identity(ws, p, user_id=user_id)
+            uid, gid, bid = _bind_trusted_identity(ws, p, user_id=user_id)
         except WorkspaceIdentityError as exc:
             await _reject_identity(channel, ws, req_id, exc)
             return
-        uid, gid, bid = identity
         # 特性开关关闭：不转发、不扫盘，回固定 disabled 载荷（个人版也可关）。
         if not is_workspace_quota_enabled():
             await channel.send_response(
@@ -656,26 +648,40 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
                         )
                         await channel.send_response(ws, req_id, ok=True, payload=out)
                         return
-                await _forward_and_respond(
-                    ws,
-                    req_id,
-                    p,
-                    session_id,
-                    user_id,
-                    identity,
-                    req_method=ReqMethod.WORKSPACE_USAGE,
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_USAGE
                 )
-                return
-
-            raw_used = await asyncio.to_thread(_local_usage_bytes, p)
-            used = _parse_used_bytes(raw_used)
-            if used is None:
-                logger.error("[workspace.usage] local used_bytes invalid: %r", raw_used)
-                await channel.send_response(
-                    ws, req_id, ok=False, error="invalid local used_bytes", code="INTERNAL_ERROR"
-                )
-                return
-            out = await _usage_payload_from_used(used, identity)
+                if payload is None:
+                    return
+                used = _parse_used_bytes(payload.get("used_bytes"))
+                if used is None:
+                    logger.error(
+                        "[workspace.usage] agent payload missing/invalid used_bytes: %r",
+                        payload.get("used_bytes"),
+                    )
+                    await channel.send_response(
+                        ws,
+                        req_id,
+                        ok=False,
+                        error="invalid used_bytes from agent",
+                        code="INTERNAL_ERROR",
+                    )
+                    return
+            else:
+                used = await asyncio.to_thread(_local_usage_bytes, p)
+                parsed = _parse_used_bytes(used)
+                if parsed is None:
+                    logger.error("[workspace.usage] local used_bytes invalid: %r", used)
+                    await channel.send_response(
+                        ws,
+                        req_id,
+                        ok=False,
+                        error="invalid local used_bytes",
+                        code="INTERNAL_ERROR",
+                    )
+                    return
+                used = parsed
+            out = await _usage_payload_from_used(used, p)
             await channel.send_response(ws, req_id, ok=True, payload=out)
         except Exception as exc:  # noqa: BLE001
             logger.exception("[workspace.usage] %s", exc)
@@ -686,7 +692,7 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
     async def _delete(ws, req_id, params, session_id, user_id=None):
         p = dict(params) if isinstance(params, dict) else {}
         try:
-            identity = _bind_trusted_identity(ws, p, user_id=user_id)
+            uid, gid, bid = _bind_trusted_identity(ws, p, user_id=user_id)
         except WorkspaceIdentityError as exc:
             await _reject_identity(channel, ws, req_id, exc)
             return
@@ -702,18 +708,23 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
             return
         try:
             if not _use_local_workspace():
-                await _forward_and_respond(
-                    ws,
-                    req_id,
-                    p,
-                    session_id,
-                    user_id,
-                    identity,
-                    req_method=ReqMethod.WORKSPACE_ENTRIES_DELETE,
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_ENTRIES_DELETE
                 )
+                if payload is None:
+                    return
+                used = _parse_used_bytes(payload.get("used_bytes"))
+                data = {k: v for k, v in payload.items() if k != "used_bytes"}
+                if used is not None:
+                    await upsert_usage_cache(
+                        user_id=uid,
+                        group_id=gid,
+                        bot_id=bid,
+                        used_bytes=used,
+                    )
+                await channel.send_response(ws, req_id, ok=True, payload=data)
                 return
 
-            uid, gid, bid = identity
             path_list = [str(x) for x in paths]
             data, used = await asyncio.to_thread(_local_delete_and_usage, p, path_list)
             await upsert_usage_cache(
@@ -736,7 +747,7 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
     async def _preview(ws, req_id, params, session_id, user_id=None):
         p = dict(params) if isinstance(params, dict) else {}
         try:
-            identity = _bind_trusted_identity(ws, p, user_id=user_id)
+            _bind_trusted_identity(ws, p, user_id=user_id)
         except WorkspaceIdentityError as exc:
             await _reject_identity(channel, ws, req_id, exc)
             return
@@ -756,15 +767,12 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         p["max_bytes"] = max_n
         try:
             if not _use_local_workspace():
-                await _forward_and_respond(
-                    ws,
-                    req_id,
-                    p,
-                    session_id,
-                    user_id,
-                    identity,
-                    req_method=ReqMethod.WORKSPACE_PREVIEW,
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_PREVIEW
                 )
+                if payload is None:
+                    return
+                await channel.send_response(ws, req_id, ok=True, payload=payload)
                 return
 
             data = await asyncio.to_thread(_local_preview_file, p, relative_path, max_n)
@@ -783,22 +791,19 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         """返回 filename / content_type / content_b64；HTTP 层再解包成文件流。"""
         p = dict(params) if isinstance(params, dict) else {}
         try:
-            identity = _bind_trusted_identity(ws, p, user_id=user_id)
+            _bind_trusted_identity(ws, p, user_id=user_id)
         except WorkspaceIdentityError as exc:
             await _reject_identity(channel, ws, req_id, exc)
             return
         relative_path = p.get("relative_path")
         try:
             if not _use_local_workspace():
-                await _forward_and_respond(
-                    ws,
-                    req_id,
-                    p,
-                    session_id,
-                    user_id,
-                    identity,
-                    req_method=ReqMethod.WORKSPACE_DOWNLOAD,
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_DOWNLOAD
                 )
+                if payload is None:
+                    return
+                await channel.send_response(ws, req_id, ok=True, payload=payload)
                 return
 
             payload = await asyncio.to_thread(_local_download_payload, p, relative_path)

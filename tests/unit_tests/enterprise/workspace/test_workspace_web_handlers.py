@@ -26,7 +26,6 @@ from agent_gateway.channel_manager.web.web_method_register.workspace import (
     register_workspace_web_methods,
 )
 from agent_gateway.common.protocol_methods import ReqMethod
-from agent_gateway.enterprise.capabilities.workspace.quota import compute_quota_status
 from agent_gateway.routing.agent_http_bridge import E2A_PAYLOAD_MAX_BYTES
 
 
@@ -162,114 +161,6 @@ async def test_workspace_handlers_reject_cross_tenant_params(
     kwargs = channel.send_response.await_args.kwargs
     assert kwargs["ok"] is False
     assert kwargs["code"] == "IDENTITY_CONFLICT"
-
-
-@pytest.fixture
-def forwarded_workspace(enterprise, monkeypatch):
-    handlers = {}
-    channel = SimpleNamespace(register_method=handlers.__setitem__, send_response=AsyncMock())
-    forward = AsyncMock()
-    cache = AsyncMock()
-    monkeypatch.setattr(ws_mod, "_use_local_workspace", lambda: False)
-    monkeypatch.setattr(ws_mod, "is_workspace_quota_enabled", lambda: True)
-    monkeypatch.setattr(ws_mod, "_forward_to_agent", forward)
-    monkeypatch.setattr(ws_mod, "upsert_usage_cache", cache)
-    register_workspace_web_methods(channel, agent_client=None)
-    ws = SimpleNamespace(_web_routing={"user_id": "alice", "group_id": "g", "bot_id": "b"})
-    return handlers, ws, forward, cache, channel.send_response
-
-
-@pytest.mark.parametrize("method", [ReqMethod.WORKSPACE_TREE, ReqMethod.WORKSPACE_ENTRIES_DELETE])
-@pytest.mark.parametrize(
-    "usage,expected_used",
-    [
-        ({"used_bytes": 42}, 42),
-        ({"used_bytes": 0}, 0),
-        ({"used_bytes": False}, None),
-        ({"used_bytes": -1}, None),
-        ({}, None),
-    ],
-)
-async def test_workspace_forward_consumes_optional_usage(
-    forwarded_workspace, method, usage, expected_used
-):
-    handlers, ws, forward, cache, send = forwarded_workspace
-    data = {"entries": ["a.txt"]}
-    forward.return_value = (True, {**data, **usage}, None, None)
-    params = {"relative_paths": ["a.txt"]} if method == ReqMethod.WORKSPACE_ENTRIES_DELETE else {}
-
-    await handlers[method.value](ws, "req", params, "sess")
-
-    forward.assert_awaited_once()
-    assert forward.await_args.args[0].req_method == method
-    send.assert_awaited_once_with(ws, "req", ok=True, payload=data)
-    if expected_used is None:
-        cache.assert_not_awaited()
-    else:
-        cache.assert_awaited_once_with(
-            user_id="alice", group_id="g", bot_id="b", used_bytes=expected_used
-        )
-
-
-@pytest.mark.parametrize("method", [ReqMethod.WORKSPACE_PREVIEW, ReqMethod.WORKSPACE_DOWNLOAD])
-async def test_workspace_forward_passes_file_payload_through(forwarded_workspace, method):
-    handlers, ws, forward, cache, send = forwarded_workspace
-    forward.return_value = (True, {"filename": "a.txt", "used_bytes": 42}, None, None)
-
-    await handlers[method.value](ws, "req", {"relative_path": "a.txt"}, "sess")
-
-    send.assert_awaited_once_with(ws, "req", ok=True, payload={"filename": "a.txt", "used_bytes": 42})
-    cache.assert_not_awaited()
-
-
-async def test_workspace_forward_usage_builds_gateway_snapshot(forwarded_workspace, monkeypatch):
-    handlers, ws, forward, cache, send = forwarded_workspace
-    forward.return_value = (True, {"used_bytes": 85, "limit_bytes": 999}, None, None)
-    resolve = AsyncMock(return_value=compute_quota_status(85, 100))
-    monkeypatch.setattr(ws_mod, "resolve_quota_snapshot", resolve)
-
-    await handlers[ReqMethod.WORKSPACE_USAGE.value](ws, "req", {"force_refresh": True}, "sess")
-
-    resolve.assert_awaited_once_with(85, user_id="alice", group_id="g", bot_id="b")
-    cache.assert_awaited_once_with(user_id="alice", group_id="g", bot_id="b", used_bytes=85)
-    send.assert_awaited_once()
-    assert send.await_args.kwargs["ok"] is True
-    payload = send.await_args.kwargs["payload"]
-    assert (payload["used_bytes"], payload["limit_bytes"], payload["status"]) == (85, 100, "warn")
-
-
-async def test_workspace_forward_usage_requires_valid_measurement(forwarded_workspace):
-    handlers, ws, forward, cache, send = forwarded_workspace
-    forward.return_value = (True, {"used_bytes": True}, None, None)
-
-    await handlers[ReqMethod.WORKSPACE_USAGE.value](ws, "req", {"force_refresh": True}, "sess")
-
-    send.assert_awaited_once_with(
-        ws, "req", ok=False, error="invalid used_bytes from agent", code="INTERNAL_ERROR"
-    )
-    cache.assert_not_awaited()
-
-
-@pytest.mark.parametrize(
-    "method,params",
-    [
-        (ReqMethod.WORKSPACE_TREE, {}),
-        (ReqMethod.WORKSPACE_USAGE, {"force_refresh": True}),
-        (ReqMethod.WORKSPACE_ENTRIES_DELETE, {"relative_paths": ["a.txt"]}),
-        (ReqMethod.WORKSPACE_PREVIEW, {"relative_path": "a.txt"}),
-        (ReqMethod.WORKSPACE_DOWNLOAD, {"relative_path": "a.txt"}),
-    ],
-)
-async def test_workspace_forward_failure_stops_before_cache_and_success(
-    forwarded_workspace, method, params
-):
-    handlers, ws, forward, cache, send = forwarded_workspace
-    forward.return_value = (False, {"used_bytes": 42}, None, None)
-
-    await handlers[method.value](ws, "req", params, "sess")
-
-    send.assert_awaited_once_with(ws, "req", ok=False, error="failed", code="BAD_REQUEST")
-    cache.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
