@@ -36,6 +36,7 @@ from agent_gateway.message_handler.command_parser.slash_command import (
 )
 from agent_gateway.message_handler.message_handler import (
     _KNOWN_PTC_MODE_INPUTS,
+    _NON_STREAM_PTC_NOTICE,
     ChannelMode,
     MessageHandler,
     channel_mode_from_str,
@@ -178,6 +179,20 @@ def test_unknown_ptc_mode_send_is_rejected(mode: str):
     assert MessageHandler._is_unknown_ptc_mode_send(_chat_send(mode=mode)) is True
 
 
+@pytest.mark.parametrize(("mode", "unknown_team", "unknown_ptc"), [
+    ("team.foo", True, False),
+    ("ptc.foo", False, True),
+    ("agent.foo", False, False),
+    ("teamwork.foo", False, False),
+    ("ptc2.foo", False, False),
+    ("", False, False),
+])
+def test_unknown_mode_guards_only_reject_their_own_family(mode: str, unknown_team: bool, unknown_ptc: bool):
+    msg = _chat_send(mode=mode)
+    assert MessageHandler._is_unknown_team_mode_send(msg) is unknown_team
+    assert MessageHandler._is_unknown_ptc_mode_send(msg) is unknown_ptc
+
+
 @pytest.mark.parametrize("mode", _KNOWN_PTC_MODE_INPUTS)
 def test_known_ptc_mode_inputs_are_allowed(mode: str):
     assert MessageHandler._is_unknown_ptc_mode_send(_chat_send(mode=mode)) is False
@@ -211,6 +226,29 @@ async def test_unknown_ptc_mode_rejection_payload():
     assert reply.ok is False
     assert reply.payload["code"] == "UNKNOWN_PTC_MODE"
     assert "ptc.foo" in str(reply.payload["error"])
+
+
+@pytest.mark.asyncio
+async def test_non_stream_ptc_rejection_payload():
+    published: list[Message] = []
+    handler = object.__new__(MessageHandler)
+
+    async def _publish(out: Message) -> None:
+        published.append(out)
+
+    handler.publish_robot_messages = _publish
+    await MessageHandler._reject_non_stream_ptc_send(
+        handler, _chat_send(mode="ptc", enable_streaming=False)
+    )
+
+    assert len(published) == 1
+    reply = published[0]
+    assert reply.event_type == EventType.CHAT_FINAL
+    assert reply.ok is True
+    assert reply.payload["content"] == _NON_STREAM_PTC_NOTICE
+    assert reply.payload["is_complete"] is True
+    assert reply.enable_streaming is False
+    assert reply.session_id == "sess-ptc"
 
 
 def test_agentos_compat_preserves_ptc_and_cron_excludes_ptc():
