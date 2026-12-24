@@ -24,7 +24,6 @@ generated: true
 | [channel_manager/im_platforms/wecom](#module-channel_manager-im_platforms-wecom) |
 | [channel_manager/im_platforms/welink](#module-channel_manager-im_platforms-welink) |
 | [channel_manager/im_platforms/xiaoyi](#module-channel_manager-im_platforms-xiaoyi) |
-| [channel_manager/protocol/a2a](#module-channel_manager-protocol-a2a) |
 | [channel_manager/protocol/acp](#module-channel_manager-protocol-acp) |
 | [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
 | [channel_manager/tui](#module-channel_manager-tui) |
@@ -121,7 +120,6 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261219_1534_im-workspace-file-dedup](features/F_20261219_1534_im-workspace-file-dedup.md) | F | 共享工作区文件候选解析器 | mingo007 | 无独立 D：IM 渠道内部共享文件筛选逻辑，保留各渠道的候选提取规则。 |
-| [F_20261223_0031_native-business-hooks](features/F_20261223_0031_native-business-hooks.md) | F | 业务边界入口共用原生 identity_verify 与准入回退 | mingo007 | 无独立 D：逐字重复的原生钩子收敛为共享工厂，钩子契约、错误码与各入口的缓存/快照语义逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-channel_manager-im_platforms-dingtalk"></a>
 
@@ -171,14 +169,6 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_0046_xiaoyi-orphaned-helpers](features/F_20261223_0046_xiaoyi-orphaned-helpers.md) | F | 删除 XiaoYi 适配器里无调用方的响应构造与图片提取代码 | mingo007 | 无独立 D：纯删除无调用方代码，不改任何在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
-
-<a id="module-channel_manager-protocol-a2a"></a>
-
-## channel_manager/protocol/a2a
-
-| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
-|---|---|---|---|---|
-| [F_20261223_0031_native-business-hooks](features/F_20261223_0031_native-business-hooks.md) | F | 业务边界入口共用原生 identity_verify 与准入回退 | mingo007 | 无独立 D：逐字重复的原生钩子收敛为共享工厂，钩子契约、错误码与各入口的缓存/快照语义逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
 
 <a id="module-channel_manager-protocol-acp"></a>
 
@@ -232,7 +222,6 @@ generated: true
 | [F_20261222_1113_channel-set-conf-registration](features/F_20261222_1113_channel-set-conf-registration.md) | F | Web 按渠道类型绑定配置写入方法 | mingo007 | 无独立 D：仅调整既有 Web 配置写入处理器的绑定方式，RPC 契约不变。 |
 | [F_20261222_2249_file-picker-dialog-tail-share](features/F_20261222_2249_file-picker-dialog-tail-share.md) | F | 文件选择器对话框后端共用输出收尾与 Linux 参数拼装 | mingo007 | 无独立 D：单模块内对话框输出收尾与 zenity / yad 参数拼装去重，函数名与入参不变，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261223_0007_web-http-outbound-release](features/F_20261223_0007_web-http-outbound-release.md) | F | Web HTTP 处理函数共用请求 Outbound 释放 | mingo007 | 无独立 D：重复的 finally 释放块收敛为共享助手，响应、释放序列与日志逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
-| [F_20261223_0031_native-business-hooks](features/F_20261223_0031_native-business-hooks.md) | F | 业务边界入口共用原生 identity_verify 与准入回退 | mingo007 | 无独立 D：逐字重复的原生钩子收敛为共享工厂，钩子契约、错误码与各入口的缓存/快照语义逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261223_1251_web-unary-proxies](features/F_20261223_1251_web-unary-proxies.md) | F | Web 纯透传方法共用单次请求代理注册 | mingo007 | 无独立 D：仅复用 Web 内部代理注册，方法、请求和响应契约不变。 |
 | [F_20261223_1325_web-team-target-peers](features/F_20261223_1325_web-team-target-peers.md) | F | Web 响应和事件共用团队投递目标查找 | mingo007 | 无独立 D：仅统一 Web 内两处相同的目标查找，保留各自的请求优先级、未命中回退与协议。 |
 | [F_20261223_1340_web-forward-method-sets](features/F_20261223_1340_web-forward-method-sets.md) | F | Web 强制转发和转发后跳过本地处理的清单共用同一组方法 | mingo007 | 无独立 D：只调整 Web 模块内常量构造，保留 Web 和 ACP 的方法集合、版本过滤和本地分发规则。 |
@@ -432,7 +421,6 @@ generated: true
 |---|---|---|---|---|
 | [F_20261211_1715_gateway_message_normalize_event](features/F_20261211_1715_gateway_message_normalize_event.md) | F | Gateway 消息规范化事件边界纵切 | GuoRen868 | 无独立 D：从既有 13 事件边界候选中抽取单个事件纵切，未单独建立设计文档；事件契约与运行时约束以 business_models.py / business_runtime.py 为准。 |
 | [F_20261215_2310_builtin_system_plugins](features/F_20261215_2310_builtin_system_plugins.md) | F | Gateway 如何加载内置系统插件和普通系统插件 | lizhiyuan | 无独立 D：沿用 Gateway 扩展运行时规约，在现有加载流程中读取应用准备的安装记录。 |
-| [F_20261223_0031_native-business-hooks](features/F_20261223_0031_native-business-hooks.md) | F | 业务边界入口共用原生 identity_verify 与准入回退 | mingo007 | 无独立 D：逐字重复的原生钩子收敛为共享工厂，钩子契约、错误码与各入口的缓存/快照语义逐项不变、无公开契约变化，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261223_0150_orphaned-hub-client](features/F_20261223_0150_orphaned-hub-client.md) | F | 删除已无调用方的 Gateway SkillHub 客户端模块 | mingo007 | 无独立 D：纯删除无调用方的模块与其单测，不改在用路径、导出或契约，按 jw-coding-flow 评估无需独立设计。 |
 | [F_20261224_1746_business-invocation-scope](features/F_20261224_1746_business-invocation-scope.md) | F | V2 业务调用作用域与流登记解耦 | mingo007 | 无独立 D：单模块内部依赖方向调整，沿用既有业务事件、Ops 与流生命周期契约，无独立设计。 |
 | [B_20261202_1401_standalone-enable-result](bugfix/extensions_v2/B_20261202_1401_standalone-enable-result.md) | B | 独立 Gateway 扩展重新启用的加载回执 | Song Haoran | 无独立 D：修复既有启用操作的回执与实际激活语义。 |

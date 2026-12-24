@@ -430,9 +430,8 @@ async def _resolve_websocket_business_identity(
         AdmissionInput, AnonymousPrincipal, BusinessContext,
         IdentityInput, Rejected, ResolvedPrincipal,
     )
-    from agent_gateway.extensions_v2.business_runtime import invoke_business
-    from agent_gateway.extensions_v2.native_hooks import (
-        make_identity_verify, make_native_admission,
+    from agent_gateway.extensions_v2.business_runtime import (
+        invoke_business, make_identity_verify, make_native_admission,
     )
 
     native_principal = None

@@ -16,8 +16,7 @@ from agent_gateway.extensions_v2.business_models import (
     AdmissionInput, AnonymousPrincipal, BusinessContext,
     IdentityInput, Rejected, ResolvedPrincipal,
 )
-from agent_gateway.extensions_v2.business_runtime import invoke_business
-from agent_gateway.extensions_v2.native_hooks import make_native_admission
+from agent_gateway.extensions_v2.business_runtime import invoke_business, make_native_admission
 
 logger = logging.getLogger(__name__)
 
