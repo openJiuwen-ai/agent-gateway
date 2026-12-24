@@ -65,12 +65,13 @@ def _cache_fresh(max_age: float) -> bool:
 
 async def reload_cluster_identity_from_db() -> ClusterIdentity:
     """从 Gateway 库重读唯一一行。读失败时保留上一次成功结果。"""
-    from agent_gateway.enterprise.config.manager_config.infrastructure.repository_access import (
-        require_enterprise_repository,
-    )
+    from agent_gateway.config.enterprise.access import get_enterprise_record_repository
+    from agent_gateway.storage.errors import StorageUnavailableError
 
     try:
-        repo = require_enterprise_repository("cluster_identity")
+        repo = get_enterprise_record_repository("cluster_identity")
+        if repo is None:
+            raise StorageUnavailableError("cluster_identity repository is not wired")
         row = await repo.get()
     except Exception:
         # 读失败也刷新时间戳，按 TTL 节流重试，避免库挂期间每次取身份都打库告警。
