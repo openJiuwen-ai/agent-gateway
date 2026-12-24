@@ -3206,6 +3206,26 @@ def test_web_forwards_mainline_group_session_asset_and_mode_methods(method):
     assert method in app_web_handlers._FORWARD_NO_LOCAL_HANDLER_METHODS
 
 
+def test_web_forward_and_no_local_exceptions_keep_external_cli_local():
+    from agent_gateway.channel_manager.web.req_method_routing import ROUTE_LOCAL, route_req_method
+
+    forward = app_web_handlers._FORWARD_REQ_METHODS
+    no_local = app_web_handlers._FORWARD_NO_LOCAL_HANDLER_METHODS
+    assert forward - no_local == {
+        "chat.send", "chat.interrupt", "chat.resume", "chat.user_answer", "chat.swarmflow_reply", "history.get",
+        "schedule.check_config", "schedule.update_config", "schedule.create", "schedule.run", "schedule.list",
+        "schedule.status", "schedule.logs", "schedule.cancel", "schedule.delete",
+        "issue.watch_once", "issue.state.list", "issue.matrix", "issue.delete",
+    }
+    external_cli = {"external_cli.detect", "external_cli.codex_install_status"}
+    assert no_local - forward == external_cli
+    channel = _bind()
+    for method in external_cli:
+        assert route_req_method(
+            method, forward_methods=forward, local_methods=channel.methods.keys(), forward_unknown=True,
+        ) == ROUTE_LOCAL
+
+
 def test_employee_artifact_list_is_forwarded_to_agent_server():
     method = "jiuwenmate.artifact.list"
     channel = _bind()
