@@ -289,6 +289,26 @@ def test_managed_router_defaults_to_a_data_connection() -> None:
     assert not isinstance(connection, SouthboundAgentClient)
 
 
+@pytest.mark.asyncio
+async def test_register_web_handlers_binds_container_file_client_for_agentos_router() -> None:
+    from agent_gateway.channel_manager.base import RobotMessageRouter
+    from agent_gateway.channel_manager.web.app_web_handlers import WebHandlersBindParams, _register_web_handlers
+    from agent_gateway.channel_manager.web.web_connect import WebChannel, WebChannelConfig
+
+    router = _router_client(FakeAdxControlClient())
+    router_channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    _register_web_handlers(WebHandlersBindParams(channel=router_channel, agent_client=router))
+    assert router_channel.container_file_client is router
+    methods = router_channel.registered_methods()
+    assert "file.raw.read" not in methods
+    assert "file.raw.write" not in methods
+    assert "file.content.write" not in methods
+
+    plain_channel = WebChannel(WebChannelConfig(enabled=True), RobotMessageRouter())
+    _register_web_handlers(WebHandlersBindParams(channel=plain_channel, agent_client=WebSocketConnection()))
+    assert plain_channel.container_file_client is None
+
+
 class FakeRegistryClient:
     def __init__(self) -> None:
         self.registered: list[AgentInfo] = []
