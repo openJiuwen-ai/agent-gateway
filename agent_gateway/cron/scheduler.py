@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
+from e2a.agent_models import AgentResponseChunk
 from e2a.constants import E2A_MODEL_AUTH_PARAM_KEY
 from e2a.gateway_normalize import e2a_from_agent_fields
 from e2a.message import EventType, Message, ReqMethod
@@ -21,6 +22,7 @@ from agent_gateway.common.scheduled_task_policy import is_scheduled_task_support
 from agent_gateway.common.work_mode import DEFAULT_WEB_WORK_MODE
 from agent_gateway.common.cron_events import CRON_RUN_UPDATED_EVENT, CRON_SESSION_STREAM_KEY, cron_notification_scope
 from agent_gateway.message_handler.message_handler import MessageHandler
+from agent_gateway.message_handler.web_status_recovery import WebStatusRecovery
 from agent_gateway.routing.agent_client import AgentServerClient, AgentServerUnaryTimeout
 from agent_gateway.runtime.cron.cron_expr import is_croniter_no_next_date, next_cron_datetime
 from agent_gateway.runtime.cron.dingtalk_routing import (
@@ -39,7 +41,7 @@ from agent_gateway.runtime.cron.models import (
 )
 from agent_gateway.runtime.cron.store_base import CronJobStoreBackend
 from agent_gateway.runtime.events import TERMINAL_ERROR_EVENT_TYPES
-from agent_gateway.common.request_identity import apply_routing_metadata
+from agent_gateway.common.request_identity import apply_routing_metadata, web_routing_identity
 
 logger = logging.getLogger(__name__)
 
@@ -3336,6 +3338,11 @@ class CronSchedulerService:
         state: CronRunState | None = None,
     ) -> tuple[str, bool]:
         """Run a team-mode cron job via streaming so SwarmFlow events reach the TUI."""
+        from agent_gateway.enterprise import is_enterprise
+
+        # HTTP replies include the committed session state before EOF. A leader
+        # final only closes an output segment, not the AgentServer request.
+        web_sse = state is not None and state.exec_channel_id == "web" and is_enterprise()
         request_metadata = dict(envelope.channel_context or {})
         request_metadata.setdefault("source", "cron")
         request_metadata.setdefault("cron", cron_meta)
@@ -3349,7 +3356,24 @@ class CronSchedulerService:
         }
         stream_gen = self._agent_client.send_request_stream(envelope)
 
+        latest_revision = -1
+        pending_idle: AgentResponseChunk | None = None
+
+        def park_approval(event_type: str, payload: dict | None) -> bool:
+            if not self._is_approval_pause_frame(event_type, payload):
+                return False
+            if state is None or not self._should_park_manual_approval(state):
+                return False
+            consume_meta["paused"] = True
+            state.status = "awaiting_approval"
+            logger.info(
+                "[Cron] team stream paused for approval event=%s request_id=%s",
+                event_type, envelope.request_id,
+            )
+            return True
+
         async def _consume() -> tuple[str, bool]:
+            nonlocal latest_revision, pending_idle
             publish_chunk = getattr(self._message_handler, "publish_stream_chunk", None)
             # 本轮实际收到的事件类型（去重，取值域天然有界）。仅在兜底成
             # 无细节文案时写进日志，用于定位后端报错为何没有透传出来。
@@ -3365,7 +3389,7 @@ class CronSchedulerService:
                     "team stream chunks will not be forwarded request_id=%s",
                     getattr(envelope, "request_id", ""),
                 )
-            if state is not None:
+            if state is not None and not web_sse:
                 self._publish_cron_execution_live(
                     state,
                     "chat.processing_status",
@@ -3379,44 +3403,61 @@ class CronSchedulerService:
                 )
             try:
                 async for chunk in stream_gen:
-                    published = True
+                    payload = chunk.payload if isinstance(chunk.payload, dict) else None
+                    event_type = str((payload or {}).get("event_type") or "").strip()
+                    note_seen_event(event_type)
+                    web_status = web_sse and event_type == "chat.processing_status"
+                    if web_status and payload:
+                        revision = payload.get("runtime_state_revision")
+                        if revision is None:
+                            revision = (chunk.metadata or {}).get("runtime_state_revision")
+                        busy = payload.get("is_processing")
+                        if type(revision) is int and 0 <= revision <= latest_revision:
+                            logger.debug(
+                                "[Cron] stale team status request_id=%s revision=%s latest=%s",
+                                envelope.request_id, revision, latest_revision,
+                            )
+                            continue
+                        # A control can arrive without a state revision. Never turn it into idle.
+                        if park_approval(event_type, payload):
+                            break
+                        if type(revision) is not int or revision < 0 or not isinstance(busy, bool):
+                            logger.warning(
+                                "[Cron] invalid team status request_id=%s revision_type=%s busy_type=%s",
+                                envelope.request_id, type(revision).__name__, type(busy).__name__,
+                            )
+                            continue
+                        latest_revision = revision
+                        chunk.payload = {**payload, "runtime_state_revision": revision}
+                        # Both consumers must see all output before the final idle.
+                        pending_idle = None if busy else chunk
+                        if not busy:
+                            continue
                     if state is not None and state.exec_channel_id == "web":
-                        published = await self._publish_web_chunk(chunk, state)
+                        await self._publish_web_chunk(chunk, state)
                     elif callable(publish_chunk):
-                        published = await publish_chunk(
+                        await publish_chunk(
                             chunk,
                             session_id=exec_session_id,
                             request_metadata=request_metadata,
                         )
-                    payload = chunk.payload if isinstance(chunk.payload, dict) else None
-                    event_type = str((payload or {}).get("event_type") or "").strip()
                     if state is not None and (
                         event_type in _CRON_LIVE_MIRROR_EVENTS or event_type.startswith(("team.", "workflow."))
                     ):
-                        self._publish_cron_execution_live(state, event_type, payload)
-                    note_seen_event(event_type)
-                    if self._is_approval_pause_frame(event_type, payload):
-                        if state is not None and self._should_park_manual_approval(state):
-                            consume_meta["paused"] = True
-                            state.status = "awaiting_approval"
-                            logger.info(
-                                "[Cron] team stream paused for approval event=%s "
-                                "request_id=%s",
-                                event_type,
-                                getattr(envelope, "request_id", ""),
-                            )
-                            break
-                        if _is_cron_interrupt_event(event_type):
-                            # leader 的 ask_user/审批中断同样无人可答：本轮不可能再产出
-                            # 报告，立即停止消费并取消团队会话，而不是一直等到超时。
-                            consume_meta["interrupted"] = True
-                            consume_meta["ended_early"] = not chunk.is_complete
-                            logger.warning(
-                                "[Cron] team stream hit interrupt event=%s request_id=%s",
-                                event_type,
-                                getattr(envelope, "request_id", ""),
-                            )
-                            break
+                        self._publish_cron_execution_live(state, event_type, chunk.payload)
+                    if not web_status and park_approval(event_type, payload):
+                        break
+                    if _is_cron_interrupt_event(event_type):
+                        # leader 的 ask_user/审批中断同样无人可答：本轮不可能再产出
+                        # 报告，立即停止消费并取消团队会话，而不是一直等到超时。
+                        consume_meta["interrupted"] = True
+                        consume_meta["ended_early"] = not chunk.is_complete
+                        logger.warning(
+                            "[Cron] team stream hit interrupt event=%s request_id=%s",
+                            event_type,
+                            getattr(envelope, "request_id", ""),
+                        )
+                        break
                     if payload:
                         apply_cron_team_round_event(round_state, payload)
                         # team.error 由团队运行时直接抛出，不会经 gateway 归一化成
@@ -3450,7 +3491,7 @@ class CronSchedulerService:
                             workflow_text = _extract_workflow_result_text(payload)
                             if workflow_text:
                                 round_state["workflow_text"] = workflow_text
-                    if cron_team_round_should_end(
+                    if not web_sse and cron_team_round_should_end(
                         round_state,
                         chunk_complete=bool(chunk.is_complete),
                     ):
@@ -3460,7 +3501,7 @@ class CronSchedulerService:
                 await _safe_aclose(
                     stream_gen, getattr(envelope, "request_id", "")
                 )
-                if state is not None and not consume_meta.get("paused"):
+                if state is not None and not web_sse and not consume_meta.get("paused"):
                     self._publish_cron_execution_live(
                         state,
                         "chat.processing_status",
@@ -3505,6 +3546,7 @@ class CronSchedulerService:
                 return "[cron] 定时任务未产生有效报告", False
             return text, bool(consume_meta["ok"])
 
+        ok = False
         try:
             text, ok = await asyncio.wait_for(
                 _consume(),
@@ -3556,6 +3598,65 @@ class CronSchedulerService:
                 expected_execution_id=state.exec_execution_id if state is not None else None,
             )
             raise
+        finally:
+            # Timeout and early exits cancel the upstream execution first. A closed
+            # transport alone says nothing about whether the session is idle.
+            if web_sse and state is not None and not consume_meta.get("paused"):
+                try:
+                    if pending_idle is None or not ok:
+                        # A failed stream may have missed a newer busy state. Only an
+                        # unpublished idle can be confirmed at the same revision.
+                        min_revision = latest_revision if pending_idle is not None else latest_revision + 1
+                        pending_idle = await self._recover_team_idle(envelope, exec_session_id, min_revision)
+                    if pending_idle is not None:
+                        self._publish_cron_execution_live(state, "chat.processing_status", pending_idle.payload)
+                        await self._publish_web_chunk(pending_idle, state)
+                except Exception:
+                    logger.warning("[Cron] team status recovery failed request_id=%s", envelope.request_id, exc_info=True)
+
+    async def _recover_team_idle(
+        self, envelope: Any, session_id: str, min_revision: int,
+    ) -> AgentResponseChunk | None:
+        """Confirm idle with the original routing identity within a bounded wait."""
+        context = envelope.channel_context or {}
+        identity = web_routing_identity(context)
+        if envelope.user_id:
+            identity["user_id"] = envelope.user_id
+        route = apply_routing_metadata({"app_id": context.get("app_id", "")}, identity)
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        # Both offsets are relative to start. Slow queries consume backoff time
+        # without taking the next attempt's share of the 1.5s budget.
+        for offset, deadline in ((0, 0.5), (0.15, 1.0), (0.65, 1.5)):
+            try:
+                async with asyncio.timeout_at(start + deadline):
+                    if offset:
+                        await asyncio.sleep(max(0, start + offset - loop.time()))
+                    snapshot = await WebStatusRecovery.read_status(
+                        self._agent_client, session_id, route, require_finished=True,
+                    )
+            except Exception:
+                logger.debug("[Cron] team status query failed request_id=%s", envelope.request_id, exc_info=True)
+                continue
+            if snapshot is None or snapshot[0] < min_revision:
+                continue
+            revision, busy = snapshot
+            if busy:
+                min_revision = revision + 1
+                continue
+            return AgentResponseChunk(
+                request_id=envelope.request_id, channel_id="web",
+                payload={
+                    "event_type": "chat.processing_status", "request_id": envelope.request_id,
+                    "session_id": session_id, "runtime_state_revision": revision,
+                    "is_processing": False, "is_complete": True,
+                },
+            )
+        logger.warning(
+            "[Cron] no team idle confirmed request_id=%s min_revision=%s",
+            envelope.request_id, min_revision,
+        )
+        return None
 
     async def _on_push(self, job: CronJob, run_id: str) -> None:
         # proactive.tick 的结果在 wake 分支已同步产出：有推荐时由
