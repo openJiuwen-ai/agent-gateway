@@ -339,6 +339,14 @@ def register_web_http_api_routes(
     register_share_job_routes(app)
     register_special_http_routes(app, channel)
 
+    @app.get("/api/v1/health/agent-rpc", include_in_schema=False)
+    async def agent_rpc_ready() -> JSONResponse:
+        # Only token-aware images implement this readiness contract.
+        from agent_gateway.southbound.data.http_sse import agent_rpc_token
+
+        ready = bool(agent_rpc_token())
+        return JSONResponse({"ok": ready}, status_code=200 if ready else 503)
+
     @app.get("/api/v1/health", tags=["health"], summary="探活")
     async def health(request: Request) -> JSONResponse:
         rid = request.headers.get("x-request-id") or uuid.uuid4().hex

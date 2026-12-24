@@ -321,6 +321,16 @@ async def test_web_channel_keeps_http_and_websocket_without_mtls(
     async with _running_web_channel() as (authority, _):
         async with httpx.AsyncClient(trust_env=False) as client:
             assert (await client.get(f"http://{authority}{path}")).status_code == status
+            if edition == "enterprise":
+                readiness = f"http://{authority}/api/v1/health/agent-rpc"
+                monkeypatch.delenv("JIUWENSWARM_AGENT_RPC_TOKEN", raising=False)
+                assert (await client.get(readiness)).status_code == 503
+                monkeypatch.setenv("JIUWENSWARM_AGENT_RPC_TOKEN", "short")
+                assert (await client.get(readiness)).status_code == 503
+                monkeypatch.setenv("JIUWENSWARM_AGENT_RPC_TOKEN", "ab" * 32)
+                response = await client.get(readiness)
+                assert response.status_code == 200
+                assert response.json() == {"ok": True}
         async with connect(f"ws://{authority}/ws") as websocket:
             assert await asyncio.wait_for(websocket.recv(), 5) == "connected"
 
