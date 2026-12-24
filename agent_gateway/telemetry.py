@@ -336,7 +336,7 @@ class TraceOperation:
         try:
             first_events = {
                 "response.first", "response.received", "client.first_content",
-                "client.write.first", "queue.dequeued", "response.dequeued",
+                "client.write.first", "queue.dequeued", "response.dequeued", "agent.ready",
             }
             if name in first_events and name in self._events_seen:
                 return
@@ -937,9 +937,10 @@ def trace_operation(
 
 
 @contextmanager
-def unsampled_background_trace(name: str):
-    """Give detached maintenance work a local, non-recording parent.
+def unsampled_background_trace(name: str, *, trace_id: str | None = None):
+    """Give maintenance work a local, non-recording parent.
 
+    Polls can retain the caller's trace ID for logs. Detached work gets a new ID.
     ParentBased children inherit the decision. Even with Gateway export off,
     propagate it on the wire so ADX does not start a sampled trace of its own.
     """
@@ -949,7 +950,7 @@ def unsampled_background_trace(name: str):
 
         ids = RandomIdGenerator()
         span = trace.NonRecordingSpan(trace.SpanContext(
-            trace_id=ids.generate_trace_id(), span_id=ids.generate_span_id(),
+            trace_id=_parse_trace_id(trace_id) or ids.generate_trace_id(), span_id=ids.generate_span_id(),
             is_remote=False, trace_flags=trace.TraceFlags(0),
         ))
         operation = TraceOperation(
