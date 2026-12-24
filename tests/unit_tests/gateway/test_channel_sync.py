@@ -154,6 +154,7 @@ class _Client:
 
 def _router() -> AgentOSRouterClient:
     router = object.__new__(AgentOSRouterClient)
+    router._envelope_preparer = None
     router._server_config = {
         "channels": {
             "feishu": {"apps": [{"app_id": "old"}]},
@@ -166,6 +167,27 @@ def _router() -> AgentOSRouterClient:
     router._channel_sync_failures = {}
     router._channel_sync_generation = 0
     return router
+
+
+@pytest.mark.asyncio
+async def test_managed_prepares_initial_and_fanout_snapshots_before_sending() -> None:
+    router = _router()
+    runtime = _Runtime()
+    client = _Client()
+    router._agent_manager = _Manager([runtime])
+
+    async def prepare(envelope):
+        assert runtime.envelope is envelope
+        envelope.channel_context["prepared"] = len(client.envelopes)
+
+    async def get_client(_runtime):
+        return client
+
+    router._envelope_preparer = prepare
+    router._get_ws_client = get_client
+    await router._sync_channel_config_for_runtime(runtime, client)
+    assert await router.sync_channel_config({"feishu": {"apps": []}})
+    assert [env.channel_context["prepared"] for env in client.envelopes] == [0, 1]
 
 
 @pytest.mark.asyncio
