@@ -7,8 +7,7 @@ author_email: maoqiming1@huawei.com
 modules: [agent_gateway/application]
 files:
   - agent_gateway/application/single.py
-  - agent_gateway/application/prewarm.py
-  - tests/unit_tests/gateway/test_agent_prewarm_sync.py
+  - tests/unit_tests/gateway/test_application_assembly_contract.py
 designs: []
 design_note: 仅收拢 application 内已有的预热任务和请求构造，保留回调、启停阶段和南向契约。
 ---
@@ -32,7 +31,7 @@ Web 就绪后就可能触发保存，早于周期任务启动。同步器在装�
 配置保存仍由 `ConfigSavedEffectCoordinator` 协调。Web 项目创建、移除和恢复使用即时请求及 `web` 渠道，
 不合并到宿主的防抖任务。中英文 `gateway-single-baseline.md` 已同步，无专属 spec 或公开契约变化。
 
-## 验证与限制
+## 首版验证与限制（`4095f3fc4`）
 
 Windows，仓库 `.venv` Python 3.14.0，`PYTHONPATH` 优先加载当前工作树、agent-core `c08d6f8a`
 和 agent-protocol `3d70ab8a`。使用 `python -m pytest -q --no-cov -o log_cli=false`：
@@ -52,3 +51,13 @@ Windows，仓库 `.venv` Python 3.14.0，`PYTHONPATH` 优先加载当前工作�
   `enabled_channels` 均为 `['tui', 'web']`。
 - `scripts/check_no_jiuwenswarm_import.py --include-tests` 按干净基线对照新增 0 处，存量为 6 处导入和
   1 处测试解析报错。未跑全仓、外部 AgentServer 或真实 IM 服务；本地替身不验证 AgentServer 的实际预热效果。
+
+## !1278 检视修订
+
+`AgentPrewarmSync` 仅由 `run_single` 创建和停止，按检视意见将它移入现有 `application/single.py`，
+直接使用同模块的开关函数和排除名单，不再通过构造参数传递。任务仍由每次运行的实例持有。
+5 项用例移入 `test_application_assembly_contract.py::TestAgentPrewarmSync`，保留 `run_single` 入口。
+
+在上述 Windows 环境复验本次修订：装配、配置保存、旧版保存 worker、部署模式、ACP 和停机的 6 个单测文件
+共 147 项通过；另跑可选渠道配置回调及单进程启停顺序 4 项通过。生命周期集成测试 3 项通过，
+开启预热的可选渠道进程测试 1 项通过。本轮未重跑首版记录的两项基线失败、独立请求对照或全仓测试。

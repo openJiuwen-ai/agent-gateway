@@ -6,23 +6,31 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 import logging
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+from e2a.gateway_normalize import e2a_from_agent_fields
 
 from agent_gateway.application.connection import (
     _stop_web_runtime,
     _wait_for_web_channel_listening,
 )
 from agent_gateway.application.optional_channels import OptionalChannels
-from agent_gateway.application.prewarm import AgentPrewarmSync
 from agent_gateway.application.services import assemble_services
 from agent_gateway.application.web import assemble_web, web_plaintext_host
 from agent_gateway.application.tui_acp import assemble_tui_acp
+from agent_gateway.common.protocol_methods import ReqMethod
 from agent_gateway.common.security.link_tls import ServerTLS
 from agent_gateway.startup.startup_context import StartupContext
 from agent_gateway.telemetry import shutdown_gateway_telemetry
+
+if TYPE_CHECKING:
+    from agent_gateway.channel_manager.channel_manager import ChannelManager
+    from agent_gateway.southbound.client import AgentServerClient
 
 logger = logging.getLogger("gateway")
 _AGENT_PREWARM_EXCLUDED_CHANNELS = frozenset({"acp", "a2a"})
@@ -37,6 +45,68 @@ def _agent_prewarm_enabled() -> bool:
     from agent_gateway.runtime.agent_prewarm import prewarm_enabled_by_env
 
     return prewarm_enabled_by_env()
+
+
+class AgentPrewarmSync:
+    """Share one debounce across startup, channel changes and local saves."""
+
+    def __init__(self, client: AgentServerClient, channel_manager: ChannelManager) -> None:
+        self._client = client
+        self._channel_manager = channel_manager
+        self._periodic: asyncio.Task[None] | None = None
+        self._pending: asyncio.Task[None] | None = None
+
+    def start(self) -> None:
+        if self._periodic is None and _agent_prewarm_enabled():
+            self._periodic = asyncio.create_task(self._run_periodic(), name="agent-prewarm-periodic-sync")
+
+    def schedule(self, name: str, *, delay_seconds: float = 1.0) -> None:
+        if not _agent_prewarm_enabled():
+            return
+        if self._pending is not None and not self._pending.done():
+            self._pending.cancel()
+        self._pending = asyncio.create_task(self._run_delayed(delay_seconds), name=name)
+
+    async def stop(self) -> None:
+        for task in (self._pending, self._periodic):
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    async def _run_periodic(self) -> None:
+        while True:
+            await asyncio.sleep(60)
+            await self._sync()
+
+    async def _run_delayed(self, delay_seconds: float) -> None:
+        with suppress(asyncio.CancelledError):
+            await asyncio.sleep(max(0.0, delay_seconds))
+            await self._sync()
+
+    async def _sync(self) -> None:
+        # The switch and registrations can change while a sync is waiting.
+        if not _agent_prewarm_enabled():
+            return
+        try:
+            channels = {
+                channel for channel in self._channel_manager.enabled_channels
+                if channel.lower() not in _AGENT_PREWARM_EXCLUDED_CHANNELS
+            }
+            envelope = e2a_from_agent_fields(
+                request_id=f"agent-prewarm-sync-{uuid4().hex[:8]}",
+                channel_id="",
+                req_method=ReqMethod.AGENT_PREWARM_SYNC,
+                params={"enabled_channels": sorted(channels)},
+            )
+            response = await self._client.send_request(envelope)
+            if not getattr(response, "ok", False):
+                logger.warning(
+                    "[App] agent.prewarm.sync failed (non-fatal): agent.prewarm.sync rejected: %s",
+                    getattr(response, "payload", None),
+                )
+        except Exception as exc:  # noqa: BLE001 - prewarming must not block Gateway configuration
+            logger.warning("[App] agent.prewarm.sync failed (non-fatal): %s", exc)
 
 
 @dataclass
@@ -176,11 +246,7 @@ async def run_single(ctx: StartupContext) -> None:
         cron_controller = services.cron_controller
         config_updater = services.config_updater
         channel_manager = services.channel_manager
-        prewarm = AgentPrewarmSync(
-            client, channel_manager,
-            enabled=_agent_prewarm_enabled,
-            excluded_channels=_AGENT_PREWARM_EXCLUDED_CHANNELS,
-        )
+        prewarm = AgentPrewarmSync(client, channel_manager)
 
         _on_config_saved = config_saved_factory(
             client=client, cron_controller=cron_controller,

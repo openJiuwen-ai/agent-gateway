@@ -130,7 +130,7 @@ revision-aware retries. Shutdown has three boundaries: configuration/retry work,
 A2A, then other channels after TUI/Web. Background cancellation waiters are
 joined. `WebChannel.stop` owns Web Proxy cleanup.
 
-The single-process host creates one `application/prewarm.py::AgentPrewarmSync` per run.
+The single-process host creates one `application/single.py::AgentPrewarmSync` per run.
 Initial configuration, channel changes and local configuration reloads share a debounce
 task. A separate task syncs every 60 seconds. Before sending, the synchronizer checks
 the opt-in switch again and reads, deduplicates and sorts the current channel IDs,
