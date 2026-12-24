@@ -1219,3 +1219,183 @@ async def test_stale_deferred_pause_completion_is_dropped_when_new_round_registe
     assert await handler.consume_robot_messages(timeout=0.1) is None
     assert not handler._pause_result_pending
     assert not handler._deferred_pause_pushes
+
+
+@pytest.mark.asyncio
+async def test_stale_deferred_pause_completion_is_dropped_when_directed_pause_sees_new_round(gateway):
+    handler, _client = gateway
+    handler._begin_pause_result_window(SESSION_ID, "pause-req-directed")
+    await handler._handle_agent_server_push(_pause_completion_wire())
+    assert len(handler._deferred_pause_pushes[SESSION_ID]) == 1
+
+    handler._note_session_work_registered(SESSION_ID)
+    await handler._end_pause_result_window(
+        SESSION_ID, "pause-req-directed", check_busy=False,
+    )
+
+    assert await handler.consume_robot_messages(timeout=0.1) is None
+    assert not handler._pause_result_pending
+    assert not handler._deferred_pause_pushes
+    assert SESSION_ID not in handler._session_work_seq
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("intent", ["cancel", "resume"])
+async def test_cancel_or_resume_supersedes_deferred_pause_completion(gateway, intent):
+    handler, _client = gateway
+    handler._send_non_stream_agent_request = AsyncMock(return_value=AgentResponse(
+        request_id="newer", channel_id="web", ok=True,
+        payload={"event_type": "chat.interrupt_result", "intent": intent, "success": True},
+    ))
+    handler._send_interrupt_to_agent = AsyncMock(return_value=AgentResponse(
+        request_id="newer", channel_id="web", ok=True,
+        payload={"event_type": "chat.interrupt_result", "intent": intent, "success": True},
+    ))
+    handler._begin_pause_result_window(SESSION_ID, "pause-req-inflight")
+    await handler._handle_agent_server_push(_pause_completion_wire())
+    assert len(handler._deferred_pause_pushes[SESSION_ID]) == 1
+
+    await handler.publish_user_messages(replace(
+        _team_pause_message(),
+        id="newer",
+        params={"intent": intent, "mode": TEAM_MODE},
+    ))
+    async with asyncio.timeout(2):
+        while handler._session_work_seq.get(SESSION_ID, 0) == 0:
+            await asyncio.sleep(0.01)
+        # Let the forward loop finish the later action before closing the window.
+        await asyncio.sleep(0.05)
+
+    await handler._end_pause_result_window(SESSION_ID, "pause-req-inflight")
+    messages = await _drain_frontend_messages(handler, 0.2)
+    assert not [
+        msg for msg in messages
+        if isinstance(msg.payload, dict)
+        and msg.payload.get("event_type") == "chat.processing_status"
+        and msg.payload.get("is_processing") is False
+    ]
+    assert not handler._pause_result_pending
+    assert not handler._deferred_pause_pushes
+
+
+@pytest.mark.asyncio
+async def test_forget_session_context_keeps_active_pause_window_state(gateway):
+    handler, _client = gateway
+    old_unary = Message(
+        id="unary-old", type="req", channel_id="web", session_id=SESSION_ID,
+        req_method=ReqMethod.CHAT_SEND, is_stream=False, timestamp=0, ok=True,
+        params={"query": "old", "mode": TEAM_MODE},
+        metadata={"ws_id": "ws-5448"},
+    )
+    handler._non_stream_chat_messages["unary-old"] = old_unary
+    handler._session_last_user_query[SESSION_ID] = "remembered"
+    handler._session_last_originator[SESSION_ID] = ("web", "alice")
+    handler._begin_pause_result_window(SESSION_ID, "pause-req-forget")
+    await handler._handle_agent_server_push(_pause_completion_wire())
+    assert len(handler._deferred_pause_pushes[SESSION_ID]) == 1
+
+    handler.forget_session_context(SESSION_ID)
+
+    assert SESSION_ID not in handler._session_last_user_query
+    assert SESSION_ID not in handler._session_last_originator
+    assert SESSION_ID in handler._pause_result_pending
+    assert SESSION_ID in handler._pause_result_work_baseline
+
+    await handler._end_pause_result_window(SESSION_ID, "pause-req-forget")
+    messages = await _drain_frontend_messages(handler, 0.2)
+    assert any(
+        isinstance(msg.payload, dict)
+        and msg.payload.get("event_type") == "chat.processing_status"
+        and msg.payload.get("is_processing") is False
+        for msg in messages
+    )
+    assert not handler._pause_result_pending
+    assert not handler._deferred_pause_pushes
+    assert SESSION_ID not in handler._pause_result_work_baseline
+    assert SESSION_ID not in handler._session_work_seq
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields", [
+    {},
+    {"work_stopped": True},
+    {"resumable": True},
+    {"work_stopped": True, "resumable": False},
+])
+async def test_successful_legacy_team_pause_message_is_normalized(gateway, fields):
+    handler, _client = gateway
+    handler._cancel_streams_for_paused_session = AsyncMock(return_value=False)
+    handler._send_interrupt_to_agent = AsyncMock(return_value=AgentResponse(
+        request_id="pause", channel_id="web", ok=True,
+        payload={
+            "event_type": "chat.interrupt_result", "intent": "pause",
+            "success": True, "message": "团队已暂停", **fields,
+        },
+    ))
+    pause_msg = _pause_message("pause-req-normalize")
+    handler._pending_team_pauses[SESSION_ID] = asyncio.current_task()
+    await handler._send_pause_and_govern_streams(
+        handler.message_to_e2a(pause_msg), pause_msg, TEAM_MODE, {},
+    )
+
+    messages = await _drain_frontend_messages(handler, 0.2)
+    results = [
+        msg for msg in messages
+        if isinstance(msg.payload, dict)
+        and msg.payload.get("event_type") == "chat.interrupt_result"
+    ]
+    assert len(results) == 1
+    assert results[0].payload["success"] is True
+    assert results[0].payload["message"] == "任务已暂停"
+
+
+@pytest.mark.asyncio
+async def test_pause_task_snapshots_baseline_before_new_round_registers(gateway):
+    handler, _client = gateway
+    handler._cancel_streams_for_paused_session = AsyncMock()
+    completion_wire = _pause_completion_wire()
+
+    async def _slow_interrupt(env, **kwargs):
+        await handler._handle_agent_server_push(completion_wire)
+        return _pause_response(
+            work_stopped=True, resumable=True, outcome="parked", has_active_task=True,
+        )
+
+    handler._send_interrupt_to_agent = _slow_interrupt
+    pause_msg = _pause_message("pause-req-baseline")
+    pause_task = handler._start_pause_task(
+        handler.message_to_e2a(pause_msg), pause_msg, TEAM_MODE,
+    )
+    # No await yet: the pause task has not had its first event-loop step. A
+    # round registering here must still be newer than the pause window baseline.
+    handler._pending_team_pauses.pop(SESSION_ID, None)
+    handler._note_session_work_registered(SESSION_ID)
+    await asyncio.wait_for(pause_task, 2)
+
+    messages = await _drain_frontend_messages(handler, 0.2)
+    assert not [
+        msg for msg in messages
+        if isinstance(msg.payload, dict)
+        and msg.payload.get("event_type") == "chat.processing_status"
+        and msg.payload.get("is_processing") is False
+    ]
+    assert not handler._pause_result_pending
+    assert not handler._deferred_pause_pushes
+    assert SESSION_ID not in handler._session_work_seq
+
+
+@pytest.mark.asyncio
+async def test_cancelled_pause_task_before_start_closes_window(gateway):
+    handler, _client = gateway
+    pause_msg = _pause_message("pause-req-cancel-before-start")
+    pause_task = handler._start_pause_task(
+        handler.message_to_e2a(pause_msg), pause_msg, TEAM_MODE,
+    )
+    pause_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pause_task
+    async with asyncio.timeout(2):
+        while SESSION_ID in handler._pause_result_pending:
+            await asyncio.sleep(0.01)
+    assert SESSION_ID not in handler._pause_result_work_baseline
+    assert SESSION_ID not in handler._session_work_seq

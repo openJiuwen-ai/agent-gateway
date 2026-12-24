@@ -109,6 +109,11 @@ from agent_gateway.extensions_v2.business_runtime import invoke_business
 
 logger = logging.getLogger(__name__)
 
+_PAUSE_MESSAGE_PAUSED = "任务已暂停"
+_PAUSE_MESSAGE_COMPLETED = "任务已完成"
+_PAUSE_MESSAGE_LEGACY_TEAM = "团队已暂停"
+_PAUSE_MESSAGE_UNCONFIRMED = "未确认暂停"
+
 
 def _audit_chat_interrupt(msg: Any, *, success: bool, message: str) -> None:
     """真正取消生成之后记一条。成功 UA，取消失败或抛错 EVT。"""
@@ -1188,12 +1193,22 @@ class MessageHandler(ABC):
             return
         self._session_last_user_query.pop(sid, None)
         self._session_last_originator.pop(sid, None)
+        pending = getattr(self, "_pause_result_pending", None) or {}
+        if sid in pending:
+            # An in-flight pause still owns the deferred completion frame and
+            # its work-sequence baseline. Keep the window invariant intact and
+            # let _end_pause_result_window release the frame and clear all of
+            # the pause-window state together once the result is published.
+            return
         work_seq = getattr(self, "_session_work_seq", None)
         if work_seq is not None:
             work_seq.pop(sid, None)
         work_baseline = getattr(self, "_pause_result_work_baseline", None)
         if work_baseline is not None:
             work_baseline.pop(sid, None)
+        deferred = getattr(self, "_deferred_pause_pushes", None)
+        if deferred is not None:
+            deferred.pop(sid, None)
 
     def _attach_original_request_to_ask_user_answer(self, msg: "Message") -> "Message":
         if not isinstance(msg.params, dict):
@@ -1923,21 +1938,23 @@ class MessageHandler(ABC):
     ) -> bool:
         """Whether a newer pause or active round owns the session now.
 
-        ``check_busy`` is disabled for directed or refused pauses: those
-        requests intentionally leave existing stream consumers alive, so an
-        active stream is not evidence that the deferred completion is stale.
-        ``work_baseline`` narrows the active-round check to session-owning work
-        registered after the pause result window opened.
+        The work-sequence baseline always supersedes, including directed and
+        refused pauses, so a new round or resume/cancel cannot make an old
+        deferred terminal frame current again. ``check_busy`` only controls the
+        fallback active-stream probe used when no baseline was captured: it is
+        disabled for directed or refused pauses because those requests
+        intentionally leave existing stream consumers alive, so an active
+        stream is not evidence that the deferred completion is stale.
         """
         pending_pauses = getattr(self, "_pending_team_pauses", None) or {}
         current_pause = pending_pauses.get(session_id)
         if current_pause is not None and current_pause is not asyncio.current_task():
             return True
-        if not check_busy:
-            return False
         if work_baseline is not None:
             seq = getattr(self, "_session_work_seq", None) or {}
             return seq.get(session_id, 0) > work_baseline
+        if not check_busy:
+            return False
         return self._session_has_streams_blocking_processing_false(session_id)
 
     async def _end_pause_result_window(
@@ -1963,36 +1980,66 @@ class MessageHandler(ABC):
                             work_baseline = baseline.pop(session_id, None)
             if pending and session_id in pending:
                 return
-            deferred = getattr(self, "_deferred_pause_pushes", None)
-            if not deferred:
-                return
-            wires = deferred.pop(session_id, [])
-            if not wires:
-                return
-            if self._pause_result_window_superseded(
-                session_id, check_busy=check_busy, work_baseline=work_baseline,
-            ):
-                logger.info(
-                    "[MessageHandler] dropped stale deferred pause completion pushes: "
-                    "session_id=%s count=%d", session_id, len(wires),
-                )
-                return
-            for index, wire in enumerate(wires):
+            try:
+                deferred = getattr(self, "_deferred_pause_pushes", None)
+                if not deferred:
+                    return
+                wires = deferred.pop(session_id, [])
+                if not wires:
+                    return
                 if self._pause_result_window_superseded(
                     session_id, check_busy=check_busy, work_baseline=work_baseline,
                 ):
                     logger.info(
-                        "[MessageHandler] dropped remaining stale deferred pause pushes: "
-                        "session_id=%s dropped=%d", session_id, len(wires) - index,
+                        "[MessageHandler] dropped stale deferred pause completion pushes: "
+                        "session_id=%s count=%d", session_id, len(wires),
                     )
-                    break
-                try:
-                    await self._handle_agent_server_push_ordered(wire)
-                except Exception:
-                    logger.warning(
-                        "[MessageHandler] deferred pause completion push failed: "
-                        "session_id=%s", session_id, exc_info=True,
-                    )
+                    return
+                for index, wire in enumerate(wires):
+                    if self._pause_result_window_superseded(
+                        session_id, check_busy=check_busy, work_baseline=work_baseline,
+                    ):
+                        logger.info(
+                            "[MessageHandler] dropped remaining stale deferred pause pushes: "
+                            "session_id=%s dropped=%d", session_id, len(wires) - index,
+                        )
+                        break
+                    try:
+                        await self._handle_agent_server_push_ordered(wire)
+                    except Exception:
+                        logger.warning(
+                            "[MessageHandler] deferred pause completion push failed: "
+                            "session_id=%s", session_id, exc_info=True,
+                        )
+            finally:
+                if not (pending and session_id in pending):
+                    work_seq = getattr(self, "_session_work_seq", None)
+                    if work_seq is not None:
+                        work_seq.pop(session_id, None)
+
+    def _release_unstarted_pause_window(
+        self, session_id: str, request_id: str,
+    ) -> None:
+        """Drop a pause window that never got scheduled (task creation failed)."""
+        if not session_id:
+            return
+        pending = getattr(self, "_pause_result_pending", None)
+        request_ids = pending.get(session_id) if pending else None
+        if request_ids is not None:
+            request_ids.discard(request_id)
+            if not request_ids:
+                pending.pop(session_id, None)
+                baseline = getattr(self, "_pause_result_work_baseline", None)
+                if baseline is not None:
+                    baseline.pop(session_id, None)
+                work_seq = getattr(self, "_session_work_seq", None)
+                if work_seq is not None:
+                    work_seq.pop(session_id, None)
+        if pending and session_id in pending:
+            return
+        deferred = getattr(self, "_deferred_pause_pushes", None)
+        if deferred:
+            deferred.pop(session_id, None)
 
     async def _send_pause_and_govern_streams(
         self,
@@ -2058,19 +2105,16 @@ class MessageHandler(ABC):
             )
             reported = is_pause_result and (success or payload.get("success") is False)
             message = payload.get("message") if reported else None
-            if not isinstance(message, str) or not message.strip():
+            if isinstance(message, str):
+                message = message.strip() or None
+            else:
                 message = None
             if not success and not response_ok and message is None:
                 error_message = payload.get("error")
                 if isinstance(error_message, str) and error_message.strip():
-                    message = error_message
-            if (
-                success
-                and message == "团队已暂停"
-                and payload.get("work_stopped") is True
-                and payload.get("resumable") is True
-            ):
-                message = "任务已暂停"
+                    message = error_message.strip()
+            if success and message == _PAUSE_MESSAGE_LEGACY_TEAM:
+                message = _PAUSE_MESSAGE_PAUSED
             outcome = payload.get("outcome") if reported else None
             if not success:
                 logger.warning(
@@ -2081,7 +2125,7 @@ class MessageHandler(ABC):
                 )
                 await self._send_interrupt_result_notification(
                     msg.id, msg.channel_id, msg.session_id, "pause",
-                    message=message or "未确认暂停", success=False, metadata=metadata,
+                    message=message or _PAUSE_MESSAGE_UNCONFIRMED, success=False, metadata=metadata,
                     work_stopped=False, resumable=False, outcome=outcome,
                     should_publish=is_current,
                 )
@@ -6694,6 +6738,9 @@ class MessageHandler(ABC):
                     intent = (msg.params or {}).get("intent", "cancel")
                     if msg.session_id and not params.get("target_request_id") and intent in ("cancel", "resume"):
                         self._pending_team_pauses.pop(msg.session_id, None)
+                        # A newer cancel/resume supersedes any in-flight pause
+                        # window even though it is not a new streamed round.
+                        self._note_session_work_registered(msg.session_id)
 
                     if has_new_input:
                         if self._evolution_approval.should_queue_supplement(msg.session_id):
@@ -7461,15 +7508,33 @@ class MessageHandler(ABC):
             operation.retain_delivery()
         else:
             operation = None
+        # Open the window before yielding to the event loop so the work
+        # baseline is snapshotted before any newer round can register and
+        # completion pushes are deferred from the very first moment.
+        defer_session_id = self._begin_pause_result_window(msg.session_id, msg.id)
         try:
             task = asyncio.create_task(
                 self._send_pause_and_govern_streams(env, msg, session_mode, snapshot),
             )
         except BaseException:
+            self._release_unstarted_pause_window(defer_session_id, msg.id)
             if operation is not None:
                 operation.release_delivery(reason="task_start_failed")
             raise
         session_id = msg.session_id
+        if defer_session_id:
+            def close_unstarted_window(done: asyncio.Task) -> None:
+                pending = getattr(self, "_pause_result_pending", None) or {}
+                request_ids = pending.get(defer_session_id)
+                if not request_ids or msg.id not in request_ids:
+                    return
+                cleanup = asyncio.create_task(self._end_pause_result_window(
+                    defer_session_id, msg.id, check_busy=False,
+                ))
+                self._fire_and_forget_tasks.add(cleanup)
+                cleanup.add_done_callback(self._fire_and_forget_tasks.discard)
+
+            task.add_done_callback(close_unstarted_window)
         if session_id and ChannelMode.is_team_mode(session_mode) and not (env.params or {}).get("target_request_id"):
             self._pending_team_pauses[session_id] = task
 
@@ -7573,8 +7638,8 @@ class MessageHandler(ABC):
 
         # 根据 has_active_task 调整 pause/resume 的消息
         success_messages_map = {
-            "pause": "任务已暂停" if has_active_task else "任务已完成",
-            "resume": "任务已恢复" if has_active_task else "任务已完成",
+            "pause": _PAUSE_MESSAGE_PAUSED if has_active_task else _PAUSE_MESSAGE_COMPLETED,
+            "resume": "任务已恢复" if has_active_task else _PAUSE_MESSAGE_COMPLETED,
             "cancel": "任务已取消",
             "supplement": "任务已切换",
         }
