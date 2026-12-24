@@ -33,11 +33,28 @@ class ConnectionIndex(Generic[C]):
 
     The index and the subscription share the UUID's case-insensitive form:
     ``register`` normalizes what it is given, exactly as ``is_revoked`` does.
+
+    The index doubles as the gate the entries consult. Besides the marks of
+    deleted accounts it carries one fact of its own, ``is_available``: the
+    assembler clears it when the subscription has been paused for longer
+    than the deployment tolerates, because a view of account validity that
+    stale cannot be served on. The entries answer 503 (or close with 1013)
+    while it is cleared; the index itself neither closes nor refuses.
     """
 
     def __init__(self, subscription: RevocationSubscription) -> None:
         self._subscription = subscription
         self._by_user: dict[str, list[C]] = {}
+        self._available = True
+
+    @property
+    def is_available(self) -> bool:
+        """Whether this process's view of account validity is current enough to serve on."""
+        return self._available
+
+    def set_available(self, available: bool) -> None:
+        """Record whether the view is current enough to serve on; the assembler calls this."""
+        self._available = bool(available)
 
     def register(self, user_id: str, connection: C) -> bool:
         """Admit *connection* for *user_id*; ``False`` refuses a revoked account.
@@ -83,6 +100,12 @@ class ConnectionIndex(Generic[C]):
     def connections(self, user_id: str) -> tuple[C, ...]:
         """The connections registered for *user_id*, in registration order."""
         return tuple(self._by_user.get(_key(user_id), ()))
+
+    def all_connections(self) -> tuple[C, ...]:
+        """Every registered connection: by account in the order of ``user_ids``, in registration order within an account."""
+        return tuple(
+            connection for user_id in self.user_ids() for connection in self._by_user[user_id]
+        )
 
     def is_revoked(self, user_id: str) -> bool:
         """Whether *user_id*'s account is revoked, per the subscription.

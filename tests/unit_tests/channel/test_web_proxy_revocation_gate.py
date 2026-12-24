@@ -46,6 +46,7 @@ class RecordingGate:
         self.revoked = set(revoked or ())
         self.registered: list[tuple[str, Any]] = []
         self.unregistered: list[tuple[str, Any]] = []
+        self.is_available = True
 
     def register(self, user_id: str, connection: Any) -> bool:
         self.registered.append((user_id, connection))
@@ -462,3 +463,95 @@ async def test_the_pump_itself_stops_once_told_the_account_is_blocked() -> None:
     )
 
     assert sent == ["one"]
+
+
+# ── While the subscription has been paused for too long ──────────────────────
+
+
+def _unavailable(gate: RecordingGate) -> None:
+    # "The pause outlasted its tolerance": the assembler clears the gate.
+    gate.is_available = False
+
+
+async def test_a_request_is_refused_with_503_while_the_gate_is_unavailable() -> None:
+    # This is not about the account: nothing is forwarded, whoever asks,
+    # until the gate is available again.
+    gate = RecordingGate()
+    _unavailable(gate)
+    channel, forwarded = _channel(gate, http=_HttpSession(_UpstreamResponse(body=b"hello")))
+
+    response = await _handle_http_proxy(_app(channel), _request(), tail="")
+
+    assert response.status_code == 503
+    assert json.loads(response.body) == {"error": "account status unavailable", "code": "SERVICE_UNAVAILABLE"}
+    assert forwarded == []  # The sandbox was not even resolved.
+    assert gate.registered == []  # Nothing is registered meanwhile.
+
+
+async def test_the_response_is_dropped_when_the_pause_outlasts_the_tolerance_while_waiting() -> None:
+    gate = RecordingGate()
+    session = _HttpSession(_UpstreamResponse(body=b"late", before_read=lambda: _unavailable(gate)))
+    channel, _ = _channel(gate, http=session)
+
+    response = await _handle_http_proxy(_app(channel), _request(), tail="")
+
+    assert response.status_code == 503
+    assert gate.unregistered == [(ALICE, gate.registered[0][1])]
+
+
+async def test_a_stream_stops_when_the_pause_outlasts_the_tolerance_mid_stream() -> None:
+    gate = RecordingGate()
+    upstream = _UpstreamResponse(
+        chunks=["one", "two", "three", "four"], before_read=lambda: _unavailable(gate),
+    )
+    channel, _ = _channel(gate, http=_HttpSession(upstream))
+
+    response = await _handle_http_proxy(_app(channel), _request(), tail="")
+
+    assert [chunk.decode() for chunk in await _stream_body(response)] == ["one", "two"]
+    assert gate.unregistered == [(ALICE, gate.registered[0][1])]  # Released when the stream ends.
+
+
+async def test_a_stream_is_refused_when_the_pause_outlasts_the_tolerance_before_the_stream_starts() -> None:
+    gate = RecordingGate()
+    session = _HttpSession(
+        _UpstreamResponse(chunks=["one", "two"]), on_request=lambda: _unavailable(gate),
+    )
+    channel, _ = _channel(gate, http=session)
+
+    response = await _handle_http_proxy(_app(channel), _request(), tail="")
+
+    assert isinstance(response, JSONResponse)  # Not a 200 whose body then stops.
+    assert response.status_code == 503
+    assert session.context is not None and session.context.exited  # The upstream is closed.
+    assert gate.unregistered == [(ALICE, gate.registered[0][1])]
+
+
+async def test_a_tunnel_is_refused_with_1013_while_the_gate_is_unavailable() -> None:
+    # 1013 is "try again later": the client keeps its credentials, unlike
+    # after the 1008 of a deleted account.
+    gate = RecordingGate()
+    _unavailable(gate)
+    channel, forwarded = _channel(gate, ws=_WsSession(_UpstreamWebSocket(["x"])))
+    websocket = _WebSocket()
+
+    await _proxy_ws(channel, websocket, agent_type="openclaw", tail="")
+
+    assert websocket.closed == (1013, "account status unavailable")
+    assert not websocket.accepted
+    assert forwarded == []
+    assert gate.registered == []
+
+
+async def test_a_tunnel_stops_forwarding_when_the_pause_outlasts_the_tolerance() -> None:
+    gate = RecordingGate()
+    channel, _ = _channel(
+        gate,
+        ws=_WsSession(_UpstreamWebSocket(["one", "two", "three"], lambda: _unavailable(gate))),
+    )
+    websocket = _WebSocket()
+
+    await _proxy_ws(channel, websocket, agent_type="openclaw", tail="")
+
+    assert websocket.sent == ["one", "two"]
+    assert gate.unregistered == [(ALICE, websocket)]

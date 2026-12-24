@@ -191,6 +191,16 @@ def register_http_routes(app: FastAPI, channel: WebChannel) -> None:
 async def _serve_channel_websocket(channel: WebChannel, websocket: WebSocket) -> None:
     if await _reject_disallowed_origin(websocket):
         return
+    # 账户吊销：订阅暂停过久时，本进程已不能判断哪些账户被删除（见 ConnectionIndex。
+    # is_available）。握手在 accept 之前以 503 结束，客户端保留凭据稍后重连。
+    gate = getattr(channel, "_revocation_gate", None)
+    if gate is not None and not gate.is_available:
+        logger.warning(
+            "[WebChannel] WS handshake refused while account status is unavailable path=%s",
+            websocket.url.path,
+        )
+        await websocket.send_denial_response(PlainTextResponse("Service unavailable\n", status_code=503))
+        return
     denied, authenticated_user_id, verified_user_id = await _reject_unauthorized_handshake(channel, websocket)
     if denied:
         return

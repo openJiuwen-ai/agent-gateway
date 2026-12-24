@@ -95,6 +95,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | **企业版用户面认证** | 企业版（`JIUWENSWARM_EDITION=enterprise`）且 `GATEWAY_AGENT_CLIENT_MODE=runtime` 时启用。握手在被接受之前依次完成：用凭据调身份中心校验平台会话（凭据取 `Authorization` 请求头，没有时取 cookie `openjiuwen_user_access_token`）；核对声明的 `user_id`、`group_id`、`bot_id`（请求头、query，同一个字段值必须一致）；路径不是 `/ws/git` 时必须带 `bot_id`；确认用户获准使用本实例（读 Manager 库视图 `user_access_instance_grant`）。通过后连接身份取认证出的用户，客户端声明的 `user_id` 只用于核对（`channel_manager/web/web_channel_app.py`、`enterprise/user_plane_auth/`） | 没有凭据或会话无效：HTTP 401；声明不一致、组织不属于用户、缺少 `bot_id`、未获实例准入：HTTP 403；身份中心或 Manager 库不可用：HTTP 503 |
 | query `session_id` 合法性 | 若携带必须通过 `validate_session_id`（§2.3） | WS close 1008（`web_connect.py:1372-1386`） |
 | path 不匹配（非 `/ws`、`/ws/git`） | — | WS close 1008 `unsupported path`（`web_connect.py:1354-1360`） |
+| **账户状态不可用**（AgentOS 多用户部署） | Gateway 订阅 etcd 中的账户删除记录。订阅中断（etcd 不可达、Watch 断开）超过 30 秒时，Gateway 无法再确认哪些账户已被删除 | HTTP 503 `Service unavailable`，握手在被接受之前结束。客户端应保留凭据，按退避策略重连 |
 
 **身份字段**（握手一次读取，整条连接复用）：
 
@@ -103,6 +104,10 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 - IAM 认证身份（UUID）只作认证门禁，不参与工作区身份推导（用户目录按 username 布局，`web_connect.py:450-458` 注释）。
 
 **企业版用户面的上行复核**：上述场景下，连接上每条上行消息在转发之前都会用握手时的凭据重新校验会话，确认握手时的 `group_id` 仍是用户的组织、用户仍获准使用本实例。复核不通过时这条消息不转发，连接以 1008 关闭；身份中心或 Manager 库不可用时连接以 1011 关闭。下行消息不受影响。
+
+**账户删除后的吊销（AgentOS 多用户部署）**：管理面删除用户后，Gateway 关闭该用户已经建立的全部 WebSocket，关闭码 1008、原因 `account revoked`；该用户的新连接在握手时以同样的关闭码拒绝，连接上尚未处理的请求回 `FORBIDDEN`（`account revoked`）。客户端收到 1008 `account revoked` 后应清除本地凭据并回到登录页。被删除账户在删除之前发起的被代理 HTTP 请求回 403，流式应答和 WebSocket 隧道在删除之后停止交付。
+
+Gateway 订阅删除记录的通道中断超过 30 秒时，它无法确认哪些账户仍然有效，于是暂停服务：全部 WebSocket 以 1013 `account status unavailable` 关闭，新握手返回 HTTP 503，连接上的请求回 `SERVICE_UNAVAILABLE`，被代理的请求回 503、流式应答和隧道停止交付。通道恢复后服务自动恢复。客户端收到 1013 或 503 时应保留凭据，按退避策略重连。
 
 **握手成功后**：Gateway 以 query 中的 `app_id`（默认 `default`）/`mode`（默认 `agent`）/`agent_id`（默认 `default`）/`session_id`（缺省合成 `sess_<hex时间戳>_<6hex>`，`web_connect.py:1931-1936`）构造 5 维 `RoutingKey(user_id, channel_id, app_id, AgentRef(mode,id), session_id)` 并注册连接（`web_connect.py:1368-1404`）。AgentServer 就绪时前端立即收到 `connection.ack` 事件（§3.6）。
 
@@ -231,10 +236,10 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | `BAD_REQUEST` | 请求帧/参数不合法（最高频默认码） | 帧结构非法；`mode`/`agent_id` 非 string；`session_id`/`run_id` 非法；各方法必填缺失、类型/枚举/边界校验失败；E2A 失败响应未携带 code 时的缺省（`e2a_proxy.py:110,220`） |
 | `METHOD_NOT_FOUND` | 未注册的 req method（仅主 WS；`/ws/git` 对未知方法回 `BAD_REQUEST`） | `web_connect.py:1762-1764,1803-1806` |
 | `INTERNAL_ERROR` | handler 未捕获异常兜底 | `web_connect.py:549-553`（`"handler error: <异常>"`） |
-| `SERVICE_UNAVAILABLE` | 依赖不可达 | E2A：AgentServer client 为 None 或 `server_ready=False`（`"AgentServer is unavailable"`）；E2A 转发其他异常；本地服务未注入（cron/heartbeat/health_check 不可用等） |
+| `SERVICE_UNAVAILABLE` | 依赖不可达 | E2A：AgentServer client 为 None 或 `server_ready=False`（`"AgentServer is unavailable"`）；E2A 转发其他异常；本地服务未注入（cron/heartbeat/health_check 不可用等）；AgentOS 多用户部署下 Gateway 无法确认账户状态（删除记录的订阅中断超过 30 秒，`"account status unavailable"`，§2.1） |
 | `AGENT_SERVER_TIMEOUT` | AgentServer unary 请求超时 | `"AgentServer request timed out"`（`agent_request_timeout.py:11-12`） |
 | `NOT_FOUND` | 资源不存在（或无权访问——不泄露存在性） | session/project/cron job/heartbeat job/git watch 不存在；越权访问他人 cron job 也返回 NOT_FOUND |
-| `FORBIDDEN` | 权限不足 | heartbeat/cron 归属校验失败；默认项目的破坏性操作（rename/pin/remove）；work 模式项目执行 Git 操作 |
+| `FORBIDDEN` | 权限不足 | heartbeat/cron 归属校验失败；默认项目的破坏性操作（rename/pin/remove）；work 模式项目执行 Git 操作；已删除账户的请求（`"account revoked"`，AgentOS 多用户部署，§2.1） |
 | `CONFLICT` | 状态冲突 | heartbeat job update 冲突；project.create 目录/名称冲突；session.create 对已有 `persist_session` 会话变更 |
 | `SESSION_BUSY` | 会话/项目执行中，拒绝写操作 | `/ws/git` discard/redo；`project.remove` 存在运行中会话 |
 | `UNSUPPORTED` | 平台能力不支持 | 原生目录/文件选择器在当前平台不可用 |
@@ -315,6 +320,7 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 | 重连 | 新 ws_id；前端指数退避重连（1s 起、上限 30s、最大次数限制；`webClient.ts:538-548`），pending 请求全部以 `WS_DISCONNECTED` 拒绝；重连后主要靠 `history.get` 恢复上下文（§4.10） |
 | 前端请求超时 | 15s 默认超时以 `REQUEST_TIMEOUT`（可重试）拒绝 pending promise——仅影响前端等待，不影响后端执行 |
 | is_stream 请求 | `command.goal` set/resume 等正常路径无 res 的流式请求，前端用 fire-and-forget 发送、不注册 pending（`webClient.ts:332-365`） |
+| 服务暂停 | AgentOS 多用户部署下，Gateway 无法确认账户状态时（删除记录的订阅中断超过 30 秒），全部 WebSocket 以 1013 `account status unavailable` 关闭，新握手返回 HTTP 503；恢复后客户端重连即可（§2.1）。管理面删除用户后，该用户的连接以 1008 `account revoked` 关闭 |
 
 ---
 

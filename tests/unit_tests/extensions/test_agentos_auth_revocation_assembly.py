@@ -50,6 +50,7 @@ from agent_gateway.extensions.agentos.auth_revocation.watch import (
 )
 
 ALICE = "0b9b8f6e-4c1d-4e7a-8f2b-1c3d5e7f9a0b"
+BOB = "7a6c5d4e-3f2b-4c1d-8e0f-9a8b7c6d5e4f"
 ENDPOINTS = {"gateway": {"cron": {"etcd_endpoints": ["http://127.0.0.1:2379"]}}}
 
 
@@ -481,3 +482,135 @@ async def test_services_stop_even_when_the_revocation_does_not() -> None:
     await services.stop()
 
     assert events == ["cron-preparation", "cron", "client"]
+
+
+# ── A pause that outlasts the tolerance ──────────────────────────────────────
+
+
+def _paused(runtime: RevocationRuntime, state: SubscriptionState, epoch: int, reason: str) -> None:
+    # The subscription's own notification, sent by hand so that its timing is the test's.
+    runtime._on_state_change(state, epoch, reason)
+
+
+async def test_a_pause_within_the_tolerance_changes_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A brief pause (a reconnect) is nothing a client should notice.
+    monkeypatch.setattr(assembly, "PAUSE_TOLERANCE_SECONDS", 0.2)
+    store = _Store()
+    runtime = _runtime(store)
+    connection = _Connection()
+    await runtime.start()
+    runtime.gate.register(ALICE, connection)
+
+    _paused(runtime, SubscriptionState.PAUSED, 2, "stream closed")
+    await asyncio.sleep(0.1)
+    _paused(runtime, SubscriptionState.READY, 3, "watch confirmed")
+    await asyncio.sleep(0.3)  # Longer than the tolerance, counted from the pause.
+
+    assert runtime.gate.is_available
+    assert connection.closed == []
+    await runtime.stop()
+
+
+async def test_a_pause_beyond_the_tolerance_stops_serving(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    # Past the tolerance the process has not seen the deletions of that time.
+    # It closes every connection it holds and lets the entries answer 503.
+    monkeypatch.setattr(assembly, "PAUSE_TOLERANCE_SECONDS", 0.1)
+    store = _Store()
+    runtime = _runtime(store)
+    alice, bob = _Connection(), _Connection()
+    await runtime.start()
+    runtime.gate.register(ALICE, alice)
+    runtime.gate.register(BOB, bob)
+
+    with caplog.at_level(logging.ERROR, logger=assembly.logger.name):
+        _paused(runtime, SubscriptionState.PAUSED, 2, "EtcdError: etcd is unreachable")
+        await _until(lambda: bool(alice.closed) and bool(bob.closed))
+
+    assert not runtime.gate.is_available
+    assert alice.closed == [(1013, "account status unavailable")]
+    assert bob.closed == alice.closed
+    assert "revocation.paused_too_long" in caplog.text
+    assert "etcd is unreachable" in caplog.text  # With the subscription's own reason.
+    await runtime.stop()
+
+
+async def test_serving_resumes_when_the_subscription_is_ready_again(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(assembly, "PAUSE_TOLERANCE_SECONDS", 0.1)
+    store = _Store()
+    runtime = _runtime(store)
+    await runtime.start()
+
+    with caplog.at_level(logging.INFO, logger=assembly.logger.name):
+        _paused(runtime, SubscriptionState.PAUSED, 2, "stream closed")
+        await _until(lambda: not runtime.gate.is_available)
+        _paused(runtime, SubscriptionState.READY, 4, "watch confirmed")
+
+    assert runtime.gate.is_available
+    assert "revocation.available" in caplog.text
+    await runtime.stop()
+
+
+async def test_the_clock_of_a_pause_does_not_restart_with_a_new_round(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Paused, trying again, paused again: it is one pause until a round
+    # succeeds, and the tolerance counts from the first time it began.
+    monkeypatch.setattr(assembly, "PAUSE_TOLERANCE_SECONDS", 0.2)
+    store = _Store()
+    runtime = _runtime(store)
+    await runtime.start()
+
+    _paused(runtime, SubscriptionState.PAUSED, 2, "stream closed")
+    await asyncio.sleep(0.15)
+    _paused(runtime, SubscriptionState.SYNCING, 3, "subscribing")
+    await asyncio.sleep(0.1)
+    _paused(runtime, SubscriptionState.PAUSED, 3, "EtcdError: etcd is unreachable")
+    await asyncio.sleep(0.05)
+
+    assert not runtime.gate.is_available
+    await runtime.stop()
+
+
+async def test_nothing_is_closed_a_second_time_while_the_pause_goes_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(assembly, "PAUSE_TOLERANCE_SECONDS", 0.05)
+    closings: list[int] = []
+    real = assembly.close_all_connections
+
+    async def counted(index: Any) -> int:
+        closings.append(1)
+        return await real(index)
+
+    monkeypatch.setattr(assembly, "close_all_connections", counted)
+    store = _Store()
+    runtime = _runtime(store)
+    await runtime.start()
+
+    _paused(runtime, SubscriptionState.PAUSED, 2, "stream closed")
+    await asyncio.sleep(0.1)
+    _paused(runtime, SubscriptionState.SYNCING, 3, "subscribing")
+    _paused(runtime, SubscriptionState.PAUSED, 3, "EtcdError: etcd is unreachable")
+    await asyncio.sleep(0.2)
+
+    assert closings == [1]
+    await runtime.stop()
+
+
+async def test_stopping_cancels_the_clock_of_a_pause(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A pause that begins as the process stops ends with it: nothing is
+    # closed for it afterwards.
+    monkeypatch.setattr(assembly, "PAUSE_TOLERANCE_SECONDS", 0.1)
+    store = _Store()
+    runtime = _runtime(store)
+    await runtime.start()
+    _paused(runtime, SubscriptionState.PAUSED, 2, "stream closed")
+
+    await runtime.stop()
+    await asyncio.sleep(0.3)
+
+    assert runtime.gate.is_available

@@ -50,6 +50,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     _forward_headers,
     _forward_ws_headers,
     _full_request_path,
+    _gate_unavailable,
     _location_without_token,
     _merge_request_query,
     _query_access_token,
@@ -60,6 +61,7 @@ from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_connect import (
     _revoked_account_response,
     _sandbox_creating_response,
     _set_session_cookie,
+    _unavailable_response,
     _unregister_proxied,
 )
 from agent_gateway.channel_manager.protocol.web_proxy.web_proxy_trace import (
@@ -546,7 +548,11 @@ async def _prepare_http(
     if not user_id:
         return PlainTextResponse("user_id query parameter is required", status_code=400)
     # 用户删除吊销：已删除账户的请求不转发。登记一直保持到这次代理结束，
-    # 流式响应则保持到流结束（见 _proxy_http）。
+    # 流式响应则保持到流结束（见 _proxy_http）。订阅暂停过久时本进程不再处理
+    # 任何请求，直到订阅重新就绪。
+    if _gate_unavailable(channel):
+        logger.info("[WebProxy] request refused while account status is unavailable")
+        return _unavailable_response()
     if not _register_proxied(channel, iam_user_id, request):
         logger.warning("[WebProxy] request from revoked account refused")
         return _revoked_account_response()
@@ -798,7 +804,12 @@ async def _forward_http(
 
         if not no_body and "text/event-stream" in content_type:
             # 写出前复核，与非流式应答一致：等上游应答期间账户被删除时，流不再
-            # 交给客户端，改回 403；否则客户端会先收到 200 的应答头。
+            # 交给客户端，改回 403；否则客户端会先收到 200 的应答头。订阅暂停过久
+            # 时同样不交付，改回 503。
+            if _gate_unavailable(channel):
+                logger.info("[WebProxy] stream dropped while account status is unavailable agent=%s", agent_type)
+                await ctx.__aexit__(None, None, None)
+                return _unavailable_response()
             if _proxied_account_revoked(channel, iam_user_id):
                 logger.warning(
                     "[WebProxy] stream to revoked account dropped agent=%s", agent_type,
@@ -815,6 +826,12 @@ async def _forward_http(
 
             async def _stream():
                 async for chunk in upstream_resp.content.iter_any():
+                    # 订阅暂停过久：之后的块不再写给客户端。
+                    if _gate_unavailable(channel):
+                        logger.info("[WebProxy] stream stopped while account status is unavailable agent=%s", agent_type)
+                        if operation is not None:
+                            operation.record_outcome("cancelled", reason="account_status_unavailable")
+                        break
                     # 账户在流进行期间被删除：之后的块不再写给客户端。
                     if _proxied_account_revoked(channel, iam_user_id):
                         logger.warning("[WebProxy] stream to revoked account stopped agent=%s", agent_type)
@@ -861,6 +878,10 @@ async def _forward_http(
         finally:
             await ctx.__aexit__(None, None, None)
         # 写出前复核：等上游应答期间账户被删除，应答内容不再交给客户端。
+        # 订阅暂停过久时同样不交付，改回 503。
+        if _gate_unavailable(channel):
+            logger.info("[WebProxy] response dropped while account status is unavailable agent=%s", agent_type)
+            return _unavailable_response()
         if _proxied_account_revoked(channel, iam_user_id):
             logger.warning(
                 "[WebProxy] response to revoked account dropped agent=%s", agent_type,
@@ -923,6 +944,11 @@ async def _proxy_ws(
         await websocket.close(code=1008, reason="user_id is required")
         return
     # 用户删除吊销：已删除账户的隧道不建立；登记保持到隧道结束。
+    # 订阅暂停过久时不建立任何隧道：以 1013（Try Again Later）关闭，客户端稍后重连。
+    if _gate_unavailable(channel):
+        logger.warning("[WebProxy] tunnel refused while account status is unavailable agent=%s", agent_type)
+        await websocket.close(code=1013, reason="account status unavailable")
+        return
     if not _register_proxied(channel, iam_user_id, websocket):
         logger.warning("[WebProxy] tunnel from revoked account refused agent=%s", agent_type)
         await websocket.close(code=1008, reason="account revoked")
@@ -1027,7 +1053,9 @@ async def _proxy_ws(
                 asyncio.create_task(
                     _pump_upstream_to_starlette(
                         ws_upstream, websocket,
-                        blocked=lambda: _proxied_account_revoked(channel, iam_user_id),
+                        # 账户被删除，或订阅暂停过久（之后由装配方以 1013 关闭这条隧道）。
+                        blocked=lambda: _proxied_account_revoked(channel, iam_user_id)
+                        or _gate_unavailable(channel),
                     )
                 ),
             ]
@@ -1083,9 +1111,9 @@ async def _pump_upstream_to_starlette(
     blocked: Callable[[], bool] | None = None,
 ) -> None:
     async for msg in src:
-        # 账户在隧道存续期间被删除：上游之后的消息不再转给客户端，隧道随之结束。
+        # 账户在隧道存续期间被删除，或订阅暂停过久：上游之后的消息不再转给客户端，隧道随之结束。
         if blocked is not None and blocked():
-            logger.warning("[WebProxy] tunnel to revoked account stopped")
+            logger.warning("[WebProxy] tunnel stopped: account revoked or account status unavailable")
             break
         if msg.type == aiohttp.WSMsgType.TEXT:
             await dst.send_text(msg.data)
