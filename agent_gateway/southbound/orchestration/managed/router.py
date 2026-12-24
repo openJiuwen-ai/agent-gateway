@@ -15,6 +15,7 @@ import uuid
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Coroutine, Mapping
 from uuid import UUID
@@ -4058,13 +4059,28 @@ class ManagedRouter(SouthboundAgentClient):
                 return
             lifecycle.attempt = None
             raise AgentSandboxCleanupExhausted(self._retirement_message(lifecycle))
+        try:
+            with trace_operation(
+                "gw.agent.retire.wait", attributes={"instance_id": lifecycle.retired_instance},
+            ) as wait_op:
+                await self._poll_retired_sandbox(lifecycle, deadline, wait_op)
+        except TimeoutError as exc:
+            raise AgentRebuildPending("AGENT_REBUILD_PENDING: waiting for the old sandbox") from exc
+
+    async def _poll_retired_sandbox(
+        self, lifecycle: _SandboxLifecycle, deadline: float, wait_op: TraceOperation | None,
+    ) -> None:
         loop = asyncio.get_running_loop()
         retries = 0
+        polls = 0
         try:
             async with asyncio.timeout_at(deadline):
                 while True:
                     retry_at = lifecycle.delete_retry_at
-                    if await self._observe_retired_sandbox(lifecycle, allow_retry=retries < 3):
+                    polls += 1
+                    if await self._observe_retired_sandbox(
+                        lifecycle, allow_retry=retries < 3, polling=True, wait_op=wait_op,
+                    ):
                         return
                     if lifecycle.retired_exhausted:
                         lifecycle.attempt = None
@@ -4075,15 +4091,20 @@ class ManagedRouter(SouthboundAgentClient):
                         max(0.1, self._probe_settings.wait_running_interval_seconds),
                         max(0.0, deadline - loop.time()),
                     ))
-        except TimeoutError as exc:
-            raise AgentRebuildPending("AGENT_REBUILD_PENDING: waiting for the old sandbox") from exc
+        finally:
+            if wait_op is not None:
+                wait_op.set_attribute("poll.count", polls)
 
     async def _observe_retired_sandbox(
-        self, lifecycle: _SandboxLifecycle, *, allow_retry: bool = True,
+        self, lifecycle: _SandboxLifecycle, *, allow_retry: bool = True, polling: bool = False,
+        wait_op: TraceOperation | None = None,
     ) -> bool:
         """Return true only for an explicit absence; retry only after a positive observation."""
+        trace_id = wait_op.trace_id if wait_op is not None else None
         try:
-            await self._managed_control.query(lifecycle.retired_instance)
+            # Even without a wait span, suppress polling GETs only. Keep DELETE on the caller's trace.
+            with unsampled_background_trace("gw.agent.retire.poll", trace_id=trace_id) if polling else nullcontext():
+                await self._managed_control.query(lifecycle.retired_instance)
         except AgentNotFoundError:
             # Keep retired_instance for the caller's generation check: a
             # replacement must not publish the just-retired ID.
@@ -4093,6 +4114,9 @@ class ManagedRouter(SouthboundAgentClient):
             lifecycle.retired_started_at = asyncio.get_running_loop().time()
             return True
         except AgentApiError as exc:
+            if wait_op is not None:
+                error = f"HTTP {exc.status_code}" if exc.status_code else type(exc).__name__
+                wait_op.set_attribute("poll.last_error", error)
             lifecycle.retired_last_error = f"{type(exc).__name__}: {exc}"
             if self._retirement_exhausted(lifecycle):
                 self._mark_retired_exhausted(lifecycle)
@@ -4517,17 +4541,18 @@ class ManagedRouter(SouthboundAgentClient):
         generation = agent_info.agent_id
         physical_name = self._sandbox_physical_name(agent_info)
         namespace = self._managed_control.agent_namespace
-        # Freeze the create payload once per attempt: a replay of an unknown
-        # create must not change the spec (ADX rejects a changed digest) and
-        # the sandbox inherits the trace of the request that started it.
+
+        # Freeze startup context per POST key (per attempt for backends without keys).
+        # HTTP headers always follow the caller executing the request.
+        @lru_cache(maxsize=1)
+        def create_trace_env(_operation_id: str | None) -> dict[str, str]:
+            return current_trace_env()
+
         create_env_vars = {
             **(env_vars or {}),
             AGENT_GENERATION_ENV: generation,
-            **current_trace_env(),
         }
 
-        # The saved attempt can outlive its caller. Only the body is frozen:
-        # every HTTP exchange belongs to the request executing the attempt.
         async def _create_sandbox_once(request_trace_id: str | None) -> SandboxInfo:
             request = SandboxCreateRequest(
                 namespace=namespace,
@@ -4535,6 +4560,7 @@ class ManagedRouter(SouthboundAgentClient):
                 workspace=workspace,
                 runtime_spec=runtime_spec,
                 env_vars=create_env_vars,
+                trace_env=create_trace_env,
                 builtin=agent_info.agent_type == BUILTIN_AGENT_TYPE,
                 web_port=web_port,
                 trace_id=request_trace_id,
