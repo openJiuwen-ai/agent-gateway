@@ -10,7 +10,6 @@ from typing import Any
 
 from agent_gateway.config.enterprise.repository import EnterpriseRecordRepository
 from agent_gateway.config.enterprise.tables.template_models import EXPERT_PACKAGE_TEMPLATE_TABLE_DEF
-from agent_gateway.common.expert_packages import HIDDEN_HUB_ASSET_IDS
 
 from ...infrastructure.repository_access import require_enterprise_repository
 from ...infrastructure.utils import utc_now
@@ -31,8 +30,6 @@ def _normalize_asset_id(value: Any) -> str:
     asset = str(value or "").strip()
     if not asset or asset in {".", ".."} or len(asset) > 128 or "/" in asset or "\\" in asset:
         raise ValueError("invalid hub asset id")
-    if asset in HIDDEN_HUB_ASSET_IDS:
-        raise ValueError("hidden hub asset cannot be included in an expert package")
     return asset
 
 
@@ -55,7 +52,7 @@ def _coerce_packages(value: Any) -> list[Any]:
 
 
 def normalize_packages(value: Any) -> list[dict[str, str]]:
-    """按 (kind, asset_id) 去重。隐藏或非法的 Hub 标识不能写入。"""
+    """按 (kind, asset_id) 去重。非法的 Hub 标识不能写入。"""
     seen: set[tuple[str, str]] = set()
     packages: list[dict[str, str]] = []
     for item in _coerce_packages(value):
