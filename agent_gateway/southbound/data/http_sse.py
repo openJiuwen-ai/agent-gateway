@@ -224,6 +224,14 @@ async def iter_sse_data_frames(response: httpx.Response) -> AsyncIterator[dict[s
         yield frame
 
 
+def agent_rpc_token() -> str:
+    """Return a usable HTTP service credential, shared with the readiness check."""
+    token = os.getenv("JIUWENSWARM_AGENT_RPC_TOKEN", "").strip()
+    if len(token) < 32 or not all("!" <= c <= "~" for c in token):
+        return ""
+    return token
+
+
 class HttpSseConnection:
     """按 REST 表发 HTTP；流式读 SSE；打断走另一条 POST，不与 SSE 共用锁。"""
 
@@ -272,6 +280,12 @@ class HttpSseConnection:
         merged.update(headers or {})
         if self._link_profile is not None:
             merged.update(self._link_profile.headers())
+        # Never forward a caller-supplied service credential.
+        merged = {k: v for k, v in merged.items() if k.lower() != "x-agent-rpc-token"}
+        if self._link_profile is None:
+            token = agent_rpc_token()
+            if token:
+                merged["X-Agent-RPC-Token"] = token
         return merged
 
     def set_or_update_server_config(
