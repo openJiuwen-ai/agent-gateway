@@ -15,10 +15,12 @@ from agent_gateway.config.enterprise.tables.template_models import (
 from ...infrastructure.repository_access import require_enterprise_repository
 from ...schemas.a2ui_fields import (
     A2UI_BOOL_FIELDS,
+    A2UI_FIXED_INTERNAL_SWITCHES,
     DEFAULT_A2UI_PROTOCOL_VERSION,
     DEFAULT_A2UI_SWITCHES,
     normalize_a2ui_protocol_version,
     normalize_a2ui_switches,
+    pin_fixed_a2ui_switches,
     validate_a2ui_data,
 )
 from ...schemas.template_schemas import A2UITemplateUpdateRequest
@@ -61,6 +63,11 @@ async def update_a2ui_template(
         if "data" in updates:
             updates["data"] = validate_a2ui_data(updates["data"])
 
+        # 改名等无关更新不能塞入内部开关，否则会破坏共享更新契约。
+        # 仅当请求显式带上这两项时，才回写成固定默认值。
+        if any(key in updates for key in A2UI_FIXED_INTERNAL_SWITCHES):
+            pin_fixed_a2ui_switches(updates)
+
     return await apply_template_update(
         repo, template_id, request, existing=existing, normalize_updates=_normalize_updates,
     )
@@ -71,7 +78,9 @@ def _merge_switches_for_create(template: dict[str, Any]) -> dict[str, bool]:
     for key in A2UI_BOOL_FIELDS:
         if key in template:
             payload[key] = template[key]
-    return normalize_a2ui_switches(payload, require_all=True)
+    switches = normalize_a2ui_switches(payload, require_all=True)
+    pin_fixed_a2ui_switches(switches)
+    return switches
 
 
 def _build_row_from_template(
