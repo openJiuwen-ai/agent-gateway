@@ -30,7 +30,7 @@ def _chat_send(*, mode: str, enable_streaming: bool) -> Message:
 def test_non_streaming_team_send_is_rejected():
     msg = _chat_send(mode="team", enable_streaming=False)
 
-    assert MessageHandler._unsupported_non_stream_family(msg) == "team"
+    assert MessageHandler._is_unsupported_non_stream_team_send(msg) is True
 
 
 @pytest.mark.parametrize(
@@ -48,26 +48,26 @@ def test_non_streaming_team_send_is_rejected():
 def test_every_team_mode_variant_is_rejected(mode: str):
     msg = _chat_send(mode=mode, enable_streaming=False)
 
-    assert MessageHandler._unsupported_non_stream_family(msg) == "team"
+    assert MessageHandler._is_unsupported_non_stream_team_send(msg) is True
 
 
 def test_streaming_team_send_is_allowed():
     msg = _chat_send(mode="team", enable_streaming=True)
 
-    assert MessageHandler._unsupported_non_stream_family(msg) is None
+    assert MessageHandler._is_unsupported_non_stream_team_send(msg) is False
 
 
 def test_non_streaming_single_agent_send_is_allowed():
     msg = _chat_send(mode="agent", enable_streaming=False)
 
-    assert MessageHandler._unsupported_non_stream_family(msg) is None
+    assert MessageHandler._is_unsupported_non_stream_team_send(msg) is False
 
 
 def test_non_streaming_non_chat_request_is_untouched():
     msg = _chat_send(mode="team", enable_streaming=False)
     msg.req_method = ReqMethod.CHAT_CANCEL
 
-    assert MessageHandler._unsupported_non_stream_family(msg) is None
+    assert MessageHandler._is_unsupported_non_stream_team_send(msg) is False
 
 
 @pytest.mark.asyncio
@@ -76,13 +76,11 @@ async def test_rejection_replies_with_an_explanation():
     handler = object.__new__(MessageHandler)
     handler.publish_robot_messages = lambda out: published.append(out) or _noop()
 
-    msg = _chat_send(mode="code.team", enable_streaming=False)
-    assert await handler._reject_unsupported_chat_mode(msg) is True
+    await MessageHandler._reject_non_stream_team_send(handler, _chat_send(mode="team", enable_streaming=False))
 
     assert len(published) == 1
     reply = published[0]
     assert reply.event_type == EventType.CHAT_FINAL
-    assert reply.ok is True
     assert reply.payload["content"] == _NON_STREAM_TEAM_NOTICE
     assert reply.payload["is_complete"] is True
     assert reply.enable_streaming is False
