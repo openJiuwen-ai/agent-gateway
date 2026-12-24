@@ -95,7 +95,11 @@ GatewayServer、GatewayServerConfig 兼容导出仍是同一类对象的别名�
 `application/optional_channels.py::OptionalChannels` 拥有 IM、SSH、A2A、Web Proxy 配置、
 实例和任务。host 显式传入依赖，保留 SDK 延迟导入、单渠道失败隔离及 revision 感知重试。
 退出分三段：配置/重试任务、A2A、TUI/Web 后的其他渠道；等待后台取消任务结束。
-预热仍属于 host，WebChannel.stop 仍拥有 Web Proxy 清理。
+`WebChannel.stop` 仍负责 Web Proxy 清理。
+
+单进程宿主为每次运行创建一个 `application/single.py::AgentPrewarmSync`。启动配置、渠道变更和本地配置
+重载共用一个防抖任务，60 秒周期同步独立运行。发送前重新检查预热开关，读取当前已注册的渠道，
+排除 ACP 和 A2A，去重并排序。宿主在停止配置任务后、停止 A2A 前依次取消并等待防抖和周期任务。
 
 `test_optional_channels_lifecycle.py` 验证资源归属、重试与清理。
 `test_gateway_optional_channels_lifecycle.py` 通过真实进程验证装配抽取前后的 host 启停边界。
