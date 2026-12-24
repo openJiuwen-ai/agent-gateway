@@ -1,6 +1,6 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 
-"""Fixed-target requests and optional recovery for personal AgentServer."""
+"""Fixed-target requests with optional envelope preparation and personal process recovery."""
 
 import asyncio
 import logging
@@ -163,10 +163,12 @@ class StaticAgentClient(SouthboundAgentClient):
 
     def __init__(self, control: StaticControl, router: RoutePolicy, transport: StaticWebSocketTransport,
                  *, shared_directory_layout: bool = False,
-                 restart_agentserver: RestartAgentServer | None = None) -> None:
+                 restart_agentserver: RestartAgentServer | None = None,
+                 prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None) -> None:
         self._control = control
         self._router = router
         self._transport = transport
+        self._prepare_envelope = prepare_envelope
         self.shared_directory_layout = shared_directory_layout
         self._lifecycle = (
             _PersonalRecovery(transport, control.get_target(), PersonalRecoveryControl(restart_agentserver))
@@ -193,6 +195,9 @@ class StaticAgentClient(SouthboundAgentClient):
         async with self._router.resolve(
             RouteRequest(envelope, allow_create=False)
         ) as route:
+            # Prepare only the final envelope that business dispatch sends to the fixed target.
+            if self._prepare_envelope is not None:
+                await self._prepare_envelope(envelope)
             try:
                 yield route.targets[0]
             except TransportError as exc:
@@ -264,10 +269,12 @@ def build_static_client(
     uri: str, *, shared_directory_layout: bool = False,
     ssl_context: ssl.SSLContext | None = None,
     restart_agentserver: RestartAgentServer | None = None,
+    prepare_envelope: Callable[[E2AEnvelope], Awaitable[None]] | None = None,
 ) -> SouthboundAgentClient:
     target = ConnectionTarget(TransportKind.WEBSOCKET, uri)
     control = FixedTargetControl(target)
     return StaticAgentClient(
         control, StaticRouter(control), StaticWebSocketTransport(target, ssl_context=ssl_context),
         shared_directory_layout=shared_directory_layout, restart_agentserver=restart_agentserver,
+        prepare_envelope=prepare_envelope,
     )
