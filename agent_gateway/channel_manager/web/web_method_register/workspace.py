@@ -550,6 +550,25 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
             user_id=user_id,
         )
 
+    async def _forward_payload(ws, req_id, p, session_id, user_id, req_method):
+        """转发一次 workspace 调用；失败时已回错误响应并返回 ``None``。"""
+        ok, payload, err, code = await _forward_to_agent(
+            _fwd(
+                ws=ws,
+                req_id=req_id,
+                params=p,
+                session_id=session_id,
+                req_method=req_method,
+                user_id=user_id,
+            )
+        )
+        if not ok:
+            await channel.send_response(
+                ws, req_id, ok=False, error=err or "failed", code=code or "BAD_REQUEST"
+            )
+            return None
+        return payload
+
     async def _tree(ws, req_id, params, session_id, user_id=None):
         p = dict(params) if isinstance(params, dict) else {}
         try:
@@ -560,20 +579,10 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         relative_path = p.get("relative_path")
         try:
             if not _use_local_workspace():
-                ok, payload, err, code = await _forward_to_agent(
-                    _fwd(
-                        ws=ws,
-                        req_id=req_id,
-                        params=p,
-                        session_id=session_id,
-                        req_method=ReqMethod.WORKSPACE_TREE,
-                        user_id=user_id,
-                    ),
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_TREE
                 )
-                if not ok:
-                    await channel.send_response(
-                        ws, req_id, ok=False, error=err or "failed", code=code or "BAD_REQUEST"
-                    )
+                if payload is None:
                     return
                 used = _parse_used_bytes(payload.get("used_bytes"))
                 if used is not None:
@@ -639,20 +648,10 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
                         )
                         await channel.send_response(ws, req_id, ok=True, payload=out)
                         return
-                ok, payload, err, code = await _forward_to_agent(
-                    _fwd(
-                        ws=ws,
-                        req_id=req_id,
-                        params=p,
-                        session_id=session_id,
-                        req_method=ReqMethod.WORKSPACE_USAGE,
-                        user_id=user_id,
-                    ),
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_USAGE
                 )
-                if not ok:
-                    await channel.send_response(
-                        ws, req_id, ok=False, error=err or "failed", code=code or "BAD_REQUEST"
-                    )
+                if payload is None:
                     return
                 used = _parse_used_bytes(payload.get("used_bytes"))
                 if used is None:
@@ -709,20 +708,10 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
             return
         try:
             if not _use_local_workspace():
-                ok, payload, err, code = await _forward_to_agent(
-                    _fwd(
-                        ws=ws,
-                        req_id=req_id,
-                        params=p,
-                        session_id=session_id,
-                        req_method=ReqMethod.WORKSPACE_ENTRIES_DELETE,
-                        user_id=user_id,
-                    ),
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_ENTRIES_DELETE
                 )
-                if not ok:
-                    await channel.send_response(
-                        ws, req_id, ok=False, error=err or "failed", code=code or "BAD_REQUEST"
-                    )
+                if payload is None:
                     return
                 used = _parse_used_bytes(payload.get("used_bytes"))
                 data = {k: v for k, v in payload.items() if k != "used_bytes"}
@@ -778,20 +767,10 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         p["max_bytes"] = max_n
         try:
             if not _use_local_workspace():
-                ok, payload, err, code = await _forward_to_agent(
-                    _fwd(
-                        ws=ws,
-                        req_id=req_id,
-                        params=p,
-                        session_id=session_id,
-                        req_method=ReqMethod.WORKSPACE_PREVIEW,
-                        user_id=user_id,
-                    ),
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_PREVIEW
                 )
-                if not ok:
-                    await channel.send_response(
-                        ws, req_id, ok=False, error=err or "failed", code=code or "BAD_REQUEST"
-                    )
+                if payload is None:
                     return
                 await channel.send_response(ws, req_id, ok=True, payload=payload)
                 return
@@ -819,20 +798,10 @@ def register_workspace_web_methods(channel: Any, *, agent_client: Any) -> None:
         relative_path = p.get("relative_path")
         try:
             if not _use_local_workspace():
-                ok, payload, err, code = await _forward_to_agent(
-                    _fwd(
-                        ws=ws,
-                        req_id=req_id,
-                        params=p,
-                        session_id=session_id,
-                        req_method=ReqMethod.WORKSPACE_DOWNLOAD,
-                        user_id=user_id,
-                    ),
+                payload = await _forward_payload(
+                    ws, req_id, p, session_id, user_id, ReqMethod.WORKSPACE_DOWNLOAD
                 )
-                if not ok:
-                    await channel.send_response(
-                        ws, req_id, ok=False, error=err or "failed", code=code or "BAD_REQUEST"
-                    )
+                if payload is None:
                     return
                 await channel.send_response(ws, req_id, ok=True, payload=payload)
                 return
