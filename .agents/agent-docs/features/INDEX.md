@@ -51,6 +51,7 @@ generated: true
 | [southbound/data](#module-southbound-data) |
 | [southbound/orchestration](#module-southbound-orchestration) |
 | [southbound/orchestration/managed](#module-southbound-orchestration-managed) |
+| [southbound/orchestration/static](#module-southbound-orchestration-static) |
 | [storage](#module-storage) |
 | [storage/backends](#module-storage-backends) |
 | [storage/backends/db](#module-storage-backends-db) |
@@ -395,6 +396,7 @@ generated: true
 |---|---|---|---|---|
 | [F_20261204_1705_agentos-instance-admission](F_20261204_1705_agentos-instance-admission.md) | F | AgentOS 单节点实例生命周期准入 | ruiqiang2 | [D-20261204-1625-agentos-instance-admission](../designs/active/D-20261204-1625-agentos-instance-admission/design.md) |
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+| [F_20261224_1000_enterprise-static-websocket](F_20261224_1000_enterprise-static-websocket.md) | F | 企业版固定地址直连复用 Static 编排 | zhuyutong | 无独立 D：按 GitCode 议题 477 已确认的第二阶段计划实施，复用第一阶段的预处理函数，未另建独立设计。 |
 
 <a id="module-southbound-orchestration-managed"></a>
 
@@ -403,6 +405,14 @@ generated: true
 | ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
 |---|---|---|---|---|
 | [F_20261223_1552_adx-websocket-connection](F_20261223_1552_adx-websocket-connection.md) | F | 一体机托管连接与南向编排解耦 | zhuyutong | 无独立 D：按 GitCode 议题 477 的第一阶段讨论拆分托管连接和请求预处理，沿用现有数据面及接口，未另建独立设计。 |
+
+<a id="module-southbound-orchestration-static"></a>
+
+## southbound/orchestration/static
+
+| ID / 文档 | 类型 | 标题 | 作者 | 关联 D |
+|---|---|---|---|---|
+| [F_20261224_1000_enterprise-static-websocket](F_20261224_1000_enterprise-static-websocket.md) | F | 企业版固定地址直连复用 Static 编排 | zhuyutong | 无独立 D：按 GitCode 议题 477 已确认的第二阶段计划实施，复用第一阶段的预处理函数，未另建独立设计。 |
 
 <a id="module-storage"></a>
 
