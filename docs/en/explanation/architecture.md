@@ -100,6 +100,18 @@ supported, and restricted combinations (IM under AgentOS, proxy channels under
 personal/enterprise, plain A2A under enterprise) keep an explicit state. See the
 [northbound channel support matrix](../reference/northbound-support-matrix.md).
 
+### Fixed WebSocket connections
+
+When Runtime is not selected and no extension supplies a southbound client, both editions use
+`StaticAgentClient` to connect to the configured AgentServer. Each enterprise direct request
+now passes through `gateway.southbound_dispatch` once, including streaming requests. Check
+extension matching rules before upgrading. Existing handlers can now rewrite, handle or reject this traffic.
+
+Before sending, the enterprise client replaces any supplied expert packages with the current
+bot's bindings or an empty list. Handling or rejecting a request skips the default lookup and send.
+Enterprise direct connections support reconnection without sharing local directories or restarting
+the AgentServer process.
+
 ### ADX southbound client on appliances
 
 In ADX deployments, the `agentos_router` extension returns an `AdxRouterClient` that inherits

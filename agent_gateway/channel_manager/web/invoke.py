@@ -276,6 +276,7 @@ async def dispatch_web_request(
     denial = await enterprise_slash_command_denial(
         method=method,
         metadata=metadata,
+        params=params,
     )
     if denial is not None:
         error, code = denial

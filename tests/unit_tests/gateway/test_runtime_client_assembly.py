@@ -86,12 +86,14 @@ def test_a_class_name_is_not_a_runtime_capability():
 def test_fixed_assembly_declares_deployment_capabilities(enterprise):
     from agent_gateway.routing.e2a_proxy import is_agentos_routing_client, is_legacy_shared_directory_client
     from agent_gateway.southbound.orchestration.client import assemble_client
-    from agent_gateway.southbound.orchestration.client import SouthboundAgentClient
+    from agent_gateway.southbound.orchestration.static.client import StaticAgentClient
 
     client = assemble_client(
         None, profile=_profile(enterprise=enterprise, client_mode="websocket"), uri="ws://agent:18092",
+        restart_agentserver=AsyncMock(),
     )
-    assert isinstance(client, SouthboundAgentClient)
+    assert isinstance(client, StaticAgentClient)
+    assert (client.lifecycle_status() is None) is enterprise
     assert client.requires_initial_connection is True
     assert is_legacy_shared_directory_client(client) is not enterprise
     assert not is_agentos_routing_client(client)
@@ -248,7 +250,7 @@ async def test_selected_runtime_import_failure_is_fatal(monkeypatch):
 async def test_app_runtime_load_failure_never_constructs_websocket(monkeypatch):
     from agent_gateway import app_gateway
     from agent_gateway.application import services
-    from agent_gateway.routing import agent_client
+    from agent_gateway.southbound.orchestration.static import client as static_client
 
     monkeypatch.setenv("GATEWAY_AGENT_CLIENT_MODE", "runtime")
     monkeypatch.setenv("JIUWENSWARM_EDITION", "enterprise")
@@ -266,8 +268,8 @@ async def test_app_runtime_load_failure_never_constructs_websocket(monkeypatch):
     monkeypatch.setattr(ExtensionManager, "list_extensions", lambda self: [])
     monkeypatch.setattr(services, "configure_gateway_telemetry", lambda *args, **kwargs: None)
     monkeypatch.setattr(
-        agent_client, "WebSocketAgentServerClient",
-        lambda **kwargs: pytest.fail("explicit runtime must not construct WebSocket"),
+        static_client, "build_static_client",
+        lambda *args, **kwargs: pytest.fail("explicit runtime must not construct a fixed client"),
     )
     with pytest.raises(AgentClientModeError, match="未加载"):
         await app_gateway._run("ws://unused", "127.0.0.1", 0, "/ws", asyncio.Event())
