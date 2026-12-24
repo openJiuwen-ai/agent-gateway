@@ -12,7 +12,20 @@ from agent_gateway.southbound.client import AgentServerClient, SouthboundAgentCl
 from agent_gateway.southbound.control.local import RestartAgentServer
 
 if TYPE_CHECKING:
+    from e2a.models import E2AEnvelope
+
     from agent_gateway.startup.deployment_profile import DeploymentProfile
+
+
+def resolve_envelope_preparer() -> Callable[[E2AEnvelope], Awaitable[None]] | None:
+    """Select outbound E2A preparation without loading enterprise capabilities for personal deployments."""
+    from agent_gateway.enterprise.edition import is_enterprise
+
+    if not is_enterprise():
+        return None
+    from agent_gateway.enterprise.capabilities.experts.outbound_packages import stamp_expert_packages
+
+    return stamp_expert_packages
 
 
 def assemble_client(
