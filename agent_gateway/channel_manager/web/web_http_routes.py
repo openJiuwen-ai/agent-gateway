@@ -305,6 +305,11 @@ def _envelope_from_res(
         "SKILL_UPLOAD_NAME_CONFLICT": 409,
         "SKILL_UPLOAD_BUILTIN_READ_ONLY": 403,
         "SKILL_UPLOAD_FEATURE_DISABLED": 403,
+        "MCP_BAD_REQUEST": 400,
+        "MCP_FORBIDDEN_ACTION": 403,
+        "MCP_NOT_FOUND": 404,
+        "MCP_INTERNAL": 500,
+        "MCP_CONFIG_UNAVAILABLE": 503,
     }.get(err_code, 500)
     return body, status
 
