@@ -62,7 +62,7 @@ def test_run_dialog_capture_forwards_env(monkeypatch):
     assert calls[0]["timeout"] == 600.0
 
 
-def test_picker_tkinter_wrappers_use_shared_capture(monkeypatch):
+def test_tkinter_pickers_use_shared_capture(monkeypatch):
     calls = []
 
     def fake_run(command, **kwargs):
@@ -73,12 +73,14 @@ def test_picker_tkinter_wrappers_use_shared_capture(monkeypatch):
 
     from agent_gateway.channel_manager.web import directory_picker, file_picker
 
+    monkeypatch.setattr(directory_picker.shutil, "which", lambda name: None)
     assert directory_picker.run_dialog_capture is dialog_capture.run_dialog_capture
     assert file_picker.run_dialog_capture is dialog_capture.run_dialog_capture
-    assert directory_picker._try_tkinter_subprocess(".") is None
+    assert directory_picker._select_directory_linux(".") is None
+    assert directory_picker._select_file_linux(".", "Browse") is None
     assert file_picker._try_tkinter_subprocess_files(initial_dir=".", allow_multiple=False) is None
 
-    assert len(calls) == 2
+    assert len(calls) == 3
     for kwargs in calls:
         assert kwargs["encoding"] == "utf-8"
         assert kwargs["errors"] == "replace"
@@ -86,8 +88,8 @@ def test_picker_tkinter_wrappers_use_shared_capture(monkeypatch):
         assert kwargs["env"]["PYTHONIOENCODING"] == "utf-8"
 
 
-@pytest.mark.parametrize("directory", [True, False])
-def test_linux_tk_child_uses_the_requested_single_picker(monkeypatch, directory):
+@pytest.mark.parametrize("expected_mode", ["DIR", "FILE"])
+def test_linux_tk_child_uses_the_requested_single_picker(monkeypatch, expected_mode):
     from agent_gateway.channel_manager.web import directory_picker
 
     # Exercise the actual child script without importing Tk or opening a window.
@@ -111,6 +113,7 @@ tk.filedialog.askopenfilename = open_file
 """
 
     def capture(command, *, env):
+        assert command[-1] == expected_mode
         command[2] = fake_tk + command[2]
         completed = dialog_capture.run_dialog_capture(command, env=env)
         assert completed.returncode == 0, completed.stderr
@@ -119,7 +122,7 @@ tk.filedialog.askopenfilename = open_file
 
     monkeypatch.setattr(directory_picker, "run_dialog_capture", capture)
     monkeypatch.setattr(directory_picker.shutil, "which", lambda name: None)
-    if directory:
+    if expected_mode == "DIR":
         selected = directory_picker._select_directory_linux("起始 目录")
         assert selected == str(Path("已选目录").resolve())
     else:

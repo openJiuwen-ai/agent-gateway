@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import sys
+from enum import Enum
 from pathlib import Path
 
 from agent_gateway.channel_manager.web.dialog_capture import (
@@ -171,21 +172,17 @@ def _try_yad_file(initial_dir: str, title: str) -> str | None:
     return _normalize_selected(decode_dialog_stdout(completed, failure_label="yad failed"))
 
 
-def _try_tkinter_subprocess(initial_dir: str) -> str | None:
-    return _run_tkinter_picker(initial_dir, _DIALOG_TITLE, directory=True)
+class _TkPickerMode(Enum):
+    DIRECTORY = "DIR"
+    FILE = "FILE"
 
 
-def _try_tkinter_file_subprocess(initial_dir: str, title: str) -> str | None:
-    return _run_tkinter_picker(initial_dir, title, directory=False)
-
-
-def _run_tkinter_picker(initial_dir: str, title: str, *, directory: bool) -> str | None:
+def _run_tkinter_picker(initial_dir: str, title: str, *, mode: _TkPickerMode) -> str | None:
     """在子进程主线程创建 Tk，允许从 asyncio.to_thread 工作线程调用。"""
-    mode = "DIR" if directory else "FILE"
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
-    env[f"JIUWEN_{mode}_PICKER_INITIAL"] = initial_dir
-    env[f"JIUWEN_{mode}_PICKER_TITLE"] = title
+    env[f"JIUWEN_{mode.value}_PICKER_INITIAL"] = initial_dir
+    env[f"JIUWEN_{mode.value}_PICKER_TITLE"] = title
     script = r"""
 import os, sys
 try:
@@ -225,7 +222,7 @@ if selected:
     sys.exit(0)
 sys.exit(1)
 """
-    completed = run_dialog_capture([sys.executable, "-c", script, mode], env=env)
+    completed = run_dialog_capture([sys.executable, "-c", script, mode.value], env=env)
     return _normalize_selected(decode_dialog_stdout(completed, failure_label="tkinter subprocess failed"))
 
 
@@ -237,7 +234,7 @@ def _select_directory_linux(initial_dir: str) -> str | None:
             ("kdialog", "kdialog", lambda: _try_kdialog(initial_dir)),
             ("yad", "yad", lambda: _try_yad(initial_dir)),
             # Ubuntu 桌面通常有 python3-tk；即使没有 zenity 也可弹窗
-            ("tkinter", None, lambda: _try_tkinter_subprocess(initial_dir)),
+            ("tkinter", None, lambda: _run_tkinter_picker(initial_dir, _DIALOG_TITLE, mode=_TkPickerMode.DIRECTORY)),
         ),
         picker_label="directory picker",
         fallback_hint="fallback to typing an absolute path in the UI",
@@ -254,7 +251,7 @@ def _select_file_linux(initial_dir: str, title: str) -> str | None:
             ("zenity", "zenity", lambda: _try_zenity_file(initial_dir, title)),
             ("kdialog", "kdialog", lambda: _try_kdialog_file(initial_dir, title)),
             ("yad", "yad", lambda: _try_yad_file(initial_dir, title)),
-            ("tkinter", None, lambda: _try_tkinter_file_subprocess(initial_dir, title)),
+            ("tkinter", None, lambda: _run_tkinter_picker(initial_dir, title, mode=_TkPickerMode.FILE)),
         ),
         picker_label="file picker",
         fallback_hint="fallback to typing an absolute path in the UI",

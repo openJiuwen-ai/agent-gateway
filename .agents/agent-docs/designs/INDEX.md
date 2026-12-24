@@ -16,19 +16,14 @@ generated: true
 |---|
 | [application](#module-application) |
 | [channel_manager](#module-channel_manager) |
-| [channel_manager/protocol/ag_ui](#module-channel_manager-protocol-ag_ui) |
-| [channel_manager/web](#module-channel_manager-web) |
 | [common](#module-common) |
-| [config/enterprise/tables](#module-config-enterprise-tables) |
 | [enterprise](#module-enterprise) |
-| [enterprise/user_plane_auth](#module-enterprise-user_plane_auth) |
 | [extensions](#module-extensions) |
 | [extensions/agentos](#module-extensions-agentos) |
 | [message_handler](#module-message_handler) |
 | [routing](#module-routing) |
 | [southbound](#module-southbound) |
 | [southbound/orchestration](#module-southbound-orchestration) |
-| [storage_assembly](#module-storage_assembly) |
 
 <a id="module-application"></a>
 
@@ -38,7 +33,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
-| [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
+| [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-15 |
 
 <a id="module-channel_manager"></a>
 
@@ -56,27 +51,7 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-09 |
 | [D-20261210-0927-gateway-forwarding-perf](active/D-20261210-0927-gateway-forwarding-perf/design.md) | Gateway 转发性能基线设计 | in-development | Yoggaboomin | tooling | 2026-12-10 |
-| [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
-
-<a id="module-channel_manager-protocol-ag_ui"></a>
-
-## channel_manager/protocol/ag_ui
-
-### 开发中 (active)
-
-| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
-|---|---|---|---|---|---|
-| [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
-
-<a id="module-channel_manager-web"></a>
-
-## channel_manager/web
-
-### 开发中 (active)
-
-| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
-|---|---|---|---|---|---|
-| [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
+| [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-15 |
 
 <a id="module-common"></a>
 
@@ -88,16 +63,6 @@ generated: true
 |---|---|---|---|---|---|
 | [D-20261217-0115-processing-status-dedup](proposals/D-20261217-0115-processing-status-dedup/design.md) | 版本化下行帧的单调去重 | draft | liangfuqi | messaging | 2026-12-17 |
 
-<a id="module-config-enterprise-tables"></a>
-
-## config/enterprise/tables
-
-### 开发中 (active)
-
-| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
-|---|---|---|---|---|---|
-| [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
-
 <a id="module-enterprise"></a>
 
 ## enterprise
@@ -107,16 +72,6 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261205-1646-enterprise-user-plane-auth](active/D-20261205-1646-enterprise-user-plane-auth/design.md) | 企业版用户面认证与准入收进 Gateway 设计方案 | in-development | yechenzhen | security | 2026-12-09 |
-
-<a id="module-enterprise-user_plane_auth"></a>
-
-## enterprise/user_plane_auth
-
-### 开发中 (active)
-
-| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
-|---|---|---|---|---|---|
-| [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
 
 <a id="module-extensions"></a>
 
@@ -136,7 +91,7 @@ generated: true
 
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
-| [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
+| [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-15 |
 
 <a id="module-message_handler"></a>
 
@@ -153,7 +108,6 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](active/D-20261210-0927-gateway-forwarding-perf/design.md) | Gateway 转发性能基线设计 | in-development | Yoggaboomin | tooling | 2026-12-10 |
-| [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
 
 <a id="module-routing"></a>
 
@@ -164,8 +118,7 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261210-0927-gateway-forwarding-perf](active/D-20261210-0927-gateway-forwarding-perf/design.md) | Gateway 转发性能基线设计 | in-development | Yoggaboomin | tooling | 2026-12-10 |
-| [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-22 |
-| [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
+| [D-20261210-1341-agentos-auth-revocation](active/D-20261210-1341-agentos-auth-revocation/design.md) | AgentOS 账户吊销订阅设计方案 | in-development | yechenzhen | security | 2026-12-15 |
 
 <a id="module-southbound"></a>
 
@@ -186,13 +139,3 @@ generated: true
 | ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
 |---|---|---|---|---|---|
 | [D-20261204-1625-agentos-instance-admission](active/D-20261204-1625-agentos-instance-admission/design.md) | AgentOS 单节点实例上限生命周期准入设计方案 | in-development | ruiqiang2 | core | 2026-12-04 |
-
-<a id="module-storage_assembly"></a>
-
-## storage_assembly
-
-### 开发中 (active)
-
-| ID | 标题 | 状态 | 作者 | 领域 | 更新日期 |
-|---|---|---|---|---|---|
-| [D-20261218-1209-ag-ui-shared-thread-store](active/D-20261218-1209-ag-ui-shared-thread-store/design.md) | AG-UI 跨副本续跑与 ThreadStore 共享持久化设计方案 | in-development | Yukuan Jia | storage | 2026-12-22 |
