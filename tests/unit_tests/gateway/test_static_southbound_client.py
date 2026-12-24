@@ -227,9 +227,20 @@ async def test_recovery_keeps_reconnecting_after_handshake_rejection(sockets, mo
         await client.disconnect()
 
 
-@pytest.mark.parametrize("shared_directory_layout", [False, True])
-async def test_static_client_preserves_unary_stream_push_and_reconnect(sockets, shared_directory_layout):
-    client = build_static_client(URL, shared_directory_layout=shared_directory_layout)
+@pytest.mark.parametrize("enterprise", [False, True])
+async def test_static_client_preserves_unary_stream_push_and_reconnect(sockets, enterprise, monkeypatch):
+    from agent_gateway.southbound.orchestration.assembly import assemble_client
+    from agent_gateway.startup.deployment_profile import DeploymentProfile
+
+    profile = DeploymentProfile(
+        edition="enterprise" if enterprise else "personal", runtime_profile="",
+        client_mode="websocket", agent_client_type="websocket",
+    )
+    # Fixed assembly selects the hook from the profile, even if the environment has changed.
+    monkeypatch.setenv("JIUWENSWARM_EDITION", "personal" if enterprise else "enterprise")
+    lookup = AsyncMock(return_value=[])
+    monkeypatch.setattr("agent_gateway.enterprise.capabilities.experts.bound_packages.packages_for_bot", lookup)
+    client = assemble_client(None, profile=profile, uri=URL)
     pushed = asyncio.Event()
     received = []
 
@@ -239,7 +250,7 @@ async def test_static_client_preserves_unary_stream_push_and_reconnect(sockets, 
 
     try:
         assert isinstance(client, SouthboundAgentClient)
-        assert is_legacy_shared_directory_client(client) is shared_directory_layout
+        assert is_legacy_shared_directory_client(client) is not enterprise
         assert _agent_unavailable(client)
         await client.connect(URL)
         assert client.server_ready and client.agent_ready
@@ -264,6 +275,7 @@ async def test_static_client_preserves_unary_stream_push_and_reconnect(sockets, 
         assert len(sockets) == 2
         assert [wire["request_id"] for wire in sockets[0].sent] == ["r", "s"]
         assert len(sockets[1].sent) == 1
+        assert lookup.await_count == (3 if enterprise else 0)
         pushed.clear()
         sockets[1].frames.put_nowait(json.dumps(push))
         await asyncio.wait_for(pushed.wait(), 1)
