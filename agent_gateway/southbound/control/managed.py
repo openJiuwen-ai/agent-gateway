@@ -57,12 +57,12 @@ class SandboxCreateRequest:
     builtin: bool | None = None
     web_port: int | None = None
     trace_id: str | None = None
-    trace_env: Callable[[], dict[str, str]] | None = None
+    trace_env: Callable[[str | None], dict[str, str]] | None = None
 
     def startup_env(self) -> dict[str, str] | None:
         if self.trace_env is None:
             return self.env_vars
-        return {**(self.env_vars or {}), **self.trace_env()}
+        return {**(self.env_vars or {}), **self.trace_env(None)}
 
 
 class SandboxBackend(Protocol):

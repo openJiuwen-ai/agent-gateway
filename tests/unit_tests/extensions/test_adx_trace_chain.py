@@ -138,6 +138,33 @@ async def test_retirement_wait_aggregates_queries_but_traces_delete(monkeypatch,
 
 
 @pytest.mark.asyncio
+async def test_rejected_replacement_refreshes_startup_trace(tmp_path, monkeypatch, exporter):
+    async with _network(tmp_path, monkeypatch) as (router, _, _, _):
+        assert (await router.send_request(_request(rid="initial"))).ok
+        assert await router.delete_agent("alice", "jiuwenswarm")
+        send = router._control.http.send
+        rejected = []
+
+        async def rate_limit(request, **kwargs):
+            if request.method == "POST":
+                rejected.append(request)
+                return httpx.Response(429, json={"error": {"code": "RATE_LIMITED"}}, request=request)
+            return await send(request, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(router._control.http, "send", rate_limit)
+            patch.setattr("agent_gateway.extensions.agentos.agentos_router.router_client.jittered_delay", lambda _: 0)
+            assert not (await router.send_request(_request(rid="A"))).ok
+
+        router.test_api.requests.clear()
+        assert (await router.send_request(_request(rid="B"))).ok
+        created, = (r for r in router.test_api.requests if r.method == "POST")
+        assert created.headers["x-request-id"] != rejected[-1].headers["x-request-id"]
+        startup = json.loads(created.content)["env"]["TRACEPARENT"]
+        assert startup.split("-")[1] == created.headers["traceparent"].split("-")[1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_on", ["GET", "POST"])
 @pytest.mark.parametrize("method,flags", [("chat.send", "01"), ("session.list", "00")])
 async def test_resumed_create_uses_resuming_request_trace(tmp_path, monkeypatch, exporter, method, flags, cancel_on):

@@ -15,7 +15,7 @@ import uuid
 import urllib.parse
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, nullcontext
-from functools import cache
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Coroutine, Mapping
 from uuid import UUID
@@ -4531,16 +4531,18 @@ class ManagedRouter(SouthboundAgentClient):
         generation = agent_info.agent_id
         physical_name = self._sandbox_physical_name(agent_info)
         namespace = self._managed_control.agent_namespace
-        # Retirement can outlive this caller. Capture the submitter's context
-        # on first use and keep it for replays of the same create payload.
-        create_trace_env = cache(current_trace_env)
+
+        # Freeze startup context per POST key (per attempt for backends without keys).
+        # HTTP headers always follow the caller executing the request.
+        @lru_cache(maxsize=1)
+        def create_trace_env(_operation_id: str | None) -> dict[str, str]:
+            return current_trace_env()
+
         create_env_vars = {
             **(env_vars or {}),
             AGENT_GENERATION_ENV: generation,
         }
 
-        # The saved attempt can outlive its caller. Only the body is frozen:
-        # every HTTP exchange belongs to the request executing the attempt.
         async def _create_sandbox_once(request_trace_id: str | None) -> SandboxInfo:
             request = SandboxCreateRequest(
                 namespace=namespace,
