@@ -25,7 +25,9 @@ from e2a.message import (
 )
 from agent_gateway.channel_manager.web.media import normalize_chat_media_attachments
 from agent_gateway.channel_manager.web.req_method_routing import UNKNOWN_METHOD_FORWARD
+from agent_gateway.application.channel_runtime import ChannelSpec, constant_factory
 from agent_gateway.application.inbound import MessagePreprocessor
+from agent_gateway.routing.keys import ChannelKey
 
 logger = logging.getLogger("gateway")
 _PLAINTEXT_HOST_ENV = "AGENT_GATEWAY_WEB_PLAINTEXT_HOST"
@@ -58,6 +60,54 @@ def _bind_ip(value: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
     if address.is_unspecified or address.is_multicast or (address.version == 4 and address.is_reserved):
         raise ValueError(f"WEB_HOST/--host and {_PLAINTEXT_HOST_ENV} must be specific unicast IPs")
     return address
+
+
+def _bind_web_notifications(message_handler: Any, web_channel: Any) -> None:
+    async def show_prompt_suggestion(session_id: str, request_id: str, payload: dict[str, Any]) -> None:
+        if payload.get("event_type") != PROMPT_SUGGESTION_READY_EVENT:
+            return
+        await web_channel.send(Message(
+            id=f"prompt-suggestion:{payload.get('suggestion_id')}",
+            type="event",
+            channel_id=web_channel.channel_id,
+            session_id=session_id,
+            params={},
+            timestamp=time.time(),
+            ok=True,
+            payload=payload,
+        ))
+
+    async def show_recommendation_event(event_type: str, payload: dict[str, Any]) -> None:
+        if event_type in {TOPIC_STARTERS_READY_EVENT, TOPIC_STARTERS_CONTROL_CHANGED_EVENT}:
+            await web_channel.broadcast_event(event_type, payload)
+
+    message_handler.on_prompt_suggestion = show_prompt_suggestion
+    message_handler.on_recommendation_event = show_recommendation_event
+
+
+def _bind_git_watcher(web_channel: Any, client: Any) -> None:
+    from agent_gateway.channel_manager.web.git_diff_watcher import get_git_diff_watcher_registry
+
+    registry = get_git_diff_watcher_registry()
+    web_channel.git_watcher_registry = registry
+    registry.set_channel(web_channel)
+
+    async def _git_diff_status_fetcher(request: dict) -> Any:
+        from agent_gateway.routing.e2a_proxy import fetch_git_diff_status
+
+        hunk_paths = request.get("hunk_paths")
+        return await fetch_git_diff_status(
+            agent_client=client,
+            project_id=request.get("project_id"),
+            session_id=request.get("session_id") or None,
+            include_files=request.get("include_files"),
+            include_hunks=request.get("include_hunks"),
+            hunk_paths=list(hunk_paths) if hunk_paths else None,
+            user_id=request.get("user_id"),
+            channel_id="web",
+        )
+
+    registry.set_diff_status_fetcher(_git_diff_status_fetcher)
 
 
 def assemble_web(
@@ -119,56 +169,8 @@ def assemble_web(
     web_channel.deployment_profile = profile
     register_3rdagent_web_method(web_channel)
 
-    async def show_prompt_suggestion(session_id: str, request_id: str, payload: dict[str, Any]) -> None:
-        """Forward a suggestion AgentServer already checked and recorded."""
-        if payload.get("event_type") != PROMPT_SUGGESTION_READY_EVENT:
-            return
-        await web_channel.send(Message(
-            id=f"prompt-suggestion:{payload.get('suggestion_id')}",
-            type="event",
-            channel_id=web_channel.channel_id,
-            session_id=session_id,
-            params={},
-            timestamp=time.time(),
-            ok=True,
-            payload=payload,
-        ))
-
-    async def show_recommendation_event(event_type: str, payload: dict[str, Any]) -> None:
-        if event_type in {TOPIC_STARTERS_READY_EVENT, TOPIC_STARTERS_CONTROL_CHANGED_EVENT}:
-            await web_channel.broadcast_event(event_type, payload)
-
-    message_handler.on_prompt_suggestion = show_prompt_suggestion
-    message_handler.on_recommendation_event = show_recommendation_event
-
-    # 注入 Git diff 监控注册表(设计文档阶段10):
-    # 1. 让 ``_mark_git_watcher_dirty`` 能通过 ``channel.git_watcher_registry`` 唤醒轮询
-    # 2. 通过 ``set_channel`` 让 registry 拿到 send_event 的发送句柄
-    from agent_gateway.channel_manager.web.git_diff_watcher import (
-        get_git_diff_watcher_registry,
-    )
-    _git_watcher_registry = get_git_diff_watcher_registry()
-    web_channel.git_watcher_registry = _git_watcher_registry
-    _git_watcher_registry.set_channel(web_channel)
-
-    # Git watch 状态计算委托：diff 状态、项目解析与工作目录访问都在目标
-    # AgentServer 注入目录完成，Gateway 只做指纹比对与事件推送（方案 §10.6 C）。
-    async def _git_diff_status_fetcher(request: dict):
-        from agent_gateway.routing.e2a_proxy import fetch_git_diff_status
-
-        hunk_paths = request.get("hunk_paths")
-        return await fetch_git_diff_status(
-            agent_client=client,
-            project_id=request.get("project_id"),
-            session_id=request.get("session_id") or None,
-            include_files=request.get("include_files"),
-            include_hunks=request.get("include_hunks"),
-            hunk_paths=list(hunk_paths) if hunk_paths else None,
-            user_id=request.get("user_id"),
-            channel_id="web",
-        )
-
-    _git_watcher_registry.set_diff_status_fetcher(_git_diff_status_fetcher)
+    _bind_web_notifications(message_handler, web_channel)
+    _bind_git_watcher(web_channel, client)
 
     _register_web_handlers(
         WebHandlersBindParams(
@@ -207,10 +209,9 @@ def assemble_web(
         local_methods=web_channel.registered_methods(),
         unknown_method=UNKNOWN_METHOD_FORWARD,
     )
-    channel_manager.register_channel_with_inbound(web_channel, web_norm_and_forward)
-
-    async def _mark_homepage_request_dispatched(callback, msg: Message):
-        result = callback(msg) if callback is not None else None
+    async def _web_inbound(msg: Message) -> Any:
+        # 先完成原回调派发再置首页事件，保持可选通道延迟装配的触发时机不变。
+        result = web_norm_and_forward(msg)
         if inspect.isawaitable(result):
             result = await result
         if not homepage_request_dispatched.is_set():
@@ -220,5 +221,10 @@ def assemble_web(
             )
         return result
 
-    web_channel.wrap_message_callback(_mark_homepage_request_dispatched)
+    web_channel.mount_spec = ChannelSpec(
+        key=ChannelKey(web_channel.channel_id, "default"),
+        config={},
+        factory=constant_factory(web_channel),
+        on_message=_web_inbound,
+    )
     return web_channel, homepage_request_dispatched
