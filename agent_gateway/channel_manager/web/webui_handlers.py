@@ -11,7 +11,9 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
+from e2a.constants import E2A_AUTH_SESSION_PARAM_KEY
 from e2a.message import ReqMethod
 from agent_gateway.routing.e2a_proxy import fetch_agent_unary, proxy_unary_request
 
@@ -21,6 +23,17 @@ _WEBUI_METHODS: tuple[tuple[ReqMethod, float | None], ...] = (
     (ReqMethod.WEBUI_DISPATCH, 30.0),
 )
 _CATALOG_TIMEOUT_SECONDS = 30.0
+
+
+def _webui_dispatch_params(ws: Any, params: Any) -> dict[str, Any]:
+    """Strip any client-supplied auth session and inject the trusted WS one."""
+    forwarded = dict(params) if isinstance(params, dict) else {}
+    # Hard rule: never trust a client-supplied auth session key.
+    forwarded.pop(E2A_AUTH_SESSION_PARAM_KEY, None)
+    auth_session = str(getattr(ws, "_jiuwen_auth_session", "") or "").strip()
+    if auth_session:
+        forwarded[E2A_AUTH_SESSION_PARAM_KEY] = auth_session
+    return forwarded
 
 
 def _gateway_settings() -> list[dict]:
@@ -51,7 +64,7 @@ def register_webui_handlers(channel, resolve_client):
                 agent_client=resolve_client(),
                 ws=ws,
                 req_id=req_id,
-                params=params if isinstance(params, dict) else {},
+                params=_webui_dispatch_params(ws, params),
                 session_id=session_id,
                 user_id=user_id,
                 req_method=_req_method,
