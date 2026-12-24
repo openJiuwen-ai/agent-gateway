@@ -4,15 +4,21 @@
 
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 pytest.importorskip("e2a")
 
 from agent_gateway.enterprise.config.manager_config.core.template.a2ui_template import (
     _build_row_from_template,
+    update_a2ui_template,
 )
 from agent_gateway.enterprise.config.manager_config.schemas.a2ui_fields import (
     normalize_a2ui_protocol_version,
+)
+from agent_gateway.enterprise.config.manager_config.schemas.template_schemas import (
+    A2UITemplateUpdateRequest,
 )
 
 
@@ -57,3 +63,37 @@ def test_build_row_from_template_pins_internal_switches() -> None:
     assert row["a2ui_enabled"] is True
     assert row["stream_validation_enabled"] is True
     assert row["dev_smoke_tools_enabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_update_name_does_not_inject_internal_switches() -> None:
+    repo = AsyncMock()
+    repo.get.return_value = {"template_id": "a2ui-1"}
+    repo.update.return_value = {"template_id": "a2ui-1"}
+    request = A2UITemplateUpdateRequest.model_validate({"template_name": "  renamed  "})
+
+    await update_a2ui_template(repo, "a2ui-1", request)
+
+    _match, updates = repo.update.await_args.args
+    assert updates["template_name"] == "renamed"
+    assert "stream_validation_enabled" not in updates
+    assert "dev_smoke_tools_enabled" not in updates
+
+
+@pytest.mark.asyncio
+async def test_update_pins_internal_switches_when_present() -> None:
+    repo = AsyncMock()
+    repo.get.return_value = {"template_id": "a2ui-1"}
+    repo.update.return_value = {"template_id": "a2ui-1"}
+    request = A2UITemplateUpdateRequest.model_validate(
+        {
+            "stream_validation_enabled": False,
+            "dev_smoke_tools_enabled": True,
+        }
+    )
+
+    await update_a2ui_template(repo, "a2ui-1", request)
+
+    _match, updates = repo.update.await_args.args
+    assert updates["stream_validation_enabled"] is True
+    assert updates["dev_smoke_tools_enabled"] is False

@@ -15,6 +15,7 @@ from agent_gateway.config.enterprise.tables.template_models import (
 from ...infrastructure.repository_access import require_enterprise_repository
 from ...schemas.a2ui_fields import (
     A2UI_BOOL_FIELDS,
+    A2UI_FIXED_INTERNAL_SWITCHES,
     DEFAULT_A2UI_PROTOCOL_VERSION,
     DEFAULT_A2UI_SWITCHES,
     normalize_a2ui_protocol_version,
@@ -62,7 +63,9 @@ async def update_a2ui_template(
         if "data" in updates:
             updates["data"] = validate_a2ui_data(updates["data"])
 
-        if updates:
+        # 改名等无关更新不能塞入内部开关，否则会破坏共享更新契约。
+        # 仅当请求显式带上这两项时，才回写成固定默认值。
+        if any(key in updates for key in A2UI_FIXED_INTERNAL_SWITCHES):
             pin_fixed_a2ui_switches(updates)
 
     return await apply_template_update(
