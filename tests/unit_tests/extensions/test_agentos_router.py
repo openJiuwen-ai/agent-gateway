@@ -952,11 +952,11 @@ async def test_webui_connection_closed_skips_non_ready_runtime(status: AgentStat
     await client.shutdown()
 
 
-def _cron_sessions_delete_envelope() -> E2AEnvelope:
+def _cron_sessions_delete_envelope(*, user_id: str = "u1") -> E2AEnvelope:
     return E2AEnvelope(
         request_id="req-cron-sessions",
         channel="__cron__",
-        user_id="u1",
+        user_id=user_id,
         session_id=None,
         method=ReqMethod.CRON_SESSIONS_DELETE.value,
         params={"cron_id": "job-1"},
@@ -1021,6 +1021,67 @@ async def test_cron_sessions_delete_skips_non_ready_runtime(status: AgentStatus)
     assert response.payload == {"status": "noop", "results": [], "failed_count": 0}
     assert backend.create_calls == 1
     assert backend.send_calls == 1
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_that_cannot_be_answered_is_a_routing_error() -> None:
+    """删除会话的请求定位不到实例时必须失败，不能伪装成“没有会话可删”。
+
+    The scheduler removes the cron job's record once this request succeeds, so
+    a failure must stay a failure: the job is then tried again later.
+    """
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+
+    response = await client.send_request(_cron_sessions_delete_envelope(user_id=""))
+
+    assert not response.ok
+    assert "user_id is required" in response.payload["error"]
+    assert backend.create_calls == 0
+    assert backend.send_calls == 0
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_cron_sessions_delete_fails_when_instances_are_keyed_by_session() -> None:
+    """实例按会话划分时，不带会话的删除会话请求定位不到实例，同样必须失败。"""
+    backend = FakeAdxControlClient()
+    agent_manager = AgentManager(key_fields=("user_id", "agent_type", "session_id"))
+    client = _router_client(backend, FakeRegistryClient(), agent_manager)
+
+    await client.send_request(_envelope())
+    await asyncio.sleep(0.05)
+
+    response = await client.send_request(_cron_sessions_delete_envelope())
+
+    assert not response.ok
+    assert "session_id is required" in response.payload["error"]
+    assert backend.create_calls == 1  # The one from the chat request; nothing was started for the cleanup.
+    assert backend.send_calls == 1  # And nothing was sent to it.
+    await client.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_webui_connection_closed_that_cannot_be_answered_is_still_a_noop() -> None:
+    """连接关闭通知的处理不变：定位不到实例时直接成功。"""
+    backend = FakeAdxControlClient()
+    client = _router_client(backend, FakeRegistryClient(), AgentManager())
+
+    cleanup = E2AEnvelope(
+        request_id="req-closed",
+        channel="web",
+        user_id="",
+        session_id=None,
+        method=ReqMethod.WEBUI_CONNECTION_CLOSED.value,
+        params={},
+    )
+
+    response = await client.send_request(cleanup)
+
+    assert response.ok
+    assert response.payload == {"status": "closed"}
+    assert backend.create_calls == 0
     await client.shutdown()
 
 

@@ -2177,8 +2177,17 @@ class ManagedRouter(SouthboundAgentClient):
                     key_values=self._agent_key_values(envelope.session_id),
                     acquire=True,
                 )
-            except ValueError:
-                return self._nothing_to_clean_response(envelope)
+            except ValueError as exc:
+                if not self._is_cron_sessions_delete(envelope):
+                    # Nothing names an instance to clean (no user, or a key
+                    # field such as the session is missing). The notification
+                    # has nothing left to do.
+                    return self._nothing_to_clean_response(envelope)
+                # The scheduler removes the cron job's record once this
+                # succeeds. A request that could not be answered must fail
+                # like any other, so that the job is tried again later.
+                self._log_route("route.error", envelope, level=logging.WARNING, error=str(exc))
+                return self._routing_error_response(envelope, str(exc))
             if runtime is None or not runtime.is_ready():
                 return self._nothing_to_clean_response(envelope)
         else:
@@ -5688,9 +5697,13 @@ class ManagedRouter(SouthboundAgentClient):
         )
 
     @staticmethod
+    def _is_cron_sessions_delete(envelope: E2AEnvelope) -> bool:
+        return str(envelope.method or "") == ReqMethod.CRON_SESSIONS_DELETE.value
+
+    @staticmethod
     def _nothing_to_clean_response(envelope: E2AEnvelope) -> AgentResponse:
         payload: dict[str, Any] = {"status": "closed"}
-        if str(envelope.method or "") == ReqMethod.CRON_SESSIONS_DELETE.value:
+        if ManagedRouter._is_cron_sessions_delete(envelope):
             # What the scheduler reads from it: no session was listed, none failed.
             payload = {"status": "noop", "results": [], "failed_count": 0}
         return AgentResponse(
