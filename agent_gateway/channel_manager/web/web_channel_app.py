@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -433,16 +434,19 @@ async def _resolve_websocket_business_identity(
     from agent_gateway.extensions_v2.business_runtime import invoke_business
 
     native_principal = None
+    # The native identity decision, rejections included, runs once per
+    # connection. An extension may call identity_verify concurrently while
+    # identity is still being resolved; every caller awaits the same task so
+    # authenticate_handshake and the user-plane gate run exactly once.
     native_authenticated = None
     native_verified = None
     native_plane = None
     native_denial = None
+    native_task: asyncio.Task[Any] | None = None
     identity_input = IdentityInput(BusinessContext("web-ws", "identity"), provider="web-ws")
 
-    async def native_identity(value):
+    async def _resolve_native_identity() -> Any:
         nonlocal native_principal, native_authenticated, native_verified, native_plane, native_denial
-        if value.provider != identity_input.provider or value.hint != identity_input.hint:
-            return Rejected("NOT_SUPPORTED", "native WS identity does not support input changes")
         result = await channel.authenticate_handshake(
             path=path, headers=websocket.headers, remote=remote, channel="web",
         )
@@ -464,6 +468,16 @@ async def _resolve_websocket_business_identity(
             ResolvedPrincipal(user_id, provenance="native") if user_id else AnonymousPrincipal()
         )
         return native_principal
+
+    async def native_identity(value):
+        nonlocal native_task
+        if value.provider != identity_input.provider or value.hint != identity_input.hint:
+            return Rejected("NOT_SUPPORTED", "native WS identity does not support input changes")
+        task = native_task
+        if task is None:
+            task = asyncio.ensure_future(_resolve_native_identity())
+            native_task = task
+        return await asyncio.shield(task)
 
     async def identity_verify(value: IdentityVerifyInput):
         if value.provider != identity_input.provider:

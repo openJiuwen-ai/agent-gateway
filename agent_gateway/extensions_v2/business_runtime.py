@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace
@@ -190,7 +190,7 @@ async def execute_operation(ops: Any, event_type: str, changes: dict[str, Any]) 
 async def execute_service(ops: Any, service: str, changes: dict[str, Any]) -> Any:
     """Execute a host-bound output action without registering another event."""
     from agent_gateway.extensions_v2.business_models import (
-        DeliveryInput, DeliveryReceipt, IdentityVerifyInput, VerifiedEvidence,
+        DeliveryInput, DeliveryReceipt, IdentityVerifyInput, RecipientSpec, VerifiedEvidence,
     )
 
     invocation = current_invocation()
@@ -206,7 +206,13 @@ async def execute_service(ops: Any, service: str, changes: dict[str, Any]) -> An
         return Rejected("INACTIVE_PACKAGE", "package activation is no longer active")
     if current_value.context != invocation.trusted_context or "context" in changes:
         return Rejected("FORBIDDEN", "trusted context cannot be replaced")
-    if invocation.event_type == EVENT_IDENTITY_RESOLVE:
+    # Identity boundary policy relaxation: identity_verify stays callable while
+    # identity is still being resolved, so an extension may trigger native
+    # verification before the host establishes identity. Evidence is produced by
+    # the native service, which rejects provider mismatches and credential
+    # references, and the trusted context is compared again below. Every other
+    # service (notify included) stays forbidden until identity is established.
+    if invocation.event_type == EVENT_IDENTITY_RESOLVE and service != "identity_verify":
         return Rejected("FORBIDDEN", "identity has not been established")
     executor = invocation.services.get(service)
     if service not in ("notify", "identity_verify") or executor is None:
@@ -244,6 +250,16 @@ async def execute_service(ops: Any, service: str, changes: dict[str, Any]) -> An
         context = replace(deepcopy(invocation.trusted_context), attributes=attributes)
         value = DeliveryInput(context=context, **deepcopy(changes))
     except TypeError:
+        return Rejected("INVALID_ARGUMENT", "invalid notify arguments")
+    # Host output is not a business event, so this branch validates its own
+    # arguments: recipients and options must match the delivery contract before
+    # a bound output service can be reached.
+    if not validate_input("gateway.delivery_decide", value) or not (
+        isinstance(value.event, str)
+        and isinstance(value.targets, tuple)
+        and all(isinstance(target, RecipientSpec) for target in value.targets)
+        and isinstance(value.options, Mapping)
+    ):
         return Rejected("INVALID_ARGUMENT", "invalid notify arguments")
     token = _NOTIFY_ACTIVE.set(True)
     try:

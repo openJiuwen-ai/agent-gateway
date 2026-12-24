@@ -482,3 +482,43 @@ async def test_identity_resolve_forbids_cross_boundary_operations_and_services()
         services={"notify": notify},
     )
     assert result == ResolvedPrincipal("user-1")
+
+
+async def test_identity_resolve_allows_identity_verify_service():
+    runtime = await _runtime()
+    context = BusinessContext("test", "request")
+
+    async def native(value):
+        raise AssertionError("native identity must not execute")
+
+    async def notify(value):
+        raise AssertionError("notify must not execute before identity is established")
+
+    async def verify(value):
+        assert isinstance(value, IdentityVerifyInput)
+        if value.credential_ref == "mutate":
+            value.context.attributes["role"] = "admin"
+        return VerifiedEvidence(provider=value.provider, subject="user-1")
+
+    async def handler(event, ops, next_handler):
+        evidence = await execute_service(ops, "identity_verify", {"provider": "oidc"})
+        assert isinstance(evidence, VerifiedEvidence)
+        assert evidence.subject == "user-1"
+        # The relaxation covers identity_verify only; notify stays forbidden.
+        assert await execute_service(ops, "notify", {"event": "gateway.admitted", "payload": {}}) == Rejected(
+            "FORBIDDEN", "identity has not been established",
+        )
+        # Verification evidence cannot rewrite the trusted context.
+        assert await _verify(ops, "mutate") == Rejected("FORBIDDEN", "trusted context cannot be modified")
+        return ResolvedPrincipal("user-1")
+
+    async def wrapped(event, ops, next_handler):
+        return await run_business_handler(handler, object(), event, ops, next_handler)
+
+    runtime.bus.register_event_handler("gateway.identity_resolve", wrapped, {})
+    result = await invoke_business(
+        "gateway.identity_resolve", IdentityInput(context, "oidc"), native, runtime=runtime,
+        services={"identity_verify": verify, "notify": notify},
+    )
+    assert result == ResolvedPrincipal("user-1")
+    assert context.attributes == {}
