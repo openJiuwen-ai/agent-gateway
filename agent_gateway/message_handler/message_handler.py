@@ -32,6 +32,7 @@ from e2a.message import (
     TEAM_ATTACH_ONLY_PARAM,
     TOPIC_STARTERS_CONTROL_CHANGED_EVENT,
     TOPIC_STARTERS_READY_EVENT,
+    EventType,
 )
 
 from agent_gateway.telemetry import (
@@ -1326,17 +1327,27 @@ class MessageHandler(ABC):
         return not ChannelMode.is_team_mode(mode)
 
     async def _publish_mode_rejection(
-        self, msg: "Message", notice: str, *, error_code: str | None = None,
+        self,
+        msg: "Message",
+        *,
+        mode: Literal["team", "ptc"],
+        event_type: Literal[EventType.CHAT_ERROR, EventType.CHAT_FINAL],
     ) -> None:
         """Unknown modes are errors; a valid mode on a non-streaming channel gets a final notice."""
-        from e2a.message import EventType, Message
+        from e2a.message import Message
 
-        if error_code is None:
-            event_type = EventType.CHAT_FINAL
-            fields = {"content": notice}
+        requested_mode = msg.params.get("mode") if isinstance(msg.params, dict) else None
+        if event_type == EventType.CHAT_ERROR:
+            requested_mode = str(requested_mode or "").strip()
+            reason = f"unknown {mode}.*"
+            if mode == "team":
+                template, valid, code = _UNKNOWN_TEAM_MODE_NOTICE, _KNOWN_TEAM_MODE_INPUTS, "UNKNOWN_TEAM_MODE"
+            else:
+                template, valid, code = _UNKNOWN_PTC_MODE_NOTICE, _KNOWN_PTC_MODE_INPUTS, "UNKNOWN_PTC_MODE"
+            fields = {"error": template.format(mode=requested_mode, valid=", ".join(valid)), "code": code}
         else:
-            event_type = EventType.CHAT_ERROR
-            fields = {"error": notice, "code": error_code}
+            reason = "non-streaming team" if mode == "team" else "non-streaming PTC"
+            fields = {"content": _NON_STREAM_TEAM_NOTICE if mode == "team" else _NON_STREAM_PTC_NOTICE}
         metadata = msg.metadata if isinstance(msg.metadata, dict) else None
         out = Message(
             id=msg.id,
@@ -1345,7 +1356,7 @@ class MessageHandler(ABC):
             session_id=msg.session_id,
             params={},
             timestamp=time.time(),
-            ok=error_code is None,
+            ok=event_type == EventType.CHAT_FINAL,
             payload={"event_type": event_type.value, **fields, "is_complete": True},
             event_type=event_type,
             metadata=metadata,
@@ -1355,22 +1366,14 @@ class MessageHandler(ABC):
         if operation is not None:
             attach_message_trace(out, operation)
         await self.publish_robot_messages(out)
+        logger.warning(
+            "[MessageHandler] rejected %s chat.send: channel_id=%s session_id=%s mode=%s",
+            reason, msg.channel_id, msg.session_id, requested_mode,
+        )
 
     async def _reject_unknown_team_mode_send(self, msg: "Message") -> None:
         """Reply with an error listing the known team modes."""
-        params = msg.params if isinstance(msg.params, dict) else {}
-        mode = str(params.get("mode") or "").strip()
-        await self._publish_mode_rejection(
-            msg, _UNKNOWN_TEAM_MODE_NOTICE.format(mode=mode, valid=", ".join(_KNOWN_TEAM_MODE_INPUTS)),
-            error_code="UNKNOWN_TEAM_MODE",
-        )
-        logger.warning(
-            "[MessageHandler] rejected unknown team.* chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            mode,
-        )
+        await self._publish_mode_rejection(msg, mode="team", event_type=EventType.CHAT_ERROR)
 
     @classmethod
     def _is_unknown_ptc_mode_send(cls, msg: "Message") -> bool:
@@ -1385,19 +1388,7 @@ class MessageHandler(ABC):
 
     async def _reject_unknown_ptc_mode_send(self, msg: "Message") -> None:
         """Reply with an error listing the known PTC modes."""
-        params = msg.params if isinstance(msg.params, dict) else {}
-        mode = str(params.get("mode") or "").strip()
-        await self._publish_mode_rejection(
-            msg, _UNKNOWN_PTC_MODE_NOTICE.format(mode=mode, valid=", ".join(_KNOWN_PTC_MODE_INPUTS)),
-            error_code="UNKNOWN_PTC_MODE",
-        )
-        logger.warning(
-            "[MessageHandler] rejected unknown ptc.* chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            mode,
-        )
+        await self._publish_mode_rejection(msg, mode="ptc", event_type=EventType.CHAT_ERROR)
 
     @classmethod
     def _is_unsupported_non_stream_team_send(cls, msg: "Message") -> bool:
@@ -1432,25 +1423,11 @@ class MessageHandler(ABC):
 
     async def _reject_non_stream_team_send(self, msg: "Message") -> None:
         """Answer a non-streaming team request with an explanation."""
-        await self._publish_mode_rejection(msg, _NON_STREAM_TEAM_NOTICE)
-        logger.warning(
-            "[MessageHandler] rejected non-streaming team chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            (msg.params or {}).get("mode") if isinstance(msg.params, dict) else None,
-        )
+        await self._publish_mode_rejection(msg, mode="team", event_type=EventType.CHAT_FINAL)
 
     async def _reject_non_stream_ptc_send(self, msg: "Message") -> None:
         """Answer a non-streaming PTC request with an explanation."""
-        await self._publish_mode_rejection(msg, _NON_STREAM_PTC_NOTICE)
-        logger.warning(
-            "[MessageHandler] rejected non-streaming PTC chat.send: "
-            "channel_id=%s session_id=%s mode=%s",
-            msg.channel_id,
-            msg.session_id,
-            (msg.params or {}).get("mode") if isinstance(msg.params, dict) else None,
-        )
+        await self._publish_mode_rejection(msg, mode="ptc", event_type=EventType.CHAT_FINAL)
 
     @classmethod
     def _is_interrupt_resume_chat_send(cls, msg: "Message") -> bool:

@@ -768,7 +768,9 @@ async def test_supplement_forward_early_continue_does_not_complete_original_prod
     (" TEAM.invalid ", "UNKNOWN_TEAM_MODE", "Team"),
     (" PTC.invalid ", "UNKNOWN_PTC_MODE", "PTC"),
     ("team", None, "集群模式"),
+    ("code.team", None, "集群模式"),
     ("ptc", None, "PTC 模式"),
+    ("ptc.code", None, "PTC 模式"),
 ])
 async def test_mode_rejection_preserves_routing_and_trace(monkeypatch, mode, code, notice):
     op = operation(monkeypatch)
@@ -791,8 +793,13 @@ async def test_mode_rejection_preserves_routing_and_trace(monkeypatch, mode, cod
         assert reply.enable_streaming is False and reply.payload["is_complete"] is True
         assert reply.event_type.value == reply.payload["event_type"] == ("chat.error" if code else "chat.final")
         assert reply.ok is (code is None)
-        assert reply.payload.get("code") == code
-        assert notice in reply.payload["error" if code else "content"]
+        if code:
+            assert reply.payload["code"] == code
+            assert notice in reply.payload["error"] and f"'{mode.strip()}'" in reply.payload["error"]
+            assert "content" not in reply.payload
+        else:
+            assert notice in reply.payload["content"]
+            assert "error" not in reply.payload and "code" not in reply.payload
         assert telemetry.get_message_trace(reply) is op
         handler._maybe_register_godview.assert_not_awaited()
         telemetry.release_response_trace(reply)
