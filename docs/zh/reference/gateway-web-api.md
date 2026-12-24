@@ -280,12 +280,19 @@ Gateway 与 AgentServer 为双进程拆分布局（架构说明见 `docs/zh/expl
 
 ### 3.4 事件路由与完整性
 
-出站事件按以下优先级投递（`web_connect.py:946-1241`）：
+普通出站事件按以下优先级投递（`WebChannel._send_message`）：
 
 1. team fan_out 精确路由（V2 `RoutingTarget`，§5.6）；
-2. 发起请求的物理连接（`metadata.ws_id`）——发起连接存活时只投给它；**已断开的迟到事件不再丢弃**：回退 session 桶投给重连后的新连接（在途思考/正文/工具进度不丢失，`web_connect.py:1432-1439,1509-1549`；A4P 授权恢复另有新连接改绑特例）；
-3. session 桶（同 session 的其它活跃连接，多 tab 场景）；
-4. 特例全量广播：`health_check.relay`（探活全局态）、带 `cron` 块的 `chat.final`（按 `payload.user_id` 限定接收者，空 user_id 广播，`:985-1007`）、`proactive_notification`。
+2. 发起请求的物理连接（`metadata.ws_id`）。连接存活时只投给它。没有显式团队目标且原连接失效时，按下述断连规则处理；
+3. 无请求目标或显式团队分发未命中团队和请求目标时，按 session 查找活跃订阅者。
+
+**断连规则**：响应和事件先尝试 A4P 改绑，再尝试同一主体、同一会话的重连后继。两者都未命中时：
+
+- 后台心跳事件（`metadata.automation.kind=heartbeat`）只投给唯一匹配会话、应用和身份的 WebSocket；无匹配或多匹配就丢弃，不回退到会话订阅者。
+- 其他事件及响应只有在会话的 deferred 后台轮次登记仍有效时才可回退。按 `metadata.user_id` 筛选同会话的活跃 WebSocket 和 HTTP 出站；缺少用户标识时，企业版不投递，个人版沿用单用户语义。
+- 仍无目标时丢弃，不广播给同会话的其他窗口。
+
+`health_check.relay`（全局探活）、带 `cron` 块的 `chat.final`（按任务归属筛选）和 `proactive_notification` 使用独立的推送策略。
 
 **前端不回执、不重排**：事件顺序由单连接 per-ws writer 串行保证；流式完整性见 §4.9.5。
 
@@ -741,7 +748,7 @@ chat.processing_status {is_processing:false, is_complete:true}
 
 #### 4.9.5 完整性保证
 
-**正常或失败路径下，单轮流保证以 `chat.final`、`chat.error` 或 `chat.interrupt_result`（+processing_status false）之一收尾**。前端物理断连时尾部事件**不再丢弃**——回退 session 桶投给重连后的新连接（§3.4）。流帧合并（coalesce）只作用于相邻同类内容帧、不跨控制帧重排，不破坏该保证。
+**正常或失败路径下，单轮流保证以 `chat.final`、`chat.error` 或 `chat.interrupt_result`（+processing_status false）之一收尾**。前端断连后，尾部事件按 §3.4 的规则投递，不保证新窗口一定收到；重连后可通过 `history.get` 恢复上下文。流帧合并（coalesce）只作用于相邻同类内容帧、不跨控制帧重排，不破坏该保证。
 
 #### 4.9.6 流帧合并
 

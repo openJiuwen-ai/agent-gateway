@@ -1102,12 +1102,33 @@ class WebChannel(BaseWsChannel):
             return peer
         return None
 
-    def _inherit_request_target(self, msg: Message, request_ws_id: str) -> Any | None:
-        """请求级目标失效时的唯一续投口：A4P 改绑优先，其次同主体重连谱系."""
-        rebound_ws = self._rebound_ws_for(msg)
-        if rebound_ws is not None:
-            return rebound_ws
-        return self._lineage_peer(request_ws_id, str(msg.session_id or ""))
+    def _resolve_orphaned_request(
+        self, msg: Message, request_ws_id: str, metadata: dict[str, Any],
+    ) -> tuple[set[Any], TargetLevel]:
+        """非团队请求断连后的续投决策。空集表示丢弃，禁止再回退普通会话桶。"""
+        peer = self._rebound_ws_for(msg)
+        if peer is None:
+            peer = self._lineage_peer(request_ws_id, str(msg.session_id or ""))
+        if peer is not None:
+            return {peer}, TargetLevel.REQUEST
+
+        automation = metadata.get("automation")
+        heartbeat = msg.type == "event" and isinstance(automation, dict) and automation.get("kind") == "heartbeat"
+        if heartbeat:
+            peer = self._unique_heartbeat_recipient(msg, metadata)
+            if peer is not None:
+                return {peer}, TargetLevel.CONNECTION
+
+        # 未命中的心跳也清理过期登记，但只有非心跳帧能回退给身份匹配的订阅者。
+        if self._deferred_round_active(msg.session_id) and not heartbeat:
+            peers = self._fallback_session_peers(msg)
+            if peers:
+                return peers, TargetLevel.SESSION
+
+        self._log_outbound_resolution(msg, OutboundResolution(
+            OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
+        ))
+        return set(), TargetLevel.REQUEST
 
     @staticmethod
     def _log_outbound_resolution(msg: Message, resolution: OutboundResolution) -> None:
@@ -1154,15 +1175,6 @@ class WebChannel(BaseWsChannel):
         peers = self._clients_for_session(sid)
         peers.update(self.delivery.peers_for_session(sid))
         return peers
-
-    def _is_heartbeat_event(self, msg: Message, metadata: dict[str, Any]) -> bool:
-        """与 _unique_heartbeat_recipient 的适用判定保持一致。"""
-        automation = metadata.get("automation")
-        return (
-            msg.type == "event"
-            and isinstance(automation, dict)
-            and automation.get("kind") == "heartbeat"
-        )
 
     def _mark_deferred_round_session(self, session_id: str) -> None:
         """登记 deferred 后台轮次会话：先清过期，再按 FIFO 容量淘汰。
@@ -1252,10 +1264,6 @@ class WebChannel(BaseWsChannel):
     def _unique_heartbeat_recipient(self, msg: Message, metadata: dict[str, Any]) -> Any | None:
         """Find a single identity-matched WebSocket for an orphaned heartbeat."""
         from agent_gateway.enterprise import is_enterprise
-
-        automation = metadata.get("automation")
-        if msg.type != "event" or not isinstance(automation, dict) or automation.get("kind") != "heartbeat":
-            return None
 
         app_id = msg.app_id or metadata.get("app_id")
         if not msg.session_id or not app_id:
@@ -2589,21 +2597,8 @@ class WebChannel(BaseWsChannel):
                     level = TargetLevel.CONNECTION
 
             if not ws_set and request_ws_id and routing_target is None:
-                peer = self._inherit_request_target(msg, request_ws_id)
-                if peer is None and self._deferred_round_active(msg.session_id):
-                    # deferred 后台轮次：绑定失效视为会话级投递，按帧身份过滤后由
-                    # 当前订阅者接收（swarmflow 审批挂起期用户重连后原 ws_id 已死，
-                    # B_20261221_2120 缺陷 A）。
-                    ws_set |= self._fallback_session_peers(msg)
-                    if ws_set:
-                        level = TargetLevel.SESSION
-                if peer is not None:
-                    ws_set.add(peer)
-                if peer is None and not ws_set:
-                    # 请求级目标失效且没有同主体重连谱系：明确丢弃，不再落到会话桶。
-                    self._log_outbound_resolution(msg, OutboundResolution(
-                        OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
-                    ))
+                ws_set, level = self._resolve_orphaned_request(msg, request_ws_id, metadata)
+                if not ws_set:
                     return
 
             if not ws_set and msg.session_id and (not request_ws_id or routing_target is not None):
@@ -2675,25 +2670,8 @@ class WebChannel(BaseWsChannel):
             elif routing_target is None:
                 # routing_target 非 None 时保留 team fan_out 的既有回退：team 是显式
                 # 多目标策略，V2 未命中后仍投会话桶，不受请求级孤儿丢弃影响。
-                peer = self._inherit_request_target(msg, request_ws_id)
-                if peer is None:
-                    peer = self._unique_heartbeat_recipient(msg, metadata)
-                    if peer is not None:
-                        level = TargetLevel.CONNECTION
-                if peer is None and self._deferred_round_active(msg.session_id) \
-                        and not self._is_heartbeat_event(msg, metadata):
-                    # deferred 后台轮次：绑定失效落到会话桶，按帧身份过滤后由当前
-                    # 订阅者接收（swarmflow 审批挂起期用户重连后原 ws_id 已死，
-                    # B_20261221_2120 缺陷 A）。
-                    ws_set |= self._fallback_session_peers(msg)
-                    if ws_set:
-                        level = TargetLevel.SESSION
-                if peer is not None:
-                    ws_set.add(peer)
-                if peer is None and not ws_set:
-                    self._log_outbound_resolution(msg, OutboundResolution(
-                        OutboundOutcome.DISCONNECTED, TargetLevel.REQUEST, "web", "request-target-gone",
-                    ))
+                ws_set, level = self._resolve_orphaned_request(msg, request_ws_id, metadata)
+                if not ws_set:
                     return
 
         if not ws_set and not msg.session_id:
