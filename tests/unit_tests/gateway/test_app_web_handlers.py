@@ -4304,7 +4304,7 @@ async def test_cron_live_uses_routed_metadata_for_normal_web_session_ids(monkeyp
 @pytest.mark.asyncio
 async def test_run_notification_subscription_works_without_session_and_isolates_tenants(monkeypatch):
     from agent_gateway.common.cron_events import cron_notification_scope
-    from agent_gateway.cron import live_bus
+    from agent_gateway.cron.delivery import live_bus
 
     monkeypatch.setattr(live_bus, "_redis_client", lambda: None)
     bus = live_bus.CronLiveBus()

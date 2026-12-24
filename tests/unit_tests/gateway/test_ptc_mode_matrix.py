@@ -41,7 +41,7 @@ from agent_gateway.message_handler.message_handler import (
     MessageHandler,
     channel_mode_from_str,
 )
-from agent_gateway.runtime.cron.models import CRON_JOB_MODES
+from agent_gateway.cron.domain.models import CRON_JOB_MODES
 
 
 def _chat_send(*, mode: str, enable_streaming: bool = True) -> Message:

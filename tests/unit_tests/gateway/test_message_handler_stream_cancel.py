@@ -133,7 +133,7 @@ async def test_permission_resume_releases_hold_independently_of_session_prefix(m
     scheduler._permission_hold = {"job": (float("inf"), session_id)}
     scheduler._schedule_hold_redis_clear = Mock()
     scheduler._now_fn = lambda: 123.0
-    monkeypatch.setattr("agent_gateway.cron.live_bus.cron_live_bus.clear_session", Mock())
+    monkeypatch.setattr("agent_gateway.cron.delivery.live_bus.cron_live_bus.clear_session", Mock())
     mark = Mock(wraps=scheduler.mark_permission_resume_succeeded)
     handler.set_cron_controller(SimpleNamespace(mark_permission_resume_succeeded=mark))
     monkeypatch.setattr(handler, "_apply_session_login_owner", AsyncMock())

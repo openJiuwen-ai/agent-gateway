@@ -32,7 +32,7 @@ from agent_gateway.extensions.agentos.config_updater.service import ConfigUpdate
 from agent_gateway.extensions.agentos.registry_watcher.service import RegistryWatcherService
 from agent_gateway.extensions.auth.credential_authenticator import AuthContext
 from agent_gateway.extensions.manager import ExtensionManager
-from agent_gateway.runtime.cron.etcd_store import EtcdCronJobStore
+from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
 from agent_gateway.southbound.orchestration.client import assemble_client
 from agent_gateway.transport.uvicorn_listener import UvicornListener
 

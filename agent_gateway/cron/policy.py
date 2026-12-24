@@ -1,7 +1,5 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
-"""定时任务个数上限：数值规整与运行时解析。
-
-企业管理面写入 ``cron_policy`` 时复用 ``coerce_max_jobs_per_user``。
+"""定时任务个数上限的运行时解析。
 Web 面板经 ``cron.job.meta`` 读取 ``resolve_max_jobs_per_user``：
 有托管行用库表值，否则不限制（不读 config.yaml）。
 
@@ -15,26 +13,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from agent_gateway.runtime.cron.models import DEFAULT_MAX_JOBS_PER_USER
+from agent_gateway.cron.domain.models import DEFAULT_MAX_JOBS_PER_USER
 
 logger = logging.getLogger(__name__)
-
-
-def coerce_max_jobs_per_user(
-    raw: Any,
-    *,
-    default: int = DEFAULT_MAX_JOBS_PER_USER,
-) -> int:
-    """把配置值收成非负整数。缺失或非法时用默认值；0 表示界面不能再启用新任务。"""
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        value = int(raw)
-    except (TypeError, ValueError, OverflowError):
-        return default
-    if value < 0:
-        return default
-    return value
 
 
 def _parse_managed_limit(raw: Any) -> int | None:

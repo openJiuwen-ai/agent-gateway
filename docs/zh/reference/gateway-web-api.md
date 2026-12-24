@@ -1494,7 +1494,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 
 
 - **参数**：无。
-- **响应**：`{modes: [...CRON_JOB_MODES 排序], default_mode: "agent", default_timeout_seconds: 3600, default_team_timeout_seconds: 3600, max_timeout_seconds: 259200(72h)}`（`runtime/cron/models.py:172-185`）。
+- **响应**：`{modes: [...CRON_JOB_MODES 排序], default_mode: "agent", default_timeout_seconds: 3600, default_team_timeout_seconds: 3600, max_timeout_seconds: 259200(72h)}`（`cron/domain/models.py`）。
 
 #### 8.1.3 cron.job.get
 
@@ -1524,7 +1524,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 ← {"type": "res", "id": "req_x", "ok": true, "payload": {"job": {"id": "<hex32>", "name": "每日日报", "enabled": true}}}
 ```
 
-- **参数**（CronJob 字段，`runtime/cron/models.py:385-439`）：
+- **参数**（CronJob 字段，`cron/domain/models.py`）：
 
 | 字段 | 类型 | 必填 | 默认/校验/枚举 |
 |------|------|------|---------------|
@@ -1547,7 +1547,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | `user_id` / `_auth_session` | — | 服务端注入 | 连接 user_id / 登录会话（客户端传值被覆盖） |
 | `group_id` / `bot_id` / `user_id` | string | **企业版是** | 企业版创建必须三元齐全（同 §8.1）；缺一 `BAD_REQUEST "enterprise cron requires group_id, bot_id and user_id"`；个人版可空 | 多租户身份 |
 
-**字段详解**（`runtime/cron/models.py`、`runtime/cron/controller.py`）：
+**字段详解**（`cron/domain/models.py`、`cron/controller.py`）：
 
 - **`cron_expr`**：5 字段形式为 `分 时 日 月 周`，如 `"0 9 * * *"` = 每天 09:00、`"30 8 * * 1-5"` = 工作日 08:30；7 字段 Quartz 形式以**秒**开头，如 `"0 0 9 * * ? *"`。5 字段自动补 `0` 秒与 `*` 年。校验 = `croniter.is_valid` + 以 job 时区当前时间实际试算下一次触发（试算失败即 `BAD_REQUEST`，能挡住"2 月 30 日"这类语法合法但永不触发的表达式）。
 - **`description`**：双重身份——既是面板展示的任务描述，也是**运行时作为 chat.send 正文发送的 prompt**（`scheduler.py:1531-1532`）。含"每天/每周/每月/上午/下午/早上/晚上/凌晨"等措辞且 name 为纯任务名时，会被归一为 name（用户口语式输入的兜底）。
@@ -1563,7 +1563,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 - **`session_id`**：仅作 IM 渠道回发身份解析的线索（从绑定的会话找 chat_id）；web 创建时被 handler 无条件覆盖为当前会话，cron 执行**不**复用该会话（每次触发预建独立执行会话，§8.1.10）。
 
 - **响应**：`{job: CronJob}`。**错误**：`BAD_REQUEST`（一切校验异常，含项目执行闸门 `OPERATION_IN_PROGRESS`）、`SERVICE_UNAVAILABLE`（AgentOS 项目绑定解析失败）、`INTERNAL_ERROR`。
-- CronJob 响应体（`to_dict`，`runtime/cron/models.py:433-439`；数据结构已 protocol 化到 `e2a/cron_models.py`）：恒有 `id, name, enabled, expired, cron_expr, timezone, wake_offset_seconds, description, targets, created_at, updated_at, project_id, work_mode, user_id, group_id, bot_id`（group/bot 为企业多租户身份，服务端注入）；条件输出 `session_id, chat_type, mode, delete_after_run, timeout_seconds, last_session_id, model_name, model_selection, mcp, app_id, credential_ref, next_run_at`。
+- CronJob 响应体（`to_dict`，`cron/domain/models.py`；数据结构已 protocol 化到 `e2a/cron_models.py`）：恒有 `id, name, enabled, expired, cron_expr, timezone, wake_offset_seconds, description, targets, created_at, updated_at, project_id, work_mode, user_id, group_id, bot_id`（group/bot 为企业多租户身份，服务端注入）；条件输出 `session_id, chat_type, mode, delete_after_run, timeout_seconds, last_session_id, model_name, model_selection, mcp, app_id, credential_ref, next_run_at`。
 
 #### 8.1.5 cron.job.update
 
@@ -4522,7 +4522,7 @@ HTTP：`GET /api/v1/cron/jobs` → `cron.job.list`。
 | 断连后在途任务宽限 | 5s | `web_connect.py:1456-1462` |
 | history 分页 | 默认 50/片；chat.final 分片 ≤32KB | `server/wire_truncate.py:33,39-42` |
 | team history | limit 默认 500（1–1000）、max_bytes 默认 2MB（2048–6MB） | `server/wire_truncate.py:43-47` |
-| cron job | name ≤64、description ≤500、timeout 60s–72h、preview count 1–50 | `runtime/cron/models.py` |
+| cron job | name ≤64、description ≤500、timeout 60s–72h、preview count 1–50 | `cron/domain/models.py` |
 | heartbeat job | name ≤64、prompt ≤2000、interval ≥60s、每 session 活跃 ≤5、全局 ≤100、执行超时 300s | `agents/harness/code/rails/heartbeat/models.py` |
 | ASR 音频 | ≤25 MB | `task_asr.py:17` |
 | file-api 上传 | ≤20 个文件 | `container_file_http.py:25` |

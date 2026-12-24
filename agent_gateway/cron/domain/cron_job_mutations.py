@@ -13,7 +13,7 @@ from agent_gateway.common.work_mode import (
     DEFAULT_WEB_WORK_MODE,
     normalize_work_mode,
 )
-from agent_gateway.runtime.cron.models import (
+from agent_gateway.cron.domain.models import (
     CRON_JOB_DEFAULT_MODE,
     CronJob,
     normalize_tenant_id,

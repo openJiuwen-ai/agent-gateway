@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
-from agent_gateway.runtime.cron.models import CronJob
+from agent_gateway.cron.domain.models import CronJob
 
 
 class CronJobStoreBackend(Protocol):

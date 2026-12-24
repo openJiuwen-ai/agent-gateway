@@ -18,7 +18,7 @@ agent-gateway 是 AgentServer 的渠道/协议前置网关（Python 包 `agent_g
 - `application/`、`startup/`、`transport/`：装配根、分阶段启停与 uvicorn 监听。
 - `routing/`、`southbound/`：协议运行时、E2A 代理与南向内部契约。
 - `channel_manager/`、`im_pipeline/`、`message_handler/`：渠道抽象与 IM/消息管道。
-- `cron/`、`heartbeat/`、`config_poll/`、`runtime/`：定时任务、心跳代理、配置轮询。
+- `cron/`（含 `domain/`、`storage/`、`delivery/` 子包）、`heartbeat/`、`config_poll/`、`runtime/`：定时任务、心跳代理、配置轮询；cron 业务模型与存储实现不再放在 `runtime/cron/`。
 - `storage/`、`storage_assembly/`、`config/`：存储屏蔽层、按 edition 装配与配置 Repository。
 - `auth/`、`enterprise/`：OAuth/会话凭据、企业平面与 edition 闸门。
 - `extensions/`、`extensions_v2/`：V1 扩展资产与 V2 扩展运行时。

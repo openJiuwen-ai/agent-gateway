@@ -377,7 +377,7 @@ def register_web_http_api_routes(
     async def cron_runs_live(request: Request) -> Response:
         from agent_gateway.channel_manager.web.web_http_dispatch import resolve_http_routing_identity
         from agent_gateway.common.cron_events import cron_notification_scope
-        from agent_gateway.cron.live_bus import cron_live_bus
+        from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
         # Apply the same ownership checks as the task list before subscribing.
         access = await _unary(request, channel, "cron.job.list", {}, bind_session_param=False)
@@ -527,7 +527,7 @@ def register_web_http_api_routes(
         if not envelope.get("ok"):
             return metadata_response
         if (envelope.get("data") or {}).get("cron_id"):
-            from agent_gateway.cron.live_bus import cron_live_bus
+            from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
             queue = cron_live_bus.subscribe(sid, replay=True)
 

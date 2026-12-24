@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import Enum
+from collections.abc import Callable
 from typing import Any
 
 from e2a.cron_models import (
@@ -21,7 +22,7 @@ from agent_gateway.common.work_mode import (
     DEFAULT_WEB_WORK_MODE,
     normalize_work_mode,
 )
-from agent_gateway.runtime.cron.cron_expr import validate_cron_expression
+from agent_gateway.cron.domain.cron_expr import validate_cron_expression
 
 logger = logging.getLogger(__name__)
 
@@ -266,13 +267,19 @@ def _match_supplied_zen_entry(value: str, zen_entries: list[dict[str, Any]] | No
 def resolve_cron_model(
     raw: Any,
     zen_entries: list[dict[str, Any]] | None = None,
+    *,
+    get_config_entry: Callable[[str], dict[str, Any] | None],
+    resolve_env: Callable[[str], Any],
+    get_login_models: Callable[[], Any],
+    bare_login_model_name: Callable[[str], str],
+    get_config_names: Callable[[], list[str]],
 ) -> tuple[str | None, str]:
     """Resolve a cron model name/alias to ``(canonical_model_name, source)``.
 
     source ∈ ``{"", "config", "zen", "login"}``；``""`` 表示未指定模型（None/空）。
     命中顺序 config → zen → login，同名时自配优先（与 ``get_available_models``
-    的去重规则一致）。未知模型抛 ``ValueError``，语义与
-    :func:`validate_cron_model`（本函数去掉来源信息的封装）完全一致。
+    的去重规则一致）。未知模型抛 ``ValueError``；完整的环境查询包装及其
+    无来源封装见 ``model_adapter`` 模块。
 
     ``login`` 来源对调用方另有含义：controller 需在此情况下从创建连接的
     登录会话捕获凭据绑定（``CronJob.credential_ref``）；执行侧凭据注入只认
@@ -297,19 +304,13 @@ def resolve_cron_model(
     value = str(raw).strip()
     if not value:
         return None, ""
-    from agent_gateway.common.config import (
-        get_model_config,
-        get_model_names,
-        resolve_env_vars,
-    )
-
-    entry = get_model_config(value)
+    entry = get_config_entry(value)
     if entry is not None:
         mcc = entry.get("model_client_config") or {}
         configured_name = mcc.get("model_name")
         if not configured_name:
             return value, CRON_MODEL_SOURCE_CONFIG
-        canonical = str(resolve_env_vars(configured_name) or "").strip()
+        canonical = str(resolve_env(configured_name) or "").strip()
         if not canonical:
             raise ValueError(
                 f"Configured model {value!r} has a model_client_config.model_name "
@@ -325,35 +326,18 @@ def resolve_cron_model(
     # 登录送的免费模型：名字可能带 "#index"
     # 通道侧全局序号后缀，取前半段再匹配（与 passthrough._build_model_auth 一致）。
     try:
-        from agent_gateway.auth.login_credentials import bare_model_name
-        from agent_gateway.auth.model_catalog import get_models
-
-        bare = bare_model_name(value)
-        for login_model in get_models(allow_refresh=False):
+        bare = bare_login_model_name(value)
+        for login_model in get_login_models():
             if value == login_model.model_name or bare == login_model.model_name:
                 return login_model.model_name, CRON_MODEL_SOURCE_LOGIN
     except Exception as exc:  # noqa: BLE001 - optional catalog must not break cron
         logger.debug("[cron] login model lookup failed for %r: %s", value, exc)
 
-    available = get_model_names()
+    available = get_config_names()
     hint = ", ".join(available[:20]) if available else "(no models configured)"
     if len(available) > 20:
         hint += f" ... and {len(available) - 20} more"
     raise ValueError(f"Unknown model {value!r}. Available models: {hint}")
-
-
-def validate_cron_model(
-    raw: Any,
-    zen_entries: list[dict[str, Any]] | None = None,
-) -> str | None:
-    """Validate model name/alias against configured models. Returns canonical model_name or raises.
-
-    :func:`resolve_cron_model` 的封装：只返回规范名，不暴露来源。需要区分模型
-    来源（如登录模型的凭据绑定捕获）的调用方请直接用 ``resolve_cron_model``。
-    ``zen_entries`` 是调用方已经从 AgentServer 取到的公开行；不传则不匹配 Zen。
-    """
-    canonical, _source = resolve_cron_model(raw, zen_entries=zen_entries)
-    return canonical
 
 
 def resolve_cron_job_timeout_seconds(job: "CronJob") -> float:

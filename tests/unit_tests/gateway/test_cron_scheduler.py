@@ -16,7 +16,7 @@ import pytest
 
 from e2a.agent_models import AgentResponse, AgentResponseChunk
 from e2a.message import EventType, ReqMethod
-from agent_gateway.runtime.cron.models import CronJob, CronRunState
+from agent_gateway.cron.domain.models import CronJob, CronRunState
 from agent_gateway.cron.scheduler import (
     CRON_INTERRUPT_RESULT_TEXT,
     CronSchedulerService,
@@ -27,7 +27,7 @@ from agent_gateway.common.cron_team_completion import (
     new_cron_team_round_state,
 )
 from agent_gateway.cron import scheduler as cron_scheduler_module
-from agent_gateway.runtime.cron.store import CronJobStore
+from agent_gateway.cron.storage.store import CronJobStore
 from agent_gateway.message_handler.message_handler import MessageHandler
 
 
@@ -337,7 +337,7 @@ async def test_web_cron_allocation_failure_publishes_no_notification(tmp_path, m
     from unittest.mock import AsyncMock
 
     from agent_gateway.common.cron_events import cron_notification_scope
-    from agent_gateway.cron import live_bus
+    from agent_gateway.cron.delivery import live_bus
 
     monkeypatch.setattr(live_bus, "_redis_client", lambda: None)
     bus = live_bus.CronLiveBus()
@@ -3602,7 +3602,7 @@ class _MemoryCronStore:
 class TestCrashRecoverySkip:
     @pytest.mark.asyncio
     async def test_skips_wake_when_offset_already_passed(self):
-        from agent_gateway.runtime.cron.cron_job_mutations import build_cron_job
+        from agent_gateway.cron.domain.cron_job_mutations import build_cron_job
 
         job = build_cron_job(
             name="past-wake",
@@ -3628,7 +3628,7 @@ class TestCrashRecoverySkip:
 
     @pytest.mark.asyncio
     async def test_future_wake_is_scheduled(self):
-        from agent_gateway.runtime.cron.cron_job_mutations import build_cron_job
+        from agent_gateway.cron.domain.cron_job_mutations import build_cron_job
 
         job = build_cron_job(
             name="future-wake",
@@ -3650,7 +3650,7 @@ class TestCrashRecoverySkip:
 
 @pytest.mark.asyncio
 async def test_crash_recovery_skip_after_etcd_full_load(tmp_path, monkeypatch):
-    from agent_gateway.runtime.cron.etcd_store import EtcdCronJobStore
+    from agent_gateway.cron.storage.etcd_store import EtcdCronJobStore
     from tests.unit_tests.gateway.test_cron_etcd_store import FakeEtcdJsonClient
 
     # etcd 后端没有本地 cron 文件，生命周期归属记录会退化到默认本地路径：
@@ -3954,7 +3954,7 @@ async def test_personal_claim_wake_skips_database(tmp_path, monkeypatch):
         called.append(job.id)
         return False
 
-    monkeypatch.setattr("agent_gateway.cron.db_schedule.claim_periodic_run", _claim)
+    monkeypatch.setattr("agent_gateway.cron.storage.db_schedule.claim_periodic_run", _claim)
     store = CronJobStore(path=tmp_path / "jobs.json")
     svc = _make_scheduler(store)
     job = await _create_one_job(store, name="home")
@@ -3973,7 +3973,7 @@ async def test_enterprise_claim_miss_skips_wake_and_push(tmp_path, monkeypatch):
         claims.append(job.id)
         return False
 
-    monkeypatch.setattr("agent_gateway.cron.db_schedule.claim_periodic_run", _claim)
+    monkeypatch.setattr("agent_gateway.cron.storage.db_schedule.claim_periodic_run", _claim)
     store = CronJobStore(path=tmp_path / "jobs.json")
     svc = _make_scheduler(store)
     job = await _create_one_job(store, name="shared")
@@ -3996,7 +3996,7 @@ async def test_enterprise_manual_run_now_skips_claim(tmp_path, monkeypatch):
         called.append(job.id)
         return False
 
-    monkeypatch.setattr("agent_gateway.cron.db_schedule.claim_periodic_run", _claim)
+    monkeypatch.setattr("agent_gateway.cron.storage.db_schedule.claim_periodic_run", _claim)
     store = CronJobStore(path=tmp_path / "jobs.json")
     svc = _make_scheduler(store)
     job = await _create_one_job(store, name="now")
@@ -4034,7 +4034,7 @@ async def test_stream_cron_publishes_thinking_and_deltas_on_the_live_bus(tmp_pat
                     is_complete=payload["event_type"] == "chat.final",
                 )
 
-    from agent_gateway.cron.live_bus import cron_live_bus
+    from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
     session_id = "__cron___live_test"
     cron_live_bus.clear_session(session_id)
@@ -4075,7 +4075,7 @@ async def test_stream_cron_publishes_thinking_and_deltas_on_the_live_bus(tmp_pat
 
 def test_mirror_exec_session_live_event_forwards_chat_file(tmp_path):
     """server_push 的 chat.file 经 mirror API 进入执行会话 live（企业版无会话 WS）。"""
-    from agent_gateway.cron.live_bus import cron_live_bus
+    from agent_gateway.cron.delivery.live_bus import cron_live_bus
 
     session_id = "__cron___live_file"
     cron_live_bus.clear_session(session_id)
@@ -4117,7 +4117,7 @@ def test_mirror_exec_session_live_event_forwards_chat_file(tmp_path):
 
 def test_message_handler_mirrors_cron_chat_file_push(tmp_path):
     """MessageHandler 收到 cron 会话上的 chat.file push 时抄进 live。"""
-    from agent_gateway.cron.live_bus import cron_live_bus
+    from agent_gateway.cron.delivery.live_bus import cron_live_bus
     from e2a.message import Message
 
     session_id = "__cron___mh_file"
@@ -4167,7 +4167,7 @@ def test_message_handler_mirrors_cron_chat_file_push(tmp_path):
 
 def test_message_handler_mirrors_web_uuid_exec_session_chat_file(tmp_path):
     """web 立即执行：AgentServer 返回的 UUID session_id 也要能抄进 live。"""
-    from agent_gateway.cron.live_bus import cron_live_bus
+    from agent_gateway.cron.delivery.live_bus import cron_live_bus
     from e2a.message import Message
 
     session_id = "550e8400-e29b-41d4-a716-446655440000"
@@ -4512,7 +4512,7 @@ def test_real_cron_file_keeps_the_lifecycle_note_beside_it(tmp_path):
     assert _cron_lifecycle_source(SimpleNamespace()) != jobs
 
 
-@pytest.mark.parametrize("package", ["agent_gateway.runtime.cron", "agent_gateway.runtime.cron"])
+@pytest.mark.parametrize("package", ["agent_gateway.cron.domain"])
 def test_cron_store_rejects_groups_on_create_and_update(package):
     mutations = import_module(f"{package}.cron_job_mutations")
     params = {
