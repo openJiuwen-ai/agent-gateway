@@ -1341,20 +1341,15 @@ class MessageHandler(ABC):
         cls,
         msg: "Message",
         *,
-        prefix: str,
+        prefix: Literal["team", "ptc"],
         is_known_mode: Callable[[str], bool],
     ) -> bool:
-        """True when a chat.send mode starts with ``prefix`` but is not a known mode of that family.
-
-        Only that family is tightened; other unknown modes keep the lenient path.
-        """
+        """Reject only unknown chat.send modes whose first segment names this family."""
         if not cls._is_chat_send_message(msg):
             return False
         params = msg.params if isinstance(msg.params, dict) else {}
         mode = str(params.get("mode") or "").strip().lower()
-        if not mode or mode.split(".", 1)[0] != prefix:
-            return False
-        return not is_known_mode(mode)
+        return mode.partition(".")[0] == prefix and not is_known_mode(mode)
 
     @classmethod
     def _is_unknown_team_mode_send(cls, msg: "Message") -> bool:

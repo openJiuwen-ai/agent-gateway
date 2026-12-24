@@ -179,6 +179,20 @@ def test_unknown_ptc_mode_send_is_rejected(mode: str):
     assert MessageHandler._is_unknown_ptc_mode_send(_chat_send(mode=mode)) is True
 
 
+@pytest.mark.parametrize(("mode", "unknown_team", "unknown_ptc"), [
+    ("team.foo", True, False),
+    ("ptc.foo", False, True),
+    ("agent.foo", False, False),
+    ("teamwork.foo", False, False),
+    ("ptc2.foo", False, False),
+    ("", False, False),
+])
+def test_unknown_mode_guards_only_reject_their_own_family(mode: str, unknown_team: bool, unknown_ptc: bool):
+    msg = _chat_send(mode=mode)
+    assert MessageHandler._is_unknown_team_mode_send(msg) is unknown_team
+    assert MessageHandler._is_unknown_ptc_mode_send(msg) is unknown_ptc
+
+
 @pytest.mark.parametrize("mode", _KNOWN_PTC_MODE_INPUTS)
 def test_known_ptc_mode_inputs_are_allowed(mode: str):
     assert MessageHandler._is_unknown_ptc_mode_send(_chat_send(mode=mode)) is False

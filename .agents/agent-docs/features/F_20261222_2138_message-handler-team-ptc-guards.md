@@ -20,7 +20,7 @@ design_note: 两族守卫的同构实现去重，保留同名方法与签名，�
 族前缀、已知模式判定、提示文案、错误码与日志标签。后续调整守卫（例如新增第三族模式或改提示文案）
 需要成对修改两处，容易只改一侧。
 
-现在每种行为只保留一份实现：`_is_unknown_mode_send` / `_reject_unknown_mode_send` /
+首版每种行为只保留一份实现：`_is_unknown_mode_send` / `_reject_unknown_mode_send` /
 `_is_unsupported_non_stream_send` / `_reject_non_stream_send`；原 8 个方法保留名字与签名，
 改为按族传参的薄封装。生产代码 +94/−102，测试 +24。
 
@@ -85,3 +85,13 @@ Windows、Python 3.14，加载 core `c08d6f8a` 和 protocol `3d70ab8a`。四个�
 原分支 `b1edfff1a` 的 2960 组结果一致。复跑上述四个单测文件及 `test_message_handler_mode.py`、
 `test_message_handler_processing_status.py`，221 项通过；`tests/integration/gateway/test_gateway_message_trace.py`
 另有 66 项通过。本次未重跑全仓测试或外部 AgentServer 联调。
+
+## !1215 检视：未知模式的判定范围
+
+`_is_unknown_mode_send` 先精确匹配首段，再判断完整模式是否已知。仅凭 `not is_known_mode(mode)`
+无法区分其他族与本族非法输入：例如 `ptc.foo` 会被先执行的 team 守卫误报为 `UNKNOWN_TEAM_MODE`。
+两个条件用 `and` 短路连接，空串首段不可能等于 `team` 或 `ptc`，无需额外判空。
+
+`test_ptc_mode_matrix.py` 新增 6 个用例，同时检查两个守卫对本族和其他族未知模式、相似前缀及空值的判定。
+在上述环境中，两个守卫的 1168 组结果与修订前 `a8122efbc`、`develop@ca251ca12` 均一致。
+复跑上述 6 个单测文件和消息追踪集成测试，分别通过 227 项和 66 项；未重跑全仓测试。
